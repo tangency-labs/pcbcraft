@@ -22,7 +22,7 @@ icons, artwork, library assets or example project files informed the implementat
 | Reference | Documented feature | PCBcraft direction |
 | --- | --- | --- |
 | [KiCad 10 Schematic Editor](https://docs.kicad.org/10.0/en/eeschema/eeschema.html), Editing symbol properties / Properties Manager | A selection inspector complements a detailed properties dialog; compatible properties can be edited across a selection. | Keep the compact inspector and expanded form on the same command path. Add bulk editing only for explicitly supported common properties. |
-| Same manual, Creating and editing symbols | The symbol editor separates graphics, terminals and fields; library edits and schematic-copy edits have different update scopes. Pin tables support larger devices. | Preserve stable terminal identities. Make source versus project-copy editing explicit, and review updates to existing components. Multi-unit authoring is available; pin tables can be previewed and validated, and a table that fits the [symbol generation limits](../capabilities/libraries.md) generates one symbol unit per table unit. Re-importing a changed table previews the differences against the current symbol by terminal number. |
+| Same manual, Creating and editing symbols | The symbol editor separates graphics, terminals and fields; library edits and schematic-copy edits have different update scopes. Pin tables support larger devices. | Preserve stable terminal identities. Make source versus project-copy editing explicit, and review updates to existing components. Multi-unit authoring is available; pin tables can be previewed and validated, and a table that fits the [symbol generation limits](../capabilities/libraries.md) generates one symbol unit per table unit. |
 | [KiCad 10 PCB Editor](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html), Footprint editor / Footprint pads | Footprint authoring has its own canvas; pads have explicit numbers, geometry and technology. Repeated placement, pad tables, arrays and defaults assist larger packages. | Start with original SMD and plated-hole geometry supported by the native schema. Keep pad numbers distinct from positions and preserve mappings. Provide arrays with automatic unused numbers; leave bulk pad tables for a subsequent slice. |
 | Same manual, Checking footprints | Checks cover courtyard problems, holes/annuli, incompatible layers and copper or silkscreen collisions. | Report the checks actually implemented. A definition passing schema validation must not be presented as manufacturing-qualified or as passing full DRC. |
 | [Altium: Creating a Schematic Symbol](https://www.altium.com/documentation/altium-designer/components-libraries/creating-schematic-symbol) | Graphics and electrically active pin ends are separate; symbol-level and primitive-level properties are contextual. | Keep the selected primitive's inspector separate from definition metadata. Show connection points clearly while editing. |
@@ -146,8 +146,19 @@ names, numbers and other lettering use the surface colour where a Solid fill
 is visible (white in PDF). Rectangles clip the lettering at their edges, and
 circles and filled polygons choose the lettering colour at its anchor. Footprint
 artwork carries fabrication, silkscreen or courtyard purpose and physical stroke
-width; footprint fills are not supported. Text retains editable content, size,
-alignment and rotation rather than becoming anonymous line segments.
+width. A selected closed silkscreen rectangle, circle or polyline shows **Fill**
+in Properties, with **None** and **Solid**; Solid fills it, for example as a
+pin-1 mark, and the outline may be any shape that does not cross itself. Other
+purposes and open shapes show no Fill. A filled shape may have a zero stroke;
+choosing **None** for one shows a warning until its **Stroke** is above 0 mm,
+because nothing of it would be drawn, and **Apply** refuses it until then. A fill
+sent to another purpose or an open shape is refused with the reason. Live MCP targets the choice as
+`definition_properties:{view}:{unit}:{object}:field:artwork.graphic.fill`, with
+its options at `…:none` and `…:solid`, followed by the form's `…:apply`. A
+filled footprint exports in
+[`pcbcraft-footprint/23`](footprint-schema.md#filled-silkscreen-artwork). Text
+retains editable content, size, alignment and rotation rather than becoming
+anonymous line segments.
 
 Footprint **Definition** properties can enable a generated silkscreen reference
 and set its default X/Y offset. The editor shows the whole `REF` at that position
@@ -179,7 +190,8 @@ value it replaced. **Reset assembly label** returns
 every setting to its default. The canvas previews `REF` at the resolved
 position, rotation and size on the fabrication layer. The settings are an
 optional record: changing them leaves the authoring format unchanged, and
-exports write [`pcbcraft-footprint/22`](footprint-schema.md#assembly-label).
+exports write [`pcbcraft-footprint/22`](footprint-schema.md#assembly-label), or
+`pcbcraft-footprint/23` with filled silkscreen artwork.
 Live MCP sets them with the `app.library_edit` `metadata` action's optional
 `assembly_label` member. Omitting it keeps the current settings, while `null`
 or `{}` resets them to the defaults. An object sets the settings with the members
@@ -211,6 +223,9 @@ Undo step, so pins may reach ±100 mm, or ±500 mm in a version-8 definition. Se
 subject to the same validation. The origin remains visible on the canvas.
 M starts a move, R/Shift+R rotates, P places a pin/pad, L draws a line, T places
 text, E/double-click opens expanded properties and Escape cancels a gesture.
+A selected line, arc, polyline, rectangle or circle has a translucent halo along its
+ink, and a selected rectangle or circle also has a faint tint inside, drawn under
+pads, pins and text.
 A single selected rectangle or circle shows drag handles: corners and edge
 midpoints resize a rectangle, and four points on a circle set its radius. A drag
 snaps to the grid, previews live and commits one undoable edit on release;
@@ -231,6 +246,9 @@ shape. Over MCP, the `app.library_edit` action `resize_rectangle` with
 `shape_only: true` resizes only the shape, and `replace` still swaps one
 primitive alone.
 Courtyard outlines keep their own vertex handles.
+Where a selected path's vertices crowd together on screen, their handles shrink and
+then disappear so the line stays visible. Zoom in to show them again. Outlines on
+the PCB canvas do the same.
 Ctrl/Cmd+A/C/V/D select all, copy, paste and duplicate in the focused canvas.
 Schema validation checks geometry, unique numbers and valid drills/annuli; it does
 not perform manufacturing DRC. Drafts can temporarily have no terminals or pads
@@ -247,7 +265,8 @@ plated slots, `pcbcraft-library-item/9` with per-layer pad stacks,
 `pcbcraft-library-item/10` with format-14 extended footprint records, and
 `pcbcraft-library-item/11` with windowed paste openings. A
 footprint draft with a courtyard height or the courtyard requirement uses
-`pcbcraft-library-item/13` until both are removed. The envelope records definition identity,
+`pcbcraft-library-item/13` until both are removed, and one with filled silkscreen
+artwork uses `pcbcraft-library-item/16` while the fill remains. The envelope records definition identity,
 revision, provenance (including a forked footprint’s original source record and
 a version-9 symbol’s [`source`](symbol-schema.md#source-provenance), kept in
 `pcbcraft-library-item/12`)
@@ -285,7 +304,8 @@ Export Native Definition writes a new standalone file. Exports and new
 published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols, or
 the wider format the draft has moved to or was opened in, and
 [`pcbcraft-footprint/22`](footprint-schema.md) for footprints, including after
-optional records are removed. Older published and project-pinned revisions
+optional records are removed, or [`pcbcraft-footprint/23`](footprint-schema.md#filled-silkscreen-artwork)
+for a footprint with filled silkscreen artwork. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before
 saving or exporting. Native source registration/search is available through
@@ -353,8 +373,10 @@ lists every pin of every unit in one table: unit (for multi-unit symbols), numbe
 name, electrical type, style, orientation, length, X and Y, with lengths and
 coordinates in millimetres. The header shows the pin count, the number range and
 numbers that repeat within one unit; a number shown in several units is one shared
-terminal, not a duplicate. A click on a value edits it in place with the field or
-dropdown of the Properties panel. Headers sort the rows, **Unit** narrows them, the
+terminal, not a duplicate. The table uses the shared toolkit's compact rows, so a
+large symbol shows more pins at once than the regular library tables. A click on a
+value edits it in place with the toolkit's table cell editor or the dropdown of the
+Properties panel. Headers sort the rows, **Unit** narrows them, the
 **Add pin** row adds a pin that continues the unit's last pin and edits its first
 cell, and each row's bin deletes it. An added pin whose number another unit already shows joins that terminal
 and takes its name and type. A sorted table stays sorted when a pin is added or an

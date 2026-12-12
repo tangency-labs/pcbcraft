@@ -4,6 +4,7 @@ mod deletion;
 mod export;
 pub mod inventory;
 pub mod lifecycle;
+mod model_assets;
 mod read_symbol;
 mod reference_images;
 mod updates;
@@ -11,6 +12,7 @@ pub mod where_used;
 use super::parts::{Category, ManufacturerPart, ModelRecord, PartDefinition, Reference};
 use super::{parse_manifest, parse_symbol, saved_copy};
 use crate::{Command, CommandError, Param, ParamKind, Session, board::definition::FootprintDefinition, schematic::SymbolDefinition};
+pub use compare::compare as compare_parts;
 pub use deletion::ItemRemoval;
 pub use export::Export;
 use serde::{Deserialize, Serialize};
@@ -65,7 +67,7 @@ pub const REVIEW_PACKAGE_MAP: &str = "library.review_package_map";
 pub const READ_SYMBOL: &str = "library.read_symbol";
 /// Normalize typed quantity input into the canonical base-unit representation.
 pub const PARSE_QUANTITY: &str = "library.parse_quantity";
-/// Compare two loaded candidates of one category: values, packages and typed requirement findings.
+/// Compare two loaded candidates of one category or of different ones: values, packages and typed requirement findings.
 pub const COMPARE_PARTS: &str = "library.compare_parts";
 /// Prepare validated native revision documents; only a host can confirm a durable publication.
 pub const PREPARE_PART_PUBLICATION: &str = "library.prepare_part_publication";
@@ -77,8 +79,12 @@ pub const PREPARE_MODEL_IMPORT: &str = "library.prepare_model_import";
 pub const PREVIEW_PIN_REMAP: &str = "library.preview_pin_remap";
 /// Parse and validate a CSV/TSV pin table without creating pins or changing any document.
 pub const PREVIEW_PIN_TABLE: &str = "library.preview_pin_table";
+/// Lay out a validated CSV/TSV pin table as symbol units and return the draft without writing it.
+pub const GENERATE_SYMBOL_FROM_PIN_TABLE: &str = "library.generate_symbol_from_pin_table";
 /// Compare a footprint's surface pads against IPC-7351 lands computed from package dimensions.
 pub const CHECK_LAND_PATTERN_DEVIATION: &str = "library.check_land_pattern_deviation";
+/// Generate a new footprint draft from IPC-7351 lands computed from package dimensions.
+pub const GENERATE_LAND_PATTERN_FOOTPRINT: &str = "library.generate_land_pattern_footprint";
 
 /// Accept missing legacy attribution only when every definition field otherwise matches.
 /// Complete source definitions still compare their full content, including provenance.
@@ -111,7 +117,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 21] = [
+pub(crate) const COMMANDS: [Command; 23] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -327,7 +333,7 @@ pub(crate) const COMMANDS: [Command; 21] = [
     Command {
         id: COMPARE_PARTS,
         title: "Compare native candidates",
-        summary: "Show two loaded parts or manufacturer parts of one category side by side: canonical values, packages and typed requirement findings. Missing values stay unknown. No project edit.",
+        summary: "Show two loaded parts or manufacturer parts side by side, of one category or of different ones: canonical values, packages and typed requirement findings. Each category's own fields show on its side. Missing values stay unknown. No project edit.",
         params: &[
             Param {
                 name: "candidates",
@@ -340,6 +346,12 @@ pub(crate) const COMMANDS: [Command; 21] = [
                 summary: "Typed requirements keyed by category field ID",
                 required: false,
                 kind: ParamKind::CompareRequirements,
+            },
+            Param {
+                name: "present",
+                summary: "Category field IDs that must have a value; a missing value stays unknown",
+                required: false,
+                kind: ParamKind::CompareFields,
             },
         ],
     },
@@ -395,7 +407,7 @@ pub(crate) const COMMANDS: [Command; 21] = [
     Command {
         id: PREVIEW_PIN_TABLE,
         title: "Preview symbol pin table",
-        summary: "Parse and validate a CSV or TSV pin table and report per-row findings, unit layout estimates and an optional re-import diff against an existing symbol. Creates no pins and changes no document.",
+        summary: "Parse and validate a CSV or TSV pin table and report per-row findings and unit layout estimates. Creates no pins and changes no document.",
         params: &[
             Param {
                 name: "text",
@@ -421,11 +433,36 @@ pub(crate) const COMMANDS: [Command; 21] = [
                 required: false,
                 kind: ParamKind::PinTableMapping,
             },
+        ],
+    },
+    Command {
+        id: GENERATE_SYMBOL_FROM_PIN_TABLE,
+        title: "Generate symbol from pin table",
+        summary: "Lay out a pin table as symbol units without saving. Takes the same input and runs the same validation as library.preview_pin_table, then the same unit layout as the Symbol Editor's Generate symbol: one unit per table unit, each with its body and its pins on their stated sides. A table with findings returns them and no draft; a side with more pins than a unit can place is refused with the unit and side named. Creates no document and writes no file.",
+        params: &[
             Param {
-                name: "item",
-                summary: "Optional captured native symbol authoring envelope to diff the validated pin table against",
+                name: "text",
+                summary: "CSV or TSV pin table text, at most 262,144 UTF-8 bytes (256 KiB)",
+                required: true,
+                kind: ParamKind::PinTableText,
+            },
+            Param {
+                name: "delimiter",
+                summary: "Field delimiter: auto, comma, tab or semicolon",
                 required: false,
-                kind: ParamKind::AuthoringItem,
+                kind: ParamKind::PinTableDelimiter,
+            },
+            Param {
+                name: "has_header",
+                summary: "Whether the first non-empty row contains column headers (default true)",
+                required: false,
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "mapping",
+                summary: "Optional complete column mapping replacing header auto-detection: zero-based indices for number (single index or list of 1-8 indices with optional number_separator), name, electrical_type, unit and side; omitted or out-of-range fields stay unmapped, and the reply echoes mapping and guessed_columns",
+                required: false,
+                kind: ParamKind::PinTableMapping,
             },
         ],
     },
@@ -469,6 +506,25 @@ pub(crate) const COMMANDS: [Command; 21] = [
                 summary: "Optional non-negative maximum allowed deviation (nm) to evaluate `within_tolerance`",
                 required: false,
                 kind: ParamKind::LandPatternTolerance,
+            },
+        ],
+    },
+    Command {
+        id: GENERATE_LAND_PATTERN_FOOTPRINT,
+        title: "Generate footprint from land pattern",
+        summary: "Create a footprint draft from IPC-7351 lands. Builds pads, fabrication outline, courtyard and silkscreen from package dimensions. Returns an unsaved authoring item; changes no library, document or project.",
+        params: &[
+            Param {
+                name: "input",
+                summary: "IPC-7351 package family, density level, dimension limits (nm) and fabrication/placement tolerances (nm); gull-wing needs body_width",
+                required: true,
+                kind: ParamKind::LandPatternInput,
+            },
+            Param {
+                name: "footprint",
+                summary: "New footprint id and display name, gull-wing body_length limits (nm), optional reference_prefix (at most 4 UTF-8 bytes) and default_value (at most 256 UTF-8 bytes)",
+                required: true,
+                kind: ParamKind::LandPatternFootprint,
             },
         ],
     },
@@ -657,6 +713,8 @@ pub struct NativeSource {
     /// The original text, kept so the whole library can be exported unchanged.
     documents: Documents,
     reference_images: BTreeMap<String, Arc<[u8]>>,
+    /// Where Embed reads this library's model bytes; none for sources loaded from documents.
+    model_reader: Option<model_assets::ModelReader>,
 }
 impl NativeSource {
     /// Stable manifest identity, including for sources with no valid item documents.
@@ -703,6 +761,7 @@ impl NativeSource {
             rejected: Vec::new(),
             documents: documents.clone(),
             reference_images: BTreeMap::new(),
+            model_reader: None,
         };
         for (path, text) in documents.iter().filter(|(path, _)| path.as_str() != "library.json") {
             if path.starts_with("lifecycle-assertions/") {
@@ -1278,6 +1337,7 @@ impl Catalog {
                 rejected: Vec::new(),
                 documents: Documents::new(),
                 reference_images: BTreeMap::new(),
+                model_reader: None,
             });
             // Embedded registrations are bounded by this repository's delivery adapter.
             let source_id = format!("bundled-{id}");
@@ -1704,8 +1764,12 @@ impl Session {
         crate::check_params(command, params)?;
         match id {
             PREVIEW_PIN_TABLE => crate::authoring::pin_table::preview_from_params(params).map_err(CommandError::InvalidParams),
+            GENERATE_SYMBOL_FROM_PIN_TABLE => crate::authoring::pin_table::generate_from_params(params).map_err(CommandError::InvalidParams),
             CHECK_LAND_PATTERN_DEVIATION => {
                 crate::board::land_pattern::deviation::check_from_params(params, &self.libraries).map_err(CommandError::InvalidParams)
+            }
+            GENERATE_LAND_PATTERN_FOOTPRINT => {
+                crate::board::land_pattern::generate::generate_from_params(params).map_err(CommandError::InvalidParams)
             }
             PREVIEW_PIN_REMAP => {
                 let fail = CommandError::InvalidParams;
@@ -1881,7 +1945,11 @@ impl Session {
                     Some(requirements) => serde_json::from_value(requirements.clone()).map_err(invalid)?,
                     None => BTreeMap::new(),
                 };
-                compare::compare(&self.libraries, &keys, &requirements).map_err(CommandError::InvalidParams)
+                let present = match params.get("present") {
+                    Some(present) => serde_json::from_value(present.clone()).map_err(invalid)?,
+                    None => BTreeSet::new(),
+                };
+                compare::compare(&self.libraries, &keys, &requirements, &present).map_err(CommandError::InvalidParams)
             }
             SEARCH => {
                 let query = params["query"].as_str().unwrap_or_default().trim().to_lowercase();

@@ -51,8 +51,10 @@
 - [3D model records](../design/3d-model-records.md) load from `models/` and appear in search
   and the library list. A part's package can bind one with an alignment, or be marked
   as having no body, in `pcbcraft-part/7`. A placed part pins the bound record that was
-  loaded when it was placed, as the record only; a record loaded later is not added to
-  parts already placed. No geometry is read or saved. A STEP file can be
+  loaded when it was placed; a record loaded later is not added to parts already placed.
+  Pinned records are linked by default (the record only). `project.set_model_storage`
+  [embeds](../formats/native-project-storage.md#3d-model-storage) the exact STEP bytes from
+  the library folder, for the whole project or one model at a time. A STEP file can be
   [prepared as a model record](../libraries/native-library-sources.md#importing-a-3d-model).
 - Native part placement and typed requirements.
 - External footprint assignment.
@@ -134,13 +136,11 @@ in memory with the open symbol, without creating pins, altering symbol history o
 with its stated electrical type. Pins stay on the 1.27 mm grid within 12.7 mm of the
 unit center, so a unit side holds at most 17 pins (21 when the neighboring sides
 are empty); a larger side is refused with the unit and side named, and the preview
-reply reports it as `generation_error` with `can_generate` false. Passing an
-existing symbol `item` to `library.preview_pin_table` (or reopening the pin-table
-dialog on an existing symbol) previews the re-import without editing the symbol.
-The diff matches pins by terminal number and reports added, removed and modified
-pins (name, electrical type, unit or side), unit additions and removals, and
-existing `(unit, object)` primitive references. `has_terminal_number_changes`
-flags additions or removals so renumbering can be reviewed separately in Remap pins.
+reply reports it as `generation_error` with `can_generate` false. Headless
+`library.generate_symbol_from_pin_table` takes the same input as
+`library.preview_pin_table` and returns the same units (each with its body and its
+pins, sides and positions), without editing a symbol or writing a file. A table with
+findings returns them and no draft; a side that is too full is refused in the same words.
 Footprint **Library → Check land pattern…** (the Library ribbon **Land pattern** action
 and the Footprint Properties **Land pattern** section) and read-only
 `library.check_land_pattern_deviation` compute IPC-7351 (February 2005) lands from
@@ -149,6 +149,10 @@ package dimension limits and report per-land deviations in the footprint's drawn
 tolerance pass/fail). Both routes share the same validation, work without an open
 project and in read-only sessions (including live and headless MCP with
 `inspect: false`), and never alter footprint geometry or undo history.
+Read-only `library.generate_land_pattern_footprint` builds a new chip or gull-wing
+footprint draft from the same inputs (pads, fabrication outline, courtyard and
+silkscreen with a pin 1 mark) and returns it unsaved for `library.prepare_publication`;
+see [the footprint library guide](../libraries/footprint-library.md#footprints-generated-from-a-land-pattern).
 Symbol **Library → Remap pins…** and live `app.library_pin_remap` preview explicit
 pin renumbering with separate draft names and pinned-before-number names/nets/native
 package-pad evidence before an effective
