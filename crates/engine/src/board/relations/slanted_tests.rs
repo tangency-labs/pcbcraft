@@ -102,14 +102,25 @@ fn an_edge_to_edge_dimension_measures_between_parallel_slanted_edges() {
     assert!((gap["measure"]["signed_nm"].as_f64().unwrap() - between).abs() <= 2., "{gap} against {between}");
     assert!(between > 1_000_000.);
 
-    // Turning one edge out of parallel would lose the gap; once it is deleted, a new gap
-    // between the crossed edges is refused.
-    let f = &s.project().unwrap().board.footprints()[2];
-    let crossing = json!({"footprint":format!("footprint-{}", f.id),"x_nm":f.x_nm,"y_nm":f.y_nm,"rotation":40});
-    let error = unchanged(&mut s, |s| run(s, crate::SET_FOOTPRINT_TRANSFORM, crossing));
-    assert_eq!(error.details()["reason"], "would_lose", "{error}");
-    run(&mut s, DELETE, json!({"ids":[gap["id"]]})).unwrap();
+    // Turning one part turns its edge-to-edge partner with it about the turned part's origin,
+    // so the edges stay parallel and the gap keeps its measure.
+    let [partner, pivot] = [1, 2].map(|i| s.project().unwrap().board.footprints()[i].clone());
     turn(&mut s, 2, 40);
+    let turned = s.project().unwrap().board.footprints()[1].clone();
+    let (dx, dy) = crate::board::rotate(partner.x_nm - pivot.x_nm, partner.y_nm - pivot.y_nm, 10);
+    assert_eq!((turned.x_nm, turned.y_nm, turned.rotation), (pivot.x_nm + dx, pivot.y_nm + dy, 40));
+    let kept = row(&mut s, &gap["id"]);
+    assert_eq!((&kept["status"], &kept["measure"]["kind"]), (&json!("reference"), &json!("perpendicular")), "{kept}");
+    let ((ax, ay), (ex, ey)) = (at(&witnesses[0]["a"]), at(&witnesses[0]["b"]));
+    // Bound: each whole-nm edge end is off by up to 0.71 nm, so the first edge tilts by up to 1.42 nm per its length across the gap, plus 2 nm at the far edge, once before and once after the turn.
+    let bound = 2. * (between * 1.42 / (ex - ax).hypot(ey - ay) + 2.);
+    let drift = (kept["measure"]["signed_nm"].as_f64().unwrap() - gap["measure"]["signed_nm"].as_f64().unwrap()).abs();
+    assert!(drift <= bound, "{drift} over {bound}: {kept} {gap}");
+
+    // Once the gap is deleted, a turn moves one part alone, and a new gap between the crossed
+    // edges is refused.
+    run(&mut s, DELETE, json!({"ids":[gap["id"]]})).unwrap();
+    turn(&mut s, 2, 50);
     let crossed = pad_edge(&mut s, 2, "left");
     let error = unchanged(&mut s, |s| run(s, ADD, json!({"relation":{"kind":"gap","refs":[left,crossed]}})));
     assert_eq!(error.details()["reason"], "lost_reference", "{error}");
@@ -437,4 +448,25 @@ fn a_stitch_group_and_a_slanted_edge_save_under_a_newer_header() {
 
     run(&mut s, DELETE, json!({"ids":[id]})).unwrap();
     assert_eq!(board_format(&s), "pcbcraft-board/86");
+}
+
+/// On the canvas a dimension to a slanted edge runs along the edge normal: its far end lies on
+/// the edge's line, one measured value from the first pick.
+#[test]
+fn a_slanted_dimension_is_drawn_along_the_edge_normal() {
+    let mut s = fixture(false);
+    let point = pick(&mut s, 0, "fp.origin", None);
+    turn(&mut s, 1, 30);
+    let edge = pad_edge(&mut s, 1, "right");
+    let id = add(&mut s, "point_edge", point, edge);
+    let listed = row(&mut s, &id);
+    let p = s.project().unwrap();
+    let drawn = p.board_view(p.board_target().unwrap()).unwrap().placement_dimensions();
+    let [first, foot] = drawn[0].ends;
+    let value = drawn[0].value_nm.unwrap();
+    assert_eq!(value, listed["measure"]["signed_nm"].as_i64().unwrap().abs());
+    let length = ((foot.x_nm - first.x_nm) as f64).hypot((foot.y_nm - first.y_nm) as f64);
+    assert!((length - value as f64).abs() <= 2., "{length} against {value}");
+    let on_line = from_line((foot.x_nm as f64, foot.y_nm as f64), &listed["measure"]["witnesses"][1]);
+    assert!(on_line.abs() <= 2., "the foot is {on_line} nm off the edge line");
 }

@@ -39,6 +39,35 @@ class FootprintSchemaTests(unittest.TestCase):
         for invalid in ([], None, [dict(hole, number="1")], [dict(hole, diameter_nm=0)], [hole] * 129):
             self.assertFalse(validator.is_valid(dict(value, non_plated_holes=invalid)))
 
+    def test_format_23_requires_filled_closed_silkscreen_artwork(self):
+        """Accept solid fill only on closed silkscreen shapes, and only in format 23."""
+        schemas = [json.loads((ROOT / f"docs/schemas/footprint-v{n}.schema.json").read_text()) for n in (10, 14, 15, 21, 22, 23)]
+        registry = Registry().with_resources((schema["$id"], Resource.from_contents(schema)) for schema in [self.schema, *schemas])
+        v22 = Draft202012Validator(schemas[-2], registry=registry)
+        v23 = Draft202012Validator(schemas[-1], registry=registry)
+        points = [{"x_nm": -1700000, "y_nm": -1500000}, {"x_nm": -1100000, "y_nm": -1500000}, {"x_nm": -1700000, "y_nm": -900000}]
+
+        def mark(fill, purpose="silkscreen", closed=True, stroke_nm=120000):
+            geometry = {"type": "polyline", "points": points, "closed": closed}
+            return {"purpose": purpose, "graphic": {"geometry": geometry, "stroke_nm": stroke_nm, "fill": fill}}
+
+        outline = dict(self.definition, format="pcbcraft-footprint/22", artwork=[mark("none")])
+        v22.validate(outline)
+        self.assertFalse(v23.is_valid(dict(outline, format="pcbcraft-footprint/23")), "format 23 needs a fill")
+        filled = dict(outline, format="pcbcraft-footprint/23", artwork=[mark("solid", stroke_nm=0), mark("none")])
+        v23.validate(filled)
+        self.assertFalse(v22.is_valid(dict(filled, format="pcbcraft-footprint/22")))
+        courtyard = dict(mark("none", purpose="courtyard"), height_min_nm=0, height_max_nm=1200000)
+        v23.validate(dict(filled, artwork=[mark("solid"), courtyard], courtyard_required=True))
+        self.assertFalse(v23.is_valid(dict(filled, artwork=[dict(mark("solid"), height_max_nm=1200000)])), "only courtyards have heights")
+        rectangle = {"purpose": "silkscreen", "graphic": {
+            "geometry": {"type": "rectangle", "min": {"x_nm": 0, "y_nm": 0}, "max": {"x_nm": 10, "y_nm": 10}}, "stroke_nm": 0, "fill": "solid"}}
+        circle = {"purpose": "silkscreen", "graphic": {
+            "geometry": {"type": "circle", "center": {"x_nm": 0, "y_nm": 0}, "radius_nm": 300000}, "stroke_nm": 100000, "fill": "solid"}}
+        v23.validate(dict(filled, artwork=[rectangle, circle]))
+        for invalid in (mark("solid", purpose="fabrication"), mark("solid", closed=False), mark("background")):
+            self.assertFalse(v23.is_valid(dict(filled, artwork=[invalid])), invalid)
+
     def test_assembly_label_is_optional_in_format_21(self):
         """Accept format 21 with or without assembly label settings and keep the record closed."""
         schemas = [json.loads((ROOT / f"docs/schemas/footprint-v{n}.schema.json").read_text()) for n in (4, 5, 6, 7, 8, 9, 10, 14, 15, 21)]
