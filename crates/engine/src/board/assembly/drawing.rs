@@ -30,7 +30,7 @@ pub const EXPORT_ASSEMBLY_DRAWING: &str = "pcb.export_assembly_drawing";
 pub(crate) const COMMAND: Command = Command {
     id: EXPORT_ASSEMBLY_DRAWING,
     title: "Generate Assembly Drawing",
-    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, that side's footprint fabrication outlines, each part's reference designator at its footprint's assembly label position as searchable text (at the origin, along the part's rotation, for a placement without a pinned definition), and the paths of an optional User layer as notes. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline or without placed parts. Returns the suggested file name, its base64 contents and the sides drawn; the caller writes the file.",
+    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, that side's footprint fabrication outlines, each part's reference designator at its footprint's assembly label position as searchable text (at the origin, along the part's rotation, for a placement without a pinned definition), and the paths of an optional User layer as notes. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline, without placed parts, or when placed parts have duplicate references. Returns the suggested file name, its base64 contents and the sides drawn; the caller writes the file.",
     params: &[
         crate::BOARD,
         Param {
@@ -188,6 +188,8 @@ impl BoardView<'_> {
         if parts.is_empty() {
             return Err(CommandError::Unavailable("Place a part on the board before generating an assembly drawing.".into()));
         }
+        let duplicated = super::duplicated_references(self.project());
+        super::refuse_duplicate_references_with(&duplicated, parts.iter().filter_map(|part| part.label.as_ref()).map(|label| label.text.as_str()))?;
         let pdf = |error: PdfError| CommandError::Unavailable(error.to_string());
         let fixed: Vec<Point> = outline
             .iter()

@@ -41,7 +41,8 @@ selection and view do not change the document, and the same board gives the same
 ## Refusals
 
 The command is refused, and returns no file, when the board has no closed Board
-Outline, when no part is placed, or when `notes_layer` is not a User layer of the board.
+Outline, when no part is placed, when placed parts have duplicate displayed
+references, or when `notes_layer` is not a User layer of the board.
 
 ## Not yet available
 

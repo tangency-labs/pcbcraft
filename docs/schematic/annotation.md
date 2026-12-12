@@ -90,7 +90,8 @@ duplicates normally arrive from outside the editor (for example, a Git merge of
 two branches that each added `R5`). Opening a project whose only fault is
 duplicate displayed references succeeds instead of refusing the file; every
 other decode check still rejects invalid files. Saving such a project is
-allowed. Project inspection reports the groups in `project.duplicate_references`,
+allowed, while BOM and assembly exports refuse outputs that include duplicate
+references and name them until they are repaired. Project inspection reports the groups in `project.duplicate_references`,
 headless MCP startup describes them, live `file.open` includes them in
 `file.last.duplicate_references`, and the editor keeps a notice naming them
 until the duplicates are gone.

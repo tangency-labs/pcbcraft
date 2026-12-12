@@ -164,8 +164,12 @@ parts** clears them.
 
 ## When the export is refused
 
-The BOM table and its file exports never need the board. For the assembly ZIP, the
-export checks these pending Update PCB changes and is refused, naming the
+The BOM table and its file exports never need the board. Any BOM or assembly export
+is refused, naming the references, when the selected output contains duplicate
+displayed references (such as two placed `R5` parts from a merged file); native save
+remains available, and repairing duplicates through **Analyze → Annotate** with
+**Reset duplicates only** unblocks export. For the assembly ZIP, the
+export also checks these pending Update PCB changes and is refused, naming the
 references, while any is left: a part to remove because it was removed from the
 schematic or excluded from the board, placed or not; a placed part whose package or
 pad map was changed in the schematic; or an unplaced part whose package or pad map

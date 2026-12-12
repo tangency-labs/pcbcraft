@@ -97,7 +97,7 @@ impl Session {
         let variant = project.selected_variant(params)?;
         unsynchronized(project)?;
         let stem = stem(&project.name, variant.map(|variant| variant.name.as_str()));
-        let files = Tables::new(project, variant)?.files(&stem, origin, profile);
+        let files = Tables::new(project, variant)?.files(&stem, origin, profile)?;
         Ok((origin, files))
     }
 }
@@ -175,6 +175,34 @@ fn natural_list(mut references: Vec<&str>) -> String {
     references.join(", ")
 }
 
+/// Displayed references shared by more than one physical part instance in `project`.
+pub(super) fn duplicated_references(project: &Project) -> BTreeSet<&str> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for part in project.components.values() {
+        *counts.entry(part.reference()).or_insert(0) += 1;
+    }
+    counts.into_iter().filter(|(_, count)| *count > 1).map(|(reference, _)| reference).collect()
+}
+
+/// Refuse any ambiguous reference in `selected`: one that `duplicated` lists, because more than
+/// one physical part of the project carries it. The refusal names every such reference in
+/// natural order.
+/// A text repeated in `selected` without a duplicated part reference behind it (such as two
+/// board-only footprints both labelled `REF**`) is not a part reference to repair and passes.
+pub(super) fn refuse_duplicate_references_with<'a>(
+    duplicated: &BTreeSet<&str>,
+    selected: impl IntoIterator<Item = &'a str>,
+) -> Result<(), CommandError> {
+    let ambiguous: BTreeSet<_> = selected.into_iter().filter(|reference| duplicated.contains(*reference)).collect();
+    if ambiguous.is_empty() {
+        return Ok(());
+    }
+    let references = natural_list(ambiguous.into_iter().collect());
+    Err(CommandError::Unavailable(format!(
+        "Duplicate references in the selected output: {references}. Repair duplicate references in Annotate (Reset duplicates only) before exporting."
+    )))
+}
+
 /// One BOM part: its row cells after the reference, and how it is populated.
 struct Part<'a> {
     part: &'a PartInstance,
@@ -212,12 +240,15 @@ pub(crate) struct Tables<'a> {
     footprints: BTreeMap<u64, String>,
     /// The exported variant; none exports Base.
     variant: Option<&'a Variant>,
+    /// Displayed references shared by more than one physical part instance in the project.
+    duplicated: BTreeSet<&'a str>,
 }
 
 impl<'a> Tables<'a> {
     /// Collect the parts, columns and packages of `project` for Base or `variant`. A project
     /// with no board has no placements, so its footprints come from the package choices alone.
     pub(crate) fn new(project: &'a Project, variant: Option<&'a Variant>) -> Result<Self, CommandError> {
+        let duplicated = duplicated_references(project);
         let mut parts: Vec<_> = project.components.values().filter(|part| !part.metadata.attributes.exclude_from_board).collect();
         parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));
         let mut custom = BTreeMap::new();
@@ -264,7 +295,7 @@ impl<'a> Tables<'a> {
                 project.board.definition_for(footprint).map_or_else(|| footprint.definition.clone(), |definition| definition.name.clone())
             });
         }
-        Ok(Self { parts, tolerance, required, custom, placed, footprints, variant })
+        Ok(Self { parts, tolerance, required, custom, placed, footprints, variant, duplicated })
     }
 
     /// Whether the exported build fits `part`: the variant's choice, else Base DNP.
@@ -272,17 +303,36 @@ impl<'a> Tables<'a> {
         self.variant.map_or(!part.metadata.attributes.do_not_populate, |variant| variant.fitted(part))
     }
 
-    /// The per-part BOM, grouped BOM and placement file; `profile` affects only the placement.
-    fn files(&self, stem: &str, origin: Resolved, profile: Option<&AssemblyProfile>) -> Vec<Output> {
-        vec![
-            Output { name: format!("{stem}-BOM.csv"), contents: self.grid(false).csv() },
-            Output { name: format!("{stem}-BOM_Grouped.csv"), contents: self.grid(true).csv() },
-            Output { name: format!("{stem}-Placement.csv"), contents: self.placement(origin, profile) },
-        ]
+    /// Refuse any ambiguous reference among `selected` parts in the output being generated.
+    fn refuse_duplicate_references(&self, selected: impl IntoIterator<Item = &'a PartInstance>) -> Result<(), CommandError> {
+        refuse_duplicate_references_with(&self.duplicated, selected.into_iter().map(PartInstance::reference))
     }
 
-    /// The per-part BOM, or the grouped BOM when `grouped`.
-    pub(crate) fn grid(&self, grouped: bool) -> Grid {
+    /// The per-part BOM, grouped BOM and placement file; `profile` affects only the placement.
+    /// Refuses ambiguous references among the parts included in any of the three files.
+    fn files(&self, stem: &str, origin: Resolved, profile: Option<&AssemblyProfile>) -> Result<Vec<Output>, CommandError> {
+        self.refuse_duplicate_references(self.parts.iter().copied().filter(|part| {
+            !part.metadata.attributes.exclude_from_bom
+                || (self.fitted(part) && !part.metadata.attributes.exclude_from_position_files && self.placed.contains_key(&part.ordinal))
+        }))?;
+        Ok(vec![
+            Output { name: format!("{stem}-BOM.csv"), contents: self.grid_unchecked(false).csv() },
+            Output { name: format!("{stem}-BOM_Grouped.csv"), contents: self.grid_unchecked(true).csv() },
+            Output { name: format!("{stem}-Placement.csv"), contents: self.placement(origin, profile) },
+        ])
+    }
+
+    /// The per-part BOM, or the grouped BOM when `grouped`, refusing ambiguous references in the
+    /// selected rows.
+    pub(crate) fn grid(&self, grouped: bool) -> Result<Grid, CommandError> {
+        let bom: Vec<_> = self.parts.iter().copied().filter(|part| !part.metadata.attributes.exclude_from_bom).collect();
+        self.refuse_duplicate_references(bom.iter().copied().filter(|part| !grouped || self.fitted(part)))?;
+        let rows: Vec<_> = bom.into_iter().map(|part| self.bom_part(part)).collect();
+        Ok(if grouped { self.grouped(&rows) } else { self.bom(&rows) })
+    }
+
+    /// Build the per-part or grouped BOM once references in the selected output have been checked.
+    fn grid_unchecked(&self, grouped: bool) -> Grid {
         let bom: Vec<_> = self.parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom).map(|part| self.bom_part(part)).collect();
         if grouped { self.grouped(&bom) } else { self.bom(&bom) }
     }
