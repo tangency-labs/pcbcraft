@@ -87,6 +87,7 @@ fn update_keeps_omitted_thermal_clears_an_empty_object_and_refuses_bad_values() 
     assert_eq!(s.revision(), revision);
 
     for bad in [
+        json!([]),
         json!({"thermal_gap_nm":0}),
         json!({"spoke_width_nm":10_000_001}),
         json!({"connection":"thermal_through_hole"}),

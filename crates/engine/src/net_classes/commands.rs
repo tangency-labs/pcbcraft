@@ -24,7 +24,11 @@ pub(crate) fn thermal_schema() -> Value {
 }
 
 /// Parse and range-check a complete replacement thermal object; `{}` clears every opinion.
+/// Anything but an object is refused: serde would also read an array, so `[]` would clear.
 pub(crate) fn parse_thermal(value: &Value) -> Result<Thermal, CommandError> {
+    if !value.is_object() {
+        return Err(CommandError::InvalidParams("thermal must be an object".into()));
+    }
     let thermal: Thermal = serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
     validate_thermal(&thermal).map_err(CommandError::InvalidParams)?;
     Ok(thermal)
