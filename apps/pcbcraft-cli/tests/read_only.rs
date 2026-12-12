@@ -228,7 +228,7 @@ fn headless_mcp_renders_a_layout_without_changing_the_project() -> Result<(), Bo
     let dir = tempfile::tempdir()?;
     let mut editor = pcbcraft_engine::Session::default();
     editor.apply("project.new", &json!({"create_board": true}))?;
-    editor.execute(INITIALIZE_BOARD_SETUP, &json!({"expected_revision": editor.revision()}))?;
+    editor.execute(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": editor.revision()}))?;
     let project = editor.snapshot().ok_or("missing project")?;
     let archive = dir.path().join("layout.pc");
     let archive_bytes = persistence::encode_packed(project.clone())?;

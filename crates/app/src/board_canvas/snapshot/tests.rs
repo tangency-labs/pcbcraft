@@ -163,12 +163,13 @@ fn a_picture_paints_what_the_editor_paints() {
 fn zones_are_filled_without_changing_the_project() {
     use serde_json::json;
     let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let project = session.snapshot().unwrap();
     let mut run = |command: &str, mut params: serde_json::Value| {
         params["expected_revision"] = json!(session.revision());
         session.execute(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"));
         session.snapshot().unwrap()
     };
-    let project = run("project.new", json!({"create_board": true}));
     let package = project.footprint_catalog().into_iter().find(|package| package.id == "resistor-0402").unwrap();
     for index in 0..2 {
         let project = run(pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm": index * 20 * MM, "y_nm": 0}));
