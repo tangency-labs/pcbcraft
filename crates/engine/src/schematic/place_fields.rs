@@ -220,7 +220,7 @@ impl Scene {
         for block in sheet.sheet_symbols() {
             let size = sheet.sheet_symbol_size(block);
             let far = Point { x_nm: block.at.x_nm.saturating_add(size.x_nm), y_nm: block.at.y_nm.saturating_add(size.y_nm) };
-            let id: Arc<str> = block.id().into();
+            let id: Arc<str> = format!("sheet-symbol-{}", block.id).into();
             scene.add(Kind::SheetSymbol, &id, Extent { min: block.at, max: far }, None, None);
             // The child's name sits above the box.
             let name = Point { x_nm: block.at.x_nm, y_nm: block.at.y_nm.saturating_sub(GRID_NM) };
@@ -244,7 +244,7 @@ impl Scene {
             }
         }
         for label in sheet.hierarchical_labels() {
-            scene.add(Kind::HierarchicalLabel, &label.object_id().into(), hierarchical_box(label), None, None);
+            scene.add(Kind::HierarchicalLabel, &format!("label-{}", label.id).into(), hierarchical_box(label), None, None);
         }
         for note in sheet.texts() {
             let id: Arc<str> = note.object_id().into();
