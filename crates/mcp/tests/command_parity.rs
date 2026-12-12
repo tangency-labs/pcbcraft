@@ -502,11 +502,16 @@ fn schematic_cases(coverage: &mut Coverage) {
         },
         "tolerance_nm": 200_000
     });
+    let land_pattern_footprint = json!({
+        "input": land_pattern_check["input"].clone(),
+        "footprint": {"id": "r-0603-generated", "name": "R_0603_generated", "reference_prefix": "R"}
+    });
     coverage.run(
         &s,
         &[
             ("library.available_revisions", Read, json!({})),
             ("library.check_land_pattern_deviation", Payload("report"), land_pattern_check),
+            ("library.generate_land_pattern_footprint", Payload("item"), land_pattern_footprint),
             ("library.list_sources", Read, json!({})),
             ("library.parse_quantity", Read, json!({"quantity":"resistance","value":"100 mΩ"})),
             ("library.review_package_map", Payload("packages"), json!({"record":review_part,"package":"0402"})),
@@ -919,6 +924,7 @@ fn assembly_cases(coverage: &mut Coverage) {
             ),
             ("project.delete_variant", VariantEdit, json!({"variant":variant,"expected_revision":null})),
             ("project.inspect_variants", Payload("variants"), json!({})),
+            ("project.set_model_storage", Revision, json!({"default":"embed","expected_revision":null})),
             ("project.bom", Payload("rows"), json!({"variant":variant})),
             ("project.export_bom", Payload("file"), json!({"variant":variant,"format":"csv"})),
         ],
