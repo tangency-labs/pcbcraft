@@ -551,6 +551,9 @@ pub struct PcbApp {
     startup_reports: Vec<String>,
     /// Why the last command failed, until the next one runs.
     message: Option<String>,
+    /// The revision an edit left a named net without any label or power symbol, and the
+    /// warning to show for it while that revision is current. See [`PcbApp::note_net_names_lost`].
+    net_warning: Option<(u64, String)>,
     /// The revision whose model warnings the message line has shown.
     model_notice_revision: u64,
     /// Selection inspector visibility belongs to this native host.
@@ -867,6 +870,7 @@ impl PcbApp {
         self.window_defaults(id, &mut params);
         #[cfg(not(target_arch = "wasm32"))]
         let (started, revision) = (std::time::Instant::now(), self.session.revision());
+        let revision_before = self.session.revision();
         let selected_pad = if id == pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES
             && let [source @ pcbcraft_engine::board::correspondence::Source::Pad(pad)] = self.views.active.inspection.as_slice()
         {
@@ -885,6 +889,10 @@ impl PcbApp {
         };
         let error = result.err();
         self.message = error.as_ref().map(ToString::to_string);
+        let lost: Vec<_> = self.session.take_net_names_lost().iter().map(pcbcraft_engine::net_labels::name_loss::NetNameLoss::message).collect();
+        if self.session.revision() != revision_before {
+            self.note_net_names_lost(lost);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.session.revision() != revision {
             self.autosave.command_took(started.elapsed());
@@ -899,6 +907,41 @@ impl PcbApp {
             let _ = self.select_inspection(view, vec![pad], "replace");
         }
         error
+    }
+
+    /// Keep the warning for nets the latest edit left without any label or power symbol: the
+    /// first message, with a count of any others. It shows in the status bar only while the
+    /// current revision is the one the edit produced, so any later edit, Undo or Redo hides it.
+    /// An empty list keeps the warning of the current revision, since Copy and an edit that
+    /// changed nothing report no loss either, and drops one of an earlier revision.
+    fn note_net_names_lost(&mut self, messages: Vec<String>) {
+        if messages.is_empty() && self.current_net_warning().is_some() {
+            return;
+        }
+        self.net_warning = messages.first().map(|first| {
+            let more = match messages.len() - 1 {
+                0 => String::new(),
+                1 => " (1 more net)".to_owned(),
+                count => format!(" ({count} more nets)"),
+            };
+            (self.session.revision(), format!("{first}{more}"))
+        });
+    }
+
+    /// Note the `net_names_lost` messages of an `execute` reply; see [`Self::note_net_names_lost`].
+    /// Live MCP and Assistant edits pass their reply here too, so they warn as editor edits do;
+    /// a reply without the field, or a failure, counts as an empty list.
+    fn note_reply_net_names_lost(&mut self, reply: &Value) {
+        let messages = reply["net_names_lost"]
+            .as_array()
+            .map(|lost| lost.iter().filter_map(|entry| entry["message"].as_str().map(str::to_owned)).collect())
+            .unwrap_or_default();
+        self.note_net_names_lost(messages);
+    }
+
+    /// The net-name warning for the current revision, if the latest edit left one.
+    fn current_net_warning(&self) -> Option<&str> {
+        self.net_warning.as_ref().filter(|(revision, _)| *revision == self.session.revision()).map(|(_, text)| text.as_str())
     }
 
     /// Add the values the window's own controls give a project command in an object of
@@ -2037,6 +2080,7 @@ impl PcbApp {
         #[cfg(target_arch = "wasm32")]
         let location: Option<String> = None;
         let message = self.message.clone();
+        let net_warning = self.current_net_warning().map(str::to_owned);
         let cancelable = if matches!(self.dialog, Dialog::None) && !self.home && self.views.active.workspace == Workspace::Board {
             self.cancelable_pour()
         } else {
@@ -2154,6 +2198,11 @@ impl PcbApp {
                         add_reference = pcbcraft_chrome::controls::small_button(ui, "Add as reference").clicked();
                     }
                     ui.label(shell::error(message.as_str()));
+                } else if let Some(warning) = net_warning.as_deref() {
+                    pcbcraft_chrome::controls::warning(ui, "status:net_names_lost", warning);
+                    if let Some(notice) = &self.file_notice {
+                        ui.label(dim(notice.as_str()));
+                    }
                 } else if self.views.active.board.clipboard.active() {
                     ui.label(dim("Paste · Click to place · R rotate · Esc cancel"));
                 } else if self.views.active.workspace == Workspace::Board && self.views.active.board.placement.is_some() {
@@ -3808,6 +3857,7 @@ impl PcbApp {
     }
 
     /// Dispatch an authenticated live request, deferring expensive snapshot work before execution.
+    /// An edit that leaves a named net unlabelled shows its `net_names_lost` status warning.
     #[cfg(not(target_arch = "wasm32"))]
     fn run_live_request(&mut self, ctx: &egui::Context, mut request: live_control::Request) {
         if self.defer_design_check(ctx, request.body()) {
@@ -3836,6 +3886,7 @@ impl PcbApp {
             let title = request.body()["params"]["command"].as_str().and_then(command).map_or("Edit", |command| command.title);
             self.message = None;
             self.file_notice = Some(format!("{title} through MCP"));
+            self.note_reply_net_names_lost(result.as_ref().unwrap_or(&Value::Null));
             request.warn(self.session.model_notices());
         }
         self.answer_or_hold(request, result, false);

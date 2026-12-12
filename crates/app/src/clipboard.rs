@@ -229,6 +229,7 @@ impl PcbApp {
                 if let Some(text) = result["clipboard"].as_str() {
                     ctx.copy_text(text.into());
                 }
+                self.note_reply_net_names_lost(&result);
                 self.views.sync(&self.session);
                 self.message = None;
                 self.repaint_editors(ctx);
@@ -283,6 +284,7 @@ impl PcbApp {
                     if let Some(text) = result["clipboard"].as_str() {
                         ctx.copy_text(text.into());
                     }
+                    self.note_reply_net_names_lost(&result);
                     self.views.sync(&self.session);
                     self.message = None;
                 }
