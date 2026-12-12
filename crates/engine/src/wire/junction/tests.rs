@@ -545,3 +545,218 @@ fn contact_label_on_branch_separates_and_bus_label_at_junction_makes_no_contact(
     assert_ne!(branch_net, trunk_net);
     assert_eq!(conn.net_index_for_endpoint(WireEndpoint::NetLabel(tap)), Some(branch_net));
 }
+
+/// Rewrite the saved resistor symbol in `documents` into a valid `pcbcraft-symbol/7` definition
+/// whose pins `"1"` and `"2"` share a declared contact at `[-6.35 mm, 0]` while pin `"3"` sits
+/// separately at `[+6.35 mm, 0]`.
+fn with_shared_contact_symbol(project: Arc<Project>) -> Arc<Project> {
+    let mut saved = persistence::encode_documents(project).unwrap();
+    let (_, bytes) = saved.iter_mut().find(|(path, _)| path.starts_with("library/symbols/")).unwrap();
+    let mut symbol: Value = serde_json::from_slice(bytes).unwrap();
+    symbol["format"] = json!(crate::library::SYMBOL_FORMAT_V7);
+    symbol["terminals"].as_array_mut().unwrap().push(json!({"id":"3","electrical_type":"passive"}));
+    let pins = symbol["units"][0]["pins"].as_array_mut().unwrap();
+    let shared_at = pins[0]["at_nm"].clone();
+    let other_at = pins[1]["at_nm"].clone();
+    pins[1]["at_nm"] = shared_at;
+    pins.push(json!({"terminal":"3","at_nm":other_at}));
+    *bytes = serde_json::to_vec(&symbol).unwrap();
+    persistence::decode_documents(&saved).unwrap()
+}
+
+/// Assert that a preview `Side` carries the exact terminals, junctions and interfaces of one net
+/// in the committed connectivity graph.
+fn assert_side_matches_committed_net(project: &Project, side: &Side, net_index: usize) {
+    let conn = project.connectivity();
+    assert_eq!(side.terminals, conn.nets[net_index]);
+    let mut junctions = Vec::new();
+    let mut interfaces = Vec::new();
+    for end in conn.endpoints(net_index) {
+        match end {
+            WireEndpoint::Terminal(_) => {}
+            WireEndpoint::Junction(id) => junctions.push(id),
+            other => interfaces.push(other),
+        }
+    }
+    junctions.sort_unstable();
+    interfaces.sort_unstable();
+    assert_eq!(side.junctions, junctions);
+    assert_eq!(side.interfaces, interfaces);
+}
+
+/// A version-7 symbol with two pins at one declared shared contact bridges wires attached to
+/// those pins in the committed connectivity builder, so detaching one branch at the junction
+/// leaves it connected. The preview must include symbol-declared shared contacts and match the
+/// committed connectivity both when the shared contact bridges the detach and when only one pin
+/// of the shared contact is wired.
+#[test]
+fn shared_symbol_contacts_keep_the_branch_connected_and_match_committed_connectivity() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"SharedContact"})).unwrap();
+    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(15,10).x_nm,"y_nm":p(15,10).y_nm}));
+    let loaded = with_shared_contact_symbol(s.snapshot().unwrap());
+    s.open_snapshot(loaded);
+
+    let pins = s.project().unwrap().symbols()[0].terminals();
+    let pin = |number: &str| *pins.iter().find(|t| t.number() == number).unwrap();
+    let (pin1, pin2, pin3) = (pin("1"), pin("2"), pin("3"));
+    assert_eq!(s.project().unwrap().terminal_position(pin1), s.project().unwrap().terminal_position(pin2));
+    assert_ne!(s.project().unwrap().terminal_position(pin1), s.project().unwrap().terminal_position(pin3));
+
+    // Build a T-junction at (4, 0) with two branches to the symbol's shared contact: J–pin1 and J–pin2.
+    run(&mut s, DRAW_WIRE, json!({"from":p(0,0),"to":p(8,0),"bends":[]}));
+    let trunk = s.project().unwrap().wires()[0].id();
+    run(
+        &mut s,
+        DRAW_WIRE,
+        json!({"from":{"wire":trunk,"at":p(4,0)},"to":WireEndpoint::Terminal(pin1).inspect(),"bends":[p(4,10)],"auto_heal":false}),
+    );
+    let junction = s.project().unwrap().junctions().find(|(id, _)| s.project().unwrap().junction_degree(*id) == 3).unwrap().0;
+    run(
+        &mut s,
+        DRAW_WIRE,
+        json!({
+            "from":{"junction":format!("junction-{junction}")},
+            "to":WireEndpoint::Terminal(pin2).inspect(),
+            "bends":[p(4,-4),p(10,-4)],
+            "auto_heal":false,
+        }),
+    );
+
+    // Confirm this schematic round-trips cleanly through persistence as a valid loaded project.
+    let reloaded = persistence::decode_documents(&persistence::encode_documents(s.snapshot().unwrap()).unwrap()).unwrap();
+    s.open_snapshot(reloaded);
+
+    let project = s.project().unwrap();
+    let nets_before = project.connectivity().nets.len();
+    let wire_a = project
+        .wires()
+        .iter()
+        .find(|w| w.endpoints.contains(&WireEndpoint::Junction(junction)) && w.endpoints.contains(&WireEndpoint::Terminal(pin1)))
+        .unwrap()
+        .id();
+    let wire_b = project
+        .wires()
+        .iter()
+        .find(|w| w.endpoints.contains(&WireEndpoint::Junction(junction)) && w.endpoints.contains(&WireEndpoint::Terminal(pin2)))
+        .unwrap()
+        .id();
+
+    let params = json!({"junction":format!("junction-{junction}"),"wire":wire_a,"expected_revision":s.revision()});
+    let preview = s.inspect_junction(&params).unwrap().detach.unwrap();
+    assert!(preview.still_connected, "shared symbol contact keeps J–pin1 connected via pin2–J");
+    assert_eq!(preview.stays, preview.separates);
+    assert!(preview.stays.wires.contains(&wire_a));
+    assert!(preview.stays.wires.contains(&wire_b));
+    assert_eq!(preview.stays.terminals, vec![pin1, pin2]);
+
+    s.apply(DETACH_JUNCTION_BRANCH, &params).unwrap();
+    let after = s.project().unwrap();
+    let conn = after.connectivity();
+    assert_eq!(conn.nets.len(), nets_before);
+    let stay_net = conn.net_index_for_endpoint(WireEndpoint::Junction(junction)).unwrap();
+    let sep_net = conn.net_index_for_endpoint(WireEndpoint::Junction(preview.new_end)).unwrap();
+    assert_eq!(stay_net, sep_net);
+    assert_side_matches_committed_net(after, &preview.stays, stay_net);
+    assert_side_matches_committed_net(after, &preview.separates, sep_net);
+    assert_eq!(after.side_from(WireEndpoint::Junction(junction)), preview.stays);
+    assert_eq!(after.side_from(WireEndpoint::Junction(preview.new_end)), preview.separates);
+
+    // When only one pin of the shared contact is wired (and the other branch goes to pin 3),
+    // detaching J–pin1 separates both shared-contact pins (pin1 and unwired pin2) from pin3.
+    let mut s2 = Session::default();
+    s2.apply("project.new", &json!({"name":"SharedContactOneWired"})).unwrap();
+    run(&mut s2, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(15,10).x_nm,"y_nm":p(15,10).y_nm}));
+    let loaded2 = with_shared_contact_symbol(s2.snapshot().unwrap());
+    s2.open_snapshot(loaded2);
+    let pins2 = s2.project().unwrap().symbols()[0].terminals();
+    let p2 = |number: &str| *pins2.iter().find(|t| t.number() == number).unwrap();
+    let (s2_pin1, s2_pin2, s2_pin3) = (p2("1"), p2("2"), p2("3"));
+
+    run(&mut s2, DRAW_WIRE, json!({"from":p(15,0),"to":WireEndpoint::Terminal(s2_pin1).inspect(),"bends":[p(10,0)],"auto_heal":false}));
+    let j2 = s2.project().unwrap().junctions().find(|(_, at)| *at == p(15, 0)).unwrap().0;
+    run(
+        &mut s2,
+        DRAW_WIRE,
+        json!({"from":{"junction":format!("junction-{j2}")},"to":WireEndpoint::Terminal(s2_pin3).inspect(),"bends":[p(20,0)],"auto_heal":false}),
+    );
+    let project2 = s2.project().unwrap();
+    let nets2 = project2.connectivity().nets.len();
+    let w1 = project2.wires().iter().find(|w| w.endpoints.contains(&WireEndpoint::Terminal(s2_pin1))).unwrap().id();
+    let params2 = json!({"junction":format!("junction-{j2}"),"wire":w1,"expected_revision":s2.revision()});
+    let preview2 = s2.inspect_junction(&params2).unwrap().detach.unwrap();
+    assert!(!preview2.still_connected);
+    assert_eq!(preview2.separates.terminals, vec![s2_pin1, s2_pin2]);
+    assert_eq!(preview2.stays.terminals, vec![s2_pin3]);
+
+    s2.apply(DETACH_JUNCTION_BRANCH, &params2).unwrap();
+    let after2 = s2.project().unwrap();
+    let conn2 = after2.connectivity();
+    assert_eq!(conn2.nets.len(), nets2 + 1);
+    let stay_net2 = conn2.net_index_for_endpoint(WireEndpoint::Junction(j2)).unwrap();
+    let sep_net2 = conn2.net_index_for_endpoint(WireEndpoint::Junction(preview2.new_end)).unwrap();
+    assert_ne!(stay_net2, sep_net2);
+    assert_side_matches_committed_net(after2, &preview2.stays, stay_net2);
+    assert_side_matches_committed_net(after2, &preview2.separates, sep_net2);
+}
+
+/// Symbol-declared shared contacts are scoped to each symbol placement: unrelated pins on two
+/// different symbols sitting at the exact same sheet coordinate stay separate in both the preview
+/// and committed connectivity.
+#[test]
+fn unrelated_coincident_symbol_pins_stay_separate_in_preview_and_committed_result() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"CoincidentSymbols"})).unwrap();
+    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(15,10).x_nm,"y_nm":p(15,10).y_nm}));
+    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(5,10).x_nm,"y_nm":p(5,10).y_nm}));
+    let loaded = with_shared_contact_symbol(s.snapshot().unwrap());
+    s.open_snapshot(loaded);
+
+    let project = s.project().unwrap();
+    let r1 = &project.symbols()[0];
+    let r2 = &project.symbols()[1];
+    let r1_pin1 = r1.terminals().into_iter().find(|t| t.number() == "1").unwrap();
+    let r1_pin2 = r1.terminals().into_iter().find(|t| t.number() == "2").unwrap();
+    let r2_pin3 = r2.terminals().into_iter().find(|t| t.number() == "3").unwrap();
+    // R1's shared contact (pins 1 & 2) and R2's pin 3 occupy the exact same sheet point (10, 10),
+    // but belong to different symbols and have no contact marker or wire between them.
+    assert_eq!(project.terminal_position(r1_pin1), Some(p(10, 10)));
+    assert_eq!(project.terminal_position(r1_pin2), Some(p(10, 10)));
+    assert_eq!(project.terminal_position(r2_pin3), Some(p(10, 10)));
+
+    run(
+        &mut s,
+        DRAW_WIRE,
+        json!({"from":p(10,0),"to":WireEndpoint::Terminal(r1_pin1).inspect(),"bends":[p(14,0),p(14,10)],"auto_heal":false}),
+    );
+    let junction = s.project().unwrap().junctions().find(|(_, at)| *at == p(10, 0)).unwrap().0;
+    run(
+        &mut s,
+        DRAW_WIRE,
+        json!({
+            "from":{"junction":format!("junction-{junction}")},
+            "to":WireEndpoint::Terminal(r2_pin3).inspect(),
+            "bends":[p(6,0),p(6,10)],
+            "auto_heal":false,
+        }),
+    );
+
+    let project = s.project().unwrap();
+    let nets_before = project.connectivity().nets.len();
+    let wire_r1 = project.wires().iter().find(|w| w.endpoints.contains(&WireEndpoint::Terminal(r1_pin1))).unwrap().id();
+    let params = json!({"junction":format!("junction-{junction}"),"wire":wire_r1,"expected_revision":s.revision()});
+    let preview = s.inspect_junction(&params).unwrap().detach.unwrap();
+    assert!(!preview.still_connected, "coincident pins on different symbols must not bridge the detach");
+    assert_eq!(preview.separates.terminals, vec![r1_pin1, r1_pin2]);
+    assert_eq!(preview.stays.terminals, vec![r2_pin3]);
+
+    s.apply(DETACH_JUNCTION_BRANCH, &params).unwrap();
+    let after = s.project().unwrap();
+    let conn = after.connectivity();
+    assert_eq!(conn.nets.len(), nets_before + 1);
+    let stay_net = conn.net_index_for_endpoint(WireEndpoint::Junction(junction)).unwrap();
+    let sep_net = conn.net_index_for_endpoint(WireEndpoint::Junction(preview.new_end)).unwrap();
+    assert_ne!(stay_net, sep_net);
+    assert_side_matches_committed_net(after, &preview.stays, stay_net);
+    assert_side_matches_committed_net(after, &preview.separates, sep_net);
+}

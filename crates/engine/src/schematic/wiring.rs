@@ -194,6 +194,23 @@ impl Wire {
     }
 }
 
+/// Shared-contact edges declared inside version-7+ symbols, where several pin appearances occupy
+/// one local point in a unit. Unrelated coincident endpoints on different symbols are never linked.
+pub(crate) fn symbol_contact_links(symbols: &[SymbolPlacement]) -> Vec<[WireEndpoint; 2]> {
+    let mut links = Vec::new();
+    for symbol in symbols.iter().filter(|symbol| symbol.definition.format_version >= 7) {
+        let mut by_point = BTreeMap::new();
+        for (pin, def) in symbol.terminals().into_iter().zip(symbol.unit_definition().pins()) {
+            let end = WireEndpoint::Terminal(pin);
+            let key = (def.offset.x_nm, def.offset.y_nm);
+            if let Some(first) = by_point.insert(key, end) {
+                links.push([first, end]);
+            }
+        }
+    }
+    links
+}
+
 /// Incremental state for populating [`Connectivity::overview_interfaces`] within a frame budget.
 #[derive(Default)]
 pub(crate) struct OverviewIndexBuilder {
@@ -271,16 +288,9 @@ impl Connectivity {
         }
         // A version-7 symbol declares a shared contact when several pin appearances occupy
         // one local point in its unit. The contact joins them even without a wire.
-        for symbol in symbols.iter().filter(|symbol| symbol.definition.format_version >= 7) {
-            let mut by_point = BTreeMap::new();
-            for (pin, def) in symbol.terminals().into_iter().zip(symbol.unit_definition().pins()) {
-                let end = WireEndpoint::Terminal(pin);
-                let key = (def.offset.x_nm, def.offset.y_nm);
-                if let Some(first) = by_point.insert(key, end) {
-                    adjacency.entry(first).or_default().push(end);
-                    adjacency.entry(end).or_default().push(first);
-                }
-            }
+        for [first, end] in symbol_contact_links(symbols) {
+            adjacency.entry(first).or_default().push(end);
+            adjacency.entry(end).or_default().push(first);
         }
         // Repeated appearances of the same logical terminal are electrical aliases, including
         // shared supply pins. Unit IDs and coordinates never establish separate physical pins.

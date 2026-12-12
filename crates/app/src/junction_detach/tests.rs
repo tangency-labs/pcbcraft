@@ -509,3 +509,64 @@ fn a_contact_net_label_at_the_junction_warns_the_branch_stays_connected() {
     assert!(edit(&h).preview.as_ref().unwrap().still_connected);
     h.get_by_label("This branch still reaches the junction through another route.");
 }
+
+/// A format-7 symbol whose pins share a declared contact keeps a detached branch connected to
+/// the junction through its sibling pin, so the dialog warns instead of showing separation.
+#[test]
+fn a_shared_symbol_contact_warns_the_branch_stays_connected() {
+    let mut app = PcbApp::default();
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    app.session.apply("project.new", &json!({"name":"SharedContactDialog"})).unwrap();
+    let revision = app.session.revision();
+    app.session
+        .apply(
+            pcbcraft_engine::PLACE_SYMBOL,
+            &json!({"definition":"resistor","x_nm":grid(6, 6).x_nm,"y_nm":grid(6, 6).y_nm,"expected_revision":revision}),
+        )
+        .unwrap();
+    let mut saved = pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap();
+    let (_, bytes) = saved.iter_mut().find(|(path, _)| path.starts_with("library/symbols/")).unwrap();
+    let mut symbol: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    symbol["format"] = json!(pcbcraft_engine::library::SYMBOL_FORMAT_V7);
+    let pins = symbol["units"][0]["pins"].as_array_mut().unwrap();
+    let shared_at = pins[0]["at_nm"].clone();
+    pins[1]["at_nm"] = shared_at;
+    *bytes = serde_json::to_vec(&symbol).unwrap();
+    let loaded = pcbcraft_engine::persistence::decode_documents(&saved).unwrap();
+    app.session.open_snapshot(loaded);
+
+    let pins = app.session.project().unwrap().symbols()[0].terminals();
+    let pin1 = *pins.iter().find(|t| t.number() == "1").unwrap();
+    let pin2 = *pins.iter().find(|t| t.number() == "2").unwrap();
+    draw(&mut app, json!({"from":grid(-4, 0),"to":grid(6, 0),"bends":[]}));
+    let trunk = app.session.project().unwrap().wires()[0].id();
+    draw(&mut app, json!({"from":{"wire":trunk,"at":grid(1, 0)},"to":WireEndpoint::Terminal(pin1).inspect(),"bends":[],"auto_heal":false}));
+    let junction = app.session.project().unwrap().junctions().find(|(_, at)| *at == grid(1, 0)).unwrap().0;
+    draw(
+        &mut app,
+        json!({
+            "from":{"junction":format!("junction-{junction}")},
+            "to":WireEndpoint::Terminal(pin2).inspect(),
+            "bends":[grid(1, -4), grid(10, -4), grid(10, 6)],
+            "auto_heal":false,
+        }),
+    );
+
+    let mut h = harness_on(app);
+    let branch_wire = {
+        let project = h.state().session.project().unwrap();
+        project.wires().iter().find(|w| w.endpoints().contains(&WireEndpoint::Terminal(pin1))).unwrap().id()
+    };
+    let leg = {
+        let state = h.state();
+        crate::schematic_canvas::LegTarget::at_junction(state.session.project().unwrap(), &branch_wire, junction, state.session.revision()).unwrap()
+    };
+    h.state_mut().begin_detach_branch(&leg);
+    h.run();
+
+    assert_eq!(chosen(&h), branch_wire);
+    assert!(edit(&h).preview.as_ref().unwrap().still_connected);
+    h.get_by_label("This branch still reaches the junction through another route.");
+}

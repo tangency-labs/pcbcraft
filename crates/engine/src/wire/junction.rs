@@ -14,7 +14,10 @@ use serde_json::{Value, json};
 
 use crate::{
     CommandError, INSPECT_JUNCTION, MAX_OBJECT_ID, Project, Session,
-    schematic::{Point, Terminal, WireEndpoint, wiring::parse_id},
+    schematic::{
+        Point, Terminal, WireEndpoint,
+        wiring::{parse_id, symbol_contact_links},
+    },
 };
 
 /// The fewest wire ends that make a junction from which a branch can be detached. With two, a
@@ -258,8 +261,9 @@ impl Project {
     }
 
     /// Adjacency on this sheet for detach preview: wire edges plus the committed builder's
-    /// authored point-contact edges (contact-style net labels and power terminals), while keeping
-    /// ordinary coincident endpoints and crossings without a contact marker separate.
+    /// authored point-contact edges (contact-style net labels and power terminals) and
+    /// symbol-declared shared contacts, while keeping ordinary coincident endpoints and crossings
+    /// without a contact marker separate.
     fn sheet_adjacency(&self) -> BTreeMap<WireEndpoint, Vec<(Option<u64>, WireEndpoint)>> {
         let mut adjacent: BTreeMap<WireEndpoint, Vec<(Option<u64>, WireEndpoint)>> = BTreeMap::new();
         for wire in self.wires.iter() {
@@ -267,15 +271,16 @@ impl Project {
             adjacent.entry(a).or_default().push((Some(wire.ordinal), b));
             adjacent.entry(b).or_default().push((Some(wire.ordinal), a));
         }
-        for [a, b] in self.authored_contact_links() {
+        for [a, b] in self.authored_contact_links().into_iter().chain(symbol_contact_links(&self.symbols)) {
             adjacent.entry(a).or_default().push((None, b));
             adjacent.entry(b).or_default().push((None, a));
         }
         adjacent
     }
 
-    /// What `start` reaches through wires and authored point contacts on this sheet. Pins, labels
-    /// and sheet pins are listed; labels may still join further by name.
+    /// What `start` reaches through wires, authored point contacts and symbol-declared shared
+    /// contacts on this sheet. Pins, labels and sheet pins are listed; labels may still join
+    /// further by name.
     fn side_from_graph(&self, adjacent: &BTreeMap<WireEndpoint, Vec<(Option<u64>, WireEndpoint)>>, start: WireEndpoint) -> Side {
         let mut seen = BTreeSet::from([start]);
         let mut wires = BTreeSet::new();
@@ -308,7 +313,8 @@ impl Project {
         side
     }
 
-    /// What `start` reaches through wires and authored point contacts on this sheet.
+    /// What `start` reaches through wires, authored point contacts and symbol-declared shared
+    /// contacts on this sheet.
     #[cfg(test)]
     fn side_from(&self, start: WireEndpoint) -> Side {
         let adjacent = self.sheet_adjacency();
