@@ -846,6 +846,44 @@ fn sheet_text_is_drawn_at_its_anchor_height_and_rotation() {
     assert!(!other.contains("Fit before power-up"));
 }
 
+/// Standalone drawings are drawn on their sheet's page with their own width, also below the
+/// minimum print stroke: a solid line as one path from end to end, a dashed rectangle as one
+/// round-capped path per dash.
+#[test]
+fn sheet_drawings_are_drawn_with_their_width_and_pattern() {
+    let (mut session, target) = fixture();
+    let id = target.id();
+    let point = |x: i64, y: i64| json!({"x_nm":x * GRID_NM,"y_nm":y * GRID_NM});
+    let line = json!({"kind":"line","points":[point(80, 40), point(90, 40)]});
+    apply(&mut session, crate::sheet_graphics::ADD, json!({"sheet":id,"shape":line,"stroke_width_nm":300_000}));
+    let rectangle = json!({"kind":"rectangle","start":point(20, 30),"end":point(60, 50)});
+    apply(&mut session, crate::sheet_graphics::ADD, json!({"sheet":id,"shape":rectangle,"stroke_width_nm":500_000,"style":"dashed"}));
+    let thin = json!({"kind":"line","points":[point(80, 60), point(90, 60)]});
+    apply(&mut session, crate::sheet_graphics::ADD, json!({"sheet":id,"shape":thin,"stroke_width_nm":10_000}));
+    let project = prepare_opened(decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap()).unwrap();
+    let bytes = export(&project, target).unwrap();
+    let objects = objects(&bytes);
+    let page = |x: i64, y: i64| ((x * GRID_NM) as f64 * PT_PER_NM, (210_000_000 - y * GRID_NM) as f64 * PT_PER_NM);
+    let ((x1, y1), (x2, y2)) = (page(80, 40), page(90, 40));
+    let solid = format!("{:.5} w\n{x1:.5} {y1:.5} m\n{x2:.5} {y2:.5} l\nS\n", 300_000. * PT_PER_NM);
+    assert!(objects[3].contains(&solid), "the solid line is one stroke");
+    let ((x1, y1), (x2, y2)) = (page(80, 60), page(90, 60));
+    let thin = format!("{:.5} w\n{x1:.5} {y1:.5} m\n{x2:.5} {y2:.5} l\nS\n", 10_000. * PT_PER_NM);
+    assert!(objects[3].contains(&thin), "a thin drawing keeps its saved width");
+    let dashes = project.for_sheet(target).unwrap().graphics()[1].strokes().len();
+    assert!(dashes > 10);
+    assert_eq!(objects[3].matches(&format!("{:.5} w\n", 500_000. * PT_PER_NM)).count(), dashes, "one path per dash");
+    let first = session.project().unwrap().sheets().next().unwrap().target;
+    let other = export(&project, first).unwrap();
+    assert!(!self::objects(&other)[3].contains(&solid), "drawings stay on their own sheet");
+    // Colour print draws them in the note/label ink, then switches to wire ink.
+    let colour = export_with_style(&project, target, PrintStyle::Color).unwrap();
+    let colour = self::objects(&colour)[3];
+    let ink = |[r, g, b]: [u8; 3]| format!("{:.5} {:.5} {:.5} RG\n", f64::from(r) / 255., f64::from(g) / 255., f64::from(b) / 255.);
+    let (label, drawing, wire) = (colour.find(&ink(LABEL_INK)).unwrap(), colour.find(&solid).unwrap(), colour.find(&ink(WIRE_INK)).unwrap());
+    assert!(label < drawing && drawing < wire, "drawings in label ink before the wires: {colour}");
+}
+
 /// Each line of a multi-line note is its own text run where the canvas draws it: one line
 /// pitch apart, below the first line upright and to its right at a quarter turn (#897).
 #[test]

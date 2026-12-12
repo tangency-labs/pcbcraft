@@ -1319,7 +1319,8 @@ fn a_preview_edge_quarter_turn_repick_repairs_ordered_gap() {
     let observer: Arc<Observe> = Arc::default();
     s.observe_edits(Some(observer.clone()));
     let moved = &original[1];
-    let native = json!({"footprint":format!("footprint-{}",moved.id),"x_nm":moved.x_nm,"y_nm":moved.y_nm,"rotation":90});
+    // A flip turns no edge-to-edge partner, so the quarter turn takes the gap out of parallel.
+    let native = json!({"footprint":format!("footprint-{}",moved.id),"x_nm":moved.x_nm,"y_nm":moved.y_nm,"rotation":90,"side":"back"});
     let loss = reviewed(&mut s, crate::SET_FOOTPRINT_TRANSFORM, native.clone());
     let lost = s.checked_generic_candidate().unwrap().clone();
     let history = loss["disclosure"]["losses"][0]["last_resolved"].clone();
@@ -1364,7 +1365,7 @@ fn a_preview_edge_quarter_turn_repick_repairs_ordered_gap() {
     assert_eq!(remap["after"], json!(measured.witnesses()[1]));
     assert_eq!(lost.board.footprints(), candidate.board.footprints());
     let mut expected_poses = original;
-    expected_poses[1].rotation = 90;
+    (expected_poses[1].rotation, expected_poses[1].bottom) = (90, true);
     assert_eq!(candidate.board.footprints(), expected_poses.as_slice());
     let expected_disclosed: Vec<_> =
         expected_poses[..2].iter().map(|f| json!({"fp":f.id,"x_nm":f.x_nm,"y_nm":f.y_nm,"rotation":f.rotation,"bottom":f.bottom})).collect();
@@ -1507,10 +1508,10 @@ fn a_drc_relation_advisory_matches_sync_resumable_and_captured_history() {
     let live = add(&mut s, "aligned", origin(), first);
     let suppressed = add(&mut s, "horizontal", origin(), second.clone());
     run(&mut s, EDIT, json!({"id":suppressed,"edit":{"suppressed":true}})).unwrap();
-    // Turning one edge out of parallel loses the gap.
+    // Flipping one edge out of parallel loses the gap (a flip turns no partner).
     let lost = add(&mut s, "gap", parallel, edge);
     let f = &s.project().unwrap().board.footprints()[2];
-    let transform = json!({"footprint":format!("footprint-{}",f.id),"x_nm":f.x_nm,"y_nm":f.y_nm,"rotation":37});
+    let transform = json!({"footprint":format!("footprint-{}",f.id),"x_nm":f.x_nm,"y_nm":f.y_nm,"rotation":37,"side":"back"});
     let review = reviewed(&mut s, crate::SET_FOOTPRINT_TRANSFORM, transform);
     let witness = &review["disclosure"]["losses"][0]["last_resolved"];
     run(&mut s, APPLY, decision(&review)).unwrap();
@@ -1888,6 +1889,7 @@ fn a_eco_compat_exact_base_command_contracts() {
     assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(4)));
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
+        without_graphics(&mut now);
         if name.as_str() == crate::ADD_TRACKS {
             let params = now["params"].as_object_mut().unwrap();
             assert!(params["properties"].as_object_mut().unwrap().remove("segment_widths_nm").is_some());
@@ -2047,6 +2049,24 @@ fn a_eco_compat_exact_base_command_contracts() {
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");
+    }
+}
+
+/// Drop the optional `graphics` list (#46) from every schematic selection schema in a contract,
+/// so selecting drawings shows as no drift while any other selection change still does.
+fn without_graphics(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(selection) = map.get_mut("items").and_then(|items| items.get_mut("properties")).and_then(Value::as_object_mut)
+                && selection.contains_key("symbols")
+                && selection.contains_key("wires")
+            {
+                selection.remove("graphics");
+            }
+            map.values_mut().for_each(without_graphics);
+        }
+        Value::Array(values) => values.iter_mut().for_each(without_graphics),
+        _ => {}
     }
 }
 

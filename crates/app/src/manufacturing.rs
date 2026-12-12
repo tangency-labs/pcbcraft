@@ -7,13 +7,38 @@ use crate::{Dialog, PcbApp, ViewId, canvas_camera::Camera, editor_windows};
 pub(super) use check::Checks;
 pub(super) use files::Files;
 use pcbcraft_chrome::workspace::{self, Placement, RibbonTool, ToolIcon};
-use pcbcraft_engine::board::fabrication::review::{LayerRole, Package, connectivity::Report};
+use pcbcraft_engine::board::fabrication::review::{
+    LayerRole, Mark, Package,
+    connectivity::{PadRef, Report},
+};
+use pcbcraft_engine::schematic::Point;
 use std::sync::Arc;
 
 #[derive(Debug)]
 struct Opened {
     name: String,
     package: Package,
+    /// Where each pad named by a copper plot is, so finding rows don't search the plots.
+    pads: PadLocations,
+}
+
+/// The centre of each named pad's first mark, with the index of its copper layer.
+type PadLocations = std::collections::BTreeMap<PadRef, (Point, usize)>;
+
+impl Opened {
+    /// Index the pads of a validated package. Copper layers are read in order and the first
+    /// plot that marks a pad wins.
+    fn new(name: String, package: Package) -> Self {
+        let mut pads = PadLocations::new();
+        for (index, layer) in package.layers.iter().enumerate().filter(|(_, layer)| layer.copper.is_some()) {
+            for pad in &layer.pads {
+                let Some([a, b]) = layer.marks.get(pad.marks.start).map(Mark::bounds) else { continue };
+                let center = Point { x_nm: a.x_nm.midpoint(b.x_nm), y_nm: a.y_nm.midpoint(b.y_nm) };
+                pads.entry(PadRef { reference: pad.reference.clone(), pad: pad.pin.clone() }).or_insert((center, index));
+            }
+        }
+        Self { name, package, pads }
+    }
 }
 
 /// The last connectivity check of the package shown in a review, and the session revision it
@@ -31,7 +56,7 @@ pub(super) struct State {
     failure: Option<String>,
     visible: Vec<bool>,
     camera: Camera,
-    highlighted: Option<pcbcraft_engine::schematic::Point>,
+    highlighted: Option<Point>,
     tab: usize,
     connectivity: Option<Checked>,
 }
