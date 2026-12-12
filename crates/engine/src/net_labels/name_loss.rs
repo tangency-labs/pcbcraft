@@ -11,9 +11,10 @@ use uuid::Uuid;
 
 use crate::Project;
 
-/// Commands that can remove or disconnect the last name of a net: deleting or moving a text or
-/// hierarchical label, deleting a power symbol or a selection, and Cut.
-pub(crate) fn may_remove_names(id: &str) -> bool {
+/// Whether a command can remove or disconnect the last name of a net: deleting or moving a text
+/// or hierarchical label, deleting a power symbol or a selection, Cut, and moving a symbol or
+/// selection off its wires. A move that stays connected refuses to pull a label off a wire.
+pub(crate) fn may_remove_names(id: &str, params: &Value) -> bool {
     matches!(
         id,
         super::DELETE
@@ -23,7 +24,7 @@ pub(crate) fn may_remove_names(id: &str) -> bool {
             | crate::DELETE_ITEMS
             | crate::DELETE_SYMBOL
             | crate::clipboard::CUT
-    )
+    ) || (matches!(id, crate::MOVE_ITEMS | crate::MOVE_SYMBOL) && params["disconnect"] == true)
 }
 
 /// A named net that an edit left with connected terminals but no authored name.
@@ -42,10 +43,11 @@ pub struct NetNameLoss {
 }
 
 impl NetNameLoss {
-    /// One sentence for a status bar or a reply. It says when the persistent ID changed too.
+    /// One sentence for a status bar or a reply. It also says when both
+    /// persistent IDs are known and differ.
     pub fn message(&self) -> String {
         let id = match (self.id, self.new_id) {
-            (Some(before), after) if after != Some(before) => " with a new net ID",
+            (Some(before), Some(after)) if after != before => " with a new net ID",
             _ => "",
         };
         format!("Net {} no longer has a label or power symbol and is now {}{id}. Place a label to keep its name.", self.name, self.new_name)

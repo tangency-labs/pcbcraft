@@ -41,6 +41,15 @@ fn live_delete_of_the_last_label_warns_in_the_status_bar() {
     h.get_by_label("Delete Net Label through MCP");
     assert!(matches!(h.state().dialog, Dialog::None));
 
+    // Copy and an edit that changes nothing leave the project, and so the warning, as they are.
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    let ctx = h.ctx.clone();
+    h.state_mut().views.active.schematic.selection.symbols.insert(symbol);
+    h.state_mut().copy_schematic_clipboard(&ctx, false);
+    h.run();
+    assert!(h.state().message.is_none());
+    assert!(h.query_by_label_contains("Net VIN no longer has a label or power symbol").is_some());
+
     payload(tool(&mut h, connection, "execute", json!({"command":"edit.undo","inspect":false})));
     h.run();
     assert!(h.query_by_label_contains("no longer has a label").is_none());

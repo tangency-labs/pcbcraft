@@ -898,10 +898,14 @@ impl PcbApp {
     }
 
     /// Keep the warning for nets the latest edit left without any label or power symbol: the
-    /// first message, with a count of any others. An empty list clears the warning. It shows in
-    /// the status bar only while the current revision is the one the edit produced, so any later
-    /// edit, Undo or Redo hides it.
+    /// first message, with a count of any others. It shows in the status bar only while the
+    /// current revision is the one the edit produced, so any later edit, Undo or Redo hides it.
+    /// An empty list keeps the warning of the current revision, since Copy and an edit that
+    /// changed nothing report no loss either, and drops one of an earlier revision.
     fn note_net_names_lost(&mut self, messages: Vec<String>) {
+        if messages.is_empty() && self.current_net_warning().is_some() {
+            return;
+        }
         self.net_warning = messages.first().map(|first| {
             let more = match messages.len() - 1 {
                 0 => String::new(),
@@ -914,7 +918,7 @@ impl PcbApp {
 
     /// Note the `net_names_lost` messages of an `execute` reply; see [`Self::note_net_names_lost`].
     /// Live MCP and Assistant edits pass their reply here too, so they warn as editor edits do;
-    /// a reply without the field, or a failure, clears the warning.
+    /// a reply without the field, or a failure, counts as an empty list.
     fn note_reply_net_names_lost(&mut self, reply: &Value) {
         let messages = reply["net_names_lost"]
             .as_array()

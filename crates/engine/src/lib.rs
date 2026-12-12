@@ -7629,7 +7629,7 @@ impl Session {
             return Ok(self.revision);
         }
         let before = self.revision;
-        let named = net_labels::name_loss::may_remove_names(id).then(|| self.project.clone()).flatten();
+        let named = net_labels::name_loss::may_remove_names(id, params).then(|| self.project.clone()).flatten();
         let revision = self.apply_command(id, params)?;
         if revision != before
             && let (Some(old), Some(new)) = (&named, &self.project)

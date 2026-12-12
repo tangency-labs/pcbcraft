@@ -46,7 +46,7 @@ fn deleting_the_last_label_of_a_wired_net_reports_the_lost_name() {
     assert_ne!(lost[0]["new_net"], "VIN");
     let message = lost[0]["message"].as_str().unwrap();
     assert!(message.starts_with("Net VIN no longer has a label or power symbol"), "{message}");
-    let id_changed = !lost[0]["id"].is_null() && lost[0]["id"] != lost[0]["new_id"];
+    let id_changed = !lost[0]["id"].is_null() && !lost[0]["new_id"].is_null() && lost[0]["id"] != lost[0]["new_id"];
     assert_eq!(message.contains("new net ID"), id_changed, "{message}");
     assert!(s.take_net_names_lost().is_empty(), "the reply took the record");
 
@@ -80,6 +80,31 @@ fn edits_that_leave_no_unnamed_continuation_report_nothing() {
     let reply = execute(&mut s, MOVE_SYMBOL, json!({"symbol":a.inspect()["symbol"],"x_nm":0,"y_nm":8*G}));
     assert!(reply.get("net_names_lost").is_none());
     assert!(s.take_net_names_lost().is_empty());
+}
+
+/// The message names a new net ID only when the continuing net's ID is known.
+#[test]
+fn the_message_claims_a_new_id_only_when_it_is_known() {
+    let [before, other] = [uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2)];
+    for (id, new_id, changed) in
+        [(Some(before), Some(other), true), (Some(before), Some(before), false), (Some(before), None, false), (None, Some(other), false)]
+    {
+        let loss =
+            crate::net_labels::name_loss::NetNameLoss { name: "VIN".into(), names: vec!["VIN".into()], id, new_name: "Net-(R1-1)".into(), new_id };
+        assert_eq!(loss.message().contains("new net ID"), changed, "{id:?} {new_id:?}");
+    }
+}
+
+/// Moving the last label off its wire reports the lost name, through the selection move the
+/// editor uses.
+#[test]
+fn moving_the_last_label_off_its_wire_reports_the_lost_name() {
+    let (mut s, _, _, _, first, second) = wired_vin();
+    execute(&mut s, DELETE, json!({"id":first}));
+    let mut items = crate::selection::Selection::default();
+    items.net_labels.insert(second);
+    let reply = execute(&mut s, crate::MOVE_ITEMS, json!({"items":items,"dx_nm":0,"dy_nm":40 * G,"disconnect":true}));
+    assert_eq!(reply["net_names_lost"][0]["net"], "VIN", "{reply}");
 }
 
 /// Deleting the only power symbol of a wired net reports the rail's name, through the same
