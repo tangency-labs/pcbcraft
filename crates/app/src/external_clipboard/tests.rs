@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::{click, click_canvas_at, harness};
+use crate::tests::{click, click_canvas_at, harness, same_frame_click};
 use egui::{Event, Key, Modifiers};
 use egui_kittest::kittest::Queryable;
 use std::sync::Arc;
@@ -120,4 +120,28 @@ fn external_conversion_form_stays_in_its_initiating_host() {
     h.run();
     click(&mut h, "Cancel");
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// Press and release the primary button within one frame, as a quick native click arrives (the
+/// harness queue would split them over two frames), so egui hit-tests the layers as for a user.
+/// A dropdown reopened after a click elsewhere in its dialog draws above the dialog and takes the
+/// pick, as it does the first time it opens.
+#[test]
+fn a_dialog_dropdown_reopened_after_a_click_in_the_dialog_stays_on_top() {
+    let mut h = harness();
+    h.state_mut().run("project.new", &json!({}));
+    h.run();
+    h.event(Event::Paste("A\nB".into()));
+    h.run();
+    let scope = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Scope").rect().center();
+    same_frame_click(&mut h, scope);
+    let option = h.query_all_by_label("Global").last().unwrap().rect().center();
+    same_frame_click(&mut h, option);
+    assert!(matches!(&h.state().dialog, Dialog::ExternalPasteOptions(d) if d.global), "the first open selects Global");
+    let spacing = h.get_by_label("Spacing").rect().center();
+    same_frame_click(&mut h, spacing);
+    same_frame_click(&mut h, scope);
+    let option = h.query_all_by_label("Local").last().unwrap().rect().center();
+    same_frame_click(&mut h, option);
+    assert!(matches!(&h.state().dialog, Dialog::ExternalPasteOptions(d) if !d.global), "the reopened list selects Local and keeps the dialog open");
 }

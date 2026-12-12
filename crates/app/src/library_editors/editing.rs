@@ -27,14 +27,7 @@ impl Document {
     pub(super) fn set_origin(&mut self) {
         let item = self.session.snapshot();
         let Some(anchor) = self.selected.and_then(|id| item.objects.get(&id)).map(Primitive::anchor) else { return };
-        let offset = Point { x_nm: -anchor.x_nm, y_nm: -anchor.y_nm };
-        if let Err(error) = self.execute(
-            self.session.revision(),
-            Action::Transform {
-                objects: item.objects.keys().copied().collect(),
-                transform: Transform { pivot: Point { x_nm: 0, y_nm: 0 }, offset, quarter_turns: 0, mirror_x: false, mirror_y: false },
-            },
-        ) {
+        if let Err(error) = self.execute(self.session.revision(), Action::SetOrigin { at: anchor }) {
             self.error = Some(error);
         }
     }
@@ -179,16 +172,11 @@ impl PcbApp {
             }
             ui.horizontal(|ui| {
                 apply = pcbcraft_chrome::controls::button(ui, "Create").clicked();
-                cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", crate::dialog_target!("library_array", "cancel")).clicked();
             });
         });
         if apply {
-            let result = draft.action().and_then(|action| {
-                if self.bind_library_view(draft.view) != Some(draft.document) {
-                    return Err("The source definition pane is no longer open.".into());
-                }
-                self.library_editors.edit(draft.document, draft.revision, action)
-            });
+            let result = draft.action().and_then(|action| self.apply_library_pane_edit(draft.view, draft.document, draft.revision, action));
             if let Err(error) = result {
                 draft.error = Some(error);
                 self.dialog = Dialog::LibraryArray(draft);

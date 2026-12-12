@@ -1,24 +1,27 @@
 use super::{PcbApp, ViewId};
 use crate::preferences::Navigation;
 use egui::{Color32, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
-use pcbcraft_chrome::{Tokens, board, controls};
+use pcbcraft_chrome::{Tokens, board, canvas_navigation, controls};
 use pcbcraft_engine::{
-    board::fabrication::review::{Finding, LayerRole, Mark},
+    board::fabrication::review::{Finding, Layer, LayerRole, Mark},
     schematic::Point,
 };
 
 impl PcbApp {
     /// Render only inside this pane. The review never reads the editable board for geometry.
-    pub(crate) fn manufacturing_pane(&mut self, ui: &mut Ui, id: ViewId) {
+    /// The navigation bar keeps clear of `covered`, what the window floats over the pane.
+    pub(crate) fn manufacturing_pane(&mut self, ui: &mut Ui, id: ViewId, covered: &[Rect]) {
         let navigation = self.preferences.navigation;
+        let (name, blocked) = (self.canvas_name(id, "Fabrication canvas"), self.navigation_blocked());
         let Some(state) = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()) else { return };
         let tokens = Tokens::get();
+        let scheme = review_scheme();
         let reading = self.manufacturing_files.reading(id, &state.binding);
         let Some(opened) = state.opened.as_ref() else {
-            ui.painter().rect_filled(ui.max_rect(), 0, tokens.board_canvas);
+            ui.painter().rect_filled(ui.max_rect(), 0, scheme.background);
             let label = if reading { "Opening fabrication ZIP…" } else { state.failure.as_deref().unwrap_or("Open a PCBcraft fabrication ZIP") };
             ui.centered_and_justified(|ui| {
-                ui.add(egui::Label::new(RichText::new(label).color(tokens.board_ink)).wrap());
+                ui.add(egui::Label::new(RichText::new(label).color(scheme.text)).wrap());
             });
             return;
         };
@@ -41,6 +44,9 @@ impl PcbApp {
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(&opened.name).strong()).truncate()).on_hover_text(&opened.name);
                         ui.label(format!("PCBcraft {} · SHA-256 verified", opened.package.generator_version));
+                        if opened.package.selected_outputs {
+                            ui.label("Selected outputs");
+                        }
                         ui.label("Source revision unavailable");
                         if reading {
                             ui.label("Opening fabrication ZIP…");
@@ -51,7 +57,11 @@ impl PcbApp {
                         ui.separator();
                         ui.label(RichText::new("Preflight").strong());
                         if opened.package.findings.is_empty() {
-                            ui.label("Required files present. No open outline ends detected.");
+                            ui.label(if opened.package.selected_outputs {
+                                "Included files passed preflight."
+                            } else {
+                                "Required files present. No open outline ends detected."
+                            });
                         }
                         for finding in &opened.package.findings {
                             if let Finding::OpenOutline { endpoints, first } = finding {
@@ -68,7 +78,7 @@ impl PcbApp {
                         for (index, (layer, visible)) in opened.package.layers.iter().zip(&mut state.visible).enumerate() {
                             ui.push_id(index, |ui| {
                                 ui.horizontal(|ui| {
-                                    board::layer_swatch(ui, layer_color(layer.role, tokens));
+                                    board::layer_swatch(ui, layer_color(layer, &scheme));
                                     let label = if layer.role == LayerRole::InnerCopper { layer.name.as_str() } else { layer.role.label() };
                                     controls::checkbox(ui, visible, label).on_hover_text(&layer.name);
                                 });
@@ -96,12 +106,21 @@ impl PcbApp {
             state.camera.center_on(view_point(point));
             state.highlighted = Some(point);
         }
+        // The artwork has no selection to frame, so the bar steps the zoom and fits; Fit frames
+        // above it.
+        let bar = canvas_navigation::layout(pcbcraft_chrome::workspace::catalog::uncovered(canvas, covered), false);
         ui.scope_builder(egui::UiBuilder::new().id_salt("manufacturing_canvas").max_rect(canvas), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(canvas));
+            state.camera.set_uncovered(canvas, pcbcraft_chrome::workspace::catalog::uncovered(canvas, &[bar.rect]));
             let (_, response) = ui.allocate_exact_size(canvas.size(), Sense::click_and_drag());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::GenericContainer, ui.is_enabled(), "Fabrication canvas"));
             paint(ui, response, state, navigation);
+            if let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, id, &bar, &name, false, false) {
+                state.camera.navigate_bar(command);
+                ui.ctx().request_repaint();
+            }
         });
+        self.note_navigation_bar(bar.rect);
     }
 }
 
@@ -112,25 +131,25 @@ fn paint(ui: &Ui, response: egui::Response, state: &mut super::State, navigation
     let visible = &state.visible;
     let rect = response.rect;
     let painter = ui.painter_at(rect);
-    let tokens = Tokens::get();
-    painter.rect_filled(rect, 0, tokens.board_canvas);
+    let scheme = review_scheme();
+    painter.rect_filled(rect, 0, scheme.background);
     let bounds = opened.package.bounds.into_iter().flatten().map(view_point);
     camera.navigate_definition(&response, rect, bounds, ui.is_enabled(), navigation);
     let screen = |at| camera.screen(view_point(at), rect);
     let points_per_nm = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
     for drill in [false, true] {
         for (layer, _) in opened.package.layers.iter().zip(visible).filter(|(layer, shown)| **shown && layer.role.is_drill() == drill) {
-            let color = layer_color(layer.role, tokens);
+            let color = layer_color(layer, &scheme);
             for mark in &layer.marks {
                 let [a, b] = mark.bounds();
                 if Rect::from_two_pos(screen(a), screen(b)).intersects(rect) {
-                    paint_mark(&painter, mark, screen, points_per_nm, color, drill.then_some(tokens.board_canvas));
+                    paint_mark(&painter, mark, screen, points_per_nm, color, drill.then_some(scheme.background));
                 }
             }
         }
     }
     if let Some(point) = state.highlighted {
-        painter.circle_stroke(screen(point), 6.0, Stroke::new(2.0, tokens.board_highlight));
+        painter.circle_stroke(screen(point), 6.0, Stroke::new(2.0, scheme.selection));
     }
 }
 
@@ -163,30 +182,53 @@ fn paint_mark(p: &Painter, mark: &Mark, screen: impl Fn(Point) -> Pos2, scale: f
             p.rect_filled(Rect::from_center_size(screen(*center), vec2(*w as f32, *h as f32) * scale), 0, color);
         }
         Mark::Polygon(vertices) => {
-            p.add(Shape::convex_polygon(vertices.iter().copied().map(screen).collect(), color, Stroke::NONE));
+            // An unfeathered mesh, as the board canvas draws pours: regions arrive split into
+            // adjacent convex pieces, and feathered edges would show seams between them and
+            // spikes at the sharp corners of thin pieces.
+            let mut mesh = egui::Mesh::default();
+            for &vertex in vertices.iter() {
+                mesh.colored_vertex(screen(vertex), color);
+            }
+            for index in 2..mesh.vertices.len() as u32 {
+                mesh.add_triangle(0, index - 1, index);
+            }
+            p.add(Shape::mesh(mesh));
         }
     }
+}
+
+/// The fabrication review's colours: the PCB canvas scheme in use, so the review follows the
+/// interface theme or the chosen scheme like the board canvas does.
+fn review_scheme() -> std::rc::Rc<pcbcraft_chrome::canvas_scheme::CanvasScheme> {
+    pcbcraft_chrome::canvas_scheme::active()
 }
 
 fn view_point(point: Point) -> Point {
     Point { y_nm: -point.y_nm, ..point }
 }
 
-/// Keep the physical canvas colors legible in both chrome themes.
-fn layer_color(role: LayerRole, tokens: Tokens) -> Color32 {
-    match role {
-        LayerRole::TopCopper => tokens.board_front,
-        LayerRole::InnerCopper => tokens.board_inner,
-        LayerRole::BottomCopper => tokens.board_back,
-        LayerRole::TopMask => Color32::from_rgb(54, 158, 124),
-        LayerRole::BottomMask => Color32::from_rgb(61, 148, 179),
-        LayerRole::TopPaste => Color32::from_rgb(175, 183, 191),
-        LayerRole::BottomPaste => Color32::from_rgb(157, 139, 178),
-        LayerRole::TopSilkscreen => tokens.board_silkscreen,
-        LayerRole::BottomSilkscreen => Color32::from_rgb(215, 169, 115),
-        LayerRole::Profile => tokens.board_ink,
-        LayerRole::PlatedDrill => Color32::from_rgb(255, 197, 102),
-        LayerRole::NonPlatedDrill => Color32::from_rgb(133, 221, 255),
+/// Review layer colours from [`review_scheme`]: each layer takes the scheme's colour for that
+/// layer, assembly drawings its fabrication colours, plated drills its through-hole pad colour
+/// and non-plated drills its mechanical colour.
+fn layer_color(layer: &Layer, scheme: &pcbcraft_chrome::canvas_scheme::CanvasScheme) -> Color32 {
+    match layer.role {
+        LayerRole::TopCopper => scheme.copper_front,
+        // `L2` is the first inner layer; the number comes from the file, not the visible order.
+        LayerRole::InnerCopper => scheme.inner(usize::from(layer.copper.unwrap_or(2).saturating_sub(2))),
+        LayerRole::BottomCopper => scheme.copper_back,
+        LayerRole::TopMask => scheme.mask.front,
+        LayerRole::BottomMask => scheme.mask.back,
+        LayerRole::TopPaste => scheme.paste.front,
+        LayerRole::BottomPaste => scheme.paste.back,
+        LayerRole::TopAdhesive => scheme.adhesive.front,
+        LayerRole::BottomAdhesive => scheme.adhesive.back,
+        LayerRole::TopSilkscreen => scheme.silkscreen.front,
+        LayerRole::BottomSilkscreen => scheme.silkscreen.back,
+        LayerRole::TopAssembly => scheme.fabrication.front,
+        LayerRole::BottomAssembly => scheme.fabrication.back,
+        LayerRole::Profile => scheme.outline,
+        LayerRole::PlatedDrill => scheme.through_hole_pad,
+        LayerRole::NonPlatedDrill => scheme.mechanical,
     }
 }
 

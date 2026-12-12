@@ -17,7 +17,8 @@ fn project_directory() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 /// The file worker keeps requesting repaints, so step until its result is adopted rather than
-/// asking the harness to wait for idle while I/O may still be running.
+/// asking the harness to wait for idle while I/O may still be running. After adoption, paint
+/// two frames for dependent UI state without waiting for unrelated preview or MCP repaints.
 pub(super) fn finish_file(h: &mut Harness<'_, PcbApp>) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while h.state().files.busy() && Instant::now() < deadline {
@@ -25,7 +26,7 @@ pub(super) fn finish_file(h: &mut Harness<'_, PcbApp>) {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(!h.state().files.busy(), "file worker did not complete");
-    h.run();
+    h.run_steps(2);
 }
 
 /// Let bounded background previews finish without requiring every worker to fit in one idle run.
@@ -78,6 +79,37 @@ fn restore(storage: &dyn eframe::Storage) -> PcbApp {
     let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
     cc.storage = Some(storage);
     PcbApp::new(&cc)
+}
+
+/// Home opens both file formats directly, and only a successful picker open seeds the next
+/// Open Project directory. A different explicit path and the recent list have their own roles.
+#[test]
+fn open_project_picker_loads_each_format_and_remembers_its_own_directory() {
+    let (_folder, entry) = dual_led_copy();
+    let (_archive, archive_dir) = project_directory();
+    let archive = archive_dir.join("dual-led.pc");
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dual-led.pc"), &archive).unwrap();
+    for path in [&entry, &archive] {
+        let mut h = startup_harness();
+        h.state_mut().files.open_project_source = Some(path.clone());
+        click(&mut h, "Open Project");
+        finish_file(&mut h);
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert_eq!(h.state().session.project().unwrap().name, "Dual LED · transistor flasher");
+        let directory = pcbcraft_storage::plain_path_if_equivalent(path.parent().unwrap().canonicalize().unwrap());
+        assert_eq!(h.state().files.open_picker_directory.as_deref(), Some(directory.as_path()));
+        let mut storage = Storage::default();
+        eframe::App::save(h.state_mut(), &mut storage);
+        assert_eq!(restore(&storage).files.open_picker_directory.as_deref(), Some(directory.as_path()));
+
+        let older = if path == &entry { &archive } else { &entry };
+        let ctx = h.ctx.clone();
+        let revision = h.state().session.revision();
+        h.state_mut().files.open_path(older.clone(), revision, &ctx).unwrap();
+        finish_file(&mut h);
+        assert_ne!(h.state().files.project_directory(h.state().session()), Some(directory.as_path()));
+        assert_eq!(h.state().files.open_picker_directory.as_deref(), Some(directory.as_path()));
+    }
 }
 
 /// Successful save and reopen are remembered across app launches, and folder/project.json opens

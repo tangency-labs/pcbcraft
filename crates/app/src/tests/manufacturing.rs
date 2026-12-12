@@ -43,7 +43,9 @@ fn manufacturing_reviews_export_beside_pcb_and_preserves_project() {
     let revision = h.state().session.revision();
     let board = h.state().views.active.id();
     click_tab(&mut h, "Manufacture");
-    click(&mut h, "Generate fabrication outputs");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    assert!(h.state().fabrication_exports.captured.is_none());
+    click(&mut h, "Generate ZIP");
     let archive = &h.state().fabrication_exports.captured.as_ref().unwrap().1;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("build.zip");
@@ -68,6 +70,7 @@ fn manufacturing_reviews_export_beside_pcb_and_preserves_project() {
     }
     let state = inspect(h.state());
     assert_eq!(state["package"]["filename"], "build.zip", "{state:#}");
+    assert_eq!(state["package"]["selected_outputs"], true);
     assert!(
         state["package"]["layers"].as_array().unwrap().iter().any(|layer| {
             layer["role"] == "plated_drill"
@@ -77,8 +80,12 @@ fn manufacturing_reviews_export_beside_pcb_and_preserves_project() {
     );
     let layer = state["package"]["layers"].as_array().unwrap().iter().find(|layer| layer["role"] == "top_copper").unwrap();
     assert!(h.query_by_label("Top copper").is_some());
+    // The review draws with the PCB canvas scheme in use.
+    h.state_mut().run_window_command(&ctx, "app.set_preferences", &json!({"canvas_scheme": "light"})).unwrap();
+    h.run();
+    assert_ne!(pcbcraft_chrome::canvas_scheme::active().copper_front, pcbcraft_chrome::canvas_scheme::classic().copper_front);
     let has_copper = |h: &egui_kittest::Harness<'_, PcbApp>| {
-        let color = pcbcraft_chrome::Tokens::get().board_front;
+        let color = pcbcraft_chrome::canvas_scheme::active().copper_front;
         let canvas = h.get_by_label("Fabrication canvas").rect();
         h.output().shapes.iter().any(|shape| {
             shape.clip_rect.intersect(canvas).width() > canvas.width() / 2.0
@@ -90,6 +97,29 @@ fn manufacturing_reviews_export_beside_pcb_and_preserves_project() {
         })
     };
     assert!(has_copper(&h));
+    // Its navigation bar steps and fits this canvas only; the artwork has no selection to frame.
+    let zoom = |h: &egui_kittest::Harness<'_, PcbApp>| h.state().views.view(view).unwrap().manufacturing.as_ref().unwrap().zoom();
+    let fitted = zoom(&h);
+    let board_zoom = h.state().views.view(board).unwrap().camera.zoom();
+    h.get_by_label_contains("Zoom in (Fabrication canvas").click();
+    h.run();
+    assert!((zoom(&h) - fitted * 1.25).abs() < 1e-4 * fitted, "{fitted} -> {}", zoom(&h));
+    h.get_by_label_contains("Fit (Fabrication canvas").click();
+    h.run();
+    assert!((zoom(&h) - fitted).abs() < 1e-4 * fitted, "{fitted} -> {}", zoom(&h));
+    assert!(h.query_by_label_contains("Zoom to selection (Fabrication canvas").is_none());
+    assert_eq!(h.state().views.view(board).unwrap().camera.zoom(), board_zoom);
+    // The Assistant drawer floats over this right-hand pane; in a window wide enough to leave
+    // room beside it, the bar moves clear of it.
+    h.set_size(egui::vec2(2400.0, 900.0));
+    h.run();
+    click(&mut h, "Assistant");
+    h.run();
+    let drawer = h.ctx.memory(|memory| memory.area_rect(egui::Id::unique("assistant_drawer"))).expect("the Assistant drawer is open");
+    for label in ["Zoom out (Fabrication canvas", "Fit (Fabrication canvas"] {
+        let button = h.get_by_label_contains(label).rect();
+        assert!(!drawer.intersects(button), "{label} under the Assistant: {button:?} {drawer:?}");
+    }
     h.state_mut()
         .run_window_command(&ctx, "app.set_fabrication_layer", &json!({"view":view.0,"filename":layer["filename"],"visible":false}))
         .unwrap();
@@ -114,4 +144,219 @@ fn manufacturing_reviews_export_beside_pcb_and_preserves_project() {
     assert_eq!(h.state().session.revision(), revision);
     assert!(Arc::ptr_eq(&h.state().session.snapshot().unwrap(), &before));
     assert!(h.state().views.view(board).unwrap().input(&h.state().session).is_some());
+}
+
+/// Layout captures a draft without publishing. Manufacturing can save that board's recipe and
+/// reopen it, then export a deliberately partial package without a second document edit.
+#[test]
+fn output_setup_is_shared_and_generates_only_the_saved_selection() {
+    let mut h = board_harness();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::INITIALIZE_BOARD_SETUP,
+            &json!({
+                "copper_layers":2, "resolve_existing_footprints":true, "expected_revision":revision
+            }),
+        )
+        .unwrap();
+    let revision = h.state().session.revision();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Board", "Output Setup");
+    assert!(matches!(h.state().dialog, Dialog::OutputSetup(_)));
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(h.state().fabrication_exports.captured.is_none());
+
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open Manufacturing beside current view");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Package", "Output Setup");
+    // Skip the only output requiring a closed board outline on this fixture.
+    click(&mut h, "Clear layers");
+    assert!(!h.get_by_label("Generate ZIP").accesskit_node().is_disabled(), "drill-only is a valid selection");
+    click(&mut h, "Select all");
+    click(&mut h, "Board Outline");
+    click(&mut h, "Excellon drill files");
+    let output_name = h.get_by_role_and_label(egui::Role::TextInput, "Output name");
+    output_name.click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "Output name").type_text("Proto Rev 2-fabrication.ZIP");
+    h.run();
+    assert!(h.query_by_label("proto-rev-2-fabrication.zip").is_some());
+    click(&mut h, "Save recipe");
+    let saved = h.state().session.project().unwrap().output_recipes();
+    assert_eq!(saved.len(), 1);
+    assert!(!saved[0].content.drill);
+    assert_eq!(saved[0].content.file_stem, "proto-rev-2");
+    assert!(h.state().fabrication_exports.captured.is_none());
+    let saved_revision = h.state().session.revision();
+    click(&mut h, "Cancel");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Package", "Output Setup");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "Fabrication");
+    click(&mut h, "Generate ZIP");
+    let (name, archive) = h.state().fabrication_exports.captured.as_ref().unwrap();
+    assert_eq!(name, "proto-rev-2-fabrication.zip");
+    let package = pcbcraft_engine::board::fabrication::review::Package::read(archive.bytes()).unwrap();
+    assert!(package.selected_outputs);
+    assert_eq!(package.layers.len(), 8);
+    assert!(package.findings.is_empty());
+    assert_eq!(h.state().session.revision(), saved_revision);
+    assert!(matches!(h.state().dialog, Dialog::None));
+}
+
+/// Manufacturing shows its notices and errors in the same bottom status bar as Schematic and
+/// PCB Layout, not in a label under the ribbon.
+#[test]
+fn manufacturing_messages_are_in_the_bottom_status_bar() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400.0, 900.0));
+    resistor_at_origin(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.state_mut().file_notice = Some("Undo through MCP".into());
+    h.run();
+    let notice = h.get_by_label("Undo through MCP").rect();
+    assert!(notice.top() > 900. - 48., "notice drawn at {notice:?}, not in the bottom status bar");
+    h.state_mut().message = Some("Manufacturing test error".into());
+    h.run();
+    let error = h.get_by_label("Manufacturing test error").rect();
+    assert!(error.top() > 900. - 48., "error drawn at {error:?}, not in the bottom status bar");
+    assert!(h.query_by_label("Undo through MCP").is_none(), "the error replaces the notice");
+}
+
+/// A project name as long as the status bar must not push the message out of view.
+#[test]
+fn a_long_project_name_does_not_hide_the_manufacturing_message() {
+    let mut h = harness();
+    h.set_size(egui::vec2(760.0, 560.0));
+    resistor_at_origin(&mut h);
+    h.state_mut().run("project.rename", &json!({"name":"A deliberately long project name that fills the status bar ".repeat(3).trim()}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let ctx = h.ctx.clone();
+    h.state_mut().place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.state_mut().message = Some("Manufacturing test error".into());
+    h.run();
+    let error = h.get_by_label("Manufacturing test error").rect();
+    assert!(error.width() > 100. && error.right() <= 760., "the error stays visible in the bar: {error:?}");
+    let name = h.state().session.project().map(|project| project.name.clone()).unwrap();
+    let before = h.query_all_by_label(&name).count();
+    let in_bar = h.query_all_by_label(&name).find(|node| node.rect().top() > 560. - 48.).expect("the name is in the status bar");
+    in_bar.hover();
+    h.run();
+    h.run();
+    assert_eq!(h.query_all_by_label(&name).count(), before + 1, "the truncated name shows in full on hover");
+}
+
+/// A truncated status message shows its full text on hover even inside a disabled frame.
+#[test]
+fn a_disabled_status_message_still_shows_its_full_text_on_hover() {
+    const TEXT: &str = "A long notice that does not fit in the narrow status bar of a busy window";
+    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(120.0, 40.0)).build_ui(|ui| {
+        ui.add_enabled_ui(false, |ui| pcbcraft_chrome::shell::status_message(ui, None, Some(TEXT)));
+    });
+    h.run();
+    h.get_by_label(TEXT).hover();
+    h.run();
+    h.run();
+    assert_eq!(h.query_all_by_label(TEXT).count(), 2, "label plus its hover text");
+}
+
+/// A two-layer board with the harness part placed, an added "Assembly notes" User layer with
+/// one note line on it and, when `outline` is set, a closed Board Outline. Returns the notes layer.
+fn assembly_drawing_board(h: &mut Harness<'_, PcbApp>, outline: bool) -> uuid::Uuid {
+    let at = |x_nm: i64, y_nm: i64| json!({"x_nm": x_nm, "y_nm": y_nm});
+    let session = &mut h.state_mut().session;
+    let revision = session.revision();
+    session
+        .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}))
+        .unwrap();
+    let view = |session: &pcbcraft_engine::Session| {
+        let project = session.project().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap().layers()
+    };
+    let setup = {
+        let project = session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        board.setup().unwrap().with_added_technical_layer("Assembly notes".into(), pcbcraft_engine::board::setup::LayerPurpose::User, None).unwrap()
+    };
+    let revision = session.revision();
+    session.apply(pcbcraft_engine::SET_BOARD_SETUP, &json!({"setup":setup,"resolve_existing_footprints":true,"expected_revision":revision})).unwrap();
+    let layers = view(session);
+    let notes = layers.iter().find(|layer| layer.name == "Assembly notes").unwrap().id;
+    let revision = session.revision();
+    session
+        .apply(
+            pcbcraft_engine::ADD_DRAWING,
+            &json!({"layer":notes,"points":[at(-3_000_000,2_000_000),at(3_000_000,2_000_000)],"closed":false,"stroke_nm":150_000,"expected_revision":revision}),
+        )
+        .unwrap();
+    if outline {
+        let outline = layers.iter().find(|layer| layer.name == "Board Outline").unwrap().id;
+        let revision = session.revision();
+        session.apply(pcbcraft_engine::ADD_DRAWING, &json!({
+            "layer": outline, "points": [at(-4_000_000, -3_000_000), at(4_000_000, -3_000_000), at(4_000_000, 3_000_000), at(-4_000_000, 3_000_000)],
+            "closed": true, "expected_revision": revision,
+        })).unwrap();
+    }
+    h.run();
+    notes
+}
+
+/// Output Setup offers the assembly drawing beside Gerber and drill. It gives the same PDF as
+/// the `pcb.export_assembly_drawing` command MCP uses, with the chosen notes layer, and hands
+/// the PDF to the export slot without editing the project.
+#[test]
+fn output_setup_generates_the_assembly_drawing_with_the_chosen_notes_layer() {
+    use base64::Engine as _;
+    let mut h = board_harness();
+    let notes = assembly_drawing_board(&mut h, true);
+    let drawing = pcbcraft_engine::board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING;
+    let pdf = |reply: Value| base64::engine::general_purpose::STANDARD.decode(reply["file"]["contents"].as_str().unwrap()).unwrap();
+    let with_notes = pdf(h.state_mut().session.execute(drawing, &json!({"notes_layer":notes})).unwrap());
+    let without_notes = pdf(h.state_mut().session.execute(drawing, &json!({})).unwrap());
+    assert_ne!(with_notes, without_notes, "the fixture's note line changes the PDF");
+    let before = pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    assert!(h.query_by_label("Assembly drawing").is_some(), "the output is listed next to Gerber and drill");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Notes layer").click();
+    h.run();
+    h.get_all_by_label("Assembly notes").last().unwrap().click();
+    h.run();
+    click(&mut h, "Generate assembly drawing");
+    assert_eq!(h.state().message, None);
+    let (name, bytes) = h.state().fabrication_exports.captured_file.clone().expect("the PDF was handed to the save worker");
+    assert!(name.ends_with("-Assembly_Drawing.pdf"), "{name}");
+    assert!(bytes.starts_with(b"%PDF"));
+    assert_eq!(bytes, with_notes, "the chosen notes layer reaches the command");
+    assert!(matches!(h.state().dialog, Dialog::None), "a started save closes Output Setup like Generate ZIP");
+    assert_eq!(pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "generating edits nothing");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+    assert!(h.query_by_label("Saved assembly drawing").is_some(), "the status bar names the saved PDF");
+}
+
+/// A board the engine refuses to draw keeps Output Setup open, saves nothing and shows the
+/// engine's reason in the bottom status bar of the Manufacturing workspace.
+#[test]
+fn an_assembly_drawing_refusal_shows_the_engine_reason_in_the_status_bar() {
+    let mut h = board_harness();
+    assembly_drawing_board(&mut h, false);
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open Manufacturing beside current view");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Package", "Output Setup");
+    click(&mut h, "Generate assembly drawing");
+    assert!(h.state().fabrication_exports.captured_file.is_none());
+    assert!(matches!(h.state().dialog, Dialog::OutputSetup(_)));
+    let reason = "Draw a closed Board Outline before generating an assembly drawing.";
+    let shown = h.get_by_label_contains(reason).rect();
+    assert!(shown.top() > 900. - 48., "reason drawn at {shown:?}, not in the bottom status bar");
 }
