@@ -262,6 +262,11 @@ pub struct Settings {
     pub solder_mask: Option<SolderMask>,
 }
 impl Settings {
+    /// Whether a solder-mask minimum is set, which needs its own native board format.
+    pub(crate) fn has_mask_rule(&self) -> bool {
+        self.solder_mask.is_some_and(|mask| !mask.is_empty())
+    }
+
     /// Unsupported versions, nil identities, contradictory dimensions and an empty or invalid
     /// `hole_spacing` or `solder_mask` object are refused on load.
     pub fn validate(&self) -> Result<(), String> {
