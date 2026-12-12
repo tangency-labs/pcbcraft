@@ -157,18 +157,19 @@ fn five_hundred_passives_and_one_output_give_no_finding_and_no_pair_enumeration(
     session.apply("project.new", &json!({})).unwrap();
     let sheet = session.project().unwrap().sheet_target();
 
-    // Place one op-amp (for its Output pin) and 125 4-pin headers (125 * 4 = 500 Passive pins).
+    // Place one op-amp (for its Output pin) and 125 4-pin headers (125 * 4 = 500 Passive pins)
+    // in a 5-column serpentine so adjacent pins wire without crossing any intermediate pin.
     apply(&mut session, PLACE_SYMBOL, json!({"definition": "op-amp", "x_nm": -25_400_000, "y_nm": 0}));
     for index in 0..125_i64 {
-        let col = index % 10;
-        let row = index / 10;
+        let col = index / 25;
+        let row = if col % 2 == 0 { index % 25 } else { 24 - (index % 25) };
         apply(
             &mut session,
             PLACE_SYMBOL,
             json!({
                 "definition": "header-4",
                 "x_nm": col * 25_400_000,
-                "y_nm": row * 25_400_000,
+                "y_nm": row * 12_700_000,
             }),
         );
     }
@@ -176,8 +177,11 @@ fn five_hundred_passives_and_one_output_give_no_finding_and_no_pair_enumeration(
     let mut chain = Vec::with_capacity(501);
     chain.push(pin_of(&session, sheet, 0, "OUT"));
     for symbol_index in 1..=125 {
-        let terminals = session.project().unwrap().symbols()[symbol_index].terminals();
+        let mut terminals = session.project().unwrap().symbols()[symbol_index].terminals();
         assert_eq!(terminals.len(), 4);
+        if ((symbol_index - 1) / 25) % 2 == 1 {
+            terminals.reverse();
+        }
         chain.extend(terminals);
     }
     assert_eq!(chain.len(), 501);
@@ -696,8 +700,8 @@ fn large_conflicting_net_keeps_exact_counts_with_bounded_members() {
 
     let count = MAX_FINDING_MEMBERS + 6;
     for index in 0..count {
-        let col = (index as i64) % 10;
         let row = (index as i64) / 10;
+        let col = if row % 2 == 0 { (index as i64) % 10 } else { 9 - ((index as i64) % 10) };
         apply(
             &mut session,
             PLACE_SYMBOL,
