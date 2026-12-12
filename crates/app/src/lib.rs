@@ -3759,7 +3759,7 @@ impl PcbApp {
                 self.file_notice = Some(format!("Saved {}", kind.label()));
                 if open_in_viewer
                     && kind == board_outputs::Kind::Fabrication
-                    && source.is_some_and(|source| source.opening == self.session.history_root_revision())
+                    && source.is_some_and(|source| source.current(&self.session))
                     && let Err(error) = self.open_exported_fabrication_package(&ctx, path)
                 {
                     self.message = Some(error);

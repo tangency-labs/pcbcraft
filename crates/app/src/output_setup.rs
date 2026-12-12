@@ -445,7 +445,9 @@ impl PcbApp {
 
     /// Capture the complete ZIP before handing it to the existing single export slot.
     /// An unmodified saved recipe runs through the captured recipe path; unsaved drafts use
-    /// their inline configuration directly.
+    /// their inline configuration directly. Once the export is queued, the "Open in Manufacturing
+    /// after an output run" checkbox value is remembered in the per-user preference, even if the
+    /// later save is cancelled or fails; a refused start leaves the preference unchanged.
     fn generate_output_zip(&mut self, ctx: &Context, draft: &Draft, content: &Content) -> Result<(), String> {
         if self.fabrication_exports.busy() {
             return Err("Finish the current fabrication export first.".into());

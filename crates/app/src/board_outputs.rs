@@ -34,6 +34,16 @@ pub(super) struct Source {
     pub kind: Kind,
 }
 
+impl Source {
+    /// Whether the export came from the project now open: the same opening, and the current
+    /// project still holds the captured board. The board address includes the project ID, so a
+    /// New Project (which keeps the opening revision) no longer matches, while ordinary edits to
+    /// the same project do.
+    pub(super) fn current(&self, session: &Session) -> bool {
+        self.opening == session.history_root_revision() && session.project().is_some_and(|project| project.board_view(self.board).is_some())
+    }
+}
+
 /// What a captured export holds. Only fabrication saves feed the Manufacturing review.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -148,8 +158,7 @@ impl Exports {
     /// A later failed or cancelled save leaves the previous destination usable.
     pub(super) fn latest(&self, session: &Session) -> Option<&Path> {
         let (source, path) = self.latest.as_ref()?;
-        let project = session.project()?;
-        (source.opening == session.history_root_revision() && project.board_view(source.board).is_some()).then_some(path.as_path())
+        source.current(session).then_some(path.as_path())
     }
 
     /// Start desktop publication or request a browser download from the capture. Refuses while

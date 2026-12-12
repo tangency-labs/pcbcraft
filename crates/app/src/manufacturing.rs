@@ -140,15 +140,15 @@ impl PcbApp {
 
     /// Open or focus a Manufacturing pane and load a saved fabrication ZIP in it.
     /// Reuses an existing visible Manufacturing pane when one is open; otherwise opens one beside
-    /// the active view. Preconditions are checked before modifying the layout so a refusal leaves
-    /// the workspace unchanged.
+    /// the active view. Preconditions are checked and the review worker is started before the
+    /// layout or focus changes, so a refusal or a worker that cannot start leaves the workspace
+    /// unchanged. Once the pane exists, the started worker is bound to it.
     pub(super) fn open_exported_fabrication_package(&mut self, ctx: &egui::Context, path: std::path::PathBuf) -> Result<(), String> {
         if self.home || self.files.busy() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
             return Err("Finish the current project operation before opening a fabrication ZIP.".into());
         }
-        if self.manufacturing_files.busy() {
-            return Err("Finish opening the current fabrication package first.".into());
-        }
+        let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
+        let started = self.manufacturing_files.start(ctx, Some(path), directory)?;
         let existing = if self.views.active.manufacturing.is_some() {
             Some((self.views.host, self.views.active.id()))
         } else {
@@ -176,7 +176,10 @@ impl PcbApp {
             self.place_manufacturing(ctx, Placement::Beside)?;
             self.views.active.id()
         };
-        self.open_fabrication_package(ctx, id, Some(path))
+        let state = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()).ok_or("Manufacturing pane is unavailable.")?;
+        self.manufacturing_files.adopt(started, id, &state.binding);
+        state.failure = None;
+        Ok(())
     }
 
     /// Install a result only in the review that started it, including when that pane is inactive.

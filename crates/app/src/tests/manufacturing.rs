@@ -694,3 +694,59 @@ fn output_setup_viewer_option_ignores_cancelled_exports_and_assembly_drawings() 
     assert!(!h.state().views.is_split());
     assert_eq!(h.state().message, None);
 }
+
+/// A fabrication save that finishes after New Project shows only the notice: the archive belongs
+/// to the replaced project, so Manufacturing neither opens nor takes focus, and it is not the
+/// new project's latest export. An ordinary edit to the same project during the save still opens
+/// Manufacturing.
+#[test]
+fn a_fabrication_save_finished_after_new_project_does_not_open_manufacturing() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Same project, edited while the save runs: Manufacturing opens.
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    let board = h.state().views.active.id();
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, "Generate ZIP");
+    let bytes = h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes().to_vec();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::ADD_VIA,
+            &json!({"at":{"x_nm":-2_500_000,"y_nm":-1_000_000},"via_diameter_nm":700_000,"via_drill_nm":356_000,"expected_revision":revision}),
+        )
+        .unwrap();
+    let edited = dir.path().join("edited.zip");
+    std::fs::write(&edited, &bytes).unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(edited.clone()))).unwrap();
+    h.run();
+    assert_ne!(h.state().views.active.id(), board);
+    assert!(h.state().views.active.manufacturing.is_some());
+    assert_eq!(h.state().fabrication_exports.latest(&h.state().session), Some(edited.as_path()));
+    drop(h);
+
+    // New Project while the save runs: only the notice appears.
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, "Generate ZIP");
+    let bytes = h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes().to_vec();
+    let opening = h.state().session.history_root_revision();
+    h.state_mut().run("project.new", &json!({"name":"Replacement","create_board":true}));
+    h.run();
+    assert_eq!(h.state().session.history_root_revision(), opening, "New Project keeps the opening revision");
+    let focused = h.state().views.active.id();
+    let stale = dir.path().join("stale.zip");
+    std::fs::write(&stale, &bytes).unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(stale))).unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.id(), focused);
+    assert!(h.state().views.active.manufacturing.is_none());
+    assert!(!h.state().views.is_split());
+    assert!(h.query_by_label("Saved fabrication ZIP").is_some());
+    assert_eq!(h.state().fabrication_exports.latest(&h.state().session), None);
+}

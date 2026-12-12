@@ -15,6 +15,10 @@ struct Job {
     result: Receiver<Completion>,
 }
 
+/// A started worker not yet bound to a pane. Dropping it discards the worker's result.
+#[derive(Debug)]
+pub(super) struct Started(Receiver<Completion>);
+
 /// Keep the picker slot until the worker finishes, even if its pane is closed.
 #[derive(Debug, Default)]
 pub(crate) struct Files(Option<Job>);
@@ -39,6 +43,20 @@ impl Files {
         path: Option<std::path::PathBuf>,
         directory: Option<std::path::PathBuf>,
     ) -> Result<(), String> {
+        let started = self.start(ctx, path, directory)?;
+        self.adopt(started, owner, binding);
+        Ok(())
+    }
+
+    /// Start the worker without binding it to a pane, so a caller can refuse before changing the
+    /// workspace when the worker cannot start. Refuses while another job holds the slot; the slot
+    /// stays free until [`Self::adopt`].
+    pub(super) fn start(
+        &self,
+        ctx: &egui::Context,
+        path: Option<std::path::PathBuf>,
+        directory: Option<std::path::PathBuf>,
+    ) -> Result<Started, String> {
         if self.busy() {
             return Err("Finish opening the current fabrication package first.".into());
         }
@@ -61,8 +79,12 @@ impl Files {
                 ctx.request_repaint();
             });
         }
-        self.0 = Some(Job { owner, binding: Arc::downgrade(binding), result });
-        Ok(())
+        Ok(Started(result))
+    }
+
+    /// Give a started worker to the pane binding that will receive its result.
+    pub(super) fn adopt(&mut self, started: Started, owner: crate::ViewId, binding: &Arc<()>) {
+        self.0 = Some(Job { owner, binding: Arc::downgrade(binding), result: started.0 });
     }
 
     /// Deliver at most one result. A switched, closed or replaced pane cannot adopt it.
