@@ -42,8 +42,19 @@ Symbols, wires and frame strokes are vector paths. Visible text, including
 reference designators and named net labels, is PDF text mapped to the original
 Unicode for searching and copying. As on the canvas, a quarter-turned symbol's
 unmoved Reference and Value sit to the right of its body, not on its pin axis.
-The regular stroke face is already bundled
-with the engine; characters it cannot draw appear as `?` while retaining their
-original search text. Output uses fixed black ink. Part-property links, net
-bookmarks, additional font faces, PDF/A, styles and variants are not
-implemented here.
+The bundled regular stroke face is embedded as Type 3 glyph programs, so a
+reader needs no installed font for this text. Pages with the same glyph-code
+assignment reuse a subset. Characters the face cannot draw appear as `?` while
+retaining their original search text.
+
+## Print styles
+
+`export` and `export_project` default to monochrome. Use `export_with_style`
+or `export_project_with_style` for an explicit `PrintStyle`. Monochrome is
+black on white; colour keeps frames black and uses fixed dark green for wires,
+dark blue for symbols and their fields, and plum for labels and sheet interfaces.
+Paper knockouts remain white in both modes. Ink selection does not change the
+layout, stroke widths, text or links, and does not read the editor theme.
+
+Styled faces, archival profiles, part-property links, net bookmarks and
+variants are not available.

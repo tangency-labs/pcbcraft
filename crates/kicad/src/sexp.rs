@@ -23,6 +23,7 @@ pub(crate) const MAX_NODES: usize = 8_000_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Node<'a> {
     Atom(Cow<'a, str>),
+    Quoted(Cow<'a, str>),
     List(Vec<Node<'a>>),
 }
 
@@ -30,7 +31,7 @@ impl<'a> Node<'a> {
     /// The parts of a list; none for a word.
     fn parts(&self) -> &[Node<'a>] {
         match self {
-            Node::Atom(_) => &[],
+            Node::Atom(_) | Node::Quoted(_) => &[],
             Node::List(parts) => parts,
         }
     }
@@ -38,7 +39,7 @@ impl<'a> Node<'a> {
     /// This node as a word; `None` for a list.
     pub(crate) fn word(&self) -> Option<&str> {
         match self {
-            Node::Atom(word) => Some(word),
+            Node::Atom(word) | Node::Quoted(word) => Some(word),
             Node::List(_) => None,
         }
     }
@@ -143,6 +144,9 @@ impl<'a> Reader<'a> {
         self.nodes += 1;
         if self.nodes > MAX_NODES {
             return Err(self.error("one item of the file is too large to read"));
+        }
+        if self.peek() == Some(b'"') {
+            return self.quoted().map(Node::Quoted);
         }
         if self.peek() != Some(b'(') {
             return match self.atom()? {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::library_graphics::{Fill, Geometry, Graphic};
 use crate::{
     PLACE_FOOTPRINT, PLACE_SYMBOL, SET_FOOTPRINT_TRANSFORM, Session,
     persistence::{decode_documents, decode_packed, encode_documents, encode_packed},
@@ -24,6 +25,35 @@ fn assign(s: &mut Session, symbol: &str, definition: &str, mapping: Value) -> St
     s.inspect()["project"]["board"]["footprints"].as_array().unwrap().last().unwrap()["id"].as_str().unwrap().into()
 }
 
+/// The native SMD pad anchor must be on the finished land, including its authored stroke.
+#[test]
+fn native_smd_polygon_contains_its_anchor() {
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = POLYGON_PAD_FORMAT.into();
+    let points = [Point { x_nm: 100, y_nm: -200 }, Point { x_nm: 300, y_nm: -200 }, Point { x_nm: 100, y_nm: 200 }];
+    definition.pads[0].shape = PadShape::Polygon { points: points.into(), stroke_nm: 0 };
+    definition.pads[0].corner_radius_nm = 0;
+    let raw = serde_json::to_vec(&definition).unwrap();
+    assert!(read_saved(&raw).is_err());
+    assert!(definition.validate().is_err());
+
+    definition.pads[0].shape = PadShape::Polygon { points: points.into(), stroke_nm: 202 };
+    let raw = write_saved(&definition).unwrap();
+    assert_eq!(*read_saved(&raw).unwrap(), definition);
+
+    definition.assembly_label = Some(AssemblyLabel { rotation: Some(90), ..AssemblyLabel::default() });
+    assert!(write_saved(&definition).is_err(), "a historical polygon footprint cannot store label settings");
+    definition.format = CURRENT_FORMAT.into();
+    assert_eq!(*read_saved(&write_saved(&definition).unwrap()).unwrap(), definition);
+
+    definition.graphics.clear();
+    definition.artwork.clear();
+    definition.pads.truncate(1);
+    definition.pads[0].center = Point { x_nm: 10_000, y_nm: 20_000 };
+    definition.pads[0].rotation = 0;
+    assert_eq!(definition.body_centre(), Point { x_nm: 10_200, y_nm: 20_000 }, "polygon bounds must include the pad's local translation");
+}
+
 /// Isolate footprint codec boundaries from the editor and project integration.
 #[test]
 fn circular_npth_native_codec_is_lazy_and_closed() {
@@ -35,7 +65,11 @@ fn circular_npth_native_codec_is_lazy_and_closed() {
     assert_eq!(legacy_value["format"], "pcbcraft-footprint/1");
     assert!(legacy_value.get("non_plated_holes").is_none());
 
-    definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: MAX_OFFSET_NM, y_nm: -MAX_OFFSET_NM }, diameter_nm: MAX_OFFSET_NM });
+    definition.non_plated_holes.push(CircularNpth {
+        center: Point { x_nm: MAX_OFFSET_NM, y_nm: -MAX_OFFSET_NM },
+        diameter_nm: MAX_OFFSET_NM,
+        machining: Vec::new(),
+    });
     assert_eq!(write_saved(&definition).unwrap_err(), "footprint format does not match its authored hole content");
     definition.format = NPTH_FORMAT.into();
     let bytes = write_saved(&definition).unwrap();
@@ -66,6 +100,1012 @@ fn circular_npth_native_codec_is_lazy_and_closed() {
     definition.non_plated_holes.clear();
     definition.format = LEGACY_FORMAT.into();
     assert_eq!(write_saved(&definition).unwrap(), legacy);
+}
+
+/// A square courtyard of half-width `half_nm` claiming the height band from `min_nm` to `max_nm`.
+fn banded(purpose: GraphicPurpose, half_nm: i64, min_nm: Option<i64>, max_nm: Option<i64>) -> Artwork {
+    let geometry = Geometry::Rectangle { min: Point { x_nm: -half_nm, y_nm: -half_nm }, max: Point { x_nm: half_nm, y_nm: half_nm } };
+    let mut artwork = Artwork::new(purpose, Graphic { geometry, stroke_nm: 50_000, fill: Fill::None });
+    artwork.height_min_nm = min_nm;
+    artwork.height_max_nm = max_nm;
+    artwork
+}
+
+/// A banded courtyard needs format 22 and survives the codec and the editor.
+/// Removing the band keeps format 22 valid (the sole write format) without courtyard metadata.
+#[test]
+fn courtyard_height_band_round_trips() {
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    assert_eq!(*read_saved(&write_saved(&definition).unwrap()).unwrap(), definition);
+    definition.format = ASSEMBLY_LABEL_FORMAT.into();
+    let prior = write_saved(&definition).unwrap();
+    assert_eq!(write_saved(&read_saved(&prior).unwrap()).unwrap(), prior);
+    definition.artwork.push(banded(GraphicPurpose::Courtyard, 1_000_000, Some(0), Some(1_200_000)));
+    let error = write_saved(&definition).unwrap_err();
+    assert!(error.contains("courtyard height bands and courtyard requirements require pcbcraft-footprint/22"), "unexpected error: {error}");
+    definition.format = CURRENT_FORMAT.into();
+    let bytes = write_saved(&definition).unwrap();
+    assert_eq!(*read_saved(&bytes).unwrap(), definition);
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["artwork"][0]["height_min_nm"], 0);
+    assert_eq!(value["artwork"][0]["height_max_nm"], 1_200_000);
+    assert_eq!(definition.artwork[0].height_band().describe(), "0 to 1.2 mm");
+    for old in [LEGACY_FORMAT, ASSEMBLY_LABEL_FORMAT] {
+        let mut downgraded = value.clone();
+        downgraded["format"] = json!(old);
+        assert!(read_saved(&serde_json::to_vec(&downgraded).unwrap()).is_err(), "{old}");
+    }
+
+    let edited = crate::authoring::Item::edit_footprint(&definition).unwrap().footprint().unwrap();
+    assert_eq!(edited.format, definition.format);
+    assert_eq!(edited.artwork, definition.artwork);
+
+    definition.artwork.clear();
+    let cleared: Value = serde_json::from_slice(&write_saved(&definition).unwrap()).unwrap();
+    assert_eq!(cleared["format"], CURRENT_FORMAT);
+    assert!(cleared.get("artwork").is_none());
+}
+
+/// A band may be a single height but never inverted, outside the board's height range or on
+/// anything but a courtyard; the editor refuses such a band without changing the document.
+#[test]
+fn courtyard_height_min_above_max_refused() {
+    let base = (*basic_components("resistor-0402").unwrap()).clone();
+    let mut flat = base.clone();
+    flat.artwork.push(banded(GraphicPurpose::Courtyard, 1_000_000, Some(1_000_000), Some(1_000_000)));
+    flat.format = CURRENT_FORMAT.into();
+    flat.validate().unwrap();
+    for (artwork, expected) in [
+        (
+            banded(GraphicPurpose::Courtyard, 1_000_000, Some(1_000_001), Some(1_000_000)),
+            "courtyard minimum height must not exceed its maximum height",
+        ),
+        (banded(GraphicPurpose::Courtyard, 1_000_000, Some(-1), None), "courtyard heights must be between 0 and 100 mm"),
+        (banded(GraphicPurpose::Courtyard, 1_000_000, None, Some(MAX_HEIGHT_NM + 1)), "courtyard heights must be between 0 and 100 mm"),
+        (banded(GraphicPurpose::Silkscreen, 1_000_000, Some(0), Some(1_000_000)), "only courtyard graphics may carry a height band"),
+    ] {
+        let mut definition = base.clone();
+        definition.artwork.push(artwork.clone());
+        definition.format = CURRENT_FORMAT.into();
+        assert_eq!(definition.validate().unwrap_err(), expected);
+        let bytes = serde_json::to_vec(&definition).unwrap();
+        assert_eq!(read_saved(&bytes).unwrap_err(), expected);
+
+        let mut editor = crate::authoring::Session::new(crate::authoring::Item::edit_footprint(&base).unwrap(), true).unwrap();
+        let before = editor.snapshot();
+        let insert = crate::authoring::Action::Insert { primitive: crate::authoring::Primitive::Artwork { artwork } };
+        assert!(editor.execute(editor.revision(), insert).is_err());
+        assert_eq!(editor.snapshot(), before);
+    }
+}
+
+#[test]
+fn courtyard_rectangle_heights_use_courtyard_height_format_and_validate_like_artwork() {
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    let legacy = write_saved(&definition).unwrap();
+    let idx = definition.graphics.iter().position(|g| g.purpose == GraphicPurpose::Courtyard).unwrap();
+    assert_eq!(write_saved(&read_saved(&legacy).unwrap()).unwrap(), legacy);
+    let legacy_value: Value = serde_json::from_slice(&legacy).unwrap();
+    assert!(legacy_value["graphics"][idx].get("height_min_nm").is_none());
+    assert!(legacy_value["graphics"][idx].get("height_max_nm").is_none());
+
+    definition.graphics[idx].height_max_nm = Some(1_200_000);
+    assert!(write_saved(&definition).unwrap_err().contains("courtyard height bands and courtyard requirements require"));
+    definition.format = CURRENT_FORMAT.into();
+    let banded = write_saved(&definition).unwrap();
+    assert_eq!(*read_saved(&banded).unwrap(), definition);
+    let mut value: Value = serde_json::from_slice(&banded).unwrap();
+    value["format"] = json!(LEGACY_FORMAT);
+    assert!(read_saved(&serde_json::to_vec(&value).unwrap()).is_err());
+    for (key, invalid, message) in [
+        ("purpose", json!("fabrication"), "only courtyard graphics may carry a height band"),
+        ("height_min_nm", json!(1_200_001), "courtyard minimum height must not exceed its maximum height"),
+        ("height_max_nm", json!(-1), "courtyard heights must be between 0 and 100 mm"),
+    ] {
+        let mut value: Value = serde_json::from_slice(&banded).unwrap();
+        value["graphics"][idx][key] = invalid;
+        assert_eq!(read_saved(&serde_json::to_vec(&value).unwrap()).unwrap_err(), message);
+    }
+}
+
+/// Two stacked outlines keep their own bands through the codec and the editor.
+#[test]
+fn courtyard_two_bands_round_trip() {
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.artwork.push(banded(GraphicPurpose::Courtyard, 1_000_000, Some(0), Some(1_000_000)));
+    definition.artwork.push(banded(GraphicPurpose::Courtyard, 500_000, Some(1_000_000), Some(5_000_000)));
+    definition.format = CURRENT_FORMAT.into();
+    let bytes = write_saved(&definition).unwrap();
+    let read = read_saved(&bytes).unwrap();
+    assert_eq!(*read, definition);
+    let bands: Vec<_> = read.artwork.iter().map(|artwork| artwork.height_band().describe()).collect();
+    assert_eq!(bands, ["0 to 1 mm", "1 to 5 mm"]);
+    let edited = crate::authoring::Item::edit_footprint(&definition).unwrap().footprint().unwrap();
+    assert_eq!(edited.artwork, definition.artwork);
+}
+
+/// Integral JSON numbers such as `1000000.0` or `1e6` match Draft 2020-12 integer semantics
+/// on both courtyard artwork and courtyard rectangles, normalize to canonical integers on
+/// re-save, and still refuse fractional, non-numeric, or out-of-range values.
+#[test]
+fn courtyard_height_integral_json_numbers_normalize_to_canonical_integers() {
+    let mut base = (*basic_components("resistor-0402").unwrap()).clone();
+    base.format = CURRENT_FORMAT.into();
+    base.artwork.push(banded(GraphicPurpose::Courtyard, 1_000_000, Some(1_000_000), Some(2_000_000)));
+    let rect_idx = base.graphics.iter().position(|g| g.purpose == GraphicPurpose::Courtyard).unwrap();
+    let encoded: Value = serde_json::from_slice(&write_saved(&base).unwrap()).unwrap();
+
+    // Artwork and rectangle accept mathematically integral floats and null, canonicalizing to plain integers.
+    let mut value = encoded.clone();
+    value["artwork"][0]["height_min_nm"] = serde_json::from_str("1000000.0").unwrap();
+    value["artwork"][0]["height_max_nm"] = serde_json::from_str("1e8").unwrap();
+    value["graphics"][rect_idx]["height_min_nm"] = serde_json::from_str("-0.0").unwrap();
+    value["graphics"][rect_idx]["height_max_nm"] = serde_json::from_str("1e6").unwrap();
+    let parsed = read_saved(&serde_json::to_vec(&value).unwrap()).unwrap();
+    assert_eq!(parsed.artwork[0].height_min_nm, Some(1_000_000));
+    assert_eq!(parsed.artwork[0].height_max_nm, Some(100_000_000));
+    assert_eq!(parsed.graphics[rect_idx].height_min_nm, Some(0));
+    assert_eq!(parsed.graphics[rect_idx].height_max_nm, Some(1_000_000));
+    let canonical = String::from_utf8(write_saved(&parsed).unwrap()).unwrap();
+    assert!(canonical.contains("\"height_min_nm\": 1000000") || canonical.contains("\"height_min_nm\":1000000"), "{canonical}");
+    assert!(!canonical.contains("1000000.0") && !canonical.contains("1e6") && !canonical.contains("1e8"), "{canonical}");
+
+    // Null clears optional bounds cleanly for form/editor round-trips.
+    let mut cleared = encoded.clone();
+    cleared["courtyard_required"] = json!(true);
+    cleared["artwork"][0]["height_min_nm"] = Value::Null;
+    cleared["artwork"][0]["height_max_nm"] = Value::Null;
+    let parsed_cleared = read_saved(&serde_json::to_vec(&cleared).unwrap()).unwrap();
+    assert_eq!(parsed_cleared.artwork[0].height_min_nm, None);
+    assert_eq!(parsed_cleared.artwork[0].height_max_nm, None);
+
+    // Historical footprint formats must reject explicit null height keys on both graphics and
+    // artwork, because earlier readers rejected those unknown fields.
+    let historical_v1: Value = serde_json::from_str(include_str!("../../../../../libraries/basic-components/footprints/resistor-0402.json")).unwrap();
+    assert_eq!(historical_v1["format"], LEGACY_FORMAT);
+    let v1_rect = historical_v1["graphics"].as_array().unwrap().iter().position(|g| g["purpose"] == "courtyard").unwrap();
+    for format in [LEGACY_FORMAT, ASSEMBLY_LABEL_FORMAT] {
+        for field in ["height_min_nm", "height_max_nm"] {
+            let mut with_rect_null = historical_v1.clone();
+            with_rect_null["format"] = json!(format);
+            with_rect_null["graphics"][v1_rect][field] = Value::Null;
+            let err = read_saved(&serde_json::to_vec(&with_rect_null).unwrap()).unwrap_err();
+            assert!(err.contains(CURRENT_FORMAT), "{format} graphics.{field}: {err}");
+
+            let mut with_artwork_null = historical_v1.clone();
+            with_artwork_null["format"] = json!(format);
+            with_artwork_null["artwork"] = json!([banded(GraphicPurpose::Courtyard, 1_000_000, None, None)]);
+            with_artwork_null["artwork"][0][field] = Value::Null;
+            let err = read_saved(&serde_json::to_vec(&with_artwork_null).unwrap()).unwrap_err();
+            assert!(err.contains(CURRENT_FORMAT), "{format} artwork.{field}: {err}");
+        }
+    }
+
+    // Historical editable library item drafts also reject explicit null height keys, while
+    // format-13 footprint drafts retain null-clearing behavior.
+    let mut item_base = crate::authoring::Item::edit_footprint(&basic_components("resistor-0402").unwrap()).unwrap();
+    let item_v1: Value = serde_json::from_slice(&item_base.encode().unwrap()).unwrap();
+    let outline_key =
+        item_v1["objects"].as_object().unwrap().iter().find_map(|(key, value)| (value["type"] == "outline").then(|| key.clone())).unwrap();
+    for field in ["height_min_nm", "height_max_nm"] {
+        let mut legacy_item = item_v1.clone();
+        legacy_item["objects"][&outline_key]["graphic"][field] = Value::Null;
+        assert!(crate::authoring::Item::decode(&serde_json::to_vec(&legacy_item).unwrap()).is_err(), "legacy item {field}: null must fail");
+    }
+    item_base.courtyard_required = true;
+    item_base.refresh_footprint_format();
+    let mut v13_item: Value = serde_json::from_slice(&item_base.encode().unwrap()).unwrap();
+    v13_item["objects"][&outline_key]["graphic"]["height_min_nm"] = Value::Null;
+    v13_item["objects"][&outline_key]["graphic"]["height_max_nm"] = Value::Null;
+    let decoded_v13 = crate::authoring::Item::decode(&serde_json::to_vec(&v13_item).unwrap()).unwrap();
+    assert!(decoded_v13.courtyard_required);
+
+    // Fractional, non-numeric, and out-of-range float inputs are refused on both artwork and rectangles.
+    for target in ["artwork", "graphics"] {
+        for (raw, expected_range) in
+            [("1000000.5", false), ("\"1000000\"", false), ("true", false), ("-1.0", true), ("100000001.0", true), ("1e20", true)]
+        {
+            let mut bad = encoded.clone();
+            let slot = if target == "artwork" { &mut bad["artwork"][0] } else { &mut bad["graphics"][rect_idx] };
+            slot["height_min_nm"] = serde_json::from_str(raw).unwrap();
+            slot["height_max_nm"] = Value::Null;
+            let err = read_saved(&serde_json::to_vec(&bad).unwrap()).unwrap_err();
+            if expected_range {
+                assert!(err.contains("courtyard heights must be between 0 and 100 mm"), "{target} {raw}: {err}");
+            }
+        }
+    }
+}
+
+/// Transforming courtyard artwork preserves its purpose and height band without cloning geometry.
+#[test]
+fn artwork_transform_preserves_height_band() {
+    let artwork = banded(GraphicPurpose::Courtyard, 1_000_000, Some(250_000), Some(3_500_000));
+    let primitive = crate::authoring::Primitive::Artwork { artwork };
+    let transform = crate::library_graphics::Transform {
+        pivot: Point { x_nm: 0, y_nm: 0 },
+        offset: Point { x_nm: 500_000, y_nm: -250_000 },
+        quarter_turns: 1,
+        mirror_x: false,
+        mirror_y: false,
+    };
+    let crate::authoring::Primitive::Artwork { artwork: moved } = primitive.transformed(transform).unwrap() else {
+        panic!("expected artwork");
+    };
+    assert_eq!(moved.purpose, GraphicPurpose::Courtyard);
+    assert_eq!(moved.height_min_nm, Some(250_000));
+    assert_eq!(moved.height_max_nm, Some(3_500_000));
+    let Geometry::Rectangle { min, max } = moved.graphic.geometry else {
+        panic!("expected rectangle geometry");
+    };
+    assert_eq!(min, Point { x_nm: -500_000, y_nm: -1_250_000 });
+    assert_eq!(max, Point { x_nm: 1_500_000, y_nm: 750_000 });
+}
+
+/// The library check reports a footprint that requires a courtyard and draws none, and no
+/// other footprint.
+#[test]
+fn missing_courtyard_reported() {
+    let base: Value = serde_json::from_str(include_str!("../../../../../libraries/basic-components/footprints/resistor-0402.json")).unwrap();
+    let footprint = |id: &str, required: bool, courtyard: bool| {
+        let mut value = base.clone();
+        value["library"] = json!("yards");
+        value["id"] = json!(id);
+        if !courtyard {
+            value["graphics"].as_array_mut().unwrap().retain(|graphic| graphic["purpose"] != "courtyard");
+        }
+        if required {
+            value["courtyard_required"] = json!(true);
+            value["format"] = json!(CURRENT_FORMAT);
+        }
+        (format!("footprints/{id}.json"), serde_json::to_string_pretty(&value).unwrap())
+    };
+    let documents: crate::library::sources::Documents = [
+        ("library.json".to_owned(), r#"{"format":"pcbcraft-library/1","id":"yards","name":"Courtyards","license":"MIT OR Apache-2.0"}"#.to_owned()),
+        footprint("required-bare", true, false),
+        footprint("required-drawn", true, true),
+        footprint("optional-bare", false, false),
+        {
+            let (_, text) = footprint("required-padless", true, false);
+            let mut value: Value = serde_json::from_str(&text).unwrap();
+            value["pads"] = json!([]);
+            value["non_plated_holes"] = json!([{"center":{"x_nm":0,"y_nm":0},"diameter_nm":1_000_000}]);
+            ("footprints/required-padless.json".to_owned(), serde_json::to_string_pretty(&value).unwrap())
+        },
+    ]
+    .into_iter()
+    .collect();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let loaded = session.execute(crate::library::sources::LOAD, &json!({"source":"yards","documents":documents})).unwrap();
+    let source = loaded.as_array().unwrap().iter().find(|source| source["source"] == "yards").unwrap();
+    assert_eq!(source["problems"], json!(["footprints/required-bare.json: footprint required-bare requires a courtyard but has none"]));
+
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.courtyard_required = true;
+    definition.graphics.retain(|graphic| graphic.purpose != GraphicPurpose::Courtyard);
+    definition.artwork.retain(|artwork| artwork.purpose != GraphicPurpose::Courtyard);
+    assert!(definition.missing_courtyard().is_some());
+    definition.pads.clear();
+    assert_eq!(definition.missing_courtyard(), None, "a footprint without pads needs no courtyard");
+}
+
+/// Bands conflict only when they share a positive thickness: flat bands and bands that only
+/// touch never do, whichever side they are on.
+#[test]
+fn height_band_meets_needs_positive_thickness() {
+    let band = |min_nm: i64, max_nm: Option<i64>| HeightBand { min_nm, max_nm };
+    let mm = 1_000_000;
+    for (a, b, meets) in [
+        (band(mm, Some(mm)), band(0, Some(5 * mm)), false),
+        (band(0, Some(0)), HeightBand::default(), false),
+        (band(0, Some(mm)), band(mm, Some(5 * mm)), false),
+        (band(0, Some(2 * mm)), band(mm, Some(5 * mm)), true),
+        (HeightBand::default(), HeightBand::default(), true),
+        (band(2 * mm, None), band(0, Some(3 * mm)), true),
+        (band(3 * mm, None), band(0, Some(3 * mm)), false),
+    ] {
+        assert_eq!(a.meets(b), meets, "{a:?} and {b:?}");
+        assert_eq!(b.meets(a), meets, "{b:?} and {a:?}");
+    }
+}
+
+/// The editor sets, keeps and clears the requirement and a symbol refuses it.
+/// Clearing the flag keeps the current format and advances the authored revision.
+#[test]
+fn courtyard_requirement_set_kept_and_cleared_by_the_editor() {
+    use crate::authoring::{Action, Item, Kind, Session as Editor};
+    let metadata = |item: &Item, courtyard_required| Action::Metadata {
+        name: item.name.clone(),
+        license: item.license.clone(),
+        source: item.source.clone(),
+        reference_prefix: item.reference_prefix.clone(),
+        default_value: item.default_value.clone(),
+        symbol_settings: None,
+        footprint_reference: None,
+        courtyard_required,
+        assembly_label: None,
+    };
+    let original = basic_components("resistor-0402").unwrap();
+    let mut editor = Editor::new(Item::edit_footprint(&original).unwrap(), true).unwrap();
+    let baseline = editor.snapshot().footprint().unwrap();
+    assert_eq!(baseline.format, CURRENT_FORMAT);
+    editor.execute(editor.revision(), metadata(&editor.snapshot(), Some(true))).unwrap();
+    let required = editor.snapshot().footprint().unwrap();
+    assert!(required.courtyard_required);
+    assert_eq!(required.format, CURRENT_FORMAT);
+    let bytes = write_saved(&required).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["courtyard_required"], true);
+    assert_eq!(*read_saved(&bytes).unwrap(), required);
+    let reopened = Item::edit_footprint(&required).unwrap();
+    assert!(reopened.courtyard_required);
+    assert_eq!(reopened.footprint().unwrap(), required);
+
+    editor.execute(editor.revision(), metadata(&editor.snapshot(), None)).unwrap();
+    assert!(editor.snapshot().courtyard_required, "an absent setting leaves the requirement alone");
+    editor.execute(editor.revision(), metadata(&editor.snapshot(), Some(false))).unwrap();
+    let mut cleared = editor.snapshot().footprint().unwrap();
+    assert!(!cleared.courtyard_required);
+    assert_eq!(cleared.format, CURRENT_FORMAT);
+    assert!(cleared.revision > required.revision);
+    let saved: Value = serde_json::from_slice(&write_saved(&cleared).unwrap()).unwrap();
+    assert!(saved.get("courtyard_required").is_none());
+    cleared.revision = baseline.revision;
+    assert_eq!(write_saved(&cleared).unwrap(), write_saved(&baseline).unwrap());
+
+    let mut symbol = Editor::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+    let before = symbol.snapshot();
+    let refused = symbol.execute(symbol.revision(), metadata(&before, Some(true))).unwrap_err();
+    assert_eq!(refused, "A courtyard requirement needs a footprint document.");
+    assert_eq!(symbol.snapshot(), before);
+    let mut item = (*before).clone();
+    item.courtyard_required = true;
+    assert!(item.validate().is_err(), "a symbol document cannot carry the requirement");
+}
+
+/// Absence is the only encoding for `courtyard_required: false`: every published footprint
+/// format and editable library-item draft rejects explicit `false` or `null`, and formats
+/// before format 22 (and drafts before format 13) also reject `true`.
+#[test]
+fn courtyard_required_false_is_rejected_across_formats_and_drafts() {
+    use crate::authoring::{Item, Kind};
+    use crate::board::padstack::{LandGeometry, LayerFeature, PadStack};
+
+    let smd = (*basic_components("resistor-0402").unwrap()).clone();
+    let mut format_1 = smd.clone();
+    format_1.format = LEGACY_FORMAT.into();
+    let mut format_4 = smd.clone();
+    format_4.format = NPTH_FORMAT.into();
+    format_4.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() });
+    let mut format_5 = smd.clone();
+    format_5.format = SLOT_FORMAT.into();
+    let pad = &mut format_5.pads[0];
+    pad.center = Point { x_nm: -3_000_000, y_nm: 0 };
+    pad.width_nm = 800_000;
+    pad.height_nm = 500_000;
+    pad.shape = PadShape::Oval;
+    pad.corner_radius_nm = 0;
+    pad.copper = CopperBinding::AllCopper;
+    pad.drill_nm = None;
+    pad.plated_slot = Some(crate::board::slot::PlatedSlot::new(200_000, 400_000, 0).unwrap());
+    let mut format_6 = smd.clone();
+    format_6.format = MIXED_HOLES_FORMAT.into();
+    let mut format_7 = smd.clone();
+    format_7.format = ORIENTATION_FORMAT.into();
+    let header = (*basic_components("header-1x02-254").unwrap()).clone();
+    let mut format_8 = header.clone();
+    format_8.format = PADSTACK_FORMAT.into();
+    let land = format_8.pads[1].land();
+    format_8.pads[1].opposite_copper = Some(LandGeometry { width_nm: land.width_nm + 30_000, height_nm: land.height_nm + 30_000, ..land });
+    let mut format_9 = header;
+    format_9.format = LAYER_PADSTACK_FORMAT.into();
+    format_9.pads[1].pad_stack = Some(Box::new(PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() }));
+    let mut format_21 = smd.clone();
+    format_21.format = ASSEMBLY_LABEL_FORMAT.into();
+    let mut format_22 = smd;
+    format_22.format = CURRENT_FORMAT.into();
+    format_22.artwork.push(banded(GraphicPurpose::Courtyard, 4_000_000, Some(0), Some(2_000_000)));
+
+    for (label, definition, accepts_true) in [
+        ("v1", &format_1, false),
+        ("v4", &format_4, false),
+        ("v5", &format_5, false),
+        ("v6", &format_6, false),
+        ("v7", &format_7, false),
+        ("v8", &format_8, false),
+        ("v9", &format_9, false),
+        ("v21", &format_21, false),
+        ("v22", &format_22, true),
+    ] {
+        let base: Value = serde_json::from_slice(&write_saved(definition).unwrap()).unwrap();
+        assert!(read_saved(&serde_json::to_vec(&base).unwrap()).is_ok(), "{label} baseline should decode");
+        for (bad_label, bad_value) in [("false", json!(false)), ("null", json!(null))] {
+            let mut mutated = base.clone();
+            mutated["courtyard_required"] = bad_value;
+            assert!(read_saved(&serde_json::to_vec(&mutated).unwrap()).is_err(), "{label} must reject courtyard_required={bad_label}");
+        }
+        let mut with_true = base;
+        with_true["courtyard_required"] = json!(true);
+        assert_eq!(read_saved(&serde_json::to_vec(&with_true).unwrap()).is_ok(), accepts_true, "{label} courtyard_required=true");
+    }
+
+    let draft_1 = Item::edit_footprint(&format_1).unwrap();
+    let draft_3 = Item::edit_footprint(&format_4).unwrap();
+    let draft_4 = Item::edit_footprint(&format_5).unwrap();
+    let draft_9 = Item::edit_footprint(&format_9).unwrap();
+    let draft_13 = Item::edit_footprint(&format_22).unwrap();
+    let symbol_draft = Item::new(Kind::Symbol).unwrap();
+
+    for (label, draft, accepts_true) in [
+        ("item/1", &draft_1, false),
+        ("item/3", &draft_3, false),
+        ("item/4", &draft_4, false),
+        ("item/9", &draft_9, false),
+        ("item/13", &draft_13, true),
+        ("symbol", &symbol_draft, false),
+    ] {
+        let base = serde_json::to_value(draft).unwrap();
+        assert!(Item::decode(&serde_json::to_vec(&base).unwrap()).is_ok(), "{label} baseline should decode");
+        for (bad_label, bad_value) in [("false", json!(false)), ("null", json!(null))] {
+            let mut mutated = base.clone();
+            mutated["courtyard_required"] = bad_value;
+            assert!(Item::decode(&serde_json::to_vec(&mutated).unwrap()).is_err(), "{label} must reject courtyard_required={bad_label}");
+        }
+        let mut with_true = base;
+        with_true["courtyard_required"] = json!(true);
+        assert_eq!(Item::decode(&serde_json::to_vec(&with_true).unwrap()).is_ok(), accepts_true, "{label} courtyard_required=true");
+    }
+}
+
+/// The newest format also carries plated slots and round non-plated holes beside a band, and
+/// such a footprint still counts as slotted.
+#[test]
+fn courtyard_band_with_slot_and_npth_round_trips() {
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    let pad = &mut definition.pads[0];
+    pad.center = Point { x_nm: -3_000_000, y_nm: 0 };
+    pad.width_nm = 800_000;
+    pad.height_nm = 500_000;
+    pad.shape = PadShape::Oval;
+    pad.corner_radius_nm = 0;
+    pad.copper = CopperBinding::AllCopper;
+    pad.drill_nm = None;
+    pad.plated_slot = Some(crate::board::slot::PlatedSlot::new(200_000, 400_000, 0).unwrap());
+    definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() });
+    definition.format = CURRENT_FORMAT.into();
+    definition.artwork.push(banded(GraphicPurpose::Courtyard, 4_000_000, Some(0), Some(2_000_000)));
+    let bytes = write_saved(&definition).unwrap();
+    let read = read_saved(&bytes).unwrap();
+    assert_eq!(*read, definition);
+    assert!(read.has_plated_slots());
+    assert_eq!(read.non_plated_holes.len(), 1);
+    let mut downgraded: Value = serde_json::from_slice(&bytes).unwrap();
+    downgraded["format"] = json!("pcbcraft-footprint/5");
+    assert!(read_saved(&serde_json::to_vec(&downgraded).unwrap()).is_err());
+}
+
+/// Editable footprint drafts use `pcbcraft-library-item/13` only while they record a courtyard
+/// height band or requirement. Drafts without them keep `/1`, `/3` or `/4` and their bytes,
+/// and height content under an older envelope label is refused on decode, as an older
+/// reader refuses the unknown fields.
+#[test]
+fn courtyard_height_drafts_take_their_own_library_item_format() {
+    use crate::authoring::{Action, Item, Kind, Primitive, Session as Editor};
+    const REFUSED: &str = "Invalid or oversized native library item.";
+    let format_of = |item: &Item| serde_json::from_slice::<Value>(&item.encode().unwrap()).unwrap()["format"].clone();
+    let relabel_refused = |item: &Item, labels: &[&str]| {
+        let value = serde_json::to_value(item).unwrap();
+        for label in labels {
+            let mut relabelled = value.clone();
+            relabelled["format"] = json!(label);
+            assert_eq!(Item::decode(&serde_json::to_vec(&relabelled).unwrap()).unwrap_err(), REFUSED, "{label}");
+        }
+    };
+    // Revision counters advance with every edit; everything else must return to the old bytes.
+    let content = |item: &Item| {
+        let mut value: Value = serde_json::from_slice(&item.encode().unwrap()).unwrap();
+        value.as_object_mut().unwrap().retain(|key, _| key != "revision" && key != "allocation");
+        value
+    };
+    let metadata = |item: &Item, courtyard_required| Action::Metadata {
+        name: item.name.clone(),
+        license: item.license.clone(),
+        source: item.source.clone(),
+        reference_prefix: item.reference_prefix.clone(),
+        default_value: item.default_value.clone(),
+        symbol_settings: None,
+        footprint_reference: None,
+        courtyard_required,
+        assembly_label: None,
+    };
+
+    let original = basic_components("resistor-0402").unwrap();
+    let mut editor = Editor::new(Item::edit_footprint(&original).unwrap(), true).unwrap();
+    let plain = editor.snapshot();
+    assert_eq!(format_of(&plain), "pcbcraft-library-item/1");
+    let encoded_plain = String::from_utf8(plain.encode().unwrap()).unwrap();
+    assert!(!encoded_plain.contains("height_min_nm") && !encoded_plain.contains("height_max_nm"));
+    assert!(!encoded_plain.contains("courtyard_required"));
+    relabel_refused(&plain, &["pcbcraft-library-item/12", "pcbcraft-library-item/13"]);
+
+    // A band on the existing courtyard rectangle needs the new envelope, and clearing it
+    // returns the draft to its old format and bytes.
+    let (rect_id, rect) = plain
+        .objects
+        .iter()
+        .find_map(|(id, primitive)| match primitive {
+            Primitive::Outline { graphic } if graphic.purpose == GraphicPurpose::Courtyard => Some((*id, graphic.clone())),
+            _ => None,
+        })
+        .unwrap();
+    let mut raised = rect.clone();
+    raised.height_min_nm = Some(200_000);
+    raised.height_max_nm = Some(800_000);
+    editor.execute(editor.revision(), Action::Replace { object: rect_id, primitive: Primitive::Outline { graphic: raised } }).unwrap();
+    let banded_draft = editor.snapshot();
+    assert_eq!(format_of(&banded_draft), "pcbcraft-library-item/13");
+    assert_eq!(Item::decode(&banded_draft.encode().unwrap()).unwrap(), *banded_draft);
+    relabel_refused(&banded_draft, &["pcbcraft-library-item/1", "pcbcraft-library-item/3", "pcbcraft-library-item/4"]);
+    editor.execute(editor.revision(), Action::Replace { object: rect_id, primitive: Primitive::Outline { graphic: rect } }).unwrap();
+    assert_eq!(format_of(&editor.snapshot()), "pcbcraft-library-item/1");
+    assert_eq!(content(&editor.snapshot()), content(&plain));
+
+    // The requirement flag alone selects the same envelope, and clearing it restores the old one.
+    editor.execute(editor.revision(), metadata(&editor.snapshot(), Some(true))).unwrap();
+    let required = editor.snapshot();
+    assert_eq!(format_of(&required), "pcbcraft-library-item/13");
+    assert_eq!(serde_json::to_value(required.as_ref()).unwrap()["courtyard_required"], true);
+    assert_eq!(Item::decode(&required.encode().unwrap()).unwrap(), *required);
+    relabel_refused(&required, &["pcbcraft-library-item/1"]);
+    editor.execute(editor.revision(), metadata(&editor.snapshot(), Some(false))).unwrap();
+    assert_eq!(content(&editor.snapshot()), content(&plain));
+
+    // Holes and slots keep their envelopes until a band appears; the new envelope carries them
+    // all, and removing the band falls back to the hole format.
+    let mut holes = (*original).clone();
+    holes.format = CURRENT_FORMAT.into();
+    holes.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() });
+    let mut slotted = holes.clone();
+    let pad = &mut slotted.pads[0];
+    pad.center = Point { x_nm: -3_000_000, y_nm: 0 };
+    pad.width_nm = 800_000;
+    pad.height_nm = 500_000;
+    pad.shape = PadShape::Oval;
+    pad.corner_radius_nm = 0;
+    pad.copper = CopperBinding::AllCopper;
+    pad.drill_nm = None;
+    pad.plated_slot = Some(crate::board::slot::PlatedSlot::new(200_000, 400_000, 0).unwrap());
+    for (definition, hole_format) in [(holes, "pcbcraft-library-item/3"), (slotted, "pcbcraft-library-item/4")] {
+        let mut editor = Editor::new(Item::edit_footprint(&definition).unwrap(), true).unwrap();
+        let before = editor.snapshot();
+        assert_eq!(format_of(&before), hole_format);
+        let artwork = banded(GraphicPurpose::Courtyard, 4_000_000, Some(0), Some(2_000_000));
+        editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
+        let with_band = editor.snapshot();
+        assert_eq!(format_of(&with_band), "pcbcraft-library-item/13");
+        assert_eq!(Item::decode(&with_band.encode().unwrap()).unwrap(), *with_band);
+        assert_eq!(with_band.footprint().unwrap().has_plated_slots(), definition.has_plated_slots());
+        relabel_refused(&with_band, &[hole_format]);
+        let added = *with_band.objects.keys().find(|id| !before.objects.contains_key(*id)).unwrap();
+        editor.execute(editor.revision(), Action::Delete { objects: vec![added] }).unwrap();
+        assert_eq!(content(&editor.snapshot()), content(&before));
+    }
+
+    // Symbols never use the footprint height envelope.
+    let mut symbol = serde_json::to_value(Item::new(Kind::Symbol).unwrap()).unwrap();
+    symbol["format"] = json!("pcbcraft-library-item/13");
+    assert_eq!(Item::decode(&serde_json::to_vec(&symbol).unwrap()).unwrap_err(), REFUSED);
+}
+
+/// Formats 21 and 22 round-trip with and without assembly label settings, accept every earlier
+/// hole feature, and refuse malformed settings or settings in an earlier format. Existing
+/// footprints keep their format and bytes.
+#[test]
+fn assembly_label_native_codec_round_trips_format_21() {
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    let legacy = write_saved(&definition).unwrap();
+    assert_eq!(*read_saved(&legacy).unwrap(), definition, "an existing format still reads");
+    assert_eq!(write_saved(&read_saved(&legacy).unwrap()).unwrap(), legacy, "and re-saves unchanged");
+    assert!(!String::from_utf8(legacy.clone()).unwrap().contains("assembly_label"));
+
+    definition.format = ASSEMBLY_LABEL_FORMAT.into();
+    let bare = write_saved(&definition).unwrap();
+    assert_eq!(*read_saved(&bare).unwrap(), definition, "format 21 without settings round-trips");
+    let value: Value = serde_json::from_slice(&bare).unwrap();
+    assert!(value.get("assembly_label").is_none(), "omitted settings are not written");
+
+    let size = crate::board::reference::Size { height_nm: 800_000, stroke_width_nm: 120_000 };
+    let label = AssemblyLabel { position: Some(Point { x_nm: 300_000, y_nm: -200_000 }), rotation: Some(90), size: Some(size) };
+    definition.assembly_label = Some(label);
+    let bytes = write_saved(&definition).unwrap();
+    assert_eq!(*read_saved(&bytes).unwrap(), definition, "format 21 with settings round-trips");
+    let mut v22 = definition.clone();
+    v22.format = CURRENT_FORMAT.into();
+    assert_eq!(*read_saved(&write_saved(&v22).unwrap()).unwrap(), v22, "format 22 with settings round-trips");
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        value["assembly_label"],
+        json!({"position":{"x_nm":300_000,"y_nm":-200_000},"rotation":90,"size":{"height_nm":800_000,"stroke_width_nm":120_000}})
+    );
+    definition.assembly_label = Some(AssemblyLabel { rotation: Some(45), ..AssemblyLabel::default() });
+    let value_rotation_only: Value = serde_json::from_slice(&write_saved(&definition).unwrap()).unwrap();
+    assert_eq!(value_rotation_only["assembly_label"], json!({"rotation":45}), "each setting is optional");
+
+    let size_error = "stroke width at most half the height";
+    for (invalid, expected) in [
+        (Value::Null, "invalid type: null"),
+        (json!({}), "Omit empty assembly label settings"),
+        (json!({"rotation":360}), "0 through 359 degrees"),
+        (json!({"rotation":null}), "invalid type: null"),
+        (json!({"position":{"x_nm":i64::MAX,"y_nm":0}}), "reference offset limit"),
+        (json!({"size":{"height_nm":0,"stroke_width_nm":0}}), size_error),
+        (json!({"size":{"height_nm":10_000_001,"stroke_width_nm":1}}), size_error),
+        (json!({"size":{"height_nm":800_000,"stroke_width_nm":400_001}}), size_error),
+        (json!({"text":"R1"}), "unknown field `text`"),
+        (json!([{"x_nm":0,"y_nm":0}, 90]), "expected an object"),
+        (json!({"size":[800_000, 120_000]}), "expected an object"),
+        (json!({"position":[0, 0]}), "expected an object"),
+    ] {
+        let mut changed = value.clone();
+        changed["assembly_label"] = invalid;
+        let error = read_saved(&serde_json::to_vec(&changed).unwrap()).unwrap_err();
+        assert!(error.contains(expected), "unexpected error: {error}");
+    }
+    let mut mixed = (*basic_components("resistor-0402").unwrap()).clone();
+    mixed.format = MIXED_HOLES_FORMAT.into();
+    mixed.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 2_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() });
+    let saved_mixed = write_saved(&mixed).unwrap();
+    let read_mixed = read_saved(&saved_mixed).unwrap();
+    assert_eq!(*read_mixed, mixed);
+    assert_eq!(write_saved(&read_mixed).unwrap(), saved_mixed);
+
+    for format in [
+        LEGACY_FORMAT,
+        NPTH_FORMAT,
+        SLOT_FORMAT,
+        MIXED_HOLES_FORMAT,
+        ORIENTATION_FORMAT,
+        PADSTACK_FORMAT,
+        LAYER_PADSTACK_FORMAT,
+        POLYGON_PAD_FORMAT,
+        USER_ARTWORK_FORMAT,
+        WINDOWED_PASTE_FORMAT,
+    ] {
+        let mut downgraded = value.clone();
+        downgraded["format"] = json!(format);
+        assert_eq!(
+            read_saved(&serde_json::to_vec(&downgraded).unwrap()).unwrap_err(),
+            "assembly label settings require footprint format 21 or 22",
+            "{format}"
+        );
+    }
+    let mut unknown = value;
+    unknown["format"] = json!("pcbcraft-footprint/2");
+    assert_eq!(read_saved(&serde_json::to_vec(&unknown).unwrap()).unwrap_err(), "unsupported footprint format pcbcraft-footprint/2");
+    definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 2_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() });
+    assert_eq!(*read_saved(&write_saved(&definition).unwrap()).unwrap(), definition, "format 21 also carries holes");
+    definition.pads[0].pad_stack = Some(Box::new(crate::board::padstack::PadStack {
+        mounting_mask: Some(crate::board::padstack::LayerFeature::Omitted),
+        ..crate::board::padstack::PadStack::default()
+    }));
+    assert_eq!(*read_saved(&write_saved(&definition).unwrap()).unwrap(), definition, "format 21 also carries per-layer pad stacks");
+}
+
+/// The current format also carries separate paste openings, which format 15 requires and the
+/// other historical formats refuse, and it keeps them beside assembly label settings.
+#[test]
+fn current_format_carries_windowed_paste_openings() {
+    use crate::board::padstack::{LandGeometry, OffsetLand, PadStack};
+    let window = |x_nm, y_nm| OffsetLand {
+        geometry: LandGeometry { width_nm: 200_000, height_nm: 200_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+        offset: Point { x_nm, y_nm },
+    };
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = CURRENT_FORMAT.into();
+    definition.pads[0].pad_stack = Some(Box::new(PadStack {
+        mounting_paste_openings: [(-130_000, -130_000), (130_000, -130_000), (-130_000, 130_000), (130_000, 130_000)]
+            .map(|(x, y)| window(x, y))
+            .into(),
+        ..PadStack::default()
+    }));
+    definition.assembly_label = Some(AssemblyLabel { rotation: Some(90), ..AssemblyLabel::default() });
+    definition.validate().unwrap();
+    let bytes = write_saved(&definition).unwrap();
+    let reopened = read_saved(&bytes).unwrap();
+    assert_eq!(*reopened, definition);
+    assert_eq!(write_saved(&reopened).unwrap(), bytes);
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["format"], CURRENT_FORMAT);
+    assert_eq!(value["pads"][0]["pad_stack"]["mounting_paste_openings"].as_array().unwrap().len(), 4);
+    assert_eq!(value["assembly_label"], json!({"rotation": 90}));
+
+    let mut historical = value;
+    historical.as_object_mut().unwrap().remove("assembly_label");
+    historical["format"] = json!(WINDOWED_PASTE_FORMAT);
+    read_saved(&serde_json::to_vec(&historical).unwrap()).unwrap();
+    historical["format"] = json!(USER_ARTWORK_FORMAT);
+    let error = read_saved(&serde_json::to_vec(&historical).unwrap()).unwrap_err();
+    assert!(error.contains("separate paste openings require"), "unexpected error: {error}");
+}
+
+/// The current format also carries the format 14 records, which a format 14 file keeps without
+/// label settings. The body centre counts fabrication-layer shapes, and non-plated slots when the
+/// footprint has no body or pads.
+#[test]
+fn current_format_carries_format_14_records_and_bounds_their_body() {
+    use crate::{
+        board::{
+            slot::MechanicalSlot,
+            user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = CURRENT_FORMAT.into();
+    definition.graphics.clear();
+    definition.artwork.clear();
+    definition.silkscreen.clear();
+    definition.pads.clear();
+    definition.mechanical_slots.push(MechanicalSlot {
+        center: point(2_000_000, 1_000_000),
+        width_nm: 1_000_000,
+        length_nm: 3_000_000,
+        rotation_mdeg: 0,
+        mounting_mask: false,
+        opposite_mask: false,
+    });
+    assert_eq!(definition.body_centre(), point(2_000_000, 1_000_000), "a slot-only footprint centres on its slot");
+    definition.assembly_label = Some(AssemblyLabel { rotation: Some(90), ..AssemblyLabel::default() });
+    let saved = write_saved(&definition).unwrap();
+    assert_eq!(*read_saved(&saved).unwrap(), definition, "format 21 carries a slot and label settings");
+
+    definition.format = USER_ARTWORK_FORMAT.into();
+    assert_eq!(write_saved(&definition).unwrap_err(), "assembly label settings require footprint format 21 or 22");
+    definition.assembly_label = None;
+    assert_eq!(*read_saved(&write_saved(&definition).unwrap()).unwrap(), definition, "format 14 still reads without label settings");
+    definition.format = ORIENTATION_FORMAT.into();
+    assert!(write_saved(&definition).unwrap_err().contains("require pcbcraft-footprint/14, pcbcraft-footprint/21 or pcbcraft-footprint/22"));
+
+    definition.format = CURRENT_FORMAT.into();
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Opposite },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: point(-6_000_000, -2_000_000), max: point(-2_000_000, 4_000_000) },
+            stroke_nm: 100_000,
+            fill: Fill::None,
+        },
+    });
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::User { id: "guide".into() },
+        shape: Graphic { geometry: Geometry::Line { from: point(50_000_000, 0), to: point(60_000_000, 0) }, stroke_nm: 100_000, fill: Fill::None },
+    });
+    assert_eq!(definition.body_centre(), point(-4_000_000, 1_000_000), "fabrication shapes bound the body; user-layer guides do not");
+}
+
+/// Omitted settings put the label on the body centre: the middle of the fabrication outline, or
+/// of the pads and holes when there is no outline, unrotated and at the default size. Explicit
+/// settings place, rotate and size the designator lettering about its own centre.
+#[test]
+fn omitted_assembly_label_settings_resolve_to_the_body_centre() {
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = CURRENT_FORMAT.into();
+    definition.graphics.clear();
+    definition.artwork.clear();
+    let pads_only = definition.body_centre();
+    let (left, right) = (
+        definition.pads.iter().map(|pad| pad.center.x_nm - pad.width_nm / 2).min().unwrap(),
+        definition.pads.iter().map(|pad| pad.center.x_nm + pad.width_nm / 2).max().unwrap(),
+    );
+    assert!((pads_only.x_nm - (left + (right - left) / 2)).abs() <= 1);
+    let body = GraphicRect {
+        purpose: GraphicPurpose::Fabrication,
+        center: Point { x_nm: 2_000_000, y_nm: -1_000_000 },
+        width_nm: 1_000_000,
+        height_nm: 600_000,
+        rotation: 0,
+        height_min_nm: None,
+        height_max_nm: None,
+    };
+    definition.graphics.push(body.clone());
+    definition.graphics.push(GraphicRect { purpose: GraphicPurpose::Courtyard, center: Point { x_nm: -9_000_000, y_nm: 0 }, ..body });
+    assert_eq!(definition.body_centre(), Point { x_nm: 2_000_000, y_nm: -1_000_000 }, "only the fabrication body counts");
+    let resolved = definition.assembly_label();
+    assert_eq!(
+        resolved,
+        ResolvedAssemblyLabel { position: Point { x_nm: 2_000_000, y_nm: -1_000_000 }, rotation: 0, size: AssemblyLabel::DEFAULT_SIZE }
+    );
+
+    let bounds = |paths: &[Vec<Point>]| {
+        let xs = || paths.iter().flatten().map(|p| p.x_nm);
+        let ys = || paths.iter().flatten().map(|p| p.y_nm);
+        [xs().min().unwrap(), ys().min().unwrap(), xs().max().unwrap(), ys().max().unwrap()]
+    };
+    let centred = definition.assembly_label_paths("R12");
+    let [x0, y0, x1, y1] = bounds(&centred);
+    assert!(((x0 + x1) / 2 - 2_000_000).abs() <= 1 && ((y0 + y1) / 2 + 1_000_000).abs() <= 1, "the lettering is centred on the body");
+    assert_ne!(centred, definition.assembly_label_paths("R1"), "the text is the designator");
+    assert!(definition.assembly_label_paths("").is_empty());
+
+    let position = Point { x_nm: 500_000, y_nm: 250_000 };
+    let size = crate::board::reference::Size { height_nm: 2_000_000, stroke_width_nm: 200_000 };
+    definition.assembly_label = Some(AssemblyLabel { position: Some(position), rotation: None, size: Some(size) });
+    let [ux0, uy0, ux1, uy1] = bounds(&definition.assembly_label_paths("R12"));
+    assert!(((ux0 + ux1) / 2 - position.x_nm).abs() <= 1 && ((uy0 + uy1) / 2 - position.y_nm).abs() <= 1, "the lettering is centred on the position");
+    assert!(ux1 - ux0 > x1 - x0 && uy1 - uy0 > y1 - y0, "a larger size draws larger text");
+    definition.assembly_label = Some(AssemblyLabel { rotation: Some(90), ..definition.assembly_label.unwrap() });
+    let [tx0, ty0, tx1, ty1] = bounds(&definition.assembly_label_paths("R12"));
+    assert!(((tx0 + tx1) / 2 - position.x_nm).abs() <= 1 && ((ty0 + ty1) / 2 - position.y_nm).abs() <= 1, "it turns about its centre");
+    assert!(((ty1 - ty0) - (ux1 - ux0)).abs() <= 2 && ((tx1 - tx0) - (uy1 - uy0)).abs() <= 2, "a quarter turn swaps the extents");
+}
+
+/// Without a fabrication body, a circular pad bounds the body by its diameter at any rotation,
+/// so turning it does not move the default label; other shapes use their rotated contour.
+#[test]
+fn circular_pad_rotation_does_not_move_the_body_centre() {
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.graphics.clear();
+    definition.artwork.clear();
+    let circle = RectPad {
+        center: Point { x_nm: 0, y_nm: 0 },
+        width_nm: 2_000_000,
+        height_nm: 2_000_000,
+        rotation: 0,
+        shape: PadShape::Circle,
+        corner_radius_nm: 0,
+        ..definition.pads[0].clone()
+    };
+    definition.pads = vec![circle.clone(), RectPad { number: "2".into(), center: Point { x_nm: 10_000_000, y_nm: 0 }, rotation: 45, ..circle }];
+    assert_eq!(definition.body_centre(), Point { x_nm: 5_000_000, y_nm: 0 }, "a turned circle keeps its bounds");
+    definition.pads[1].shape = PadShape::Rectangle;
+    assert!(definition.body_centre().x_nm > 5_000_000, "a turned rectangle reaches further");
+}
+
+/// Without a fabrication body, a pad bounds the body by the copper it has on the mounting face:
+/// an offset override moves the bounds, a pad without one keeps its base land, and an omitted
+/// mounting-face land adds no bounds at all.
+#[test]
+fn mounting_face_copper_override_bounds_the_body() {
+    use crate::board::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack};
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.graphics.clear();
+    definition.artwork.clear();
+    let circle = RectPad {
+        center: Point { x_nm: 0, y_nm: 0 },
+        width_nm: 2_000_000,
+        height_nm: 2_000_000,
+        rotation: 0,
+        shape: PadShape::Circle,
+        corner_radius_nm: 0,
+        pad_stack: None,
+        ..definition.pads[0].clone()
+    };
+    definition.pads = vec![circle.clone(), RectPad { number: "2".into(), center: Point { x_nm: 10_000_000, y_nm: 0 }, ..circle }];
+    assert_eq!(definition.body_centre(), Point { x_nm: 5_000_000, y_nm: 0 }, "pads without an override keep their base-land bounds");
+    let mounting =
+        |feature| Some(Box::new(PadStack { copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature }], ..PadStack::default() }));
+    // The override moves pad 2's copper 2 mm right: the body now spans -1 mm to 13 mm.
+    let moved = OffsetLand { geometry: definition.pads[1].land(), offset: Point { x_nm: 2_000_000, y_nm: 0 } };
+    definition.pads[1].pad_stack = mounting(LayerFeature::Shape { land: moved });
+    let centre = definition.body_centre();
+    assert!((centre.x_nm - 6_000_000).abs() <= 2 && centre.y_nm.abs() <= 2, "the overriding mounting-face copper bounds the body: {centre:?}");
+    // Omitting pad 2's mounting-face copper leaves only pad 1, centred on the origin.
+    definition.pads[1].pad_stack = mounting(LayerFeature::Omitted);
+    let centre = definition.body_centre();
+    assert!(centre.x_nm.abs() <= 2 && centre.y_nm.abs() <= 2, "an omitted land does not count its base land as copper: {centre:?}");
+}
+
+/// A rotated oval or rounded rectangle bounds the body by its rounded copper outline, not by the
+/// corners of its unrounded rectangle, so the default label sits on the copper's true centre.
+#[test]
+fn rotated_rounded_pads_bound_the_body_by_their_contour() {
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.graphics.clear();
+    definition.artwork.clear();
+    let circle = RectPad {
+        center: Point { x_nm: 0, y_nm: 0 },
+        width_nm: 2_000_000,
+        height_nm: 2_000_000,
+        rotation: 0,
+        shape: PadShape::Circle,
+        corner_radius_nm: 0,
+        ..definition.pads[0].clone()
+    };
+    let oval = RectPad {
+        number: "2".into(),
+        center: Point { x_nm: 10_000_000, y_nm: 0 },
+        width_nm: 4_000_000,
+        rotation: 45,
+        shape: PadShape::Oval,
+        ..circle.clone()
+    };
+    definition.pads = vec![circle, oval];
+    // The oval's right end reaches 10 mm + 1 mm * cos 45 degrees + its 1 mm end radius.
+    let centre = definition.body_centre();
+    assert!((centre.x_nm - 5_353_553).abs() <= 2, "the oval's rounded end bounds the body: {centre:?}");
+    assert!(centre.y_nm.abs() <= 2, "the oval is symmetric about the axis: {centre:?}");
+    definition.pads[1].shape = PadShape::RoundedRectangle;
+    definition.pads[1].corner_radius_nm = 500_000;
+    // 10 mm + (1.5 mm + 0.5 mm) * cos 45 degrees + the 0.5 mm corner radius.
+    let centre = definition.body_centre();
+    assert!((centre.x_nm - 5_457_107).abs() <= 2, "the rounded corner bounds the body: {centre:?}");
+}
+
+/// Pads near the ±100 mm coordinate limit can have copper extents whose raw bounding-box centre
+/// lies past ±100 mm; `body_centre()` clamps the default so an explicit custom label stays valid.
+#[test]
+fn body_centre_clamps_extreme_pad_extents_within_offset_limit() {
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = CURRENT_FORMAT.into();
+    definition.graphics.clear();
+    definition.artwork.clear();
+    let template =
+        RectPad { width_nm: 200_000, height_nm: 200_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0, ..definition.pads[0].clone() };
+    definition.pads = vec![
+        RectPad { number: "1".into(), center: Point { x_nm: 99_000_000, y_nm: -99_000_000 }, ..template.clone() },
+        RectPad {
+            number: "2".into(),
+            center: Point { x_nm: 100_000_000, y_nm: -100_000_000 },
+            width_nm: 10_000_000,
+            height_nm: 10_000_000,
+            ..template
+        },
+    ];
+    definition.validate().unwrap();
+    assert_eq!(definition.body_centre(), Point { x_nm: MAX_OFFSET_NM, y_nm: -MAX_OFFSET_NM });
+    let explicit = AssemblyLabel { position: Some(definition.assembly_label().position), ..AssemblyLabel::default() };
+    assert!(explicit.validate().is_ok());
+}
+
+/// Fixture: a footprint authored in the Footprint Editor saves as format 22 even without assembly
+/// label or courtyard settings, and adding, reopening and resetting the settings keeps format 22.
+/// Forking an existing footprint writes a new format-22 footprint and leaves the original in its own format.
+#[test]
+fn new_footprints_save_as_format_22() {
+    use crate::authoring::{Action, Item, Kind};
+    let metadata = |item: &Item, assembly_label: Option<Option<AssemblyLabel>>| Action::Metadata {
+        name: item.name.clone(),
+        license: item.license.clone(),
+        source: item.source.clone(),
+        reference_prefix: item.reference_prefix.clone(),
+        default_value: item.default_value.clone(),
+        symbol_settings: None,
+        footprint_reference: None,
+        courtyard_required: None,
+        assembly_label: assembly_label.map(Box::new),
+    };
+    let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    assert_eq!(editor.snapshot().footprint().unwrap().format, CURRENT_FORMAT);
+    assert_eq!(editor.snapshot().format(), "pcbcraft-library-item/1", "the editor draft keeps its format");
+    let label = AssemblyLabel { rotation: Some(180), ..AssemblyLabel::default() };
+    editor.execute(editor.revision(), metadata(&editor.snapshot(), Some(Some(label)))).unwrap();
+    let definition = editor.snapshot().footprint().unwrap();
+    assert_eq!((definition.format.as_str(), definition.assembly_label), (CURRENT_FORMAT, Some(label)));
+    let reopened = Item::edit_footprint(&definition).unwrap().footprint().unwrap();
+    assert_eq!((reopened.format, reopened.assembly_label), (definition.format.clone(), Some(label)), "reopening keeps the settings");
+    editor.execute(editor.revision(), metadata(&editor.snapshot(), Some(None))).unwrap();
+    let reset = editor.snapshot().footprint().unwrap();
+    assert_eq!((reset.format.as_str(), reset.assembly_label), (CURRENT_FORMAT, None), "reset keeps format 22");
+    let reopened = Item::edit_footprint(&reset).unwrap();
+    assert_eq!(reopened.footprint().unwrap().format, CURRENT_FORMAT, "a reopened footprint keeps format 22");
+    assert_eq!(serde_json::to_value(&reopened).unwrap()["format"], "pcbcraft-library-item/1");
+
+    let original = basic_components("resistor-0402").unwrap();
+    let mut fork = crate::authoring::Session::new(Item::from_footprint(&original).unwrap(), false).unwrap();
+    assert_eq!(fork.snapshot().footprint().unwrap().format, CURRENT_FORMAT, "a fork is a new footprint");
+    assert_eq!(write_saved(&original).unwrap(), write_saved(&basic_components("resistor-0402").unwrap()).unwrap());
+    assert_eq!(original.format, LEGACY_FORMAT, "the existing footprint keeps its format");
+    fork.execute(fork.revision(), metadata(&fork.snapshot(), Some(Some(label)))).unwrap();
+    let labelled = fork.snapshot().footprint().unwrap();
+    assert_eq!(labelled.format, CURRENT_FORMAT);
+    assert_eq!(labelled.pads, original.pads);
+
+    let s = place_mounting_fixture(fork.snapshot().as_ref(), false);
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let pinned = saved.iter().find(|(path, _)| path.starts_with("library/footprints/") && path.contains(&labelled.id)).unwrap().1;
+    let pinned: Value = serde_json::from_slice(pinned).unwrap();
+    assert_eq!((pinned["format"].as_str(), &pinned["assembly_label"]), (Some(CURRENT_FORMAT), &json!({"rotation":180})));
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved, "a placed format-22 footprint re-saves unchanged");
 }
 
 /// Load an authored fixture and place its mapped component. Route tests optionally connect
@@ -110,7 +1150,7 @@ fn place_mounting_fixture(item: &crate::authoring::Item, connected: bool) -> Ses
 fn mounting_route_fixture(connected: bool) -> Session {
     use crate::authoring::{Action, Item, Kind, Primitive};
     let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
-    let hole = CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 };
+    let hole = CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() };
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     place_mounting_fixture(editor.snapshot().as_ref(), connected)
 }
@@ -156,7 +1196,7 @@ fn mounting_route(s: &Session, distance_nm: i64, two_transitions: bool) -> Value
     let layers = copper_layers(s);
     let footprint = board.footprints().next().unwrap();
     let start = footprint.pads.iter().find(|pad| pad.number == "2").unwrap().center;
-    let hole = footprint.non_plated_holes[0];
+    let hole = &footprint.non_plated_holes[0];
     let end = Point { x_nm: hole.center.x_nm + distance_nm, y_nm: hole.center.y_nm };
     let mut points = vec![start, Point { x_nm: start.x_nm, y_nm: -3_000_000 }, Point { x_nm: end.x_nm, y_nm: -3_000_000 }, end];
     let mut changes = vec![json!({"at":3,"layer":layers[1]})];
@@ -233,7 +1273,9 @@ fn circular_npth_is_mechanical_through_transform_copy_history_and_reopen() {
         editor
             .execute(
                 editor.revision(),
-                Action::Insert { primitive: Primitive::NonPlatedHole { hole: CircularNpth { center, diameter_nm: 3_200_000 } } },
+                Action::Insert {
+                    primitive: Primitive::NonPlatedHole { hole: CircularNpth { center, diameter_nm: 3_200_000, machining: Vec::new() } },
+                },
             )
             .unwrap();
     }
@@ -246,7 +1288,8 @@ fn circular_npth_is_mechanical_through_transform_copy_history_and_reopen() {
     wrong_envelope["format"] = json!("pcbcraft-library-item/1");
     assert_eq!(Item::decode(&serde_json::to_vec(&wrong_envelope).unwrap()).unwrap_err(), "Invalid or oversized native library item.");
     let current = editor.revision();
-    let invalid = Action::Insert { primitive: Primitive::NonPlatedHole { hole: CircularNpth { center: centers[0], diameter_nm: 0 } } };
+    let invalid =
+        Action::Insert { primitive: Primitive::NonPlatedHole { hole: CircularNpth { center: centers[0], diameter_nm: 0, machining: Vec::new() } } };
     for (revision, expected) in [
         (current - 1, "Library document changed; inspect it before editing."),
         (current, "invalid circular non-plated hole count, centre or finished diameter"),
@@ -358,7 +1401,7 @@ fn circular_npth_is_mechanical_through_transform_copy_history_and_reopen() {
         pasted.non_plated_holes,
         transformed
             .iter()
-            .map(|hole| CircularNpth { center: Point { x_nm: hole.center.x_nm + 30_000_000, y_nm: hole.center.y_nm + 10_000_000 }, ..*hole })
+            .map(|hole| CircularNpth { center: Point { x_nm: hole.center.x_nm + 30_000_000, y_nm: hole.center.y_nm + 10_000_000 }, ..hole.clone() })
             .collect::<Vec<_>>()
     );
     let bytes = encode_documents(after_copy.clone()).unwrap();
@@ -407,6 +1450,8 @@ fn library_and_board_reference_offsets_are_additive() {
                 default_value: before.default_value.clone(),
                 symbol_settings: None,
                 footprint_reference: Some(FootprintReferenceSettings { enabled: true, offset: default }),
+                courtyard_required: None,
+                assembly_label: None,
             },
         )
         .unwrap();
@@ -469,7 +1514,7 @@ fn smd_geometry_and_three_terminal_mappings_are_pinned_and_persistent() {
     }
     let bytes = encode_documents(snapshot.clone()).unwrap();
     assert!(bytes.contains_key("library/footprints/basic-components/resistor-0402.r4.json"));
-    assert!(bytes.contains_key("library/footprints/basic-components/sot23.r4.json"));
+    assert!(bytes.contains_key("library/footprints/basic-components/sot23.r5.json"));
     assert!(std::str::from_utf8(&bytes[&crate::persistence::test_board_path(&bytes)]).unwrap().contains(crate::persistence::CURRENT_BOARD_FORMAT));
     assert_eq!(encode_documents(decode_documents(&bytes).unwrap()).unwrap(), bytes);
     assert_eq!(encode_documents(decode_packed(&encode_packed(snapshot.clone()).unwrap()).unwrap().project).unwrap(), bytes);
@@ -529,7 +1574,7 @@ fn invalid_physical_footprints_and_mappings_are_atomic() {
     }
     assign(&mut s, &q, "sot23", json!({"1":"1","2":"2","3":"3"}));
     let docs = encode_documents(s.snapshot().unwrap()).unwrap();
-    let path = "library/footprints/basic-components/sot23.r4.json";
+    let path = "library/footprints/basic-components/sot23.r5.json";
     for (pointer, value) in [
         ("/pads/0/width_nm", json!(0)),
         ("/pads/1/number", json!("1")),
@@ -539,6 +1584,7 @@ fn invalid_physical_footprints_and_mappings_are_atomic() {
         ("/pads/0/drill_nm", json!(100_000)),
         ("/pads/0/shape", json!("circle")),
         ("/format", json!("pcbcraft-footprint/2")),
+        ("/assembly_label", json!({"rotation":90})),
     ] {
         let mut bad = docs.clone();
         let mut d: Value = serde_json::from_slice(&bad[path]).unwrap();
@@ -699,7 +1745,7 @@ fn zone_fill_clears_non_plated_openings_without_electrical_contact() {
     drc::tests::outline(&mut s);
     let v = view(&s);
     let footprint = v.footprints().next().unwrap();
-    let hole = footprint.non_plated_holes[0];
+    let hole = &footprint.non_plated_holes[0];
     let target = v.net_class_target_for_copper(&format!("{}:2", footprint.id)).unwrap().unwrap();
     let bounds = [[-5_000_000, -5_000_000], [25_000_000, -5_000_000], [25_000_000, 35_000_000], [-5_000_000, 35_000_000]]
         .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
@@ -725,4 +1771,23 @@ fn zone_fill_clears_non_plated_openings_without_electrical_contact() {
         assert_eq!(island.region.contains([edge - 10_000, hole.center.y_nm]).unwrap(), Some(false));
         assert_eq!(island.region.contains([edge + 10_000, hole.center.y_nm]).unwrap(), Some(true));
     }
+}
+
+/// The full reference survives a clearance concern at the +0.1 mm Y offset from #613.
+#[test]
+fn reference_preview_warns_without_trimming_the_ink() {
+    use crate::authoring::{Item, Kind};
+    let mut item = Item::new(Kind::Footprint).unwrap();
+    item.reference_font = Some("pcbcraft-technical-1".into());
+    let preview = |item: &Item| item.footprint().unwrap().reference_preview("REF", Default::default(), super::super::DEFAULT_REFERENCE_OFFSET);
+    let (paths, trimmed) = preview(&item);
+    assert!(!paths.is_empty());
+    assert!(!trimmed, "the default offset clears the pads");
+    item.reference_offset = Some(Point { x_nm: 0, y_nm: 100_000 });
+    let (paths, trimmed) = preview(&item);
+    assert!(trimmed, "+0.1 mm Y moves the reference into the clearance");
+    let printed = item.footprint().unwrap().reference_paths("REF", Default::default(), super::super::DEFAULT_REFERENCE_OFFSET);
+    assert_eq!(paths, printed, "fabrication and the preview retain the same strokes");
+    item.reference_offset = Some(Point { x_nm: 0, y_nm: -100_000 });
+    assert!(!preview(&item).1, "moving out of the clearance clears the warning");
 }

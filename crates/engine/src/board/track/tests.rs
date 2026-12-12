@@ -17,9 +17,13 @@ fn pad_contours_test_contact_with_round_track_ends() {
             corners,
             layers: Vec::new(),
             net: None,
+            role_membership: None,
             plated_slot: None,
+            group: 0,
+            asymmetric_drill: None,
             center: Point { x_nm: 0, y_nm: 0 },
-            shape,
+            shape: shape.clone(),
+            analytic: None,
             corner_radius_nm,
             size_nm: (2 * half_x, 2 * half_y),
         };
@@ -330,6 +334,31 @@ fn invalid_layer_changes_and_deletes_change_nothing() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
 
+/// A layer change on the first vertex is refused with a message that names the change, its
+/// vertex, the vertices it could use and the `layer` parameter for the starting layer (#868).
+#[test]
+fn a_layer_change_on_the_first_vertex_names_the_rule() {
+    let mut s = routed_fixture();
+    let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let p = |x| Point { x_nm: x, y_nm: 20_000_000 };
+    let points = [p(0), p(2_000_000), p(4_000_000), p(6_000_000)];
+    let Err(CommandError::InvalidParams(message)) = route_with_vias(&mut s, front, &points, &[(0, back)]) else { panic!("refused") };
+    assert!(message.starts_with("layer change 1 is at vertex 0; each change must be at a vertex from 1 to 3 of the 4 points"), "{message}");
+    assert!(message.contains("set the starting layer with `layer`"), "{message}");
+    let Err(CommandError::InvalidParams(message)) = route_with_vias(&mut s, front, &points, &[(2, back), (2, front)]) else { panic!("refused") };
+    assert!(message.starts_with("layer change 2 is at vertex 2; each change must be at a vertex from 3 to 3"), "{message}");
+    assert!(message.contains("Later changes must stay after it."), "{message}");
+    assert!(!message.contains("first vertex"), "{message}");
+    // With the previous change on the last vertex no vertex is left, which the message says
+    // instead of naming an empty range.
+    let Err(CommandError::InvalidParams(message)) = route_with_vias(&mut s, front, &points, &[(3, back), (3, front)]) else { panic!("refused") };
+    assert!(
+        message.starts_with("layer change 2 is at vertex 3; no vertex is left after the previous change at vertex 3 of the 4 points"),
+        "{message}"
+    );
+    assert!(message.contains("remove or move an earlier change, or add points"), "{message}");
+}
+
 /// A route may end on a via, ready for the other layer.
 #[test]
 fn a_route_can_end_on_a_via() {
@@ -422,7 +451,7 @@ fn a_track_crossing_a_pad_off_center_touches_it() {
         start: Point { x_nm: -1_000_000, y_nm: 500_000 },
         end: Point { x_nm: 2_000_000, y_nm: 500_000 },
     };
-    let pad = PadContour { core: square, radius: 0. };
+    let pad = PadContour::quadrilateral(square);
     let touches = |track: &Track| pad.overlaps_segment(track.start, track.end, track.width_nm as f64 / 2.);
     assert!(touches(&crossing), "crossing near an edge");
     let grazing = Track { start: Point { x_nm: -1_000_000, y_nm: 640_000 }, end: Point { x_nm: 2_000_000, y_nm: 640_000 }, ..crossing.clone() };
@@ -436,11 +465,129 @@ fn a_track_crossing_a_pad_off_center_touches_it() {
 #[test]
 fn a_via_overlapping_a_land_edge_touches_it() {
     let p = |x, y| Point { x_nm: x, y_nm: y };
-    let pad = PadContour { core: [p(0, 0), p(600_000, 0), p(600_000, 600_000), p(0, 600_000)], radius: 0. };
+    let pad = PadContour::quadrilateral([p(0, 0), p(600_000, 0), p(600_000, 600_000), p(0, 600_000)]);
     let touches = |at| pad.overlaps_segment(at, at, 300_000.);
     assert!(touches(p(300_000, 300_000)), "centered");
     assert!(touches(p(800_000, 300_000)), "center 0.2 mm off the edge, radius 0.3 mm");
     assert!(!touches(p(1_000_000, 300_000)), "clear of the land");
+}
+
+/// A refused route names where it joins two nets (#908): the segment that touches the other
+/// net's copper, that obstacle, the layer and the point, so a client can fix that segment.
+#[test]
+fn a_refused_route_locates_the_segment_and_obstacle_that_join_two_nets() {
+    let mut s = routed_fixture();
+    let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let (a, b, nets) = {
+        let f = view(&s).footprints().find(|f| f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net).unwrap();
+        (f.pads[0].center, f.pads[1].center, [f.pads[0].net.clone().unwrap(), f.pads[1].net.clone().unwrap()])
+    };
+    // Net B reaches a via 4 mm below pad `b` through a front stub.
+    let q = Point { x_nm: b.x_nm, y_nm: b.y_nm + 4_000_000 };
+    route(&mut s, front, &[b, q]).unwrap();
+    place_via(&mut s, q).unwrap();
+    let via = view(&s).vias()[0].id;
+    // Net A leaves pad `a` on front, drops to back at vertex 1, and its fourth segment (index 3)
+    // runs through the via on back copper, clear of the front stub.
+    let side = (b.x_nm - a.x_nm).signum();
+    let (y, beyond) = (a.y_nm + 2_000_000, b.x_nm + 2_000_000 * side);
+    let points = [
+        a,
+        Point { x_nm: a.x_nm, y_nm: y },
+        Point { x_nm: beyond, y_nm: y },
+        Point { x_nm: beyond, y_nm: q.y_nm },
+        Point { x_nm: b.x_nm - 2_000_000 * side, y_nm: q.y_nm },
+    ];
+    let error = route_with_vias(&mut s, front, &points, &[(1, back)]).unwrap_err();
+    assert!(error.to_string().starts_with("this track would connect nets"), "the message is unchanged: {error}");
+    assert_eq!(error.code(), crate::error_codes::ErrorCode::InvalidParams);
+    let details = error.details();
+    assert_eq!(details["edited"]["kind"], "track", "{details}");
+    assert_eq!(details["edited"]["segment"], 3, "{details}");
+    assert_eq!(details["obstacle"], json!({"id": via.to_string(), "kind": "via"}), "{details}");
+    assert_eq!(details["layer"], json!(back), "{details}");
+    assert_eq!(details["at"], json!(q), "{details}");
+    let mut named: Vec<String> = serde_json::from_value(details["nets"].clone()).unwrap();
+    named.sort();
+    let mut expected = nets.to_vec();
+    expected.sort();
+    assert_eq!(named, expected, "the two pads' nets: {details}");
+    assert_eq!(
+        error.to_string(),
+        format!("this track would connect nets {} and {}", details["nets"][0].as_str().unwrap(), details["nets"][1].as_str().unwrap()),
+        "message and details agree"
+    );
+}
+
+/// A route whose final layer-change via alone reaches another net's copper names that via by
+/// its route vertex.
+#[test]
+fn a_route_ending_on_a_via_names_its_vertex() {
+    let mut s = routed_fixture();
+    let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let (a, b) = {
+        let f = view(&s).footprints().find(|f| f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net).unwrap();
+        (f.pads[0].center, f.pads[1].center)
+    };
+    // Net B runs a front stub 4 mm below pad `b`, drops through a via and returns on back copper
+    // to below pad `a`.
+    let q = Point { x_nm: b.x_nm, y_nm: b.y_nm + 4_000_000 };
+    let p = Point { x_nm: a.x_nm, y_nm: q.y_nm };
+    route(&mut s, front, &[b, q]).unwrap();
+    place_via(&mut s, q).unwrap();
+    route(&mut s, back, &[q, p]).unwrap();
+    let back_track = view(&s).tracks().iter().find(|t| t.layer == back).unwrap().id;
+    // Net A runs on front copper only to `p` and changes to back there, so only its via touches.
+    let error = route_with_vias(&mut s, front, &[a, p], &[(1, back)]).unwrap_err();
+    let details = error.details();
+    assert_eq!(details["edited"]["kind"], "via", "{details}");
+    assert_eq!(details["edited"]["vertex"], 1, "{details}");
+    assert_eq!(details["obstacle"], json!({"id": back_track.to_string(), "kind": "track"}), "{details}");
+    assert_eq!(details["layer"], json!(back), "{details}");
+}
+
+/// A route that ends on another net's pad blames that pad, not its own previous segment.
+#[test]
+fn a_route_ending_on_another_nets_pad_names_that_pad() {
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    let (owner, (first, a), (number, b)) = {
+        let f = view(&s).footprints().find(|f| f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net).unwrap();
+        (f.id.clone(), (f.pads[0].number.clone(), f.pads[0].center), (f.pads[1].number.clone(), f.pads[1].center))
+    };
+    let error = route(&mut s, front, &detour(a, b)).unwrap_err();
+    let details = error.details();
+    assert_eq!(details["edited"]["segment"], 2, "the last segment reaches the pad: {details}");
+    assert_eq!(details["obstacle"], json!({"id": format!("{owner}:{number}"), "kind": "pad"}), "{details}");
+    assert_eq!(details["layer"], json!(front), "{details}");
+
+    // One straight segment meets its starting pad first, whichever pad that is.
+    for (from, to, far) in [(a, b, &number), (b, a, &first)] {
+        let details = route(&mut s, front, &[from, to]).unwrap_err().details();
+        assert_eq!(details["edited"]["segment"], 0, "{details}");
+        assert_eq!(details["obstacle"]["id"], format!("{owner}:{far}"), "the far pad is the obstacle: {details}");
+    }
+}
+
+/// A route that starts on the end of a long net-A track meets that track before another net's
+/// pad, even where the track's middle lies beyond the pad along the route.
+#[test]
+fn a_route_meets_the_track_it_starts_on_before_a_pad() {
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    let (owner, a, (number, b)) = {
+        let f = view(&s).footprints().find(|f| f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net).unwrap();
+        (f.id.clone(), f.pads[0].center, (f.pads[1].number.clone(), f.pads[1].center))
+    };
+    let side = (b.x_nm - a.x_nm).signum();
+    let p = |x: i64, y: i64| Point { x_nm: x, y_nm: y };
+    // Net A runs down from pad `a`, back 6 mm and diagonally up to `d`, 2 mm beyond pad `b`.
+    let d = p(b.x_nm + 2_000_000 * side, b.y_nm);
+    let corner = p(a.x_nm - 6_000_000 * side, a.y_nm + 3_000_000);
+    route(&mut s, front, &[a, p(a.x_nm, a.y_nm + 3_000_000), corner, d]).unwrap();
+    let error = route(&mut s, front, &[d, p(a.x_nm - 3_000_000 * side, d.y_nm)]).unwrap_err();
+    let details = error.details();
+    assert_eq!(details["obstacle"], json!({"id": format!("{owner}:{number}"), "kind": "pad"}), "pad `b` is met first: {details}");
 }
 
 /// A track that crosses a pad with both ends outside its land joins that pad's copper island, and
@@ -713,4 +860,47 @@ fn reshaping_moves_segment_ends_in_one_checked_edit() {
         s.apply(RESHAPE_TRACKS, &json!({"tracks":[{"track":middle.id,"start":a,"end":b}],"expected_revision":revision})).unwrap_err().to_string();
     assert!(error.contains("would connect nets"), "{error}");
     assert_eq!(s.revision(), revision);
+}
+
+/// A pad edit whose footprint's other pad already sits in a shorted island still names the
+/// edited pad's new contact, rather than giving up on the older short it did not cause.
+#[test]
+fn a_pad_edit_beside_an_existing_short_names_its_own_contact() {
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    // Pads sit on y = 2 mm: footprint-11 at x = -0.525 (Net-0002) and 0.525 (ACCEPTED) mm,
+    // footprint-8 at x = 7.475 (Net-0002) and 8.525 (ACCEPTED) mm.
+    let pad = |footprint: &str, number: &str| {
+        view(&s).footprints().find(|f| f.id == footprint).unwrap().pads.into_iter().find(|p| p.number == number).unwrap()
+    };
+    let (p8_1, p8_2, p11_1, p11_2) = (pad("footprint-8", "1"), pad("footprint-8", "2"), pad("footprint-11", "1"), pad("footprint-11", "2"));
+    assert!(p8_1.net != p8_2.net && p11_1.net == p8_1.net && p11_2.net == p8_2.net, "fixture nets");
+    let mm = |x: f64, y: f64| Point { x_nm: (x * 1e6) as i64, y_nm: (y * 1e6) as i64 };
+    let path = |points: &[Point], first: u128| -> Vec<Track> {
+        points
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| Track { id: Uuid::from_u128(first + i as u128), locked: false, layer: front, width_nm: 200_000, start: w[0], end: w[1] })
+            .collect()
+    };
+    let mut next = s.project().unwrap().clone();
+    let tracks = &mut std::sync::Arc::make_mut(&mut next.board).tracks;
+    // An older board's short: footprint-8 pad 1 runs below the row to footprint-11 pad 2.
+    tracks.extend(path(&[p8_1.center, mm(7.475, 6.), mm(0.525, 6.), p11_2.center], 0x900));
+    // Footprint-11 pad 1 runs above the row and stops 1.4 mm above footprint-8 pad 2.
+    let stub = [p11_1.center, mm(-0.525, -3.), mm(8.525, -3.), mm(8.525, 0.2)];
+    tracks.extend(path(&stub, 0x910));
+    s.change(next).unwrap();
+
+    let mut properties = view(&s).pad_properties("footprint-8", "2").unwrap().effective.clone();
+    properties.height_nm = 4_000_000;
+    let error = s
+        .apply(
+            crate::board::padstack::SET_PAD_PROPERTIES,
+            &json!({"footprint":"footprint-8","pad":"2","properties":properties,"expected_revision":s.revision()}),
+        )
+        .unwrap_err();
+    let details = error.details();
+    assert_eq!(details["edited"], json!({"id": "footprint-8:2", "kind": "pad"}), "{details}");
+    assert_eq!(details["obstacle"], json!({"id": Uuid::from_u128(0x912).to_string(), "kind": "track"}), "{details}");
 }

@@ -62,6 +62,9 @@ pub struct SheetReach {
     pub via: Vec<Via>,
     /// Logical part terminals on this net drawn on this sheet, not counting power symbols.
     pub terminals: usize,
+    /// One endpoint the editor can highlight on this sheet. It is omitted from the MCP reply.
+    #[serde(skip)]
+    pub navigation_anchor: Option<WireEndpoint>,
 }
 
 /// One net that reaches more than one sheet.
@@ -92,6 +95,7 @@ pub struct SheetOverview {
 struct Reach {
     via: BTreeSet<Via>,
     terminals: BTreeSet<(u64, String)>,
+    navigation_anchor: Option<WireEndpoint>,
 }
 
 /// A shared value compared by identity: equal only when both hold the same allocation.
@@ -273,7 +277,7 @@ impl SheetOverviewBasis {
     /// was collected from or one with an equal basis. With `only`, keep the nets that reach
     /// that sheet.
     pub fn overview(&self, project: &Project, only: Option<SheetTarget>) -> Result<SheetOverview, String> {
-        let graph = Graph::build_for_overview(project)?;
+        let graph = Graph::build(project)?;
         let mut active = BTreeMap::new();
         for record in self.registry.0.records.iter().filter(|record| matches!(record.state, State::Active {})) {
             if let Some(network) = graph.network(&record.primary) {
@@ -306,6 +310,7 @@ impl SheetOverviewBasis {
                     page: info.page,
                     via: reach.via.iter().copied().collect(),
                     terminals: reach.terminals.len(),
+                    navigation_anchor: reach.navigation_anchor,
                 });
             }
             sheets.sort_by_key(|reach| reach.page);
@@ -325,11 +330,13 @@ struct Rows {
 
 impl Rows {
     /// Record that the net holding `end`, when it has one, reaches `sheet`. `part` is the part
-    /// owning a terminal endpoint and zero otherwise.
+    /// owning a terminal endpoint and zero otherwise. Keep the lowest endpoint in the existing
+    /// endpoint order as the editor's navigation anchor for this net on this sheet.
     fn mark(&mut self, electrical: &Connectivity, sheet: SheetTarget, end: WireEndpoint, part: u64) -> Option<usize> {
         let row = electrical.overview_net_index(end)?;
         self.endpoints.entry(row).or_default().insert((sheet.id(), end, part));
-        self.reached.entry(row).or_default().entry(sheet.id()).or_default();
+        let reach = self.reached.entry(row).or_default().entry(sheet.id()).or_default();
+        reach.navigation_anchor = Some(reach.navigation_anchor.map_or(end, |current| current.min(end)));
         Some(row)
     }
 }
