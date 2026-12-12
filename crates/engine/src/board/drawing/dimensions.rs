@@ -12,7 +12,11 @@ use super::{
 };
 use crate::{
     CommandError, Project, Session,
-    board::{setup::LayerPurpose, view::BoardView},
+    board::{
+        geometry::{ArcEdge, segment_meets_arc},
+        setup::LayerPurpose,
+        view::BoardView,
+    },
     schematic::{MAX_CENTER_NM, Point},
 };
 use pcbcraft_geometry::substrate::{BoardPoint, outline_contours};
@@ -269,6 +273,47 @@ fn validate_against_others(before: &[Point], after: &[Point], others: &super::co
     Ok(())
 }
 
+/// Whether the straight segment `a`-`b` touches or crosses edge `index` of `drawing`, following the
+/// edge's arc when it has one.
+fn meets_edge(a: Point, b: Point, drawing: &Drawing, index: usize) -> bool {
+    let (start, end) = (drawing.points[index], drawing.points[(index + 1) % drawing.points.len()]);
+    match drawing.arcs.iter().find(|arc| arc.edge == index) {
+        Some(arc) => segment_meets_arc(a, b, ArcEdge { center: arc.center, start, end, direction: arc.direction }),
+        None => {
+            let board = |point: Point| BoardPoint([point.x_nm, point.y_nm]);
+            segments_intersect(board(a), board(b), board(start), board(end))
+        }
+    }
+}
+
+/// [`validate_against_others`] for one outline drawing with arc edges, open or closed, measured
+/// against the arcs themselves. Whether `curved` encloses the edited contour needs no check of its
+/// own: every dimension edit keeps at least one vertex in place, so leaving or entering `curved`
+/// always makes a contact.
+fn validate_against_curved(before: &[Point], after: &[Point], curved: &Drawing) -> Result<(), CommandError> {
+    let n = after.len();
+    let changed = changed_edges(before, after);
+    let mut touched = false;
+    for index in 0..if curved.closed { curved.points.len() } else { curved.points.len().saturating_sub(1) } {
+        if (0..n).any(|i| meets_edge(before[i], before[(i + 1) % n], curved, index)) {
+            touched = true;
+            continue;
+        }
+        if let Some(edge) = changed.iter().find(|&&i| meets_edge(after[i], after[(i + 1) % n], curved, index)) {
+            return Err(CommandError::InvalidParams(format!(
+                "Edge {edge} would touch or cross another board outline or cut-out; the outline was not changed."
+            )));
+        }
+    }
+    let at = BoardPoint([curved.points[0].x_nm, curved.points[0].y_nm]);
+    if !touched && point_in_polygon(&to_outline_path(before).points, at) != point_in_polygon(&to_outline_path(after).points, at) {
+        return Err(CommandError::InvalidParams(
+            "The edit would move a cut-out or another board outline across this outline; the outline was not changed.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate and compute a dimension edit against `view` without mutating any project. Returns the
 /// plan and the complete drawing set to adopt. Refuses unknown, text or open drawings, and any
 /// result that collapses an edge, crosses itself or, on a Board Outline layer, conflicts with
@@ -316,10 +361,12 @@ pub(crate) fn plan_outline_dimension(
     let outline_layers: BTreeSet<Uuid> =
         view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id).collect();
     if outline_layers.contains(&drawing.layer) {
+        // The profile and contour checks join vertices with straight lines, so drawings with arc
+        // edges are left out of them and compared by their arcs below.
         let authored = |items: &[Drawing]| -> Vec<Drawing> {
-            items.iter().filter(|item| item.text.is_none() && outline_layers.contains(&item.layer)).cloned().collect()
+            items.iter().filter(|item| item.text.is_none() && item.arcs.is_empty() && outline_layers.contains(&item.layer)).cloned().collect()
         };
-        let owned: Vec<Drawing> = view.footprint_outline().collect();
+        let (curved_owned, owned): (Vec<Drawing>, Vec<Drawing>) = view.footprint_outline().partition(|item| !item.arcs.is_empty());
         let before_profile_valid = resolve_candidate_profile(view, &authored(&data.items), &owned).is_ok();
         data.items[index].points.clone_from(&plan.after);
         if before_profile_valid && let Err(error) = resolve_candidate_profile(view, &authored(&data.items), &owned) {
@@ -327,8 +374,13 @@ pub(crate) fn plan_outline_dimension(
                 "The edit would conflict with another board outline or cut-out: {error}; the outline was not changed."
             )));
         }
-        let others = collect_other_outlines(&data.items, index, &outline_layers, &owned);
+        let straight: Vec<Drawing> = authored(&data.items).into_iter().filter(|item| item.id != drawing_id).collect();
+        let others = collect_other_outlines(&[], 0, &outline_layers, &[straight, owned].concat());
         validate_against_others(&plan.before, &plan.after, &others)?;
+        let curved = data.items.iter().filter(|item| !item.arcs.is_empty() && outline_layers.contains(&item.layer));
+        for other in curved.chain(&curved_owned) {
+            validate_against_curved(&plan.before, &plan.after, other)?;
+        }
     } else {
         data.items[index].points.clone_from(&plan.after);
     }

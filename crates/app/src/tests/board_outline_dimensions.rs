@@ -154,6 +154,25 @@ fn overall_dimensions_stay_clear_of_edge_labels() {
     }
 }
 
+/// Each long edge of a sliver thinner than its labels keeps its label on its own outer side, in
+/// either drawing direction and in a mirrored view.
+#[test]
+fn edge_labels_of_a_thin_outline_stay_on_their_outer_side() {
+    use crate::board_outline_dimensions::layout;
+    let measure = |text: &str| egui::vec2(7.0 * text.chars().count() as f32 + 8.0, 18.0);
+    let corners = [(0, 0), (40, 0), (40, 1), (0, 1)];
+    let reversed = [(0, 1), (40, 1), (40, 0), (0, 0)];
+    for (corners, mirror) in [(corners, 1.0_f32), (corners, -1.0), (reversed, 1.0), (reversed, -1.0)] {
+        let to_screen = |p: Point| egui::pos2(400.0 + mirror * p.x_nm as f32 / MM as f32 * 8.0, 300.0 + p.y_nm as f32 / MM as f32 * 8.0);
+        let placed = layout(&mm(&corners), Unit::Mm, to_screen, measure);
+        assert_eq!(placed.edges.len(), 2);
+        for edge in &placed.edges {
+            let top = corners[edge.edge].1 == 0;
+            assert!(if top { edge.chip.max.y < 300.0 } else { edge.chip.min.y > 308.0 }, "{corners:?} {mirror}: {edge:?}");
+        }
+    }
+}
+
 /// End to end on the real canvas: the height dimension and the left edge label do not overlap,
 /// and the canvas shows each value with the same text as its Properties field.
 #[test]

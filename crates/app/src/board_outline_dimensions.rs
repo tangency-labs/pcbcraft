@@ -85,6 +85,7 @@ pub(crate) fn layout(points: &[Point], unit: Unit, to_screen: impl Fn(Point) -> 
     let center = Rect::from_points(&[screen(x0, y0), screen(x1, y1)]).center();
     if points.len() <= MAX_DIMENSION_ROWS {
         let polygon: Vec<Pos2> = points.iter().map(|point| to_screen(*point)).collect();
+        let winding = winding(&polygon);
         for (index, (&a, &b)) in polygon.iter().zip(polygon.iter().cycle().skip(1)).enumerate() {
             let span = b - a;
             if span.length() < MIN_LABELED_EDGE_PX {
@@ -93,11 +94,10 @@ pub(crate) fn layout(points: &[Point], unit: Unit, to_screen: impl Fn(Point) -> 
             let length = segment_length_nm(points[index], points[(index + 1) % points.len()]);
             let text = format!("{index}: {}", units::edit_label(length, unit));
             let size = measure(&text);
-            let normal = vec2(-span.y, span.x).normalized();
+            let normal = vec2(span.y, -span.x).normalized() * winding;
             // Half the chip's extent along the normal, so its near side keeps the gap to the edge.
             let reach = EDGE_LABEL_GAP_PX + (normal.x.abs() * size.x + normal.y.abs() * size.y) / 2.;
             let middle = a + span / 2.;
-            let normal = if inside(&polygon, middle + normal * reach) { -normal } else { normal };
             placed.edges.push(EdgeLabel { edge: index, text, chip: Rect::from_center_size(middle + normal * reach, size) });
         }
     }
@@ -129,10 +129,18 @@ pub(crate) fn layout(points: &[Point], unit: Unit, to_screen: impl Fn(Point) -> 
     placed
 }
 
-/// Even-odd containment of `at` in the screen polygon `polygon`, used to put edge labels outside.
-fn inside(polygon: &[Pos2], at: Pos2) -> bool {
-    polygon.iter().zip(polygon.iter().cycle().skip(1)).fold(false, |inside, (a, b)| {
-        let crosses = (a.y > at.y) != (b.y > at.y) && at.x < a.x + (at.y - a.y) * (b.x - a.x) / (b.y - a.y);
-        inside ^ crosses
-    })
+/// `1.0` when the screen polygon `polygon` runs clockwise as seen on screen (y down) and `-1.0`
+/// otherwise, so the side of an edge that faces out does not depend on the shape's size or on a
+/// mirrored view.
+fn winding(polygon: &[Pos2]) -> f32 {
+    let origin = polygon[0];
+    let doubled_area: f32 = polygon
+        .iter()
+        .zip(polygon.iter().cycle().skip(1))
+        .map(|(a, b)| {
+            let (a, b) = (*a - origin, *b - origin);
+            a.x * b.y - b.x * a.y
+        })
+        .sum();
+    if doubled_area < 0. { -1. } else { 1. }
 }

@@ -212,6 +212,57 @@ fn resizing_around_a_cutout_keeps_it_inside_or_refuses() {
     assert_eq!(points(&s, board)[1], pt(75, 0));
 }
 
+/// Add a closed full circle of two clockwise arcs on the outline layer.
+fn add_circle(s: &mut Session, layer: Uuid, center: (i64, i64), radius: i64) {
+    let (x, y) = center;
+    let params = json!({"layer": layer, "points": [pt(x - radius, y), pt(x + radius, y)], "closed": true,
+        "arcs": [{"edge": 0, "center": pt(x, y), "direction": "clockwise"}, {"edge": 1, "center": pt(x, y), "direction": "clockwise"}],
+        "expected_revision": s.revision()});
+    s.apply(ADD_DRAWING, &params).unwrap();
+}
+
+/// A round neighbour is compared by its arcs: an edge that clears its vertices but crosses its
+/// curve is refused, and so is an edit that leaves a round cut-out outside the board. Edits that
+/// stay clear of the curve still apply.
+#[test]
+fn round_neighbours_are_checked_by_their_arcs() {
+    let mut s = configured_session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let bar = add(&mut s, outline, &[(0, 6), (30, 6), (30, 10), (0, 10)], true);
+    add_circle(&mut s, outline, (15, 0), 5);
+    let original = bytes(&s);
+    let error = set(&mut s, bar, json!({"dimension": "height", "value_nm": 7 * MM, "anchor": "end"})).unwrap_err().to_string();
+    assert!(error.contains("touch or cross"), "{error}");
+    assert_eq!(bytes(&s), original);
+    set(&mut s, bar, json!({"dimension": "height", "value_nm": 9 * MM / 2, "anchor": "end"})).unwrap();
+
+    let mut s = configured_session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let board = add(&mut s, outline, &[(0, 0), (80, 0), (80, 50), (0, 50)], true);
+    add_circle(&mut s, outline, (60, 25), 5);
+    let original = bytes(&s);
+    for size in [62, 50] {
+        let error = set(&mut s, board, json!({"dimension": "width", "value_nm": size * MM})).unwrap_err().to_string();
+        assert!(error.contains("cut-out"), "{size} mm: {error}");
+        assert_eq!(bytes(&s), original);
+    }
+    set(&mut s, board, json!({"dimension": "width", "value_nm": 70 * MM})).unwrap();
+}
+
+/// A straight cut-out inside a board with rounded corners can be resized up to the curve.
+#[test]
+fn a_cutout_near_a_rounded_board_corner_stops_at_the_curve() {
+    let mut s = configured_session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let params = json!({"layer": outline, "points": [pt(0, 0), pt(30, 0), pt(40, 10), pt(40, 40), pt(0, 40)], "closed": true,
+        "arcs": [{"edge": 1, "center": pt(30, 10), "direction": "clockwise"}], "expected_revision": s.revision()});
+    s.apply(ADD_DRAWING, &params).unwrap();
+    let cutout = add(&mut s, outline, &[(20, 4), (30, 4), (30, 20), (20, 20)], true);
+    // (36, 4) lies between the corner's chord and its curve; (39, 4) lies outside the curve.
+    assert!(set(&mut s, cutout, json!({"dimension": "width", "value_nm": 19 * MM})).is_err());
+    set(&mut s, cutout, json!({"dimension": "width", "value_nm": 16 * MM})).unwrap();
+}
+
 /// Parameters are checked per dimension, and unsupported drawings, unknown indices and stale
 /// revisions are refused without a change.
 #[test]
