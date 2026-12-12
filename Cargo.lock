@@ -1128,9 +1128,9 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "dune-core"
-version = "0.8.1"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "584e3c8da5d9eff765a2719ce3e0a0f810ecd33d62d77ec046a3a6a9724bf0d0"
+checksum = "752bc05578eea6b553ef6dbc37a2c76bdddf6f5f0a7597bb1153a06f9b0600ed"
 dependencies = [
  "dune-netlist",
  "dune-raw",
@@ -1142,9 +1142,9 @@ dependencies = [
 
 [[package]]
 name = "dune-netlist"
-version = "0.8.1"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ad686cad948e4629225806c2f18acf505294933a2e9fa65bd4cf495498a063a"
+checksum = "a0007e934ef28e203f86f92b86ca99b91e5687b1ee1214e3fa03f470cdb18927"
 dependencies = [
  "libm",
  "thiserror 2.0.21",
@@ -1152,9 +1152,9 @@ dependencies = [
 
 [[package]]
 name = "dune-raw"
-version = "0.8.1"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4212dfc28f569a1547bb824eb04fb14527c786ecfed887574fe1e038054bedf7"
+checksum = "7715473919a65d06cdaca7cc73baea814733987e368c7bd873a33617b4eee098"
 dependencies = [
  "num-complex",
  "thiserror 2.0.21",
@@ -3549,6 +3549,7 @@ version = "0.2.0"
 dependencies = [
  "egui",
  "egui_extras",
+ "pcbcraft-text",
  "pcbcraft-units",
  "serde",
  "serde_json",
@@ -3582,6 +3583,7 @@ dependencies = [
  "getrandom 0.3.4",
  "pcbcraft-geometry",
  "pcbcraft-kicad",
+ "pcbcraft-text",
  "pcbcraft-units",
  "png 0.18.1",
  "rstar",
@@ -3653,6 +3655,10 @@ dependencies = [
  "tempfile",
  "winapi-util",
 ]
+
+[[package]]
+name = "pcbcraft-text"
+version = "0.2.0"
 
 [[package]]
 name = "pcbcraft-units"
