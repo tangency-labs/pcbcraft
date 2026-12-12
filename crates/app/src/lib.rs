@@ -503,6 +503,7 @@ pub struct PcbApp {
     remote_screenshots: live_control::RemoteScreenshots,
     files: project_files::ProjectFiles,
     file_notice: Option<String>,
+    duplicate_notice: annotation_review::DuplicateNotice,
     preferences: Preferences,
     keymap: keymap::Keymap,
     board_appearance: board_appearance::Appearance,
@@ -3965,6 +3966,7 @@ impl PcbApp {
                     if egui::DragAndDrop::payload::<PartDrag>(&ctx).is_some_and(|drag| !self.views.active.accepts(drag.source, &self.session)) {
                         egui::DragAndDrop::clear_payload(&ctx);
                     }
+                    self.duplicate_references_notice(ui);
                     self.status(ui);
                     let workspace = ui.available_rect_before_wrap();
                     self.editor_workspace_with_click(ui, workspace, focus_after_drop);

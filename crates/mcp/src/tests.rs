@@ -5782,3 +5782,53 @@ fn workflow_guide_names_catalog_commands_that_its_bounded_describe_calls_fetch()
     fetched.sort_unstable();
     assert_eq!(fetched, unique, "the calls fetch exactly the commands the guide names, each once");
 }
+
+/// Headless MCP reports duplicate references on open (in initialize instructions and
+/// inspect_project) and repairs them through `annotate.preview` (`options.reset_duplicates`)
+/// plus `annotate.apply`.
+#[test]
+fn headless_mcp_reports_and_repairs_duplicate_references() {
+    let mut base = Session::default();
+    base.apply("project.new", &json!({})).unwrap();
+    let sheet = base.project().unwrap().sheet_target().id();
+    for (x_nm, reference) in [(0, "R1"), (2_000_000, "R5"), (6_000_000, "R6")] {
+        let rev = base.revision();
+        base.apply(PLACE_RESISTOR, &json!({"sheet":sheet,"x_nm":x_nm,"y_nm":0,"expected_revision":rev})).unwrap();
+        let symbol = base.project().unwrap().symbols().last().unwrap().id();
+        let rev = base.revision();
+        base.apply(
+            pcbcraft_engine::SET_SYMBOL_FIELDS,
+            &json!({"sheet":sheet,"symbol":symbol,"reference":reference,"value":"1k","expected_revision":rev}),
+        )
+        .unwrap();
+    }
+    let mut docs = pcbcraft_engine::persistence::encode_documents(base.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[pcbcraft_engine::persistence::ENTRY_POINT]).unwrap();
+    let first_r5 = format!("component-{}", entry["components"][1]["id"].as_u64().unwrap());
+    let second_r5 = format!("component-{}", entry["components"][2]["id"].as_u64().unwrap());
+    entry["components"][2]["reference"] = json!("R5");
+    docs.insert(pcbcraft_engine::persistence::ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    let loaded = pcbcraft_engine::persistence::decode_documents(&docs).unwrap();
+
+    let mut server = Server::new(Box::new(Headless::with_scope(pcbcraft_engine::SessionScope::Edit, Some(loaded))));
+    let init = rpc(&mut server, "initialize", json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}));
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains(&format!("duplicate references: R5 ({first_r5}, {second_r5})")), "{instructions}");
+    assert!(instructions.contains("reset_duplicates"), "{instructions}");
+
+    let inspected = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(inspected["project"]["duplicate_references"], json!([{"reference":"R5","part_instances":[first_r5, second_r5]}]));
+
+    let preview = body(&call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::annotation::PREVIEW,"params":{"options":{"reset_duplicates":true}},"inspect":false}),
+    ));
+    assert_eq!(preview["annotation_preview"]["errors"], json!([]));
+    let token = preview["token"].as_str().unwrap().to_owned();
+    let applied = call(&mut server, "execute", json!({"command":pcbcraft_engine::annotation::APPLY,"params":{"token":token}}));
+    assert_ne!(applied["isError"], true, "{applied}");
+
+    let after = body(&call(&mut server, "inspect_project", json!({})));
+    assert!(after["project"].get("duplicate_references").is_none());
+}

@@ -48,6 +48,10 @@
                 "default": false,
                 "type": "boolean"
               },
+              "reset_duplicates": {
+                "default": false,
+                "type": "boolean"
+              },
               "sheets": {
                 "additionalProperties": {
                   "additionalProperties": false,

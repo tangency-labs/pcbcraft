@@ -33,10 +33,20 @@ impl ProjectFiles {
             let _ = session;
             None
         };
+        let last = self.last.as_ref().map(|last| {
+            let mut value = json!({"id": self.completed, "operation": last.operation, "status": last.status, "path": last.path, "error": last.error});
+            if last.operation == "open" && last.status == "succeeded" {
+                let duplicates = session.project().map(pcbcraft_engine::Project::duplicate_references).unwrap_or_default();
+                if !duplicates.is_empty() {
+                    value["duplicate_references"] = json!(duplicates);
+                }
+            }
+            value
+        });
         json!({
             "location": location,
             "operation": self.job.as_ref().map(|job| json!({"id": self.completed + 1, "kind": job.operation, "destination": job.destination})),
-            "last": self.last.as_ref().map(|last| json!({"id": self.completed, "operation": last.operation, "status": last.status, "path": last.path, "error": last.error})),
+            "last": last,
         })
     }
 }

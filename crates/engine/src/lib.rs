@@ -5851,6 +5851,20 @@ impl Project {
         Ok(())
     }
 
+    /// Groups of physical part instances currently sharing the same displayed reference,
+    /// ordered by displayed reference and then ascending part ordinal.
+    pub fn duplicate_references(&self) -> Vec<annotation::DuplicateReference> {
+        let mut by_reference: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for part in self.components.values() {
+            by_reference.entry(part.reference()).or_default().push(part.id());
+        }
+        by_reference
+            .into_iter()
+            .filter(|(_, parts)| parts.len() > 1)
+            .map(|(reference, part_instances)| annotation::DuplicateReference { reference: reference.to_owned(), part_instances })
+            .collect()
+    }
+
     /// Resolve a placement's owner in this snapshot. Foreign placements may have no component.
     pub fn component(&self, symbol: &SymbolPlacement) -> Option<&PartInstance> {
         self.components.get(&symbol.component)
@@ -6771,6 +6785,8 @@ impl Session {
             if !p.net_classes.definitions.is_empty() { inspected["net_classes"] = json!(p.net_classes()); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
+            let duplicates = p.duplicate_references();
+            if !duplicates.is_empty() { inspected["duplicate_references"] = json!(duplicates); }
             if !p.net_registry.records.is_empty() {
                 inspected["net_registry"]=match p.inspect_net_registry() {
                     Ok(registry)=>registry,
@@ -8623,7 +8639,9 @@ impl Session {
         }
         if supplied_reference.is_some() {
             schematic::check_reference(&reference).map_err(CommandError::InvalidParams)?;
-            project.check_reference_available(component.ordinal, &reference)?;
+            if reference != component.reference {
+                project.check_reference_available(component.ordinal, &reference)?;
+            }
         }
         if supplied_value.is_some() {
             schematic::check_value(&value).map_err(CommandError::InvalidParams)?;

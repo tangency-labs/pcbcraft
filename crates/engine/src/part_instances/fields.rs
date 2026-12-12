@@ -225,6 +225,9 @@ impl Session {
         for edit in edits.iter().filter(|edit| edit.reference.is_some()) {
             let id = ordinal(&edit.component).unwrap_or_default();
             let reference = candidate.components.get(&id).map(|part| part.reference.as_str()).unwrap_or_default();
+            if before.components.get(&id).is_some_and(|part| part.reference == reference) {
+                continue;
+            }
             if candidate.components.values().any(|other| other.ordinal != id && other.reference == reference) {
                 return Err(CommandError::InvalidParams(format!("{}: another component is already {reference}", edit.component)));
             }

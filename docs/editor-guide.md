@@ -329,8 +329,7 @@ placement and hierarchical labels together. Analyze contains checks, annotation
 and reports; Libraries contains editors and source management; View contains
 panels, navigation and editor layout. Unavailable tools are disabled and appear
 in caption menus on compact windows. **Fit** and **Net Inspector** also have
-quick actions beside the tabs. **Analyze → Annotate** reviews and applies designators for placeholders or
-unlocked parts (excluding duplicate references, which are left unchanged), following Browser page order for sheets with selectable within-sheet traversal, anchor and per-sheet numbering; see
+quick actions beside the tabs. **Analyze → Annotate** reviews and applies designators for placeholders, unlocked parts, or duplicate references (**Reset duplicates only**), following Browser page order for sheets with selectable within-sheet traversal, anchor and per-sheet numbering. When an opened project contains duplicate references (for example after a Git merge), a notice lists them and points to **Reset duplicates only** until they are repaired; see
 [schematic annotation](schematic/annotation.md#review-in-the-editor).
 
 Choose **Capture → Symbol** or press **A** to open the **Parts Catalog** and
