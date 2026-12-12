@@ -1,6 +1,7 @@
 //! Read-only impedance calculation interface: a typed cross-section, one trial input, an
-//! explicit status and a method block, plus project-independent comparison of an impedance
-//! interval against a band.
+//! explicit status and a method block; project-independent comparison of an impedance
+//! interval against a band; and the closed-form outer-layer microstrip estimate behind
+//! `pcb.estimate_impedance`.
 //!
 //! The workflow is "confirm once, then vary one input": [`calculate_impedance`] resolves a
 //! [`CrossSection`] from the board stackup once and returns it in the result; the caller then
@@ -8,7 +9,8 @@
 //! [`calculate_cross_section`], which needs no project. Missing values are named, never defaulted.
 //!
 //! Closed-form models, field solvers and imported values plug into [`ImpedanceSolver`]; this
-//! module ships no formula. Stackup resolution uses only explicitly authored strata, thicknesses,
+//! interface registers no formula. [`microstrip`] is the separate estimate behind
+//! `pcb.estimate_impedance`; it states its own scope and applies no default error bound. Stackup resolution uses only explicitly authored strata, thicknesses,
 //! pinned material dielectric reports and the recorded solder mask (through
 //! [`LAMINATE_TO_COVER_RULE`]). It does not interpolate frequencies or combine mixed dielectric
 //! plies. The band comparison types ([`ImpedanceInterval`], [`BandDecision`], [`compare_to_band`])
@@ -29,6 +31,14 @@ use crate::{CommandError, Session, schematic::MAX_CENTER_NM};
 
 #[cfg(test)]
 mod tests;
+
+mod command;
+pub mod microstrip;
+
+pub use command::ESTIMATE_IMPEDANCE;
+pub(crate) use command::{
+    cover_schema, error_bound_schema, section_schema, target_schema, validate_cover, validate_error_bound, validate_section, validate_target,
+};
 
 /// Read-only command evaluating trace impedance inputs and invoking the registered solver.
 pub const CALCULATE_IMPEDANCE: &str = "pcb.calculate_impedance";

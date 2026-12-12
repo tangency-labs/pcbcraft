@@ -29,7 +29,9 @@
   pads they connect with the board's accepted nets. It reports opens, shorts and pads missing
   from the copper, or incomplete evidence when a required file is missing, the schematic and
   board are out of sync, or the geometry is unsupported. Electrical contact comes from the
-  geometry; Gerber X2 pin attributes only identify the pads. MCP only for now.
+  geometry; Gerber X2 pin attributes only identify the pads. The desktop app's Manufacturing
+  workspace runs the same check on an open package with **Check connectivity**; the browser
+  disables it.
 - The embedded manifest records member byte sizes and SHA-256. Desktop saves one ZIP and the browser
   requests one download. [Fabrication through MCP](../manufacturing/fabrication-mcp.md) returns file
   text, the resolved origin and member integrity metadata.
@@ -65,8 +67,8 @@
   non-plated slot whose footprint enables a mask opening is drawn slot-shaped in Gerber solder
   mask; a plated slot gets its pad's mask aperture on each face where the pad opens mask, and that aperture can be smaller than the slot. The Outline (Profile)
   file carries only the board outline, not slot contours. Third-party archives and release
-  comparison are outside this slice. Manufacturing has no action for the connectivity check
-  yet, and the check treats every plated hole as a through hole.
+  comparison are outside this slice. The connectivity check treats every plated hole as a
+  through hole.
   A profile management UI, and variant choices other than fitted or not fitted (such as a
   substituted value or part) remain open.
 
@@ -101,5 +103,6 @@ inspected and undone through the shared command set. Output Setup can generate a
 Gerber and drill package from unsaved settings or from a saved recipe. Run a saved recipe from
 **Manufacture › Fabrication**, from Output Setup, or by passing its UUID to
 `pcb.export_fabrication` as `recipe`. [Captured recipe runs](../design/multiboard-assembly-and-outputs.md#captured-fabrication-recipe-runs)
-identify the captured project and creation time in their Gerber headers. The
+identify the captured project and creation time in their Gerber headers and record
+provenance and DRC freshness (`clean`, `failed`, or `stale`) metadata. The
 Manufacturing reviewer recognizes packages with selected outputs and checks the files they include.

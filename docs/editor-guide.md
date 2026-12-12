@@ -169,7 +169,12 @@ card to use it; the window changes at once, **Cancel** goes back to the theme yo
 had and **Apply** or **OK** keeps it. A theme colours the interface, the
 workspace behind the panels, and the schematic and symbol editor drawings:
 their background, wires, symbols and highlights take the theme's colours,
-adjusted so they stay readable. The PCB canvas and footprint editor use the
+adjusted so they stay readable. Under a shared Craft theme the schematic paper,
+the symbol editor and the Parts Library symbol preview draw on the theme's
+opaque sheet paper with its sheet ink: white paper in a light theme and dark
+paper in a dark one. The schematic paper and the library preview cast a soft
+shadow over the theme's backdrop, which is moved lighter or darker when it is
+too close to the paper for the page edge to show. The PCB canvas and footprint editor use the
 canvas colour schemes described below. **System** follows your desktop or browser
 with Dark and Light. **Import theme file…** reads a `solidcraft-theme/1` JSON file
 (at most 256 KiB) and uses it; a file that does not read is refused with the
@@ -192,8 +197,8 @@ Filters only change which cards show, never the theme in use, and they are not
 saved.
 
 A theme changes the interface: panels, text, accents, fields, the Home page and
-dialogs. The schematic and stackup material colours keep PCBCraft's own, picked
-by the theme's light or dark base. PCB canvas colours have their own section on
+dialogs. It also sets the schematic canvas, paper and drawing colours. The stackup material colours keep PCBCraft's own, picked by the
+theme's light or dark base. PCB canvas colours have their own section on
 the same page, described under [PCB colour scheme](#pcb-colour-scheme).
 Agents choose a theme with `app.set_preferences` `theme_file` (an ID from
 `inspect_editor` `preferences.themes`), import one with `theme_import`, or click
@@ -214,8 +219,11 @@ for a clean surround. A new schematic starts with its whole sheet fitted into
 the editor viewport.
 
 Under **Appearance → Schematic canvas**, **Paper background** defaults to
-**Uniform**, with the same canvas colour on both sides of the page outline and
-no paper shadow. **Shaded** uses
+**Uniform**: the page is the canvas colour. With **Dark** and **Light** the
+surround is that colour too and there is no paper shadow; under a shared Craft
+theme the surround is the theme's backdrop and the page casts a shadow, unless
+a custom **Canvas color** is set: that colour then fills the surround too and
+the page has no shadow. A line under the setting says which of the two applies. **Shaded** uses
 the theme's paper fill; **Custom** enables the **Sheet color** picker. **Canvas
 color** changes the schematic editing surface. Both colours follow the active
 theme until overridden, with separate light/dark choices. **Use theme** clears
@@ -458,8 +466,11 @@ including with **W**; remove the mark first. Hovering or quickly clicking near
 an X does not start a wire. Older saved conflicts remain visible in the check.
 The check is a snapshot of one revision: after a project edit, or an Undo or Redo of one, the
 dialog hides its rows and says the schematic changed until you choose **Run again**.
-MCP reads the same report. The no-connect rule is the only ERC rule so far; it
-does not implement type-conflict or power-driver checks.
+MCP reads the same report. ERC checks no-connect markers and open endpoints,
+[bus names and entries](schematic/net-labels.md#bus-wires-and-entries),
+and [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md).
+Choose **Show** to navigate to an unmatched label finding. Parent sheet-pin mismatch,
+boundary direction, type-conflict and power-driver checks are not part of this report.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires
@@ -604,6 +615,15 @@ before/after review; see [wire cleanup](schematic/wire-cleanup.md).
 A note has no electrical meaning. Click its lettering to select it and edit it
 in Properties; **E**, **M**, **R** and **Delete** work on a hovered or selected
 note. See [text notes](schematic/sheet-text.md).
+
+## Lines and rectangles
+
+**Capture → Line** adds a point per click; a double click, **Enter** or **Esc**
+finishes the line. **Capture → Rectangle** draws from two opposite corners.
+Drawings have no electrical meaning and sit beneath the circuit, which keeps
+picking priority over them. Drag a drawing's line to move it or a handle of the
+selected drawing to reshape it, and edit points, width and dashed or dotted
+style in Properties. See [lines and rectangles](schematic/sheet-graphics.md).
 
 ## Symbol properties and selection
 
@@ -926,8 +946,9 @@ or primary following other views. Following reveals out-of-view items once while
 preserving zoom. When you select a PCB footprint, a following schematic pane
 can switch to the sheet containing its linked symbol. The pane does not take
 focus or select that symbol for editing. An inspected pin or pad highlights its exact
-[counterparts](schematic/pin-pad-selection.md#counterparts-in-other-views) in the other views
-without following them, and the status bar names one that has none. Primary is the original view even if detached, and its
+[counterparts](schematic/pin-pad-selection.md#counterparts-in-other-views) in the other views,
+and Follow selection or Reveal [moves to them](schematic/pin-pad-selection.md#reveal-and-follow-selection);
+the status bar names one that has none. Primary is the original view even if detached, and its
 pane keeps the role whichever sheet it shows; closing it transfers that role to the main window's focused view. Delete acts only on the
 focused view's own selection, and clearing the source selection clears its
 highlights.
@@ -1288,7 +1309,10 @@ paste, silkscreen, outline and drill hits. Drill layers list tool diameters
 and hit counts. Preflight checks the included files and reports empty outlines
 and open ends. Packages generated with the default export command are also
 checked for required copper, outline and plated drill files. Select an open
-outline finding to center on an endpoint.
+outline finding to center on an endpoint. **Check connectivity** compares the package's copper with
+the schematic nets and lists opens, shorts and missing pads; select one to center on its
+first pad, when that pad has plotted copper marks. The check needs the desktop app; in the
+browser the command is disabled. See [connectivity checking](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic).
 
 The review uses the exported coordinates and checks that frame identifiers agree
 when present. The workspace is read-only. Its bottom status bar names the project

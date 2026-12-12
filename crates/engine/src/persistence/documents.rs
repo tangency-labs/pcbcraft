@@ -54,6 +54,17 @@ pub const VARIANT_PROJECT_FORMAT: &str = "pcbcraft-project/69";
 pub const MODEL_PROJECT_FORMAT: &str = "pcbcraft-project/70";
 /// The project vocabulary with optional variants/models plus instance-owned simulation source settings.
 pub const SIMULATION_PROJECT_FORMAT: &str = "pcbcraft-project/71";
+/// Project/71 plus a required `model_storage` setting: an Embed default or per-model choices,
+/// keyed by exact model identity, and the embedded model assets `assets/<sha256>.step`. Written
+/// only while the setting is not all-Link, so other projects keep project/68 to /71.
+pub const STORAGE_PROJECT_FORMAT: &str = "pcbcraft-project/72";
+/// All files of a project together: the JSON document set plus its embedded model assets.
+pub const MAX_STORED_BYTES: usize = MAX_DOCUMENTS_BYTES + super::assets::MAX_MODEL_ASSETS_BYTES;
+
+/// The size limit of one project file: an embedded model asset, or any other document or asset.
+pub fn document_limit(path: &str) -> usize {
+    if super::assets::is_model_asset_path(path) { super::assets::MAX_MODEL_ASSET_BYTES } else { MAX_DOCUMENT_BYTES }
+}
 const PRE_INTENT_PROJECT_FORMAT: &str = "pcbcraft-project/63";
 const PRE_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/61";
 const PRE_APPEARANCE_PROJECT_FORMAT: &str = "pcbcraft-project/62";
@@ -101,34 +112,59 @@ const PAGE_SHEET_FORMAT: &str = "pcbcraft-sheet/9";
 pub const CURRENT_SHEET_FORMAT: &str = "pcbcraft-sheet/10";
 pub(super) const SHEET_PIN_FORMAT: &str = "pcbcraft-sheet/11";
 /// Sheet format 12: format 11's vocabulary (optional parent-pin positions) plus wire locks.
-/// Written when a sheet has a locked wire and no multi-line note or bus record, so sheets
-/// without locks keep format 10, 11, 14 or 15 and stay readable by builds that know only those;
-/// format 12 requires at least one locked wire and refuses a multi-line note and bus records.
-/// A locked sheet with a multi-line note is written as format 16, and one with a bus record as
-/// format 17.
+/// Written when a sheet has a locked wire and no multi-line note, bus record or drawing, so
+/// sheets without locks keep format 10, 11, 14 or 15 and stay readable by builds that know only
+/// those; format 12 requires at least one locked wire and refuses a multi-line note, bus records
+/// and drawings. A locked sheet with a multi-line note is written as format 16, one with a bus
+/// record as format 17, and one with a drawing as format 20.
 pub(super) const LOCKED_WIRE_SHEET_FORMAT: &str = "pcbcraft-sheet/12";
+/// Sheet format 18: sheet format 14's vocabulary (format 11 plus multi-line notes, both
+/// optional) plus standalone drawings. Written whenever a sheet has a drawing and neither bus
+/// records nor a locked wire, so sheets without drawings keep their earlier format and stay
+/// readable by builds that know only those; older builds refuse a drawing by version, not by an
+/// unknown field. Format 18 requires at least one drawing and refuses bus records and wire locks.
+/// The drawing formats sit above format 17, the newest that earlier releases read, so those
+/// releases report a sheet with drawings as saved by a newer build.
+pub(super) const DRAWING_SHEET_FORMAT: &str = "pcbcraft-sheet/18";
+/// Sheet format 13 is unassigned. It was once reserved for drawings, but no release writes it,
+/// so the reader refuses it by name instead of reading it as any other format.
+const UNASSIGNED_SHEET_FORMAT: &str = "pcbcraft-sheet/13";
 /// Sheet format 15: sheet format 14's vocabulary (format 11 plus multi-line notes, both
-/// optional) plus buses and bus entries. Written whenever a sheet has a bus or an entry, so
-/// sheets without them keep format 10, 11 or 14 and stay readable by builds that know only
-/// those; older builds refuse bus records by version. Format 15 requires a bus or an entry and
-/// refuses a locked wire; a sheet with both is written as format 17.
+/// optional) plus buses and bus entries. Written whenever a sheet has a bus or an entry and
+/// neither a locked wire nor a drawing, so sheets without them keep format 10, 11 or 14 and stay
+/// readable by builds that know only those; older builds refuse bus records by version. Format
+/// 15 requires a bus or an entry and refuses a locked wire and drawings; a sheet with a locked
+/// wire is written as format 17, and one with a drawing as format 19 or 20.
 pub(super) const BUS_SHEET_FORMAT: &str = "pcbcraft-sheet/15";
+/// Sheet format 19: sheet format 15's vocabulary plus standalone drawings, for a sheet that has
+/// both a drawing and a bus or bus entry and no locked wire. It requires at least one drawing and
+/// at least one bus record, so each feature alone keeps its own format (18 or 15), and it refuses
+/// wire locks; a sheet that also has a locked wire is written as format 20.
+pub(super) const DRAWING_BUS_SHEET_FORMAT: &str = "pcbcraft-sheet/19";
+/// Sheet format 20: every optional sheet record (parent-pin positions, multi-line notes, buses
+/// and bus entries) plus drawings and wire locks, for a sheet that has both a drawing and a
+/// locked wire. It requires at least one drawing and at least one locked wire, so a sheet with
+/// only one of them keeps format 18, 19, 12, 16 or 17 and its bytes; builds that know only those
+/// refuse the combination by version.
+pub(super) const DRAWING_LOCK_SHEET_FORMAT: &str = "pcbcraft-sheet/20";
 /// Sheet format 14: format 11 plus text notes with line breaks. Written only when a sheet has
-/// a multi-line note and no locked wire or bus record, so sheets with single-line notes keep
-/// their format 10 or 11 bytes and stay readable by builds that know only those; older builds
-/// refuse a multi-line note by version. A sheet that also has a bus or an entry is written as
-/// format 15, and one that also has a locked wire as format 16.
-/// (Format 13 is reserved for drawings, #1104.)
+/// a multi-line note and no locked wire, bus record or drawing, so sheets with single-line notes
+/// keep their format 10 or 11 bytes and stay readable by builds that know only those; older
+/// builds refuse a multi-line note by version. A sheet that also has a drawing is written as
+/// format 18, 19 or 20, one with a bus or an entry as format 15 or 17, and one with a locked
+/// wire as format 16.
 pub(super) const MULTILINE_SHEET_FORMAT: &str = "pcbcraft-sheet/14";
 /// Sheet format 16: format 14's vocabulary plus wire locks. Written only when a sheet has both a
 /// locked wire and a multi-line note, and it requires both, so each sheet has one canonical
 /// header and builds that know only format 12 or 14 refuse the combination by version.
-/// Format 16 refuses bus records; a sheet with them and a locked wire is written as format 17.
+/// Format 16 refuses bus records and drawings; a sheet with bus records and a locked wire is
+/// written as format 17, and one with a drawing and a locked wire as format 20.
 pub(super) const LOCKED_MULTILINE_SHEET_FORMAT: &str = "pcbcraft-sheet/16";
 /// Sheet format 17: format 15's vocabulary (format 14 plus buses and bus entries) plus wire
 /// locks. Written only when a sheet has both a bus record and a locked wire, and it requires
 /// both, so each sheet has one canonical header and builds that know only format 12, 15 or 16
-/// refuse the combination by version. Multi-line notes and parent-pin positions stay optional.
+/// refuse the combination by version. Multi-line notes and parent-pin positions stay optional;
+/// drawings are refused, and a locked sheet with a drawing is written as format 20.
 pub(super) const LOCKED_BUS_SHEET_FORMAT: &str = "pcbcraft-sheet/17";
 const MIRROR_SHEET_FORMAT: &str = "pcbcraft-sheet/6";
 const TEXT_LAYOUT_FORMAT: &str = "pcbcraft-sheet/5";
@@ -288,17 +324,21 @@ pub fn document_format(bytes: &[u8]) -> Option<String> {
 
 /// Whether a decoded baseline already has the same managed headers the native writer would emit.
 /// Use during Open or on a file worker, not during rendering: this inspects the stored documents
-/// and the subset of authored records that choose the write format. Layout and package upgrades
-/// are the caller's responsibility.
+/// and the subset of authored records that choose the write format. Documents that hold a model
+/// asset the project left out are not current, so a save rewrites them without it. Layout and
+/// package upgrades are the caller's responsibility.
 pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> bool {
     let has_format = |path: &str, expected: &str| documents.get(path).and_then(|bytes| document_format(bytes)).as_deref() == Some(expected);
-    has_format(ENTRY_POINT, project_write_format(snapshot))
+    // A model asset that no embedded record adopted is left out, so its documents need a rewrite.
+    documents.keys().all(|path| !super::assets::is_model_asset_path(path) || snapshot.asset_payload(path).is_some())
+        && has_format(ENTRY_POINT, project_write_format(snapshot))
         && snapshot.board_document_path().is_none_or(|path| has_format(&path, snapshot.board_write_format()))
         && snapshot.instances_document_path().is_none_or(|path| has_format(&path, CURRENT_INSTANCES_FORMAT))
         && snapshot.sheets.iter().all(|sheet| {
             let format = sheet_write_format(
                 sheet.labels.iter().any(|label| label.parent_pin.is_some()),
                 has_multiline_note(&sheet.texts),
+                !sheet.graphics.is_empty(),
                 has_bus_records(sheet),
                 sheet.wires.iter().any(|wire| wire.locked),
             );
@@ -307,7 +347,7 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
 }
 
 /// Whether a native project entry point owns the top-level `variants` folder:
-/// `pcbcraft-project/69` always does, and versions 70 and 71 do when they carry a non-null
+/// `pcbcraft-project/69` always does, and versions 70, 71 and 72 do when they carry a non-null
 /// `assembly_variants` field.
 pub fn project_owns_variants(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -318,7 +358,8 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
     }
     serde_json::from_slice::<Header>(entry).ok().is_some_and(|header| {
         header.format == VARIANT_PROJECT_FORMAT
-            || (matches!(header.format.as_str(), MODEL_PROJECT_FORMAT | SIMULATION_PROJECT_FORMAT) && header.assembly_variants.is_some())
+            || (matches!(header.format.as_str(), MODEL_PROJECT_FORMAT | SIMULATION_PROJECT_FORMAT | STORAGE_PROJECT_FORMAT)
+                && header.assembly_variants.is_some())
     })
 }
 
@@ -327,9 +368,12 @@ fn has_pinned_models(project: &Project) -> bool {
     project.components.values().any(|component| component.part.as_ref().is_some_and(|part| !part.resolved.models.is_empty()))
 }
 
-/// Select the oldest current envelope that represents all authored data.
-fn project_write_format_for(has_variants: bool, has_pinned_models: bool, has_source_settings: bool) -> &'static str {
-    if has_source_settings {
+/// Select the oldest current envelope that represents all authored data: project/72 while the
+/// model storage setting is not all-Link, else project/71 with simulation source settings.
+fn project_write_format_for(has_variants: bool, has_pinned_models: bool, has_source_settings: bool, has_model_storage: bool) -> &'static str {
+    if has_model_storage {
+        STORAGE_PROJECT_FORMAT
+    } else if has_source_settings {
         SIMULATION_PROJECT_FORMAT
     } else if has_pinned_models {
         MODEL_PROJECT_FORMAT
@@ -346,6 +390,7 @@ fn project_write_format(project: &Project) -> &'static str {
         !project.assembly_variants().is_empty(),
         has_pinned_models(project),
         project.components.values().any(|part| part.simulation_source.is_some()),
+        !project.model_storage.is_default(),
     )
 }
 
@@ -354,14 +399,28 @@ fn variant_path(id: Uuid) -> String {
     format!("variants/{id}.json")
 }
 
-/// Select the oldest sheet writer generation that expresses the sheet: format 17 when the sheet
-/// has a bus or bus entry and a locked wire, else format 15 when it has a bus or bus entry (both
-/// also carry multi-line notes), else format 16 when a wire is locked and a note holds a line
-/// break, else format 12 when a wire is locked, else format 14 when the sheet has a multi-line
-/// note, else format 11 when a parent-pin position is authored, else 10. Every format from 11
-/// on carries parent-pin positions.
-fn sheet_write_format(has_parent_pin: bool, has_multiline_note: bool, has_bus_records: bool, has_locked_wire: bool) -> &'static str {
-    if has_bus_records && has_locked_wire {
+/// Select the sheet writer generation that expresses the sheet: format 20 when the sheet has a
+/// drawing and a locked wire, else format 19 when it has a drawing and a bus or bus entry, else
+/// format 18 for drawings alone, else format 17 when it has a bus or bus entry and a locked
+/// wire, else format 15 when it has a bus or bus entry (formats 15, 17, 18, 19 and 20 also carry
+/// multi-line notes, and 20 also carries bus records), else format 16 when a wire is locked and
+/// a note holds a line break, else format 12 when a wire is locked, else format 14 when the
+/// sheet has a multi-line note, else format 11 when a parent-pin position is authored, else 10.
+/// Every format from 11 on carries parent-pin positions.
+fn sheet_write_format(
+    has_parent_pin: bool,
+    has_multiline_note: bool,
+    has_drawing: bool,
+    has_bus_records: bool,
+    has_locked_wire: bool,
+) -> &'static str {
+    if has_drawing && has_locked_wire {
+        DRAWING_LOCK_SHEET_FORMAT
+    } else if has_drawing && has_bus_records {
+        DRAWING_BUS_SHEET_FORMAT
+    } else if has_drawing {
+        DRAWING_SHEET_FORMAT
+    } else if has_bus_records && has_locked_wire {
         LOCKED_BUS_SHEET_FORMAT
     } else if has_bus_records {
         BUS_SHEET_FORMAT
@@ -378,12 +437,12 @@ fn sheet_write_format(has_parent_pin: bool, has_multiline_note: bool, has_bus_re
     }
 }
 
-/// Whether a sheet holds a bus or a bus entry, which only sheet formats 15 and 17 may carry.
+/// Whether a sheet holds a bus or a bus entry, which only sheet formats 15, 17, 19 and 20 may carry.
 fn has_bus_records(sheet: &crate::sheets::SchematicSheet) -> bool {
     !sheet.buses.is_empty() || !sheet.bus_entries.is_empty()
 }
 
-/// Whether any note holds a line break, which only sheet formats 14 to 17 may carry.
+/// Whether any note holds a line break, which only sheet formats 14 to 20 may carry.
 fn has_multiline_note(texts: &[crate::sheet_text::Text]) -> bool {
     texts.iter().any(|text| text.text.contains('\n'))
 }
@@ -424,6 +483,8 @@ struct ProjectDocument {
     output_recipes: Option<Vec<crate::board::output_recipe::Recipe>>,
     #[serde(default, deserialize_with = "present")]
     assembly_variants: Option<Vec<Uuid>>,
+    #[serde(default, deserialize_with = "present")]
+    model_storage: Option<crate::part_instances::model_storage::Stored>,
     sheets: Vec<SheetReference>,
     components: Vec<ComponentRecord<'static>>,
 }
@@ -472,7 +533,8 @@ impl ProjectDocument {
             | CURRENT_PROJECT_FORMAT
             | VARIANT_PROJECT_FORMAT
             | MODEL_PROJECT_FORMAT
-            | SIMULATION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | SIMULATION_PROJECT_FORMAT
+            | STORAGE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -615,6 +677,8 @@ struct SheetDocument {
     parameters: Option<crate::parameters::Parameters>,
     #[serde(default, deserialize_with = "present")]
     texts: Option<Vec<crate::sheet_text::Text>>,
+    #[serde(default, deserialize_with = "present")]
+    graphics: Option<Vec<crate::sheet_graphics::SheetGraphic>>,
     #[serde(default, deserialize_with = "present")]
     buses: Option<Vec<crate::buses::Bus>>,
     #[serde(default, deserialize_with = "present")]
@@ -784,11 +848,24 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
     // Project/70 is the current vocabulary with pinned 3D model records and optional assembly
     // variants; project/69 requires a nonempty variant registry and forbids pinned model records.
-    let simulation_format = project.format == SIMULATION_PROJECT_FORMAT;
+    // Project/71 adds instance-owned simulation source settings. Project/72 is project/71 with a
+    // required model storage setting and embedded model assets.
+    let storage_format = project.format == STORAGE_PROJECT_FORMAT;
+    let simulation_format = storage_format || project.format == SIMULATION_PROJECT_FORMAT;
     if !simulation_format && project.components.iter().any(|part| part.simulation_source.is_some()) {
         return Err(format!("{ENTRY_POINT}: simulation source settings require {SIMULATION_PROJECT_FORMAT}."));
     }
     let model_format = simulation_format || project.format == MODEL_PROJECT_FORMAT;
+    let model_storage = match (storage_format, project.model_storage.take()) {
+        (true, Some(stored)) => {
+            crate::part_instances::model_storage::ModelStorage::read(stored).map_err(|error| format!("{ENTRY_POINT}: model_storage: {error}."))?
+        }
+        (false, None) => Default::default(),
+        (required, _) => check_project_field(&project.format, "model_storage", required, !required).map(|_| Default::default())?,
+    };
+    if !storage_format && let Some(path) = documents.keys().find(|path| super::assets::is_model_asset_path(path)) {
+        return Err(format!("{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}."));
+    }
     let variant_format = project.format == VARIANT_PROJECT_FORMAT;
     let variant_ids = match (variant_format, model_format, project.assembly_variants.take()) {
         (true, _, Some(ids)) | (_, true, Some(ids)) if !ids.is_empty() => {
@@ -809,7 +886,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (false, false, None) => Vec::new(),
         _ => {
             return Err(format!(
-                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT} or {MODEL_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
+                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT}, {MODEL_PROJECT_FORMAT} or {STORAGE_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
             ));
         }
     };
@@ -1213,55 +1290,76 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Read all interfaces before resolving parent-side endpoint ownership.
     for reference in &project.sheets {
         let mut sheet: SheetDocument = parse_versioned(documents, &reference.file)?;
+        if sheet.format == UNASSIGNED_SHEET_FORMAT {
+            return Err(format!("{}: sheet format 13 is not a PCBCraft sheet format; drawings use sheet format 18, 19 or 20", reference.file));
+        }
         let explicit_pins = sheet.format == SHEET_PIN_FORMAT;
+        let drawing_lock_format = sheet.format == DRAWING_LOCK_SHEET_FORMAT;
+        let drawing_bus_format = sheet.format == DRAWING_BUS_SHEET_FORMAT;
+        let drawing_format = drawing_lock_format || drawing_bus_format || sheet.format == DRAWING_SHEET_FORMAT;
         let combined = sheet.format == LOCKED_MULTILINE_SHEET_FORMAT;
         let locked_buses = sheet.format == LOCKED_BUS_SHEET_FORMAT;
-        let locks = combined || locked_buses || sheet.format == LOCKED_WIRE_SHEET_FORMAT;
-        let bus_format = locked_buses || sheet.format == BUS_SHEET_FORMAT;
+        let locks = drawing_lock_format || combined || locked_buses || sheet.format == LOCKED_WIRE_SHEET_FORMAT;
+        // Formats 15, 17 and 19 require a bus record; format 20 carries them optionally.
+        let bus_required = drawing_bus_format || locked_buses || sheet.format == BUS_SHEET_FORMAT;
+        let bus_allowed = bus_required || drawing_lock_format;
+        // Formats 14 and 16 require a multi-line note; formats 15 and 17 to 20 allow one.
         let multiline = combined || sheet.format == MULTILINE_SHEET_FORMAT;
-        let current = explicit_pins || locks || bus_format || multiline || sheet.format == CURRENT_SHEET_FORMAT;
+        let multiline_allowed = multiline || drawing_format || bus_allowed;
+        let current = explicit_pins || locks || drawing_format || bus_allowed || multiline || sheet.format == CURRENT_SHEET_FORMAT;
         let has_pin_positions = sheet.labels.as_ref().is_some_and(|labels| labels.iter().any(|label| label.parent_pin.is_some()));
-        // Buses and bus entries have their own format so older builds refuse them by version, not
-        // by an unknown field. Formats 15 and 17 require at least one of them, other formats refuse them,
-        // and neither list is written empty. Checked before the pin rule so a bus sheet labelled
-        // with an older format reports the bus requirement.
+        // Drawings, buses, bus entries and wire locks have their own formats so older builds
+        // refuse them by version, not by an unknown field. Format 18 requires a drawing, formats
+        // 19 and 20 require one beside a bus record or a locked wire, every other format refuses
+        // drawings, and no list is written empty. Checked before the pin rule so a sheet
+        // labelled with an older format reports the missing format.
+        if drawing_format != sheet.graphics.as_ref().is_some_and(|graphics| !graphics.is_empty())
+            || sheet.graphics.as_ref().is_some_and(Vec::is_empty)
+        {
+            return Err(format!(
+                "{}: drawings require sheet format 18 (or 19 with a bus or bus entry, or 20 with a locked wire); format 18 requires at least one drawing, as do formats 19 and 20",
+                reference.file
+            ));
+        }
         let has_buses = sheet.buses.as_ref().is_some_and(|buses| !buses.is_empty());
         let has_entries = sheet.bus_entries.as_ref().is_some_and(|entries| !entries.is_empty());
-        if bus_format != (has_buses || has_entries)
+        if (bus_required && !(has_buses || has_entries))
+            || (!bus_allowed && (has_buses || has_entries))
             || sheet.buses.as_ref().is_some_and(Vec::is_empty)
             || sheet.bus_entries.as_ref().is_some_and(Vec::is_empty)
         {
             return Err(format!(
-                "{}: buses and bus entries require sheet format 15 (or 17 with a locked wire), and format 15 requires a bus or bus entry, as does 17",
+                "{}: buses and bus entries require sheet format 15 (or 17 with a locked wire, 19 with a drawing, or 20 with a drawing and a locked wire); format 15 requires a bus or bus entry, as do formats 17 and 19",
                 reference.file
             ));
         }
         // Notes are an optional record of the current formats; the writer omits an empty one.
         if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
-            return Err(format!("{}: text notes require sheet format 10, 11, 12 or 14 to 17 and at least one note", reference.file));
+            return Err(format!("{}: text notes require sheet format 10 or a later sheet format and at least one note", reference.file));
         }
         // Line breaks have their own formats so older builds refuse them by version: format 14,
-        // format 16 beside a locked wire, or format 15 or 17 beside bus records. Formats 14 and
-        // 16 require one; formats 15 and 17 allow one; format 12 refuses one.
+        // format 16 beside a locked wire, or formats 15, 17, 18, 19 and 20 beside drawings or bus
+        // records. Formats 14 and 16 require one; format 12 refuses one.
         let has_line_break = sheet.texts.as_deref().is_some_and(has_multiline_note);
-        if (has_line_break && !(multiline || bus_format)) || (multiline && !has_line_break) {
+        if (has_line_break && !multiline_allowed) || (multiline && !has_line_break) {
             return Err(format!(
-                "{}: multi-line text notes require sheet format 14 (or 16 with a locked wire, or 15 or 17 with a bus or bus entry), and formats 14 and 16 require one",
+                "{}: multi-line text notes require sheet format 14 (or 16 with a locked wire, 18, 19 or 20 with a drawing, or 15 or 17 with a bus or bus entry), and formats 14 and 16 require one",
                 reference.file
             ));
         }
-        if !locks && !bus_format && !multiline && explicit_pins != has_pin_positions {
+        if !locks && !drawing_format && !bus_allowed && !multiline && explicit_pins != has_pin_positions {
             return Err(format!(
-                "{}: explicit parent pin positions require sheet format 11, 12 or 14 to 17, and format 11 requires a position",
+                "{}: explicit parent pin positions require sheet format 11 or later, and format 11 requires a position",
                 reference.file
             ));
         }
         // Wire locks have their own formats so older builds refuse them by version, not by an
-        // unknown field: format 12, format 16 beside a multi-line note or format 17 beside bus
-        // records. Each requires at least one lock, and formats 14 and 15 refuse one.
+        // unknown field: format 12, format 16 beside a multi-line note, format 17 beside bus
+        // records or format 20 beside a drawing. Each requires at least one lock; formats 14, 15,
+        // 18 and 19 refuse one.
         if locks != sheet.wires.iter().any(|wire| wire.locked) {
             return Err(format!(
-                "{}: wire locks require sheet format 12 (or 16 with a multi-line note, or 17 with a bus or bus entry), and formats 12, 16 and 17 require a locked wire",
+                "{}: wire locks require sheet format 12 (or 16 with a multi-line note, 17 with a bus or bus entry, or 20 with a drawing), and formats 12, 16, 17 and 20 require a locked wire",
                 reference.file
             ));
         }
@@ -1279,10 +1377,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 | CURRENT_SHEET_FORMAT
                 | SHEET_PIN_FORMAT
                 | LOCKED_WIRE_SHEET_FORMAT
+                | DRAWING_SHEET_FORMAT
                 | MULTILINE_SHEET_FORMAT
                 | BUS_SHEET_FORMAT
                 | LOCKED_MULTILINE_SHEET_FORMAT
-                | LOCKED_BUS_SHEET_FORMAT,
+                | LOCKED_BUS_SHEET_FORMAT
+                | DRAWING_BUS_SHEET_FORMAT
+                | DRAWING_LOCK_SHEET_FORMAT,
                 true,
                 true,
                 true,
@@ -1389,6 +1490,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             validate_id(&mut hierarchy_ids, text.id)?;
         }
         metadata.texts = Arc::new(texts);
+        let mut graphics = sheet.graphics.take().unwrap_or_default();
+        graphics.sort_by_key(|graphic| graphic.id);
+        for graphic in &graphics {
+            validate_id(&mut hierarchy_ids, graphic.id)?;
+        }
+        metadata.graphics = Arc::new(graphics);
         let mut buses = sheet.buses.take().unwrap_or_default();
         buses.sort_by_key(|bus| bus.id);
         let mut entries = sheet.bus_entries.take().unwrap_or_default();
@@ -1414,6 +1521,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         board: Arc::default(),
         named_graph: Arc::default(),
         asset_payloads: Arc::default(),
+        model_storage: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
         via_contacts: Arc::default(),
@@ -1435,6 +1543,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     metadata.validate_hierarchy()?;
     metadata.validate_net_labels()?;
     metadata.validate_texts()?;
+    metadata.validate_graphics()?;
     metadata.validate_buses()?;
     for sheet in metadata.sheets() {
         let projection = metadata.for_sheet(sheet.target).ok_or("missing sheet")?;
@@ -2231,7 +2340,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::CURRENT_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::FILLED_SILK_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
@@ -2301,9 +2410,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         Arc::make_mut(&mut project_data.schematic_packages).definitions = std::mem::take(&mut Arc::make_mut(&mut project_data.board).definitions);
     }
     project_data.numeric_id_high_water = numeric_id_high_water;
+    // A model asset is adopted only when an embedded pinned record verifies it; any other model
+    // asset never blocks the open and is left out of the next save.
+    let embedded =
+        crate::part_instances::model_storage::embedded_assets(&model_storage, selections.values().flat_map(|part| part.resolved.models.values()));
     let payloads: super::assets::Payloads = documents
         .iter()
-        .filter(|(path, _)| super::assets::is_asset_path(path))
+        .filter(|(path, bytes)| {
+            super::assets::is_asset_path(path)
+                && (!super::assets::is_model_asset_path(path) || crate::part_instances::model_storage::verified(&embedded, path, bytes))
+        })
         .map(|(path, bytes)| (path.clone(), Arc::from(bytes.as_slice())))
         .collect();
     if !payloads.is_empty() && !current_format {
@@ -2321,6 +2437,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
     }
     project_data.asset_payloads = Arc::new(payloads);
+    project_data.model_storage = Arc::new(model_storage);
     project_data.lifecycle = Arc::new(lifecycle);
     project_data.layout = storage_layout;
     project_data.prefer_compact_part_groups = compact_part_groups;
@@ -2366,6 +2483,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 page: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.page,
                 parameters: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.parameters.clone(),
                 texts: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.texts.clone(),
+                graphics: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.graphics.clone(),
                 buses: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.buses.clone(),
                 bus_entries: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.bus_entries.clone(),
             })
@@ -2612,9 +2730,14 @@ fn legacy_fields(value: &serde_json::Value, allowed: &[&str]) -> Result<(), Stri
 }
 
 /// Reject unsafe names, excess entries and oversized input before parsing any JSON.
+/// Embedded model assets count against their own total, not the document set's.
 pub(super) fn check_documents(documents: &Documents) -> Result<(), String> {
-    if documents.len() > MAX_DOCUMENTS || documents.values().map(Vec::len).sum::<usize>() > MAX_DOCUMENTS_BYTES {
+    let models = super::assets::model_bytes(documents.iter().map(|(path, bytes)| (path.as_str(), bytes.len())));
+    if documents.len() > MAX_DOCUMENTS || documents.values().map(Vec::len).sum::<usize>() - models > MAX_DOCUMENTS_BYTES {
         return Err("project exceeds the document count or total size limit".to_owned());
+    }
+    if models > super::assets::MAX_MODEL_ASSETS_BYTES {
+        return Err(format!("embedded model assets exceed their {} MiB project total", super::assets::MAX_MODEL_ASSETS_BYTES >> 20));
     }
     for (path, bytes) in documents {
         check_document_entry(path, bytes)?;
@@ -2660,7 +2783,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = SIMULATION_PROJECT_FORMAT;
+    const NEWEST: &'static str = STORAGE_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2674,7 +2797,7 @@ impl Versioned for InstancesDocument {
 }
 
 impl Versioned for SheetDocument {
-    const NEWEST: &'static str = LOCKED_BUS_SHEET_FORMAT;
+    const NEWEST: &'static str = DRAWING_LOCK_SHEET_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2870,6 +2993,8 @@ struct ProjectHeaderFacts {
 /// downloads can yield between frames, without constructing a legacy monolithic document.
 pub struct DocumentsEncoder {
     project: Arc<Project>,
+    /// The model assets embedded records verify, found when the asset phase starts.
+    embedded_models: Option<BTreeSet<(String, usize)>>,
     documents: Documents,
     bytes: Vec<u8>,
     work_done: usize,
@@ -2924,6 +3049,7 @@ impl DocumentsEncoder {
         let use_compact_memberships = project.prefer_compact_part_groups && !project.part_group_memberships.is_empty();
         Self {
             project,
+            embedded_models: None,
             documents: Documents::new(),
             bytes: Vec::new(),
             work_done: 0,
@@ -3176,8 +3302,12 @@ impl DocumentsEncoder {
                     for variant in p.assembly_variants() {
                         self.documents.insert(variant_path(variant.id), variant.encode()?);
                     }
-                    let format =
-                        project_write_format_for(!p.assembly_variants().is_empty(), self.header.has_pinned_models, self.header.has_source_settings);
+                    let format = project_write_format_for(
+                        !p.assembly_variants().is_empty(),
+                        self.header.has_pinned_models,
+                        self.header.has_source_settings,
+                        !p.model_storage.is_default(),
+                    );
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
                     let high_water = p.numeric_id_high_water.ok_or("missing numeric ID watermark")?;
@@ -3239,6 +3369,9 @@ impl DocumentsEncoder {
                     if !p.assembly_variants().is_empty() {
                         let ids: Vec<_> = p.assembly_variants().iter().map(|variant| variant.id).collect();
                         writeln!(self.bytes, "  \"assembly_variants\": {},", json(&ids)?).map_err(|e| e.to_string())?;
+                    }
+                    if !p.model_storage.is_default() {
+                        writeln!(self.bytes, "  \"model_storage\": {},", p.model_storage.encode()?).map_err(|e| e.to_string())?;
                     }
                     write_parameters(&mut self.bytes, &p.parameters)?;
                     write!(self.bytes, "  \"sheets\": {},\n  \"components\": [\n", json(&sheets)?).map_err(|e| e.to_string())?;
@@ -3562,6 +3695,14 @@ impl DocumentsEncoder {
                         record(&mut self.bytes, &mut self.first, text)?;
                         self.cursor += 1;
                     } else {
+                        self.finish_sheet_graphics()?;
+                    }
+                }
+                SHEET_GRAPHICS => {
+                    if let Some(graphic) = self.project.sheets[self.sheet_cursor].graphics.get(self.cursor as usize) {
+                        record(&mut self.bytes, &mut self.first, graphic)?;
+                        self.cursor += 1;
+                    } else {
                         self.finish_sheet_buses()?;
                     }
                 }
@@ -3717,13 +3858,21 @@ impl DocumentsEncoder {
                     }
                 }
                 ASSET_PAYLOADS => {
-                    let assets = &self.project.asset_payloads;
+                    let p = &self.project;
+                    let embedded = self.embedded_models.get_or_insert_with(|| {
+                        let models = p.components.values().filter_map(|part| part.part.as_ref()).flat_map(|part| part.resolved.models.values());
+                        crate::part_instances::model_storage::embedded_assets(&p.model_storage, models)
+                    });
+                    let assets = &p.asset_payloads;
                     let next = self.document_cursor.as_ref().map_or_else(
                         || assets.first_key_value(),
                         |path| assets.range((std::ops::Bound::Excluded(path.clone()), std::ops::Bound::Unbounded)).next(),
                     );
                     if let Some((path, bytes)) = next {
-                        self.documents.insert(path.clone(), bytes.to_vec());
+                        // Model bytes are saved only while an embedded record verifies them.
+                        if !super::assets::is_model_asset_path(path) || embedded.contains(&(path.clone(), bytes.len())) {
+                            self.documents.insert(path.clone(), bytes.to_vec());
+                        }
                         self.document_cursor = Some(path.clone());
                     } else {
                         self.document_cursor = None;
@@ -3737,7 +3886,9 @@ impl DocumentsEncoder {
                     );
                     if let Some((path, bytes)) = next {
                         if self.phase == 32 {
-                            self.folder_bytes += bytes.len();
+                            if !super::assets::is_model_asset_path(path) {
+                                self.folder_bytes += bytes.len();
+                            }
                         } else {
                             check_document_entry(path, bytes)?;
                         }
@@ -3894,6 +4045,7 @@ impl DocumentsEncoder {
         let format = sheet_write_format(
             self.sheet_has_parent_pin,
             has_multiline_note(&sheet.texts),
+            !sheet.graphics.is_empty(),
             has_bus_records(sheet),
             sheet.wires.iter().any(|wire| wire.locked),
         );
@@ -3919,7 +4071,7 @@ impl DocumentsEncoder {
     /// keeps its exact bytes.
     fn finish_sheet_texts(&mut self) -> Result<(), String> {
         if self.project.sheets[self.sheet_cursor].texts.is_empty() {
-            return self.finish_sheet_buses();
+            return self.finish_sheet_graphics();
         }
         self.bytes.extend_from_slice(b"  ],\n  \"texts\": [\n");
         self.cursor = 0;
@@ -3928,8 +4080,22 @@ impl DocumentsEncoder {
         Ok(())
     }
 
-    /// Append buses after any notes, only on sheets that have them, one record per line, so a
-    /// sheet without buses keeps its exact bytes and an edit to one bus changes only its line.
+    /// Append standalone drawings after any notes, only on sheets that have them, so a sheet
+    /// without drawings keeps its exact bytes; buses and bus entries follow.
+    fn finish_sheet_graphics(&mut self) -> Result<(), String> {
+        if self.project.sheets[self.sheet_cursor].graphics.is_empty() {
+            return self.finish_sheet_buses();
+        }
+        self.bytes.extend_from_slice(b"  ],\n  \"graphics\": [\n");
+        self.cursor = 0;
+        self.first = true;
+        self.phase = SHEET_GRAPHICS;
+        Ok(())
+    }
+
+    /// Append buses after any notes and drawings, only on sheets that have them, one record per
+    /// line, so a sheet without buses keeps its exact bytes and an edit to one bus changes only
+    /// its line.
     fn finish_sheet_buses(&mut self) -> Result<(), String> {
         if self.project.sheets[self.sheet_cursor].buses.is_empty() {
             return self.finish_sheet_bus_entries();
@@ -3972,6 +4138,7 @@ impl DocumentsEncoder {
 }
 
 const SHEET_TEXTS: u8 = 41;
+const SHEET_GRAPHICS: u8 = 45;
 const ASSET_PAYLOADS: u8 = 42;
 const BOARD_RELATIONS: u8 = 43;
 const BOARD_MATCHING_GROUPS: u8 = 44;

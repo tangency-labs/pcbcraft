@@ -227,14 +227,22 @@ project data, revision or undo history. A successful run returns `revision`,
 The `erc_report` object contains `project`, the `revision` it ran on,
 `total_findings` and a `rules` array. Each entry has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
-The rules are `no_connect`, whose `result.no_connect_check` matches what
-`schematic.check_no_connects` returns under that key, then `bus`, whose
-`result.bus_check` lists bus and bus entry findings with `key`, `rule`,
-`severity`, `sheet`, `object` and `at`. A finding also has `names` when it has
-any: the bus label IDs for `bus_label_conflict`, otherwise the net or member
-names involved (see
-[bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries)). Two runs on one
-revision return identical bytes.
+The rules, in this order, are:
+
+- `no_connect`: `result.no_connect_check` matches what `schematic.check_no_connects`
+  returns under that key.
+- `bus`: `result.bus_check` lists bus and bus entry findings with `key`, `rule`,
+  `severity`, `sheet`, `object` and `at`. A finding also has `names` when it has
+  any: the bus label IDs for `bus_label_conflict`, otherwise the net or member
+  names involved (see
+  [bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries)).
+- `hierarchy_pairing`: `result.hierarchy_pairing` contains
+  `unmatched_hierarchical_label` errors for hierarchical labels on sheets without a
+  parent sheet-symbol placement. Findings name the label and give its sheet path and
+  position. The result includes at most 256 detailed findings, with the exact
+  `total_findings` and a `truncated` flag.
+
+Two runs on one revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or
@@ -593,7 +601,8 @@ Parameters, all optional:
   coordinates, integer nanometres, edges included; `min` may not exceed `max`
   on either axis. Omit it for the whole sheet.
 - `kinds`: a nonempty list from `symbols`, `wires`, `junctions`, `net_labels`,
-  `hierarchical_labels`, `sheet_symbols`, `buses`, `bus_entries` and `texts`.
+  `hierarchical_labels`, `sheet_symbols`, `buses`, `bus_entries`, `texts` and
+  `graphics` (standalone lines and rectangles).
   Omit it for all of them.
 - `limit`, `max_bytes`, `offset` and `expected_revision`: the same page limits
   (default 200 records and 32,000 bytes of records, at least one record per
@@ -613,13 +622,13 @@ given. `record` is the sheet's own record from project inspection
 (`project.sheets[].schematic`), unchanged; it is wrapped because a symbol record
 already has a `kind` of its own (its definition). `kind` is `symbol`, `wire`,
 `junction`, `net_label`, `hierarchical_label`, `sheet_symbol`, `bus`,
-`bus_entry` or `text`. `relation` is `inside` when the item lies wholly in the
+`bus_entry`, `text` or `graphic`. `relation` is `inside` when the item lies wholly in the
 rectangle, otherwise `crossing`. Objects are ordered
 by kind in the list above, then in the sheet's stored order, and all pages read
 at one revision together give the result once each. A symbol meets the
 rectangle by the box of its drawn body and pin ends, a sheet symbol by its box,
-a wire or bus by its drawn path, and a junction, label, bus entry or text by
-its anchor point.
+a wire or bus by its drawn path, a line or rectangle by its outline without the
+line width, and a junction, label, bus entry or text by its anchor point.
 
 A symbol record keeps the placed symbol `id`. To read the symbol's definition
 (pins, drawings and default fields), pass that ID as `symbol` to

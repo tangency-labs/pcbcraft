@@ -46,6 +46,7 @@ pub mod schematic;
 pub mod schematic_pdf;
 pub mod selection;
 mod session_scope;
+pub mod sheet_graphics;
 pub mod sheet_split;
 pub mod sheet_text;
 pub mod sheets;
@@ -127,6 +128,26 @@ const PASTE_STYLE: Param = Param {
 };
 const NET_OBJECT: Param = Param { name: "id", kind: ParamKind::NetLabelId, required: true, summary: "Stable label ID from inspection." };
 const TEXT_OBJECT: Param = Param { name: "id", kind: ParamKind::SheetTextId, required: true, summary: "Stable text ID from inspection." };
+const GRAPHIC_OBJECT: Param = Param { name: "id", kind: ParamKind::SheetGraphicId, required: true, summary: "Stable drawing ID from inspection." };
+const GRAPHIC_SHAPE: Param = Param {
+    name: "shape",
+    kind: ParamKind::GraphicShape,
+    required: true,
+    summary: "A line through 2 to 64 points, {\"kind\":\"line\",\"points\":[...]}, or a rectangle by two opposite corners, {\"kind\":\"rectangle\",\"start\":...,\"end\":...}. Zero-length segments and rectangles without width or height are refused.",
+};
+const GRAPHIC_EDIT_SHAPE: Param = Param { required: false, ..GRAPHIC_SHAPE };
+const GRAPHIC_STROKE: Param = Param {
+    name: "stroke_width_nm",
+    kind: ParamKind::GraphicStroke,
+    required: false,
+    summary: "Line width from 0.01 to 2 mm; default 0.1524 mm, or the current one when editing.",
+};
+const GRAPHIC_STYLE: Param = Param {
+    name: "style",
+    kind: ParamKind::LineStyle,
+    required: false,
+    summary: "Line style: solid, dashed or dotted; default solid, or the current one when editing.",
+};
 const TEXT_BODY: Param = Param {
     name: "text",
     kind: ParamKind::Text,
@@ -157,6 +178,20 @@ const NET_ROTATION: Param =
 /// The name `project.new` gives a project when none is supplied. A desktop project still bearing
 /// it takes its folder or archive name when first saved (see [`Session::adopt_saved_name`]).
 pub const UNTITLED: &str = "Untitled";
+
+/// Whether `value` lists bounded per-model storage choices: exact model references, each with
+/// link, embed or null.
+fn valid_model_choices(value: &Value) -> bool {
+    value.as_array().is_some_and(|choices| {
+        (1..=part_instances::model_storage::MAX_MODEL_CHOICES).contains(&choices.len())
+            && choices.iter().all(|choice| {
+                choice.as_object().is_some_and(|fields| fields.len() == 2 && fields.contains_key("mode"))
+                    && serde_json::from_value::<library::parts::Reference>(choice["model"].clone())
+                        .is_ok_and(|reference| reference.validate().is_ok())
+                    && (choice["mode"].is_null() || matches!(choice["mode"].as_str(), Some("link" | "embed")))
+            })
+    })
+}
 
 #[derive(Clone, Copy, Debug)]
 enum ParamKind {
@@ -225,6 +260,14 @@ enum ParamKind {
     TextHeight,
     /// Which part of a free text line sits on its anchor.
     TextAlign,
+    /// A standalone drawing on the addressed sheet, `graphic-N`.
+    SheetGraphicId,
+    /// A drawing's line or rectangle geometry.
+    GraphicShape,
+    /// A drawing's line width, in nanometres.
+    GraphicStroke,
+    /// Solid, dashed or dotted.
+    LineStyle,
     LibrarySource,
     LibraryDocuments,
     CheckDocuments,
@@ -288,6 +331,8 @@ enum ParamKind {
     /// A displacement between any two bounded points in nanometers.
     DisplacementPoint,
     Selection,
+    /// A schematic selection for moves and transforms, whose lists all default to empty.
+    TransformSelection,
     BoardSetup,
     SilkscreenSettings,
     ZoneOptions,
@@ -382,7 +427,7 @@ enum ParamKind {
     ImpedanceSignalLayer,
     ImpedanceReferenceLayers,
     ImpedanceLength,
-    ImpedanceTarget,
+    ImpedanceTargetMilliohm,
     ImpedanceCrossSection,
     ImpedanceCoverHeight,
     ImpedanceCoverDk,
@@ -415,6 +460,10 @@ enum ParamKind {
     BomFormat,
     /// Fitted choices by component ID: true, false, or null to follow Base again.
     VariantPopulation,
+    /// A 3D model storage mode: link or embed.
+    ModelStorageMode,
+    /// Per-model storage choices, each an exact model record and link, embed or null.
+    ModelStorageChoices,
     ClassRules,
     ClassSet,
     ClassId,
@@ -433,6 +482,14 @@ enum ParamKind {
     DropLimitVolt,
     /// Allowed temperature rise in exact kelvin for the track-capacity analysis.
     TemperatureKelvin,
+    /// Exact overrides of an impedance cross-section's stackup values.
+    ImpedanceSection,
+    /// An impedance estimate's cover: `none` or an explicit planar cover.
+    ImpedanceCover,
+    /// A requested impedance band in whole milliohms.
+    ImpedanceTarget,
+    /// A caller-stated relative model error in millionths.
+    ImpedanceErrorBound,
     /// Sparse schematic wire appearance patch, or null to reset to theme defaults.
     NetAppearance,
     /// Distinct scoped nets in one batch edit.
@@ -492,6 +549,8 @@ enum ParamKind {
     LandPatternInput,
     /// Non-negative nanometer tolerance limit for land pattern deviation checks.
     LandPatternTolerance,
+    /// Identity and body length of a footprint generated from a land pattern.
+    LandPatternFootprint,
     /// `"all"` or distinct unit IDs of a new part, placed together.
     PartUnits,
     /// Units per row when several units are placed together.
@@ -606,6 +665,7 @@ impl ParamKind {
             Self::PinTableMapping => authoring::pin_table::mapping_schema(),
             Self::LandPatternInput => board::land_pattern::deviation::input_schema(),
             Self::LandPatternTolerance => json!({"type":"integer","minimum":0,"maximum":i64::MAX}),
+            Self::LandPatternFootprint => board::land_pattern::generate::request_schema(),
             Self::PartUnits => {
                 json!({"oneOf":[{"type":"string","enum":["all"]},{"type":"array","minItems":1,"maxItems":part_instances::units::MAX_PLACED_UNITS,"uniqueItems":true,"items":Self::LibrarySource.schema()}]})
             }
@@ -740,7 +800,7 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":2,"uniqueItems":true,"items":item})
             }
             Self::ImpedanceLength => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
-            Self::ImpedanceTarget => json!({"type":"integer","minimum":1,"maximum":u64::MAX}),
+            Self::ImpedanceTargetMilliohm => json!({"type":"integer","minimum":1,"maximum":u64::MAX}),
             Self::ImpedanceCrossSection => board::impedance::cross_section_schema(),
             Self::ImpedanceCoverHeight => json!({"type":"integer","minimum":1,"maximum":100_000_000}),
             Self::ImpedanceCoverDk => json!({"type":"integer","exclusiveMinimum":1_000_000,"maximum":1_000_000_000}),
@@ -771,6 +831,12 @@ impl ParamKind {
             Self::VariantId => non_nil_uuid_schema(),
             Self::VariantSelection => json!({"oneOf":[{"type":"null"},non_nil_uuid_schema()]}),
             Self::BomFormat => json!({"type":"string","enum":board::assembly::bom::FORMATS}),
+            Self::ModelStorageMode => json!({"type":"string","enum":["link","embed"]}),
+            Self::ModelStorageChoices => json!({"type":"array","minItems":1,"maxItems":part_instances::model_storage::MAX_MODEL_CHOICES,
+                "items":{"type":"object","additionalProperties":false,"required":["model","mode"],"properties":{
+                    "model":{"type":"object","additionalProperties":false,"required":["library","id","revision"],
+                        "properties":{"library":Self::LibrarySource.schema(),"id":Self::LibrarySource.schema(),"revision":Self::DefinitionRevision.schema()}},
+                    "mode":{"enum":["link","embed",null]}}}}),
             Self::VariantPopulation => json!({"type":"object","minProperties":1,
                 "propertyNames":{"pattern":"^component-[1-9][0-9]*$"},"additionalProperties":{"type":["boolean","null"]}}),
             Self::OutputRecipeContent => board::output_recipe::schema(),
@@ -787,6 +853,10 @@ impl ParamKind {
             Self::DropLoads => board::power::loads_schema(),
             Self::DropLimitVolt => board::power::drop_limit_schema(),
             Self::TemperatureKelvin => board::power::temperature_schema(),
+            Self::ImpedanceSection => board::impedance::section_schema(),
+            Self::ImpedanceCover => board::impedance::cover_schema(),
+            Self::ImpedanceTarget => board::impedance::target_schema(),
+            Self::ImpedanceErrorBound => board::impedance::error_bound_schema(),
             Self::NetAppearance => nets::appearance_param_schema(),
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
@@ -857,8 +927,16 @@ impl ParamKind {
                 "wires": {"type":"array", "maxItems":MAX_WIRES, "uniqueItems":true, "items":Self::WireId.schema()},
                 "net_labels": {"type":"array", "maxItems":net_labels::MAX_LABELS, "uniqueItems":true, "items":Self::NetLabelId.schema()},
                 "texts": {"type":"array", "maxItems":sheet_text::MAX_TEXTS, "uniqueItems":true, "items":Self::SheetTextId.schema()},
+                "graphics": {"type":"array", "maxItems":sheet_graphics::MAX_GRAPHICS, "uniqueItems":true, "items":Self::SheetGraphicId.schema()},
                 "no_connects": {"type":"array", "maxItems":no_connect::MAX_MARKERS, "uniqueItems":true, "items":Self::PartTerminal.schema()}
             }, "required":["symbols","wires"], "additionalProperties":false}),
+            Self::TransformSelection => {
+                let mut schema = Self::Selection.schema();
+                if let Some(fields) = schema.as_object_mut() {
+                    fields.remove("required");
+                }
+                schema
+            }
             Self::NetLabelStyle => json!({"type":"string","enum":["local","global","bus"]}),
             Self::PasteLabelStyle => json!({"type":"string","enum":["local","global"]}),
             Self::NetLabelId => json!({"type":"string","pattern":"^net-label-[1-9][0-9]*$"}),
@@ -869,6 +947,15 @@ impl ParamKind {
             Self::BusEntryDirection => json!({"type":"string","enum":buses::Direction::ALL.map(buses::Direction::as_str)}),
             Self::TextHeight => json!({"type":"integer","minimum":sheet_text::HEIGHT_RANGE_NM.start(),"maximum":sheet_text::HEIGHT_RANGE_NM.end()}),
             Self::TextAlign => json!({"type":"string","enum":["start","middle","end"]}),
+            Self::SheetGraphicId => json!({"type":"string","pattern":"^graphic-[1-9][0-9]*$"}),
+            Self::GraphicShape => json!({"oneOf":[
+                {"type":"object","properties":{"kind":{"const":"line"},"points":{"type":"array","minItems":2,"maxItems":sheet_graphics::MAX_POINTS,"items":point_schema()}},"required":["kind","points"],"additionalProperties":false},
+                {"type":"object","properties":{"kind":{"const":"rectangle"},"start":point_schema(),"end":point_schema()},"required":["kind","start","end"],"additionalProperties":false}
+            ]}),
+            Self::GraphicStroke => {
+                json!({"type":"integer","minimum":sheet_graphics::STROKE_RANGE_NM.start(),"maximum":sheet_graphics::STROKE_RANGE_NM.end()})
+            }
+            Self::LineStyle => json!({"type":"string","enum":["solid","dashed","dotted"]}),
             Self::Name | Self::Text => json!({"type": "string"}),
             // Use an absolute end check in both ECMAScript and Python's JSON Schema validator.
             Self::GlobPattern => json!({
@@ -1165,6 +1252,8 @@ impl ParamKind {
             Self::LandPatternInput => Err("must contain valid IPC-7351 land pattern inputs"),
             Self::LandPatternTolerance if board::assembly_profile::integer(value).is_some_and(|n| n >= 0) => Ok(()),
             Self::LandPatternTolerance => Err("must be a non-negative integer nanometer tolerance"),
+            Self::LandPatternFootprint if board::land_pattern::generate::validate_request_value(value).is_ok() => Ok(()),
+            Self::LandPatternFootprint => Err("must contain a footprint id, name and optional body_length, reference_prefix and default_value"),
             Self::PartUnits if part_instances::units::valid_units(value) => Ok(()),
             Self::PartUnits => Err("must be \"all\" or 1 to 32 distinct unit IDs"),
             Self::UnitColumns if value.as_u64().is_some_and(|n| (1..=part_instances::units::MAX_PLACED_UNITS).contains(&n)) => Ok(()),
@@ -1426,6 +1515,10 @@ impl ParamKind {
             Self::DropLimitVolt => board::power::validate_drop_limit(value),
             Self::PlacementReportLimit => board::placement_report::validate_limit(value),
             Self::TemperatureKelvin => board::power::validate_temperature(value),
+            Self::ImpedanceSection => board::impedance::validate_section(value),
+            Self::ImpedanceCover => board::impedance::validate_cover(value),
+            Self::ImpedanceTarget => board::impedance::validate_target(value),
+            Self::ImpedanceErrorBound => board::impedance::validate_error_bound(value),
             Self::ClassTarget => nets::ClassTarget::parse(value)
                 .map(|_| ())
                 .map_err(|_| "must contain a scoped persistent net address or current typed derived anchor"),
@@ -1474,7 +1567,7 @@ impl ParamKind {
                 .ok_or("must contain one or two distinct canonical non-nil reference layer UUIDs"),
             Self::ImpedanceLength if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::ImpedanceLength => Err("must be a positive length within the board coordinate range"),
-            Self::ImpedanceTarget => value.as_u64().filter(|target| *target > 0).map(|_| ()).ok_or("must be a positive integer in milliohms"),
+            Self::ImpedanceTargetMilliohm => value.as_u64().filter(|target| *target > 0).map(|_| ()).ok_or("must be a positive integer in milliohms"),
             Self::ImpedanceCrossSection => board::impedance::check_cross_section_param(value),
             Self::ImpedanceCoverHeight if value.as_i64().is_some_and(|n| (1..=100_000_000).contains(&n)) => Ok(()),
             Self::ImpedanceCoverHeight => Err("must be a positive whole number of nanometers, at most 100 mm"),
@@ -1518,6 +1611,10 @@ impl ParamKind {
                 Ok(())
             }
             Self::VariantPopulation => Err("must map one or more component IDs to true, false or null"),
+            Self::ModelStorageMode if matches!(value.as_str(), Some("link" | "embed")) => Ok(()),
+            Self::ModelStorageMode => Err("must be link or embed"),
+            Self::ModelStorageChoices if valid_model_choices(value) => Ok(()),
+            Self::ModelStorageChoices => Err("must list one or more exact model records, each with mode link, embed or null"),
             Self::OutputRecipeContent if board::output_recipe::valid_content(value) => Ok(()),
             Self::OutputRecipeContent => Err("must be valid output recipe content or null"),
             Self::AssemblyProfileId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
@@ -1703,6 +1800,7 @@ impl ParamKind {
                 Ok(())
             }
             Self::Selection if selection::Selection::parse(value).is_some() => Ok(()),
+            Self::TransformSelection if selection::Selection::parse_partial(value).is_some() => Ok(()),
             Self::FootprintDefinition
                 if value.as_str().is_some_and(|id| id == FOOTPRINT_DEFINITION || board::definition::BASIC_COMPONENT_IDS.contains(&id)) =>
             {
@@ -1758,6 +1856,10 @@ impl ParamKind {
             Self::BusEntryDirection if value.as_str().and_then(buses::Direction::parse).is_some() => Ok(()),
             Self::TextHeight if value.as_i64().is_some_and(|n| sheet_text::HEIGHT_RANGE_NM.contains(&n)) => Ok(()),
             Self::TextAlign if serde_json::from_value::<schematic::TextAlign>(value.clone()).is_ok() => Ok(()),
+            Self::SheetGraphicId if value.as_str().and_then(|id| schematic::wiring::parse_id(id, "graphic-")).is_some() => Ok(()),
+            Self::GraphicShape if serde_json::from_value::<sheet_graphics::Shape>(value.clone()).is_ok() => Ok(()),
+            Self::GraphicStroke if value.as_i64().is_some_and(|n| sheet_graphics::STROKE_RANGE_NM.contains(&n)) => Ok(()),
+            Self::LineStyle if serde_json::from_value::<sheet_graphics::LineStyle>(value.clone()).is_ok() => Ok(()),
             Self::Name | Self::Text if value.is_string() => Ok(()),
             Self::GlobPattern if value.as_str().is_some_and(|s| glob::validate_pattern(s).is_ok()) => Ok(()),
             Self::SymbolId if value.as_str().and_then(schematic::parse_symbol_id).is_some() => Ok(()),
@@ -1782,6 +1884,7 @@ impl ParamKind {
             Self::MirrorAxis if value.as_str().and_then(schematic::MirrorAxis::parse).is_some() => Ok(()),
             Self::Terminal if Terminal::parse(value).is_some() => Ok(()),
             Self::Selection => Err("must contain bounded unique symbol and wire ID lists"),
+            Self::TransformSelection => Err("must contain bounded unique symbol, wire, net label, text and no-connect ID lists"),
             Self::HierarchyId => Err("must identify a sheet symbol or hierarchical label"),
             Self::SheetPinId if value.as_str().and_then(|s| schematic::wiring::parse_id(s, "label-")).is_some() => Ok(()),
             Self::SheetPinId => Err("must identify a sheet pin by its label ID"),
@@ -1824,6 +1927,10 @@ impl ParamKind {
             Self::BusEntryDirection => Err("must be up_right, down_right, down_left or up_left"),
             Self::TextHeight => Err("must be a letter height from 100000 to 10000000 nanometers"),
             Self::TextAlign => Err("must be start, middle or end"),
+            Self::SheetGraphicId => Err("must identify a drawing"),
+            Self::GraphicShape => Err("must be a line with 2 to 64 points or a rectangle with start and end corners"),
+            Self::GraphicStroke => Err("must be a line width from 10000 to 2000000 nanometers"),
+            Self::LineStyle => Err("must be solid, dashed or dotted"),
             Self::Name | Self::Text => Err("must be a string"),
             Self::GlobPattern => Err("must contain 1–200 characters without control characters"),
             Self::SymbolId => Err("must identify a placed symbol"),
@@ -1916,6 +2023,7 @@ impl Command {
     /// when adding, at most one when editing.
     /// `pcb.tune_track_length` takes either `add_length_nm` alone or `target_length_nm` with
     /// `target` (and optional `from`/`to`).
+    /// `pcb.estimate_impedance` takes either `track` alone or `side` with `width_nm`.
     fn parameter_schema(&self, omit: Option<&str>) -> Value {
         let included = || self.params.iter().filter(|p| Some(p.name) != omit);
         let mut params: Map<String, Value> = included()
@@ -1947,6 +2055,13 @@ impl Command {
         if self.id == EXPORT_FABRICATION {
             schema["if"] = json!({"required": ["recipe"]});
             schema["then"] = json!({"properties": {"configuration": {"type": "null"}}});
+        }
+        if self.id == board::impedance::ESTIMATE_IMPEDANCE {
+            // A track alone, or a side with its width; the handler refuses any mix of the two.
+            schema["oneOf"] = json!([
+                {"required":["track"],"properties":{"side":false,"width_nm":false}},
+                {"required":["side","width_nm"],"properties":{"track":false}}
+            ]);
         }
         if self.id == board::zones::ADD_ZONE {
             schema["oneOf"] = board::zones::add_layer_selector();
@@ -2171,6 +2286,19 @@ pub const MIRROR_ITEMS: &str = "schematic.mirror_items";
 /// Delete a group and its incident connections as one revision and undo step.
 pub const DELETE_ITEMS: &str = "schematic.delete_items";
 const ITEMS: Param = Param { required: true, name: "items", summary: "Symbol and wire IDs from project inspection", kind: ParamKind::Selection };
+const TRANSFORMED_ITEMS: Param = Param {
+    required: true,
+    name: "items",
+    summary: "Symbol, wire, net label, text and no-connect IDs from project inspection; omitted lists are empty",
+    kind: ParamKind::TransformSelection,
+};
+/// `dry_run` of the schematic moves and transforms that report `net_changes`.
+const SCHEMATIC_MOVE_DRY_RUN: Param = Param {
+    required: false,
+    name: "dry_run",
+    summary: "Plan and report the move and the nets it would split, join or rename, without changing the project or history",
+    kind: ParamKind::Flag,
+};
 const ARRANGED_SYMBOLS: Param =
     Param { required: true, name: "symbols", summary: "Unique symbol IDs on the addressed sheet, in request order", kind: ParamKind::SymbolIds };
 const ARRANGE_AXIS: Param = Param {
@@ -2621,6 +2749,24 @@ const CATALOG: &[Command] = &[
     },
     Command { id: sheet_text::DELETE, title: "Delete Text", summary: "Remove a text note. Undoable.", params: &[TEXT_OBJECT, EXPECTED_REVISION] },
     Command {
+        id: sheet_graphics::ADD,
+        title: "Draw Line or Rectangle",
+        summary: "Draw a standalone line or rectangle on a sheet. Drawings have no electrical meaning: they never connect to wires, pins or junctions. Undoable.",
+        params: &[GRAPHIC_SHAPE, GRAPHIC_STROKE, GRAPHIC_STYLE, LABEL_DRY_RUN, EXPECTED_REVISION],
+    },
+    Command {
+        id: sheet_graphics::SET,
+        title: "Edit Drawing",
+        summary: "Change a drawing's points or corners, line width or line style. Omitted properties are kept. One undo step.",
+        params: &[GRAPHIC_OBJECT, GRAPHIC_EDIT_SHAPE, GRAPHIC_STROKE, GRAPHIC_STYLE, LABEL_DRY_RUN, EXPECTED_REVISION],
+    },
+    Command {
+        id: sheet_graphics::DELETE,
+        title: "Delete Drawing",
+        summary: "Remove a standalone line or rectangle. Undoable.",
+        params: &[GRAPHIC_OBJECT, LABEL_DRY_RUN, EXPECTED_REVISION],
+    },
+    Command {
         id: buses::DRAW,
         title: "Draw Bus",
         summary: "Draw a bus. Touching buses join; a bus label names one. Joins no net. Undoable.",
@@ -2665,7 +2811,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: schematic::sheet_inspect::INSPECT_SHEET,
         title: "Inspect Sheet",
-        summary: "List one sheet's symbols, wires, junctions, labels, sheet symbols, buses, bus entries and texts, optionally only those meeting a rectangle, as project inspection reports them. Replies are paged by records and bytes; a continuation names the revision it belongs to. Edits nothing.",
+        summary: "List one sheet's symbols, wires, junctions, labels, sheet symbols, buses, bus entries, texts and drawings, optionally only those meeting a rectangle, as project inspection reports them. Replies are paged by records and bytes; a continuation names the revision it belongs to. Edits nothing.",
         params: &[
             Param {
                 name: "bounds",
@@ -3086,7 +3232,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: MOVE_SYMBOL,
         title: "Move Symbol",
-        summary: "Move and optionally rotate a symbol, retaining attached wires by default. With disconnect, leave its wiring in place. Exact destination contacts still connect. One undo step.",
+        summary: "Move and optionally rotate a symbol, retaining attached wires by default. With disconnect, leave its wiring in place. Exact destination contacts still connect. Nets the move splits, joins or renames are reported. One undo step.",
         params: &[
             Param { required: true, name: "symbol", summary: "Placed symbol ID from project inspection", kind: ParamKind::SymbolId },
             SYMBOL_X,
@@ -3105,19 +3251,20 @@ const CATALOG: &[Command] = &[
                 summary: "Leave the old wires in place with free ends before moving the symbol",
                 kind: ParamKind::Disconnect,
             },
+            SCHEMATIC_MOVE_DRY_RUN,
         ],
     },
     Command {
         id: ROTATE_SYMBOL,
         title: "Rotate Symbol",
-        summary: "Turn a symbol 90 degrees counterclockwise. Its wires follow its pins. Undoable.",
-        params: &[SYMBOL, EXPECTED_REVISION],
+        summary: "Turn a symbol 90 degrees counterclockwise. Its wires follow its pins. Nets the turn splits, joins or renames are reported. Undoable.",
+        params: &[SYMBOL, EXPECTED_REVISION, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
         id: MIRROR_SYMBOL,
         title: "Mirror Symbol",
-        summary: "Mirror a symbol about its center across the screen's horizontal or vertical axis, after its quarter-turn rotation. Attached wires follow its pins. Undoable.",
-        params: &[SYMBOL, MIRROR_AXIS, EXPECTED_REVISION],
+        summary: "Mirror a symbol about its center across the screen's horizontal or vertical axis, after its quarter-turn rotation. Attached wires follow its pins. Nets the mirror splits, joins or renames are reported. Undoable.",
+        params: &[SYMBOL, MIRROR_AXIS, EXPECTED_REVISION, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
         id: DELETE_SYMBOL,
@@ -3510,9 +3657,9 @@ const CATALOG: &[Command] = &[
     Command {
         id: MOVE_ITEMS,
         title: "Move Selected Items",
-        summary: "Translate symbols, named-net anchors and wire routes together. Retain connections by default; disconnect cuts contacts outside the selection and leaves unselected routes fixed. One undoable edit.",
+        summary: "Translate symbols, named-net anchors and wire routes together. Retain connections by default; disconnect cuts contacts outside the selection and leaves unselected routes fixed. Nets the move splits, joins or renames are reported. One undoable edit.",
         params: &[
-            ITEMS,
+            TRANSFORMED_ITEMS,
             Param { required: true, name: "dx_nm", summary: "Horizontal displacement in nanometers", kind: ParamKind::Displacement },
             Param { required: true, name: "dy_nm", summary: "Vertical displacement in nanometers", kind: ParamKind::Displacement },
             Param {
@@ -3523,13 +3670,14 @@ const CATALOG: &[Command] = &[
             },
             EXPECTED_REVISION,
             AUTO_HEAL,
+            SCHEMATIC_MOVE_DRY_RUN,
         ],
     },
     Command {
         id: MIRROR_ITEMS,
         title: "Mirror Selected Items",
-        summary: "Mirror the selection across a horizontal or vertical axis. Reflects symbols, named-net anchors and wire routes about the selection center and snaps the axis so grid points stay on the grid. Symbols compose the reflection with their rotation; attached wires follow their pins. One undoable edit.",
-        params: &[ITEMS, MIRROR_AXIS, EXPECTED_REVISION],
+        summary: "Mirror the selection across a horizontal or vertical axis. Reflects symbols, named-net anchors and wire routes about the selection center and snaps the axis so grid points stay on the grid. Symbols compose the reflection with their rotation; attached wires follow their pins. Nets the mirror splits, joins or renames are reported. One undoable edit.",
+        params: &[TRANSFORMED_ITEMS, MIRROR_AXIS, EXPECTED_REVISION, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
         id: schematic::align::ALIGN_SYMBOLS,
@@ -3706,13 +3854,13 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "target_z0_milliohm",
                 required: false,
                 summary: "Positive single-ended impedance target in milliohms",
-                kind: ParamKind::ImpedanceTarget,
+                kind: ParamKind::ImpedanceTargetMilliohm,
             },
             Param {
                 name: "target_zdiff_milliohm",
                 required: false,
                 summary: "Positive differential impedance target in milliohms",
-                kind: ParamKind::ImpedanceTarget,
+                kind: ParamKind::ImpedanceTargetMilliohm,
             },
             Param {
                 name: "selector",
@@ -3813,6 +3961,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     library::sources::COMMANDS[18],
     library::sources::COMMANDS[19],
     library::sources::COMMANDS[20],
+    library::sources::COMMANDS[21],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -4824,6 +4973,46 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: board::impedance::ESTIMATE_IMPEDANCE,
+        title: "Estimate Impedance",
+        summary: "Estimate one outer-layer trace's characteristic impedance, effective Dk and delay per millimetre, bare or under solder mask, with the closed-form Hammerstad-Jensen method. Width and layer come from a track or from side and width_nm; substrate height, Dk and copper thickness from the stackup unless overridden; the cover from the request or the stackup mask by a stated rule. Edits nothing. Inner layers and sections outside the validated scope are unsupported, unknown inputs missing_input, each with reasons and no impedance. With a target band and an explicit error bound it reports keep, change or too_close_to_call while every tolerance corner stays in scope.",
+        params: &[
+            BOARD,
+            Param {
+                name: "track",
+                required: false,
+                summary: "Straight track whose layer and width are estimated; omit to give side and width_nm",
+                kind: ParamKind::TrackId,
+            },
+            Param {
+                name: "side",
+                required: false,
+                summary: "Outer copper side of the trace; give with width_nm instead of track",
+                kind: ParamKind::BoardSide,
+            },
+            Param { name: "width_nm", required: false, summary: "Trace width; give with side instead of track", kind: ParamKind::TrackWidth },
+            Param {
+                name: "section",
+                required: false,
+                summary: "Exact overrides of the stackup's substrate height, substrate Dk or finished copper thickness",
+                kind: ParamKind::ImpedanceSection,
+            },
+            Param {
+                name: "cover",
+                required: false,
+                summary: "Planar cover over the copper, or none for an uncoated trace; omit to use the stackup solder mask",
+                kind: ParamKind::ImpedanceCover,
+            },
+            Param { name: "target", required: false, summary: "Requested impedance band in milliohms", kind: ParamKind::ImpedanceTarget },
+            Param {
+                name: "error_bound_millionths",
+                required: false,
+                summary: "Relative model error the caller accepts, in millionths; required for a band decision",
+                kind: ParamKind::ImpedanceErrorBound,
+            },
+        ],
+    },
+    Command {
         id: board::route::PLAN_ROUTE,
         title: "Plan Route",
         summary: "Plan one route on a copper layer with effective width, clearance and board-edge rules. To commit a fresh reached plan, submit the full route including any fixed prefix and layer changes, replacements, via_moves, merge_same_net and expected_revision to pcb.add_tracks.",
@@ -5150,6 +5339,26 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         params: &[
             Param { required: true, ..EXPECTED_REVISION },
             Param { name: "variant", required: true, summary: "Variant UUID from project.inspect_variants", kind: ParamKind::VariantId },
+        ],
+    },
+    Command {
+        id: part_instances::model_storage::SET_MODEL_STORAGE,
+        title: "Set 3D Model Storage",
+        summary: "Choose how the project keeps the geometry of its pinned 3D model records, in one undo step. Link (the default) saves only the record; the bytes come from an installed library. Embed also saves the exact bytes once per hash, so the project opens offline with them. Set the project default, a mode for single models (null follows the default), or both. Every model left in Embed must allow redistribution and have bytes matching its record in the project or an installed library folder; otherwise the edit is refused and names each such model, so keep one linked by choosing link for it in the same edit. Records, bindings and alignment never change.",
+        params: &[
+            Param { required: true, ..EXPECTED_REVISION },
+            Param {
+                name: "default",
+                required: false,
+                summary: "Project default for pinned models: link or embed",
+                kind: ParamKind::ModelStorageMode,
+            },
+            Param {
+                name: "models",
+                required: false,
+                summary: "Per-model choices: an exact pinned model record (library, id, revision) and link, embed or null to follow the default",
+                kind: ParamKind::ModelStorageChoices,
+            },
         ],
     },
     Command {
@@ -5916,6 +6125,8 @@ pub struct Project {
     named_graph: Arc<OnceLock<Connectivity>>,
     /// Exact binary payloads addressed by their project asset paths.
     asset_payloads: Arc<persistence::assets::Payloads>,
+    /// Link or Embed for pinned 3D model records: the project default and per-model choices.
+    model_storage: Arc<part_instances::model_storage::ModelStorage>,
     /// Disposable technical graphics, keyed to immutable board and component allocations.
     board_graphics: Arc<std::sync::Mutex<board::view::GraphicsCache>>,
     /// One disposable fill slot, keyed by immutable board/electrical/rule input allocations.
@@ -6152,6 +6363,7 @@ impl Project {
             "junctions": self.junctions().map(|(id, point)| self.inspect_junction(id, point)).collect::<Vec<_>>(),
             "net_labels": self.net_labels.iter().map(net_labels::Label::inspect).collect::<Vec<_>>(),
             "texts": self.texts.iter().map(|text| text.inspect()).collect::<Vec<_>>(),
+            "graphics": self.graphics.iter().map(|graphic| graphic.inspect()).collect::<Vec<_>>(),
             "buses": self.buses.iter().map(buses::Bus::inspect).collect::<Vec<_>>(),
             "bus_entries": self.inspect_bus_entries(),
             "netlist": self.connectivity().inspect(),
@@ -6384,6 +6596,12 @@ pub struct Session {
     /// Wire lineage of the latest committed `schematic.draw_wire`, taken by its reply within
     /// the same command; never part of a document or history snapshot.
     wire_lineage: Option<wire::Lineage>,
+    /// Why the latest prepared edit could not embed each model it newly pins in Embed, taken
+    /// when an edit publishes; never part of a document or history snapshot.
+    model_refusals: std::sync::Mutex<Vec<(library::parts::Reference, String)>>,
+    /// The revision an edit published and its warnings for models it newly pins in Embed
+    /// without their bytes; never part of a document or history snapshot.
+    model_notices: (u64, Vec<Value>),
 }
 
 impl Default for Session {
@@ -6412,6 +6630,8 @@ impl Default for Session {
             relocated_net_anchors: BTreeMap::new(),
             observer: None,
             wire_lineage: None,
+            model_refusals: std::sync::Mutex::new(Vec::new()),
+            model_notices: (0, Vec::new()),
         }
     }
 }
@@ -6481,6 +6701,12 @@ impl Session {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Warnings from the edit that published the current revision: one for each model it newly
+    /// pins in Embed whose bytes it could not embed, with the reason. Empty after any later change.
+    pub fn model_notices(&self) -> &[Value] {
+        if self.model_notices.0 == self.revision { &self.model_notices.1 } else { &[] }
     }
 
     /// Unload the current project, retiring its history and revision-bound work while retaining
@@ -6624,6 +6850,7 @@ impl Session {
             | library::sources::PREVIEW_PIN_REMAP
             | library::sources::PREVIEW_PIN_TABLE
             | library::sources::CHECK_LAND_PATTERN_DEVIATION
+            | library::sources::GENERATE_LAND_PATTERN_FOOTPRINT
             | library::check::CHECK
             | library::sources::lifecycle::LOOKUP => true,
             "project.new" => true,
@@ -6636,6 +6863,9 @@ impl Session {
             | sheet_text::ADD
             | sheet_text::SET
             | sheet_text::DELETE
+            | sheet_graphics::ADD
+            | sheet_graphics::SET
+            | sheet_graphics::DELETE
             | buses::DRAW
             | buses::SET
             | buses::DELETE
@@ -6753,6 +6983,7 @@ impl Session {
             | SET_VARIANT_POPULATION
             | DELETE_VARIANT
             | INSPECT_VARIANTS
+            | part_instances::model_storage::SET_MODEL_STORAGE
             | BOM
             | EXPORT_BOM
             | PREVIEW_ASSEMBLY_PROFILE
@@ -6785,6 +7016,7 @@ impl Session {
             | board::placement_report::PLACEMENT_REPORT
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
+            | board::impedance::ESTIMATE_IMPEDANCE
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | EXPORT_FABRICATION
@@ -6946,6 +7178,7 @@ impl Session {
                 "schematic": if p.sheets.len()==1 {p.inspect_schematic()} else {Value::Null},
             });
             if !p.net_classes.definitions.is_empty() { inspected["net_classes"] = json!(p.net_classes()); }
+            if !p.model_storage.is_default() { inspected["model_storage"] = p.model_storage.inspect(); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
             if !p.net_registry.records.is_empty() {
@@ -6993,7 +7226,9 @@ impl Session {
 
     /// Run a shared command. Document edits normally answer [`Self::inspect`]; footprint moves
     /// add bounded `dragged_tracks` and `courtyard_overlaps` reports to it, and their dry runs
-    /// answer the revision and those reports alone. Wire drawing adds `wire_changes` (see
+    /// answer the revision and those reports alone. Schematic moves and transforms add a bounded
+    /// `net_changes` report (see [`schematic::net_changes`]); their dry runs answer the
+    /// revision, `dry_run: true` and that report alone. Wire drawing adds `wire_changes` (see
     /// [`wire::WireChanges`]), and creating board commands add the IDs they created. Circular
     /// record replacement and track merging return their full authored diff. `pcb.transform_arc_tracks`
     /// returns `arc_tracks.before` and `arc_tracks.after`; a dry run returns that diff without publishing an edit.
@@ -7264,6 +7499,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.measure_signal_path_query(params);
         }
+        if id == board::impedance::ESTIMATE_IMPEDANCE {
+            self.validate_project_command(id, params)?;
+            return self.estimate_impedance_query(params);
+        }
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
             return self.route_plan_query(params);
@@ -7355,6 +7594,15 @@ impl Session {
         if id == PREVIEW_BOARD_SETUP {
             return self.preview_board_setup_with_commit(params, || Ok(()));
         }
+        if schematic::net_changes::reports_net_changes(id) {
+            let net_changes = self.move_reporting_net_changes(id, params)?;
+            let mut result =
+                if schematic::net_changes::is_dry_run(id, params) { json!({"revision":self.revision,"dry_run":true}) } else { inspect(self) };
+            if let Some(fields) = result.as_object_mut() {
+                fields.insert("net_changes".into(), net_changes);
+            }
+            return Ok(result);
+        }
         if reports_dragged_tracks(id, params) {
             return self.move_footprints_with_inspection(id, params, |_| Ok::<(), CommandError>(()), inspect);
         }
@@ -7431,7 +7679,9 @@ impl Session {
     /// clients that asked for none. Creating a differential pair returns the stored record in
     /// `pair`. Footprint moves (see [`reports_dragged_tracks`]) return `dragged_tracks` and
     /// `courtyard_overlaps`, `pcb.place_near_pad` also returns `placement`, and a footprint-move
-    /// dry run adds `"dry_run": true`. `schematic.draw_wire` adds `wire_changes`. Creating board
+    /// dry run adds `"dry_run": true`. `schematic.draw_wire` adds `wire_changes`. Schematic moves
+    /// and transforms (see [`schematic::net_changes::reports_net_changes`]) add `net_changes`, and
+    /// their dry runs add `"dry_run": true` without publishing. Creating board
     /// commands include the identities they created (see [`Self::create_with_ids`]). Wire cleanup
     /// also returns `wire_cleanup.obstructed` and `wire_cleanup.skipped_locked_wires`. `schematic.place_part`
     /// adds `placed_part` (see [`Self::placed_part`]). `pcb.add_tracks` with `remove_loops` or
@@ -7469,6 +7719,15 @@ impl Session {
         if id == wire::cleanup::CLEAN_UP {
             let revision = self.apply(id, params)?;
             return Ok(json!({"revision":revision,"wire_cleanup":self.wire_cleanup_reply(params)?}));
+        }
+        if schematic::net_changes::reports_net_changes(id) {
+            let net_changes = self.move_reporting_net_changes(id, params)?;
+            let mut reply = json!({"revision":self.revision});
+            if schematic::net_changes::is_dry_run(id, params) {
+                reply["dry_run"] = Value::Bool(true);
+            }
+            reply["net_changes"] = net_changes;
+            return Ok(reply);
         }
         if !reports_dragged_tracks(id, params) {
             return self.apply(id, params).map(|revision| json!({"revision":revision}));
@@ -7804,6 +8063,8 @@ impl Session {
                     | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                     | board::replication::MATCH_BLOCK_TARGETS
                     | board::impedance::CALCULATE_IMPEDANCE
+                    // Reads the stackup and one track record only, never arc or teardrop copper.
+                    | board::impedance::ESTIMATE_IMPEDANCE
             );
         if check_copper_geometry
             && !matches!(
@@ -7925,6 +8186,7 @@ impl Session {
                 | board::placement_report::PLACEMENT_REPORT
                 | board::route_length::MEASURE_ROUTES
                 | board::route_length::MEASURE_SIGNAL_PATH
+                | board::impedance::ESTIMATE_IMPEDANCE
                 | board::route::PLAN_ROUTE
                 | board::route_quality::ROUTE_QUALITY
                 | EXPORT_FABRICATION
@@ -8136,6 +8398,7 @@ impl Session {
                     board: Arc::new(Board::for_new_project(params["create_board"].as_bool().unwrap_or(false))?),
                     named_graph: Arc::default(),
                     asset_payloads: Arc::default(),
+                    model_storage: Arc::default(),
                     board_graphics: Arc::default(),
                     board_fill: Arc::default(),
                     via_contacts: Arc::default(),
@@ -8235,6 +8498,7 @@ impl Session {
             }
             net_labels::ADD | net_labels::SET | net_labels::DELETE => self.edit_net_label(id, params)?,
             sheet_text::ADD | sheet_text::SET | sheet_text::DELETE => self.edit_text(id, params)?,
+            sheet_graphics::ADD | sheet_graphics::SET | sheet_graphics::DELETE => self.edit_graphic(id, params)?,
             buses::DRAW | buses::SET | buses::DELETE | buses::PLACE_ENTRY | buses::SET_ENTRY | buses::DELETE_ENTRY => self.edit_bus(id, params)?,
             buses::INSPECT => {
                 self.inspect_buses(params)?;
@@ -8392,6 +8656,7 @@ impl Session {
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
             SET_OUTPUT_RECIPE => self.set_output_recipe(params)?,
             CREATE_VARIANT | RENAME_VARIANT | SET_VARIANT_POPULATION | DELETE_VARIANT => self.edit_variant(id, params)?,
+            part_instances::model_storage::SET_MODEL_STORAGE => self.set_model_storage(params)?,
             INSPECT_VARIANTS => {
                 self.inspect_variants()?;
             }
@@ -8470,6 +8735,9 @@ impl Session {
             }
             board::route_length::MEASURE_SIGNAL_PATH => {
                 self.measure_signal_path_query(params)?;
+            }
+            board::impedance::ESTIMATE_IMPEDANCE => {
+                self.estimate_impedance_query(params)?;
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;
@@ -9433,6 +9701,7 @@ impl Session {
             allow_unchanged_arcs,
             reconcile,
         )?;
+        self.embed_new_model_pins(&mut project);
         let previous = self.project.as_deref().filter(|p| p.same_document(&project));
         let outer = self.relation_stage == RelationStage::Outer;
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
@@ -9640,6 +9909,13 @@ impl Session {
             self.setup_preview = setup_preview;
             return Err(error);
         }
+        let refused = std::mem::take(&mut *self.model_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let previous = match self.undo.last() {
+            Some(HistoryEntry::Project(previous)) => previous.as_deref(),
+            _ => None,
+        };
+        let notices = part_instances::model_storage::notices(previous, self.project.as_deref(), &refused);
+        self.model_notices = (self.revision, notices);
         if self.undo.len() > MAX_HISTORY {
             self.undo.remove(0);
         }
@@ -9704,7 +9980,8 @@ impl Session {
 }
 
 /// Whether this call is an edit's dry run, answered with the proposed native document changes
-/// instead of a new revision: symbol fields, net labels, buses and bus entries with `dry_run: true`.
+/// instead of a new revision: symbol fields, net labels, sheet drawings, buses and bus entries
+/// with `dry_run: true`.
 pub fn is_document_preview(id: &str, params: &Value) -> bool {
     matches!(
         id,
@@ -9712,6 +9989,9 @@ pub fn is_document_preview(id: &str, params: &Value) -> bool {
             | net_labels::ADD
             | net_labels::SET
             | net_labels::DELETE
+            | sheet_graphics::ADD
+            | sheet_graphics::SET
+            | sheet_graphics::DELETE
             | buses::DRAW
             | buses::SET
             | buses::DELETE
@@ -9791,6 +10071,8 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
             authoring::remap::decode(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::LandPatternInput) {
             board::land_pattern::deviation::validate_input_value(value).map(|_| ())
+        } else if matches!(param.kind, ParamKind::LandPatternFootprint) {
+            board::land_pattern::generate::validate_request_value(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::AnnotationOptions) {
             annotation::options::parse(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::PartMetadata) {

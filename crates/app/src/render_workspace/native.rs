@@ -869,8 +869,9 @@ impl PcbApp {
         solidcraft_viewport_egui::paint_background(
             &painter,
             canvas,
-            tokens.canvas,
-            pcbcraft_chrome::canvas_scheme::classic().background.lerp_to_gamma(tokens.canvas, 0.6),
+            tokens.backdrop,
+            None,
+            pcbcraft_chrome::canvas_scheme::classic().background.lerp_to_gamma(tokens.backdrop, 0.6),
         );
         // The bar sits clear of the cards, the compass and what the window floats over the pane;
         // the view has no selection to frame. Fit and the notices keep above it.

@@ -426,6 +426,21 @@ pub struct Graphic {
     pub stroke_nm: i64,
     /// How the shape is filled; only closed shapes are filled.
     pub fill: Fill,
+    /// The stroke's line style, from `(stroke (type ...))`.
+    pub stroke_type: StrokeType,
+}
+
+/// A drawing's line style. The format names `default`, `solid`, `dash`, `dot`, `dash_dot` and
+/// `dash_dot_dot`; a missing or unknown type reads as [`StrokeType::Default`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StrokeType {
+    #[default]
+    Default,
+    Solid,
+    Dash,
+    Dot,
+    DashDot,
+    DashDotDot,
 }
 
 /// The geometry of a drawing.
@@ -1198,7 +1213,15 @@ fn graphic(node: &Node, kind: &str) -> Option<Graphic> {
         Some("color") => Fill::Color,
         _ => Fill::None,
     };
-    Some(Graphic { shape, stroke_nm, fill })
+    let stroke_type = match node.child("stroke").and_then(|s| s.child("type")).and_then(|t| t.text(0)) {
+        Some("solid") => StrokeType::Solid,
+        Some("dash") => StrokeType::Dash,
+        Some("dot") => StrokeType::Dot,
+        Some("dash_dot") => StrokeType::DashDot,
+        Some("dash_dot_dot") => StrokeType::DashDotDot,
+        _ => StrokeType::Default,
+    };
+    Some(Graphic { shape, stroke_nm, fill, stroke_type })
 }
 
 /// Text on a sheet or in a symbol; `None` when blank or out of range.
