@@ -52,9 +52,12 @@ fn cell_position(recipe: &Recipe, column: i64, row: i64) -> (i64, i64) {
     ((column - recipe.columns / 2) * COLUMN_PITCH_NM, (row - recipe.rows / 2) * ROW_PITCH_NM)
 }
 
+/// The grid's column and row counts and each cell's two pins.
+type Grid = (i64, i64, BTreeMap<(i64, i64), [Terminal; 2]>);
+
 /// Index the sheet's symbols by (column, row), counted from the smallest x and y. Refuses anything
 /// but a complete rectangular grid at the generator's pitch of parts with two vertically aligned pins.
-fn grid(project: &Project) -> Result<(i64, i64, BTreeMap<(i64, i64), [Terminal; 2]>)> {
+fn grid(project: &Project) -> Result<Grid> {
     let symbols = project.symbols();
     let min_x = symbols.iter().map(|symbol| symbol.position.x_nm).min().ok_or("empty sheet")?;
     let min_y = symbols.iter().map(|symbol| symbol.position.y_nm).min().ok_or("empty sheet")?;
