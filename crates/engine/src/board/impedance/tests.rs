@@ -1253,8 +1253,9 @@ fn error_limit_interval_is_rounded_outward_and_exact_at_zero_error() {
             assert!(exact_scaled_cmp(lower, u128::from(1_000_000 + ppm), numerator).is_le(), "{ohms} {ppm} {lower}");
             assert!(exact_scaled_cmp(upper, u128::from(1_000_000 - ppm), numerator).is_ge(), "{ohms} {ppm} {upper}");
             // Outward rounding widens each endpoint by only a few units in the last place.
-            let r = f64::from(ppm) / 1_000_000.;
-            let (near_lower, near_upper) = (f64::from(ohms) / (1. + r), f64::from(ohms) / (1. - r));
+            // The reference divides by the exact integer denominators: `1 - r` in f64 loses digits near 100%.
+            let scaled = f64::from(ohms) * 1_000_000.;
+            let (near_lower, near_upper) = (scaled / f64::from(1_000_000 + ppm), scaled / f64::from(1_000_000 - ppm));
             assert!((lower - near_lower).abs() <= near_lower * 1e-14 && (upper - near_upper).abs() <= near_upper * 1e-14, "{ohms} {ppm}");
         }
     }
