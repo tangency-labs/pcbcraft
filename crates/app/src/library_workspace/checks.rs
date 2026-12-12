@@ -163,6 +163,8 @@ fn omitted_notice(listed: usize, omitted: u64) -> Option<String> {
 }
 
 /// Format the rule, revision-qualified subject and measured/allowed count outside the render loop.
+/// The subject is a footprint pad, a package's pad or terminal, or a symbol contact with the
+/// number, name (when it has one) and electrical type of every terminal it joins.
 fn finding_text(finding: &Value) -> String {
     let subject = &finding["subject"];
     let identity = |label: &str| {
@@ -171,7 +173,22 @@ fn finding_text(finding: &Value) -> String {
     };
     let text = |field| subject[field].as_str().unwrap_or_default();
     let target = if subject["footprint"].is_object() {
-        format!("{} · pad {}", identity("footprint"), text("number"))
+        subject["number"].as_str().map_or_else(|| identity("footprint"), |number| format!("{} · pad {number}", identity("footprint")))
+    } else if subject["symbol"].is_object() {
+        let terminals: Vec<_> = subject["terminals"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|terminal| {
+                let number = terminal["terminal"].as_str().unwrap_or_default();
+                let electrical_type = terminal["electrical_type"].as_str().unwrap_or_default();
+                match terminal["name"].as_str() {
+                    Some(name) => format!("{number} {name} ({electrical_type})"),
+                    None => format!("{number} ({electrical_type})"),
+                }
+            })
+            .collect();
+        format!("{} · unit {} · terminals {}", identity("symbol"), text("unit"), terminals.join(", "))
     } else {
         let pad_or_terminal = subject["terminal"].as_str().map_or_else(|| format!("pad {}", text("number")), |n| format!("terminal {n}"));
         format!("{} · {} · {}", identity("part"), text("package"), pad_or_terminal)
@@ -283,6 +300,32 @@ mod tests {
         assert_eq!(clean, Rows::default());
     }
 
+    /// A mixed symbol contact names its symbol, unit and every joined terminal, like other rows.
+    #[test]
+    fn contact_finding_row_names_symbol_unit_and_terminals() {
+        let finding = serde_json::json!({
+            "rule": "symbol.contact.mixed",
+            "severity": "warning",
+            "subject": {
+                "kind": "contact",
+                "symbol": {"library": "power", "id": "regulator", "revision": 2},
+                "unit": "a",
+                "at_nm": [0, 2_540_000],
+                "terminals": [
+                    {"terminal": "3", "name": "VDD12A", "electrical_type": "power_in"},
+                    {"terminal": "4", "name": null, "electrical_type": "power_out"}
+                ],
+                "source": {"kind": "document", "path": "symbols/regulator-r2.json"}
+            },
+            "measured": {"value": 2, "unit": "count"},
+            "limit": {"value": 1, "unit": "count", "comparator": "max"}
+        });
+        assert_eq!(
+            finding_text(&finding),
+            "warning · symbol.contact.mixed: power/regulator r2 · unit a · terminals 3 VDD12A (power_in), 4 (power_out) (count 2, max 1)"
+        );
+    }
+
     /// A registered folder of 5,000 QFN-16 parts, each leaving its exposed pad 17 unaccounted,
     /// has more findings than one 4 MiB report lists. Check library shows the first rows in rule
     /// order and says how many more it counted, instead of only a report size error.
@@ -346,5 +389,26 @@ mod tests {
         let notice = omitted_notice(rows.len(), omitted).unwrap();
         assert!(notice.contains(&format!("first {}", rows.len())) && notice.contains(&format!("{omitted} more")), "{notice}");
         assert_eq!(omitted_notice(3, 0), None);
+    }
+
+    /// Footprint-level findings (such as `footprint.courtyard.missing`) format cleanly without a
+    /// blank pad suffix.
+    #[test]
+    fn finding_text_formats_footprint_level_courtyard_finding() {
+        use serde_json::json;
+
+        let finding = json!({
+            "rule": "footprint.courtyard.missing",
+            "severity": "warning",
+            "subject": {
+                "kind": "footprint",
+                "footprint": {"library": "acme", "id": "r0603", "revision": 1},
+                "source": {"kind": "document", "path": "footprints/r0603.json"}
+            },
+            "occurrences": [],
+            "measured": {"value": 0, "unit": "count"},
+            "limit": {"value": 1, "unit": "count", "comparator": "min"}
+        });
+        assert_eq!(finding_text(&finding), "warning · footprint.courtyard.missing: acme/r0603 r1 (count 0, min 1)");
     }
 }

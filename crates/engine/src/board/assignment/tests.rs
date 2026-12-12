@@ -355,6 +355,38 @@ fn group_placement_refuses_pending_package_choices() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
+/// A placed part on a board with an accepted update baseline takes a complete map for another
+/// package as a pending change (#840). An incomplete map is refused, naming the missing terminal
+/// or the missing and unknown pads, and leaves the project and history unchanged.
+#[test]
+fn placed_part_accepts_complete_package_change_and_names_mapping_errors() {
+    let (mut session, components) = group_fixture();
+    let other = definition::basic_components("resistor-0603").unwrap();
+    let change = |session: &Session, mapping: Value| {
+        json!({"component":components[0], "library":other.library, "definition":other.id,
+            "definition_revision":other.revision, "mapping":mapping, "expected_revision":session.revision()})
+    };
+    for (mapping, expected) in [
+        (json!({"1":"1"}), "missing terminal 2"),
+        (json!({"1":"1","2":"1"}), "Pad 1 is mapped more than once"),
+        (json!({"1":"1","2":"3"}), "missing pad 2; unknown pad 3"),
+    ] {
+        let before = session.snapshot().unwrap();
+        let error = session.apply(ASSIGN_FOOTPRINT, &change(&session, mapping)).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("Map every terminal and pad exactly once"), "{error}");
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+    let revision = session.revision();
+    session.apply(ASSIGN_FOOTPRINT, &change(&session, json!({"1":"1","2":"2"}))).unwrap();
+    assert_eq!(session.revision(), revision + 1);
+    let project = session.project().unwrap();
+    let id: u64 = components[0].strip_prefix("component-").unwrap().parse().unwrap();
+    let assignment = &project.board.assignments[&id];
+    assert_eq!(assignment.key(), other.key());
+    assert!(assignment.pending_update(project));
+}
+
 /// Defaults are suggestions, not assignments: matching IDs cover named or unnamed terminals,
 /// incompatible/unknown inputs stay unresolved, and an exact saved custom map takes precedence.
 #[test]

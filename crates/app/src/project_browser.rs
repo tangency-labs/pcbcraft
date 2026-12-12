@@ -74,14 +74,18 @@ pub(crate) enum Action {
         source: pcbcraft_engine::board::correspondence::Source,
         modifiers: egui::Modifiers,
     },
+    /// Select a symbol or net wire on a sheet; `zoom` frames it instead of only centering it.
     Schematic {
         sheet: SheetTarget,
         pick: Pick,
+        zoom: bool,
     },
+    /// Select a footprint on a board; `zoom` frames it instead of only centering it.
     Footprint {
         board: BoardTarget,
         id: String,
         at: Point,
+        zoom: bool,
     },
     ManageSheet {
         command: &'static str,
@@ -127,6 +131,17 @@ impl Action {
             Self::Footprint { board, .. } => Some(DocumentTarget::Board(*board)),
             Self::CloseProject | Self::ManageSheet { .. } | Self::SetPage { .. } | Self::SetTemplate { .. } | Self::UpdatePcb => None,
         }
+    }
+
+    /// The same object pick framed by Zoom to Selection, or `None` for rows that select no
+    /// symbol, net or footprint.
+    fn zoomed(&self) -> Option<Self> {
+        let mut action = self.clone();
+        match &mut action {
+            Self::Schematic { zoom, .. } | Self::Footprint { zoom, .. } => *zoom = true,
+            _ => return None,
+        }
+        Some(action)
     }
 }
 
@@ -302,7 +317,7 @@ pub(crate) struct ProjectBrowser {
     toggled: HashMap<Node, bool>,
     lists: Option<Lists>,
     /// Whether the card is folded to its header.
-    collapsed: bool,
+    pub(super) collapsed: bool,
     rect: Rect,
 }
 
@@ -352,17 +367,10 @@ impl ProjectBrowser {
         }
         let snapshot = session.snapshot()?;
         let mut action = None;
-        let (card, toggle) = workspace::named_floating_card(
-            ui,
-            egui::Id::unique("project_browser"),
-            "Browser",
-            canvas,
-            self.collapsed,
-            &format!("browser:{}:collapse", view.0),
-            |ui| {
+        let (card, toggle) =
+            workspace::browser_card(ui, egui::Id::unique("project_browser"), canvas, self.collapsed, &format!("browser:{}:collapse", view.0), |ui| {
                 action = self.tree(ui, snapshot, view, active, selected, footprints, filters, inspection, hidden, can_close_project);
-            },
-        );
+            });
         if toggle {
             self.collapsed = !self.collapsed;
         }
@@ -455,7 +463,11 @@ impl ProjectBrowser {
                                     widget,
                                     &row,
                                     format!("{kind}:{}:{id}", sheet.id()),
-                                    Action::Schematic { sheet, pick: Pick { id: id.clone(), wire: matches!(node, Node::Nets(_)), at: *at } },
+                                    Action::Schematic {
+                                        sheet,
+                                        pick: Pick { id: id.clone(), wire: matches!(node, Node::Nets(_)), at: *at },
+                                        zoom: false,
+                                    },
                                 );
 
                                 if filters.pins
@@ -490,7 +502,7 @@ impl ProjectBrowser {
                                     }
                                 }
                             } else {
-                                workspace::tree_row(ui, widget, &row);
+                                workspace::browser_row(ui, widget, &row, None);
                             }
                         }
                     }
@@ -535,7 +547,7 @@ impl ProjectBrowser {
                             ui.make_persistent_id((node, id)),
                             &row,
                             format!("footprint:{}:{id}", board.target.board),
-                            Action::Footprint { board: board.target, id: id.clone(), at: *at },
+                            Action::Footprint { board: board.target, id: id.clone(), at: *at, zoom: false },
                         );
                         if filters.pads
                             && let Some(number) = id.strip_prefix("footprint-").and_then(|id| id.parse::<u64>().ok())
@@ -666,14 +678,24 @@ impl Tree<'_> {
     }
 
     /// Select objects on ordinary clicks only in their workspace; explicit opens retain the
-    /// existing revision-checked navigation, selection and centering path.
+    /// existing revision-checked navigation, selection and centering path. In their workspace,
+    /// a double click or the context menu's Zoom to Selection selects and frames the object.
     fn item(&mut self, ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, key: String, action: Action) {
         let handle = format!("browser:{}:{key}", self.view.0);
-        let response = workspace::named_tree_row(ui, id, row, handle.clone());
+        let response = workspace::browser_row(ui, id, row, Some(handle.clone()));
+        let zoomed = action.zoomed().filter(|_| self.same_workspace(&action));
         pcbcraft_chrome::menu::context(&response.response, |ui| {
-            self.open_menu(ui, &format!("{handle}:menu"), &action);
+            let menu = format!("{handle}:menu");
+            self.open_menu(ui, &menu, &action);
+            if let Some(zoomed) = &zoomed
+                && MenuItem::new("Zoom to Selection").named(&format!("{menu}:zoom_to_selection")).show(ui)
+            {
+                self.picked = Some(zoomed.clone());
+            }
         });
-        if response.clicked && self.same_workspace(&action) {
+        if let Some(zoomed) = zoomed.filter(|_| response.response.double_clicked()) {
+            self.picked = Some(zoomed);
+        } else if response.clicked && self.same_workspace(&action) {
             self.picked = Some(action);
         }
     }
@@ -694,7 +716,7 @@ impl Tree<'_> {
         let access = matches!(node, Node::Board(_)).then(|| format!("Board {label}"));
         let row = TreeRow { depth, fold: Some(open), icon: Some(icon), label, accessibility_label: access.as_deref(), tip: "", selected };
         let handle = format!("browser:{}:{}", self.view.0, node.key());
-        let response = workspace::named_tree_row(ui, ui.make_persistent_id(("project_browser", node)), &row, handle.clone());
+        let response = workspace::browser_row(ui, ui.make_persistent_id(("project_browser", node)), &row, Some(handle.clone()));
         if pick.is_some() || matches!(node, Node::Project | Node::Sheets | Node::Sheet(_)) {
             pcbcraft_chrome::menu::context(&response.response, |ui| {
                 let menu = format!("{handle}:menu");
@@ -752,10 +774,11 @@ impl Tree<'_> {
 
 /// Empty lists use the shared row metrics, aligned with their future item labels.
 fn empty_row(ui: &mut Ui, depth: usize, label: &str) {
-    workspace::tree_row(
+    workspace::browser_row(
         ui,
         ui.make_persistent_id(("browser_empty", label, depth)),
         &TreeRow { depth, fold: None, icon: None, label, accessibility_label: None, tip: "", selected: false },
+        None,
     );
 }
 
@@ -891,6 +914,24 @@ mod tests {
         assert!(harness.query_by_label("Expand Browser").is_none() && harness.query_by_label("Collapse Browser").is_none());
         click(&mut harness, "Toggle Browser");
         harness.get_by_label("Main");
+        assert_eq!(harness.state().session.revision(), 4);
+    }
+
+    /// Clicking a branch gives it keyboard focus. It folds with Left and unfolds with Right, without editing the project.
+    #[test]
+    fn focused_browser_rows_fold_with_the_arrow_keys() {
+        let mut harness = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), wired_app());
+        harness.run();
+        harness.get_by_label("Symbols");
+        let row = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Main");
+        row.click();
+        harness.run();
+        harness.key_press(egui::Key::ArrowLeft);
+        harness.run();
+        assert!(harness.query_by_label("Symbols").is_none());
+        harness.key_press(egui::Key::ArrowRight);
+        harness.run();
+        harness.get_by_label("Symbols");
         assert_eq!(harness.state().session.revision(), 4);
     }
 }

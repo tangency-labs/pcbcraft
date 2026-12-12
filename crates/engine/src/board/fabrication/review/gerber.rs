@@ -1,4 +1,4 @@
-use super::{CoordinateFrame, Layer, LayerRole, Mark, add, charge, coordinate, decimal, point, xy};
+use super::{CoordinateFrame, Layer, LayerRole, Mark, PadMarks, add, charge, coordinate, decimal, point, xy};
 use crate::schematic::Point;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -13,6 +13,8 @@ enum Aperture {
 #[derive(Default)]
 struct Plot {
     role: Option<LayerRole>,
+    /// The X2 copper layer number from the file function, for copper plots.
+    copper: Option<u8>,
     polarity: Option<bool>,
     format: bool,
     metric: bool,
@@ -35,10 +37,19 @@ struct Plot {
     /// The circular interpolation direction, clockwise when true, while G02 or G03 is active.
     arc: Option<bool>,
     marks: Vec<Mark>,
+    /// The component reference and pin number of the `.P` attribute in force, if any.
+    pin: Option<(String, String)>,
+    /// Marks drawn while a `.P` attribute was in force, grouped by pin in plot order.
+    pads: Vec<PadMarks>,
 }
 
-/// Parse the PCBcraft writer's line-delimited X2 subset, including rounded-pad macros.
+/// Parse the PCBcraft writer's line-delimited X2 subset, including rounded and polygon pad macros.
 /// Fail a layer on unsupported geometry rather than showing a partial manufacturing plot.
+///
+/// The layer's `pads` lists the mark ranges drawn while a `.P` object attribute was in force, on
+/// any layer that carries one. Pin naming is best effort: a malformed `.P` value does not fail
+/// the read but leaves the marks that follow it anonymous until the next `.P` or delete, so a
+/// successful read is complete geometry, not complete pin evidence.
 pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateFrame), String> {
     const MAX_DEFINITIONS: usize = 65_536;
     let mut plot = Plot::default();
@@ -55,7 +66,8 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
             return Err("Gerber plot has too many aperture definitions".into());
         }
         if let Some(name) = line.strip_prefix("%AM").and_then(|name| name.strip_suffix('*')) {
-            if !name.starts_with("RoundRect") || plot.macros.contains_key(name) {
+            let polygon_pad = name.starts_with("PolyPad");
+            if !(polygon_pad || name.starts_with("RoundRect")) || plot.macros.contains_key(name) {
                 return Err("Unsupported or duplicate aperture macro".into());
             }
             let mut marks = Vec::new();
@@ -64,17 +76,20 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
                 if record == "%" {
                     break;
                 }
-                if marks.len() >= 9 || record.len() > 512 {
+                let (max_primitives, max_record) = if polygon_pad { (65, 2048) } else { (9, 512) };
+                if marks.len() >= max_primitives || record.len() > max_record {
                     return Err("Aperture macro has too many primitives".into());
                 }
-                marks.push(macro_primitive(record)?);
+                marks.push(macro_primitive(record, polygon_pad)?);
             }
             if marks.is_empty() {
                 return Err("Gerber aperture macro has no primitives".into());
             }
             plot.macros.insert(name.into(), marks.into());
         } else {
+            let before = plot.marks.len();
             plot.record(line, budget).map_err(|error| format!("{error} ({})", line.chars().take(75).collect::<String>()))?;
+            plot.attribute_pin(before);
         }
     }
     let role = plot.role.ok_or("Gerber file function is missing")?;
@@ -83,10 +98,22 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
     if lines.next().is_some() || plot.region.is_some() || plot.pour.is_some() || !plot.ready() || plot.polarity != Some(!is_mask) {
         return Err("Incomplete or unsupported PCBcraft Gerber plot".into());
     }
-    Ok((Layer { name: String::new(), role, marks: plot.marks, tools: Vec::new() }, frame))
+    Ok((Layer { name: String::new(), role, copper: plot.copper, marks: plot.marks, tools: Vec::new(), pads: plot.pads }, frame))
 }
 
 impl Plot {
+    /// Credit the marks one record added, from index `before` on, to the `.P` pin in force.
+    /// Consecutive objects of the same pin extend one entry; marks drawn with no pin in force,
+    /// or none at all, change nothing.
+    fn attribute_pin(&mut self, before: usize) {
+        let end = self.marks.len();
+        let Some((reference, pin)) = self.pin.as_ref().filter(|_| end > before) else { return };
+        match self.pads.last_mut() {
+            Some(last) if last.marks.end == before && last.reference == *reference && last.pin == *pin => last.marks.end = end,
+            _ => self.pads.push(PadMarks { reference: reference.clone(), pin: pin.clone(), marks: before..end }),
+        }
+    }
+
     /// Geometry requires the writer's common frame, metric units and dark primitives, in
     /// linear or circular interpolation mode.
     fn calibrated(&self) -> bool {
@@ -156,12 +183,20 @@ impl Plot {
                 if self.role.replace(role(r)?).is_some() {
                     return Err("Duplicate Gerber file function".into());
                 }
+                self.copper = copper_number(r);
             }
-            r if ["%TF.GenerationSoftware,", "%TA.", "%TO.", "%TD"].iter().any(|prefix| r.starts_with(prefix))
+            r if ["%TF.GenerationSoftware,", "%TF.CreationDate,", "%TF.ProjectId,", "%TA.", "%TO.", "%TD"]
+                .iter()
+                .any(|prefix| r.starts_with(prefix))
                 && r[1..].strip_suffix("*%").is_some_and(|attribute| !attribute.contains(['*', '%'])) =>
             {
                 if r.starts_with("%TA.AperFunction,") || r == "%TD.AperFunction*%" || r == "%TD*%" {
                     self.conductor = r == "%TA.AperFunction,Conductor*%";
+                }
+                if let Some(value) = r.strip_prefix("%TO.P,").and_then(|value| value.strip_suffix("*%")) {
+                    self.pin = pin_attribute(value);
+                } else if r == "%TD.P*%" || r == "%TD*%" {
+                    self.pin = None;
                 }
             }
             r if r.starts_with("%ADD") => {
@@ -317,6 +352,45 @@ impl Aperture {
     }
 }
 
+/// Read the reference and pin fields of a `.P` attribute value, `<reference>,<pin>[,<function>]`,
+/// undoing the writer's `\uXXXX` escapes (§§3.4.3–4). A value without both fields or with a
+/// malformed escape names no pin, so its marks stay anonymous rather than refusing the plot.
+fn pin_attribute(value: &str) -> Option<(String, String)> {
+    let mut fields = value.split(',');
+    let reference = unescape(fields.next()?)?;
+    let pin = unescape(fields.next()?)?;
+    (fields.count() <= 1 && !reference.is_empty()).then_some((reference, pin))
+}
+
+/// Replace each `\uXXXX` escape with its character; any other backslash is malformed.
+fn unescape(field: &str) -> Option<String> {
+    let mut text = String::with_capacity(field.len());
+    let mut chars = field.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            text.push(c);
+            continue;
+        }
+        if chars.next()? != 'u' {
+            return None;
+        }
+        let digits: String = chars.by_ref().take(4).collect();
+        if digits.len() != 4 {
+            return None;
+        }
+        text.push(char::from_u32(u32::from_str_radix(&digits, 16).ok()?)?);
+    }
+    Some(text)
+}
+
+/// The `Ln` number of an X2 copper file function, or `None` for any other function.
+fn copper_number(record: &str) -> Option<u8> {
+    let value = record.strip_prefix("%TF.FileFunction,")?.strip_suffix("*%")?;
+    let mut fields = value.split(',');
+    (fields.next()? == "Copper").then_some(())?;
+    fields.next()?.strip_prefix('L')?.parse().ok()
+}
+
 /// Map X2 and X3 file-function tokens to fabrication roles without inferring them from filenames.
 fn role(record: &str) -> Result<LayerRole, String> {
     let value = record.strip_prefix("%TF.FileFunction,").and_then(|r| r.strip_suffix("*%")).ok_or("Invalid X2 file function")?;
@@ -338,6 +412,8 @@ fn role(record: &str) -> Result<LayerRole, String> {
         ["Soldermask", "Bot"] => LayerRole::BottomMask,
         ["Paste", "Top"] => LayerRole::TopPaste,
         ["Paste", "Bot"] => LayerRole::BottomPaste,
+        ["Glue", "Top"] => LayerRole::TopAdhesive,
+        ["Glue", "Bot"] => LayerRole::BottomAdhesive,
         ["Legend", "Top"] => LayerRole::TopSilkscreen,
         ["Legend", "Bot"] => LayerRole::BottomSilkscreen,
         ["Profile", "NP"] => LayerRole::Profile,
@@ -371,8 +447,8 @@ fn size(s: &str) -> Result<i64, String> {
     if value > 0 { Ok(value) } else { Err("Invalid aperture dimensions".into()) }
 }
 
-/// Parse the exact exposed circle, strip and convex quadrilateral macro primitives.
-fn macro_primitive(record: &str) -> Result<Mark, String> {
+/// Read exposed circles, strips and the bounded convex outlines emitted by the pad writer.
+fn macro_primitive(record: &str, polygon_pad: bool) -> Result<Mark, String> {
     let fields: Vec<_> = record.strip_suffix('*').ok_or("Invalid aperture macro primitive")?.split(',').collect();
     let at = |x, y| -> Result<Point, String> { Ok(point(decimal(x)?, decimal(y)?)) };
     match fields.as_slice() {
@@ -383,6 +459,18 @@ fn macro_primitive(record: &str) -> Result<Mark, String> {
                 return Err("Aperture macro strip has identical endpoints".into());
             }
             Ok(Mark::Strip { ends, width_nm: size(d)? })
+        }
+        ["4", "1", count, coordinates @ .., "0"] if polygon_pad => {
+            let count = count.parse::<usize>().map_err(|_| "Invalid polygon aperture vertex count")?;
+            if !(3..=32).contains(&count) || coordinates.len() != 2 * (count + 1) {
+                return Err("Invalid polygon aperture vertex count".into());
+            }
+            let (pairs, _) = coordinates.as_chunks::<2>();
+            let mut vertices = pairs.iter().map(|[x, y]| at(x, y)).collect::<Result<Vec<_>, _>>()?;
+            if vertices.pop() != vertices.first().copied() || !crate::board::definition::PadShape::valid_polygon(&vertices, 0) {
+                return Err("Invalid aperture macro polygon".into());
+            }
+            Ok(Mark::Polygon(vertices.into_boxed_slice()))
         }
         ["4", "1", "4", ax, ay, bx, by, cx, cy, dx, dy, ex, ey, "0"] if at(ax, ay)? == at(ex, ey)? => {
             let vertices = [at(ax, ay)?, at(bx, by)?, at(cx, cy)?, at(dx, dy)?];
@@ -478,7 +566,7 @@ fn flatten(contour: &mut Vec<Point>, start: Point, end: Point, center: Point, cl
 /// edges bound it, so the marks stay near the edge count rather than bands times spans.
 /// Staggered holes can still keep many edges active in every band, so the sweep charges the
 /// mark budget for its active-edge visits as it goes and stops as soon as the budget runs out.
-fn trapezoids(contours: &[Vec<Point>], marks: &mut Vec<Mark>, budget: &mut usize) -> Result<(), String> {
+pub(super) fn trapezoids(contours: &[Vec<Point>], marks: &mut Vec<Mark>, budget: &mut usize) -> Result<(), String> {
     /// Active-edge visits charged as one mark, which bounds the sweep to this many visits per
     /// unit of the review budget.
     const VISITS_PER_MARK: usize = 64;

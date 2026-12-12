@@ -1,4 +1,5 @@
 use super::*;
+use crate::hierarchy::PinEdge;
 
 const ROOT: &str = "30000000-0000-4000-8000-000000000000";
 const A: &str = "30000000-0000-4000-8000-000000000001";
@@ -503,4 +504,339 @@ fn sheet_text_and_explicit_parent_pins_share_one_sheet() {
     assert_eq!(crate::persistence::encode_documents(crate::persistence::decode_documents(&docs).unwrap()).unwrap(), docs);
     session.apply("edit.undo", &serde_json::Value::Null).unwrap();
     assert_eq!(crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap()[&path], before[&path]);
+}
+
+/// The issue #1022 case: thin strips that KiCad accepts, below the native 10.16 × 7.62 mm minimum.
+#[test]
+fn thin_sheet_symbols_are_enlarged_in_place_and_reported() {
+    let ids = [
+        "30000000-0000-4000-8000-000000000011",
+        "30000000-0000-4000-8000-000000000012",
+        "30000000-0000-4000-8000-000000000013",
+        "30000000-0000-4000-8000-000000000014",
+    ];
+    let strips: [(&str, f64, f64); 4] = [("Outputs", 22.86, 20.0), ("Inputs", 24.13, 30.0), ("Power", 21.59, 40.0), ("Comms", 21.59, 50.0)];
+    let blocks: String = strips
+        .iter()
+        .zip(ids)
+        .map(|((name, width, y), id)| {
+            format!(
+                r#"(sheet (uuid "{id}") (at 10 {y}) (size {width} 3.81) (property "Sheetname" "{name}") (property "Sheetfile" "{name}.kicad_sch"))"#
+            )
+        })
+        .collect();
+    let root = project(&blocks);
+    let read = |file: &str, _| Ok(if file == "root.kicad_sch" { root.clone() } else { "(kicad_sch)".to_owned() });
+    let imported = import(&load("root.kicad_sch", read).unwrap(), "Strips").unwrap();
+    let notes: Vec<_> = imported.report.notes().collect();
+    for (name, width, _) in strips {
+        let note = format!("sheet symbol {name:?} enlarged from {width} × 3.81 mm to {width} × 7.62 mm, the smallest native sheet symbol");
+        assert!(notes.contains(&(note.as_str(), 1)), "{notes:?}");
+    }
+    assert!(!notes.iter().any(|(what, _)| what.contains("overlaps")), "{notes:?}");
+    let blocks = imported.project.sheet_symbols();
+    for (block, (_, width, y)) in blocks.iter().zip(strips) {
+        assert_eq!(block.at, Point { x_nm: 10_000_000, y_nm: (y * 1e6).round() as i64 });
+        assert_eq!(block.size, Some(Point { x_nm: (width * 1e6).round() as i64, y_nm: 7_620_000 }));
+    }
+    let docs = crate::persistence::encode_documents(imported.project).unwrap();
+    let again = import(&load("root.kicad_sch", read).unwrap(), "Strips").unwrap();
+    assert_eq!(crate::persistence::encode_documents(again.project).unwrap(), docs);
+    assert_eq!(crate::persistence::encode_documents(crate::persistence::decode_documents(&docs).unwrap()).unwrap(), docs);
+}
+
+/// Pins keep their edge and offset along it; a bottom pin follows the grown edge and stays wired.
+#[test]
+fn thin_sheet_symbol_keeps_pins_on_their_edges_and_connected() {
+    const LIBRARY: &str = r#"(lib_symbols (symbol "Fixture:Tap" (property "Reference" "X")
+        (symbol "Tap_1_1" (pin passive line (at 0 0 0) (length 2.54) (number "1")))))"#;
+    let root = project(&format!(
+        r#"{LIBRARY} (sheet (uuid "{A}") (at 10 20) (size 22.86 3.81)
+          (property "Sheetname" "Strip") (property "Sheetfile" "strip.kicad_sch")
+          (pin "IN" input (at 10 21.27 180))
+          (pin "OUT" output (at 32.86 22.54 0))
+          (pin "DOWN" output (at 15.08 23.81 270)))
+        (symbol (lib_id "Fixture:Tap") (at 15.08 35 0) (property "Reference" "X1"))
+        (symbol (lib_id "Fixture:Tap") (at 5 21.27 0) (property "Reference" "X2"))
+        (wire (pts (xy 15.08 23.81) (xy 15.08 35)))
+        (wire (pts (xy 5 21.27) (xy 10 21.27)))"#
+    ));
+    let tap = |x, n| {
+        format!(
+            r#"(symbol (lib_id "Fixture:Tap") (at {x} 40 0) (unit 1)
+             (instances (project "Fixture" (path "/{ROOT}/{A}" (reference "X{n}") (unit 1)))))"#
+        )
+    };
+    let child = format!(
+        r#"(kicad_sch {LIBRARY} {} {}
+          (hierarchical_label "IN" (shape input) (at 35 40 180))
+          (hierarchical_label "OUT" (shape output) (at 55 50 0))
+          (hierarchical_label "DOWN" (shape output) (at 75 40 180))
+          (wire (pts (xy 35 40) (xy 40 40)))
+          (wire (pts (xy 75 40) (xy 80 40))))"#,
+        tap(40, 3),
+        tap(80, 4)
+    );
+    let read = |file: &str, _| Ok(if file == "root.kicad_sch" { root.clone() } else { child.clone() });
+    let imported = import(&load("root.kicad_sch", read).unwrap(), "Pinned strip").unwrap();
+    let note = "sheet symbol \"Strip\" enlarged from 22.86 × 3.81 mm to 22.86 × 7.62 mm, the smallest native sheet symbol; \
+                1 pin(s) moved with the grown edge, joined to their wires by a short wire";
+    assert!(imported.report.notes().any(|entry| entry == (note, 1)), "{:?}", imported.report.notes().collect::<Vec<_>>());
+    let project = crate::persistence::decode_documents(&crate::persistence::encode_documents(imported.project).unwrap()).unwrap();
+    let block = &project.sheet_symbols()[0];
+    let pins: Vec<_> = project.sheet_pins(block).map(|pin| (pin.label.name.clone(), pin.edge, pin.at)).collect();
+    assert_eq!(
+        pins,
+        [
+            ("IN".to_owned(), PinEdge::Left, Point { x_nm: 10_000_000, y_nm: 21_270_000 }),
+            ("OUT".to_owned(), PinEdge::Right, Point { x_nm: 32_860_000, y_nm: 22_540_000 }),
+            ("DOWN".to_owned(), PinEdge::Bottom, Point { x_nm: 15_080_000, y_nm: 27_620_000 }),
+        ]
+    );
+    let groups = project
+        .electrical_connectivity()
+        .nets
+        .iter()
+        .filter(|net| net.len() > 1)
+        .map(|net| {
+            net.iter()
+                .map(|pin| project.reference(project.all_symbols().find(|symbol| symbol.ordinal == pin.symbol).unwrap()))
+                .collect::<BTreeSet<_>>()
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(groups, BTreeSet::from([BTreeSet::from(["X1".to_owned(), "X4".to_owned()]), BTreeSet::from(["X2".to_owned(), "X3".to_owned()])]));
+}
+
+/// The overlap note compares final extents: two small symbols that meet only once both grow, and
+/// a wire whose ends lie outside but which crosses the grown area, are both flagged.
+#[test]
+fn enlarged_sheet_symbol_overlaps_compare_final_extents_and_wire_pieces() {
+    let block = |id: &str, name: &str, at: &str, size: &str| {
+        format!(r#"(sheet (uuid "{id}") (at {at}) (size {size}) (property "Sheetname" "{name}") (property "Sheetfile" "{name}.kicad_sch"))"#)
+    };
+    let overlap = |name: &str| format!("enlarged sheet symbol {name:?} now overlaps other items on its sheet; check its placement");
+    let notes_for = |items: String| {
+        let root = project(&items);
+        let read = |file: &str, _| Ok(if file == "root.kicad_sch" { root.clone() } else { "(kicad_sch)".to_owned() });
+        let imported = import(&load("root.kicad_sch", read).unwrap(), "Overlaps").unwrap();
+        imported.report.notes().map(|(what, count)| (what.to_owned(), count)).collect::<Vec<_>>()
+    };
+
+    let notes = notes_for(format!("{} {}", block(A, "Left", "10 20", "2 2"), block(B, "Right", "15 15", "2 2")));
+    for name in ["Left", "Right"] {
+        assert!(notes.contains(&(overlap(name), 1)), "{notes:?}");
+    }
+
+    let notes = notes_for(format!("{} (wire (pts (xy 5 25.08) (xy 40 25.08)))", block(A, "Strip", "10 20", "22.86 3.81")));
+    assert!(notes.contains(&(overlap("Strip"), 1)), "{notes:?}");
+
+    let notes = notes_for(format!("{} (wire (pts (xy 5 30) (xy 40 30)))", block(A, "Strip", "10 20", "22.86 3.81")));
+    assert!(!notes.iter().any(|(what, _)| what.contains("overlaps")), "{notes:?}");
+}
+
+/// A stub that would reach an unrelated terminal refuses the import, naming the sheet symbol and
+/// pin, rather than joining nets the KiCad source keeps apart. A terminal on the pin's own source
+/// wire is already on that net, so the same stub imports.
+#[test]
+fn thin_sheet_symbol_stub_refuses_to_join_an_unrelated_terminal() {
+    const LIBRARY: &str = r#"(lib_symbols (symbol "Fixture:Tap" (property "Reference" "X")
+        (symbol "Tap_1_1" (pin passive line (at 0 0 0) (length 2.54) (number "1")))))"#;
+    let root = |wiring: &str| {
+        project(&format!(
+            r#"{LIBRARY} (sheet (uuid "{A}") (at 10 20) (size 22.86 3.81)
+              (property "Sheetname" "Strip") (property "Sheetfile" "strip.kicad_sch")
+              (pin "DOWN" output (at 15.08 23.81 270)))
+            (symbol (lib_id "Fixture:Tap") (at 15.08 25.08 0) (property "Reference" "X1"))
+            {wiring}"#
+        ))
+    };
+    let child = r#"(kicad_sch (hierarchical_label "DOWN" (shape output) (at 75 40 180)))"#;
+    let import_root = |root: String| {
+        let read = |file: &str, _| Ok(if file == "root.kicad_sch" { root.clone() } else { child.to_owned() });
+        import(&load("root.kicad_sch", read).unwrap(), "Stubs")
+    };
+
+    let Err(error) = import_root(root("")) else { panic!("the stub would join X1 to the sheet pin") };
+    let error = error.to_string();
+    assert!(error.contains("sheet symbol \"Strip\""), "{error}");
+    assert!(error.contains("pin \"DOWN\""), "{error}");
+    assert!(error.contains("would touch a symbol pin at (15.08 mm, 25.08 mm)"), "{error}");
+
+    // The pin's own wire, whole or split at X1, is the source net: the stub may run along it.
+    let wires =
+        ["(wire (pts (xy 15.08 23.81) (xy 15.08 35)))", "(wire (pts (xy 15.08 23.81) (xy 15.08 25.08))) (wire (pts (xy 15.08 25.08) (xy 15.08 35)))"];
+    for wires in wires {
+        let wired = root(&format!(r#"(symbol (lib_id "Fixture:Tap") (at 15.08 35 0) (property "Reference" "X2")) {wires}"#));
+        let imported = import_root(wired).unwrap_or_else(|error| panic!("{wires}: {error}"));
+        let project = imported.project;
+        let groups = project
+            .electrical_connectivity()
+            .nets
+            .iter()
+            .filter(|net| net.len() > 1)
+            .map(|net| {
+                net.iter()
+                    .map(|pin| project.reference(project.all_symbols().find(|symbol| symbol.ordinal == pin.symbol).unwrap()))
+                    .collect::<BTreeSet<_>>()
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(groups, BTreeSet::from([BTreeSet::from(["X1".to_owned(), "X2".to_owned()])]), "{wires}");
+    }
+}
+
+/// A staircase of `steps` treads and risers, each its own wire, so one source net is a chain of
+/// `2 × steps` pieces joined end to end; then a short downward stub from the middle of each of
+/// the first `pins` treads, as [`enlarge_sheet_symbols`] appends them, with their moved pins.
+fn staircase_with_stubs(steps: i64, pins: i64) -> (Schematic, Vec<MovedPin>) {
+    const STEP: i64 = 2_540_000;
+    let p = |x_nm, y_nm| pcbcraft_kicad::Point { x_nm, y_nm };
+    let wire = |a, b| pcbcraft_kicad::schematic::Line { uuid: None, points: vec![a, b] };
+    let mut schematic = Schematic::default();
+    for i in 0..steps {
+        schematic.wires.push(wire(p(i * STEP, i * STEP), p((i + 1) * STEP, i * STEP)));
+        schematic.wires.push(wire(p((i + 1) * STEP, i * STEP), p((i + 1) * STEP, (i + 1) * STEP)));
+    }
+    let moved: Vec<MovedPin> = (0..pins)
+        .map(|i| {
+            let from = p(i * STEP + STEP / 2, i * STEP);
+            MovedPin { sheet: "Strip".into(), pin: format!("P{i}"), from, to: p(from.x_nm, from.y_nm + STEP / 2) }
+        })
+        .collect();
+    schematic.wires.extend(moved.iter().map(|pin| wire(pin.from, pin.to)));
+    (schematic, moved)
+}
+
+/// Many moved pins on one long source net: the net's connectivity is built once and shared, so
+/// the work each stub check does is the same whatever the net's length and however many other
+/// moved pins share it, and stays a few candidates per pin.
+#[test]
+fn stub_checks_share_one_long_source_net_with_bounded_work() {
+    let work = |steps, pins| {
+        let (schematic, moved) = staircase_with_stubs(steps, pins);
+        let sheet_pins: Vec<_> = moved.iter().map(|pin| pin.to).collect();
+        check_stubs_within(&schematic, &moved, &[], &sheet_pins, &[], usize::MAX).unwrap()
+    };
+    let one = work(1_500, 1);
+    assert!((1..=4).contains(&one), "{one}");
+    assert_eq!(work(10, 1), one);
+    assert_eq!(work(1_500, 16), 16 * one);
+    assert_eq!(work(1_500, 1_000), 1_000 * one);
+
+    // The shared connectivity still tells an unrelated wire from the source net: a separate
+    // piece crossing the first stub mid-segment is in the way.
+    let (mut schematic, moved) = staircase_with_stubs(1_500, 16);
+    let p = |x_nm, y_nm| pcbcraft_kicad::Point { x_nm, y_nm };
+    let stubs = schematic.wires.split_off(schematic.wires.len() - moved.len());
+    schematic.wires.push(pcbcraft_kicad::schematic::Line { uuid: None, points: vec![p(635_000, 635_000), p(1_905_000, 635_000)] });
+    schematic.wires.extend(stubs);
+    let error = check_stubs_within(&schematic, &moved, &[], &[], &[], usize::MAX).unwrap_err().to_string();
+    assert!(error.contains("pin \"P0\""), "{error}");
+    assert!(error.contains("would touch a wire at (1.27 mm, 0.635 mm)"), "{error}");
+}
+
+/// Past its candidate limit, the stub check refuses the sheet as too large rather than running on.
+#[test]
+fn stub_checks_refuse_past_their_work_limit() {
+    let (schematic, moved) = staircase_with_stubs(100, 16);
+    let error = check_stubs_within(&schematic, &moved, &[], &[], &[], 10).unwrap_err();
+    assert!(matches!(error, CommandError::CapExceeded(_)), "{error}");
+}
+
+/// Sheet text and text boxes that the import keeps are covered by the grown area like any other
+/// item; text outside it, or text the import leaves out, isn't.
+#[test]
+fn enlarged_sheet_symbol_overlap_includes_imported_text() {
+    let strip =
+        format!(r#"(sheet (uuid "{A}") (at 10 20) (size 22.86 3.81) (property "Sheetname" "Strip") (property "Sheetfile" "strip.kicad_sch"))"#);
+    let overlaps = |items: &str| {
+        let root = project(&format!("{strip} {items}"));
+        let read = |file: &str, _| Ok(if file == "root.kicad_sch" { root.clone() } else { "(kicad_sch)".to_owned() });
+        let imported = import(&load("root.kicad_sch", read).unwrap(), "Text overlaps").unwrap();
+        imported.report.notes().any(|(what, _)| what == "enlarged sheet symbol \"Strip\" now overlaps other items on its sheet; check its placement")
+    };
+    let text = |at: &str, hide: &str| format!(r#"(text "Note" (at {at} 0) (effects (font (size 1.27 1.27)){hide}))"#);
+    assert!(overlaps(&text("15.08 25.08", "")));
+    assert!(!overlaps(&text("15.08 30", "")));
+    assert!(!overlaps(&text("15.08 25.08", " hide")));
+    let text_box = |at: &str| format!(r#"(text_box "Box" (at {at} 0) (size 5 2) (effects (font (size 1.27 1.27))))"#);
+    assert!(overlaps(&text_box("12 24")));
+    assert!(!overlaps(&text_box("12 30")));
+}
+
+/// An imported KiCad pin position and `schematic.move_sheet_pin` share one record: moving an
+/// imported pin to its own point is a no-op, and moving it to a point on the top edge stores
+/// the same edge and offset that importing a KiCad pin at that point does.
+#[test]
+fn imported_sheet_pins_and_the_move_command_agree() {
+    let child = r#"(kicad_sch (hierarchical_label "OUT" (shape output) (at 40 45 180)))"#;
+    let import = |pin_at: &str| {
+        let root = project(&format!(
+            r#"(sheet (uuid "{A}") (at 10.16 20.32) (size 25.4 25.4)
+              (property "Sheetname" "Child") (property "Sheetfile" "child.kicad_sch")
+              (pin "OUT" output (at {pin_at} 0)))"#
+        ));
+        let occurrences = load("root.kicad_sch", |file, _| Ok(if file == "root.kicad_sch" { root.clone() } else { child.to_owned() })).unwrap();
+        let mut session = crate::Session::default();
+        session.open_snapshot(Arc::new(build_sheet_structure(&occurrences, "Interfaces").unwrap()));
+        session
+    };
+    let mut session = import("35.56 27.94");
+    let project = session.project().unwrap();
+    let block = format!("sheet-symbol-{}", project.sheet_symbols()[0].id);
+    let pin = project.sheet_pins(&project.sheet_symbols()[0]).next().unwrap();
+    let (label, at, sheet) = (format!("label-{}", pin.label.id), pin.at, project.sheet_target().id());
+    assert_eq!(pin.edge, PinEdge::Right);
+    let revision = session.revision();
+    let params =
+        |x: i64, y: i64, revision: u64| serde_json::json!({"sheet":sheet,"id":block,"pin":label,"x_nm":x,"y_nm":y,"expected_revision":revision});
+    session.apply(crate::hierarchy::MOVE_SHEET_PIN, &params(at.x_nm, at.y_nm, revision)).unwrap();
+    assert_eq!(session.revision(), revision);
+    session.apply(crate::hierarchy::MOVE_SHEET_PIN, &params(20_320_000, 20_320_000, revision)).unwrap();
+    let moved = session.project().unwrap();
+    let target = moved.child_sheet(moved.sheet_symbols()[0].id).unwrap();
+    let imported = import("20.32 20.32");
+    let reference = imported.project().unwrap();
+    let reference_target = reference.child_sheet(reference.sheet_symbols()[0].id).unwrap();
+    let parent_pin = |p: &Project, t| p.for_sheet(t).unwrap().hierarchical_labels()[0].parent_pin;
+    assert_eq!(parent_pin(moved, target), Some(ParentPin { edge: PinEdge::Top, offset_nm: 10_160_000 }));
+    assert_eq!(parent_pin(moved, target), parent_pin(reference, reference_target));
+}
+
+/// On an imported sheet off the grid, a request at a pin's own off-grid point is a no-op and a
+/// request at a corner is refused, although each lies within half a grid step of an outline
+/// grid point. The corner refusal wins for a pin imported at a corner, even at its own point.
+#[test]
+fn off_grid_imported_pins_keep_their_point_and_refuse_corners() {
+    let child = r#"(kicad_sch (hierarchical_label "OUT" (shape output) (at 40 45 180))
+        (hierarchical_label "EDGE" (shape input) (at 40 50 180)))"#;
+    let root = project(&format!(
+        r#"(sheet (uuid "{A}") (at 10 20) (size 25 25)
+          (property "Sheetname" "Child") (property "Sheetfile" "child.kicad_sch")
+          (pin "OUT" output (at 35 27 0)) (pin "EDGE" input (at 35 45 0)))"#
+    ));
+    let occurrences = load("root.kicad_sch", |file, _| Ok(if file == "root.kicad_sch" { root.clone() } else { child.to_owned() })).unwrap();
+    let mut session = crate::Session::default();
+    session.open_snapshot(Arc::new(build_sheet_structure(&occurrences, "Interfaces").unwrap()));
+    let project = session.project().unwrap();
+    let block = format!("sheet-symbol-{}", project.sheet_symbols()[0].id);
+    let pins = project.sheet_pins(&project.sheet_symbols()[0]).map(|p| (p.label.name.clone(), p.label.id, p.at)).collect::<Vec<_>>();
+    let pin = project.sheet_pins(&project.sheet_symbols()[0]).find(|p| p.label.name == "OUT").unwrap();
+    let corner = pins.iter().find(|p| p.0 == "EDGE").map(|p| (format!("label-{}", p.1), p.2)).unwrap();
+    assert_eq!(corner.1, Point { x_nm: 35_000_000, y_nm: 45_000_000 }, "{pins:?}");
+    let (label, at, sheet) = (format!("label-{}", pin.label.id), pin.at, project.sheet_target().id());
+    assert_eq!(at, Point { x_nm: 35_000_000, y_nm: 27_000_000 });
+    let revision = session.revision();
+    let params = |x: i64, y: i64| serde_json::json!({"sheet":sheet,"id":block,"pin":label,"x_nm":x,"y_nm":y,"expected_revision":revision});
+    session.apply(crate::hierarchy::MOVE_SHEET_PIN, &params(at.x_nm, at.y_nm)).unwrap();
+    assert_eq!(session.revision(), revision, "own point moved the pin");
+    let before = session.snapshot().unwrap();
+    for (x, y) in [(10_000_000, 20_000_000), (35_000_000, 45_000_000)] {
+        let error = session.apply(crate::hierarchy::MOVE_SHEET_PIN, &params(x, y)).unwrap_err();
+        assert!(error.to_string().contains("corners"), "({x}, {y}): {error}");
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+    let own_corner =
+        serde_json::json!({"sheet":sheet,"id":block,"pin":corner.0,"x_nm":corner.1.x_nm,"y_nm":corner.1.y_nm,"expected_revision":revision});
+    let error = session.apply(crate::hierarchy::MOVE_SHEET_PIN, &own_corner).unwrap_err();
+    assert!(error.to_string().contains("corners"), "{error}");
 }

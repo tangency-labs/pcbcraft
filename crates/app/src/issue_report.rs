@@ -250,7 +250,7 @@ pub(crate) fn show(ctx: &egui::Context, draft: &mut Draft) -> Outcome {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                     draft.notice = Some(if complete { OPENED } else { TOO_LONG }.into());
                 }
-                close = controls::button(ui, "Close").clicked();
+                close = controls::named_button(ui, true, "Close", crate::dialog_target!("report_issue", "close")).clicked();
             });
             if let Some(notice) = &draft.notice {
                 ui.label(shell::dim(notice.as_str()));
