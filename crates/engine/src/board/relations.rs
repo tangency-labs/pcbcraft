@@ -1,9 +1,10 @@
-//! Board-local reference dimensions. This module reads native geometry and owns
-//! annotations only; it never writes placements, copper, or outline geometry.
+//! Board-local placement dimensions. A reference row only measures; a driving row places its
+//! second pick through its edit command (see `driving`). Nothing is re-solved on any other edit.
 
 pub(super) mod advisory;
 mod catalog;
 pub(crate) mod commands;
+mod driving;
 pub(crate) mod islands;
 #[cfg(test)]
 pub(crate) mod probes;
@@ -22,6 +23,10 @@ use uuid::Uuid;
 pub(crate) const MAX_RELATIONS: usize = 2048;
 // Two rotations, a bounded local center and two half dimensions fit well inside this envelope.
 const MAX_WITNESS_NM: i64 = MAX_CENTER_NM + 4 * super::definition::MAX_OFFSET_NM;
+/// The farthest two witnesses can lie apart across a slanted edge: the diagonal of the witness
+/// envelope, `2 * sqrt(2) * MAX_WITNESS_NM`, rounded up. Axis distances and driving values keep
+/// `2 * MAX_WITNESS_NM`.
+const MAX_PERPENDICULAR_NM: i64 = 3 * MAX_WITNESS_NM;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -173,22 +178,17 @@ fn bounded(point: Point, max: i64) -> bool {
 }
 
 impl Witness {
-    /// Display storage has a fixed arity, a native coordinate envelope and nondegenerate axis edges.
+    /// Display storage has a fixed arity, a native coordinate envelope and nondegenerate edges.
     fn valid_for(self, reference: &Reference) -> bool {
         match self {
             Self::Point { at } => !reference.is_edge() && bounded(at, MAX_WITNESS_NM),
-            Self::Segment { a, b } => {
-                reference.is_edge() && bounded(a, MAX_WITNESS_NM) && bounded(b, MAX_WITNESS_NM) && ((a.x_nm == b.x_nm) ^ (a.y_nm == b.y_nm))
-            }
+            Self::Segment { a, b } => reference.is_edge() && bounded(a, MAX_WITNESS_NM) && bounded(b, MAX_WITNESS_NM) && a != b,
         }
     }
 
-    /// True when two valid segment witnesses share the same projection axis (both vertical or both horizontal).
-    fn parallel_segments(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::Segment { a: a0, b: b0 }, Self::Segment { a: a1, b: b1 }) => (a0.x_nm == b0.x_nm) == (a1.x_nm == b1.x_nm),
-            _ => false,
-        }
+    /// An edge on neither board axis; a board that stores one needs its own board format.
+    fn slanted(self) -> bool {
+        matches!(self, Self::Segment { a, b } if a.x_nm != b.x_nm && a.y_nm != b.y_nm)
     }
 }
 
@@ -213,7 +213,7 @@ impl Reference {
         }
     }
 
-    /// Only straight offered edges are segment witnesses in v1.
+    /// Only straight offered edges are segment witnesses.
     fn is_edge(&self) -> bool {
         matches!(self, Self::PadEdge { .. } | Self::CourtyardEdge { .. })
     }
@@ -295,17 +295,26 @@ impl Relations {
         self.relations.iter().flat_map(|row| &row.refs).filter_map(Reference::footprint).any(|(fp, _)| catalog::footprint(board, fp).is_some())
     }
 
+    /// Whether any row is driving; such a board needs its own board format.
+    pub(crate) fn has_driving(&self) -> bool {
+        self.relations.iter().any(|row| row.driving)
+    }
+
+    /// Whether any row, in any state, stores a slanted edge witness; such a board needs its own
+    /// board format.
+    pub(crate) fn has_slanted(&self) -> bool {
+        self.relations.iter().flat_map(|row| row.last_resolved).any(Witness::slanted)
+    }
+
     /// Strict F1 ingestion: validate saved rows structurally without resolving or settling.
-    /// In particular a known-kind future driving row is refused, not silently downgraded.
+    /// Driving rows must be axis kinds, one per placement axis, without a loop.
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.relations.is_empty() || self.relations.len() > MAX_RELATIONS {
             return Err(format!("expected 1 through {MAX_RELATIONS} board relations"));
         }
+        driving::validate(&self.relations)?;
         let mut ids = BTreeSet::new();
         for row in &self.relations {
-            if row.driving {
-                return Err("driving relations are not supported by this reference-only reader".into());
-            }
             if row.id.is_nil()
                 || !ids.insert(row.id)
                 || row.datum != 0
@@ -313,14 +322,16 @@ impl Relations {
                 || row.refs.iter().any(|r| !r.valid())
                 || row.label.is_some_and(|p| !bounded(p, MAX_CENTER_NM))
                 || !row.last_resolved.into_iter().zip(&row.refs).all(|(w, r)| w.valid_for(r))
-                || (row.kind == Kind::Gap && !row.last_resolved[0].parallel_segments(row.last_resolved[1]))
+                || (row.kind == Kind::Gap && !catalog::parallel(row.last_resolved[0], row.last_resolved[1]))
                 || matches!(row.state, State::Lost { since_revision: 0 })
             {
                 return Err("invalid board relation identity, picks, datum, label, state or display witness".into());
             }
+            // A kept literal outlives the turn that made it, so the cap follows the kind, not the latest witnesses.
+            let limit = if matches!(row.kind, Kind::PointEdge | Kind::Gap) { MAX_PERPENDICULAR_NM } else { 2 * MAX_WITNESS_NM };
             let valid_value = match row.kind {
                 Kind::AlignH | Kind::AlignV | Kind::Aligned => row.value.is_none() && row.side.is_none(),
-                _ => row.value.is_some_and(|v| (1..=2 * MAX_WITNESS_NM).contains(&v)) && matches!(row.side, Some(-1 | 1)),
+                _ => row.value.is_some_and(|v| (1..=limit).contains(&v)) && matches!(row.side, Some(-1 | 1)),
             };
             if !valid_value {
                 return Err("invalid board relation literal or side".into());
@@ -335,8 +346,12 @@ mod capacity_tests;
 #[cfg(test)]
 mod catalog_tests;
 #[cfg(test)]
+mod driving_tests;
+#[cfg(test)]
 mod eco_tests;
 #[cfg(test)]
 mod locality_tests;
+#[cfg(test)]
+mod slanted_tests;
 #[cfg(test)]
 pub(crate) mod tests;

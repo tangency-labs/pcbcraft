@@ -8,6 +8,9 @@ use pcbcraft_engine::{
 };
 use std::{collections::BTreeSet, sync::Arc};
 
+mod board;
+pub(crate) use board::BoardAction;
+
 #[derive(Debug)]
 pub(super) struct NetInspector {
     pub open: bool,
@@ -25,6 +28,8 @@ pub(super) struct NetInspector {
     /// What the shown overview was derived from; anchors are resolved again only when it changes.
     overview_basis: Option<SheetOverviewBasis>,
     overview: Option<Result<SheetOverview, String>>,
+    /// Board rows for the PCB Layout form, cached per presentation snapshot.
+    board: board::BoardRows,
 }
 impl Default for NetInspector {
     /// Match the Properties card's initial state without reserving a sidebar in the workspace.
@@ -41,6 +46,7 @@ impl Default for NetInspector {
             overview_project: None,
             overview_basis: None,
             overview: None,
+            board: board::BoardRows::default(),
         }
     }
 }

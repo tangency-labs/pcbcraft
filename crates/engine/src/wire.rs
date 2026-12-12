@@ -21,6 +21,7 @@ pub mod cleanup;
 mod heal;
 pub mod route;
 pub(crate) use heal::Lineage;
+pub mod lock;
 pub use heal::normalized_path;
 mod join;
 pub use join::WireJoin;
@@ -351,7 +352,7 @@ impl Project {
                         && path.windows(2).all(|leg| route.windows(2).all(|other| heal::overlap(leg, other).is_none()))
                 })
         };
-        if clear(&wire_path(&Wire { ordinal: 0, endpoints: ends, bends: None }, a, b)) {
+        if clear(&wire_path(&Wire { ordinal: 0, endpoints: ends, bends: None, locked: false }, a, b)) {
             return Ok(None);
         }
         let mut detours: Vec<_> = detours
@@ -781,13 +782,13 @@ impl Session {
         let list = Arc::make_mut(&mut candidate.sheet_mut().wires);
         let mut wires = wires.into_iter();
         match wires.next() {
-            Some((endpoints, bends)) => list[index] = Wire { ordinal: original.ordinal, endpoints, bends: Some(bends) },
+            Some((endpoints, bends)) => list[index] = Wire { ordinal: original.ordinal, endpoints, bends: Some(bends), locked: original.locked },
             None => {
                 list.remove(index);
             }
         }
         for (endpoints, bends) in wires {
-            list.push(Wire { ordinal: next, endpoints, bends: Some(bends) });
+            list.push(Wire { ordinal: next, endpoints, bends: Some(bends), locked: original.locked });
             next += 1;
         }
         candidate.prune_junctions();
@@ -945,7 +946,7 @@ mod tests {
         let sheet = project.sheet_mut();
         Arc::make_mut(&mut sheet.junctions).extend([(first, from), (first + 1, to)]);
         let endpoints = [WireEndpoint::Junction(first), WireEndpoint::Junction(first + 1)];
-        Arc::make_mut(&mut sheet.wires).push(Wire { ordinal: first + 2, endpoints, bends: Some(Vec::new()) });
+        Arc::make_mut(&mut sheet.wires).push(Wire { ordinal: first + 2, endpoints, bends: Some(Vec::new()), locked: false });
         sheet.connectivity = Arc::default();
         project.numeric_id_high_water = Some(first + 2);
         session.change(project).unwrap();
