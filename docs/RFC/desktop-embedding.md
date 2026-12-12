@@ -114,6 +114,14 @@ unsaved changes.
 
 ## 4. Host behavior
 
+In SolidCraft, use the panel opened by the proposed `app.embed.open` command
+for PCBcraft beside the mechanical view. The PCBcraft guest opens in PCB Layout
+and offers Schematic in the same pane. Each application retains its project
+and Undo history. A versioned board reference for the mechanical view belongs
+to the geometry exchange in [#70](https://github.com/tangency-labs/pcbcraft/issues/70).
+SolidCraft's host command and panel are tracked in
+[SolidCraft #30799](https://github.com/tangency-labs/solidcraft/issues/30799).
+
 The first host slice should open one explicitly chosen peer in an ordinary
 split pane. An original test guest can qualify transport before SolidCraft
 guest mode is ready. Keep initial guest instances transient: restoring an

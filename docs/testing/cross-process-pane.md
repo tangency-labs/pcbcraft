@@ -64,9 +64,10 @@ CARGO_TARGET_DIR=/path/to/shared-target python3 scripts/embedding-pane.py run-gu
 ```
 
 MockCAD opens the real PCBcraft editor beside its mock mechanical view.
-PCBcraft starts with a fresh in-memory Sensor node project. Its workspace
-picker, ribbon and editor use that session, including Undo. Close the guest
-from MockCAD to discard the session. Reopening starts a fresh example.
+PCBcraft starts in PCB Layout with a fresh in-memory Sensor node project.
+The guest picker offers PCB Layout and Schematic, with one project and Undo
+history across both. Close the guest from MockCAD to discard the session.
+Reopening starts a fresh example.
 
 Use the bundled example for this experiment. Guest close has no save
 negotiation, companion windows are disabled, and the guest runs without

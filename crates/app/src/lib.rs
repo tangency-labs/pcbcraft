@@ -1636,6 +1636,7 @@ impl PcbApp {
                 workspaces: workspace::Workspaces {
                     entries: &entries,
                     native_windows: self.supports_native_windows(),
+                    footer: self.workspace_footer(),
                     search: search.as_deref(),
                     ..WORKSPACES
                 },
@@ -3706,6 +3707,10 @@ impl PcbApp {
             match update {
                 update @ (project_files::Update::Opened | project_files::Update::OpenedExample) => {
                     self.views.bind_opened_project(&self.session);
+                    #[cfg(feature = "experimental-host-pane")]
+                    if self.embedded_example && matches!(update, project_files::Update::OpenedExample) {
+                        self.views.switch_workspace(self.views.active.id(), Workspace::Board, &self.session);
+                    }
                     for view in self.views.all_mut() {
                         view.fit_opened_project();
                     }
