@@ -1,11 +1,27 @@
 //! Board inspection primitives; physical geometry and selection ownership stay with callers.
-use crate::Tokens;
+use crate::{Tokens, canvas_scheme};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, Vec2, vec2};
 
 const CONTEXT_OPACITY: f32 = 0.42;
+/// Reduced opacity for deferred route-preview tail sections that will not be committed on click.
+pub const DEFERRED_PREVIEW_OPACITY: f32 = 0.32;
 
-/// Traditional green used for both solder-mask faces unless a layer has a personal color.
+/// Traditional solder-mask green for the 3D view, which keeps its own fixed palette. The canvases
+/// take solder-mask colours from the canvas scheme.
 pub const SOLDER_MASK_GREEN: Color32 = Color32::from_rgb(20, 103, 55);
+
+/// The least contrast between selected and unselected copper that still reads as a selection.
+const MIN_SELECTION_CHANGE: f64 = 1.25;
+
+/// Selected copper: `color` lightened, or `selection` when lightening cannot be seen, as with
+/// copper that is already pure yellow or near white. The selection colour is used only when it
+/// differs from `color` more than the lightened colour does, so a layer drawn in the selection
+/// colour itself keeps the lightened stroke.
+pub fn selected_copper(color: Color32, selection: Color32) -> Color32 {
+    let change = |candidate| solidcraft_theme::contrast_ratio(candidate, color);
+    let lighter = copper_emphasis(color, Some(true));
+    if change(lighter) < MIN_SELECTION_CHANGE && change(selection) > change(lighter) { selection } else { lighter }
+}
 
 /// Preserve layer hues when lightening selections or dimming copper during a net highlight.
 pub fn copper_emphasis(color: Color32, emphasized: Option<bool>) -> Color32 {
@@ -25,14 +41,22 @@ pub fn context_painter(painter: &Painter, dimmed: bool) -> Painter {
     painter
 }
 
-/// Paint an accepted logical connection behind copper without suggesting routed geometry.
+/// Return a painter for deferred route-preview geometry (tail sections, clearance bands and vias).
+pub fn deferred_preview_painter(painter: &Painter) -> Painter {
+    let mut painter = painter.clone();
+    painter.multiply_opacity(DEFERRED_PREVIEW_OPACITY);
+    painter
+}
+
+/// Paint an accepted logical connection behind copper without suggesting routed geometry, in the
+/// canvas scheme's ratsnest colour drawn see-through.
 pub fn airwire(p: &Painter, from: Pos2, to: Pos2) {
-    p.line_segment([from, to], Stroke::new(1., Tokens::get().board_ink.gamma_multiply(0.55)));
+    p.line_segment([from, to], Stroke::new(1., canvas_scheme::active().ratsnest.gamma_multiply(0.55)));
 }
 
 /// Emphasize an existing unrouted connection belonging to the selected reference's component.
 pub fn selected_airwire(p: &Painter, from: Pos2, to: Pos2) {
-    p.line_segment([from, to], Stroke::new(1.5, Tokens::get().accent));
+    p.line_segment([from, to], Stroke::new(1.5, canvas_scheme::active().selection));
 }
 
 /// Outline visible reference ink for hover or selection without expanding the footprint body bounds.
@@ -60,14 +84,21 @@ pub fn ratsnest_visibility(ui: &mut egui::Ui, visible: &mut bool) -> egui::Respo
 }
 
 /// Paint layer linework at its physical screen width with round ends. Missing width retains
-/// legacy hairlines; selection, previews and handles use the shared accent.
+/// legacy hairlines; selection and handles use the canvas scheme's selection colour, previews its
+/// route preview colour, under any interface theme.
 pub fn drawing(p: &Painter, points: Vec<Pos2>, closed: bool, width: Option<f32>, selected: bool, preview: bool, color: Color32) {
-    let t = Tokens::get();
-    let color = if selected || preview { t.accent } else { color };
+    let s = canvas_scheme::active();
+    let color = if selected {
+        s.selection
+    } else if preview {
+        s.route_preview
+    } else {
+        color
+    };
     if let Some(width) = width {
         for (a, b) in points.iter().zip(points.iter().cycle().skip(1)).take(points.len().saturating_sub(usize::from(!closed))) {
             if selected {
-                track(p, [*a, *b], width.max(1.) + 3., t.accent, false, false);
+                track(p, [*a, *b], width.max(1.) + 3., s.selection, false, false);
             }
             track(p, [*a, *b], width, color, false, preview);
         }
@@ -84,19 +115,27 @@ pub fn drawing(p: &Painter, points: Vec<Pos2>, closed: bool, width: Option<f32>,
     }
 }
 
-/// Draw the shared handles for an editable canvas path.
+/// Draw the shared handles for an editable PCB canvas path, in the canvas scheme's selection
+/// colour.
 pub fn drawing_vertices(p: &Painter, points: impl IntoIterator<Item = Pos2>) {
-    let accent = Tokens::get().accent;
+    vertex_handles(p, points, canvas_scheme::active().selection);
+}
+
+/// Draw the shared handles for an editable canvas path in `color`; canvases outside the PCB
+/// scheme, such as the symbol editor, pass their own.
+pub fn vertex_handles(p: &Painter, points: impl IntoIterator<Item = Pos2>, color: Color32) {
     for point in points {
-        p.rect_filled(Rect::from_center_size(point, vec2(7., 7.)), 0, accent);
+        p.rect_filled(Rect::from_center_size(point, vec2(7., 7.)), 0, color);
     }
 }
 
 /// Paint one copper track segment at its physical width with round ends, never thinner than a
-/// hairline. Selection and previews lighten the supplied layer color without adding an outline.
+/// hairline. Selection and previews lighten the supplied layer color without adding an outline;
+/// a selected track whose copper is already too light to change visibly, such as SolidCraft 95's
+/// yellow, takes the canvas scheme's selection colour instead.
 pub fn track(p: &Painter, ends: [Pos2; 2], width: f32, color: Color32, selected: bool, preview: bool) {
     let width = width.max(1.);
-    let fill = copper_emphasis(color, (selected || preview).then_some(true));
+    let fill = if selected { selected_copper(color, canvas_scheme::active().selection) } else { copper_emphasis(color, preview.then_some(true)) };
     p.line_segment(ends, Stroke::new(width, fill));
     for end in ends {
         p.circle_filled(end, width / 2., fill);
@@ -106,7 +145,7 @@ pub fn track(p: &Painter, ends: [Pos2; 2], width: f32, color: Color32, selected:
 /// Shade the clearance around a round-ended segment or via, leaving nearby copper visible.
 /// The caller supplies the drawn copper width and clearance in logical screen points.
 pub fn routing_clearance(p: &Painter, [a, b]: [Pos2; 2], width: f32, clearance: f32) {
-    let color = Tokens::get().board_ink.gamma_multiply(0.19);
+    let color = canvas_scheme::active().text.gamma_multiply(0.19);
     let radius = width.max(1.0) / 2.0 + clearance;
     let direction = (b - a).normalized();
     if direction == egui::Vec2::ZERO {
@@ -127,9 +166,9 @@ pub fn routing_clearance(p: &Painter, [a, b]: [Pos2; 2], width: f32, clearance: 
 
 /// Paint the projected finished opening without a copper annulus or pad label.
 pub fn non_plated_hole(p: &Painter, center: Pos2, radius: f32, selected: bool) {
-    let t = Tokens::get();
-    let ink = if selected { t.icon_active_2 } else { t.board_ink };
-    p.circle(center, radius, t.board_canvas, egui::Stroke::new(1., ink));
+    let s = canvas_scheme::active();
+    let ink = if selected { s.selection } else { s.text };
+    p.circle(center, radius, s.non_plated_hole, egui::Stroke::new(1., ink));
 }
 
 /// Paint the capsule of a finished non-plated slot.
@@ -138,36 +177,49 @@ pub fn non_plated_slot(p: &Painter, ends: [Pos2; 2], radius: f32, selected: bool
         non_plated_hole(p, ends[0], radius, selected);
         return;
     }
-    let t = Tokens::get();
-    let ink = if selected { t.icon_active_2 } else { t.board_ink };
-    p.add(egui::Shape::convex_polygon(slot_polygon(ends, radius), t.board_canvas, Stroke::new(1., ink)));
+    let s = canvas_scheme::active();
+    let ink = if selected { s.selection } else { s.text };
+    p.add(egui::Shape::convex_polygon(slot_polygon(ends, radius), s.non_plated_hole, Stroke::new(1., ink)));
+}
+
+/// Paint a pad's plated drill or slot on its own, as a board thumbnail does: the outline of
+/// [`non_plated_slot`] (a circle when the ends meet) filled with the scheme's plated hole colour,
+/// as the board canvas fills plated pad openings.
+pub fn plated_slot_opening(p: &Painter, ends: [Pos2; 2], radius: f32) {
+    let s = canvas_scheme::active();
+    let edge = Stroke::new(1., s.text);
+    if ends[0] == ends[1] {
+        p.circle(ends[0], radius, s.plated_hole, edge);
+    } else {
+        p.add(egui::Shape::convex_polygon(slot_polygon(ends, radius), s.plated_hole, edge));
+    }
 }
 
 /// Paint a through via: a round pad of `radius` with its drill hole, never smaller than a dot.
 /// Selection lightens through-hole copper without an accent ring. Net focus takes precedence
 /// over selection, matching pads; the placement preview retains its separate ghost color.
 pub fn via(p: &Painter, center: Pos2, radius: f32, drill_radius: f32, selected: bool, preview: bool, emphasized: Option<bool>) {
-    let t = Tokens::get();
-    let fill = if preview { t.accent.gamma_multiply(0.6) } else { copper_emphasis(t.board_through, emphasized.or_else(|| selected.then_some(true))) };
+    let s = canvas_scheme::active();
+    let fill = if preview { s.route_preview.gamma_multiply(0.6) } else { copper_emphasis(s.via, emphasized.or_else(|| selected.then_some(true))) };
     via_land(p, center, radius, drill_radius, fill);
 }
 
 /// Mark a blocking via's copper while preserving its physical drill opening.
 pub fn collision_via(p: &Painter, center: Pos2, radius: f32, drill_radius: f32) {
-    via_land(p, center, radius, drill_radius, Tokens::get().route_collision);
+    via_land(p, center, radius, drill_radius, canvas_scheme::active().collision);
 }
 
-/// Draw a filled annulus around the actual via drill.
+/// Draw a filled annulus around the actual via drill, which shows the plated-hole colour.
 fn via_land(p: &Painter, center: Pos2, radius: f32, drill_radius: f32, fill: Color32) {
     let radius = radius.max(2.);
     p.circle_filled(center, radius, fill);
-    p.circle_filled(center, drill_radius.clamp(0.5, radius - 0.5), Tokens::get().board_canvas);
+    p.circle_filled(center, drill_radius.clamp(0.5, radius - 0.5), canvas_scheme::active().plated_hole);
 }
 
 /// Draw a measuring ruler: a dashed accent line with end ticks and a label near its middle.
 pub fn measurement(p: &Painter, a: Pos2, b: Pos2, label: &str) {
-    let t = Tokens::get();
-    let stroke = Stroke::new(1.5, t.accent);
+    let t = Tokens::plain();
+    let stroke = Stroke::new(1.5, canvas_scheme::active().selection);
     p.extend(egui::Shape::dashed_line(&[a, b], stroke, 6., 4.));
     let direction = (b - a).normalized();
     let normal = if direction.is_finite() && direction.length_sq() > 0. { vec2(-direction.y, direction.x) } else { vec2(0., 1.) };
@@ -184,38 +236,33 @@ pub fn measurement(p: &Painter, a: Pos2, b: Pos2, label: &str) {
 /// Mark a design rules finding: a small warning triangle in the error color, filled and ringed
 /// when it is the focused finding.
 pub fn drc_marker(p: &Painter, at: Pos2, focused: bool) {
-    let t = Tokens::get();
+    let s = canvas_scheme::active();
     let size = if focused { 9. } else { 6. };
     let points = vec![at + vec2(0., -size), at + vec2(size * 0.9, size * 0.6), at + vec2(-size * 0.9, size * 0.6)];
     if focused {
-        p.circle_stroke(at, size * 1.6, Stroke::new(1.5, t.error));
-        p.add(egui::Shape::convex_polygon(points, t.error, Stroke::new(1., t.board_canvas)));
+        p.circle_stroke(at, size * 1.6, Stroke::new(1.5, s.drc_error));
+        p.add(egui::Shape::convex_polygon(points, s.drc_error, Stroke::new(1., s.background)));
     } else {
-        p.add(egui::Shape::closed_line(points, Stroke::new(1.5, t.error)));
+        p.add(egui::Shape::closed_line(points, Stroke::new(1.5, s.drc_error)));
     }
 }
 
 /// Distinguish the snapped drawing target from authored vertices without changing its position.
 pub fn drawing_target(p: &Painter, point: Pos2) {
-    p.circle_stroke(point, 5., Stroke::new(1., Tokens::get().accent));
+    p.circle_stroke(point, 5., Stroke::new(1., canvas_scheme::active().selection));
 }
 
 /// Indicate the reference for a snapped outline axis using the canvas selection accent.
 pub fn drawing_alignment(p: &Painter, points: [Pos2; 2]) {
     let extension = (points[1] - points[0]).normalized() * 16.;
-    let stroke = Stroke::new(1., Tokens::get().accent.gamma_multiply(0.7));
+    let stroke = Stroke::new(1., canvas_scheme::active().selection.gamma_multiply(0.7));
     p.extend(egui::Shape::dashed_line(&[points[0] - extension, points[1] + extension], stroke, 4., 3.));
     drawing_target(p, points[0]);
 }
 
-/// Return the shared palette's copper colors; `None` denotes an internal layer.
+/// Return the canvas scheme's copper colours; `None` denotes the first internal layer.
 pub fn copper_color(front: Option<bool>) -> Color32 {
-    let t = Tokens::get();
-    match front {
-        Some(true) => t.board_front,
-        Some(false) => t.board_back,
-        None => t.board_inner,
-    }
+    canvas_scheme::active().copper(front)
 }
 
 /// Screen-space hit area for a placement's pad-center markers, with screen-space padding for reliable pointer selection.
@@ -432,7 +479,7 @@ fn pad_label(p: &Painter, pad: &PadDrawing, corners: [Pos2; 4], copper: Color32)
         angle += std::f32::consts::PI;
     }
     let opening = pad.drill_radius.is_some() || pad.plated_slot.is_some();
-    let canvas = Tokens::get().board_canvas;
+    let canvas = canvas_scheme::active().plated_hole;
     let label_ink = copper_label_ink(if opening { canvas } else { copper });
     let galley = crate::canvas_text::layout(p, text, FontId::monospace(size), label_ink, egui::Align::Center);
     if matches!(pad.contour, PadContour::Polygon { .. }) && (galley.rect.width() > width - 2. || galley.rect.height() > height - 2.) {
@@ -451,15 +498,15 @@ pub enum GraphicStyle {
     Courtyard,
 }
 
-/// Shared technical-layer defaults used by both the layer legend and the physical painter.
+/// Shared front technical-layer defaults used by both the layer legend and the physical painter,
+/// from the canvas scheme.
 pub fn graphic_color(style: GraphicStyle) -> Color32 {
-    let t = Tokens::get();
-    let color = match style {
-        GraphicStyle::Fabrication => t.board_ink.gamma_multiply(0.55),
-        GraphicStyle::Silkscreen => t.board_silkscreen,
-        GraphicStyle::Courtyard => t.board_ink.gamma_multiply(0.3),
-    };
-    Color32::from_rgb(color.r(), color.g(), color.b())
+    let s = canvas_scheme::active();
+    match style {
+        GraphicStyle::Fabrication => s.fabrication.front,
+        GraphicStyle::Silkscreen => s.silkscreen.front,
+        GraphicStyle::Courtyard => s.courtyard.front,
+    }
 }
 
 /// A projected, unfilled rectangle with a physical layer role.
@@ -546,7 +593,7 @@ impl<'a> EditorReference<'a> {
     /// A label at the default anchor and the zoom-independent body font size, for previews
     /// that have no board camera.
     pub fn fixed(text: &'a str) -> Self {
-        Self { text, shift: egui::Vec2::ZERO, size: Tokens::get().font_body }
+        Self { text, shift: egui::Vec2::ZERO, size: Tokens::plain().font_body }
     }
 }
 
@@ -561,19 +608,18 @@ pub fn editor_reference_size(px_per_mm: f32) -> f32 {
     const HEIGHT_MM: f32 = 0.5;
     /// The same ceiling as pad labels, so the reference never outgrows the pad annotations.
     const MAX_SIZE: f32 = 28.;
-    let body = Tokens::get().font_body;
+    let body = Tokens::plain().font_body;
     (px_per_mm * HEIGHT_MM).round().clamp(body, MAX_SIZE)
 }
 
 /// Anchor for the editor-only reference on footprints without generated silkscreen lettering.
 fn reference_anchor(bounds: Rect, shift: egui::Vec2) -> Pos2 {
-    bounds.center_top() - vec2(0., Tokens::get().space_2) + shift
+    bounds.center_top() - vec2(0., Tokens::plain().space_2) + shift
 }
 
 /// Hit bounds for the editor-only reference, using the same font and anchor as its painter.
 pub fn footprint_reference_bounds(p: &Painter, bounds: Rect, reference: EditorReference<'_>) -> Rect {
-    let t = Tokens::get();
-    let size = p.layout_no_wrap(reference.text.to_owned(), FontId::proportional(reference.size), t.board_ink).size();
+    let size = p.layout_no_wrap(reference.text.to_owned(), FontId::proportional(reference.size), canvas_scheme::active().text).size();
     Align2::CENTER_BOTTOM.anchor_size(reference_anchor(bounds, reference.shift), size)
 }
 
@@ -655,7 +701,8 @@ pub fn footprint_in_bounds(
     reference_overview: Option<egui::Shape>,
     mut slots: Option<&mut Vec<SlotOpening>>,
 ) {
-    let t = Tokens::get();
+    let t = Tokens::plain();
+    let s = canvas_scheme::active();
     let ink = copper_emphasis(pads.first().and_then(|pad| pad.color).unwrap_or(copper), (selected || highlighted).then_some(true));
     let context = context_painter(p, copper_focused);
     for graphic in graphics.iter().filter(|graphic| !graphic.reference || reference_overview.is_none()) {
@@ -688,21 +735,15 @@ pub fn footprint_in_bounds(
     let (offset, align) = if extent.height() > extent.width() { (vec2(9., 0.), Align2::LEFT_CENTER) } else { (vec2(0., 9.), Align2::CENTER_TOP) };
     for pad in pads {
         let color = copper_emphasis(pad.color.unwrap_or(copper), (!copper_focused && (selected || highlighted)).then_some(true));
-        if let Some(points) = pad.copper {
-            paint_pad_copper(p, pad, color);
-            match slots.as_deref_mut() {
-                Some(slots) if pad.plated_slot.is_some() => {
-                    slots.push(SlotOpening { pad: pad.clone(), corners: points, color, dimmed: copper_focused });
-                }
-                _ => land_opening(p, &context, pad, points, color),
-            }
+        if pad.copper.is_some() {
+            footprint_land(p, &context, pad, color, slots.as_deref_mut(), copper_focused);
         } else {
             if !plated_opening(p, &context, pad) {
                 p.circle_stroke(pad.center, 5., Stroke::new(1.5, color));
                 p.line_segment([pad.center - vec2(2., 0.), pad.center + vec2(2., 0.)], Stroke::new(1., color));
                 p.line_segment([pad.center - vec2(0., 2.), pad.center + vec2(0., 2.)], Stroke::new(1., color));
             }
-            context.text(pad.center + offset, align, &pad.number, FontId::proportional(t.font_small), t.board_ink);
+            context.text(pad.center + offset, align, &pad.number, FontId::proportional(t.font_small), s.text);
         }
     }
     context.text(
@@ -710,8 +751,31 @@ pub fn footprint_in_bounds(
         Align2::CENTER_BOTTOM,
         reference.text,
         FontId::proportional(reference.size),
-        copper_emphasis(t.board_ink, (selected || highlighted).then_some(true)),
+        copper_emphasis(s.text, (selected || highlighted).then_some(true)),
     );
+}
+
+/// Paint footprint pads that carry copper lands in an earlier pass than their footprint, such
+/// as lands on inactive layers that must stay beneath active-layer tracks. Each land and its
+/// label look as [`footprint_in_bounds`] would paint them, including the selection tint when
+/// `emphasized`; pads without copper are skipped because their markers belong to the footprint.
+pub fn footprint_lands(p: &Painter, pads: &[PadDrawing], copper: Color32, emphasized: bool, copper_focused: bool) {
+    let context = context_painter(p, copper_focused);
+    for pad in pads.iter().filter(|pad| pad.copper.is_some()) {
+        let color = copper_emphasis(pad.color.unwrap_or(copper), (!copper_focused && emphasized).then_some(true));
+        footprint_land(p, &context, pad, color, None, copper_focused);
+    }
+}
+
+/// Paint one copper land and its opening and label. With `slots`, a plated slot's opening and
+/// label are deferred to [`slot_opening`]; pads without copper paint nothing.
+fn footprint_land(p: &Painter, context: &Painter, pad: &PadDrawing, color: Color32, slots: Option<&mut Vec<SlotOpening>>, dimmed: bool) {
+    let Some(points) = pad.copper else { return };
+    paint_pad_copper(p, pad, color);
+    match slots {
+        Some(slots) if pad.plated_slot.is_some() => slots.push(SlotOpening { pad: pad.clone(), corners: points, color, dimmed }),
+        _ => land_opening(p, context, pad, points, color),
+    }
 }
 
 /// Use the supplied triangulation for a simple concave pad and the rounded convex path otherwise.
@@ -738,14 +802,14 @@ fn land_opening(p: &Painter, context: &Painter, pad: &PadDrawing, points: [Pos2;
 
 /// Paint a physical plated opening even when its displayed layer omits copper.
 fn plated_opening(p: &Painter, context: &Painter, pad: &PadDrawing) -> bool {
-    let t = Tokens::get();
-    let hole_edge = Stroke::new(0.7, t.board_ink.gamma_multiply(0.5));
+    let s = canvas_scheme::active();
+    let hole_edge = Stroke::new(0.7, s.text.gamma_multiply(0.5));
     if let Some((ends, radius)) = pad.plated_slot.filter(|(ends, _)| ends[0] != ends[1]) {
         let opening = slot_polygon(ends, radius);
-        p.add(egui::Shape::convex_polygon(opening.clone(), t.board_canvas, Stroke::NONE));
+        p.add(egui::Shape::convex_polygon(opening.clone(), s.plated_hole, Stroke::NONE));
         context.add(egui::Shape::closed_line(opening, hole_edge));
     } else if let Some(radius) = pad.plated_slot.map(|(_, radius)| radius).or(pad.drill_radius) {
-        p.circle_filled(pad.center, radius, t.board_canvas);
+        p.circle_filled(pad.center, radius, s.plated_hole);
         context.circle_stroke(pad.center, radius, hole_edge);
     } else {
         return false;
@@ -755,8 +819,8 @@ fn plated_opening(p: &Painter, context: &Painter, pad: &PadDrawing) -> bool {
 
 /// Explain an empty board once in the canvas; normal populated views need no instructional copy.
 pub fn empty(p: &Painter, rect: Rect) {
-    let t = Tokens::get();
-    p.text(rect.center(), Align2::CENTER_CENTER, "No footprints placed", FontId::proportional(t.font_body), t.board_ink);
+    let t = Tokens::plain();
+    p.text(rect.center(), Align2::CENTER_CENTER, "No footprints placed", FontId::proportional(t.font_body), canvas_scheme::active().text);
 }
 
 /// Intent from the shared layer-color form; the host validates and persists appearance separately.
@@ -821,6 +885,13 @@ pub fn layer_visibility(ui: &mut egui::Ui, name: &str, visible: bool) -> egui::R
     visibility(ui, &format!("layer {name}"), visible)
 }
 
+/// The eye toggle for one net's airwires: open when they are drawn, crossed out when hidden.
+/// Its accessible name is "Show ratsnest for NET". Returns a click intent; the caller changes
+/// the view's ratsnest filter through its shared handler.
+pub fn ratsnest_net_visibility(ui: &mut egui::Ui, net: &str, visible: bool) -> egui::Response {
+    visibility(ui, &format!("ratsnest for {net}"), visible)
+}
+
 /// Shared eye toggle for authored field visibility and canvas layers, with explicit accessibility.
 /// `name` identifies the object, such as "layer F.Cu" or "Reference", without an action prefix.
 pub fn visibility(ui: &mut egui::Ui, name: &str, visible: bool) -> egui::Response {
@@ -847,7 +918,7 @@ pub fn visibility(ui: &mut egui::Ui, name: &str, visible: bool) -> egui::Respons
 
 /// Technical layer keys use existing theme roles, with board-edge ink distinct from details.
 pub fn technical_layer_color(edge: bool) -> Color32 {
-    if edge { Tokens::get().text } else { Tokens::get().text_dim }
+    if edge { Tokens::plain().text } else { Tokens::plain().text_dim }
 }
 
 /// Paint a layer-color key without depending on optional font glyph coverage.
@@ -865,18 +936,26 @@ pub fn browser_bottom(area: Rect) -> f32 {
 /// Paint the board's own canvas with the preferred grid style, independently of the schematic
 /// and chrome theme. A hidden grid still leaves snapping to the caller's camera.
 pub fn canvas(p: &Painter, rect: Rect, origin: Pos2, step: f32, opacity: u8, style: crate::grid::Style) {
-    let t = Tokens::get();
-    p.rect_filled(rect, 0, t.board_canvas);
-    let Some(color) = crate::grid::color(t.board_grid, opacity) else {
+    let s = canvas_scheme::active();
+    p.rect_filled(rect, 0, s.background);
+    let Some(color) = crate::grid::color(s.grid, opacity) else {
         return;
     };
     crate::grid::paint_style(p, rect, origin, step, color, style);
 }
 
-/// Keep domain annotation ink legible against either a dark or a bright copper swatch.
+/// Keep domain annotation ink legible against either a dark or a bright copper swatch: white on
+/// dark copper, and on bright copper the scheme's background when that is dark, else near-black.
 fn copper_label_ink(copper: Color32) -> Color32 {
-    let [r, g, b, _] = copper.to_normalized_gamma_f32();
-    if 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.65 { Tokens::get().board_canvas } else { Color32::WHITE }
+    let bright = |color: Color32| {
+        let [r, g, b, _] = color.to_normalized_gamma_f32();
+        0.2126 * r + 0.7152 * g + 0.0722 * b > 0.65
+    };
+    if !bright(copper) {
+        return Color32::WHITE;
+    }
+    let background = canvas_scheme::active().background;
+    if bright(background) { Color32::from_rgb(20, 20, 24) } else { background }
 }
 
 /// Paint repeated upright names wholly within a visible track's copper. Clipping the centerline
@@ -953,7 +1032,7 @@ fn via_net_label_shape(p: &Painter, center: Pos2, diameter: f32, name: &str) -> 
     if name.is_empty() || !diameter.is_finite() || diameter <= 10. || !p.clip_rect().contains(center) {
         return None;
     }
-    let halo = Tokens::get().board_canvas;
+    let halo = canvas_scheme::active().background;
     let ink = copper_label_ink(halo);
     let galley = crate::canvas_text::layout(p, name.to_owned(), FontId::monospace(14.), ink, egui::Align::Center);
     let extent = galley.mesh_bounds.size().length();
@@ -1092,3 +1171,30 @@ fn zone_hatch_segments_with_holes(points: &[Pos2], holes: &[Vec<Pos2>], clip: Re
 
 #[cfg(test)]
 mod zone_hatch_tests;
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    /// Copper that lightening visibly changes keeps its hue; SolidCraft 95's yellow and lime,
+    /// which lightening leaves almost as they are, take the scheme's selection colour.
+    #[test]
+    fn selected_copper_falls_back_to_the_selection_colour_when_lightening_cannot_show() {
+        let white = Color32::WHITE;
+        let red = Color32::from_rgb(200, 52, 52);
+        assert_eq!(selected_copper(red, white), copper_emphasis(red, Some(true)));
+        for copper in [Color32::from_rgb(255, 255, 0), Color32::from_rgb(0, 255, 0)] {
+            assert_eq!(selected_copper(copper, white), white);
+        }
+        let scheme = canvas_scheme::follow_theme(Some("solidcraft-95"), false);
+        assert_eq!(selected_copper(scheme.copper_front, scheme.selection), Color32::WHITE);
+    }
+
+    /// A layer drawn in the scheme's own selection colour, such as Green Phosphor's inner
+    /// copper, keeps the lightened stroke instead of taking a selection colour identical to it.
+    #[test]
+    fn selected_copper_keeps_lightening_when_the_layer_is_the_selection_colour() {
+        let phosphor = Color32::from_rgb(0x4d, 0xff, 0x79);
+        assert_eq!(selected_copper(phosphor, phosphor), copper_emphasis(phosphor, Some(true)));
+    }
+}

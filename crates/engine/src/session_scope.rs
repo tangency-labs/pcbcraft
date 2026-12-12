@@ -1,7 +1,7 @@
 //! Runtime authority for command dispatch. Project snapshots do not carry permission to edit.
 
 use crate::{
-    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_FABRICATION, INSPECT_LAYER_GROUPS,
+    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_ASSEMBLY, EXPORT_FABRICATION, INSPECT_LAYER_GROUPS,
     PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard, clipboard_text, command, erc,
     library::{check, sources},
     net_classes, netlist, nets, no_connect, parameters, part_groups, part_instances, sheet_split, sheets,
@@ -64,7 +64,8 @@ impl Session {
 /// preview keeps its proposal and Apply token only in the session. Running ERC replaces only
 /// the session's runtime report. Sheet split and wire
 /// cleanup previews cache no proposal, and zone fill inspection starts no pour. The symbol
-/// overlap check only measures drawings in the open snapshot.
+/// overlap check only measures drawings in the open snapshot, and sheet inspection only reads
+/// one sheet of it. The fabrication connectivity check only reads the package it is given.
 /// Library checks only report findings. Lifecycle lookup and inspection, and symbol definition reads, only read exact pinned or loaded content.
 /// Relation listing and the reference feature catalog only resolve the open board's relations and native
 /// features; relation previews, Apply and Cancel stay edit-only because they hold or spend a review token.
@@ -87,36 +88,57 @@ pub fn is_read_command(id: &str) -> bool {
             | parameters::RESOLVE
             | annotation::PREVIEW
             | sheet_split::PREVIEW
+            | sheet_split::PREVIEW_MERGE
             | crate::wire::cleanup::PREVIEW
             | netlist::EXPORT_NETLIST
             | netlist::COMPARE_NETLIST
             | netlist::EXPORT_BOARD_NETLIST
             | PREVIEW_UPDATE
             | CANCEL_UPDATE
+            | board::back_annotation::PREVIEW_REFERENCE_RENAME
             | PREVIEW_BOARD_SETUP
             | CANCEL_BOARD_SETUP_PREVIEW
             | INSPECT_LAYER_GROUPS
             | PREVIEW_ASSEMBLY_PROFILE
             | board::class_rules::ROUTE_RULES
+            | board::circular_guide::INSPECT_GUIDES
+            | board::replication::MATCH_BLOCK_TARGETS
             | board::region::INSPECT_REGION
+            | board::via_nets::INSPECT_VIA_CONTACTS
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
+            | board::placement_report::PLACEMENT_REPORT
             | board::route_length::MEASURE_ROUTES
+            | board::route_length::MEASURE_SIGNAL_PATH
             | board::route::PLAN_ROUTE
+            | board::route_quality::ROUTE_QUALITY
             | board::fill::INSPECT_FILL
             | CHECK_DESIGN
+            | board::reference_check::CHECK
+            | board::plane_zone::PREVIEW_PLANE_ZONE
             | CHECK_ASSEMBLY
             | EXPORT_FABRICATION
+            | EXPORT_ASSEMBLY
+            | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
+            | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
+            | crate::INSPECT_VARIANTS
+            | crate::BOM
+            | crate::EXPORT_BOM
             | net_classes::INSPECT
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
+            | nets::FIND_CLASS_CANDIDATES
             | nets::intent::INSPECT
             | nets::SHEET_OVERVIEW
             | crate::net_labels::bus::INSPECT
+            | crate::buses::INSPECT
+            | crate::schematic::sheet_inspect::INSPECT_SHEET
             | nets::INSPECT_APPEARANCE
             | part_groups::INSPECT
             | part_groups::INSPECT_GROUPS
+            | board::matching_groups::INSPECT
+            | board::matching_groups::report::REPORT
             | part_instances::INSPECT_FIELDS
             | sources::LIST
             | sources::SEARCH
@@ -124,13 +146,17 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::PREVIEW_ADOPTION
             | sources::WHERE_USED
             | sources::RESOLVE_PART
+            | sources::REVIEW_PACKAGE_MAP
             | sources::READ_SYMBOL
             | sources::PARSE_QUANTITY
+            | sources::COMPARE_PARTS
             | sources::PREVIEW_PIN_REMAP
             | sources::PREVIEW_PIN_TABLE
+            | sources::CHECK_LAND_PATTERN_DEVIATION
             | sources::PREVIEW_FOOTPRINT_REVISION
             | sources::PREPARE_PART_PUBLICATION
             | sources::PREPARE_PUBLICATION
+            | sources::PREPARE_MODEL_IMPORT
             | check::CHECK
             | sources::lifecycle::LOOKUP
             | sources::lifecycle::INSPECT

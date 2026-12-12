@@ -9,6 +9,7 @@ pub mod pin_table;
 pub mod publishing;
 #[cfg(test)]
 mod publishing_tests;
+pub mod rectangle_resize;
 pub mod remap;
 #[cfg(test)]
 mod symbol_source_tests;
@@ -44,6 +45,8 @@ const USER_ARTWORK_ITEM_FORMAT: &str = "pcbcraft-library-item/10";
 const WINDOWED_PASTE_ITEM_FORMAT: &str = "pcbcraft-library-item/11";
 /// A version-9 symbol draft, which may carry the symbol's own `source` provenance record.
 const SOURCED_SYMBOL_FORMAT: &str = "pcbcraft-library-item/12";
+/// Library item format 11 plus courtyard height bands or a courtyard requirement.
+const COURTYARD_HEIGHT_ITEM_FORMAT: &str = "pcbcraft-library-item/13";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -217,6 +220,8 @@ impl Primitive {
                         mirror_y: false,
                     })?,
                     purpose: artwork.purpose,
+                    height_min_nm: artwork.height_min_nm,
+                    height_max_nm: artwork.height_max_nm,
                 },
             },
             Self::Pin { number, name, electrical_type, alternates, at: p, appearance } => Self::Pin {
@@ -290,6 +295,9 @@ pub struct Item {
     /// For a symbol it is the definition's own `source` record, kept across edits and forks and
     /// written back only by the version-9 symbol format.
     pub original_source: Option<footprint::Source>,
+    /// A footprint flag the library check uses to report pads drawn without a courtyard.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "footprint::present_true")]
+    pub courtyard_required: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_layers: Vec<crate::board::user_artwork::Layer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -318,10 +326,14 @@ pub struct Item {
     pub imported_body_models: Vec<crate::board::footprint_assets::BodyModel>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reference_images: Vec<crate::board::footprint_assets::ReferenceImage>,
-
     allocation: Allocation,
     #[serde(deserialize_with = "unique_objects")]
     pub objects: BTreeMap<u64, Primitive>,
+    /// Set when an edit moved this symbol draft to format 8 from a format without shared
+    /// contacts. Later edits in this session keep refusing coincident pins; Undo restores the
+    /// earlier value with the earlier draft. Not saved: a reopened draft follows format 8.
+    #[serde(skip)]
+    refuses_shared_contacts: bool,
 }
 
 /// Persist allocation watermarks outside undo so save/reopen cannot reuse deleted object IDs
@@ -443,6 +455,15 @@ pub enum Action {
     ReplaceMany {
         primitives: BTreeMap<u64, Primitive>,
     },
+    /// Resize one rectangle to `min`/`max` and move the symbol pins attached to each side that
+    /// moves, as one step; `shape_only` resizes the rectangle alone (see [`rectangle_resize::plan`]).
+    ResizeRectangle {
+        object: u64,
+        min: Point,
+        max: Point,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shape_only: bool,
+    },
     /// Change, add and remove symbol pins in any unit as one transaction, keeping terminal numbers.
     EditPins {
         changes: Vec<pin_edit::PinChange>,
@@ -489,6 +510,9 @@ pub enum Action {
         symbol_settings: Option<SymbolSettings>,
         #[serde(default)]
         footprint_reference: Option<FootprintReferenceSettings>,
+        /// Footprints only: set or clear the flag that makes the library check require a courtyard.
+        #[serde(default)]
+        courtyard_required: Option<bool>,
         /// Omission preserves the assembly label settings; an explicit null resets them to the defaults.
         /// Boxed so this rare edit does not enlarge every action.
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_assembly_label")]
@@ -541,6 +565,10 @@ pub enum Action {
         stroke_nm: i64,
         #[serde(default = "courtyard::default_replace_existing")]
         replace_existing: bool,
+        /// When replaced outlines carry different height bands, give the new outline none
+        /// instead of refusing; a single shared band is always kept.
+        #[serde(default)]
+        discard_height_bands: bool,
     },
     Undo,
     Redo,
@@ -605,6 +633,7 @@ impl Item {
             reference_offset: None,
             assembly_label: None,
             original_source: None,
+            courtyard_required: false,
             user_layers: Vec::new(),
             layer_artwork: Vec::new(),
             fields: Vec::new(),
@@ -620,6 +649,7 @@ impl Item {
             reference_images: Vec::new(),
             allocation: Allocation { object: 3, revision: 1 },
             objects: BTreeMap::new(),
+            refuses_shared_contacts: false,
         };
         let point = |x_nm, y_nm| Point { x_nm, y_nm };
         if kind == Kind::Symbol {
@@ -679,6 +709,8 @@ impl Item {
                         width_nm: 1_600_000,
                         height_nm: 800_000,
                         rotation: 0,
+                        height_min_nm: None,
+                        height_max_nm: None,
                     },
                 },
             );
@@ -807,6 +839,7 @@ impl Item {
         item.license = definition.license.clone();
         item.reference_font = definition.reference.clone();
         item.reference_offset = definition.reference_offset;
+        item.courtyard_required = definition.courtyard_required;
         item.assembly_label = definition.assembly_label;
         item.original_source = Some(definition.source.clone());
         item.user_layers.clone_from(&definition.user_layers);
@@ -847,10 +880,30 @@ impl Item {
         }
     }
 
+    /// Whether the draft contains at least one courtyard outline or courtyard artwork primitive.
+    pub(crate) fn has_courtyard(&self) -> bool {
+        self.objects.values().any(courtyard::is_courtyard_primitive)
+    }
+
+    /// Whether the draft records a courtyard height band or requires a courtyard; only
+    /// [`COURTYARD_HEIGHT_ITEM_FORMAT`] carries these fields.
+    fn has_courtyard_height_content(&self) -> bool {
+        self.courtyard_required
+            || self.objects.values().any(|object| match object {
+                Primitive::Artwork { artwork } => artwork.has_height(),
+                Primitive::Outline { graphic } => graphic.has_height(),
+                _ => false,
+            })
+    }
+
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     /// Choose the authoring format that can retain the complete definition, including analytic lands and pad groups.
-    /// Separate paste openings select format 11, which keeps every format 10 feature.
+    /// Courtyard height content selects format 13 (keeping every format 11 feature); separate paste openings select
+    /// format 11 (keeping every format 10 feature), so drafts without either keep their existing format and bytes.
     fn footprint_format(&self) -> &'static str {
+        if self.has_courtyard_height_content() {
+            return COURTYARD_HEIGHT_ITEM_FORMAT;
+        }
         if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.has_paste_openings())) {
             return WINDOWED_PASTE_ITEM_FORMAT;
         }
@@ -1014,7 +1067,7 @@ impl Item {
                 }
             }
             // Upgrade any legacy opposite-face land into a per-layer pad stack before writing
-            // format 21; an invalid pad carrying both representations stays untouched for validation.
+            // format 22; an invalid pad carrying both representations stays untouched for validation.
             for pad in &mut pads {
                 pad.adopt_legacy_stack();
             }
@@ -1050,6 +1103,7 @@ impl Item {
                 reference_offset: self.reference_offset,
                 orientation: None,
                 assembly_label: self.assembly_label,
+                courtyard_required: self.courtyard_required,
             };
             if draft {
                 definition.validate_draft()?;
@@ -1072,6 +1126,16 @@ impl Item {
             Kind::Footprint => MAX_FOOTPRINT_OBJECTS,
         }
     }
+
+    /// The object limit of the widest format an edit can move this draft to: the exact-symbol
+    /// limit for a symbol draft that [`Self::promote_symbol_format`] can widen, otherwise
+    /// [`Self::max_objects`]. Batch preflights use it so final validation picks the format.
+    pub(super) fn reachable_max_objects(&self) -> usize {
+        match (self.kind, self.format.as_str()) {
+            (Kind::Symbol, FORMAT | MULTI_UNIT_FORMAT | PIN_FUNCTION_FORMAT) => MAX_EXACT_SYMBOL_OBJECTS,
+            _ => self.max_objects(),
+        }
+    }
     /// Bound the editor envelope as well as the derived native geometry and electrical metadata.
     pub fn validate(&self) -> Result<(), String> {
         let all_objects: Vec<_> = self.objects.iter().chain(self.other_units.values().flat_map(|objects| objects.iter())).collect();
@@ -1089,14 +1153,20 @@ impl Item {
                 | WIDE_SYMBOL_FORMAT
                 | PADSTACK_ITEM_FORMAT
                 | USER_ARTWORK_ITEM_FORMAT
-                | SOURCED_SYMBOL_FORMAT
                 | WINDOWED_PASTE_ITEM_FORMAT
+                | SOURCED_SYMBOL_FORMAT
+                | COURTYARD_HEIGHT_ITEM_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
             || (self.kind == Kind::Symbol && self.original_source.is_some() && self.format != SOURCED_SYMBOL_FORMAT)
             || (self.kind == Kind::Symbol
                 && matches!(
                     self.format.as_str(),
-                    NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT | USER_ARTWORK_ITEM_FORMAT | WINDOWED_PASTE_ITEM_FORMAT
+                    NPTH_FORMAT
+                        | SLOT_FORMAT
+                        | PADSTACK_ITEM_FORMAT
+                        | USER_ARTWORK_ITEM_FORMAT
+                        | WINDOWED_PASTE_ITEM_FORMAT
+                        | COURTYARD_HEIGHT_ITEM_FORMAT
                 ))
             || (self.kind != Kind::Footprint
                 && (!self.user_layers.is_empty()
@@ -1139,7 +1209,7 @@ impl Item {
             || self.reference_prefix.len() > 4
             || self.default_value.len() > 256
             || self.unit.len() > 64
-            || (self.kind == Kind::Symbol && self.reference_offset.is_some())
+            || (self.kind == Kind::Symbol && (self.reference_offset.is_some() || self.courtyard_required))
             || serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?.len() >= MAX_BYTES
         {
             return Err("Invalid or oversized native library item.".into());
@@ -1148,12 +1218,69 @@ impl Item {
         Ok(())
     }
 
+    /// Move a symbol draft that its current format refused to the smallest wider format that
+    /// accepts it, such as format 6 for a pin off the 1.27 mm grid or beyond 12.7 mm and format 8
+    /// for geometry beyond 100 mm. `error` is the current format's refusal.
+    ///
+    /// Promotion widens reach and the object limit, never adds shared contacts: a draft moved to
+    /// format 8 (which includes format 7's shared contacts) from format 5 or 6 is marked to keep
+    /// refusing coincident pins (see [`Self::check_promoted_contacts`]). A format-7 draft moves
+    /// to format 8 with its shared contacts. Footprints, drafts already in format 8 or 9 and
+    /// drafts no wider format accepts keep their format and return the refusal of the widest
+    /// format tried, such as the 500 mm limit.
+    fn promote_symbol_format(&mut self, error: String) -> Result<(), String> {
+        let wider: &[&str] = match (self.kind, self.format.as_str()) {
+            (Kind::Symbol, FORMAT | MULTI_UNIT_FORMAT | PIN_FUNCTION_FORMAT) => &[EXACT_SYMBOL_FORMAT, WIDE_SYMBOL_FORMAT],
+            (Kind::Symbol, EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT) => &[WIDE_SYMBOL_FORMAT],
+            _ => return Err(error),
+        };
+        let shared_contacts = self.format == SHARED_CONTACT_FORMAT;
+        let original = self.format.clone();
+        let mut refusal = error;
+        for format in wider {
+            self.format = (*format).into();
+            match self.validate() {
+                Ok(()) => {
+                    self.refuses_shared_contacts |= !shared_contacts && *format == WIDE_SYMBOL_FORMAT;
+                    return Ok(());
+                }
+                Err(next) => refusal = next,
+            }
+        }
+        self.format = original;
+        Err(refusal)
+    }
+
+    /// Refuse coincident pins in a draft that promotion moved to format 8 from a format without
+    /// shared contacts; other drafts follow their format's validation.
+    fn check_promoted_contacts(&self) -> Result<(), String> {
+        match self.refuses_shared_contacts.then(|| self.shared_pin_position()).flatten() {
+            Some(number) => Err(format!("pin {number} shares a position with another pin")),
+            None => Ok(()),
+        }
+    }
+
+    /// The number of the first pin that shares its position with another pin in the same unit.
+    fn shared_pin_position(&self) -> Option<String> {
+        std::iter::once(&self.objects).chain(self.other_units.values()).find_map(|objects| {
+            let mut positions = std::collections::BTreeSet::new();
+            objects.values().find_map(|object| match object {
+                Primitive::Pin { number, at, .. } if !positions.insert((at.x_nm, at.y_nm)) => Some(number.clone()),
+                _ => None,
+            })
+        })
+    }
+
     /// Decode a bounded editor document before opening it; no project or source file is changed.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_BYTES {
             return Err("Library item exceeds the 1 MiB limit.".into());
         }
+        let scope = footprint::HeightKeyScope::enter();
         let mut item: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if scope.saw_null() && (item.kind != Kind::Footprint || item.format != COURTYARD_HEIGHT_ITEM_FORMAT) {
+            return Err("Invalid or oversized native library item.".into());
+        }
         if item.unit_order.is_empty() && !item.other_units.is_empty() {
             item.unit_order = std::iter::once(item.unit.clone()).chain(item.other_units.keys().cloned()).collect();
             item.unit_order.sort();
@@ -1389,6 +1516,10 @@ impl Session {
                         }
                         next.objects.extend(primitives);
                     }
+                    Action::ResizeRectangle { object, min, max, shape_only } => {
+                        let changes = rectangle_resize::plan(&next, object, min, max, shape_only)?;
+                        next.objects.extend(changes);
+                    }
                     Action::EditPins { changes } => pin_edit::apply(&mut next, changes, &mut cursor)?,
                     Action::RemapPins { pins } => remap::apply(&mut next, &pins)?,
                     Action::Delete { objects } => {
@@ -1424,7 +1555,7 @@ impl Session {
                             ball_grid_spec = Some((rows, columns));
                         } else {
                             let originals = operations::selected(&next, &objects)?;
-                            let limit = next.max_objects();
+                            let limit = next.reachable_max_objects();
                             let count = usize::from(columns) * usize::from(rows);
                             if columns == 0
                                 || rows == 0
@@ -1456,6 +1587,7 @@ impl Session {
                         default_value,
                         symbol_settings,
                         footprint_reference,
+                        courtyard_required,
                         assembly_label,
                     } => {
                         next.name = name;
@@ -1490,6 +1622,12 @@ impl Session {
                                 next.reference_font = None;
                                 next.reference_offset = None;
                             }
+                        }
+                        if let Some(required) = courtyard_required {
+                            if next.kind != Kind::Footprint {
+                                return Err("A courtyard requirement needs a footprint document.".into());
+                            }
+                            next.courtyard_required = required;
                         }
                         if let Some(label) = assembly_label.map(|label| *label) {
                             if next.kind != Kind::Footprint && label.is_some() {
@@ -1557,12 +1695,13 @@ impl Session {
                         }
                         next.mechanical_slots = mechanical_slots;
                     }
-                    Action::GenerateCourtyard { clearance_nm, source, stroke_nm, replace_existing } => {
+                    Action::GenerateCourtyard { clearance_nm, source, stroke_nm, replace_existing, discard_height_bands } => {
                         if next.kind != Kind::Footprint {
                             return Err("Courtyard generation is only available for footprint definitions.".into());
                         }
-                        let primitive = courtyard::generate(&next, clearance_nm, source, stroke_nm)?;
+                        let mut primitive = courtyard::generate(&next, clearance_nm, source, stroke_nm)?;
                         if replace_existing {
+                            courtyard::apply_replaced_height_bounds(&next, &mut primitive, discard_height_bands)?;
                             next.objects.retain(|_, existing| !courtyard::is_courtyard_primitive(existing));
                         }
                         next.objects.insert(cursor, primitive);
@@ -1616,7 +1755,8 @@ impl Session {
                 }
                 next.revision = self.next_content_revision;
                 next.allocation = Allocation { object: cursor - 1, revision: self.next_content_revision };
-                next.validate()?;
+                next.validate().or_else(|error| next.promote_symbol_format(error))?;
+                next.check_promoted_contacts()?;
                 // Every action that adds courtyard artwork, changes a primitive into courtyard
                 // artwork, or changes a courtyard's stroke must satisfy the minimum courtyard
                 // stroke; geometry-only edits preserve a stroke that was valid when saved. Any
@@ -1726,6 +1866,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::Insert { .. } => "insert",
         Action::Replace { .. } => "replace",
         Action::ReplaceMany { .. } => "replace_many",
+        Action::ResizeRectangle { .. } => "resize_rectangle",
         Action::EditPins { .. } => "edit_pins",
         Action::RemapPins { .. } => "remap_pins",
         Action::Delete { .. } => "delete",
@@ -1979,6 +2120,40 @@ mod tests {
         assert!(draft.native().is_err());
     }
 
+    /// Combining a pad stack with courtyard metadata uses library-item/13 and footprint/22,
+    /// while clearing the courtyard metadata restores library-item/9 and keeps footprint/22.
+    #[test]
+    fn pad_stack_with_courtyard_height_uses_current_formats_and_reverts_when_cleared() {
+        use crate::board::padstack::{LayerFeature, PadStack};
+
+        let definition = footprint::basic_components("header-1x02-254").unwrap();
+        let mut draft = Item::from_footprint(&definition).unwrap();
+        let Primitive::Pad { pad } = draft.objects.get_mut(&2).unwrap() else { panic!("expected pad") };
+        pad.pad_stack = Some(Box::new(PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() }));
+        draft.refresh_footprint_format();
+        assert_eq!(draft.format, PADSTACK_ITEM_FORMAT);
+        assert_eq!(draft.export_native().unwrap()["format"], footprint::CURRENT_FORMAT);
+
+        draft.courtyard_required = true;
+        draft.assembly_label = Some(footprint::AssemblyLabel { rotation: Some(90), ..Default::default() });
+        draft.refresh_footprint_format();
+        assert_eq!(draft.format, COURTYARD_HEIGHT_ITEM_FORMAT);
+        let exported = draft.export_native().unwrap();
+        assert_eq!(exported["format"], footprint::CURRENT_FORMAT);
+        assert_eq!(exported["courtyard_required"], true);
+        assert_eq!(exported["assembly_label"], serde_json::json!({"rotation": 90}));
+        assert_eq!(exported["pads"][1]["pad_stack"]["mounting_mask"]["kind"], "omitted");
+        let parsed = footprint::read_saved(&serde_json::to_vec(&exported).unwrap()).unwrap();
+        assert!(parsed.has_padstacks() && parsed.has_height_content() && parsed.assembly_label.is_some());
+        let reopened = Item::edit_footprint(&parsed).unwrap();
+        assert_eq!(reopened.format, COURTYARD_HEIGHT_ITEM_FORMAT);
+
+        draft.courtyard_required = false;
+        draft.refresh_footprint_format();
+        assert_eq!(draft.format, PADSTACK_ITEM_FORMAT);
+        assert_eq!(draft.export_native().unwrap()["format"], footprint::CURRENT_FORMAT);
+    }
+
     /// Opening the wrong PCBcraft file names what it is and the next step instead of the parser's
     /// missing-field text (#615); unrelated or damaged input keeps the parser detail.
     #[test]
@@ -2066,7 +2241,7 @@ mod tests {
                         name,
                         electrical_type,
                         alternates: Vec::new(),
-                        at: Point { x_nm: 1, y_nm: 0 },
+                        at: Point { x_nm: 500_000_001, y_nm: 0 },
                         appearance: None
                     }
                 }
@@ -2074,6 +2249,87 @@ mod tests {
             .is_err()
         );
         assert!(!s.dirty());
+    }
+    /// Replace pin 1 (object 1) of a new symbol draft with a copy at `at`.
+    fn move_pin(s: &mut Session, at: Point) -> Result<u64, String> {
+        let Primitive::Pin { number, name, electrical_type, alternates, appearance, .. } = s.snapshot().objects[&1].clone() else {
+            panic!("pin expected")
+        };
+        s.execute(
+            s.revision(),
+            Action::Replace { object: 1, primitive: Primitive::Pin { number, name, electrical_type, alternates, at, appearance } },
+        )
+    }
+    /// An edit beyond the format-5 pin grid or reach moves a draft to the smallest format that
+    /// holds it in the same Undo step; symbols that still fit keep their format and bytes.
+    #[test]
+    fn symbol_drafts_move_to_the_smallest_format_that_holds_their_pins() {
+        let mut s = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        let original = s.snapshot().export_native().unwrap().to_string();
+        // Inside 12.7 mm on the grid: no promotion, and undo restores the exact bytes.
+        move_pin(&mut s, Point { x_nm: -5_080_000, y_nm: 12_700_000 }).unwrap();
+        assert_eq!(s.snapshot().format(), FORMAT);
+        assert_eq!(s.snapshot().native().unwrap()["format"], library::SYMBOL_FORMAT_V5);
+        s.execute(s.revision(), Action::Undo).unwrap();
+        assert_eq!(s.snapshot().export_native().unwrap().to_string(), original);
+        // Pin 8 of a seven-pin column at 2.54 mm pitch: format 6 is enough.
+        let pin_8 = Point { x_nm: -5_080_000, y_nm: 15_240_000 };
+        move_pin(&mut s, pin_8).unwrap();
+        assert_eq!(s.snapshot().format(), EXACT_SYMBOL_FORMAT);
+        let exported = library::parse_symbol(&s.snapshot().export_native().unwrap().to_string()).unwrap();
+        assert_eq!(exported.format(), library::SYMBOL_FORMAT_V6);
+        assert_eq!(exported.pins()[0].offset, pin_8);
+        let reopened = Item::decode(&s.snapshot().encode().unwrap()).unwrap();
+        assert_eq!(reopened.encode().unwrap(), s.snapshot().encode().unwrap());
+        // Off the grid within 12.7 mm also needs format 6.
+        s.execute(s.revision(), Action::Undo).unwrap();
+        assert_eq!(s.snapshot().format(), FORMAT);
+        assert_eq!(s.snapshot().export_native().unwrap().to_string(), original);
+        move_pin(&mut s, Point { x_nm: -5_080_001, y_nm: 0 }).unwrap();
+        assert_eq!(s.snapshot().format(), EXACT_SYMBOL_FORMAT);
+        // Beyond 100 mm needs format 8; beyond 500 mm stays refused with the wide limit.
+        move_pin(&mut s, Point { x_nm: -5_080_000, y_nm: 150_000_000 }).unwrap();
+        assert_eq!(s.snapshot().format(), WIDE_SYMBOL_FORMAT);
+        assert_eq!(s.snapshot().native().unwrap()["format"], library::SYMBOL_FORMAT_V8);
+        let revision = s.revision();
+        assert!(move_pin(&mut s, Point { x_nm: -5_080_000, y_nm: 600_000_000 }).unwrap_err().contains("500 mm"));
+        assert_eq!((s.revision(), s.snapshot().format()), (revision, WIDE_SYMBOL_FORMAT));
+        for _ in 0..2 {
+            s.execute(s.revision(), Action::Undo).unwrap();
+        }
+        assert_eq!(s.snapshot().format(), FORMAT);
+        // Promotion never turns coincident pins into a shared contact.
+        assert!(move_pin(&mut s, Point { x_nm: 5_080_000, y_nm: 0 }).unwrap_err().contains("shares a position"));
+        let mut far = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        let rectangle = Primitive::Rectangle { min: Point { x_nm: 0, y_nm: 0 }, max: Point { x_nm: 1_000_000, y_nm: 150_000_000 } };
+        far.execute(0, Action::Replace { object: 2, primitive: rectangle }).unwrap();
+        assert_eq!(far.snapshot().format(), WIDE_SYMBOL_FORMAT);
+        far.execute(far.revision(), Action::Undo).unwrap();
+        assert_eq!(far.snapshot().format(), FORMAT);
+    }
+    /// A draft promoted to format 8 keeps refusing coincident pins in later edits, while a
+    /// format-7 draft moves to format 8 with its shared contacts and may add more.
+    #[test]
+    fn promoted_drafts_keep_refusing_shared_contacts() {
+        let far = Primitive::Rectangle { min: Point { x_nm: 0, y_nm: 0 }, max: Point { x_nm: 1_000_000, y_nm: 150_000_000 } };
+        let onto_pin_2 = Point { x_nm: 5_080_000, y_nm: 0 };
+        let mut s = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        s.execute(0, Action::Replace { object: 2, primitive: far.clone() }).unwrap();
+        assert_eq!(s.snapshot().format(), WIDE_SYMBOL_FORMAT);
+        move_pin(&mut s, Point { x_nm: -7_620_000, y_nm: 0 }).unwrap();
+        let revision = s.revision();
+        assert!(move_pin(&mut s, onto_pin_2).unwrap_err().contains("shares a position"));
+        assert_eq!(s.revision(), revision);
+
+        let mut item = Item::new(Kind::Symbol).unwrap();
+        item.format = SHARED_CONTACT_FORMAT.into();
+        let mut s = Session::new(item, false).unwrap();
+        move_pin(&mut s, onto_pin_2).unwrap();
+        s.execute(s.revision(), Action::Replace { object: 2, primitive: far }).unwrap();
+        assert_eq!(s.snapshot().format(), WIDE_SYMBOL_FORMAT);
+        assert_eq!(s.snapshot().shared_pin_position().as_deref(), Some("2"));
+        move_pin(&mut s, Point { x_nm: -7_620_000, y_nm: 0 }).unwrap();
+        move_pin(&mut s, onto_pin_2).unwrap();
     }
     /// Standalone exports use existing schemas and cannot bypass an unrecorded source license.
     #[test]

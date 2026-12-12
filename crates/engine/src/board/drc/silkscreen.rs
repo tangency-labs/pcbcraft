@@ -2,9 +2,12 @@
 
 use super::{BoardView, Contour, Findings, Kind, Point, Violation};
 use crate::board::{
+    arc::geometry::ArcGeometry,
     clearance::index::Tree,
     definition::GraphicPurpose,
+    drawing::DrawingArc,
     fabrication::{DEFAULT_SILK_NM, OUTLINE_NM, aperture_copper_faces},
+    geometry::ArcEdge,
     setup::{Layer, LayerPurpose, Side},
     view::FootprintView,
 };
@@ -37,8 +40,8 @@ fn face(side: Side) -> usize {
     usize::from(side == Side::Back)
 }
 
-/// Append round-ended strokes and the optional filled interior, as plotted by fabrication.
-fn artwork(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bool, width: Option<i64>) {
+/// Append round-ended strokes (including circular-arc edges) and the optional filled interior.
+fn artwork_with_arcs(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bool, width: Option<i64>, arcs: &[DrawingArc]) {
     if filled && points.len() >= 3 {
         shapes.push(Contour::polygon(points.into(), 0));
     }
@@ -46,9 +49,28 @@ fn artwork(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bo
     if let [point] = points {
         shapes.push(Contour::capsule(*point, *point, radius));
     }
-    let edges = points.iter().zip(points.iter().cycle().skip(1));
     let count = if closed { points.len() } else { points.len().saturating_sub(1) };
-    shapes.extend(edges.take(count).filter(|(a, b)| a != b).map(|(&a, &b)| Contour::capsule(a, b, radius)));
+    for index in 0..count {
+        let a = points[index];
+        let b = points[(index + 1) % points.len()];
+        if a == b {
+            continue;
+        }
+        if let Some(arc) = arcs.iter().find(|arc| arc.edge == index) {
+            if let Ok(geometry) =
+                ArcGeometry::from_edge_with_radius(ArcEdge { center: arc.center, start: a, end: b, direction: arc.direction }, radius)
+            {
+                shapes.push(Contour::from_arc(geometry));
+            }
+        } else {
+            shapes.push(Contour::capsule(a, b, radius));
+        }
+    }
+}
+
+/// Append round-ended strokes and the optional filled interior, as plotted by fabrication.
+fn artwork(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bool, width: Option<i64>) {
+    artwork_with_arcs(shapes, points, closed, filled, width, &[]);
 }
 
 impl Capture {
@@ -133,7 +155,7 @@ impl Capture {
                 }
             } else {
                 let stroke = if drawing.filled { drawing.stroke_nm } else { drawing.stroke_nm.or(Some(OUTLINE_NM)) };
-                artwork(&mut shapes, &drawing.points, drawing.closed, drawing.filled, stroke);
+                artwork_with_arcs(&mut shapes, &drawing.points, drawing.closed, drawing.filled, stroke, &drawing.arcs);
             }
             if shapes.is_empty() {
                 continue;
@@ -240,8 +262,52 @@ impl Check {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ADD_DRAWING, Session, kicad_import};
+    use crate::{
+        ADD_DRAWING, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, Session,
+        board::{
+            assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
+            definition::read_saved,
+        },
+        kicad_import,
+    };
     use serde_json::json;
+
+    /// The footprint catalog offers each Basic components footprint at the newest revision the
+    /// bundled library holds, and that revision, placed alone, has no silkscreen findings
+    /// under the default rules (#904).
+    #[test]
+    fn bundled_footprints_clear_their_own_mask_openings() {
+        let (_, documents) = crate::library::bundled_documents().find(|(id, _)| *id == "basic-components").unwrap();
+        let mut newest = std::collections::BTreeMap::new();
+        for (_, text) in documents.iter().filter(|(path, _)| path.starts_with("footprints/")) {
+            let item = read_saved(text.as_bytes()).unwrap();
+            let revision = newest.entry(item.id.clone()).or_insert(item.revision);
+            *revision = (*revision).max(item.revision);
+        }
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        let catalog = s.project().unwrap().footprint_catalog();
+        assert_eq!(catalog.iter().map(|item| (item.id.clone(), item.revision)).collect::<std::collections::BTreeMap<_, _>>(), newest);
+        let mut found = Vec::new();
+        for footprint in catalog {
+            let mut s = Session::default();
+            s.apply("project.new", &json!({"create_board":true})).unwrap();
+            s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+            s.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+            let component = format!("component-{}", s.project().unwrap().symbols[0].component);
+            let unconnected: Vec<_> = footprint.pads.iter().map(|pad| &pad.number).filter(|number| !["1", "2"].contains(&number.as_str())).collect();
+            let label = format!("{} r{}", footprint.id, footprint.revision);
+            let assignment = json!({"component":component,"library":footprint.library,"definition":footprint.id,"definition_revision":footprint.revision,
+                "mapping":{"1":"1","2":"2"},"unconnected_pads":unconnected,"expected_revision":s.revision()});
+            s.apply(ASSIGN_FOOTPRINT, &assignment).unwrap_or_else(|error| panic!("{label}: {error}"));
+            s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+            let report = s.check_design(&json!({})).unwrap();
+            for violation in report["violations"].as_array().unwrap().iter().filter(|v| v["kind"].as_str().unwrap().starts_with("silkscreen")) {
+                found.push(format!("{label}: {} {}", violation["message"], violation["items"]));
+            }
+        }
+        assert!(found.is_empty(), "{found:#?}");
+    }
 
     /// Compare the expanded circular opening by actual distance, respect omitted and opposite
     /// mask faces, and compare default plots and DRC with and without an authored mask layer.

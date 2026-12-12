@@ -378,6 +378,17 @@ impl PairEditJob {
 }
 
 impl Session {
+    /// Serialize the pair a just-applied `nets.create_pair` wrote, in the same shape
+    /// [`Project::inspect_net_registry`] reports. Callers use this after the edit is published.
+    pub(crate) fn created_pair_reply(&self, params: &Value) -> Result<Value, CommandError> {
+        let pair_id = id(params, "pair")?;
+        let pair = self
+            .project()
+            .and_then(|project| project.differential_pairs().iter().find(|pair| pair.id == pair_id))
+            .ok_or_else(|| CommandError::NotFound("The created differential pair is missing.".into()))?;
+        serde_json::to_value(pair).map_err(|error| CommandError::InvalidParams(error.to_string()))
+    }
+
     /// Validate command admission and retain only a shared snapshot and a small request.
     /// In particular, no pair records or project documents are serialized here.
     ///
@@ -427,6 +438,18 @@ impl Session {
         inspect: bool,
         check_reply: impl FnOnce(&Value) -> Result<(), E>,
     ) -> Result<Value, E> {
+        self.complete_pair_edit_with_reply_check_and_inspector(prepared, inspect, check_reply, Self::inspect)
+    }
+
+    /// Like [`Self::complete_pair_edit_with_reply_check`], building any post-edit project
+    /// inspection through `inspect_fn` so callers can time post-edit inspection separately.
+    pub fn complete_pair_edit_with_reply_check_and_inspector<E: From<CommandError>>(
+        &mut self,
+        prepared: PreparedPairEdit,
+        inspect: bool,
+        check_reply: impl FnOnce(&Value) -> Result<(), E>,
+        mut inspect_fn: impl FnMut(&Self) -> Value,
+    ) -> Result<Value, E> {
         self.authorize_command(prepared.command)?;
         if !prepared.source.is_current(self) {
             return Err(CommandError::StaleRevision { current: self.revision() }.into());
@@ -439,8 +462,17 @@ impl Session {
         }
         let revision = self.revision();
         let mut reply = None;
+        // A create answered without inspection still names the stored record, matching the
+        // inspection shape rather than forcing an agent to query the project afterwards.
+        let created = if prepared.command == CREATE_PAIR && !inspect { prepared.edit.after.clone() } else { None };
         let check = |session: &Self| -> Result<(), E> {
-            let value = if inspect { session.inspect() } else { json!({"revision":session.revision()}) };
+            let value = if inspect {
+                inspect_fn(session)
+            } else if let Some(pair) = &created {
+                json!({"revision":session.revision(),"pair":pair})
+            } else {
+                json!({"revision":session.revision()})
+            };
             check_reply(&value)?;
             reply = Some(value);
             Ok(())
