@@ -62,7 +62,7 @@ fn bundled_sources_are_read_only_without_changing_project_or_catalog() {
     let catalog = session.libraries().inspect();
     let generation = session.libraries().generation();
     let bytes = encode_documents(project.clone()).unwrap();
-    for source in ["bundled-basic-components", "bundled-power"] {
+    for source in ["bundled-basic-components", "bundled-power", "bundled-simulation"] {
         assert!(session.execute(REMOVE, &json!({"source":source})).unwrap_err().to_string().contains("read-only"));
         assert!(session.execute(LOAD, &json!({"source":source,"documents":documents()})).unwrap_err().to_string().contains("read-only"));
         session.mark_library_unavailable(source);

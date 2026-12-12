@@ -4,9 +4,9 @@
 
 ### Available
 
-- Bundled Basic components and Power native libraries with ordinary component instances, explicit
+- Bundled Basic components, Power and Simulation native libraries with ordinary component instances, explicit
   global-terminal roles and editable instance defaults.
-- 30 Basic components and 11 Power symbol types.
+- 30 Basic components symbols, 11 Power symbols and two independent Simulation source symbols.
 - 18 original SMD and plated-header footprint definitions.
 - Saved built-in library switches and configurable typed placement filters.
 - Native generic part/package/MPN selection, typed exact/min/max/range/one-of requirements with

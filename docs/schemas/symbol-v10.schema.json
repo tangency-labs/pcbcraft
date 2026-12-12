@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:symbol:10",
+  "title": "PCBcraft published symbol definition, format 10",
+  "description": "Format 10 adds an optional simulation primitive and its ordered logical terminal IDs.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "id",
+    "revision",
+    "name",
+    "reference_prefix",
+    "default_value",
+    "terminals",
+    "units"
+  ],
+  "properties": {
+    "format": {
+      "const": "pcbcraft-symbol/10"
+    },
+    "id": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/id"
+    },
+    "revision": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/revision"
+    },
+    "name": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/name"
+    },
+    "reference_prefix": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/reference_prefix"
+    },
+    "default_value": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/default_value"
+    },
+    "terminals": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/terminals"
+    },
+    "units": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/units"
+    },
+    "behavior": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/behavior"
+    },
+    "defaults": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/defaults"
+    },
+    "category": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/category"
+    },
+    "source": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/source"
+    },
+    "simulation": {
+      "type": "object",
+      "required": [
+        "model",
+        "terminals"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "enum": [
+            "voltage_source",
+            "current_source",
+            "resistor",
+            "capacitor"
+          ]
+        },
+        "terminals": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_+\\-]{1,8}$"
+          }
+        }
+      }
+    }
+  }
+}

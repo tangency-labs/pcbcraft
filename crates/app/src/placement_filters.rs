@@ -17,11 +17,12 @@ pub(crate) const STORAGE_KEY: &str = "pcbcraft.library-preferences.v1";
 pub(crate) struct Settings {
     pub basic_components: bool,
     pub power: bool,
+    pub simulation: bool,
     pub filter: Filter,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { basic_components: true, power: true, filter: Filter::default() }
+        Self { basic_components: true, power: true, simulation: true, filter: Filter::default() }
     }
 }
 impl Settings {
@@ -61,6 +62,9 @@ impl Settings {
         }
         if let Some(enabled) = params["builtin_power"].as_bool() {
             next.power = enabled;
+        }
+        if let Some(enabled) = params["builtin_simulation"].as_bool() {
+            next.simulation = enabled;
         }
         if let Some(filter) = params.get("placement_filter") {
             next.filter = filter_from_value(filter)?;
@@ -134,6 +138,10 @@ impl Editor {
             settings::row(ui, "Power", |ui| {
                 let response = settings::checkbox(ui, "Enabled", "Include Power", &mut self.settings.power);
                 automation::publish(ui, &response, "preferences:libraries:power");
+            });
+            settings::row(ui, "Simulation", |ui| {
+                let response = settings::checkbox(ui, "Enabled", "Include Simulation", &mut self.settings.simulation);
+                automation::publish(ui, &response, "preferences:libraries:simulation");
             });
         });
         settings::section(ui, "Parts Catalog placement filters", |ui| {
@@ -236,7 +244,11 @@ fn key(c: &Category) -> String {
 impl crate::PcbApp {
     /// Synchronize saved personal discovery choices without changing project bytes or undo.
     pub(crate) fn sync_library_preferences(&mut self) {
-        for (library, enabled) in [("basic-components", self.library_preferences.basic_components), ("power", self.library_preferences.power)] {
+        for (library, enabled) in [
+            ("basic-components", self.library_preferences.basic_components),
+            ("power", self.library_preferences.power),
+            ("simulation", self.library_preferences.simulation),
+        ] {
             if self.session.libraries().builtin_enabled(library) != enabled
                 && let Err(error) = self.session.set_builtin_library_enabled(library, enabled)
             {
@@ -280,6 +292,15 @@ mod tests {
         assert_eq!(excess, 0);
         settings.filter.validate().unwrap();
         settings
+    }
+
+    /// Older saved preferences keep their choices and default to showing the Simulation library.
+    #[test]
+    fn existing_preferences_show_simulation_by_default() {
+        let restored = Settings::parse(Some(r#"{"basic_components":false,"power":false}"#.into()));
+        assert!(!restored.basic_components);
+        assert!(!restored.power);
+        assert!(restored.simulation);
     }
 
     /// GUI Apply rejects valid large schemas, including a filter fitting alone but not its wrapper.

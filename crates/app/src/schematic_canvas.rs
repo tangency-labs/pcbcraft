@@ -350,6 +350,7 @@ pub(crate) enum SymbolAction {
 pub(crate) fn show(
     ui: &mut Ui,
     project: &Project,
+    sources: &fields::SourceLabels,
     revision: u64,
     view_id: crate::editor_view::ViewId,
     camera: &mut Camera,
@@ -513,6 +514,8 @@ pub(crate) fn show(
         .unwrap_or(project);
     let painter = ui.painter_at(rect);
     let tokens = Tokens::drawing();
+    let wiring = matches!(tool, Some(Tool::Wire { .. }));
+    let net = net.filter(|_| !wiring);
     let overlap_index = overlap_cache.get(project, revision, &painter, camera.unit_step());
     let screen = |point| camera.screen(point, rect);
     let unit_step = camera.unit_step();
@@ -525,7 +528,9 @@ pub(crate) fn show(
     // Overriding them with the captured starting symbol would draw wires to its old rotation.
     let moved_wires = if group_preview.is_some() { None } else { moved.clone() };
     let appearances: wires::Appearances = draft.appearances(project, revision, !std::ptr::eq(project, base_project));
-    wires::paint(&painter, rect, project, camera, moved_wires, &whole_wires, &highlighted.wires, net, &appearances, display.appearance);
+    let no_highlight = Default::default();
+    let highlighted_wires = if wiring { &no_highlight } else { &highlighted.wires };
+    wires::paint(&painter, rect, project, camera, moved_wires, &whole_wires, highlighted_wires, net, &appearances, display.appearance);
     let bus_pointer = response.hover_pos().or_else(|| response.interact_pointer_pos()).filter(|p| rect.contains(*p)).map(|p| camera.snap(p, rect));
     crate::bus::paint(ui, rect, camera, project, tool.as_ref(), bus_pointer, selected_bus);
     if group_preview.is_some()
@@ -573,7 +578,7 @@ pub(crate) fn show(
         }
     }
 
-    fields::paint(ui, project, camera, rect, selected, highlighted, tool.as_ref(), input_enabled && filters.symbols, editing);
+    fields::paint(ui, project, camera, rect, selected, highlighted, tool.as_ref(), input_enabled && filters.symbols, editing, sources);
     crate::inspection_selection::paint_pins(&painter, camera, rect, project, inspection);
     if let Some(net) = net {
         for &end in net {
@@ -729,7 +734,7 @@ pub(crate) fn show(
     let occupied = |p: Pos2| {
         !selection::at(ui, project, camera, rect, p, filters, &appearances).is_empty()
             || wires::node_at(project, camera, rect, p, draft, revision).is_some()
-            || (filters.symbols && fields::at(ui, project, camera, rect, p).is_some())
+            || (filters.symbols && fields::at(ui, project, camera, rect, p, sources).is_some())
     };
     if let Some(click) = crate::bus::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, filters.wires, bus_pointer, occupied) {
         return click;
@@ -834,7 +839,7 @@ pub(crate) fn show(
         && !ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command)
         && response.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-        && (!filters.symbols || fields::at(ui, project, camera, rect, origin).is_none())
+        && (!filters.symbols || fields::at(ui, project, camera, rect, origin, sources).is_none())
     {
         let selected_drag =
             selected.single_wire().and_then(|wire| wires::reshape_at(project, camera, rect, wire, origin, camera.snap(origin, rect), &appearances));
@@ -861,7 +866,7 @@ pub(crate) fn show(
             && !modifiers.ctrl
             && !modifiers.command
             && filters.symbols
-            && let Some(field) = fields::at(ui, project, camera, rect, origin)
+            && let Some(field) = fields::at(ui, project, camera, rect, origin, sources)
         {
             return Some(Click::GrabField(field));
         }
@@ -1178,7 +1183,7 @@ pub(crate) fn show(
         && let Some(pointer) = response.hover_pos()
         && !(filters.pins && crate::no_connect::pin_at(project, camera, rect, pointer, selected).is_some())
         && !(filters.no_connects && crate::no_connect::marker_at(project, camera, rect, pointer).is_some())
-        && (!filters.symbols || fields::at(ui, project, camera, rect, pointer).is_none())
+        && (!filters.symbols || fields::at(ui, project, camera, rect, pointer, sources).is_none())
         && !crate::hierarchy::selects_pin(project, camera, ui.ctx(), rect, pointer, filters)
         && let Some(anchor) = wires::node_at(project, camera, rect, pointer, draft, revision)
         && let Some(point) = anchor.position(project)
@@ -1198,7 +1203,7 @@ pub(crate) fn show(
         if selected.len() > 1 {
             return Some(Click::MoveItems { items: selected.clone(), origin: camera.snap(pointer, rect), pickup: true, disconnect: false });
         }
-        if filters.symbols && fields::at(ui, project, camera, rect, pointer).is_some() {
+        if filters.symbols && fields::at(ui, project, camera, rect, pointer, sources).is_some() {
             return None;
         }
         if filters.wires {
@@ -1220,7 +1225,7 @@ pub(crate) fn show(
                 return Some(Click::GrabReshape(drag));
             }
         }
-        if filters.symbols && fields::at(ui, project, camera, rect, pointer).is_none() {
+        if filters.symbols && fields::at(ui, project, camera, rect, pointer, sources).is_none() {
             return grab_symbol(project, camera, rect, pointer, true, selected);
         }
     }
@@ -1241,7 +1246,7 @@ pub(crate) fn show(
         && !ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command)
     {
         let pointer = response.interact_pointer_pos()?;
-        if let Some(field) = fields::at(ui, project, camera, rect, pointer) {
+        if let Some(field) = fields::at(ui, project, camera, rect, pointer, sources) {
             return Some(Click::EditField(field));
         }
         if (!filters.wires || wires::at(project, camera, rect, pointer, &appearances).is_none())
@@ -1264,7 +1269,7 @@ pub(crate) fn show(
             return Some(choose(selected.combine(&Selection::one_no_connect(target), modifiers.shift, modifiers.ctrl || modifiers.command)));
         }
         if filters.symbols
-            && let Some(field) = fields::at(ui, project, camera, rect, pointer)
+            && let Some(field) = fields::at(ui, project, camera, rect, pointer, sources)
         {
             let modifiers = ui.input(|i| i.modifiers);
             return Some(choose(selected.combine(&Selection::one_symbol(field.symbol), modifiers.shift, modifiers.ctrl || modifiers.command)));
@@ -1295,7 +1300,7 @@ pub(crate) fn show(
         }
         let click = choose(selected.combine(&hit, modifiers.shift, modifiers.ctrl || modifiers.command));
         if hit.is_empty() {
-            let excluded = selection::excluded_at(ui, project, camera, rect, pointer, filters, &appearances);
+            let excluded = selection::excluded_at(ui, project, camera, rect, pointer, filters, &appearances, sources);
             if !excluded.is_empty() {
                 return Some(Click::Excluded(Box::new(click), excluded));
             }

@@ -494,12 +494,36 @@ impl PcbApp {
             4 => SHEET_GROUPS,
             _ => CAPTURE,
         };
-        for (index, group) in groups.iter().enumerate() {
+        let simulation = self.views.active.is_simulation();
+        let available = |tool: &&ToolSpec| {
+            !simulation
+                || matches!(
+                    tool.action,
+                    Action::Symbol
+                        | Action::Ground
+                        | Action::Text
+                        | Action::Wire
+                        | Action::Label
+                        | Action::Copy
+                        | Action::Cut
+                        | Action::Paste
+                        | Action::Duplicate
+                        | Action::Move
+                        | Action::Rotate
+                        | Action::MirrorHorizontal
+                        | Action::MirrorVertical
+                        | Action::Delete
+                )
+        };
+        let groups = groups.iter().filter_map(|group| {
+            let promoted: Vec<_> = group.tools.iter().filter(available).collect();
+            let extra: Vec<_> = group.extras.iter().filter(available).collect();
+            (!promoted.is_empty() || !extra.is_empty()).then_some((group.title, promoted, extra))
+        });
+        for (index, (title, promoted, extra)) in groups.enumerate() {
             if index > 0 {
                 workspace::ribbon_separator(ui);
             }
-            let promoted = group.tools;
-            let extra = group.extras;
             let format_spec = |t: &ToolSpec| -> (String, String) {
                 let shortcut = match t.key {
                     Some(keymap::EDIT_DELETE) => "Del".to_owned(),
@@ -520,8 +544,8 @@ impl PcbApp {
                 };
                 (description, shortcut)
             };
-            let promoted_strings: Vec<_> = promoted.iter().map(format_spec).collect();
-            let extra_strings: Vec<_> = extra.iter().map(format_spec).collect();
+            let promoted_strings: Vec<_> = promoted.iter().copied().map(format_spec).collect();
+            let extra_strings: Vec<_> = extra.iter().copied().map(format_spec).collect();
             let tools: Vec<_> = promoted
                 .iter()
                 .zip(&promoted_strings)
@@ -548,8 +572,8 @@ impl PcbApp {
                     menu_check: (t.action == Action::AutoHeal).then_some(CheckKind::Toggle),
                 })
                 .collect();
-            if let Some(picked) = workspace::ribbon_group_with_menu(ui, group.title, &tools, &menu)
-                && let Some(tool) = promoted.iter().chain(extra).nth(picked)
+            if let Some(picked) = workspace::ribbon_group_with_menu(ui, title, &tools, &menu)
+                && let Some(tool) = promoted.into_iter().chain(extra).nth(picked)
             {
                 self.ribbon_action(ui.ctx(), tool.action);
             }

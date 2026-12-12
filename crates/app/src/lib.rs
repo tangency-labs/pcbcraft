@@ -43,6 +43,8 @@ mod board_zones;
 mod bus;
 mod canvas_camera;
 mod canvas_scheme_files;
+#[cfg(not(target_arch = "wasm32"))]
+mod circuit_flow;
 mod clipboard;
 #[cfg(not(target_arch = "wasm32"))]
 mod command_search;
@@ -407,6 +409,7 @@ enum Dialog {
     LibraryPinRemap(Box<library_editors::remap::Draft>),
     LibraryPinTable(Box<library_editors::pin_table::Draft>),
     LibraryPinList(Box<library_editors::pin_list::Draft>),
+    LibrarySimulationModel(Box<library_editors::simulation_model::Draft>),
     LibraryPublish(library_editors::publishing::Draft),
     PartReference(Box<part_documents::picker::State>),
     NewLibrary(library_editors::publishing::NewLibrary),
@@ -585,6 +588,9 @@ pub struct PcbApp {
 }
 
 /// The Schematic workspace's ribbon tabs, in order.
+const SIMULATION_RIBBON_TABS: [&str; 2] = ["Run", "Capture"];
+const RUN_SIMULATION_TAB: usize = 7;
+const SIMULATION_TAB_ORDER: [usize; 2] = [RUN_SIMULATION_TAB, 0];
 const RIBBON_TABS: [&str; 5] = ["Capture", "Sheets", "Analyze", "Libraries", "View"];
 const BOARD_RIBBON_TABS: [&str; 6] = ["Layout", "Draw", "Analyze", "Manufacture", "Libraries", "View"];
 const VIEW_TAB: usize = 1;
@@ -659,9 +665,9 @@ const WORKSPACES: workspace::Workspaces<'static> = workspace::Workspaces {
         workspace::Workspace {
             id: "simulate",
             multiple_views: true,
-            title: "Simulate",
-            description: "Set up circuit models, analyses and waveform probes",
-            tabs: None,
+            title: "Simulation",
+            description: "Inspect time-varying voltage and current on the schematic",
+            tabs: if IN_BROWSER { None } else { Some("Run") },
             icon: workspace::WorkspaceIcon::Simulate,
             current: false,
         },
@@ -914,6 +920,7 @@ impl PcbApp {
         }
         self.views.sync(&self.session);
         self.message = None;
+        self.select(Selection::default());
         self.views.active.schematic.wire_draft = schematic_canvas::Draft::default();
         self.views.active.schematic.tool = Some(Tool::Wire { revision: self.session.revision(), start: None });
     }
@@ -1372,6 +1379,7 @@ impl PcbApp {
     fn window_dialog_host(&self) -> Option<editor_layout::HostId> {
         match &self.dialog {
             Dialog::Report(draft) => Some(draft.host),
+            Dialog::LibrarySimulationModel(draft) => self.views.owner(draft.view),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
@@ -1566,12 +1574,25 @@ impl PcbApp {
     /// Unsupported slots fall back to its first tab; quick actions use the focused view.
     fn ribbon(&mut self, ui: &mut Ui) -> Option<workspace::RibbonBackground> {
         use workspace::{RibbonTool, ToolIcon};
+        let simulation = self.views.active.is_simulation();
         let current = self.views.active.workspace;
         let board = current == Workspace::Board;
-        let order: &[usize] = if board { &ribbon::BOARD_TAB_ORDER } else { &ribbon::TAB_ORDER };
+        let order: &[usize] = if simulation {
+            &SIMULATION_TAB_ORDER
+        } else if board {
+            &ribbon::BOARD_TAB_ORDER
+        } else {
+            &ribbon::TAB_ORDER
+        };
         let mut tab = order.iter().position(|slot| *slot == self.ribbon_tab).unwrap_or(0);
         let entries = self.workspace_entries();
-        let tabs: &[&str] = if board { &BOARD_RIBBON_TABS } else { &RIBBON_TABS };
+        let tabs: &[&str] = if simulation {
+            &SIMULATION_RIBBON_TABS
+        } else if board {
+            &BOARD_RIBBON_TABS
+        } else {
+            &RIBBON_TABS
+        };
         let has_project = self.session.project().is_some();
         // Keep Fit beside Search commands when the active tab's commands fold away.
         let quick = [RibbonTool {
@@ -1586,7 +1607,7 @@ impl PcbApp {
         let search = self.command_search_shortcut();
         let response = workspace::ribbon_with_controls(
             ui,
-            current.title(),
+            if simulation { "Simulation" } else { current.title() },
             tabs,
             &mut tab,
             workspace::RibbonLayout {
@@ -1598,6 +1619,11 @@ impl PcbApp {
             |ui, section| match section {
                 workspace::RibbonSection::Commands(shown) => {
                     let slot = order[shown];
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if simulation && slot == RUN_SIMULATION_TAB {
+                        self.simulation_run_tab(ui);
+                        return;
+                    }
                     if slot == VIEW_TAB {
                         self.view_tab(ui);
                     } else if board && slot != 3 {
@@ -2253,11 +2279,12 @@ impl PcbApp {
     /// through the host without publishing an engineering edit.
     fn canvas(&mut self, ui: &mut Ui) {
         let snapshot = self.views.active.snapshot(&self.session);
+        let sources = snapshot.as_deref().map(|project| self.views.active.source_labels(project)).unwrap_or_default();
         let label = if self.views.is_split() { format!("Schematic canvas {}", self.views.active.id().0 + 1) } else { "Schematic canvas".to_owned() };
         let source = self.views.active.input(&self.session);
         // Web wheel events reach the canvas before it gains keyboard focus. Native windows
         // still require OS focus so an inactive host cannot act on canvas input.
-        let input_enabled = ui.is_enabled()
+        let navigation_enabled = ui.is_enabled()
             && (IN_BROWSER || ui.input(|input| input.focused))
             && !self.home
             && !self.project_action_pending()
@@ -2265,6 +2292,7 @@ impl PcbApp {
             && matches!(self.dialog, Dialog::None)
             && !self.parts.is_modal()
             && !egui::Popup::is_any_open(ui.ctx());
+        let input_enabled = navigation_enabled;
         // Disabled input on any frame cancels a box and keeps the selection it started from, so a
         // later enabled release cannot commit it. Canvas clicks are dropped while a dialog is open.
         if !input_enabled && matches!(self.views.active.schematic.tool, Some(Tool::BoxSelect { .. })) {
@@ -2283,7 +2311,9 @@ impl PcbApp {
                         let rect = ui.available_rect_before_wrap();
                         let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
                         let field = pointer.and_then(|p| {
-                            snapshot.as_deref().and_then(|project| schematic_canvas::fields::at(ui, project, &self.views.active.camera, rect, p))
+                            snapshot
+                                .as_deref()
+                                .and_then(|project| schematic_canvas::fields::at(ui, project, &self.views.active.camera, rect, p, &sources))
                         });
                         if let (Some(field), Some(source)) = (field, source) {
                             self.begin_inline_text(source, inline_text::Target::Symbol { symbol: field.symbol, field: field.field });
@@ -2308,7 +2338,7 @@ impl PcbApp {
                         && self.views.active.filters.symbols
                         && let Some(project) = snapshot.as_deref()
                     {
-                        self.open_datasheet(ui, project);
+                        self.open_datasheet(ui, project, &sources);
                     }
                     // Group and wire selections take M before hovered symbol handling, including
                     // when a wire segment was highlighted. Reuse the same group translation tool.
@@ -2357,7 +2387,7 @@ impl PcbApp {
                             snapshot.as_deref().and_then(|project| {
                                 let pointer = ui.input(|i| i.pointer.hover_pos())?;
                                 rect.contains(pointer)
-                                    .then(|| schematic_canvas::fields::at(ui, project, &self.views.active.camera, rect, pointer))
+                                    .then(|| schematic_canvas::fields::at(ui, project, &self.views.active.camera, rect, pointer, &sources))
                                     .flatten()
                             })
                         } else {
@@ -2386,9 +2416,31 @@ impl PcbApp {
                         let highlight = self.views.schematic_paint_highlight(self.views.active.id(), &self.session);
                         let net = self.views.net_probe_for(self.views.active.id(), &self.session).and_then(|probe| probe.schematic.clone());
                         let edited = self.views.active.schematic.text_edit.as_ref().map(|edit| edit.target.clone());
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let flow_rect = ui.available_rect_before_wrap();
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let input_enabled = if let Some(flow) = self.views.active.simulation.as_mut().filter(|flow| flow.active) {
+                            let schematic_tool = self.views.active.schematic.tool.is_some();
+                            if schematic_tool {
+                                flow.cancel_probe_placement();
+                            }
+                            let captured = flow.probe_input(
+                                ui,
+                                project,
+                                &self.views.active.schematic.selection,
+                                &self.views.active.camera,
+                                flow_rect,
+                                self.session.revision(),
+                                input_enabled && !schematic_tool,
+                            );
+                            input_enabled && !captured
+                        } else {
+                            input_enabled
+                        };
                         let click = schematic_canvas::show(
                             ui,
                             project,
+                            &sources,
                             self.session.revision(),
                             self.views.active.id(),
                             &mut self.views.active.camera,
@@ -2405,7 +2457,7 @@ impl PcbApp {
                             &self.views.active.inspection,
                             self.views.active.filters,
                             input_enabled,
-                            input_enabled,
+                            navigation_enabled,
                             self.preferences.navigation,
                             self.preferences.schematic_display(),
                             self.preferences.auto_heal_wires,
@@ -2416,6 +2468,10 @@ impl PcbApp {
                             edited.as_ref(),
                             &self.keymap,
                         );
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(flow) = &self.views.active.simulation {
+                            flow.paint(ui, project, &self.views.active.camera, flow_rect, self.session.revision());
+                        }
                         self.show_inline_text(ui, project);
                         return click;
                     }
@@ -2852,6 +2908,15 @@ impl PcbApp {
             self.views.active.board.reference_check.cancel();
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.home
+            && !assistant_keys
+            && !egui::Popup::is_any_open(ctx)
+            && self.views.active.simulation.as_mut().is_some_and(|flow| flow.probe_escape(ctx))
+        {
+            self.repaint_editors(ctx);
+            return;
+        }
         // An idle Escape dismisses the shared probe before touching local edit selection.
         let idle = match self.views.active.workspace {
             Workspace::Schematic => self.views.active.schematic.tool.is_none(),
@@ -3246,6 +3311,7 @@ impl PcbApp {
             Dialog::LibraryPinRemap(draft) => self.library_pin_remap_dialog(ctx, draft),
             Dialog::LibraryPinTable(draft) => self.library_pin_table_dialog(ctx, draft),
             Dialog::LibraryPinList(draft) => self.library_pin_list_dialog(ctx, draft),
+            Dialog::LibrarySimulationModel(draft) => self.library_simulation_model_dialog(ctx, draft),
             Dialog::Footprint(edit) => self.footprint_assignment_dialog(ctx, *edit),
             Dialog::BoardUpdate(edit) => self.board_update_dialog(ctx, edit),
             Dialog::Annotate(edit) => self.annotation_dialog(ctx, edit),
@@ -3966,6 +4032,10 @@ impl PcbApp {
                         egui::DragAndDrop::clear_payload(&ctx);
                     }
                     self.status(ui);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.views.active.is_simulation() {
+                        self.simulation_waveform_split(ui);
+                    }
                     let workspace = ui.available_rect_before_wrap();
                     self.editor_workspace_with_click(ui, workspace, focus_after_drop);
                     self.paint_ribbon_background(ribbon);
