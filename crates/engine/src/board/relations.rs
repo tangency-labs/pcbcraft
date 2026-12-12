@@ -1,16 +1,20 @@
 //! Board-local placement dimensions. A reference row only measures; a driving row places its
-//! second pick through its edit command (see `driving`). Nothing is re-solved on any other edit.
+//! second pick through its edit command (see `driving`). A native move or turn keeps driving
+//! rows and edge-to-edge rows by moving the connected parts with it (see `follow`). Nothing is
+//! re-solved on any other edit.
 
 pub(super) mod advisory;
 mod catalog;
 pub(crate) mod commands;
 mod driving;
+mod follow;
 pub(crate) mod islands;
 #[cfg(test)]
 pub(crate) mod probes;
 mod transaction;
 mod wire;
 
+pub(crate) use follow::follow;
 pub(crate) use transaction::{
     Base, Disclosure, Prepared, RelationInput, RelationStage, ReviewSlot, certify, choices, reason, verify_final_with_contacts,
 };
@@ -359,6 +363,8 @@ mod catalog_tests;
 mod driving_tests;
 #[cfg(test)]
 mod eco_tests;
+#[cfg(test)]
+mod follow_tests;
 #[cfg(test)]
 mod locality_tests;
 #[cfg(test)]

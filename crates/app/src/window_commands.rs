@@ -211,7 +211,7 @@ impl PcbApp {
             let measure = |camera: &crate::canvas_camera::Camera| {
                 let labels = project.net_labels().iter().filter(|label| selection.net_labels.contains(&label.object_id()));
                 labels
-                    .map(|label| crate::net_labels::bounds(&painter, camera, egui::Rect::ZERO, label))
+                    .map(|label| crate::net_labels::bounds(&project, &painter, camera, egui::Rect::ZERO, label))
                     .chain(hierarchy.map(|(kind, id)| crate::hierarchy::bounds(&painter, &project, camera, egui::Rect::ZERO, kind, id)))
                     .fold(camera.selection_bounds(&project, selection), egui::Rect::union)
             };
@@ -330,7 +330,7 @@ mod live {
         Minutes,
         /// A schematic point in nanometres within the coordinate bounds.
         Point,
-        /// Symbol, wire and optional named-net anchor ID lists, as the project's group commands take.
+        /// Symbol, wire and optional named-net anchor and drawing ID lists, as the project's group commands take.
         Selection,
         /// Qualified terminal/pad addresses, distinct from editable owner selections.
         Inspection,
@@ -492,7 +492,9 @@ mod live {
                 Self::Selection => {
                     let mut labels = ids.clone();
                     labels["maxItems"] = json!(pcbcraft_engine::net_labels::MAX_LABELS);
-                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
+                    let mut graphics = ids.clone();
+                    graphics["maxItems"] = json!(pcbcraft_engine::sheet_graphics::MAX_GRAPHICS);
+                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "graphics": graphics, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
                 }
                 Self::Footprints => ids,
             }
@@ -602,7 +604,7 @@ mod live {
                 Self::Point => "must be a point with whole-nanometre x_nm and y_nm within the schematic bounds".to_owned(),
                 Self::Inspection => "must be a bounded list of distinct qualified terminal or pad addresses".into(),
                 Self::NetHighlight => "must specify one net source or clear".into(),
-                Self::Selection => "must contain unique symbol, wire and optional named-net anchor ID lists".to_owned(),
+                Self::Selection => "must contain unique symbol, wire and optional named-net anchor or drawing ID lists".to_owned(),
                 Self::Footprints => "must be a list of distinct footprint IDs".to_owned(),
             })
         }
@@ -1433,6 +1435,16 @@ mod live {
             params: &[VIEW, Param { name: "visible", summary: "Use personal net colors", required: true, kind: Kind::Bool }],
         },
         WindowCommand {
+            id: "view.set_relation_visibility",
+            title: "Dimension and Relation Visibility",
+            summary: "Show or hide the board's placement dimensions, alignment relations or both in one PCB view, as View > Display does. Project data and undo are unchanged.",
+            params: &[
+                VIEW,
+                Param { name: "dimensions", summary: "Show placement dimensions", required: false, kind: Kind::Bool },
+                Param { name: "relations", summary: "Show alignment relations", required: false, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
             id: "view.set_dim_inactive_layers",
             title: "Dim Inactive Layers",
             summary: "Dim copper that is not on the active layer in one PCB view, as the Layers card does. Dimmed copper stays visible and selectable; project data and undo are unchanged.",
@@ -1514,7 +1526,7 @@ mod live {
                 setting("include_locked", "Include locked footprints, tracks and vias in selection", Kind::Bool),
                 setting("tracks", "Select board tracks", Kind::Bool),
                 setting("vias", "Select board vias", Kind::Bool),
-                setting("graphics", "Select board graphics", Kind::Bool),
+                setting("graphics", "Select board graphics, or schematic lines and rectangles", Kind::Bool),
                 setting("collapsed", "Collapse the filter card", Kind::Bool),
                 setting("open", "Show the filter card", Kind::Bool),
             ],
@@ -1697,7 +1709,7 @@ mod live {
                 setting("theme", "The palette; system follows the desktop", Kind::Choice(THEMES)),
                 setting(
                     "theme_file",
-                    "A built-in or imported theme by ID from preferences.themes, applied after theme and taking its base; null keeps the plain palette. Schematic and material colours keep PCBCraft's own; the PCB canvas follows it through canvas_scheme follow",
+                    "A built-in or imported theme by ID from preferences.themes, applied after theme and taking its base; null keeps the plain palette. Stackup material colours keep PCBCraft's own; the PCB canvas follows it through canvas_scheme follow",
                     Kind::ThemeId,
                 ),
                 setting("theme_import", "Import a solidcraft-theme/1 file's text and use it, as Import theme file… does", Kind::ThemeText),
@@ -2105,6 +2117,8 @@ mod live {
             Tool::Field { .. } => "move_symbol_field",
             Tool::NetLabel { .. } => "net_label",
             Tool::Text { .. } => "text",
+            Tool::Graphic { draft: crate::sheet_graphics::Draft::Draw { kind, .. }, .. } => kind.name(),
+            Tool::Graphic { .. } => "reshape_graphic",
             Tool::SheetGesture { .. } => "sheet_geometry",
             Tool::Hierarchy { .. } => "hierarchy",
             Tool::PlaceSymbol { .. } => "place_symbol",
@@ -2191,7 +2205,7 @@ mod live {
                     "workspace": if view.is_simulation() {"simulate"} else if view.render.is_some() {"render"} else if view.manufacturing.is_some() {"manufacturing"} else if view.library.is_some() {"library"} else {view.definition.and_then(|id|app.library_kind(id)).map(|kind|if kind==pcbcraft_engine::authoring::Kind::Symbol {"symbol_editor"} else {"footprint_editor"}).unwrap_or(match view.workspace {Workspace::Schematic=>"schematic",Workspace::Board=>"board"})},
                     "definition":view.definition,
                     "library_view":app.inspect_library_view(id),
-                    "manufacturing":view.manufacturing.as_ref().map(|state| state.inspect(&app.manufacturing_files, id)),
+                    "manufacturing":view.manufacturing.as_ref().map(|state| state.inspect(&app.manufacturing_files, &app.manufacturing_checks, id)),
                     "render":view.render.as_ref().map(|state| app.inspect_render_state(state)),
                     "library_workspace":view.library.as_ref().map(|state|app.inspect_library_workspace(state)),
                     "sheet": view.sheet_path(&app.session),
@@ -2234,6 +2248,8 @@ mod live {
                 entry["grid_snap"] = json!(view.camera.snap_enabled());
                 if let Some(board) = entry["board"].as_object_mut() {
                     board.insert("dim_inactive_layers".into(), json!(view.board.dim_inactive_layers()));
+                    board.insert("dimensions_visible".into(), json!(view.board.dimensions_visible()));
+                    board.insert("relations_visible".into(), json!(view.board.relations_visible()));
                 }
                 entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
                 entry["selected_bus"] = json!(view.schematic.selected_bus.map(crate::bus::Item::object_id));
@@ -2614,6 +2630,20 @@ mod live {
                     let state =
                         self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
                     state.board.set_net_colors_visible(params["visible"].as_bool() == Some(true));
+                }
+                ("view.set_relation_visibility", Some((view, _)), _) => {
+                    let (dimensions, relations) = (params["dimensions"].as_bool(), params["relations"].as_bool());
+                    if dimensions.is_none() && relations.is_none() {
+                        return Err("Give `dimensions`, `relations` or both".into());
+                    }
+                    let state =
+                        self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
+                    if let Some(visible) = dimensions {
+                        state.board.set_dimensions_visible(visible);
+                    }
+                    if let Some(visible) = relations {
+                        state.board.set_relations_visible(visible);
+                    }
                 }
                 ("view.set_dim_inactive_layers", Some((view, _)), _) => {
                     let state =
@@ -3533,6 +3563,16 @@ mod live {
             assert!(select.check(&json!({"view":0,"items":{"symbols":[],"wires":[],"net_labels":labels}})).is_ok());
             labels.push(format!("net-label-{}", limit + 1));
             assert!(select.check(&json!({"view":0,"items":{"symbols":[],"wires":[],"net_labels":labels}})).is_err());
+        }
+
+        /// The published selection schema lists drawings with the limit `Selection::parse`
+        /// enforces, so a client following it can select a drawing.
+        #[test]
+        fn selection_schema_lists_drawings() {
+            let schema = Kind::Selection.schema();
+            assert_eq!(schema["properties"]["graphics"]["maxItems"], json!(pcbcraft_engine::sheet_graphics::MAX_GRAPHICS));
+            let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
+            assert!(select.check(&json!({"view":0,"items":{"symbols":[],"wires":[],"graphics":["graphic-1"]}})).is_ok());
         }
 
         /// Published library commands retain their nonnegative-integer inspection identifiers;

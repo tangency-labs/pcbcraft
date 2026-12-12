@@ -315,8 +315,15 @@ impl VertexAction {
         }
     }
 
-    /// Use the same full-width menu row in any canvas.
+    /// Use the same full-width menu row in any canvas. Remove vertex is a destructive row with the
+    /// Delete glyph; Add vertex shows the shared add master.
     pub(crate) fn show(&self, ui: &mut egui::Ui) -> Option<Vec<Point>> {
-        if pcbcraft_chrome::menu::MenuItem::new(self.label).enabled(self.points.is_some()).show(ui) { self.points.clone() } else { None }
+        use pcbcraft_chrome::{menu::MenuItem, workspace::ToolIcon};
+        let row = MenuItem::new(self.label).enabled(self.points.is_some());
+        let row = match self.handle {
+            Handle::Vertex(_) => row.tool_icon(ToolIcon::Delete).danger(),
+            Handle::Edge(_) => row.tool_icon(ToolIcon::Shared("plus")),
+        };
+        if row.show(ui) { self.points.clone() } else { None }
     }
 }

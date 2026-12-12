@@ -213,6 +213,11 @@ takes) across `axis` as one revision-checked undo step. The pivot is the center 
 the selected symbol origins, net-label anchors and wire vertices, snapped so grid
 points stay on the grid; mirroring twice on the same axis restores the group. An
 empty selection, an unknown ID or an item on another sheet is refused unchanged.
+`schematic.move_symbol`, `schematic.rotate_symbol`, `schematic.mirror_symbol`,
+`schematic.move_items` and `schematic.mirror_items` add a `net_changes` report of
+the nets they split, join or rename and the persistent net IDs they retire or add, at most
+64 KiB with total counts and a `truncated` flag. `dry_run: true` returns that report without changing the project.
+See [net changes from schematic moves](automation/headless-mcp.md#net-changes-from-schematic-moves).
 `schematic.align_symbols` lines `symbols` up on one coordinate (`anchor` or `at_nm`) and
 `schematic.distribute_symbols` spaces them along `axis` by `pitch_nm` or `span_nm`, in one
 undo step. Targets are on the grid (`grid_nm`, default 1.27 mm; the editor's menu sends
@@ -223,6 +228,11 @@ along their rail and other wires stretch. `dry_run: true` reports planned positi
 landings and connectivity changes; a move that joins, splits or renames a net needs
 `allow_connectivity_change: true`. See
 [align and distribute symbols](schematic/align-distribute.md).
+
+`schematic.route_wire` joins two pins with a new wire routed on the grid around symbol
+bodies, labels, other pins and wires, and reports every crossing and whether two named nets
+join; `dry_run` previews it. See
+[headless MCP](automation/headless-mcp.md) for the reply and refusals.
 
 `schematic.preview_wire_cleanup` and `schematic.clean_up_wires` redraw selected wires
 between their endpoints; see [wire cleanup](schematic/wire-cleanup.md). Cleanup never
@@ -275,6 +285,17 @@ it; each inspected sheet reports its `page`.
 `sheet.set_template` gives a sheet a frame template (`template`
 `{library, name, revision}` from `template.list`) or a plain border (`template:
 null`); the paper stays put. `template.list` needs no open project.
+`simulation.set_setup` replaces one sheet’s saved Simulation settings in both
+desktop and headless sessions. Pass the sheet UUID, the current
+`expected_revision` and a `configuration` object containing `setup`, `probes`
+and `playback_speed` as needed. Omitted fields use defaults. For example,
+`"configuration": {"playback_speed": 2.0}` stores double-speed playback with
+the default analysis and no probes. An empty configuration clears the saved setup.
+To change one field while keeping the others, read the sheet's entry from
+`project.inspect` at `project.simulation_setups[<sheet UUID>]`, edit the returned
+configuration, and send it back with the revision from that inspection. Sheets
+with default settings have no entry.
+
 `parameter.set` sets, renames or removes (`value: null`) a project or sheet
 parameter, with `scope` `project` or `sheet`; a `rename` keeps the value unless
 `value` gives a new one, and refuses `value: null`; `parameter.list` returns a list's own
@@ -568,6 +589,17 @@ end nets; a second chain of any length, or a found chain crossing a net that
 joins other pads (a possible shunt), is `ambiguous`, and a branching `through` list `unsupported`. See
 [Signal paths](pcb/route-length.md#signal-paths-through-series-parts).
 
+`pcb.estimate_impedance` estimates one outer-layer trace's characteristic
+impedance, effective Dk and delay per millimetre, bare or under solder mask. The
+trace is a `track` or a `side` with `width_nm`; height, Dk and copper thickness
+come from the stackup unless `section` overrides them, and the cover from
+`cover` or the stackup mask by a stated rule. Each input reports its source.
+Unknown inputs are `missing_input`, and inner layers and sections outside the
+validated scope `unsupported`, each with reasons and no impedance. With `target`
+and an explicit `error_bound_millionths`, `band.decision` is `keep`, `change` or
+`too_close_to_call`. The read-only report is identical headless and live and
+kept with `inspect: false`; see [Impedance estimate](pcb/impedance.md).
+
 `pcb.tune_track_length` replaces one straight track segment with a meander of
 45° corners that adds `add_length_nm`, or brings the net or a pad-to-pad path
 to `target_length_nm`, in one undo step through `pcb.replace_track_path`.
@@ -595,8 +627,8 @@ its result with `inspect: false`. See
 ## Sheet inspection
 
 `schematic.inspect_sheet` lists one schematic sheet's symbols, wires,
-junctions, net labels, hierarchical labels, sheet symbols, buses, bus entries
-and texts, optionally only those meeting a rectangle and of chosen kinds. Each
+junctions, net labels, hierarchical labels, sheet symbols, buses, bus entries,
+texts and drawings, optionally only those meeting a rectangle and of chosen kinds. Each
 object carries, unchanged as `record`, the record project inspection reports
 for that sheet, beside its `kind` and, with `bounds`, its `relation`. Use it to work on one sheet without reading
 every sheet's schematic. Pages and continuations follow the same rules as
