@@ -15,7 +15,8 @@
 //! Ported from Coline (`crates/format/src/parameter.rs`, `crates/model/src/params.rs` and
 //! `crates/engine/src/commands/parameters.rs`, MIT OR Apache-2.0); see `ATTRIBUTION.md`.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -495,6 +496,59 @@ impl Project {
             Scope::Instance if name.eq_ignore_ascii_case("Pages") => Some(pages.to_string()),
             _ => self.parameter_value(scope, Some(sheet), name),
         })
+    }
+
+    /// The sheet parameters that make `text` show differently if it moved from sheet `from` onto
+    /// sheet `to`, as `(name, shown on from, shown on to)` in name order; empty when the whole
+    /// text shows the same on both. The whole text is resolved on each side through every scope
+    /// except `@instance` (which always describes the page that shows the text, and is kept as
+    /// typed here), following nested references, so a `@sheet` reference reached through a
+    /// `@project` value or another sheet parameter counts as well as one typed in the text. The
+    /// names given are the `@sheet` names either resolution looked up whose value shows
+    /// differently on the two sheets.
+    pub(crate) fn changed_sheet_references(&self, from: SheetTarget, to: SheetTarget, text: &str) -> Vec<(String, String, String)> {
+        let reached = RefCell::new(BTreeSet::new());
+        let resolve = |sheet: SheetTarget, text: &str| {
+            Self::resolve_text_with(text, &|scope, name| match scope {
+                Scope::Instance => None,
+                Scope::Sheet => {
+                    reached.borrow_mut().insert(name.to_owned());
+                    self.parameter_value(scope, Some(sheet), name)
+                }
+                Scope::Project => self.parameter_value(scope, Some(sheet), name),
+            })
+            .text
+        };
+        if resolve(from, text) == resolve(to, text) {
+            return Vec::new();
+        }
+        let names = reached.take();
+        // A value's display depends only on the value and the sheet, so each distinct value is
+        // resolved once per side; names looked up from here on are not collected.
+        let mut memo: BTreeMap<(bool, String), String> = BTreeMap::new();
+        let mut shown = |on_from: bool, name: &str| {
+            let sheet = if on_from { from } else { to };
+            match self.parameter_value(Scope::Sheet, Some(sheet), name) {
+                Some(value) => memo.entry((on_from, value)).or_insert_with_key(|(_, value)| resolve(sheet, value.as_str())).clone(),
+                None => format!("@sheet.{name}"),
+            }
+        };
+        let mut changed = Vec::new();
+        let mut raw_changed = Vec::new();
+        for name in &names {
+            let (before, after) = (shown(true, name), shown(false, name));
+            if before != after {
+                changed.push((name.clone(), before, after));
+            } else if self.parameter_value(Scope::Sheet, Some(from), name) != self.parameter_value(Scope::Sheet, Some(to), name) {
+                raw_changed.push((name.clone(), before, after));
+            }
+        }
+        // Equal displays can still differ in how much of the shared expansion budget they spend;
+        // the differing stored values are then the cause.
+        if changed.is_empty() {
+            return raw_changed;
+        }
+        changed
     }
 
     /// Resolve all references, including nested ones, through the same lookup for this text.

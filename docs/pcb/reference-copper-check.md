@@ -4,11 +4,11 @@ Select a straight track and compare the retained zone copper under it against a 
 
 ## In Layout
 
-Select one straight track and open **Layout → Analyze → Reference copper**. Choose a reference layer and an expected net, then **Check reference copper**. Reveal a reported range on the selected reference layer without changing the selected track. After a board edit or repour, run the check again before relying on its earlier evidence.
+Select one straight track and open **Layout → Analyze → Reference copper**. Choose a [saved profile](reference-planes.md) or a reference layer and an expected net, then **Check reference copper**. Reveal a reported range on the selected reference layer without changing the selected track. After a board edit or repour, run the check again before relying on its earlier evidence.
 
 ## Through MCP
 
-Use `pcb.check_reference_copper` in native live or headless MCP with the board ID, a straight track ID, the expected revision, and explicit `references` with `above`, `below`, or both. A side is an object with `layer` and `net` IDs. The only supported method is `zone_fill`, also the default.
+Use `pcb.check_reference_copper` in native live or headless MCP with the board ID, a straight track ID, the expected revision, and exactly one of a saved `profile` or explicit `references` with `above`, `below`, or both. A saved profile checks each side independently: a side whose saved binding needs review reports that review state instead of coverage evidence, while other sides still check. A side is an object with `layer` and `net` IDs. The only supported method is `zone_fill`, also the default.
 
 ## Reading the report
 

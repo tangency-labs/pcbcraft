@@ -23,15 +23,29 @@ pub enum Page {
     Profiles,
     BoardDefaults,
     NetClasses,
+    #[cfg(not(target_arch = "wasm32"))]
+    ReferencePlanes,
 }
 impl Page {
     /// Preserve existing page identities while listing the shared rule pages last.
-    const ALL: [Self; 7] = [Self::Layers, Self::Stackup, Self::Materials, Self::Silkscreen, Self::Profiles, Self::BoardDefaults, Self::NetClasses];
+    const ALL: &'static [Self] = &[
+        Self::Layers,
+        Self::Stackup,
+        Self::Materials,
+        Self::Silkscreen,
+        #[cfg(not(target_arch = "wasm32"))]
+        Self::ReferencePlanes,
+        Self::Profiles,
+        Self::BoardDefaults,
+        Self::NetClasses,
+    ];
 
     fn handle(self) -> &'static str {
         match self {
             Self::Layers => "board_setup:page:layers",
             Self::Stackup => "board_setup:page:stackup",
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::ReferencePlanes => "board_setup:page:reference_planes",
             Self::Materials => "board_setup:page:materials",
             Self::Silkscreen => "board_setup:page:silkscreen",
             Self::Profiles => "board_setup:page:profiles",
@@ -45,6 +59,8 @@ impl Page {
         match self {
             Self::Layers => "Board editor layers",
             Self::Stackup => "Physical stackup",
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::ReferencePlanes => "Reference planes",
             Self::Materials => "Materials",
             Self::Silkscreen => "Silkscreen",
             Self::Profiles => "Profiles",
@@ -77,7 +93,7 @@ pub fn pages(ui: &mut Ui, page: &mut Page, error: Option<&str>, rules_available:
         egui::ScrollArea::vertical().id_salt("setup_navigation").auto_shrink([false, false]).show(&mut nav, |nav| {
             crate::workspace::describe_scroll_viewport(nav);
             heading(nav, "Board setup");
-            for value in Page::ALL {
+            for &value in Page::ALL {
                 if value == Page::BoardDefaults {
                     heading(nav, "Design rules");
                 }
@@ -107,7 +123,7 @@ pub fn pages(ui: &mut Ui, page: &mut Page, error: Option<&str>, rules_available:
             .selected_text(page.title())
             .width(nav.available_width())
             .show_ui(&mut nav, |ui| {
-                for value in Page::ALL {
+                for &value in Page::ALL {
                     if value == Page::BoardDefaults {
                         ui.separator();
                         ui.label(crate::shell::dim("Design rules"));

@@ -89,7 +89,7 @@ impl Session {
 impl Project {
     /// The first same-sheet anchor that gives a member name its net. Every anchor of one name
     /// on a sheet is already joined, so any of them identifies the same net.
-    fn member_contact(&self, name: &str) -> Option<WireEndpoint> {
+    pub(crate) fn member_contact(&self, name: &str) -> Option<WireEndpoint> {
         self.net_labels()
             .iter()
             .filter(|label| label.style.contact() && label.name == name)

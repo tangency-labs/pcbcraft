@@ -797,8 +797,9 @@ impl PartsBrowser {
     }
 
     /// The Filters menu: the shared list's sort and "Has manufacturer parts" choices beside the
-    /// saved Parts Catalog placement requirements, whose changes the host saves. Typed category
-    /// fields stay in Preferences; returns whether Library preferences was chosen.
+    /// saved Parts Catalog placement requirements and package/manufacturer names, whose changes
+    /// the host saves. Typed category fields stay in Preferences; returns whether Library
+    /// preferences was chosen.
     fn filters_menu(&mut self, ui: &mut Ui) -> bool {
         use pcbcraft_chrome::{automation::publish, controls};
         let button = controls::button(ui, "Filters…");
@@ -818,6 +819,11 @@ impl PartsBrowser {
             controls::named_checkbox(ui, &mut filter.enabled, "Use placement filters", "catalog:filters:enabled");
             controls::named_checkbox(ui, &mut filter.manufacturer, "Require manufacturer and MPN", "catalog:filters:manufacturer");
             controls::named_checkbox(ui, &mut filter.footprint, "Require footprint and pin map", "catalog:filters:footprint");
+            if let Some((_, rows)) = &self.results {
+                let [packages, manufacturers] = &rows.names;
+                name_choice(ui, "Package name", "Any package", &mut filter.package_name, packages);
+                name_choice(ui, "Manufacturer name", "Any manufacturer", &mut filter.manufacturer_name, manufacturers);
+            }
             if filter != self.filter {
                 self.filter_edit = Some(filter.clone());
                 self.set_filter(filter);
@@ -836,6 +842,22 @@ impl PartsBrowser {
     pub(crate) fn take_filter_edit(&mut self) -> Option<library::filter::Filter> {
         self.filter_edit.take()
     }
+}
+
+/// One placement-filter name submenu of the Filters menu over the loaded names; its first row
+/// clears the name. A saved name no loaded source declares stays shown until another is chosen.
+fn name_choice(ui: &mut Ui, label: &str, any: &str, value: &mut Option<String>, names: &[String]) {
+    use pcbcraft_chrome::automation::publish;
+    let key = format!("catalog:filters:{}", label.to_lowercase().replace(' ', "_"));
+    let menu = ui.menu_button(format!("{label}: {}", value.as_deref().unwrap_or(any)), |ui| {
+        let response = ui.selectable_value(value, None, any);
+        publish(ui, &response, format!("{key}:any"));
+        for name in names {
+            let response = ui.selectable_value(value, Some(name.clone()), name);
+            publish(ui, &response, format!("{key}:{}", serde_json::json!(name)));
+        }
+    });
+    publish(ui, &menu.response, key);
 }
 
 /// Native drawings use one painter for bundled, folder and portable-bundle sources.

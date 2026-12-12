@@ -2,6 +2,22 @@
 
 PCBCraft's own code is MIT OR Apache-2.0. This file lists what came from elsewhere. Add to it in the same PR whenever you bring something in: source, revision, license, and what changed.
 
+## Centralized keyboard shortcut registry
+
+The non-UI keymap core in `crates/app/src/keymap.rs` (sparse override model,
+`MAX_KEYS` cap, canonical chord parsing and formatting, Windows AltGr
+normalization, workspace-scoped conflict rules, reserved-key guards, binding
+mutations, and sparse JSON persistence) is ported from
+[SolidCraft](https://github.com/tangency-labs/solidcraft)
+(`crates/ui-egui/src/keymap.rs`) at commit
+`7cfef2ea6af42414ab48dc1e182523439ec364c3` (Copyright (c) 2026 SolidCraft
+contributors, MIT OR Apache-2.0), using the already-pinned `solidcraft-ui-kit`
+`chord_label` formatter (`de3c68956eebed3aa0ac0ba26e91492fa6adaea8`). PCBCraft
+adapts the scopes to `Everywhere`, `Schematic`, `Board`, and `LibraryEditor`,
+supplies its own shortcut catalog and `pcbcraft.shortcuts` storage key, omits
+SolidCraft's CAD keyboard profiles, profile import/export, and interactive
+recorder UI, and copies no `LICENSE-BRAND` artwork or SVGs.
+
 ## Blacksmith sponsorship banner
 
 The README uses the unmodified [Blacksmith sponsorship banner from SolidCraft](https://github.com/tangency-labs/solidcraft/blob/66951921a15d8b184251416b96c3262ae7c2c133/docs/sponsors/blacksmith-ci-powered.png).
@@ -1487,6 +1503,15 @@ The #658 pin moves the shared UI and kernel crates to `de3c68956eebed3aa0ac0ba26
 The retained Brand and Interface Licence and icon parser hashes are unchanged.
 The shared UI kit now also depends on `solidcraft-panel-layout` (MIT OR Apache-2.0).
 
+Generic ribbon commands (#1163), such as Select, Line, Rectangle, Circle,
+Chamfer, Delete, Fit, Grid, Settings, Browser, New window, Measure, Align and
+Outputs, draw the pinned look's own masters (`select`, `line`, `rect`, `circle`,
+`sketch_chamfer`, `delete`, `fit`, `grid`, `settings`, `document_browser`,
+`window_other`, `measure`, `align`, `export_tray`) through the toolkit's icon
+renderer at the revision above. No artwork was copied into PCBcraft; the
+retained Brand and Interface notice continues to apply. EDA-specific glyphs keep
+PCBcraft's original artwork.
+
 ## UI automation adapter
 
 The native UI automation adapter uses the existing pinned
@@ -2023,6 +2048,19 @@ implementation, dependency or saved-format change was introduced.
 
 ## Board substrate preview
 
+The saved-model Parts Library preview reuses the existing qualified STEP reader
+and SolidCore display mesher (`solidcore-step` and `solidcore-tess`) at revision
+`f8c2d0d9db0c64e53e885526fed3247143da1c09` (Apache-2.0). It uses the SolidCraft
+camera and GPU viewport at revision `de3c68956eebed3aa0ac0ba26e91492fa6adaea8`
+(MIT OR Apache-2.0).
+The pane-local GPU callback is extracted from PCBcraft's existing board preview;
+asset verification, worker lifecycle and source-frame conversion are original
+PCBcraft work. Header controls use existing Craft chrome buttons and tokens.
+The toolkit has no library-asset loader; that read-only boundary belongs to
+PCBcraft storage. Regression STEP assets are the repository's original,
+script-generated geometry fixtures. No dependency, external model asset,
+EDA implementation source or saved format was added.
+
 The desktop 3D render workspace uses the SolidCraft camera, shaded GPU
 viewport and egui background painter at
 `73bdb6cdd39efc3899fb54e7217289a630a89efe` (MIT OR Apache-2.0, copyright
@@ -2153,3 +2191,22 @@ The Linux AppImage packager and runtime use [Backhand 0.25.5](https://github.com
 (MIT OR Apache-2.0) for the SquashFS payload, with its LZ4 feature enabled.
 The AppImage includes the runtime and app dependency notices in
 `usr/share/doc/pcbcraft/THIRD-PARTY-LICENSES.txt`.
+
+
+## Numeric-radius copper routing
+
+The #261 start/tangent/sweep geometry, captured canvas gesture and shared
+`pcb.route_radius` command are original PCBcraft work under MIT OR Apache-2.0.
+They reuse the existing exact arc contours, routing preparation queue, class
+resolver and guarded transaction publication. Controls compose the pinned Craft
+length field, action menu and panel adapters in `crates/chrome`; the toolkit has
+no electronics radius-routing gesture, so canvas geometry remains in the host.
+No external EDA implementation, asset, dependency or native format was added.
+
+The addressed circular-hole/graphic guide resolver, analytic tangent connections and
+Follow circle gesture are original PCBcraft MIT OR Apache-2.0 work requested by
+@travle1. They reuse native footprint transforms, circular copper, revision-checked
+copper preparation and existing Craft menu/field/painter adapters. The demonstration
+fixture is built through PCBcraft authoring/library/project commands. No external
+EDA implementation, artwork, dependency or native format was added; curved board
+drawing authoring reuses the model merged in #1097.

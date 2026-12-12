@@ -2,9 +2,12 @@
 
 use super::{BoardView, Contour, Findings, Kind, Point, Violation};
 use crate::board::{
+    arc::geometry::ArcGeometry,
     clearance::index::Tree,
     definition::GraphicPurpose,
+    drawing::DrawingArc,
     fabrication::{DEFAULT_SILK_NM, OUTLINE_NM, aperture_copper_faces},
+    geometry::ArcEdge,
     setup::{Layer, LayerPurpose, Side},
     view::FootprintView,
 };
@@ -37,8 +40,8 @@ fn face(side: Side) -> usize {
     usize::from(side == Side::Back)
 }
 
-/// Append round-ended strokes and the optional filled interior, as plotted by fabrication.
-fn artwork(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bool, width: Option<i64>) {
+/// Append round-ended strokes (including circular-arc edges) and the optional filled interior.
+fn artwork_with_arcs(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bool, width: Option<i64>, arcs: &[DrawingArc]) {
     if filled && points.len() >= 3 {
         shapes.push(Contour::polygon(points.into(), 0));
     }
@@ -46,9 +49,28 @@ fn artwork(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bo
     if let [point] = points {
         shapes.push(Contour::capsule(*point, *point, radius));
     }
-    let edges = points.iter().zip(points.iter().cycle().skip(1));
     let count = if closed { points.len() } else { points.len().saturating_sub(1) };
-    shapes.extend(edges.take(count).filter(|(a, b)| a != b).map(|(&a, &b)| Contour::capsule(a, b, radius)));
+    for index in 0..count {
+        let a = points[index];
+        let b = points[(index + 1) % points.len()];
+        if a == b {
+            continue;
+        }
+        if let Some(arc) = arcs.iter().find(|arc| arc.edge == index) {
+            if let Ok(geometry) =
+                ArcGeometry::from_edge_with_radius(ArcEdge { center: arc.center, start: a, end: b, direction: arc.direction }, radius)
+            {
+                shapes.push(Contour::from_arc(geometry));
+            }
+        } else {
+            shapes.push(Contour::capsule(a, b, radius));
+        }
+    }
+}
+
+/// Append round-ended strokes and the optional filled interior, as plotted by fabrication.
+fn artwork(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bool, width: Option<i64>) {
+    artwork_with_arcs(shapes, points, closed, filled, width, &[]);
 }
 
 impl Capture {
@@ -133,7 +155,7 @@ impl Capture {
                 }
             } else {
                 let stroke = if drawing.filled { drawing.stroke_nm } else { drawing.stroke_nm.or(Some(OUTLINE_NM)) };
-                artwork(&mut shapes, &drawing.points, drawing.closed, drawing.filled, stroke);
+                artwork_with_arcs(&mut shapes, &drawing.points, drawing.closed, drawing.filled, stroke, &drawing.arcs);
             }
             if shapes.is_empty() {
                 continue;

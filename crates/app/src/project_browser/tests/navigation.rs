@@ -18,6 +18,42 @@ fn project_harness(width: f32) -> Harness<'static, PcbApp> {
     h
 }
 
+/// Clipboard events can use a Browser-selected schematic symbol while the row retains focus.
+#[test]
+fn browser_focus_preserves_schematic_clipboard_events() {
+    let mut h = project_harness(1400.0);
+    click(&mut h, "Expand Symbols");
+    click(&mut h, "R1  R");
+    assert!(pcbcraft_chrome::workspace::browser_has_keyboard_focus(&h.ctx));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some("symbol-2"));
+
+    let revision = h.state().session.revision();
+    h.event(egui::Event::Copy);
+    h.step();
+    let copied = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+        .expect("Copy sends the selected symbol to the clipboard");
+    assert_eq!(h.state().session.revision(), revision);
+
+    h.event(egui::Event::Cut);
+    h.run();
+    assert_eq!(h.state().session.revision(), revision + 1, "Cut removes the selected symbol");
+
+    click(&mut h, "Main");
+    assert!(pcbcraft_chrome::workspace::browser_has_keyboard_focus(&h.ctx));
+    h.event(egui::Event::Paste(copied));
+    h.run();
+    assert!(h.state().views.active.schematic.clipboard.active(), "Paste starts placement: {:?}", h.state().message);
+    assert_eq!(h.state().session.revision(), revision + 1);
+}
+
 /// Repeated row clicks inspect a board's tree without replacing the current editor.
 #[test]
 fn repeated_browser_clicks_do_not_switch_workspaces() {

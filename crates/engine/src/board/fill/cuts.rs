@@ -64,9 +64,44 @@ impl Cuts {
         self.tree.candidates(bounds, BOUND_RESERVE_NM)
     }
 
+    /// Subtract every clearance cut from the zone's stock. If the kernel refuses to relate
+    /// boundaries that touch or nearly touch (#1177), retry with every cut grown by each
+    /// [`TANGENT_RETRY_GROWTH_NM`] step in turn. Growth only removes more copper, so a retried
+    /// fill keeps at least the requested clearance and lies at most the last step further
+    /// from it. Cancellation and other errors are returned unchanged, without a retry.
+    pub(super) fn subtract_zone_clearances(&self, stock: Regions, canceled: Option<&AtomicBool>) -> Result<Regions, String> {
+        let exact = match self.subtract_exact_clearances(stock.clone(), canceled) {
+            Ok(material) => return Ok(material),
+            Err(error) if near_coincidence_refusal(&error) => error,
+            Err(error) => return Err(error),
+        };
+        let mut failures = Vec::new();
+        for growth in TANGENT_RETRY_GROWTH_NM {
+            check_cancel(canceled)?;
+            let grown = self.grown(growth, canceled).map_err(|error| format!("{exact}; growing clearance cuts by {growth} nm: {error}"))?;
+            match grown.subtract_exact_clearances(stock.clone(), canceled) {
+                Ok(material) => return Ok(material),
+                Err(error) if near_coincidence_refusal(&error) => failures.push(format!("cuts grown by {growth} nm: {error}")),
+                Err(error) => return Err(format!("{exact}; cuts grown by {growth} nm: {error}")),
+            }
+        }
+        Err(format!("{exact}; {}", failures.join("; ")))
+    }
+
+    /// The same cuts, each expanded outward by `growth_nm` with rounded corners. Holes in a
+    /// cut shrink by the same distance. An offset the kernel refuses is an error.
+    fn grown(&self, growth_nm: i64, canceled: Option<&AtomicBool>) -> Result<Self, String> {
+        let mut shapes = Vec::with_capacity(self.shapes.len());
+        for shape in &self.shapes {
+            check_cancel(canceled)?;
+            shapes.push(shape.offset_line_arc(growth_nm).map_err(|error| error.to_string())?);
+        }
+        Ok(Self::new(shapes))
+    }
+
     /// Prefer a local retry for a group whose union the kernel cannot classify.
     /// If the local retry also fails, preserve the reverse-order whole-zone recovery.
-    pub(super) fn subtract_zone_clearances(&self, stock: Regions, canceled: Option<&AtomicBool>) -> Result<Regions, String> {
+    fn subtract_exact_clearances(&self, stock: Regions, canceled: Option<&AtomicBool>) -> Result<Regions, String> {
         let Some(bounds) = stock.bounds_nm() else { return Ok(stock) };
         if let Some(material) = stock.difference_many(&self.shapes) {
             return Ok(material);
@@ -178,6 +213,23 @@ impl Cuts {
 /// intermediate boundaries; other errors are returned unchanged.
 fn order_dependent_refusal(error: &str) -> bool {
     error.contains("compute_point_parameters: no single nearest point") || error.contains("boundary loop that does not close")
+}
+
+/// Grow the clearance cuts by these distances, in order, when the kernel cannot relate
+/// boundaries that touch or nearly touch (#1177). Two cuts whose offsets are exactly
+/// tangent, or overlap by a few nanometres near coordinates of about 100 mm, can share
+/// vertices the kernel's topology intersector relates twice. Growing every cut moves such
+/// a contact tens of nanometres into a clear crossing. The second step covers a contact
+/// that the first growth itself makes tangent. Both stay within the 100 nm limit to which
+/// fabrication output writes the fill.
+pub(super) const TANGENT_RETRY_GROWTH_NM: [i64; 2] = [20, 100];
+
+/// Kernel refusals that a slightly different boundary arrangement can avoid: the
+/// topology intersector relating one entity to two others where boundaries touch or
+/// nearly touch (#1177), and the order-dependent refusals above. Budget, cancellation and
+/// other errors are not retried.
+fn near_coincidence_refusal(error: &str) -> bool {
+    error.contains("relating the operands' entities failed") || error.contains("already related") || order_dependent_refusal(error)
 }
 
 /// Envelopes in separate components cannot influence each other's Boolean operands.

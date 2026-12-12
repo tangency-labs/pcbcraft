@@ -1914,3 +1914,84 @@ fn retained_category_keeps_a_control_to_choose_all_categories() {
         assert_eq!(h.state().parts.category, CategoryFilter::All, "compact={compact}");
     }
 }
+
+/// The MPN fixture libraries with the plain part's one package renamed, so package names differ.
+fn named_package_documents() -> [(&'static str, library::sources::Documents); 2] {
+    let mut sources = mpn_documents();
+    let other = &mut sources[1].1;
+    let mut plain: serde_json::Value = serde_json::from_str(&other["parts/plain.json"]).unwrap();
+    plain["packages"]["0603"]["name"] = json!("0805");
+    other.insert("parts/plain.json".into(), plain.to_string());
+    sources
+}
+
+/// The fixture-library rows the Parts Catalog keeps for the current placement filter, sorted;
+/// power symbols always stay and are left out here.
+fn kept_rows(h: &egui_kittest::Harness<'static, PcbApp>) -> Vec<(String, String)> {
+    let mut rows = rows_of(&h.state().parts.results.as_ref().unwrap().1.all);
+    rows.retain(|(_, library)| ["other-parts", "parts-demo"].contains(&library.as_str()));
+    rows.sort();
+    rows
+}
+
+/// Choose `item` in the Filters menu's `submenu`, opening the menu first when a pick closed it.
+fn pick(h: &mut egui_kittest::Harness<'static, PcbApp>, submenu: &str, item: &str) {
+    if h.query_by_label("Use placement filters").is_none() {
+        click(h, "Filters…");
+    }
+    h.get_by_label(submenu).hover();
+    h.run();
+    click(h, item);
+}
+
+/// The Filters menu lists loaded package and manufacturer names and narrows rows by the one
+/// chosen; a part without an orderable record never meets a manufacturer name. The live MCP
+/// preference command sets the same filter and keeps the same rows, and refuses a bad name.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn filters_menu_and_live_mcp_narrow_by_package_and_manufacturer_names() {
+    use crate::live_control::LiveEditor;
+    use pcbcraft_mcp::live::call_editor;
+    let mut h = editor(1400.);
+    click(&mut h, "Cancel");
+    for (source, documents) in named_package_documents() {
+        h.state_mut().session.execute(library::sources::LOAD, &json!({"source":source,"documents":documents})).unwrap();
+    }
+    h.key_press(Key::A);
+    h.run();
+    click(&mut h, "Filters…");
+    click(&mut h, "Use placement filters");
+    pick(&mut h, "Package name: Any package", "0805");
+    assert_eq!(h.state().library_preferences.filter.package_name.as_deref(), Some("0805"));
+    assert_eq!(kept_rows(&h), [("Plain resistor".to_owned(), "other-parts".to_owned())]);
+    pick(&mut h, "Package name: 0805", "Any package");
+    pick(&mut h, "Manufacturer name: Any manufacturer", "Other Manufacturer");
+    let gui = h.state().library_preferences.filter.clone();
+    assert_eq!((gui.package_name.as_deref(), gui.manufacturer_name.as_deref()), (None, Some("Other Manufacturer")));
+    let rows = kept_rows(&h);
+    assert_eq!(rows.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Generic resistor"]);
+    assert_eq!(rows[0].1, "other-parts");
+
+    let ctx = h.ctx.clone();
+    // The modal catalog refuses preference commands, so each call closes it and opens it again.
+    let set = |h: &mut egui_kittest::Harness<'static, PcbApp>, filter: serde_json::Value| {
+        let mut call = |command: &str, params: serde_json::Value| {
+            call_editor(
+                &mut LiveEditor { app: h.state_mut(), ctx: &ctx },
+                &json!({"method":"engine.execute","params":{"command":command,"params":params}}),
+            )
+        };
+        call("window.set_panel", json!({"window":0,"panel":"parts","open":false})).unwrap();
+        let result = call("app.set_preferences", json!({"placement_filter":filter}));
+        call("window.set_panel", json!({"window":0,"panel":"parts","open":true})).unwrap();
+        h.run();
+        result
+    };
+    set(&mut h, json!({})).unwrap();
+    assert!(kept_rows(&h).len() > rows.len());
+    set(&mut h, json!({"enabled":true,"manufacturer_name":"other MANUFACTURER"})).unwrap();
+    assert_eq!(kept_rows(&h), rows);
+    let refused = set(&mut h, json!({"enabled":true,"package_name":" 0603"}));
+    assert!(format!("{refused:?}").contains("package_name"), "{refused:?}");
+    assert_eq!(h.state().library_preferences.filter.manufacturer_name.as_deref(), Some("other MANUFACTURER"));
+}

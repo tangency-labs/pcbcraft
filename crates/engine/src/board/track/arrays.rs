@@ -87,7 +87,17 @@ pub(super) fn add(params: &Value, vias: &mut Vec<Via>, added: &mut BTreeSet<Uuid
     for at in points {
         let id = crate::fresh_id()?;
         added.insert(id);
-        vias.push(Via { id, net_assignment: None, locked: false, protection: None, at, diameter_nm, drill_nm, test_points: Default::default() });
+        vias.push(Via {
+            id,
+            net_assignment: None,
+            locked: false,
+            protection: None,
+            stitch_group: None,
+            at,
+            diameter_nm,
+            drill_nm,
+            test_points: Default::default(),
+        });
     }
     Ok(())
 }

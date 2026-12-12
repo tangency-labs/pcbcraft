@@ -270,7 +270,8 @@ fn zero_edge_clearance_still_reports_notches_entering_pad_copper() {
             ];
             if shape == PadShape::RoundedRectangle && tip == 0 {
                 let contour = lands(view(&session))[0].contour();
-                assert!(contour.core.iter().all(|point| in_polygon(*point, &points)), "The reported case bypasses the core-anchor check");
+                let outline = OutlineContour::straight(&points);
+                assert!(contour.core.iter().all(|point| in_contour(*point, &outline)), "The reported case bypasses the core-anchor check");
             }
             let layer = view(&session).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
             session

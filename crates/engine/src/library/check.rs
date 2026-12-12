@@ -68,12 +68,16 @@ pub struct PadOccurrence {
     pub pad: RectPad,
 }
 
-/// The pads of one exact footprint revision.
+/// The pads and courtyard requirement state of one exact footprint revision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FootprintCapture {
     pub reference: Reference,
     pub source: CaptureSource,
     pub pads: Vec<PadOccurrence>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub courtyard_required: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_courtyard: bool,
 }
 
 /// One package of a part with the terminals of its exact resolved symbol, kept as authored.
@@ -210,6 +214,9 @@ pub enum RuleId {
     /// symbol unit, so every net that touches the contact joins them.
     #[serde(rename = "symbol.contact.mixed")]
     SymbolContactMixed,
+    /// A footprint requires a courtyard, has pads and draws no courtyard outline.
+    #[serde(rename = "footprint.courtyard.missing")]
+    FootprintCourtyardMissing,
 }
 
 impl RuleId {
@@ -222,6 +229,7 @@ impl RuleId {
             Self::PackagePadNotInFootprint => "package.pad.not_in_footprint",
             Self::PackagePadRepeated => "package.pad.repeated",
             Self::SymbolContactMixed => "symbol.contact.mixed",
+            Self::FootprintCourtyardMissing => "footprint.courtyard.missing",
         }
     }
 
@@ -230,7 +238,9 @@ impl RuleId {
     fn limit(self) -> Limit {
         let comparator = match self {
             Self::PadNumberRepeated | Self::PackagePadRepeated | Self::SymbolContactMixed => Comparator::Max,
-            Self::PackageTerminalUnmapped | Self::PackagePadUnaccounted | Self::PackagePadNotInFootprint => Comparator::Min,
+            Self::PackageTerminalUnmapped | Self::PackagePadUnaccounted | Self::PackagePadNotInFootprint | Self::FootprintCourtyardMissing => {
+                Comparator::Min
+            }
         };
         Limit { value: 1, unit: Unit::Count, comparator }
     }
@@ -239,6 +249,9 @@ impl RuleId {
     fn basis(self) -> Basis {
         match self {
             Self::PadNumberRepeated => Basis::ProjectRule { doc: "docs/libraries/footprint-schema.md", section: "Semantic validation" },
+            Self::FootprintCourtyardMissing => {
+                Basis::ProjectRule { doc: "docs/libraries/footprint-schema.md", section: "Courtyard heights and required courtyards" }
+            }
             Self::PackageTerminalUnmapped | Self::PackagePadUnaccounted | Self::PackagePadNotInFootprint | Self::PackagePadRepeated => {
                 Basis::ProjectRule { doc: "docs/libraries/part-schema.md", section: "Package maps" }
             }
@@ -309,7 +322,9 @@ impl Rule {
 }
 
 /// The built-in rules, in report order. Strict loading and publication refuse each defect of the
-/// required errors. A mixed symbol contact loads and publishes, so its rule is an optional warning.
+/// required errors. A mixed symbol contact loads and publishes, so its rule is an optional warning;
+/// `footprint.courtyard.missing` is an optional warning for footprints that opt into courtyard
+/// checking with `courtyard_required`.
 pub const RULES: &[Rule] = &[
     Rule { id: RuleId::PadNumberRepeated, severity: Severity::Error, stages: ALL_STAGES, required: true },
     Rule { id: RuleId::PackageTerminalUnmapped, severity: Severity::Error, stages: ALL_STAGES, required: true },
@@ -317,6 +332,7 @@ pub const RULES: &[Rule] = &[
     Rule { id: RuleId::PackagePadNotInFootprint, severity: Severity::Error, stages: ALL_STAGES, required: true },
     Rule { id: RuleId::PackagePadRepeated, severity: Severity::Error, stages: ALL_STAGES, required: true },
     Rule { id: RuleId::SymbolContactMixed, severity: Severity::Warning, stages: ALL_STAGES, required: false },
+    Rule { id: RuleId::FootprintCourtyardMissing, severity: Severity::Warning, stages: ALL_STAGES, required: false },
 ];
 
 /// Publish each registered rule as an optional override, with only the severities it permits.
@@ -378,6 +394,7 @@ pub struct Counts {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Subject {
+    Footprint { footprint: Reference, source: CaptureSource },
     Pad { footprint: Reference, number: String, source: CaptureSource },
     Terminal { part: Reference, package: String, terminal: String, source: CaptureSource },
     PackagePad { part: Reference, package: String, number: String, source: CaptureSource },
@@ -568,7 +585,14 @@ impl Transported {
                     return Err(malformed("Another document defines the same footprint revision"));
                 }
                 let pads = definition.pads.iter().enumerate().map(|(index, pad)| (u64::try_from(index).unwrap_or(u64::MAX), pad));
-                let footprint = capture_footprint(reference.clone(), CaptureSource::Document { path: path.clone() }, pads, work)?;
+                let footprint = capture_footprint(
+                    reference.clone(),
+                    CaptureSource::Document { path: path.clone() },
+                    pads,
+                    definition.courtyard_required,
+                    definition.has_courtyard(),
+                    work,
+                )?;
                 transported.footprints.insert(reference, footprint);
             } else if path.starts_with("symbols/") {
                 reject_duplicate_json_keys(text).map_err(|reason| malformed(&reason))?;
@@ -683,8 +707,9 @@ fn decode_footprint(path: &str, text: &str) -> Result<FootprintDefinition, Check
     if !crate::board::definition::FORMATS.contains(&header.format.as_str()) {
         return Err(CheckError::UnsupportedFormat { file: path.into(), format: header.format });
     }
+    let scope = crate::board::definition::HeightKeyScope::enter();
     let definition: FootprintDefinition = serde_json::from_str(text).map_err(malformed)?;
-    if definition.validate_format().is_err() {
+    if definition.validate_format_with(scope.saw_null()).is_err() {
         return Err(CheckError::UnsupportedFormat { file: path.into(), format: definition.format });
     }
     if !definition.has_valid_identity() {
@@ -731,6 +756,8 @@ fn capture_footprint<'a>(
     reference: Reference,
     source: CaptureSource,
     pads: impl Iterator<Item = (u64, &'a RectPad)>,
+    courtyard_required: bool,
+    has_courtyard: bool,
     work: &mut Budget,
 ) -> Result<FootprintCapture, CheckError> {
     work.charge(128)?;
@@ -749,10 +776,10 @@ fn capture_footprint<'a>(
         *ordinal = ordinal.saturating_add(1);
         occurrences.push(PadOccurrence { index, ordinal: *ordinal, number: pad.number.clone(), pad: pad.clone() });
     }
-    Ok(FootprintCapture { reference, source, pads: occurrences })
+    Ok(FootprintCapture { reference, source, pads: occurrences, courtyard_required, has_courtyard })
 }
 
-/// Capture the pads of a footprint authoring draft. Non-plated holes are not pads.
+/// Capture the pads and courtyard requirement state of a footprint authoring draft. Non-plated holes are not pads.
 fn draft_footprint(item: &Item, work: &mut Budget) -> Result<FootprintCapture, CheckError> {
     if item.kind != Kind::Footprint {
         return Err(CheckError::Malformed { file: "item".into(), reason: "Only footprint drafts carry pad occurrences".into() });
@@ -764,7 +791,14 @@ fn draft_footprint(item: &Item, work: &mut Budget) -> Result<FootprintCapture, C
         Primitive::Pad { pad } => Some((*id, pad)),
         _ => None,
     });
-    capture_footprint(Reference { library: item.library.clone(), id: item.id.clone(), revision: item.revision }, CaptureSource::Draft, pads, work)
+    capture_footprint(
+        Reference { library: item.library.clone(), id: item.id.clone(), revision: item.revision },
+        CaptureSource::Draft,
+        pads,
+        item.courtyard_required,
+        item.has_courtyard(),
+        work,
+    )
 }
 
 /// Refuse an oversized package, and charge all map entries before copying the map. Repeated
@@ -911,7 +945,14 @@ impl Capture {
                         .footprint(&target.library, &target.id, target.revision)
                         .ok_or_else(|| CheckError::Unresolved { kind: "footprint", reference: target.clone() })?;
                     let pads = definition.pads.iter().enumerate().map(|(index, pad)| (u64::try_from(index).unwrap_or(u64::MAX), pad));
-                    let footprint = capture_footprint(target.clone(), CaptureSource::Catalog, pads, work)?;
+                    let footprint = capture_footprint(
+                        target.clone(),
+                        CaptureSource::Catalog,
+                        pads,
+                        definition.courtyard_required,
+                        definition.has_courtyard(),
+                        work,
+                    )?;
                     entry.insert(footprint);
                 }
                 packages.push(package);
@@ -1091,6 +1132,14 @@ fn evaluate_with_symbols(
             listing.offer(RuleId::PadNumberRepeated, key, occurrences.first(), bytes, || {
                 let subject = Subject::Pad { footprint: footprint.reference.clone(), number: number.into(), source: footprint.source.clone() };
                 Finding::new(RuleId::PadNumberRepeated, subject, occurrences.len(), occurrences.clone())
+            })?;
+        }
+        if footprint.courtyard_required && !footprint.pads.is_empty() && !footprint.has_courtyard {
+            let bytes = Budget::finding_bytes(&footprint.reference, &footprint.source, None, "", 0);
+            let key = SubjectKey::Footprint { footprint: &footprint.reference, source: &footprint.source };
+            listing.offer(RuleId::FootprintCourtyardMissing, key, None, bytes, || {
+                let subject = Subject::Footprint { footprint: footprint.reference.clone(), source: footprint.source.clone() };
+                Finding::new(RuleId::FootprintCourtyardMissing, subject, 0, Vec::new())
             })?;
         }
         // Package maps name published footprints, so a draft never stands in for one.

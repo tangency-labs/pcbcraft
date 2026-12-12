@@ -112,8 +112,8 @@ const GENERIC: Recipe = Recipe {
 };
 
 /// SolidCraft 95: the teal desktop of its 3D view, with yellow front and lime back copper, white
-/// silkscreen and labels, a black board edge, silver pads and a navy selection, all from the
-/// theme's 16-colour palette.
+/// silkscreen and labels, a black board edge, silver pads and a white selection that stands
+/// clear of the teal and of every copper colour, all from the theme's 16-colour palette.
 const SOLIDCRAFT_95: Recipe = Recipe {
     background: "viewport_bottom",                                           // teal #008080
     grid: "sketch",                                                          // navy
@@ -135,8 +135,8 @@ const SOLIDCRAFT_95: Recipe = Recipe {
     hole: "viewport_bottom",
     via: "accent_soft",
     through_hole_pad: "accent_soft",
-    selection: "accent",              // navy
-    hover: "accent",                  // navy
+    selection: "hover_edge_halo",     // white
+    hover: "hover_edge_halo",         // white
     route_preview: "form_error_fill", // pale yellow
     collision: "app_bar_icon.2",      // cyan
     ratsnest: "accent_soft",

@@ -6,6 +6,7 @@ use pcbcraft_board_solid::{board1_xy, display_outline};
 use pcbcraft_engine::{
     board::{
         definition::{CopperBinding, GraphicPurpose},
+        drawing::Drawing,
         fill::subtract_display_openings,
         setup::{LayerPurpose, Side},
         view::{BoardView, CopperLayers, FootprintView, PadLand, PadView},
@@ -84,7 +85,7 @@ pub(super) fn visit(
             for drawing in drawings.iter().filter(|drawing| {
                 selected.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Mask && layer.side == Some(side))
             }) {
-                openings.extend(strokes(&drawing.points, drawing.closed, drawing.stroke_nm.unwrap_or(100_000))?);
+                openings.extend(drawing_strokes(drawing, drawing.stroke_nm.unwrap_or(100_000))?);
             }
             visit_region(&cut(&stock, &openings)?, mask_z, side, Material::Mask, mask.id, chord_nm, &mut emit)?;
             let visible_copper =
@@ -136,7 +137,7 @@ pub(super) fn visit(
                         continue;
                     }
                 }
-                for stroke in strokes(&drawing.points, drawing.closed, drawing.stroke_nm.unwrap_or(100_000))? {
+                for stroke in drawing_strokes(drawing, drawing.stroke_nm.unwrap_or(100_000))? {
                     let ink = clip_ink(stroke, &stock, &drills, max_drill).map_err(|error| explain(error, "clip board silkscreen stroke"))?;
                     visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, chord_nm, &mut emit)
                         .map_err(|error| explain(error, "mesh board silkscreen stroke"))?;
@@ -212,6 +213,30 @@ fn outer_pad_land(pad: &PadView, bottom: bool, side: Side, layer: Option<uuid::U
         Some(CopperLayers::Unconfigured { binding: CopperBinding::ComponentSide }) if bottom == (side == Side::Back) => pad.default_copper_land(),
         _ => None,
     }
+}
+
+/// Convert a board drawing into round-ended straight and circular-arc strokes.
+fn drawing_strokes(drawing: &Drawing, width: i64) -> Result<Vec<Regions>> {
+    if drawing.arcs.is_empty() {
+        return strokes(&drawing.points, drawing.closed, width);
+    }
+    let mut result = Vec::new();
+    let len = drawing.points.len();
+    let edge_count = if drawing.closed { len } else { len.saturating_sub(1) };
+    for edge in 0..edge_count {
+        let a = drawing.points[edge];
+        let b = drawing.points[(edge + 1) % len];
+        if let Ok(index) = drawing.arcs.binary_search_by_key(&edge, |arc| arc.edge) {
+            let arc = &drawing.arcs[index];
+            result.push(copper::drawing_arc_region(arc.center, a, b, arc.direction, width)?);
+        } else if a != b {
+            result.push(Regions::rounded_core(&[board1_xy(a), board1_xy(b)], width as f64 * 0.5)?);
+        }
+    }
+    if let [at] = drawing.points.as_slice() {
+        result.push(Regions::circle(board1_xy(*at), width)?);
+    }
+    Ok(result)
 }
 
 /// Convert authored artwork to round-ended strokes, including the closing edge of closed paths.
@@ -427,5 +452,121 @@ mod tests {
         assert_eq!(clipped.contains([0, 0]).unwrap(), Some(false));
         assert_eq!(clipped.contains([-1_250_000, 0]).unwrap(), Some(false));
         assert_eq!(clipped.contains([750_000, 0]).unwrap(), Some(true));
+    }
+
+    /// Curved silkscreen strokes (including 2-point circles) and curved mask openings
+    /// follow their circular arcs in 3D instead of collapsing to straight chords.
+    #[test]
+    fn curved_mask_and_silkscreen_drawings_render_circular_arcs() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &serde_json::json!({"create_board":true})).unwrap();
+        session
+            .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &serde_json::json!({"copper_layers":2,"expected_revision":session.revision()}))
+            .unwrap();
+        let layers = session.project().unwrap().boards().next().unwrap().layers();
+        let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let front_silk = layers.iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(Side::Front)).unwrap().id;
+        let front_mask = layers.iter().find(|layer| layer.purpose == LayerPurpose::Mask && layer.side == Some(Side::Front)).unwrap().id;
+        session
+            .apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &serde_json::json!({
+                    "layer": outline,
+                    "points": [
+                        {"x_nm": 0, "y_nm": 0},
+                        {"x_nm": 20_000_000, "y_nm": 0},
+                        {"x_nm": 20_000_000, "y_nm": 20_000_000},
+                        {"x_nm": 0, "y_nm": 20_000_000}
+                    ],
+                    "closed": true,
+                    "expected_revision": session.revision()
+                }),
+            )
+            .unwrap();
+        // Two-point closed circle centered at (10 mm, 10 mm), radius 4 mm, on front silkscreen.
+        session
+            .apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &serde_json::json!({
+                    "layer": front_silk,
+                    "points": [{"x_nm": 6_000_000, "y_nm": 10_000_000}, {"x_nm": 14_000_000, "y_nm": 10_000_000}],
+                    "closed": true,
+                    "stroke_nm": 200_000,
+                    "arcs": [
+                        {"edge": 0, "center": {"x_nm": 10_000_000, "y_nm": 10_000_000}, "direction": "clockwise"},
+                        {"edge": 1, "center": {"x_nm": 10_000_000, "y_nm": 10_000_000}, "direction": "clockwise"}
+                    ],
+                    "expected_revision": session.revision()
+                }),
+            )
+            .unwrap();
+        // Quarter-circle front mask opening centered at (10 mm, 10 mm), radius 6 mm, sweeping
+        // clockwise from (10 mm, 4 mm) to (16 mm, 10 mm) in Y-down (through ~(14.24 mm, 5.76 mm)).
+        session
+            .apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &serde_json::json!({
+                    "layer": front_mask,
+                    "points": [{"x_nm": 10_000_000, "y_nm": 4_000_000}, {"x_nm": 16_000_000, "y_nm": 10_000_000}],
+                    "closed": false,
+                    "stroke_nm": 600_000,
+                    "arcs": [
+                        {"edge": 0, "center": {"x_nm": 10_000_000, "y_nm": 10_000_000}, "direction": "clockwise"}
+                    ],
+                    "expected_revision": session.revision()
+                }),
+            )
+            .unwrap();
+
+        let view = session.project().unwrap().boards().next().unwrap();
+        let scene_layers = scene::layers(view);
+        let silk_index = scene_layers.iter().position(|layer| layer.id == front_silk).unwrap();
+        let mask_index = scene_layers.iter().position(|layer| layer.id == front_mask).unwrap();
+        let selection = Selection {
+            layers: scene::layer_bit(silk_index) | scene::layer_bit(mask_index),
+            visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
+            fill: None,
+            artwork_only: false,
+        };
+        let mut silk_min_y = f64::INFINITY;
+        let mut silk_max_y = f64::NEG_INFINITY;
+        let mut mask_triangles = Vec::new();
+        visit(view, 1_600_000, copper::RASTER_OFFSET_MM, Detail::STANDARD, selection, |material, _, triangle| match material {
+            Material::Silkscreen => {
+                for p in triangle {
+                    silk_min_y = silk_min_y.min(p.y);
+                    silk_max_y = silk_max_y.max(p.y);
+                }
+            }
+            Material::Mask => mask_triangles.push(triangle),
+            _ => {}
+        })
+        .unwrap();
+        // Board/1 negates Y: circle centered at y = -10 mm with radius 4 mm spans roughly [-14.1, -5.9] mm.
+        // Straight chords would stay within [-10.1, -9.9] mm.
+        assert!(silk_min_y < -13.9 && silk_max_y > -6.1, "expected curved silkscreen circle extent, got [{silk_min_y}, {silk_max_y}]");
+
+        // In board/1, the mask arc midpoint is (10 + 6/sqrt(2), -(10 - 6/sqrt(2))) ≈ (14.2426, -5.7574) mm,
+        // while the straight chord midpoint is (13.0, -7.0) mm.
+        let point_in_triangle = |px: f64, py: f64, tri: &[Vec3; 3]| {
+            let sign = |a: Vec3, b: Vec3| (px - b.x) * (a.y - b.y) - (a.x - b.x) * (py - b.y);
+            let d1 = sign(tri[0], tri[1]);
+            let d2 = sign(tri[1], tri[2]);
+            let d3 = sign(tri[2], tri[0]);
+            let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+            let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+            !(has_neg && has_pos)
+        };
+        let offset = 6.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let arc_mid = (10.0 + offset, -(10.0 - offset));
+        let chord_mid = (13.0, -7.0);
+        assert!(
+            !mask_triangles.iter().any(|tri| point_in_triangle(arc_mid.0, arc_mid.1, tri)),
+            "curved mask opening should cut solder mask at the arc midpoint {arc_mid:?}"
+        );
+        assert!(
+            mask_triangles.iter().any(|tri| point_in_triangle(chord_mid.0, chord_mid.1, tri)),
+            "curved mask opening should keep solder mask intact at the chord midpoint {chord_mid:?}"
+        );
     }
 }

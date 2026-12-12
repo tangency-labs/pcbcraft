@@ -1245,3 +1245,37 @@ fn exclusive_required_forms_added_beside_an_old_form_are_compatible() {
     let changes = differences(existing, with(exclusive, json!(["marked"])));
     assert!(changes.iter().any(|change| change.starts_with("breaking:") && change.contains("params.oneOf")), "changed oneOf: {changes:?}");
 }
+
+/// Widening an integer column field to `oneOf [old, array]` is compatible only while the old arm
+/// is kept unchanged and the new arm's type is disjoint from it; each listed case (overlapping or
+/// untyped arm, tightened or duplicated old arm, extra sibling keyword) must stay breaking.
+#[test]
+fn disjoint_type_one_of_widening_is_compatible_only_when_old_arm_is_preserved_and_disjoint() {
+    let old_col = json!({"type": "integer", "minimum": 0, "maximum": 63});
+    let wrap = |field: Value| {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"number": field}
+        })
+    };
+    let array_arm = json!({"type": "array", "minItems": 1, "maxItems": 8, "items": old_col});
+    let ok = differences(wrap(old_col.clone()), wrap(json!({"oneOf": [old_col, array_arm]})));
+    assert_eq!(ok.len(), 1, "{ok:?}");
+    assert!(ok[0].starts_with("compatible:"), "{ok:?}");
+
+    for (case, bad) in [
+        ("overlapping number type", json!({"oneOf": [old_col, {"type": "number"}]})),
+        ("untyped other arm", json!({"oneOf": [old_col, {}]})),
+        ("tightened old arm", json!({"oneOf": [{"type": "integer", "minimum": 0, "maximum": 31}, array_arm]})),
+        ("duplicate old arm", json!({"oneOf": [old_col, old_col]})),
+        ("extra sibling keyword", json!({"oneOf": [old_col, array_arm], "minimum": 0})),
+    ] {
+        let changes = differences(wrap(old_col.clone()), wrap(bad));
+        assert!(changes.iter().any(|change| change.starts_with("breaking:")), "{case}: {changes:?}");
+    }
+
+    let with_default = json!({"type": "integer", "minimum": 0, "maximum": 63, "default": 0});
+    let default_changes = differences(wrap(with_default.clone()), wrap(json!({"oneOf": [with_default, array_arm]})));
+    assert!(default_changes.iter().any(|change| change.starts_with("breaking:")), "default moved: {default_changes:?}");
+}

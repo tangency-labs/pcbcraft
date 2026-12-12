@@ -248,7 +248,7 @@ impl CopperKeepouts {
     }
 }
 
-/// Refuse added tracks and vias that enter a footprint rule area forbidding them on their
+/// Refuse added straight/circular tracks and vias that enter a footprint rule area forbidding them on their
 /// layer, as route planning does. The refusal names the area and its owner's footprint ID,
 /// as inspection and the design check report it. Commands
 /// that only move or resize existing copper leave it to the design check, so a violation
@@ -258,8 +258,9 @@ pub(super) fn refuse_added_copper(view: BoardView<'_>, added: &BTreeSet<uuid::Uu
     use crate::CommandError;
     let tracks: Vec<_> = view.tracks().iter().filter(|track| added.contains(&track.id)).collect();
     let vias: Vec<_> = view.vias().iter().filter(|via| added.contains(&via.id)).collect();
+    let arcs: Vec<_> = view.arc_tracks().iter().filter(|arc| added.contains(&arc.id)).collect();
     // Only the areas restricting the added kinds count toward the geometry limit.
-    let kinds: Vec<_> = [(Restriction::Tracks, !tracks.is_empty()), (Restriction::Vias, !vias.is_empty())]
+    let kinds: Vec<_> = [(Restriction::Tracks, !tracks.is_empty() || !arcs.is_empty()), (Restriction::Vias, !vias.is_empty())]
         .into_iter()
         .filter_map(|(kind, added)| added.then_some(kind))
         .collect();
@@ -277,6 +278,9 @@ pub(super) fn refuse_added_copper(view: BoardView<'_>, added: &BTreeSet<uuid::Uu
     };
     for track in tracks {
         refuse(&Contour::segment(track.start, track.end, track.width_nm)?, &[track.layer], Restriction::Tracks, "track")?;
+    }
+    for arc in arcs {
+        refuse(&Contour::circular(arc)?, &[arc.layer], Restriction::Tracks, "track")?;
     }
     if !vias.is_empty() {
         let copper: Vec<_> =

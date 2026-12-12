@@ -16,6 +16,8 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+mod arcs;
+
 const WIDTH: i64 = 250_000;
 
 /// Suspension preserves the exact synchronous plan, with bounded probe progress and no edits.

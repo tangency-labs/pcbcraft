@@ -102,6 +102,24 @@ pub fn named_text(ui: &mut Ui, label: &str, value: &mut String, handle: impl Int
     response
 }
 
+/// A labelled multi-line field in the same label column as [`text`], for text whose line breaks
+/// are content, such as a sheet note: Enter starts a new line. It shows `rows` lines (1–16,
+/// scrolling past them) and takes at most `limit` characters; the caller owns validation. Its
+/// accessible name is `label`, and it publishes `field:{label}` and `handle` as live targets.
+pub fn named_text_area(ui: &mut Ui, label: &str, value: &mut String, handle: impl Into<String>, rows: usize, limit: usize) -> egui::Response {
+    let t = Tokens::get();
+    let handle = handle.into();
+    ui.horizontal_top(|ui| {
+        let label_response = ui.add_sized(vec2(72.0, t.control_height), egui::Label::new(label).halign(Align::Min));
+        let id = ui.make_persistent_id(("named_text_area", handle.as_str()));
+        let response = crate::controls::text_area(ui, label, id, value, rows, limit).labelled_by(label_response.id);
+        crate::automation::publish(ui, &response, format!("field:{label}"));
+        crate::automation::publish(ui, &response, handle);
+        response
+    })
+    .inner
+}
+
 /// A labelled single-line field whose empty state shows `hint` dimmed, such as an inherited
 /// value. Its accessible and automation names come from `label`, like [`text`].
 pub fn text_hint(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> egui::Response {

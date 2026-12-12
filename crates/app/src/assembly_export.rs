@@ -163,7 +163,7 @@ impl PcbApp {
         let file = self.session.export_bom(&params).map_err(|error| error.to_string())?;
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.file_notice = None;
-        self.fabrication_exports.start_file(ctx, file.name, file.bytes, directory)
+        self.fabrication_exports.start_file(ctx, board_outputs::Kind::Bom, file.name, file.bytes, directory)
     }
 
     /// Capture the BOM and placement ZIP of Base (an empty `build`) or a variant and start its

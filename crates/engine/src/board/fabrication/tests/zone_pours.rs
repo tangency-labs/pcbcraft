@@ -977,6 +977,63 @@ fn manufacturing_review_draws_pour_copper() {
     }
 }
 
+/// Set every zone's minimum width through the shared command, then pour copper again.
+fn set_min_width(s: &mut Session, width_nm: i64) {
+    for zone in view(s).zones().to_vec() {
+        let options = Options { min_width_nm: width_nm, ..zone.options };
+        s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).unwrap();
+    }
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+}
+
+/// #855: a short foreign track parallel to a zone edge, with its clearance edge exactly on that
+/// edge, so its round ends touch the outline tangentially. DRC passes the fill and export
+/// refuses it; a 0.1 mm minimum width removes the cusps, and the same board then exports.
+#[test]
+fn a_minimum_width_lets_a_fill_touching_a_clearance_tangentially_export() {
+    let mut s = notched_board();
+    let front = copper_layers(&s)[0];
+    let v = view(&s);
+    let margin = v.effective_rules().values.clearance_nm + crate::board::fill::CLEARANCE_RESERVE_NM;
+    let width = v.tracks()[0].width_nm;
+    let bottom = 24 * MM;
+    route(&mut s, front, &[at(15 * MM, bottom + width / 2 + margin), at(20 * MM, bottom + width / 2 + margin)]).unwrap();
+    let points = [(13, 24), (24, 24), (24, 34), (13, 34)].map(|(x, y)| at(x * MM, y * MM));
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    s.apply(ADD_ZONE, &json!({"target":pad_target(&s, true),"layer":front,"points":points,"options":options,"expected_revision":s.revision()}))
+        .unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    assert!(s.export_fabrication(&json!({})).is_err());
+
+    set_min_width(&mut s, 100_000);
+    let v = view(&s);
+    let fill = v.filled_zones().unwrap().unwrap();
+    assert!(fill.problems.is_empty(), "{:?}", fill.problems);
+    assert!(!fill.zones[0].islands.is_empty());
+    s.export_fabrication(&json!({})).unwrap();
+}
+
+/// The 500 nm strip of the refusal test above is a neck narrower than the minimum width, so
+/// the fill drops it and the board exports; the wide copper on either side remains.
+#[test]
+fn a_minimum_width_removes_a_strip_export_would_refuse() {
+    let mut s = notched_board();
+    let front = copper_layers(&s)[0];
+    let v = view(&s);
+    let margin = v.effective_rules().values.clearance_nm + crate::board::fill::CLEARANCE_RESERVE_NM;
+    let width = v.tracks()[0].width_nm;
+    let x = 4 * MM + width + 2 * margin + 500;
+    route(&mut s, front, &[at(x, 0), at(x, 10 * MM)]).unwrap();
+    add_pours(&mut s, Connection::Solid, true);
+    assert!(s.export_fabrication(&json!({})).is_err());
+    let strip = at(4 * MM + width / 2 + margin + 250, 5 * MM);
+    set_min_width(&mut s, 100_000);
+    let fill = view(&s).filled_zones().unwrap().unwrap();
+    let front_islands: Vec<_> = fill.zones.iter().filter(|zone| zone.layer == front).flat_map(|zone| &zone.islands).collect();
+    assert!(front_islands.iter().all(|island| island.region.contains([strip.x_nm, strip.y_nm]).unwrap() != Some(true)));
+    assert!(front_islands.iter().any(|island| island.region.contains([20 * MM, 30 * MM]).unwrap() == Some(true)));
+    s.export_fabrication(&json!({})).unwrap();
+}
 /// Each object a read-back Gerber file draws, as its aperture function and attributes with
 /// its geometry in command order, sorted so that object order does not matter but vertex
 /// order and the attribute-to-geometry association do. Aperture codes are replaced by the

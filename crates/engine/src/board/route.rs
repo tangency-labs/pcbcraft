@@ -9,7 +9,9 @@
 //! DRC uses. The search is deterministic and bounded by a probe budget and a cancellation flag.
 //! Both shove modes return track replacements for atomic placement. The via-enabled mode can
 //! also move a through via and its attached track endpoints when the incoming copper hits it.
-//! Pads and locked copper stay fixed. Each through-via move is checked on every copper layer.
+//! Pads, circular arcs and locked copper stay fixed. Each through-via move is checked on every
+//! copper layer. A via touching current filled copper of its own net stays fixed (see the
+//! `pours` module).
 use super::clearance::ClearanceQuery;
 use crate::{CommandError, Session, schematic::Point};
 use serde::Serialize;
@@ -18,6 +20,7 @@ use uuid::Uuid;
 
 mod hull;
 mod posture;
+pub(in crate::board) mod pours;
 mod preparation;
 mod search;
 pub(in crate::board) use search::Search;
@@ -40,18 +43,10 @@ pub const DEFAULT_BUDGET: usize = 4096;
 /// The largest accepted probe budget.
 pub const MAX_BUDGET: usize = 65_536;
 
-/// Connected moves use routed copper. An enabled pour is relevant even if its
-/// calculation is pending, until the user explicitly removes pours.
+/// Whether derived pours can hold plane connections that moved copper must keep. An enabled
+/// pour is relevant even if its calculation is pending, until the user explicitly removes pours.
 pub(super) fn has_enabled_zone_pours(view: super::view::BoardView<'_>) -> bool {
     !view.zones().is_empty() && view.zone_fill_enabled()
-}
-
-/// Require explicit removal of pours before dragging tracks or displacing vias.
-pub(super) fn check_joint_drag_pours(view: super::view::BoardView<'_>) -> Result<(), CommandError> {
-    if has_enabled_zone_pours(view) {
-        return Err(CommandError::Unavailable("Use Remove pours before dragging tracks or moving vias on a board with zones.".into()));
-    }
-    Ok(())
 }
 
 /// One planning request on one copper layer. `previous` is the caller's last result for the
@@ -188,10 +183,12 @@ pub fn walkaround(query: &ClearanceQuery, request: &Request, budget: usize, canc
     search::complete(query, request, budget, cancel)
 }
 
-/// Reject malformed requests before any search work or asynchronous capture.
+/// Reject malformed requests before any search work or asynchronous capture. Circular copper
+/// arcs are fixed obstacles checked by the query's exact sweep predicates; stored teardrop
+/// intents still refuse, because the query does not project their copper.
 fn validate(query: &ClearanceQuery, request: &Request, budget: usize) -> Result<(), CommandError> {
     if let Some(view) = query.authority().view() {
-        view.require_linear_copper().map_err(CommandError::Unavailable)?;
+        view.require_no_teardrops().map_err(CommandError::Unavailable)?;
     }
     if !crate::wire::valid_point(&request.head)
         || !crate::wire::valid_point(&request.target)

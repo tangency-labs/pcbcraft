@@ -15,7 +15,99 @@ use pcbcraft_engine::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+/// Derived package-map review, sorted pad inventory, and terminal options cached across frames
+/// until the document revision, selected package, or resolved symbol/footprint changes.
+#[derive(Debug)]
+struct PackageMapCache {
+    session_revision: u64,
+    package_id: String,
+    symbol: Arc<pcbcraft_engine::schematic::SymbolDefinition>,
+    footprint: Arc<pcbcraft_engine::board::definition::FootprintDefinition>,
+    review: pcbcraft_engine::library::parts::PackageMapReview,
+    footprint_pad_set: BTreeSet<String>,
+    pads: Vec<String>,
+    removed: BTreeSet<String>,
+    pad_terminal: BTreeMap<String, String>,
+    options: Vec<(String, String)>,
+    option_labels: BTreeMap<String, String>,
+}
+
+impl PackageMapCache {
+    /// Return whether this cached review and pad index still match the current revision and definitions.
+    fn matches(
+        &self,
+        session_revision: u64,
+        package_id: &str,
+        symbol: &Arc<pcbcraft_engine::schematic::SymbolDefinition>,
+        footprint: &Arc<pcbcraft_engine::board::definition::FootprintDefinition>,
+    ) -> bool {
+        self.session_revision == session_revision
+            && self.package_id == package_id
+            && Arc::ptr_eq(&self.symbol, symbol)
+            && Arc::ptr_eq(&self.footprint, footprint)
+    }
+
+    /// Compute the bounded package-map review, sorted pad inventory, and terminal options once per change.
+    fn build(
+        session_revision: u64,
+        package_id: &str,
+        symbol: &Arc<pcbcraft_engine::schematic::SymbolDefinition>,
+        footprint: &Arc<pcbcraft_engine::board::definition::FootprintDefinition>,
+        package: &pcbcraft_engine::library::parts::Package,
+    ) -> Self {
+        let review = package.review_definitions(symbol, footprint);
+        let footprint_pad_set: BTreeSet<String> = footprint.pads.iter().map(|pad| pad.number.clone()).collect();
+        let mut pads: Vec<String> = footprint.pads.iter().map(|pad| pad.number.clone()).collect();
+        let removed: BTreeSet<String> = package
+            .mapping
+            .values()
+            .flatten()
+            .chain(&package.unconnected_pads)
+            .filter(|pad| !footprint_pad_set.contains(pad.as_str()))
+            .cloned()
+            .collect();
+        pads.extend(removed.iter().cloned());
+        pcbcraft_engine::authoring::natural_sort(&mut pads);
+        let mut pad_terminal: BTreeMap<String, String> = BTreeMap::new();
+        for (id, mapped) in &package.mapping {
+            for pad in mapped {
+                pad_terminal.entry(pad.clone()).or_insert_with(|| id.clone());
+            }
+        }
+        for pad in &package.unconnected_pads {
+            pad_terminal.entry(pad.clone()).or_insert_with(|| "__nc".into());
+        }
+        let mut options = vec![(String::new(), "Unassigned".into()), ("__nc".into(), "Unconnected".into())];
+        options.extend(
+            symbol
+                .pins()
+                .iter()
+                .map(|pin| (pin.number.clone(), format!("{}{}", pin.number, pin.name.as_ref().map(|name| format!(" · {name}")).unwrap_or_default()))),
+        );
+        if let Some(rest) = options.get_mut(2..) {
+            rest.sort_by(|a, b| pcbcraft_engine::authoring::natural_cmp(&a.0, &b.0));
+        }
+        let option_labels: BTreeMap<String, String> = options.iter().cloned().collect();
+        Self {
+            session_revision,
+            package_id: package_id.to_owned(),
+            symbol: Arc::clone(symbol),
+            footprint: Arc::clone(footprint),
+            review,
+            footprint_pad_set,
+            pads,
+            removed,
+            pad_terminal,
+            options,
+            option_labels,
+        }
+    }
+}
 
 /// Authored records and field input survive pane changes until publication or explicit discard.
 #[derive(Debug)]
@@ -28,6 +120,7 @@ pub(crate) struct Document {
     error: Option<String>,
     symbol_camera: crate::library_preview::Camera,
     footprint_camera: crate::library_preview::Camera,
+    package_map_cache: Option<PackageMapCache>,
 }
 impl Document {
     /// Admit a bounded session document while keeping navigation and invalid field input disposable.
@@ -45,6 +138,7 @@ impl Document {
             error: None,
             symbol_camera: Default::default(),
             footprint_camera: Default::default(),
+            package_map_cache: None,
         })
     }
     /// Invalid typed input participates in close/deletion protection even before it is applied.
@@ -59,6 +153,7 @@ impl Document {
         }
         self.session.history(revision, redo)?;
         self.pending.clear();
+        self.package_map_cache = None;
         Ok(())
     }
 }

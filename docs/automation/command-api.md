@@ -4,8 +4,31 @@
 
 `list_commands` returns full command descriptors, including titles, summaries
 and parameter schemas, as its first text part. Use `detail: false` for a
-compact list of command IDs, opening summary sentences and window scopes, with
-or without `filter`. Passing a `filter` that is non-empty after trimming runs the
+compact list. Without `filter`, the compact list, together with the metadata
+part, stays within 40,000 characters however large the catalog grows. That
+leaves room for the JSON escaping of the reply under the 50,000 characters
+beyond which some clients move a tool result to a file the agent cannot open
+(#636). It lists commands
+by static usage rank in three tiers:
+
+1. the most used commands, with their IDs, opening summary sentences and window
+   scopes; tier 1 is guaranteed half of the characters left for the list;
+2. less common commands, with their IDs and titles (and window scopes);
+3. every other command, folded into one line per namespace, such as
+   `{"namespace": "pcb", "more": 12, "summary": "12 more pcb commands: use search"}`.
+   Should those lines not fit, or crowd top commands out of tier 1, they fold
+   into one `{"more": N, "summary": "N more commands: use search"}` line.
+
+Folded lines carry no `id`. Searching with `filter` (a command's ID, or for
+example `"pcb."` for a namespace) finds every command, folded ones included,
+and `describe_commands` describes them. While the whole catalog fits, every
+command is listed as in tier 1, most used first. The ranks are a static table,
+`SEEDED_USAGE_ORDER` in `crates/engine/src/command_rank.rs`, hand-seeded around
+common schematic and board workflows and meant to be tuned from recorded
+command usage (`usage_order_from_counts`); they sit beside the catalog, so
+descriptors, their contracts, `catalog_revision` and `command_api_version` do
+not change with them. With `filter`, every compact match carries its ID,
+opening summary sentence and window scope. Passing a `filter` that is non-empty after trimming runs the
 shared ranked keyword and EDA-synonym search across command IDs, titles and
 summaries and returns the matches in ranked order in both modes. With `detail`
 true or omitted, a filtered search returns full summaries and parameter schemas
@@ -13,8 +36,9 @@ for at most the top 5 matches and compact descriptors without a parameter
 schema for any further matches, so a caller can invoke one of the top 5 in one
 round trip but needs `describe_command` for a later match's parameter schema
 before invoking it. With `detail: false` every match is compact. A whitespace-only `filter` counts as
-absent: the full unfiltered catalog comes back, honoring `detail` (full
-descriptors by default), without the top-5 cap.
+absent: the unfiltered catalog comes back, honoring `detail` (full
+descriptors by default, the three-tier compact list with `detail: false`),
+without the top-5 cap.
 In a headless session, a command its scope refuses also carries
 `"allowed": false`, and `allowed_only: true` leaves those commands out (before
 applying the top-5 detail cap on filtered searches); see
@@ -30,7 +54,8 @@ second text part reads
 plus `scope` in a headless session. The result's `structuredContent` holds the
 same fields and the listed commands under `commands`, so a client that reads
 only `structuredContent` gets the same list as the first text part. Both lists
-honor `filter`, `allowed_only` and `detail`. The
+honor `filter`, `allowed_only` and `detail` (the compact list ranks and folds
+only the commands left after `allowed_only`). The
 `catalog_revision` covers the unfiltered catalog. `describe_commands` uses the same two-part text and
 `structuredContent` envelope: `commands` holds the requested descriptors in
 order, with the same `"allowed": false` marks when out of scope, and per-entry
@@ -263,7 +288,7 @@ a malformed reply from another editor may omit the facts it describes.
 | Code | Meaning |
 | --- | --- |
 | `unknown_command` | No command has the requested id. |
-| `invalid_params` | The parameters are a non-null scalar or array, name a parameter the command does not describe, leave out a required one, have the wrong type or range, or fail the command's own checks. Some command checks name the rule in `details.reason`, such as the [matching-group refusals](../formats/matching-groups.md#refusals). When a board edit (adding, moving or pasting copper, moving footprints or changing a pad) is refused because it would connect two nets, `details` says where: `nets` (the two net names), `edited` (`id` and `kind` of the edited track, via, arc or pad, plus `segment` for a `pcb.add_tracks` track or `vertex` for its via), `obstacle` (`id` and `kind` of the copper it touches), `layer` (the copper layer ID, or `null` when the contact spans several layers) and `at` (a point on both objects' copper, or `null` when none was found). The nets in `details` and in the message are the two that this touch joins. A join that cannot be traced to one touch, or lies in a very large copper island, keeps empty `details`. A `pcb.reshape_tracks` drag in `highlight`, `shove` or `shove_vias` mode that also violates clearance reports its clearance `blockers` instead. Other refusals have empty details. |
+| `invalid_params` | The parameters are a non-null scalar or array, name a parameter the command does not describe, leave out a required one, have the wrong type or range, or fail the command's own checks. Some command checks name the rule in `details.reason`, such as the [matching-group refusals](../formats/matching-groups.md#refusals). When a board edit (adding, moving or pasting copper, moving footprints or changing a pad) is refused because it would connect two nets, `details` says where: `nets` (the two net names), `edited` (`id` and `kind` of the edited track, via, arc or pad, plus `segment` for a `pcb.add_tracks` track or `vertex` for its via), `obstacle` (`id` and `kind` of the copper it touches), `layer` (the copper layer ID, or `null` when the contact spans several layers) and `at` (a point on both objects' copper, or `null` when none was found). The nets in `details` and in the message are the two that this touch joins. A join that cannot be traced to one touch, or lies in a very large copper island, keeps empty `details`. A `pcb.reshape_tracks` drag in `highlight`, `shove` or `shove_vias` mode that also violates clearance reports its clearance `blockers` instead. A `pcb.add_via` without `target` inside zones of several nets has `details.reason` `choose_via_net` and the active nets in `details.choices` (see [via net assignments](../pcb/via-net-assignments.md)). Other refusals have empty details. |
 | `unavailable` | The command cannot run in the current state: no project is open, nothing to undo, a dialog or file operation is open in the editor, and similar; also a headless-only command sent to an open editor. When the refusal is because the open editor is held, `details.blocker` is `dialog`, `file_operation` or `project_action`, and a dialog adds `details.dialog` (`kind`, `title`, `window`, `dismiss`, as `inspect_editor` reports it). A refusal for an earlier reason, such as an inline text edit in progress, has no `details.blocker`. |
 | `stale_revision` | The request was prepared against an earlier revision. `details.current_revision` gives the current one. For annotation, `details.part_instances` names affected parts; preview again instead of retrying a stale token. |
 | `not_found` | An ID names nothing in the project, such as a deleted wire, symbol, net label, sheet or footprint. Some commands report an ID that is not of the expected form the same way, others as `invalid_params`. |

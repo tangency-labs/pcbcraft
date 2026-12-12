@@ -226,6 +226,32 @@ fn a_concave_notch_is_off_the_board() {
     assert!(scene.clear("footprint-1", false, mm([6, 5, 8, 7])), "touching the notch edge is allowed");
 }
 
+/// A curved Board Outline edge blocks a box its arc passes through even though the straight
+/// chord between its ends misses the box, and leaves a box between the arc and the chord clear.
+#[test]
+fn a_curved_outline_edge_blocks_by_its_arc_not_its_chord() {
+    let mut session = routed_fixture();
+    let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    let mm = |x: i64, y: i64| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 };
+    let (start, end) = (mm(0, 10), mm(20, 10));
+    let arcs = json!([{"edge":0,"center":mm(10, 10),"direction":"clockwise"}]);
+    let params = json!({"layer":layer,"points":[start,end],"arcs":arcs,"closed":false,"expected_revision":session.revision()});
+    session.apply(ADD_DRAWING, &params).unwrap();
+    let board = view(&session);
+    let (min, max) = board.outline_bounds().unwrap();
+    // The half circle of radius 10 mm bulges to one side of the chord y = 10 mm.
+    let up = min.y_nm < 10_000_000;
+    assert!(if up { min.y_nm == 0 } else { max.y_nm == 20_000_000 }, "{min:?} {max:?}");
+    let edge_bounds = Some([min.x_nm, min.y_nm, max.x_nm, max.y_nm]);
+    let scene = Scene { obstacles: Vec::new(), edge_bounds, outline: board.outline_edges(), gap: 0 };
+    let side = |b: Box2| if up { b.map(|v| v * 1_000_000) } else { [b[0], 20 - b[3], b[2], 20 - b[1]].map(|v| v * 1_000_000) };
+    // The arc runs from y = 5.64 mm at x = 1 mm to y = 2.86 mm at x = 3 mm through this box.
+    let crossed = side([1, 3, 3, 5]);
+    assert!(!crosses(crossed, start, end), "the chord misses the box");
+    assert!(!scene.clear("footprint-1", false, crossed), "the arc blocks the box");
+    assert!(scene.clear("footprint-1", false, side([8, 6, 12, 8])), "a box between the arc and its chord stays clear");
+}
+
 /// An open Board Outline path inside a closed board does not flip which side counts as inside:
 /// the reference moves below the part exactly as it does without the path.
 #[test]

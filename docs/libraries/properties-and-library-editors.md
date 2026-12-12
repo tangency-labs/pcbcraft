@@ -153,6 +153,22 @@ Footprint **Definition** properties can enable a generated silkscreen reference
 and set its default X/Y offset. The editor shows the whole `REF` at that position
 and warns below the offset fields when that template may violate the default pad clearance.
 The native definition retains the offset when exported or forked.
+The same properties can mark the footprint as requiring a courtyard, so the
+library check reports it while it has pads and no courtyard outline. A selected
+courtyard outline, including an existing courtyard rectangle, shows optional
+minimum and maximum heights in millimeters. You can set them without redrawing
+or changing the rectangle's size or rotation. Leaving a field empty keeps the
+board surface or no upper limit. Two supported courtyard polygons can share
+plan area if their height bands are disjoint or only touch. For unsupported
+shapes such as circles, the checker compares combined plan bounds and enclosing
+height bands instead, so it can warn even when no individual bands overlap.
+Regenerating a courtyard with **Replace existing courtyard** keeps the height
+band the replaced outlines share, and the dialog names it before you press
+**Generate**. If the replaced outlines have different bands, the dialog lists
+them and **Generate** stays disabled until you choose **Replace without a height
+band**; the new outline then has no band, and Undo restores the old outlines.
+Over MCP, `generate_courtyard` refuses that case unless `discard_height_bands`
+is `true`.
 
 The same properties show the assembly label. By default it sits at the body
 centre with no rotation and the default text size. **Custom label position**,
@@ -163,7 +179,7 @@ value it replaced. **Reset assembly label** returns
 every setting to its default. The canvas previews `REF` at the resolved
 position, rotation and size on the fabrication layer. The settings are an
 optional record: changing them leaves the authoring format unchanged, and
-exports write [`pcbcraft-footprint/21`](footprint-schema.md#assembly-label).
+exports write [`pcbcraft-footprint/22`](footprint-schema.md#assembly-label).
 Live MCP sets them with the `app.library_edit` `metadata` action's optional
 `assembly_label` member. Omitting it keeps the current settings, while `null`
 or `{}` resets them to the defaults. An object sets the settings with the members
@@ -226,8 +242,12 @@ symbol drafts start at `pcbcraft-library-item/1` and `pcbcraft-library-item/2`,
 respectively. Adding an alternate pin function or opening a version-5 native
 symbol for editing uses `pcbcraft-library-item/5`. Removing the last alternate
 keeps that version. Footprint drafts use `pcbcraft-library-item/1` by default,
-`pcbcraft-library-item/3` with non-plated holes, and `pcbcraft-library-item/4` with
-plated slots. The envelope records definition identity,
+`pcbcraft-library-item/3` with non-plated holes, `pcbcraft-library-item/4` with
+plated slots, `pcbcraft-library-item/9` with per-layer pad stacks,
+`pcbcraft-library-item/10` with format-14 extended footprint records, and
+`pcbcraft-library-item/11` with windowed paste openings. A
+footprint draft with a courtyard height or the courtyard requirement uses
+`pcbcraft-library-item/13` until both are removed. The envelope records definition identity,
 revision, provenance (including a forked footprint’s original source record and
 a version-9 symbol’s [`source`](symbol-schema.md#source-provenance), kept in
 `pcbcraft-library-item/12`)
@@ -264,7 +284,7 @@ edits. Live clients use `app.library_document_browse` with the editor pane's `vi
 Export Native Definition writes a new standalone file. Exports and new
 published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols, or
 the wider format the draft has moved to or was opened in, and
-[`pcbcraft-footprint/21`](footprint-schema.md) for footprints, including after
+[`pcbcraft-footprint/22`](footprint-schema.md) for footprints, including after
 optional records are removed. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before

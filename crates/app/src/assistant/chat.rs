@@ -948,6 +948,19 @@ mod tests {
         assert_eq!(listed, served);
     }
 
+    /// The assistant note points to the workflow guide the MCP server lists as a resource.
+    #[test]
+    fn the_assistant_note_points_to_the_served_workflow_guide() {
+        let mut server = pcbcraft_mcp::Server::new(Box::new(pcbcraft_mcp::Headless::default()));
+        let listed = server.handle(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "resources/list"})).unwrap_or_default();
+        let guide = listed["result"]["resources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|r| r["uri"].as_str().filter(|uri| uri.starts_with("pcbcraft://guides/")));
+        assert!(guide.is_some_and(|uri| acp::SYSTEM_NOTE.contains(uri)), "{listed}");
+    }
+
     /// The token file holds the secret, is the user's alone and goes when its folder is dropped.
     #[test]
     fn the_token_file_is_private_and_removed_with_its_folder() -> std::io::Result<()> {

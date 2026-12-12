@@ -34,7 +34,7 @@ pub fn normalized_path(path: &[Point]) -> Result<Vec<Point>, CommandError> {
     }
     let mut path = path.to_vec();
     simplify(&mut path);
-    loops::erase_path_loops(&mut path, &mut 200_000)?;
+    loops::erase_path_loops(&mut path, &[], &mut 200_000)?;
     Ok(path)
 }
 
@@ -93,11 +93,18 @@ impl Lineage {
 
 /// Remove repeated, redundant collinear and doubled-back points without changing the endpoints.
 fn simplify(path: &mut Vec<Point>) {
+    simplify_keeping(path, &[]);
+}
+
+/// [`simplify`], except that a doubled-back point stays when removing it would take one of
+/// `keep` (a label or power pin on the route) off the path; straight-run points still go.
+fn simplify_keeping(path: &mut Vec<Point>, keep: &[Point]) {
     path.dedup();
     let mut i = 1;
     while i + 1 < path.len() {
         let (a, b, c) = (path[i - 1], path[i], path[i + 1]);
-        if (a.x_nm == b.x_nm && b.x_nm == c.x_nm) || (a.y_nm == b.y_nm && b.y_nm == c.y_nm) {
+        let drops = |p: Point| (on_segment(p, a, b) || on_segment(p, b, c)) && !on_segment(p, a, c);
+        if ((a.x_nm == b.x_nm && b.x_nm == c.x_nm) || (a.y_nm == b.y_nm && b.y_nm == c.y_nm)) && !keep.iter().any(|&p| drops(p)) {
             path.remove(i);
             path.dedup();
             i = i.saturating_sub(1).max(1);
@@ -358,7 +365,8 @@ impl Edit {
             let mut mutated = false;
             if pins.len() == 2 && pins[0].1 != pins[1].1 {
                 // A route can span or overlap the pins' run only when its box meets that run's box.
-                let run = super::route_bounds(&Wire { ordinal: 0, endpoints: [pins[0].0, pins[1].0], bends: None }, pins[0].1, pins[1].1);
+                let run =
+                    super::route_bounds(&Wire { ordinal: 0, endpoints: [pins[0].0, pins[1].0], bends: None, locked: false }, pins[0].1, pins[1].1);
                 self.wires_meeting(run, &mut query);
                 let mut spans = Vec::new();
                 let mut crosses_branch = false;
@@ -433,7 +441,7 @@ impl Edit {
             return Err(CommandError::CapExceeded("the schematic wire limit has been reached".into()));
         }
         let ordinal = self.id()?;
-        Arc::make_mut(&mut self.project.sheet_mut().wires).push(Wire { ordinal, endpoints: [a.min(b), a.max(b)], bends: None });
+        Arc::make_mut(&mut self.project.sheet_mut().wires).push(Wire { ordinal, endpoints: [a.min(b), a.max(b)], bends: None, locked: false });
         Ok(())
     }
 
@@ -829,7 +837,7 @@ impl Edit {
         }
         let ordinal = self.id()?;
         let bends = super::interior(path)?;
-        Arc::make_mut(&mut self.project.sheet_mut().wires).push(Wire { ordinal, endpoints, bends: Some(bends) });
+        Arc::make_mut(&mut self.project.sheet_mut().wires).push(Wire { ordinal, endpoints, bends: Some(bends), locked: false });
         self.touched.insert(ordinal);
         self.preferred.insert(ordinal);
         Ok(())
@@ -862,7 +870,7 @@ impl Edit {
         let wires = Arc::make_mut(&mut self.project.sheet_mut().wires);
         wires[index].endpoints[1] = node;
         wires[index].bends = Some(super::interior(&left)?);
-        wires.push(Wire { ordinal, endpoints: [node, wire.endpoints[1]], bends: Some(super::interior(&right)?) });
+        wires.push(Wire { ordinal, endpoints: [node, wire.endpoints[1]], bends: Some(super::interior(&right)?), locked: wire.locked });
         self.touched.extend([id, ordinal]);
         self.lineage.split(id, ordinal);
         if self.preferred.contains(&id) {
@@ -1087,6 +1095,18 @@ impl Edit {
         Ok(())
     }
 
+    /// Where labels and power pins sit: the contacts a route passes. Loop removal and
+    /// straightening must keep each one on the route that carries it.
+    fn kept_points(&self) -> Vec<Point> {
+        self.project
+            .net_labels()
+            .iter()
+            .filter(|label| label.style.contact())
+            .map(|label| label.at)
+            .chain(self.project.power_terminals().map(|(_, _, at)| at))
+            .collect()
+    }
+
     /// A wire's simplified route from its lower endpoint identity to its higher one.
     fn oriented_route(&self, wire: &Wire) -> Vec<Point> {
         let mut path = self.route(wire);
@@ -1109,8 +1129,10 @@ impl Edit {
 
     /// Remove redundant straight-through degree-two junctions touched by the edit, retaining
     /// active-draw preference and both wires' lineage on the joined wire. Intentional corners
-    /// and branch points remain; untouched routes and their authored/automatic state stay.
+    /// and branch points remain; untouched routes and their authored/automatic state stay. A label
+    /// or power pin on a doubled-back stretch keeps that stretch.
     fn collapse(&mut self) -> Result<(), CommandError> {
+        let keep = self.kept_points();
         for _ in 0..128 {
             let mut joined = None;
             // Only an unmarked junction at an end of a touched wire qualifies; index just those.
@@ -1158,7 +1180,7 @@ impl Edit {
                     continue;
                 }
                 pa.extend(pb.into_iter().skip(1));
-                simplify(&mut pa);
+                simplify_keeping(&mut pa, &keep);
                 if !(2..=MAX_BENDS + 2).contains(&pa.len()) {
                     continue;
                 }
@@ -1190,12 +1212,14 @@ impl Edit {
     /// straight run. Every other incident leg must remain collinear, and at least one must cover
     /// the shortcut. Never pass another corner/endpoint, move a pin, or join a separate crossing.
     /// IDs and endpoint identities stay fixed; only the participating paths and junction move.
+    /// A shortcut that would take a label or power pin off every participating route is skipped.
     fn straighten_return(&mut self) -> Result<bool, CommandError> {
         // Only a junction at an end of a touched wire has a touched neighbor; index just those.
         let candidates = self.touched_junctions(&self.project.wires.clone());
         if candidates.is_empty() {
             return Ok(false);
         }
+        let keep = self.kept_points();
         let mut adjacent = BTreeMap::<u64, Vec<usize>>::new();
         for (index, wire) in self.project.wires.iter().enumerate() {
             for end in wire.endpoints {
@@ -1218,6 +1242,7 @@ impl Edit {
                     continue;
                 }
                 let mut path = self.route(&wire);
+                let mut old_routes = vec![path.clone()];
                 let reversed = wire.endpoints[0] == end;
                 if reversed {
                     path.reverse();
@@ -1231,6 +1256,7 @@ impl Edit {
                     self.compare()?;
                     let neighbor = &self.project.wires[other];
                     let mut route = self.route(neighbor);
+                    old_routes.push(route.clone());
                     let reverse = neighbor.endpoints[0] == end;
                     if reverse {
                         route.reverse();
@@ -1262,6 +1288,11 @@ impl Edit {
                     path.reverse();
                 }
                 paths.push((index, path));
+                // A label or power pin on the old routes must stay on a new one, or the shortcut is skipped.
+                let on = |route: &[Point], at: Point| super::path_contains_point(route, at);
+                if keep.iter().any(|&p| old_routes.iter().any(|r| on(r, p)) && !paths.iter().any(|(_, r)| on(r, p))) {
+                    continue;
+                }
                 for (index, path) in paths {
                     let bends = super::interior(&path)?;
                     let wire = &mut Arc::make_mut(&mut self.project.sheet_mut().wires)[index];
@@ -1288,6 +1319,7 @@ impl Edit {
         self.ends = Some(RefCell::default());
         let sorted = self.project.wires.is_sorted_by_key(|w| w.ordinal);
         let ids: Vec<_> = self.touched.iter().copied().collect();
+        let keep = self.kept_points();
         for id in ids {
             let Some(index) = (if sorted {
                 self.project.wires.binary_search_by_key(&id, |w| w.ordinal).ok()
@@ -1298,8 +1330,8 @@ impl Edit {
             };
             let original = self.route(&self.project.wires[index]);
             let mut path = original.clone();
-            simplify(&mut path);
-            loops::erase_path_loops(&mut path, &mut self.budget)?;
+            simplify_keeping(&mut path, &keep);
+            loops::erase_path_loops(&mut path, &keep, &mut self.budget)?;
             let [a, b] = self.project.wires[index].endpoints;
             let fixed = |end: WireEndpoint| !matches!(end, WireEndpoint::Junction(_));
             if path.len() < 2 && fixed(a) && fixed(b) && a != b {
@@ -1462,7 +1494,8 @@ impl Project {
     /// turns (0..=3); mirroring reflects left-to-right before that rotation. None preserves
     /// either value. Disconnection leaves old routes in place. Invalid bounds, orientation or
     /// contacts fail atomically, as does a move whose attached wires would follow their pins over
-    /// another net's label; an unchanged pose is a no-op.
+    /// another net's label; an unchanged pose is a no-op. Attached wires keep the fixed labels and
+    /// power pins they passed through.
     #[allow(clippy::too_many_arguments)]
     pub fn transformed_symbol(
         &self,
@@ -1493,6 +1526,7 @@ impl Project {
         }
         let mut edit = Edit::new(self, revision);
         edit.pose_symbol(index, to, rotation, mirrored)?;
+        edit.project = edit.project.kept_anchor_routes(self)?;
         let posed = if auto_heal && edit.touched.is_empty() {
             edit.project.sheet_mut().connectivity = Arc::default();
             edit.project

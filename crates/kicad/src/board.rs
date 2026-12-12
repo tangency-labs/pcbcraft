@@ -488,6 +488,10 @@ fn footprint_board_only(node: &Node<'_>) -> bool {
 /// fields doesn't stop reading: each such pad's reason goes to `refused`, and the returned
 /// footprint is marked incomplete so the converter can diagnose the remaining pads. Any other
 /// invalid field is an [`Error::InvalidRecord`]; a size limit is [`Error::TooLarge`].
+///
+/// Footprint graphics that can't be represented add one "artwork left out" entry per footprint
+/// to `notes`. A property whose value is empty or blank prints nothing, so it is skipped without
+/// a note.
 fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes, refused: &mut Vec<String>) -> Result<(Footprint, bool), Error> {
     let reference = footprint_reference(node).ok_or_else(|| Error::InvalidRecord(format!("footprint {index} has a missing or invalid reference")))?;
     let edges = node
@@ -610,6 +614,11 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes, refused: &mu
         }
         if graphical_property || item.head().is_some_and(|name| name.starts_with("fp_") || name == "dimension") {
             if outline::is_edge(item) {
+                continue;
+            }
+            // A property with an empty value, such as the hidden "Datasheet" "" that KiCad
+            // gives every footprint, prints nothing, so nothing is left out.
+            if item.head() == Some("property") && item.text(1).is_some_and(|value| value.trim().is_empty()) {
                 continue;
             }
             if let Some(graphic) = read_artwork(item).filter(|_| artwork.len() < 256) {

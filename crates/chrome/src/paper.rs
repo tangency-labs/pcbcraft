@@ -133,7 +133,9 @@ fn layers(painter: &Painter, area: Rect, text_area: Rect, paper: &Paper, appeara
     let mut over: Vec<Shape> =
         paper.frame.lines.iter().filter_map(|&[a, b]| clip(a, b, area)).map(|points| Shape::line_segment(points, ink)).collect();
     for text in paper.frame.texts.iter().filter(|text| text.size >= MIN_TEXT_SIZE && !text.text.is_empty()) {
-        let color = if text.label { t.text_dim } else { t.canvas_ink };
+        // Labels are dimmer than values but use the drawing palette's ink, which reads on the
+        // themed canvas and paper; the interface's dim text is not held to them.
+        let color = if text.label { Tokens::drawing().text_dim } else { t.canvas_ink };
         let galley = canvas_text::layout_runs(painter, &runs(text, color), FontId::proportional(text.size));
         let bounds = Align2([text.align, Align::Center]).anchor_size(text.at, galley.size());
         if bounds.intersects(area) && text_area.contains_rect(bounds) {
@@ -154,7 +156,7 @@ fn runs(text: &FrameText, color: Color32) -> Vec<(&str, Color32)> {
     for range in &text.unknown {
         if let (Some(plain), Some(unknown)) = (text.text.get(from..range.start), text.text.get(range.clone())) {
             out.push((plain, color));
-            out.push((unknown, theme::SCHEMATIC_UNRESOLVED));
+            out.push((unknown, Tokens::get().schematic_unresolved));
             from = range.end;
         }
     }

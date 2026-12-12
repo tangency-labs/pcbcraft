@@ -42,6 +42,8 @@ const MARGIN_NM: f64 = 2.;
 const MIN_REACH_NM: i64 = 1_000;
 /// A detour on the previous result's side is kept unless the other is this much shorter.
 const HYSTERESIS: f64 = 0.1;
+/// Distinct board objects remembered from failed probes for blocker attribution.
+const MAX_MET: usize = 64;
 
 /// Why a walk stopped before finishing.
 pub(super) enum Stop {
@@ -116,6 +118,9 @@ pub(super) struct Walker<'a> {
     clear: BTreeSet<(i64, i64, i64, i64)>,
     /// The side of the head-to-target line the previous result ran on, if any.
     prefer_side: Option<i8>,
+    /// Board objects that made any probe illegal, in first-encounter order, bounded by
+    /// [`MAX_MET`]. Planner-added fragments are never recorded.
+    met: Vec<usize>,
     /// Narrowest segment in the contiguous fixed prefix joined at the route head.
     fixed_min_width_nm: Option<i64>,
 }
@@ -166,6 +171,7 @@ impl<'a> Walker<'a> {
             progress,
             clear: BTreeSet::new(),
             prefer_side: None,
+            met: Vec::new(),
             fixed_min_width_nm: fixed_prefix_min_width(&request.fixed, request.head, request.layer, request.width_nm),
         };
         walker.prefer_side = walker.side(&request.previous);
@@ -204,7 +210,7 @@ impl<'a> Walker<'a> {
     /// Check the original shove pickup and retain the address of any named obstacle.
     pub(super) async fn displacement_pickup(&mut self, point: Point) -> Result<(bool, Option<String>), Stop> {
         let head = self.check(point, point).await?;
-        let blocker = head.blockers.first().and_then(|&(index, _)| self.query.get(index)).map(|object| object.name.clone());
+        let blocker = self.named_blocker(&head.blockers).and_then(|index| self.query.get(index)).map(|object| object.name.clone());
         Ok((head.legal, blocker))
     }
 
@@ -226,7 +232,7 @@ impl<'a> Walker<'a> {
         let head = self.check(self.head, self.head).await?;
         // Keep the head's own blocker: the preview legs add theirs below, and only the head
         // decides whether the pickup itself is refused.
-        let head_blocker = head.blockers.first().map(|b| b.0);
+        let head_blocker = self.named_blocker(&head.blockers);
         let mut legal = head.legal;
         let mut blockers = head.blockers;
         for pair in points.windows(2) {
@@ -240,7 +246,7 @@ impl<'a> Walker<'a> {
         } else {
             Outcome::Blocked { last_legal: self.head }
         };
-        let mut plan = self.plan(points, outcome, blockers.first().map(|b| b.0));
+        let mut plan = self.plan(points, outcome, self.named_blocker(&blockers));
         plan.start_blocked = !head.legal;
         plan.start_blocker = head_blocker.and_then(|index| self.query.get(index)).map(|object| object.name.clone());
         plan.collisions = blockers.into_iter().map(|(index, _)| self.query[index].name.clone()).collect();
@@ -256,7 +262,7 @@ impl<'a> Walker<'a> {
     async fn start(&mut self, request: &Request) -> Result<Option<Plan>, Stop> {
         let head = self.check(self.head, self.head).await?;
         if !head.legal {
-            let head_blocker = head.blockers.first().map(|b| b.0);
+            let head_blocker = self.named_blocker(&head.blockers);
             let mut plan = self.plan(vec![self.head], Outcome::Blocked { last_legal: self.head }, head_blocker);
             plan.start_blocked = true;
             plan.start_blocker = head_blocker.and_then(|index| self.query.get(index)).map(|object| object.name.clone());
@@ -409,9 +415,16 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// Assemble a result, naming the blocking copper by its query address.
+    /// Assemble a result, naming the blocking copper by its query address. Only a blocked
+    /// outcome carries a blocker, and only one that names a board object: a planner-added
+    /// fragment (the incoming route pushing displaced copper) is never reported by its
+    /// synthetic overlay name, so the caller supplies its own attribution instead.
     fn plan(&self, points: Vec<Point>, outcome: Outcome, blocker: Option<usize>) -> Plan {
-        let blocker = blocker.filter(|_| matches!(outcome, Outcome::Blocked { .. })).and_then(|i| self.query.get(i)).map(|o| o.name.clone());
+        let blocker = blocker
+            .filter(|_| matches!(outcome, Outcome::Blocked { .. }))
+            .filter(|i| self.query.names_board_object(*i))
+            .and_then(|i| self.query.get(i))
+            .map(|o| o.name.clone());
         Plan {
             adjusted_target: None,
             start_blocked: false,
@@ -426,6 +439,22 @@ impl<'a> Walker<'a> {
             collisions: Default::default(),
             probes: self.probes,
         }
+    }
+
+    /// The first obstruction in `blockers` that names a board object. Planner-added overlay
+    /// fragments are skipped so a later stationary obstacle in the same leg is reported;
+    /// `None` when every obstruction is planner-added copper.
+    fn named_blocker(&self, blockers: &[(usize, i64)]) -> Option<usize> {
+        blockers.iter().map(|b| b.0).find(|&index| self.query.names_board_object(index))
+    }
+
+    /// The first board object that made any of this walker's probes illegal and that
+    /// `accept` admits, by query address; `None` when no recorded object qualifies, for
+    /// example when only the board outline, a keepout or planner-added copper stopped it.
+    /// Shove uses this to name the stationary obstacle behind a failed displacement even
+    /// when the reported prefix ended at other copper.
+    pub(super) fn first_met(&self, accept: impl Fn(usize) -> bool) -> Option<String> {
+        self.met.iter().copied().find(|&index| accept(index)).and_then(|index| self.query.get(index)).map(|object| object.name.clone())
     }
 
     /// Certify an incoming shove candidate against the same geometry and membership as
@@ -532,6 +561,13 @@ impl<'a> Walker<'a> {
         if legal && original.is_none() {
             self.clear.insert(key);
         }
+        if !legal {
+            for &(index, _) in &blockers {
+                if self.met.len() < MAX_MET && self.query.names_board_object(index) && !self.met.contains(&index) {
+                    self.met.push(index);
+                }
+            }
+        }
         Ok(Leg { legal, edge_blocked, blockers })
     }
 
@@ -608,7 +644,7 @@ impl<'a> Walker<'a> {
                     reached = true;
                     break;
                 };
-                blocker = blockers.first().map(|b| b.0).or(blocker);
+                blocker = self.named_blocker(&blockers).or(blocker);
                 let (a, b) = (legs[leg], legs[leg + 1]);
                 // The blocking hull the leg enters first; ties keep the lower source index.
                 let first = blockers
@@ -732,7 +768,7 @@ impl<'a> Walker<'a> {
             for (index, leg) in points.windows(2).enumerate() {
                 let verdict = self.check(leg[0], leg[1]).await?;
                 if !verdict.legal {
-                    blocker = verdict.blockers.first().map(|b| b.0).or(blocker);
+                    blocker = self.named_blocker(&verdict.blockers).or(blocker);
                     let last = self.reach(leg[0], leg[1]).await?;
                     trimmed = Some((index, last));
                     break;

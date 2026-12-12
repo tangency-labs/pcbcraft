@@ -8,15 +8,20 @@
 //! Adapted from SolidCraft's `crates/mcp` (see `ATTRIBUTION.md`).
 
 mod backend;
+mod compact;
 mod failure;
+mod guide;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod live;
 mod server;
+pub mod timing;
 mod tools;
 
 pub use backend::{Backend, Catalog, Headless, SAVE, SAVE_AS, Save, SaveAs, SavedProject, WINDOW_NAMESPACES, is_window_command};
+pub use compact::{COMPACT_LIST_BUDGET, compact_list_commands};
 pub use failure::Failure;
 pub use server::{PROTOCOL_VERSION, SUPPORTED_VERSIONS, Server};
+pub use timing::{TIMING_ENV, TimingSink};
 pub use tools::{MAX_DESCRIBE_COMMANDS, call_tool, tool_definitions};
 
 /// Recognize the explicit native I/O mode so editor hosts can defer it off the UI thread and
@@ -40,3 +45,6 @@ pub fn search_saved_where_used(params: &serde_json::Value, cancelled: impl Fn() 
 mod net_registry_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod timing_tests;

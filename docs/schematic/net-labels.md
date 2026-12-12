@@ -90,6 +90,59 @@ project has multiple sheets. It returns the label's members in range order,
 with the net each one joins on that sheet. A member has a `null` net when no
 ordinary label, hierarchical label or power symbol of that name exists there.
 
+### Bus wires and entries
+
+**Bus** in the Connect group draws a bus: a heavy line with horizontal and
+vertical legs on the grid. Click a start point, then each corner; a click off
+both axes adds a horizontal-first corner. Click the last point again, press
+Enter, or click on another bus or a bus label to finish. Backspace removes the
+last point and Escape drops the chain, then leaves the tool. Buses join each
+other where the end of one lies on another, and a bus label whose anchor lies on
+a bus names every bus joined to it.
+
+**Bus entry** places a 45° stub from a point on a bus to a wire end two grid
+steps away on each axis. R turns the next entry a quarter turn, and X and Y
+mirror it. An entry's wire end is an ordinary place to end a wire: a wire that
+ends there is not a dangling wire. Click a placed bus or entry to select it,
+drag it to move it, press Delete to remove it, and R, X or Y (or Rotate, Mirror X
+and Mirror Y in the Modify group) to turn an entry. An entry's wire end cannot be
+placed on a wire end marked no-connect; remove the mark first.
+
+A bus never merges nets and never connects to a pin, wire, junction or label.
+Each entry reaches the member whose net its wire is on, so name the wire with an
+ordinary label such as D3, as for a bus label alone. Inspection and the
+electrical rules check report what does not fit:
+
+| Rule | Severity | Meaning |
+|---|---|---|
+| `bus_unnamed` | warning | No bus label lies on the bus. Its entries are not checked. |
+| `bus_label_conflict` | error | Bus labels on one bus name different members. |
+| `bus_entry_unlabeled` | error | The entry's wire has no name. |
+| `bus_entry_not_member` | error | The wire's name is not a member of the bus, for example after the bus label is renamed. |
+| `bus_entry_ambiguous` | error | The wire's net carries several members of the bus. |
+| `bus_entry_unconnected` | warning | Nothing touches the entry's wire end. |
+| `bus_entry_off_bus` | error | The entry's bus end is not on a bus. |
+| `bus_entry_several_buses` | error | The entry's bus end touches buses that are not joined. |
+| `bus_entry_several_nets` | error | The entry's wire end touches several nets, such as two wires crossing without a junction. |
+
+Labels that list the same members in another order agree. Open bus ends and
+open entry ends show the dangling-end mark.
+
+`schematic.draw_bus` takes `points`; `schematic.set_bus` replaces a bus's points
+and `schematic.delete_bus` removes it. `schematic.place_bus_entry` takes the bus
+point (`x_nm`, `y_nm`) and a `direction` (`up_right`, `down_right`, `down_left`
+or `up_left`, on the sheet's Y-down axis); `schematic.set_bus_entry` moves or
+turns one and `schematic.delete_bus_entry` removes it. Each takes the sheet,
+`expected_revision` and `dry_run`, and is one undo step. `schematic.inspect_buses`
+returns the sheet's buses, entries, bus groups with their labels and members,
+and each entry's `status`, `member` and the names involved. Whole-project
+inspection lists `buses`, and `bus_entries` with each entry's status.
+
+Not yet supported: taps from one bus to another bus, buses passed through
+hierarchical labels and sheet pins, and bus groups such as `{SDA SCL}`. Buses
+and entries are also not part of the shared item selection yet, so box
+selection, group moves, copy and paste, and Move to New Sheet leave them out.
+
 ## Generated names and copper labels
 
 Meaningful unnamed nets use neutral names such as **Net-0001**. The number belongs
@@ -178,7 +231,11 @@ labels require sheet/3 or later, symbol field layouts require sheet/4 or later,
 and explicit label text layouts require sheet/5 or later. A bus label is an
 optional `"style": "bus"` record in the same net-label array. It does not change
 the written format or the normal migration from older sheets. Builds without
-bus-label support refuse the record.
+bus-label support refuse the record. Buses and bus entries are optional
+`buses` and `bus_entries` arrays, written one record per line only when a sheet
+has them; such a sheet is saved as sheet format 15 (17 with a locked wire) and other sheets keep their
+format. A sheet holds at most 256 buses of up to 66 points and 512 entries.
+Builds without bus support refuse a sheet holding them as a newer format.
 Power uses the normal component budget
 and project-pinned native definitions, including offline reopening and Home
 previews. The former `power`, `power_bar` and `ground` net-label styles and their

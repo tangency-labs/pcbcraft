@@ -42,6 +42,9 @@ impl Inventory {
                 for footprint in resolved.footprints.values() {
                     inventory.insert(Definition::Footprint(footprint.clone()), used_by)?;
                 }
+                for model in resolved.models.values() {
+                    inventory.insert(Definition::Model(model.clone()), used_by)?;
+                }
                 if let Some(manufacturer) = &selection.manufacturer {
                     inventory.insert(Definition::ManufacturerPart(manufacturer.clone()), used_by)?;
                 }

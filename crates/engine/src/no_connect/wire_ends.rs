@@ -95,6 +95,11 @@ impl Project {
             + self.sheets.iter().map(|sheet| sheet.no_connect_ends.len()).sum::<usize>()
     }
 
+    /// Whether a bus entry's wire end sits on this sheet point, which connects a wire ending there.
+    pub(crate) fn on_bus_entry(&self, at: Point) -> bool {
+        self.bus_entry_wire_ends().any(|end| end == at)
+    }
+
     /// Count explicit incident edges; geometric crossings alone never create an endpoint.
     pub fn wire_end_degree(&self, id: u64) -> usize {
         self.wires().iter().filter(|wire| wire.endpoints().contains(&WireEndpoint::Junction(id))).count()
@@ -111,7 +116,8 @@ impl Project {
         degree
     }
 
-    /// Exact named/interface contacts are distinct from a name elsewhere on the same net.
+    /// Exact named/interface contacts are distinct from a name elsewhere on the same net. Bus
+    /// entry wire ends count too: a wire ending on an entry is not dangling.
     fn wire_named_contacts(&self) -> BTreeSet<(i64, i64)> {
         self.net_labels()
             .iter()
@@ -119,6 +125,7 @@ impl Project {
             .map(|label| label.at)
             .chain(self.power_terminals().map(|(_, _, at)| at))
             .chain(self.hierarchy_endpoints().map(|(_, at)| at))
+            .chain(self.bus_entry_wire_ends())
             .map(|at| (at.x_nm, at.y_nm))
             .collect()
     }
@@ -137,7 +144,7 @@ impl Project {
         let degree = if self.no_connect_ends.is_empty() { BTreeMap::new() } else { self.wire_end_degrees() };
         self.no_connect_ends.iter().filter_map(move |&id| {
             let at = *self.junctions.get(&id)?;
-            Some((WireTarget { junction: format!("junction-{id}") }, at, degree.get(&id) != Some(&1)))
+            Some((WireTarget { junction: format!("junction-{id}") }, at, degree.get(&id) != Some(&1) || self.on_bus_entry(at)))
         })
     }
 
@@ -220,7 +227,8 @@ impl Project {
                 let Some(wire) = owners.get(&id) else { continue };
                 let target = WireTarget { junction: format!("junction-{id}") };
                 let appearance = WireAppearance { sheet: sheet.target, wire: wire.clone(), at };
-                let rule = if marked { (!free).then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
+                // A bus entry connects the end it touches, so a mark there conflicts.
+                let rule = if marked { (!free || view.on_bus_entry(at)).then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
                 if marked {
                     report.total_markers += 1;
                     if report.markers.len() + report.wire_markers.len() < MAX_FINDINGS {
@@ -251,8 +259,9 @@ impl Project {
 impl Project {
     /// Mark a live dangling endpoint or remove its existing intent in this candidate. Returns
     /// whether the candidate changed; an endpoint already in the requested state is unchanged.
-    /// Marking needs a wire end of degree one and room under the project marker limit. New wire
-    /// attachments are blocked while marked; retained saved conflicts remain inspectable.
+    /// Marking needs a wire end of degree one that no bus entry touches and room under the
+    /// project marker limit. New wire attachments are blocked while marked; retained saved
+    /// conflicts remain inspectable.
     /// Errors leave the candidate unchanged.
     pub(super) fn mark_wire_end(&mut self, target: &WireTarget, marked: bool) -> Result<bool, CommandError> {
         let id = target.ordinal().ok_or_else(|| CommandError::InvalidParams("Invalid wire endpoint.".into()))?;
@@ -265,7 +274,9 @@ impl Project {
             return Ok(false);
         }
         let current = std::mem::replace(&mut self.sheet_index, index);
-        let checked = if marked && self.wire_end_degree(id) != 1 {
+        // A bus entry connects the end it touches, so it is not dangling (#43).
+        let touches_entry = self.junctions.get(&id).is_some_and(|&at| self.on_bus_entry(at));
+        let checked = if marked && (self.wire_end_degree(id) != 1 || touches_entry) {
             Err(CommandError::InvalidParams("A wire no-connect mark requires a dangling wire end.".into()))
         } else if marked && self.no_connect_count() >= MAX_MARKERS {
             Err(CommandError::CapExceeded("No-connect marker limit reached.".into()))

@@ -132,7 +132,7 @@ fn add_resolution(digest: &mut Option<Sha256>, parent: Uuid, branch: Uuid, captu
 
 /// Keep manual choices across disappearing direct branches as before, but not across resolution
 /// changes skipped between observations. Storage and transient selection use the same records.
-fn manual_branch_evidence(registry: &Registry, parent: Uuid) -> (Vec<Uuid>, Option<[u8; 32]>) {
+pub(crate) fn manual_branch_evidence(registry: &Registry, parent: Uuid) -> (Vec<Uuid>, Option<[u8; 32]>) {
     let mut branches = Vec::new();
     let mut resolutions = None;
     for (id, branch, chosen) in net_history(registry, parent) {
@@ -148,7 +148,7 @@ fn manual_branch_evidence(registry: &Registry, parent: Uuid) -> (Vec<Uuid>, Opti
 
 /// Collect branch and resolution evidence without keeping all registry edges or rebuilding a graph.
 /// Read only canonical registry identity; never follow an ambiguity branch or successor.
-fn net_state(registry: &Registry, net: Uuid) -> Option<&State> {
+pub(crate) fn net_state(registry: &Registry, net: Uuid) -> Option<&State> {
     registry.records.binary_search_by_key(&net, |record| record.id).ok().map(|i| &registry.records[i].state)
 }
 
@@ -185,4 +185,82 @@ impl<'a> BoardView<'a> {
             .filter(|record| matches!(record.state, State::Active {}))
             .map(move |record| ReferenceNetName { id: record.id, name: reference_record_name(project, record).unwrap_or("Unresolved net") })
     }
+}
+
+pub(crate) struct BranchFingerprint {
+    parent: Uuid,
+    branches: Option<(Uuid, Sha256)>,
+    resolutions: Option<Sha256>,
+}
+
+impl BranchFingerprint {
+    /// Keep the original domain for descendant-only reviews to avoid unnecessary re-review.
+    fn new(parent: Uuid) -> Self {
+        Self { parent, branches: None, resolutions: None }
+    }
+
+    /// Multiple provenance entries from the same child to the same parent are one branch.
+    fn branch(&mut self, id: Uuid) {
+        let (last, digest) = self.branches.get_or_insert_with(|| {
+            let mut digest = Sha256::new();
+            digest.update(b"pcbcraft:reference-branches:1\0");
+            digest.update(self.parent.as_bytes());
+            (Uuid::nil(), digest)
+        });
+        if *last != id {
+            digest.update(id.as_bytes());
+            *last = id;
+        }
+    }
+
+    /// Add an immutable explicit resolution in source UUID order.
+    fn resolution(&mut self, id: Uuid, capture: &SourceCapture) {
+        add_resolution(&mut self.resolutions, self.parent, id, capture);
+    }
+
+    /// Resolved histories cannot match old descendant-only attestations. Keep their on-disk
+    /// shape and syntax unchanged: only a deliberate review replaces an obsolete digest.
+    fn finish(self) -> Option<String> {
+        let branches = self.branches.map(|(_, digest)| digest.finalize());
+        if let Some(resolutions) = self.resolutions {
+            let mut digest = Sha256::new();
+            digest.update(b"pcbcraft:reference-branches:2\0");
+            digest.update([u8::from(branches.is_some())]);
+            if let Some(branches) = branches {
+                digest.update(branches);
+            }
+            digest.update(resolutions.finalize());
+            Some(format!("{:x}", digest.finalize()))
+        } else {
+            branches.map(|hash| format!("{hash:x}"))
+        }
+    }
+}
+
+pub(crate) fn branch_fingerprint(registry: &Registry, parent: Uuid) -> Option<String> {
+    let mut digest = BranchFingerprint::new(parent);
+    for (id, branch, chosen) in net_history(registry, parent) {
+        if branch {
+            digest.branch(id);
+        }
+        if let Some(capture) = chosen {
+            digest.resolution(id, capture);
+        }
+    }
+    digest.finish()
+}
+
+pub(crate) fn branch_fingerprints(registry: &Registry) -> BTreeMap<Uuid, String> {
+    let mut digests = BTreeMap::new();
+    for record in registry.records.iter() {
+        for parent in record.lineage.iter().filter_map(|source| source.net) {
+            digests.entry(parent).or_insert_with(|| BranchFingerprint::new(parent)).branch(record.id);
+        }
+        if let Some((capture, targets)) = resolution(record) {
+            for &parent in targets {
+                digests.entry(parent).or_insert_with(|| BranchFingerprint::new(parent)).resolution(record.id, capture);
+            }
+        }
+    }
+    digests.into_iter().filter_map(|(parent, digest)| digest.finish().map(|hash| (parent, hash))).collect()
 }

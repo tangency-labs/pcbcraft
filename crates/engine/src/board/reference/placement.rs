@@ -152,7 +152,7 @@ impl Scene {
         {
             return false;
         }
-        if self.outline.edges.iter().any(|edge| crosses(area, edge.start, edge.end)) {
+        if self.outline.edges.iter().any(|edge| edge.arc_enters_box(area).unwrap_or_else(|| crosses(area, edge.start, edge.end))) {
             return false;
         }
         // A box that crosses no edge lies wholly on one side of every closed outline, so its

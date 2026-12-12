@@ -84,6 +84,17 @@ impl Authority {
     pub(crate) fn view(&self) -> Option<BoardView<'_>> {
         self.snapshot.board_view(self.target)
     }
+    /// Completed zone fill of the captured board under this capture's pour authority, read
+    /// without starting, claiming or waiting for fill work. `None` means pours are pending,
+    /// failed or removed, or that a repour, removal or source change has replaced the fill
+    /// since capture; consumers must then stay conservative rather than assume no copper.
+    pub(super) fn ready_fill(&self) -> Option<Arc<super::fill::Fill>> {
+        let (authority, observation) = self.view()?.observe_zone_fill();
+        match observation {
+            super::fill::FillObservation::Ready { fill, .. } if Arc::ptr_eq(&authority, &self.fill_authority) => Some(fill),
+            _ => None,
+        }
+    }
     /// Check whether two captures address the same board in the same open session.
     pub(super) fn same_open_board(&self, other: &Self) -> bool {
         self.target == other.target && self.opening == other.opening && Arc::ptr_eq(&self.session, &other.session)

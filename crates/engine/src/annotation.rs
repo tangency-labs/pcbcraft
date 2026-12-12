@@ -25,6 +25,45 @@ mod order_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
+/// The parts a preview may rename. Every other part keeps and reserves its displayed reference.
+#[derive(Debug)]
+pub(crate) enum Scope {
+    /// Every part in the project.
+    Project,
+    /// Parts with a unit on this sheet.
+    Sheet(SheetTarget),
+    /// These part instances, wherever their units are placed.
+    Parts(BTreeSet<u64>),
+}
+
+impl Scope {
+    /// The one sheet a sheet scope covers; the other scopes walk every page.
+    fn sheet(&self) -> Option<SheetTarget> {
+        match self {
+            Self::Sheet(sheet) => Some(*sheet),
+            Self::Project | Self::Parts(_) => None,
+        }
+    }
+
+    /// Whether `part` may be renamed: a part scope admits only its listed parts.
+    fn includes(&self, part: u64) -> bool {
+        match self {
+            Self::Parts(parts) => parts.contains(&part),
+            Self::Project | Self::Sheet(_) => true,
+        }
+    }
+}
+
+/// Resolve a validated part-instance list. A part that is not in the project is refused, not
+/// ignored, so a stale selection cannot silently shrink the scope.
+fn part_scope(project: &Project, value: &Value) -> Result<Scope, CommandError> {
+    let ids = crate::board::assignment::component_ids(value).ok_or_else(|| CommandError::InvalidParams("invalid part instance IDs".into()))?;
+    match ids.iter().find(|id| !project.components.contains_key(id)) {
+        Some(id) => Err(CommandError::NotFound(format!("unknown part instance component-{id}"))),
+        None => Ok(Scope::Parts(ids.into_iter().collect())),
+    }
+}
+
 /// One representative unit for the shared designator of a part instance.
 struct Target<'a> {
     part: &'a PartInstance,
@@ -81,19 +120,23 @@ fn part_sheets(project: &Project, part: u64) -> Vec<Uuid> {
 }
 
 /// Choose the lowest-ID in-scope unit, then sort by Browser page, spatial key and stable part ID.
-fn targets<'a>(project: &'a Project, scope: Option<SheetTarget>, options: &Options) -> Vec<Target<'a>> {
+/// A part scope keeps every unit of a listed part, so its units stay together.
+fn targets<'a>(project: &'a Project, scope: &Scope, options: &Options) -> Vec<Target<'a>> {
     let occurrences: BTreeMap<_, _> =
         project.occurrence_instances().sheet_occurrences.into_iter().map(|occurrence| (occurrence.definition, occurrence.id)).collect();
     #[cfg(test)]
     tests::count_work(|work| work.occurrences += occurrences.len());
     let sheets: BTreeMap<_, _> = project.sheets.iter().map(|sheet| (sheet.sheet_id, sheet)).collect();
     let mut representatives: BTreeMap<u64, Target<'_>> = BTreeMap::new();
-    for (page, address) in project.page_order().into_iter().enumerate().filter(|(_, address)| scope.is_none_or(|scope| scope == *address)) {
+    for (page, address) in project.page_order().into_iter().enumerate().filter(|(_, address)| scope.sheet().is_none_or(|scope| scope == *address)) {
         let (Some(sheet), Some(&occurrence)) = (sheets.get(&address.sheet), occurrences.get(&address.sheet)) else { continue };
         for unit in sheet.symbols.iter() {
             #[cfg(test)]
             tests::count_work(|work| work.units += 1);
-            if representatives.get(&unit.component).is_none_or(|target| (unit.unit_id(), unit.ordinal) < (target.unit.unit_id(), target.unit.ordinal))
+            if scope.includes(unit.component)
+                && representatives
+                    .get(&unit.component)
+                    .is_none_or(|target| (unit.unit_id(), unit.ordinal) < (target.unit.unit_id(), target.unit.ordinal))
                 && let Some(part) = project.components.get(&unit.component)
             {
                 representatives
@@ -241,23 +284,29 @@ fn reserve_reference(
 }
 
 /// Produce the same proposal from a resolved scope and settings for review and publication.
-fn draft<'a>(project: &'a Project, scope: Option<SheetTarget>, options: &Options) -> Preview<'a> {
+fn draft<'a>(project: &'a Project, scope: &Scope, options: &Options) -> Preview<'a> {
     plan(&targets(project, scope, options), project.components.values(), options)
 }
 
 impl Session {
-    /// Resolve the catalog-validated sheet scope and options at the current revision.
-    /// Omitted scope means the whole project, regardless of the active sheet. The returned
-    /// revision is preview-only and grants no Apply authority. Only the separate session-local
-    /// token authorizes Apply; replacing it does not touch the authored snapshot or history.
+    /// Resolve the catalog-validated sheet or part-instance scope and options at the current
+    /// revision. The two scopes exclude each other. Omitted scope means the whole project,
+    /// regardless of the active sheet. The returned revision is preview-only and grants no
+    /// Apply authority. Only the separate session-local token authorizes Apply; replacing it
+    /// does not touch the authored snapshot or history.
     pub(super) fn preview_annotation(&mut self, params: &Value) -> Result<Value, CommandError> {
         let project = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
-        let scope = params.get("sheet").and_then(Value::as_str).map(|sheet| project.resolve_sheet(Some(sheet))).transpose()?;
+        let scope = match (params.get("sheet").and_then(Value::as_str), params.get("part_instances")) {
+            (Some(_), Some(_)) => return Err(CommandError::InvalidParams("annotation scope takes `sheet` or `part_instances`, not both".into())),
+            (Some(sheet), None) => Scope::Sheet(project.resolve_sheet(Some(sheet))?),
+            (None, Some(parts)) => part_scope(&project, parts)?,
+            (None, None) => Scope::Project,
+        };
         let options = params.get("options").map(options::parse).transpose().map_err(CommandError::InvalidParams)?.unwrap_or_default();
-        options.check_scope(&project, scope)?;
+        options.check_scope(&project, scope.sheet())?;
         let revision = self.revision();
         let token = crate::fresh_id()?;
-        let reply = json!({"revision":revision, "token":token, "annotation_preview":draft(&project, scope, &options)});
+        let reply = json!({"revision":revision, "token":token, "annotation_preview":draft(&project, &scope, &options)});
         self.annotation_preview = Some(ReviewedPreview { token, revision, scope, options, project });
         Ok(reply)
     }

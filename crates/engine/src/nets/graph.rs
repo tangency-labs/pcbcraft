@@ -43,10 +43,22 @@ impl Network {
         })
     }
 
-    /// Preserve primary/fallback order while pruning lost/foreign-network keys. Refill only when
-    /// no stored anchor survives and the unique continuation needs a canonical replacement.
-    pub fn retained(&self, record: &Record) -> Result<Record, String> {
-        let surviving: Vec<_> = record.anchors().filter(|anchor| self.anchors.contains(*anchor)).cloned().collect();
+    /// Preserve primary/fallback order while pruning lost/foreign-network keys and following
+    /// caller-supplied anchor relocations. Refill only when no stored anchor survives and the
+    /// unique continuation needs a canonical replacement.
+    pub fn retained_with_anchors(&self, record: &Record, relocated: &BTreeMap<Anchor, Anchor>) -> Result<Record, String> {
+        let mut seen = BTreeSet::new();
+        let surviving: Vec<_> = record
+            .anchors()
+            .filter_map(|anchor| {
+                if self.anchors.contains(anchor) {
+                    Some(anchor.clone())
+                } else {
+                    relocated.get(anchor).filter(|mapped| self.anchors.contains(*mapped)).cloned()
+                }
+            })
+            .filter(|anchor| seen.insert(anchor.clone()))
+            .collect();
         if let Some(primary) = surviving.first() {
             Ok(Record { primary: primary.clone(), fallbacks: surviving.into_iter().skip(1).collect(), ..record.clone() })
         } else {

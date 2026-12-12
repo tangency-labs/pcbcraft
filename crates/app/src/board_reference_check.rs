@@ -67,6 +67,7 @@ pub(super) enum Selection {
 /// A check uses a single disposable, exact layer/net comparison.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
+    Profile(Uuid),
     Manual { layer: Uuid, net: Uuid, side: Side },
 }
 
@@ -82,8 +83,12 @@ impl Submission {
     fn request(self, session: &Session, board: BoardTarget) -> Value {
         let Selection::Track { id, .. } = self.selection;
         let mut params = json!({"board":board.board,"track":id,"expected_revision":session.revision()});
-        let Choice::Manual { layer, net, side } = self.choice;
-        params["references"] = json!({(side.as_str()): {"layer":layer,"net":net}});
+        match self.choice {
+            Choice::Profile(profile) => params["profile"] = json!(profile),
+            Choice::Manual { layer, net, side } => {
+                params["references"] = json!({(side.as_str()): {"layer":layer,"net":net}});
+            }
+        }
         params
     }
 
@@ -92,8 +97,11 @@ impl Submission {
     fn matches(self, state: &State, selection: Option<Selection>) -> bool {
         Some(self.selection) == selection
             && match self.choice {
+                Choice::Profile(profile) => state.profile == Some(profile),
+                // Selecting a profile retires the manual choice, so a stale manual report or
+                // locator cannot survive the switch.
                 Choice::Manual { layer, net, .. } => {
-                    state.manual_layer == Some(layer) && state.manual_net.as_ref().map(ManualReferenceNet::id) == Some(net)
+                    state.profile.is_none() && state.manual_layer == Some(layer) && state.manual_net.as_ref().map(ManualReferenceNet::id) == Some(net)
                 }
             }
     }
@@ -120,6 +128,7 @@ pub(super) struct State {
     pub rect: Rect,
     collapsed: bool,
 
+    profile: Option<Uuid>,
     manual_layer: Option<Uuid>,
     manual_net: Option<ManualReferenceNet>,
     owner: Option<(BoardTarget, u64)>,
@@ -140,6 +149,7 @@ impl Default for State {
             rect: Rect::NOTHING,
             collapsed: false,
 
+            profile: None,
             manual_layer: None,
             manual_net: None,
             owner: None,
@@ -306,10 +316,25 @@ impl State {
         self.net_picker.reset();
     }
 
-    /// Present the explicit layer and net controls for the selected signal layer.
+    /// Present only saved profiles that address the selected signal layer, or explicit manual controls.
     fn track_controls(&mut self, ui: &mut Ui, board: BoardView<'_>, selection: Selection) -> Option<Submission> {
         let Selection::Track { layer, .. } = selection;
-        let choice = self.manual_controls(ui, board, layer)?;
+        let applicable = board.reference_intent().profiles().iter().filter(|profile| profile.signal(layer).is_some());
+        if applicable.clone().next().is_some() || self.profile.is_some() {
+            let options = applicable.map(|profile| (Some(profile.id), profile.name.as_str()));
+            let label =
+                self.profile.and_then(|id| options.clone().find(|(key, _)| *key == Some(id))).map_or("Choose layer and net", |(_, name)| name);
+            pick(ui, "reference_copper:profile", label, std::iter::once((None, "Choose layer and net")).chain(options), &mut self.profile);
+        }
+        let choice = if let Some(id) = self.profile {
+            if !board.reference_intent().profile(id).is_some_and(|profile| profile.signal(layer).is_some()) {
+                ui.label(shell::dim("The chosen profile does not apply to this layer. Choose layer and net or another profile."));
+                return None;
+            }
+            Choice::Profile(id)
+        } else {
+            self.manual_controls(ui, board, layer)?
+        };
         Some(Submission { selection, choice })
     }
 

@@ -612,6 +612,9 @@ fn ribbon_layer_color_edits_the_active_mask_and_resets_to_green() {
     assert_eq!(appearance(&h, &front), green);
     assert_eq!(appearance(&h, &back), green);
 
+    // Tall enough that the expanded Manufacturing rows sit below the dimming row unscrolled.
+    h.set_size(egui::vec2(1000., 800.));
+    h.run();
     click(&mut h, "Expand Manufacturing");
     click(&mut h, "Activate layer Front mask");
     assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(front.as_str()));

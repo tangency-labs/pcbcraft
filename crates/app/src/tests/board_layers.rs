@@ -191,6 +191,48 @@ fn isolate_and_show_all_remain_view_local_and_reject_invalid_targets() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
+/// Dim inactive layers is one view-local choice shared by the Layers card, its live target, the
+/// window command and editor inspection. Layer actions and restore keep it; the design is unchanged.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dim_inactive_layers_is_view_local_and_exposed_to_live_control() {
+    let mut h = board();
+    h.state_mut().automation.observing = true;
+    h.run();
+    let before = h.state().session.inspect();
+    let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    assert!(!h.state().views.active.board.dim_inactive_layers(), "copper is not dimmed by default");
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    let handle = format!("board_layers:{view}:dim_inactive");
+    let targets = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":handle})).unwrap();
+    assert!(targets["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle.as_str() && target["enabled"] == true), "{targets}");
+    click(&mut h, "Dim inactive layers");
+    assert!(h.state().views.active.board.dim_inactive_layers());
+    for action in ["Isolate active", "Show all"] {
+        click(&mut h, action);
+        assert!(h.state().views.active.board.dim_inactive_layers(), "{action} keeps the dimming choice");
+    }
+    let saved = h.state().views.active.saved_state(&h.state().session).unwrap();
+    let mut restored = crate::editor_view::EditorView::from_state(ViewId(99), &saved, &h.state().session);
+    restored.sync(&h.state().session);
+    assert!(restored.board.dim_inactive_layers());
+    let inspect = crate::window_commands::inspect_editor(h.state());
+    let board = inspect["views"].as_array().unwrap().iter().find(|view| view["workspace"] == "board").unwrap();
+    assert_eq!(board["board"]["dim_inactive_layers"], true);
+    h.state_mut().views.active.workspace = crate::editor_view::Workspace::Schematic;
+    let inspect = crate::window_commands::inspect_editor(h.state());
+    let schematic = inspect["views"].as_array().unwrap().iter().find(|view| view["workspace"] == "schematic").unwrap();
+    assert!(schematic["board"].is_null(), "schematic views report no board: {schematic}");
+    h.state_mut().views.active.workspace = crate::editor_view::Workspace::Board;
+    h.state_mut().run_window_command(&ctx, "view.set_dim_inactive_layers", &json!({"view":view,"dim":false})).unwrap();
+    h.run();
+    assert!(!h.state().views.active.board.dim_inactive_layers());
+    assert!(h.state_mut().run_window_command(&ctx, "view.set_dim_inactive_layers", &json!({"view":999,"dim":true})).is_err());
+    assert_eq!(h.state().session.inspect(), before);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+}
+
 /// Compact resizing reveals the active row without requiring a hunt through the scrolling card.
 #[test]
 fn compact_layers_reveal_the_active_row_after_resize() {
@@ -363,4 +405,159 @@ fn board_setup_replaces_only_the_temporary_outline_selection() {
         let expected = if explicit { outline } else { layer(&h, "Top") };
         assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(expected.as_str()));
     }
+}
+
+/// The other layers of one side, by name, for side-offer assertions.
+fn side(h: &Harness<'_, PcbApp>, prefix: &str) -> std::collections::BTreeSet<String> {
+    h.state()
+        .session
+        .project()
+        .unwrap()
+        .boards()
+        .next()
+        .unwrap()
+        .layers()
+        .into_iter()
+        .filter(|layer| layer.name.starts_with(prefix))
+        .map(|layer| layer.id.to_string())
+        .collect()
+}
+
+/// Hiding outer copper offers the rest of that side that is still visible; accepting hides
+/// exactly that set. Showing the copper offers back only what the offer hid and is still
+/// hidden, so default-hidden and user-hidden layers stay hidden and the other side, the board
+/// outline and the document never change.
+#[test]
+fn hiding_copper_offers_its_side_and_showing_it_restores_only_that_offer() {
+    let mut h = board();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let bottom = layer(&h, "Bottom");
+    let edge = layer(&h, "Board Outline");
+    let back = side(&h, "Back ");
+    let front = side(&h, "Front ");
+    let default_hidden: std::collections::BTreeSet<String> =
+        back.iter().filter(|id| h.state().views.active.board.hidden_layers.contains(*id)).cloned().collect();
+    let front_hidden = |h: &Harness<'_, PcbApp>| -> std::collections::BTreeSet<String> {
+        front.iter().filter(|id| h.state().views.active.board.hidden_layers.contains(*id)).cloned().collect()
+    };
+    let front_before = front_hidden(&h);
+    let visible_back: std::collections::BTreeSet<String> = back.difference(&default_hidden).cloned().collect();
+    assert_eq!((back.len(), visible_back.len()), (5, 3), "two-layer setup: five back layers, fabrication and courtyard hidden by default");
+
+    click(&mut h, "Show layer Bottom");
+    let offer = h.state().views.active.board.side_offer.clone().expect("hiding Bottom raises an offer");
+    assert!(offer.hide);
+    assert_eq!(offer.layers, visible_back);
+    h.get_by_label("Bottom hidden. Also hide the other back layers (3)?");
+    click(&mut h, "Hide 3");
+    let hidden = &h.state().views.active.board.hidden_layers;
+    assert!(back.iter().all(|id| hidden.contains(id)));
+    assert_eq!(front_hidden(&h), front_before, "the front side is untouched");
+    assert!(!hidden.contains(&edge));
+    assert!(h.state().views.active.board.side_offer.is_none());
+
+    // A back layer the user shows again is no longer the offer's to restore.
+    let mask = layer(&h, "Back mask");
+    click(&mut h, "Expand Manufacturing");
+    click(&mut h, "Show layer Back mask");
+    assert!(!h.state().views.active.board.hidden_layers.contains(&mask));
+    click(&mut h, "Show layer Bottom");
+    let offer = h.state().views.active.board.side_offer.clone().expect("showing Bottom offers the hidden set back");
+    assert!(!offer.hide);
+    let restored: std::collections::BTreeSet<String> = visible_back.iter().filter(|id| **id != mask).cloned().collect();
+    assert_eq!(offer.layers, restored);
+    click(&mut h, "Show 2");
+    let hidden = &h.state().views.active.board.hidden_layers;
+    assert!(!hidden.contains(&bottom));
+    assert!(visible_back.iter().all(|id| !hidden.contains(id)));
+    assert!(default_hidden.iter().all(|id| hidden.contains(id)), "default-hidden layers stay hidden");
+    assert_eq!(front_hidden(&h), front_before, "the front side is untouched");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Keeping as is changes nothing and leaves nothing to restore; technical and outline toggles
+/// raise no offer; any other visibility change, Show all, or a live command withdraws one.
+#[test]
+fn side_offers_are_dismissable_and_withdrawn_by_other_visibility_changes() {
+    let mut h = board();
+    let top = layer(&h, "Top");
+    click(&mut h, "Show layer Top");
+    let hidden = h.state().views.active.board.hidden_layers.clone();
+    click(&mut h, "Keep as is");
+    assert!(h.state().views.active.board.side_offer.is_none());
+    assert_eq!(h.state().views.active.board.hidden_layers, hidden);
+    click(&mut h, "Show layer Top");
+    assert!(h.state().views.active.board.side_offer.is_none(), "nothing was hidden by an offer");
+
+    click(&mut h, "Show layer Board Outline");
+    assert!(h.state().views.active.board.side_offer.is_none());
+    click(&mut h, "Show layer Board Outline");
+
+    click(&mut h, "Show layer Top");
+    assert!(h.state().views.active.board.side_offer.is_some());
+    click(&mut h, "Show layer Bottom");
+    assert!(h.state().views.active.board.side_offer.as_ref().is_some_and(|offer| offer.copper != top), "the newer toggle owns the offer");
+    click(&mut h, "Show all");
+    assert!(h.state().views.active.board.side_offer.is_none());
+
+    click(&mut h, "Show layer Top");
+    assert!(h.state().views.active.board.side_offer.is_some());
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_layer", &json!({"view":view,"layer":top,"visible":true})).unwrap();
+    h.run();
+    assert!(h.state().views.active.board.side_offer.is_none(), "a live visibility change withdraws the offer and raises none");
+}
+
+/// The record of what a hide offer hid follows later visibility choices. A layer the user
+/// shows leaves it, so hiding that layer again by hand keeps it hidden on restore. A restore
+/// offer withdrawn by another toggle keeps the record for the next one, and accepting it
+/// forgets the record. A view forked after the hide can offer the restore on its own.
+#[test]
+fn side_records_follow_manual_toggles_withdrawn_offers_and_forked_views() {
+    let mut h = board();
+    let bottom = layer(&h, "Bottom");
+    let mask = layer(&h, "Back mask");
+    let back = side(&h, "Back ");
+    let visible_back: std::collections::BTreeSet<String> =
+        back.iter().filter(|id| !h.state().views.active.board.hidden_layers.contains(*id)).cloned().collect();
+    click(&mut h, "Expand Manufacturing");
+
+    click(&mut h, "Show layer Bottom");
+    click(&mut h, "Hide 3");
+    click(&mut h, "Show layer Back mask");
+    click(&mut h, "Show layer Back mask");
+    assert!(h.state().views.active.board.hidden_layers.contains(&mask));
+    click(&mut h, "Show layer Bottom");
+    let offer = h.state().views.active.board.side_offer.clone().expect("showing Bottom offers the rest back");
+    let without_mask: std::collections::BTreeSet<String> = visible_back.iter().filter(|id| **id != mask).cloned().collect();
+    assert_eq!(offer.layers, without_mask, "a layer hidden again by hand is the user's choice");
+    click(&mut h, "Show 2");
+    assert!(h.state().views.active.board.hidden_layers.contains(&mask));
+    assert!(h.state().views.active.board.side_hidden.is_empty(), "an accepted restore forgets the record");
+    click(&mut h, "Show layer Back mask");
+
+    click(&mut h, "Show layer Bottom");
+    click(&mut h, "Hide 3");
+    click(&mut h, "Show layer Bottom");
+    assert!(h.state().views.active.board.side_offer.is_some());
+    click(&mut h, "Show layer Board Outline");
+    assert!(h.state().views.active.board.side_offer.is_none());
+    click(&mut h, "Show layer Board Outline");
+    click(&mut h, "Show layer Bottom");
+    click(&mut h, "Show layer Bottom");
+    let offer = h.state().views.active.board.side_offer.clone().expect("a withdrawn restore is offered again");
+    assert_eq!(offer.layers, visible_back);
+
+    let layers = h.state().session.project().unwrap().boards().next().unwrap().layers();
+    let copper = layers.iter().find(|layer| layer.id.to_string() == bottom).unwrap().clone();
+    let mut fork = h.state_mut().views.active.fork(ViewId(901));
+    assert_eq!(fork.board.side_hidden, h.state().views.active.board.side_hidden);
+    fork.board.set_layer(&bottom, false, Some(false));
+    fork.board.set_layer(&bottom, false, Some(true));
+    fork.board.offer_side(&copper, &layers);
+    assert_eq!(fork.board.side_offer.as_ref().map(|offer| offer.layers.clone()), Some(visible_back.clone()));
+    fork.board.accept_side_offer();
+    assert!(visible_back.iter().all(|id| !fork.board.hidden_layers.contains(id)));
+    assert!(visible_back.iter().all(|id| h.state().views.active.board.hidden_layers.contains(id)), "the source view keeps its own choice");
 }

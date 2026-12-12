@@ -51,9 +51,10 @@ pub const MIN_DRAWING_STROKE: f32 = 0.7;
 pub fn ink_stroke() -> egui::Stroke {
     egui::Stroke::new(1.5, Tokens::get().canvas_ink)
 }
-/// Selection and origin markers use the shared secondary ink.
+/// Symbol selection and origin markers use the drawing palette's secondary ink, which reads on
+/// the themed symbol canvas; footprints use [`board_selection_stroke`].
 pub fn selection_stroke() -> egui::Stroke {
-    egui::Stroke::new(1.0, Tokens::get().text_dim)
+    egui::Stroke::new(1.0, Tokens::drawing().text_dim)
 }
 /// Place terminal labels clear of their electrical endpoint.
 pub fn pin_label_offset() -> egui::Vec2 {

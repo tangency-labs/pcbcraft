@@ -103,25 +103,44 @@ PCBcraft's theme facade synchronizes the shared dark/light state while retaining
 its existing schematic and material tokens. It also installs the look's
 built-in theme files (`solidcraft_look::themes::install`) before preferences are
 read, and Preferences › Appearance composes the kit's theme browser parts
-(`theme_toolbar`, `theme_import_button`, `theme_browser`, `theme_card`) in
-`crates/chrome/src/theme_picker.rs`. A chosen theme file is resolved by
+(`theme_toolbar`, `theme_import_button`, `theme_segments`, `theme_empty`,
+`theme_browser`, `theme_card`) in `crates/chrome/src/theme_picker.rs`, with
+the Light/Dark, Standard/High contrast and Imported filters and their counts
+above the cards. A chosen theme file is resolved by
 `solidcraft_ui_kit::theme_files` and set as the shared toolkit's custom palette
 (`solidcraft_theme::set_custom`), and PCBcraft's chrome tokens take its
 interface colours (`Tokens::themed`), including the workspace backdrop behind
 the panels and around a schematic sheet, which takes the theme's viewport colour
 (`Tokens::backdrop`). Selected table rows draw their text in an ink that reads on
-the theme's selection (`theme::row_ink`). The PCB canvas, footprint editor and
+the theme's selection (`theme::row_ink`). The app bar keeps the theme's bar colour
+with the body inks when body text reads on it at 4.5:1. Otherwise, when the theme's
+`app_bar_text` reads there (SolidCraft 95's white on navy), the bar's own contents
+draw in the theme's app bar inks and translucent hovers, as SolidCraft's bar does
+(`Tokens::app_bar_ink`); failing both, the bar uses the panel header colour. The
+bar tags its `Ui` tree so its widgets pick these inks up (`Tokens::for_ui`); menus,
+dropdown lists and tooltips opened from it are separate egui root `Ui`s and keep
+the body palette. The PCB canvas, footprint editor and
 board thumbnails draw with a PCBcraft canvas colour scheme
 (`crates/chrome/src/canvas_scheme.rs`), not `Tokens`: under **Follow interface
 theme** it is the scheme made for the theme in use (Nord's for Nord, for
 example, from `canvas_scheme_themes.rs`), else Classic or Light for the theme's
-dark or light base. Schematic, stackup material and icon colours, and the
-schematic sheet itself, stay PCBcraft's own for that base. Imported
+dark or light base. The schematic and symbol drawing
+colours follow the interface theme (`Tokens::with_themed_drawing`): the canvas
+is the viewport colour, the optional shaded paper the field colour, and wires,
+no-connects, highlights, symbol ink and body take the theme colours with those
+roles, mixed until they read at 3:1 on the canvas and paper. Icons take the
+theme's icon palette. Generic ribbon commands (Select, Line, Delete, Fit, Grid,
+Settings, Measure, Align and similar) draw the pinned look's shared masters
+through the toolkit's icon renderer (`ribbon_icons::shared_master`), so their
+faces and accents follow the palette as SolidCraft's commands do. EDA commands
+keep PCBcraft's SVG masters, recoloured by role, or native glyphs drawn in the
+palette's line and accent roles; disabled commands fade all three the same way. Stackup material colours stay PCBcraft's own for the
+theme's dark or light base. Imported
 files go through `theme_files::parse` and `theme_files::add` and are saved in
 their `solidcraft-theme/1` form in preferences. Per-tab surfaces keyed by
 SolidCraft tab names are left out, as the toolkit allows. Not adopted yet: the
-Day/Night slots for System, theme options and overlays in the picker, theme
-filters, export, accent colours and colour-vision modes. Control adapters migrate
+Day/Night slots for System, theme options and overlays in the picker,
+export, accent colours and colour-vision modes. Control adapters migrate
 inside that facade rather than putting toolkit-specific state in document
 models. Accessibility role/identity APIs and scroll fixtures follow egui 0.37;
 previously unnamed controls receive explicit accessible names.
@@ -198,6 +217,15 @@ its item tables use the pinned selectable table/cell primitives. Panel surfaces,
 search, Type, compact region choices and source-action confirmations retain the
 shared controls. PCBcraft supplies per-pane source navigation, exact native
 previews and background source lifecycle. The old management modal is removed.
+
+The project and definition Browsers use the same pinned tree rows: selected rows
+take the workspace tint and the toolkit's lit-item bar, which keeps them visible
+under 1-bit themes whose tint is the panel colour. PCBcraft paints its glyphs in
+the reserved icon slot and keeps a labelled disclosure target over the toolkit's
+arrow. The Browser card header uses the shared grip, a semibold title and the
+toolkit disclosure; movable panel headers draw their position menu with the
+toolkit's dots icon. Layers and the Net Inspector still use PCBcraft's row
+painter, which provides the separate Layers color swatch target.
 
 ## Shared property dialogs
 
@@ -289,16 +317,40 @@ save/close lifecycle remain in PCBcraft.
 
 Ribbon command groups use the shared ribbon renderer and its button metrics;
 PCBcraft supplies qualified electronics glyphs, enabled/selected state and menu
-actions. The host retains horizontal scrolling and per-workspace tab contents.
+actions. The command row no longer scrolls: the chrome adapter hands every
+group of the tab to the toolkit's adaptive row (`ribbon::show`, which fits
+with `ribbon::fit`), as described under [Adaptive command row](#adaptive-command-row).
+The host retains per-workspace tab contents.
 Inline ribbon fields align with the shared group height. App-bar quick actions
 use shared button presentation within PCBcraft's existing native title-bar
 placement; saved layout actions use shared menu rows under File.
 
-Ribbon buttons use the toolkit's standard 76-point width, wrapping longer
-labels onto two lines. A group grows evenly when its caption needs more room.
-The host centers each shared group in its allocated space and supplies one
-separator between groups, keeping single actions such as Update PCB and Fit
-centered within their group.
+Ribbon buttons are measured from their labels by the toolkit (54 to 76 points),
+wrapping longer labels onto two lines. A group grows evenly when its caption
+needs more room. The toolkit draws the separators between groups and centers a
+single action such as Update PCB within its group.
+
+### Adaptive command row
+
+Each tab's groups are fitted to the room beside, or above, the persistent
+fields, in the toolkit's order of small steps: buttons narrow to their minimum
+width, groups hand their trailing buttons to their drop-down one at a time and
+collapse to one button, and the last groups move into the **»** menu. Command
+order never changes, and every command stays reachable at every width. A
+group's caption, and a collapsed group's button, open the group's drop-down,
+which lists all of its commands with their glyphs, shortcuts and check marks.
+The **»** menu lists the folded groups with the same rows. Menus use the shared
+popup surface and menu rows, keyboard navigation, disabled rows, Escape and
+click-outside dismissal. The Symbol and Footprint editors' inline fields are
+placed like groups; folded away, they open in their group's drop-down.
+
+The adapter (`crates/chrome/src/workspace/fitting.rs`) keeps the hosts'
+immediate-mode group calls: the tab's commands run once to describe the groups
+to the toolkit and once more to receive what was chosen. Commands keep the same
+live MCP name in every layout; see
+[UI automation](../automation/ui-automation.md#locate-a-control). The toolkit's
+ribbon customization (dragging commands between groups) and search reveal
+highlight are not used.
 
 Common labelled plain-text fields and property tabs use shared field and
 segmented controls. Layer groups, text appearance and Assistant tool details
@@ -334,7 +386,7 @@ PCB tabs are Layout, Draw, Analyze, Manufacture, Libraries and View. Layout
 contains placement, routing, clipboard and selection edits; alignment actions
 are in Modify's menu. Draw provides Line and Rectangle on the active layer.
 The active-layer, Track / line width and Via pad / drill fields remain outside
-the tab's horizontally scrolling commands, fixed at the right on wide windows
+the tab's fitted commands, fixed at the right on wide windows
 and wrapping below them on narrow windows. These fields retain their identities
 and values across all PCB tabs. Routing's working and planned subtools remain
 in its Layout group. Analysis, fabrication, libraries and View retain their
@@ -553,8 +605,9 @@ available after an immediate reload, with no observed JavaScript or console erro
 The persistent section now uses the toolkit's caption font, row center and pixel
 rounding, matching the Board caption baseline. The Board command group retains
 its natural width beside Modify, with the two buttons centered inside it; spare
-window width stays outside the group. Compact ribbons retain natural sizing and
-scrolling. Focused regressions cover the shared baseline and compact group sizing.
+window width stays outside the group. Compact ribbons retain natural sizing.
+Focused regressions cover the shared baseline and compact group sizing. The
+later [adaptive command row](#adaptive-command-row) replaced the scrolling.
 
 The alignment follow-up passed the focused app/chrome ribbon regressions,
 formatting, Clippy and a packaged WebAssembly build. Native X11 screenshots
@@ -639,7 +692,7 @@ application panel runtime, its `Cards` geometry or its saved layouts.
 ## Compact workspace card
 
 The workspace card uses SolidCraft 0.41.0's 88-point width and shared ribbon
-height metrics as a minimum, with PCBcraft's existing scroll gutter. Both cards
+height metrics as a minimum. Both cards
 share the ribbon's measured outer height, including wrapped tabs and PCB fields,
 and the shell reserves the resulting space above the canvas. Long workspace titles
 wrap within the card. The pinned `app_bar::switcher` accepts a named kit icon

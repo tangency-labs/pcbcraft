@@ -130,6 +130,26 @@ fn an_attached_wire_follows_a_moved_sheet_pin() {
     assert_eq!(f.parent_projection().endpoint_position(end), Some(at(10 * G, 10 * G)));
 }
 
+/// A child sheet with a moved pin and a bus keeps the explicit `parent_pin` in sheet/15, reopens
+/// unchanged, and returns to its sheet/11 bytes once the bus is deleted.
+#[test]
+fn a_bus_on_a_sheet_with_a_moved_pin_saves_in_the_bus_format() {
+    let mut f = fixture();
+    let child_path = format!("sheets/{}.json", f.child.id());
+    f.move_pin(f.input, 5 * G, 0).unwrap();
+    let pinned = persistence::encode_documents(f.s.snapshot().unwrap()).unwrap();
+    let params = json!({"sheet":f.child.id(),"points":[at(40 * G, 40 * G), at(60 * G, 40 * G)],"expected_revision":f.s.revision()});
+    f.s.apply(crate::buses::DRAW, &params).unwrap();
+    let docs = persistence::encode_documents(f.s.snapshot().unwrap()).unwrap();
+    let child: Value = serde_json::from_slice(&docs[&child_path]).unwrap();
+    assert_eq!(child["format"], "pcbcraft-sheet/15");
+    assert_eq!(child["labels"][0]["parent_pin"], json!({"edge":"top","offset_nm":5*G}));
+    assert_eq!(persistence::encode_documents(persistence::decode_documents(&docs).unwrap()).unwrap(), docs);
+    let id = f.s.snapshot().unwrap().for_sheet(f.child).unwrap().buses()[0].object_id();
+    f.s.apply(crate::buses::DELETE, &json!({"sheet":f.child.id(),"id":id,"expected_revision":f.s.revision()})).unwrap();
+    assert_eq!(persistence::encode_documents(f.s.snapshot().unwrap()).unwrap()[&child_path], pinned[&child_path]);
+}
+
 /// A moved pin is an explicit `parent_pin` on the child label, saved in sheet/11 and reopened
 /// unchanged. A project without moved pins keeps its exact sheet/10 bytes.
 #[test]

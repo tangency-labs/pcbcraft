@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,49 @@ from unittest.mock import patch
 from ci import check, native, policy as select, qualification, windows, window_smoke
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+class RustCacheTests(unittest.TestCase):
+    def test_live_cargo_home_is_outside_the_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "checkout"
+            workspace.mkdir()
+            (workspace / "Cargo.lock").write_text("package = []\n", encoding="utf-8")
+            environment = {
+                "GITHUB_WORKSPACE": str(workspace),
+                "RUNNER_TEMP": str(root / "runner"),
+                "GITHUB_ENV": str(root / "env"),
+                "GITHUB_OUTPUT": str(root / "output"),
+            }
+            with (
+                patch.dict(os.environ, environment),
+                patch("subprocess.check_output", return_value=b"rustc fixture"),
+                patch("subprocess.run"),
+            ):
+                runpy.run_path(str(ROOT / "scripts/ci/setup_solidcraft_cache.py"))
+            config = dict(line.split("=", 1) for line in (root / "env").read_text().splitlines())
+            self.assertFalse(Path(config["CARGO_HOME"]).is_relative_to(workspace))
+            self.assertEqual(Path(config["PCBCRAFT_CARGO_GIT_CHECKOUTS"]), Path(config["CARGO_HOME"]) / "git" / "checkouts")
+
+    def test_source_snapshot_restores_only_portable_cargo_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "checkout"
+            cargo_home = root / "cargo"
+            portable = ("git/db/project/objects/pack/sample.pack", "registry/index/sample/config.json", "registry/cache/sample.crate")
+            for entry in (*portable, "git/checkouts/project/source.rs", "credentials.toml"):
+                source = cargo_home / entry
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text(entry, encoding="utf-8")
+            script = ROOT / "scripts/ci/cargo_source_snapshot.py"
+            env = {**os.environ, "GITHUB_WORKSPACE": str(workspace)}
+            subprocess.run([sys.executable, str(script), "pack"], env={**env, "CARGO_HOME": str(cargo_home)}, check=True)
+            restored = root / "restored"
+            subprocess.run([sys.executable, str(script), "restore"], env={**env, "CARGO_HOME": str(restored)}, check=True)
+            self.assertEqual({file.relative_to(restored).as_posix() for file in restored.rglob("*") if file.is_file()}, set(portable))
+            for entry in portable:
+                self.assertEqual((restored / entry).read_text(encoding="utf-8"), entry)
 
 
 class SelectionTests(unittest.TestCase):

@@ -234,7 +234,7 @@ fn manual_heal_repairs_saved_returns_without_changing_ids() {
     let end = edit.resolve(Anchor::Split { wire: project.wires[0].ordinal, at: p(8, 12) }).unwrap();
     let from = edit.resolve(Anchor::Free(p(-10, 0))).unwrap();
     let ordinal = edit.id().unwrap();
-    let wire = Wire { ordinal, endpoints: [from, end], bends: Some(vec![p(6, 0), p(6, 13), p(8, 13)]) };
+    let wire = Wire { ordinal, endpoints: [from, end], bends: Some(vec![p(6, 0), p(6, 13), p(8, 13)]), locked: false };
     let branch = wire.id();
     Arc::make_mut(&mut edit.project.sheet_mut().wires).push(wire);
     edit.project.sheet_mut().connectivity = Arc::default();
@@ -408,7 +408,7 @@ fn multi_wire_disjoint_selection_drag_avoids_quadratic_box_checks() {
         junctions.insert(b, to);
         high += 1;
         let ordinal = high;
-        wires.push(Wire { ordinal, endpoints: [WireEndpoint::Junction(a), WireEndpoint::Junction(b)], bends: Some(Vec::new()) });
+        wires.push(Wire { ordinal, endpoints: [WireEndpoint::Junction(a), WireEndpoint::Junction(b)], bends: Some(Vec::new()), locked: false });
         if idx < 1_000 {
             selected.insert(format!("wire-{ordinal}"));
         }
@@ -463,7 +463,7 @@ fn indexed_next_overlap_preserves_stable_pair_order_and_budget() {
         junctions.insert(b, to);
         high += 1;
         let ordinal = high;
-        wires.push(Wire { ordinal, endpoints: [WireEndpoint::Junction(a), WireEndpoint::Junction(b)], bends: Some(Vec::new()) });
+        wires.push(Wire { ordinal, endpoints: [WireEndpoint::Junction(a), WireEndpoint::Junction(b)], bends: Some(Vec::new()), locked: false });
         ordinal
     };
 
@@ -554,7 +554,7 @@ fn multi_symbol_disjoint_selection_drag_avoids_quadratic_contact_scans() {
         junctions.insert(b, to);
         high += 1;
         let ordinal = high;
-        wires.push(Wire { ordinal, endpoints: [WireEndpoint::Junction(a), WireEndpoint::Junction(b)], bends: Some(Vec::new()) });
+        wires.push(Wire { ordinal, endpoints: [WireEndpoint::Junction(a), WireEndpoint::Junction(b)], bends: Some(Vec::new()), locked: false });
     }
     // Interleave 1,000 two-pin resistors inside the same 2D extent as the 4,096 wires (odd rows).
     for idx in 0..1_000 {

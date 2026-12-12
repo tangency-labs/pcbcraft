@@ -24,16 +24,26 @@ fn popup_style(ui: &mut Ui) {
     style.visuals.window_stroke = surface.stroke;
 }
 
-/// Anchor a popup under its label and restore the caller's style after drawing it.
+/// Anchor a popup under its label and restore the caller's style after drawing it. On a bar
+/// with its own inks ([`crate::shell::app_bar_ink`]) the trigger label keeps the bar's text ink.
 fn top<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
     let t = Tokens::get();
+    // Read before the popup style replaces the bar's widget inks: the trigger sits on the bar.
+    let bar_ink = crate::shell::app_bar_ink(ui);
     let previous = ui.style().clone();
     popup_style(ui);
     let style = ui.style_mut();
     // Fills the bar's height, so an open menu starts below the bar rather than over it.
     style.spacing.button_padding = vec2(t.space_8, t.space_4);
     style.spacing.interact_size.y = t.control_height;
-    let response = ui.menu_button(RichText::new(label).size(t.font_label), |ui| {
+    let text = RichText::new(label).size(t.font_label);
+    // On a bar with its own inks the trigger keeps the bar's text colour; the popup keeps the
+    // menu surface's colours.
+    let text = match bar_ink {
+        Some(ink) => text.color(ink.text),
+        None => text,
+    };
+    let response = ui.menu_button(text, |ui| {
         ui.set_min_width(200.0);
         ui.spacing_mut().item_spacing.y = 0.0;
         add(ui)
@@ -73,8 +83,10 @@ pub fn named_choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T
 
 /// Draw a quick action whose label is available to assistive technology.
 /// Disabled actions still show their tooltip and never report a click. The caller runs the action.
+/// The glyph takes `ui`'s palette ([`Tokens::for_ui`]), so on a themed app bar it draws in the
+/// bar's ink.
 pub fn quick_action(ui: &mut Ui, icon: MenuIcon, label: &str, shortcut: &str, enabled: bool) -> Response {
-    let t = Tokens::get();
+    let t = Tokens::for_ui(ui);
     let (_, rect) = ui.allocate_space(vec2(t.space_24, t.control_height));
     let tooltip = if shortcut.is_empty() { label.to_owned() } else { format!("{label} ({shortcut})") };
     let response = crate::controls::glyph_target_with_hover(ui, ui.scope_id().with(("quick_action", label)), rect, label, &tooltip, enabled, false);
@@ -87,7 +99,8 @@ pub fn quick_action(ui: &mut Ui, icon: MenuIcon, label: &str, shortcut: &str, en
     response.on_disabled_hover_text(tooltip)
 }
 
-/// Draw a bordered app bar action with its icon leading the visible label.
+/// Draw a bordered app bar action with its icon leading the visible label. The label and icon
+/// keep the body inks even on a themed app bar, as they sit on the shared button's own surface.
 pub fn labeled_action(ui: &mut Ui, icon: MenuIcon, label: &str) -> Response {
     let t = Tokens::get();
     let text = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(t.font_label), t.text);

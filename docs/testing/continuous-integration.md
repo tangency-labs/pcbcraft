@@ -89,13 +89,24 @@ still require a separate run.
 
 The Cargo `ci` profile retains assertions and overflow checks, disables incremental
 builds, and uses reduced debug metadata with optimized dependencies. Shipping
-release and ordinary development profiles are unchanged. Platforms have separate
-cache keys, and only main saves caches. Linux quick and native checks share a
-cache. The native, browser, and WASI jobs cache compiled dependencies and omit
-workspace crate outputs so more targets can fit in the repository's cache
-storage. A cache miss requires a cold build. In full CI, the Linux, Windows and
-macOS test jobs each have 150 minutes for compilation, tests and cache upload.
-The affected-package Linux job on approved PRs has 45 minutes. The default
+release and ordinary development profiles are unchanged. Native Linux, Windows,
+macOS and browser WebAssembly restore one shared Cargo source snapshot. The
+Linux test job refreshes it weekly on successful main runs. The snapshot contains
+registry downloads and Git objects, so Cargo can fetch any new locked inputs
+from the restored snapshot. The archive unpacks into a Cargo home outside the
+checkout so Cargo resolves nested Git dependency workspaces independently.
+
+Each platform and target has a 1 GiB local sccache for libraries from the SolidCraft
+Git repository, including SolidCore. The action selects those packages from
+`Cargo.lock`. A pin change can restore the previous compiler archive for the same
+platform and toolchain. sccache matches individual compiler inputs before reuse,
+and successful main builds can publish under the new key. GitHub handles eviction
+of older archives. Linux quick and native checks share a cache, and PRs restore
+without publishing. WASI retains its separate compiled dependency cache.
+
+In full CI, the Linux, Windows and macOS test jobs each have 150 minutes for
+compilation, tests and cache upload. Quick Linux checks have 30 minutes and
+affected-package Linux checks have 90 minutes to allow for cold runs. The default
 runners are `ubuntu-latest`, `windows-latest` and `macos-latest`.
 `CI_RUNNER`, `CI_RUNNER_WINDOWS` and `CI_RUNNER_MACOS` select provisioned runners.
 Custom Windows builds must be x64 MSVC executables compatible with the presenting

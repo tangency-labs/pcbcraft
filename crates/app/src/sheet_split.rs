@@ -1,14 +1,16 @@
 //! "Move to New Sheet…" captures the schematic selection with its originating view and
 //! revision, shows the engine's split preview for the typed name, and applies the same plan
-//! as one undo step. The engine owns every check; this form only presents its answers.
+//! as one undo step. "Merge into Parent Sheet…" shows the engine's merge preview for the
+//! active child sheet and folds it back into its parent as one undo step. The engine owns
+//! every check; these forms only present its answers.
 
-use crate::{Dialog, PcbApp, ViewInput};
+use crate::{Dialog, PcbApp, ViewInput, editor_view::DocumentTarget};
 use pcbcraft_chrome::shell;
 use pcbcraft_engine::{
     SheetTarget,
     hierarchy::Direction,
     selection::Selection,
-    sheet_split::{PREVIEW, SPLIT},
+    sheet_split::{MERGE, PREVIEW, PREVIEW_MERGE, SPLIT},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -241,5 +243,272 @@ impl PcbApp {
         } else if !(closing || cancel) {
             self.dialog = Dialog::SplitSheet(edit);
         }
+    }
+
+    /// Open the merge confirmation form for the active child sheet. Nothing changes until
+    /// Merge Sheet is confirmed.
+    pub(super) fn begin_merge_sheet(&mut self) {
+        if !matches!(self.dialog, Dialog::None) || self.views.active.schematic.tool.is_some() {
+            return;
+        }
+        let Some(source) = self.views.active.input(&self.session) else {
+            return;
+        };
+        let Some(project) = self.views.active.snapshot(&self.session) else {
+            return;
+        };
+        let sheet = project.sheet_target();
+        let Some(parent) = project.parent_sheet(sheet) else {
+            return;
+        };
+        self.dialog =
+            Dialog::MergeSheet(Box::new(MergeEdit { source, sheet, parent, preview: Ok(MergePlan::default()), previewed: None, error: None }));
+    }
+
+    /// Ask the engine what merging this child sheet into its parent would move, remove, or
+    /// refuse at the current revision.
+    fn refresh_merge_preview(&mut self, edit: &mut MergeEdit) {
+        let revision = self.session.revision();
+        if edit.previewed == Some(revision) {
+            return;
+        }
+        let params = json!({"sheet":edit.sheet.id()});
+        edit.preview = self
+            .session
+            .execute(PREVIEW_MERGE, &params)
+            .map_err(|error| error.to_string())
+            .and_then(|result| serde_json::from_value(result["merge_preview"].clone()).map_err(|error| error.to_string()));
+        edit.previewed = Some(revision);
+    }
+
+    /// Render the merge review form. Cancel and closing are inert; a stale form closes
+    /// without edits; conflicts and engine refusals keep Merge Sheet disabled. A successful
+    /// merge opens the parent in the originating pane in place of the removed child.
+    pub(super) fn merge_sheet_dialog(&mut self, ctx: &egui::Context, mut edit: Box<MergeEdit>) {
+        self.refresh_merge_preview(&mut edit);
+        let (mut submit, mut cancel) = (false, false);
+        let closing = shell::dialog(ctx, "merge_sheet_dialog", "Merge into Parent Sheet", |ui| {
+            match &edit.preview {
+                Err(reason) => {
+                    ui.label(shell::error(reason.as_str()));
+                }
+                Ok(plan) => {
+                    let moved: Vec<_> = [
+                        (plan.symbols.len(), "symbol", "symbols"),
+                        (plan.wires.len(), "wire", "wires"),
+                        (plan.junctions.len(), "junction", "junctions"),
+                        (plan.net_labels.len(), "net label", "net labels"),
+                        (plan.no_connects.len(), "no-connect marker", "no-connect markers"),
+                        (plan.texts.len(), "text note", "text notes"),
+                    ]
+                    .into_iter()
+                    .filter(|(n, _, _)| *n > 0)
+                    .map(|(n, one, many)| count(n, one, many))
+                    .collect();
+                    if moved.is_empty() {
+                        ui.label(format!("Removes empty sheet {} and its sheet symbol from {}.", plan.sheet_name, plan.parent_sheet_name));
+                    } else {
+                        ui.label(format!(
+                            "Moves {} from {} into {}; removes the sheet symbol and child sheet.",
+                            moved.join(", "),
+                            plan.sheet_name,
+                            plan.parent_sheet_name
+                        ));
+                    }
+                    if plan.removed_ports.is_empty() {
+                        ui.label("No hierarchical ports to remove.");
+                    } else {
+                        ui.strong(format!("Ports removed ({})", plan.removed_ports.len()));
+                        for port in &plan.removed_ports {
+                            ui.label(format!("{} · {}", port.name, crate::hierarchy::direction_name(port.direction)));
+                        }
+                    }
+                    if !plan.renamed_nets.is_empty() {
+                        ui.strong("Nets reverting to generated names");
+                        for row in &plan.renamed_nets {
+                            ui.label(format!("{} (named only by removed port)", row.port));
+                        }
+                    }
+                    if plan.offset.x_nm != 0 || plan.offset.y_nm != 0 {
+                        ui.label("Child objects will be shifted right of parent objects to avoid overlap.");
+                    }
+                    if !plan.local_label_conflicts.is_empty() {
+                        ui.strong("Sheet-local name conflicts");
+                        for conflict in &plan.local_label_conflicts {
+                            ui.label(shell::error(format!(
+                                "Name \"{}\" would join separate nets on the merged sheet; resolve the naming conflict before merging.",
+                                conflict.name
+                            )));
+                        }
+                    }
+                    if !plan.designator_clashes.is_empty() {
+                        ui.strong("Designator clashes");
+                        for clash in &plan.designator_clashes {
+                            ui.label(shell::error(format!(
+                                "Designator \"{}\" is used by separate parts on parent and child; renumber one before merging.",
+                                clash.reference
+                            )));
+                        }
+                    }
+                    if !plan.sheet_parameter_conflicts.is_empty() {
+                        ui.strong("Sheet parameter conflicts");
+                        for conflict in &plan.sheet_parameter_conflicts {
+                            ui.label(shell::error(format!(
+                                "Notes that show @sheet.{} (typed or through another parameter) read \"{}\" here but would read \"{}\" on {}; set the same value on {} or edit the notes before merging.",
+                                conflict.name, conflict.child_value, conflict.parent_value, plan.parent_sheet_name, plan.parent_sheet_name
+                            )));
+                        }
+                    }
+                    if !plan.child_buses.is_empty() || !plan.child_bus_entries.is_empty() {
+                        let found: Vec<_> = [(plan.child_buses.len(), "bus", "buses"), (plan.child_bus_entries.len(), "bus entry", "bus entries")]
+                            .into_iter()
+                            .filter(|(n, _, _)| *n > 0)
+                            .map(|(n, one, many)| count(n, one, many))
+                            .collect();
+                        ui.strong("Buses on the child sheet");
+                        ui.label(shell::error(format!(
+                            "{} has {}, which the merge cannot move; delete them before merging.",
+                            plan.sheet_name,
+                            found.join(" and ")
+                        )));
+                    }
+                    if let Some(refusal) = &plan.refusal {
+                        ui.label(shell::error(refusal.as_str()));
+                    }
+                }
+            }
+            if let Some(error) = &edit.error {
+                ui.label(shell::error(error.as_str()));
+            }
+            let scope = edit.scope();
+            ui.horizontal(|ui| {
+                submit |= pcbcraft_chrome::controls::named_button(ui, edit.can_merge(), "Merge Sheet", format!("{scope}:ok")).clicked();
+                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", edit.dismiss_target()).clicked();
+            });
+        });
+        if submit && edit.can_merge() {
+            if !self.views.view(edit.source.view()).is_some_and(|view| view.control_input(&self.session) == Some(edit.source)) {
+                self.message = Some("View or project changed; choose Merge into Parent Sheet again to continue.".into());
+                return;
+            }
+            let params = json!({"sheet":edit.sheet.id(),"expected_revision":edit.source.revision});
+            match self.session.apply(MERGE, &params) {
+                Ok(_) => {
+                    self.views.sync(&self.session);
+                    if let Some(destination) = self.views.open_document(edit.source.view(), DocumentTarget::Sheet(edit.parent), &self.session) {
+                        let previous = self.views.active.id();
+                        self.views.bind(destination);
+                        self.select(Selection::default());
+                        self.views.bind(previous);
+                    }
+                    self.message = None;
+                    self.file_notice = None;
+                    self.repaint_editors(ctx);
+                }
+                Err(error) => {
+                    edit.error = Some(error.to_string());
+                    self.dialog = Dialog::MergeSheet(edit);
+                }
+            }
+        } else if !(closing || cancel) {
+            self.dialog = Dialog::MergeSheet(edit);
+        }
+    }
+}
+
+/// The parts of the engine's merge preview the form shows. Unknown fields are ignored.
+#[derive(Debug, Default, Deserialize)]
+struct MergePlan {
+    sheet_name: String,
+    parent_sheet_name: String,
+    can_merge: bool,
+    symbols: Vec<Value>,
+    wires: Vec<Value>,
+    junctions: Vec<Value>,
+    net_labels: Vec<Value>,
+    #[serde(default)]
+    no_connects: Vec<Value>,
+    #[serde(default)]
+    texts: Vec<Value>,
+    removed_ports: Vec<RemovedPortRow>,
+    #[serde(default)]
+    renamed_nets: Vec<RenamedNetRow>,
+    #[serde(default)]
+    offset: OffsetRow,
+    local_label_conflicts: Vec<ConflictRow>,
+    designator_clashes: Vec<ClashRow>,
+    #[serde(default)]
+    sheet_parameter_conflicts: Vec<SheetParameterRow>,
+    #[serde(default)]
+    child_buses: Vec<Value>,
+    #[serde(default)]
+    child_bus_entries: Vec<Value>,
+    #[serde(default)]
+    refusal: Option<String>,
+}
+
+/// One sheet parameter whose `@sheet` references in moved notes would change value.
+#[derive(Debug, Deserialize)]
+struct SheetParameterRow {
+    name: String,
+    child_value: String,
+    parent_value: String,
+}
+
+/// One net whose only name came from a removed port.
+#[derive(Debug, Deserialize)]
+struct RenamedNetRow {
+    port: String,
+}
+
+/// Grid-aligned placement offset for merged child objects.
+#[derive(Debug, Default, Deserialize)]
+struct OffsetRow {
+    x_nm: i64,
+    y_nm: i64,
+}
+
+/// One hierarchical port removed by the merge.
+#[derive(Debug, Deserialize)]
+struct RemovedPortRow {
+    name: String,
+    direction: Direction,
+}
+
+/// One sheet-local name that would join separate nets on merge.
+#[derive(Debug, Deserialize)]
+struct ConflictRow {
+    name: String,
+}
+
+/// One designator clash blocking the merge.
+#[derive(Debug, Deserialize)]
+struct ClashRow {
+    reference: String,
+}
+
+#[derive(Debug)]
+pub(super) struct MergeEdit {
+    pub(super) source: ViewInput,
+    sheet: SheetTarget,
+    parent: SheetTarget,
+    preview: Result<MergePlan, String>,
+    previewed: Option<u64>,
+    pub(super) error: Option<String>,
+}
+
+impl MergeEdit {
+    /// The live target prefix `merge_sheet:<view>:<sheet>` of this form's controls.
+    fn scope(&self) -> String {
+        format!("merge_sheet:{}:{}", self.source.view().0, self.sheet.id())
+    }
+
+    /// The form's Cancel target, which `editor.inspect` reports as the dialog's dismiss.
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("{}:cancel", self.scope())
+    }
+
+    fn can_merge(&self) -> bool {
+        self.preview.as_ref().is_ok_and(|plan| plan.can_merge)
     }
 }
