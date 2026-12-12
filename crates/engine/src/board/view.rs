@@ -2,6 +2,7 @@
 
 mod net_counterparts;
 
+pub use super::relations::advisory::PlacementDimension;
 pub use net_counterparts::{NetCounterpart, NetCounterparts};
 
 use super::setup::Side;
@@ -361,15 +362,20 @@ pub struct GraphicView {
     /// Whether the authored graphic explicitly recorded a height bound, even if it matches the
     /// default band from 0 mm up.
     pub height_explicit: bool,
+    /// Triangles of a solid fill as indices into `points`, for filled closed silkscreen artwork;
+    /// empty for an outline. A repeated closing point at the end of `points` is never indexed.
+    pub triangles: Vec<[u32; 3]>,
 }
 
 /// One disposable board presentation cache shared by history and sheet projections. Changing
-/// either immutable input replaces its slots, so history cannot retain a cache per revision.
+/// geometry, component text, project parameters or name replaces its slots, so history cannot retain a cache per revision.
 /// A worker holding an older slot can finish independently without publishing into a newer slot.
 #[derive(Debug, Default)]
 pub(crate) struct GraphicsCache {
     board: Weak<super::Board>,
     components: Weak<BTreeMap<u64, crate::PartInstance>>,
+    parameters: Weak<crate::parameters::Parameters>,
+    name: String,
     slots: BTreeMap<u64, Arc<OnceLock<FootprintPaths>>>,
 }
 
@@ -377,9 +383,15 @@ impl GraphicsCache {
     /// Capture a per-placement slot under the short cache lock; expensive path generation runs
     /// after releasing that lock. Weak keys keep allocation identity without retaining history.
     fn slot(&mut self, project: &Project, id: u64) -> Arc<OnceLock<FootprintPaths>> {
-        if self.board.as_ptr() != Arc::as_ptr(&project.board) || self.components.as_ptr() != Arc::as_ptr(&project.components) {
+        if self.board.as_ptr() != Arc::as_ptr(&project.board)
+            || self.components.as_ptr() != Arc::as_ptr(&project.components)
+            || self.parameters.as_ptr() != Arc::as_ptr(&project.parameters)
+            || self.name != project.name
+        {
             self.board = Arc::downgrade(&project.board);
             self.components = Arc::downgrade(&project.components);
+            self.parameters = Arc::downgrade(&project.parameters);
+            self.name.clone_from(&project.name);
             self.slots.clear();
         }
         self.slots.entry(id).or_default().clone()
@@ -395,6 +407,55 @@ pub struct UserGraphicView {
     pub closed: bool,
     pub stroke_nm: i64,
     pub triangles: Vec<[u32; 3]>,
+}
+
+/// Resolve the same bounded placement value for path generation and the artwork byte budget.
+fn resolved_artwork_value<'a>(project: &Project, footprint: &super::Footprint, value: &'a str) -> std::borrow::Cow<'a, str> {
+    if crate::parameters::needs_resolution(value) {
+        let resolved = project.resolve_component_text(None, Some(footprint.component), value);
+        if resolved.text.chars().count() <= 128 && !resolved.text.chars().any(char::is_control) {
+            return std::borrow::Cow::Owned(resolved.text);
+        }
+    }
+    std::borrow::Cow::Borrowed(value)
+}
+
+/// Expand variables for physical artwork while retaining the pinned originals for editing.
+/// Values outside the physical text limits keep their authored expression.
+#[allow(clippy::type_complexity)]
+fn resolved_user_text<'a>(
+    project: &Project,
+    footprint: &super::Footprint,
+    definition: &'a super::definition::FootprintDefinition,
+) -> (std::borrow::Cow<'a, [super::user_artwork::Artwork]>, std::borrow::Cow<'a, [super::user_artwork::Field]>) {
+    let expand = |raw: &str| {
+        let resolved = project.resolve_component_text(None, Some(footprint.component), raw);
+        if resolved.text.chars().count() <= 128 && !resolved.text.chars().any(char::is_control) { resolved.text } else { raw.to_owned() }
+    };
+    let mut artwork = std::borrow::Cow::Borrowed(definition.layer_artwork.as_slice());
+    if definition.layer_artwork.iter().any(|item| matches!(item, super::user_artwork::Artwork::Text { text, .. } if matches!(&text.content, super::user_artwork::Content::Literal { value } if crate::parameters::needs_resolution(value)))) {
+        artwork = std::borrow::Cow::Owned(definition.layer_artwork.iter()
+        .map(|item| {
+            let mut item = item.clone();
+            if let super::user_artwork::Artwork::Text { text, .. } = &mut item
+                && let super::user_artwork::Content::Literal { value } = &mut text.content
+                && crate::parameters::needs_resolution(value)
+            {
+                *value = expand(value);
+            }
+            item
+        })
+        .collect());
+    }
+    let mut fields = std::borrow::Cow::Borrowed(definition.fields.as_slice());
+    if definition.fields.iter().any(|field| crate::parameters::needs_resolution(&field.value)) {
+        for field in fields.to_mut() {
+            if crate::parameters::needs_resolution(&field.value) {
+                field.value = expand(&field.value);
+            }
+        }
+    }
+    (artwork, fields)
 }
 
 /// Cached paths for both manufacturing and documentation graphics.
@@ -569,8 +630,10 @@ impl<'a> BoardView<'a> {
         }
         let Some(reference) = footprint.reference_on(self.project) else { return 0 };
         let value = footprint.display_value(self.project);
+        let value = resolved_artwork_value(self.project, footprint, &value);
         let resolve = user_artwork_layers(self.project, footprint, definition);
-        super::user_artwork::text_bytes(&definition.layer_artwork, &definition.fields, (reference, &value), |layer| resolve(layer).is_some())
+        let (artwork, fields) = resolved_user_text(self.project, footprint, definition);
+        super::user_artwork::text_bytes(&artwork, &fields, (reference, &value), |layer| resolve(layer).is_some())
     }
 
     /// Resolve canonical selected IDs in their set order, omitting unknown or unresolved IDs.
@@ -809,7 +872,12 @@ impl<'a> BoardView<'a> {
                     .is_some_and(|d| d.reference.is_some() || footprint.reference_text.as_ref().is_some_and(|text| text.visible == Some(true))),
                 reference_offset: footprint.reference_offset.unwrap_or(super::DEFAULT_REFERENCE_OFFSET),
                 reference_text: footprint.reference_text.clone(),
-                reference_appearance: super::reference::Resolved::new(definition, reference, self.silkscreen(), footprint.reference_text.as_ref()),
+                reference_appearance: super::reference::Resolved::new(
+                    definition,
+                    reference,
+                    self.silkscreen(),
+                    resolved_reference_text(self.project, footprint).as_ref(),
+                ),
                 pending_removal: footprint.pending_removal(self.project),
                 bottom: footprint.bottom,
                 locked: footprint.locked,
@@ -1020,7 +1088,7 @@ enum ProjectionArtwork {
 
 /// Project owned paths to physical layers and retain their source ownership.
 /// The pad-copper projection emits only pad-owned outlines without triangles or generated
-/// profile paths. The full projection includes all visible artwork and outline paths.
+/// profile paths. The full projection resolves bounded visible text and includes outline paths.
 fn user_graphics(
     project: &Project,
     footprint: &super::Footprint,
@@ -1056,22 +1124,23 @@ fn user_graphics(
             })
             .collect();
     }
-    let mut graphics: Vec<_> =
-        super::user_artwork::paths(&definition.layer_artwork, &definition.fields, Some((reference, value)), |layer| resolve(layer).is_some())
-            .filter_map(|(local_layer, path)| {
-                Some(UserGraphicView {
-                    layer: resolve(local_layer)?,
-                    copper_owner: match local_layer {
-                        super::user_artwork::LayerRef::Copper { owner, .. } => Some(owner.clone()),
-                        _ => None,
-                    },
-                    points: path.points.into_iter().map(|point| footprint.point(point)).collect(),
-                    closed: path.closed,
-                    stroke_nm: path.stroke_nm,
-                    triangles: path.triangles,
-                })
+    let (artwork, fields) = resolved_user_text(project, footprint, definition);
+    let value = resolved_artwork_value(project, footprint, value);
+    let mut graphics: Vec<_> = super::user_artwork::paths(&artwork, &fields, Some((reference, &value)), |layer| resolve(layer).is_some())
+        .filter_map(|(local_layer, path)| {
+            Some(UserGraphicView {
+                layer: resolve(local_layer)?,
+                copper_owner: match local_layer {
+                    super::user_artwork::LayerRef::Copper { owner, .. } => Some(owner.clone()),
+                    _ => None,
+                },
+                points: path.points.into_iter().map(|point| footprint.point(point)).collect(),
+                closed: path.closed,
+                stroke_nm: path.stroke_nm,
+                triangles: path.triangles,
             })
-            .collect();
+        })
+        .collect();
     if (!definition.outline_cutouts.is_empty() || !definition.outline_segments.is_empty())
         && let Some(layer) =
             project.boards().next().and_then(|board| board.layers().into_iter().find(|layer| layer.purpose == super::setup::LayerPurpose::Outline))
@@ -1136,10 +1205,13 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
             reference: false,
             height: g.height_band(),
             height_explicit: g.has_height(),
+            triangles: Vec::new(),
         })
         .collect();
     for artwork in &definition.artwork {
         for mut points in artwork.graphic.paths() {
+            // Triangulated in the local frame: the placement transform keeps vertex order.
+            let triangles = artwork.fill_triangles(&points);
             if artwork.graphic.closed()
                 && points.first() != points.last()
                 && let Some(first) = points.first().copied()
@@ -1159,6 +1231,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
                 reference: false,
                 height: artwork.height_band(),
                 height_explicit: artwork.has_height(),
+                triangles,
             });
         }
     }
@@ -1172,9 +1245,24 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
         reference: false,
         height: Default::default(),
         height_explicit: false,
+        triangles: Vec::new(),
     }));
     result.extend(reference_graphics(project, footprint, reference, footprint.reference_offset.unwrap_or(super::DEFAULT_REFERENCE_OFFSET)));
     result
+}
+
+/// Resolve the printed override within the reference length limit for both paths and inspection.
+fn resolved_reference_text(project: &Project, footprint: &super::Footprint) -> Option<super::reference::Text> {
+    let mut appearance = footprint.reference_text.clone();
+    if let Some(raw) = appearance.as_mut().and_then(|appearance| appearance.text.as_mut())
+        && crate::parameters::needs_resolution(raw)
+    {
+        let resolved = project.resolve_component_text(None, Some(footprint.component), raw);
+        if resolved.text.chars().count() <= 128 && !resolved.text.chars().any(char::is_control) {
+            *raw = resolved.text;
+        }
+    }
+    appearance
 }
 
 /// Place the complete generated lettering at the automatic anchor plus the library and placement offsets.
@@ -1183,15 +1271,16 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
 /// with `height_explicit` false. A placement whose definition is missing yields no paths.
 fn reference_graphics(project: &Project, footprint: &super::Footprint, reference: &str, offset: Point) -> Vec<GraphicView> {
     let Some(definition) = project.board.definition_for(footprint) else { return Vec::new() };
+    let appearance = resolved_reference_text(project, footprint);
     let style = project.board.silkscreen.unwrap_or_default();
-    let stroke_nm = super::reference::Resolved::new(Some(definition), reference, style, footprint.reference_text.as_ref()).size.stroke_width_nm;
+    let stroke_nm = super::reference::Resolved::new(Some(definition), reference, style, appearance.as_ref()).size.stroke_width_nm;
     let side = if footprint.bottom { super::setup::Side::Back } else { super::setup::Side::Front };
     definition
         .reference_paths_with(
             reference,
             style,
             offset,
-            footprint.reference_text.as_ref(),
+            appearance.as_ref(),
             definition.pads.iter().map(|pad| footprint.pad_overrides.get(&pad.number).unwrap_or(pad)),
         )
         .into_iter()
@@ -1205,6 +1294,7 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
             reference: true,
             height: Default::default(),
             height_explicit: false,
+            triangles: Vec::new(),
         })
         .collect()
 }

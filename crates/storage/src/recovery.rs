@@ -387,7 +387,11 @@ fn publish_staged(dir: &Path, path: &Path, staged: tempfile::NamedTempFile) -> R
         return Err(before("The recovery file could not be staged.".to_owned()));
     }
     staged.as_file().sync_all().map_err(|e| before(e.to_string()))?;
+    #[cfg(test)]
+    tests::snapshot_kills::checkpoint(path, false);
     let file = staged.persist(path).map_err(|e| before(e.error.to_string()))?;
+    #[cfg(test)]
+    tests::snapshot_kills::checkpoint(path, true);
     sync_after_rename(dir).map_err(|message| PublishError { replaced: true, message })?;
     Ok(file)
 }

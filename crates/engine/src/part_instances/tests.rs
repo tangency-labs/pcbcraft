@@ -12,6 +12,7 @@ mod capacity;
 mod fields;
 mod library_fields;
 mod metadata;
+mod model_storage;
 mod models;
 mod retained;
 mod supply_range;

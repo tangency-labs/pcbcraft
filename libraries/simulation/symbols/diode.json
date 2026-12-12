@@ -1,0 +1,133 @@
+{
+  "format": "pcbcraft-symbol/11",
+  "id": "diode",
+  "revision": 1,
+  "name": "Simulation diode",
+  "reference_prefix": "D",
+  "default_value": "Simulation diode",
+  "defaults": {
+    "metadata": {
+      "fields": {},
+      "attributes": {
+        "do_not_populate": false,
+        "exclude_from_bom": true,
+        "exclude_from_board": true,
+        "exclude_from_simulation": false,
+        "exclude_from_position_files": true
+      }
+    },
+    "field_layout": {}
+  },
+  "terminals": [
+    {
+      "id": "A",
+      "name": "Anode",
+      "electrical_type": "passive"
+    },
+    {
+      "id": "K",
+      "name": "Cathode",
+      "electrical_type": "passive"
+    }
+  ],
+  "units": [
+    {
+      "id": "main",
+      "drawing": [
+        {
+          "type": "line",
+          "from_nm": [
+            -5080000,
+            0
+          ],
+          "to_nm": [
+            -1270000,
+            0
+          ]
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            1270000,
+            0
+          ],
+          "to_nm": [
+            5080000,
+            0
+          ]
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            -1270000,
+            -1651000
+          ],
+          "to_nm": [
+            -1270000,
+            1651000
+          ]
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            -1270000,
+            -1651000
+          ],
+          "to_nm": [
+            1270000,
+            0
+          ]
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            -1270000,
+            1651000
+          ],
+          "to_nm": [
+            1270000,
+            0
+          ]
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            1270000,
+            -1651000
+          ],
+          "to_nm": [
+            1270000,
+            1651000
+          ]
+        }
+      ],
+      "pins": [
+        {
+          "terminal": "A",
+          "at_nm": [
+            -5080000,
+            0
+          ]
+        },
+        {
+          "terminal": "K",
+          "at_nm": [
+            5080000,
+            0
+          ]
+        }
+      ]
+    }
+  ],
+  "simulation": {
+    "model": "diode",
+    "terminals": [
+      "A",
+      "K"
+    ],
+    "parameters": {
+      "IS": "1p",
+      "N": "1"
+    }
+  }
+}
