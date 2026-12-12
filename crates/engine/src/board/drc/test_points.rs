@@ -126,10 +126,13 @@ fn faces(sides: Sides) -> &'static [Side] {
     }
 }
 
-/// One net's pads and the marked objects found on it.
+/// One net's first pad and the marked objects found on it.
 struct Net {
     name: String,
     at: Point,
+    /// The pad at `at`, listed when the net has no marked object so locate still finds it.
+    first: String,
+    /// Marked pads and vias only, so the finding and its paging key stay small on large nets.
     items: BTreeSet<String>,
     usable: usize,
     covered: usize,
@@ -151,8 +154,8 @@ impl BoardView<'_> {
     /// List every net with placed pads that has fewer usable test points than `requirement`
     /// asks for. Pad nets are their accepted memberships; a marked via joins the net of a pad
     /// in its copper island (`members` over `lands`, tracks then vias) and is otherwise
-    /// ignored. Each finding names the net, its pads and its marked vias. Does nothing
-    /// without a requirement.
+    /// ignored. Each finding names the net and lists its marked pads and vias, or its first
+    /// pad when none is marked. Does nothing without a requirement.
     pub(super) fn check_test_points(self, lands: &[Land], members: &[Vec<usize>], requirement: Option<&Requirement>, found: &mut Findings) {
         let Some(requirement) = requirement else { return };
         let copper = self.setup().map_or([None; 2], aperture_copper_faces);
@@ -166,11 +169,11 @@ impl BoardView<'_> {
                 let net = nets.entry(membership).or_insert_with(|| Net {
                     name: name.clone(),
                     at: pad.center,
+                    first: item.clone(),
                     items: BTreeSet::new(),
                     usable: 0,
                     covered: 0,
                 });
-                net.items.insert(item.clone());
                 let sides = marks.and_then(|marks| marks.get(pad.number.as_str()).copied()).and_then(|flags| requirement.sides(flags));
                 if let Some(sides) = sides
                     && seen.insert(pad.number.clone())
@@ -215,7 +218,7 @@ impl BoardView<'_> {
                 kind: Kind::TestPointCoverage,
                 message: format!("Net {} has {} of {required} required {purpose} test points: {reason}.", net.name, net.usable),
                 at: net.at,
-                items: net.items.into_iter().collect(),
+                items: if net.items.is_empty() { vec![net.first] } else { net.items.into_iter().collect() },
                 nets: vec![ShortNet { net: membership, name: net.name, terminals: Vec::new() }],
             });
         }

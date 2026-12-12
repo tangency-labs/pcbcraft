@@ -76,8 +76,9 @@ to the net of a pad in its copper island; a marked via with no pad on its island
 not counted. A net below its count gives one `test_point_coverage` finding with the
 message "Net *name* has *n* of *m* required *purpose* test points", followed by the
 reason: no pad or via is marked, some marked ones are covered by solder mask, or more
-marks are needed. The finding lists the net's pads and marked vias and names the net,
-so locating it selects the net's pads.
+marks are needed. The finding names the net and lists its marked pads and vias, or
+its first pad when none is marked, so locating it shows where the net is and the
+finding stays small on large nets.
 
 Saved per-net or per-class counts and a Board setup control are not part of this
 slice (#1275).

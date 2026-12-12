@@ -46,7 +46,7 @@ fn a_net_below_its_required_count_is_listed_as_n_of_m() {
     assert_eq!(listed.len(), 1, "{report:#}");
     assert!(listed[0]["message"].as_str().unwrap().contains("1 of 2"), "{:#}", listed[0]);
     assert_eq!(listed[0]["nets"][0]["name"], json!(net));
-    assert!(listed[0]["items"].as_array().unwrap().contains(&json!(format!("{footprint}:{pad}"))), "{:#}", listed[0]);
+    assert_eq!(listed[0]["items"], json!([format!("{footprint}:{pad}")]), "only marked objects are listed: {:#}", listed[0]);
     assert_eq!(report["counts"][KIND], 1);
     assert_eq!(report["test_points"]["purpose"], "assembly");
 
@@ -71,13 +71,15 @@ fn without_a_requirement_the_report_is_unchanged() {
 #[test]
 fn the_default_count_applies_to_every_net_and_zero_exempts_one() {
     let session = routed_fixture();
-    let (_, _, _, net) = netted_pad(&session);
+    let (footprint, pad, _, net) = netted_pad(&session);
     let report = check(&session, json!({"purpose":"fabrication","default":1}));
     let listed = findings(&report);
     assert!(!listed.is_empty());
     let entry = listed.iter().find(|v| v["nets"][0]["name"] == json!(net)).unwrap();
     let message = entry["message"].as_str().unwrap();
     assert!(message.contains("0 of 1") && message.contains("no pad or via is marked for fabrication test"), "{message}");
+    // With nothing marked, only the net's first pad is listed, so large nets keep small findings.
+    assert_eq!(entry["items"], json!([format!("{footprint}:{pad}")]), "{entry:#}");
 
     let exempt = check(&session, json!({"purpose":"fabrication","default":1,"nets":{net.clone():0}}));
     assert!(findings(&exempt).iter().all(|v| v["nets"][0]["name"] != json!(net)));
