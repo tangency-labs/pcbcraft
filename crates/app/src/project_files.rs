@@ -11,10 +11,7 @@ use std::{
 use inspection::Finished;
 #[cfg(target_arch = "wasm32")]
 use pcbcraft_engine::persistence::Encoding;
-use pcbcraft_engine::{
-    Project, Session,
-    persistence::{Documents, ENTRY_POINT, document_format, project_board_path},
-};
+use pcbcraft_engine::{Project, Session};
 
 /// Desktop working folders and portable archives use the same split documents.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,36 +40,6 @@ mod web;
 #[cfg(not(target_arch = "wasm32"))]
 fn pick_if_import_active(cancelled: &std::sync::atomic::AtomicBool, pick: impl FnOnce() -> Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
     if cancelled.load(std::sync::atomic::Ordering::Relaxed) { None } else { pick() }
-}
-
-/// Keep exact unaffected bytes by comparing the snapshots' current encodings and looking up
-/// the corresponding source path. Upgrade managed document headers on Save even when
-/// their authored data is unchanged.
-fn retain_unchanged_documents(
-    documents: &mut Documents,
-    canonical: &Documents,
-    original: &Documents,
-    old_board: Option<&str>,
-    new_board: Option<&str>,
-) -> Result<(), String> {
-    let canonical_board = project_board_path(&canonical[ENTRY_POINT])?;
-    for (path, bytes) in documents {
-        let is_board = Some(path.as_str()) == new_board;
-        let (comparison, source) =
-            if is_board { (canonical_board.as_deref().unwrap_or(path), old_board.unwrap_or(path)) } else { (path.as_str(), path.as_str()) };
-        if canonical.get(comparison) == Some(bytes)
-            && let Some(retained) = original.get(source)
-        {
-            if bytes == retained {
-                continue;
-            }
-            let managed = is_board || path == ENTRY_POINT || path.starts_with("sheets/") || path.ends_with("/instances.json");
-            if !managed || document_format(retained).is_some_and(|format| document_format(bytes).as_deref() == Some(format.as_str())) {
-                bytes.clone_from(retained);
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Suggest a file name, without extension, for a project's first desktop save or a browser
@@ -157,9 +124,10 @@ struct StandInSave {
 #[derive(Debug)]
 struct Saved {
     snapshot: Arc<Project>,
-    /// Worker-prepared opening upgrade; snapshot remains the original on-disk save baseline.
+    /// Installed open snapshot when it differs from `snapshot` (opening upgrade, sheet
+    /// normalization or retained allocation watermark); `snapshot` stays the on-disk baseline.
     opened: Option<Arc<Project>>,
-    /// What preparing `opened` changed, for the open notice.
+    /// What preparing `opened` changed, for the open notice and upgrade holdback.
     upgrades: Upgrades,
     #[cfg(not(target_arch = "wasm32"))]
     target: native::Target,
@@ -198,6 +166,12 @@ struct Upgrades {
 }
 
 impl Upgrades {
+    /// Whether opening prepared an in-memory migration or paper upgrade to write on Save.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn any(self) -> bool {
+        self.libraries || self.paper
+    }
+
     /// The open notice for these changes, or `None` when nothing changed.
     fn notice(self) -> Option<String> {
         let save = if crate::IN_BROWSER { "Download" } else { "Save" };
@@ -237,6 +211,13 @@ enum Outcome {
     /// unchanged, the capture lets the session adopt its saved metadata into older history.
     #[cfg(not(target_arch = "wasm32"))]
     Saved(Saved, Arc<Project>),
+    /// A desktop folder save that failed after publishing its recovery journal, with the
+    /// target whose baseline accepts that save's recovered documents on the next Save (#1046).
+    #[cfg(not(target_arch = "wasm32"))]
+    SaveFailed {
+        error: String,
+        target: native::Target,
+    },
     #[cfg(target_arch = "wasm32")]
     Downloaded,
 }
@@ -255,6 +236,17 @@ pub(super) enum Update {
 }
 
 impl ProjectFiles {
+    /// Open recovered work as a new, unsaved history root, with no previous destination.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn adopt_recovery(&mut self, session: &mut Session, prepared: pcbcraft_engine::PreparedOpen) -> bool {
+        if !session.open_prepared_if_empty(prepared) {
+            return false;
+        }
+        self.saved = None;
+        self.example_baseline = None;
+        true
+    }
+
     /// The read-only folder/archive path of the open project, for display only. `None` for an
     /// untitled project or when the open snapshot belongs to a different document than the last
     /// open/save. The check compares document identity, so unsaved edits and renames keep it.
@@ -411,9 +403,7 @@ impl ProjectFiles {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn needs_upgrade(&self, session: &Session) -> bool {
         session.snapshot().is_some_and(|project| {
-            self.saved
-                .as_ref()
-                .is_some_and(|saved| saved.snapshot.same_document(&project) && (saved.opened.is_some() || saved.target.needs_upgrade()))
+            self.saved.as_ref().is_some_and(|saved| saved.snapshot.same_document(&project) && (saved.upgrades.any() || saved.target.needs_upgrade()))
         })
     }
 
@@ -716,8 +706,8 @@ impl ProjectFiles {
                 finished.status = "cancelled";
                 None
             }
-            Ok(Outcome::Opened(saved)) if session.revision() == revision => {
-                let opened = saved.opened.as_ref().unwrap_or(&saved.snapshot);
+            Ok(Outcome::Opened(mut saved)) if session.revision() == revision => {
+                let opened = Arc::clone(saved.opened.as_ref().unwrap_or(&saved.snapshot));
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     // The interactive Open is the only open job without a path up front.
@@ -727,10 +717,11 @@ impl ProjectFiles {
                     {
                         self.open_picker_directory = Some(directory.to_owned());
                     }
-                    self.recent.remember_project(Arc::clone(opened), saved.target.shown_path().to_owned());
+                    self.recent.remember_project(Arc::clone(&opened), saved.target.shown_path().to_owned());
                     finished.path = Some(saved.target.shown_path().display().to_string());
                 }
-                session.open_snapshot(Arc::clone(opened));
+                session.open_snapshot(opened);
+                saved.opened = session.snapshot().filter(|installed| !Arc::ptr_eq(installed, &saved.snapshot));
                 self.example_baseline = None;
                 self.saved = Some(saved);
                 Some(Update::Opened)
@@ -741,8 +732,8 @@ impl ProjectFiles {
             // Keep a clean exploration baseline while explicit Save still asks for a location.
             Ok(Outcome::Example(project)) if session.revision() == revision => {
                 self.release_project();
-                self.example_baseline = Some(Arc::clone(&project));
                 session.open_snapshot(project);
+                self.example_baseline = session.snapshot();
                 Some(Update::OpenedExample)
             }
             Ok(Outcome::Example(_)) => {
@@ -790,6 +781,14 @@ impl ProjectFiles {
                     "Project saved".to_owned()
                 };
                 Some(Update::Message(text))
+            }
+            // Failed saves never change the session; only the retry baseline is kept.
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(Outcome::SaveFailed { error, target }) => {
+                if let Some(saved) = self.saved.as_mut() {
+                    saved.target.adopt_retry(target);
+                }
+                Some(Update::Error(error))
             }
             #[cfg(target_arch = "wasm32")]
             Ok(Outcome::Downloaded) => Some(Update::Message("Project download requested".to_owned())),

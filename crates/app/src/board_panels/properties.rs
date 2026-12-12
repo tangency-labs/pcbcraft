@@ -193,6 +193,13 @@ pub(super) fn copper_properties(
             });
         }
         ui.end_row();
+        if let Some(action) = via_protection(ui, &vias, &handle, salt) {
+            // As with Net, a width committed earlier in this frame is published first.
+            return Some(match edit {
+                Some((command, params)) => CopperAction::Command(command, params),
+                None => action,
+            });
+        }
     }
     if let Some(first) = vias.first()
         && !vias.iter().all(|via| (via.diameter_nm, via.drill_nm) == (first.diameter_nm, first.drill_nm))
@@ -244,6 +251,49 @@ pub(super) fn copper_properties(
     edit.map(|(command, params)| CopperAction::Command(command, params))
 }
 
+/// Choose the protection of the selected vias: the board default or one IPC-4761 based value.
+/// Differing values show "Mixed". Choosing a value that every selected via already has submits
+/// nothing. Locked vias stay editable because protection changes no copper. Publishes
+/// `{handle}:via_protection` and one `{handle}:via_protection:{value}` target per choice, with
+/// `board_default` for following the board default.
+fn via_protection(
+    ui: &mut Ui,
+    vias: &[&pcbcraft_engine::board::track::Via],
+    handle: &str,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+) -> Option<CopperAction> {
+    use pcbcraft_engine::board::via_protection::ViaProtection;
+    let first = vias.first()?;
+    // `None` is a mixed selection; `Some(None)` follows the board default.
+    let mut protection = vias.iter().all(|via| via.protection == first.protection).then_some(first.protection);
+    let original = protection;
+    let shown = match protection {
+        None => "Mixed",
+        Some(None) => "Board default",
+        Some(Some(value)) => value.label(),
+    };
+    ui.label("Protection");
+    let response = pcbcraft_chrome::controls::Choice::from_id_salt(("via_protection", salt)).selected_text(shown).show_ui(ui, |ui| {
+        let option = ui.selectable_value(&mut protection, Some(None), "Board default");
+        automation::publish(ui, &option, format!("{handle}:via_protection:board_default"));
+        for value in ViaProtection::ALL {
+            let option = ui.selectable_value(&mut protection, Some(Some(value)), value.label());
+            automation::publish(ui, &option, format!("{handle}:via_protection:{}", value.as_str()));
+        }
+    });
+    response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Via protection"));
+    automation::publish(ui, &response.response, format!("{handle}:via_protection"));
+    ui.end_row();
+    if protection == original {
+        return None;
+    }
+    let chosen = protection?;
+    Some(CopperAction::Command(
+        pcbcraft_engine::SET_VIA_PROTECTION,
+        serde_json::json!({"vias":vias.iter().map(|via| via.id).collect::<Vec<_>>(),"protection":chosen.map(ViaProtection::as_str)}),
+    ))
+}
+
 /// An in-progress length edit, tied to the model value, display unit and project revision it
 /// started from, and to a field shown in every pass since. A changed selection or view, any
 /// other edit (including a peer's), undo or a unit switch discards it instead of submitting
@@ -276,6 +326,20 @@ fn committed_length(
     revision: u64,
     mixed: bool,
 ) -> Option<i64> {
+    length_edit(ui, field, model_nm, range, unit, (revision, false), mixed).0
+}
+
+/// Return both the committed value and whether visible input is still uncommitted or invalid.
+/// An explicit form can retain a draft across hidden passes, unlike immediate canvas properties.
+fn length_edit(
+    ui: &mut Ui,
+    field: (&str, impl std::hash::Hash + std::fmt::Debug, Option<&str>),
+    model_nm: i64,
+    range: std::ops::RangeInclusive<i64>,
+    unit: units::Unit,
+    (revision, retain_hidden): (u64, bool),
+    mixed: bool,
+) -> (Option<i64>, bool) {
     let (label, salt, handle) = field;
     let id = ui.scope_id().with((label, salt));
     let shown = units::edit_label(model_nm, unit);
@@ -283,11 +347,13 @@ fn committed_length(
     let fresh = || LengthDraft { text: shown.clone(), model_nm, unit, revision, pass, edited: false, error: None };
     let mut draft = ui
         .data(|data| data.get_temp::<LengthDraft>(id))
-        .filter(|d| (d.model_nm, d.unit, d.revision) == (model_nm, unit, revision) && d.pass + 1 >= pass)
+        .filter(|d| (d.model_nm, d.unit, d.revision) == (model_nm, unit, revision) && (retain_hidden || d.pass + 1 >= pass))
         .unwrap_or_else(fresh);
     draft.pass = pass;
     let mut committed = None;
-    ui.vertical(|ui| {
+    let child = egui::UiBuilder::new().layout(egui::Layout::top_down(egui::Align::Min));
+    let child = if retain_hidden { child.scope_id(id.with("input")) } else { child };
+    ui.scope_builder(child, |ui| {
         let response = pcbcraft_chrome::controls::text(ui, &mut draft.text).accessible_name(label);
         if let Some(handle) = handle {
             pcbcraft_chrome::automation::publish(ui, &response, handle);
@@ -311,7 +377,7 @@ fn committed_length(
         if escaped {
             response.surrender_focus();
             draft = fresh();
-        } else if response.lost_focus() {
+        } else if response.lost_focus() || (retain_hidden && draft.edited && draft.error.is_none() && !response.has_focus()) {
             if !draft.edited || (draft.text == shown && !mixed) {
                 draft = fresh();
             } else {
@@ -336,19 +402,25 @@ fn committed_length(
             ui.data_mut(|data| data.remove::<LengthDraft>(id));
         }
     });
-    committed
+    (committed, draft.edited && (draft.text != shown || mixed))
 }
 
-/// Zone dimensions reuse the same unit-aware, revision-bound commit policy as copper widths.
-pub(crate) fn zone_length(ui: &mut Ui, field: (&str, uuid::Uuid, &str), value: i64, unit: units::Unit, revision: u64) -> Option<i64> {
-    let (label, zone, handle) = field;
-    committed_length(
+/// Zone dimensions reuse the same parser and report when a field is not ready for a review.
+pub(crate) fn zone_length(ui: &mut Ui, field: (&str, &str), value: i64, unit: units::Unit, source: (u64, bool)) -> (Option<i64>, bool) {
+    let (label, handle) = field;
+    length_edit(
         ui,
-        (label, zone, Some(handle)),
+        (label, handle, Some(handle)),
         value,
         pcbcraft_engine::board::track::MIN_WIDTH_NM..=pcbcraft_engine::board::track::MAX_WIDTH_NM,
         unit,
-        revision,
+        source,
         false,
     )
+}
+
+/// A disabled clearance override no longer has an applicable input or validation error.
+pub(crate) fn discard_zone_length(ui: &Ui, field: (&str, &str)) {
+    let id = ui.scope_id().with(field);
+    ui.data_mut(|data| data.remove::<LengthDraft>(id));
 }

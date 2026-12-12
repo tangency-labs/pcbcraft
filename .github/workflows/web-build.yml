@@ -18,7 +18,7 @@ env:
 jobs:
   build:
     runs-on: ${{ (github.ref == 'refs/heads/release' || inputs.stage-pages) && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: ${{ (github.ref == 'refs/heads/release' || inputs.stage-pages) && '8' || vars.CI_BUILD_JOBS || '4' }}
     steps:
@@ -41,12 +41,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: ./.github/actions/rust-build-cache
         with:
-          prefix-key: ci-profile-v2
-          shared-key: web
-          cache-workspace-crates: false
-          save-if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && github.event_name != 'pull_request' }}
+          target: browser
       - name: Check browser performance diagnostics
         run: cargo check --locked --profile ci -p pcbcraft-app --features performance-harness --example board_perf_web --target wasm32-unknown-unknown
       - name: Check browser geometry without and with the kernel

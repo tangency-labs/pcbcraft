@@ -20,6 +20,7 @@ fn fixture() -> (Catalog, Record, String) {
     part.packages.insert(
         "header".into(),
         Package {
+            model: None,
             name: "Header".into(),
             footprint: Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision: footprint.revision },
             mapping: BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
@@ -425,4 +426,58 @@ fn removing_ratings_and_metadata_keeps_the_current_format() {
     assert_eq!(plain.format, CURRENT_PART_FORMAT);
     assert!(plain.terminal_ratings.is_empty());
     assert!(plain.description.is_none() && plain.keywords.is_empty() && plain.links.is_empty());
+}
+
+/// A package binds a loaded model, keeps its alignment through publication and reopening as
+/// format 7, and returns to format 6 once the binding is cleared. A missing record blocks publication.
+#[test]
+fn model_binding_is_authored_published_and_reopened() {
+    use crate::library::parts::{Alignment, BOUND_PART_FORMAT, ModelBinding, PointNm, RotationMdeg};
+    let (mut catalog, record, manifest) = fixture();
+    let bodies = publishing::new_library("bodies", "Bodies", "CC0-1.0").unwrap();
+    let model = json!({"format":"pcbcraft-model/1","library":"bodies","id":"header-body","revision":1,"name":"Header body","license":"CC0-1.0",
+        "source":{"kind":"original","reference":"pcbcraft","locator":"tests"},"redistribution":"allowed",
+        "geometry":{"kind":"step","sha256":"a".repeat(64),"size_bytes":2048}});
+    let documents = Documents::from([("library.json".into(), bodies), ("models/header-body.json".into(), model.to_string())]);
+    catalog.install("bodies", Arc::new(NativeSource::load(&documents).unwrap())).unwrap();
+    let field = ReferenceField::Model { package: "header".into() };
+    let body = Reference { library: "bodies".into(), id: "header-body".into(), revision: 1 };
+    assert!(record.select_reference(&field, Some(Reference { id: "missing".into(), ..body.clone() }), &catalog).is_err());
+    assert!(record.select_reference(&ReferenceField::Model { package: "gone".into() }, None, &catalog).is_err());
+
+    let mut session = Session::new(record.clone(), false).unwrap();
+    session.replace(1, session.record().select_reference(&field, Some(body.clone()), &catalog).unwrap()).unwrap();
+    assert_eq!(session.record().reference_field(&field).unwrap(), Some(body.clone()));
+    let mut aligned = session.record().clone();
+    let Record::Part(part) = &mut aligned else { panic!() };
+    let Some(ModelBinding::Library { alignment, .. }) = &mut part.packages.get_mut("header").unwrap().model else { panic!() };
+    *alignment = Alignment::new(PointNm { x_nm: 0, y_nm: 0, z_nm: -50_000 }, RotationMdeg { x: 0, y: 0, z: 90_000 }).unwrap();
+    session.replace(2, aligned).unwrap();
+    let Record::Part(draft) = session.record().clone() else { panic!() };
+    assert_eq!(draft.format, BOUND_PART_FORMAT);
+    // Choosing the same model again keeps the authored alignment.
+    assert_eq!(session.record().select_reference(&field, Some(body.clone()), &catalog).unwrap(), *session.record());
+
+    let prepared = session.prepare(&catalog, &manifest, 0, false, false).unwrap();
+    let reopened = PartDefinition::read(prepared.documents().values().next().unwrap()).unwrap();
+    assert_eq!((reopened.format.as_str(), &reopened.packages["header"].model), (BOUND_PART_FORMAT, &draft.packages["header"].model));
+    let mut published = Session::new(Record::Part(reopened), true).unwrap();
+    assert!(!published.dirty());
+    let cleared = published.record().select_reference(&field, None, &catalog).unwrap();
+    published.replace(1, cleared).unwrap();
+    let Record::Part(cleared) = published.record() else { panic!() };
+    assert_eq!((cleared.format.as_str(), &cleared.packages["header"].model), (CURRENT_PART_FORMAT, &None));
+
+    // No body needs no record, and clearing it leaves the package unbound.
+    let mut no_body = record.clone();
+    let Record::Part(part) = &mut no_body else { panic!() };
+    part.packages.get_mut("header").unwrap().model = Some(ModelBinding::NoBody {});
+    let no_body = Session::new(no_body, false).unwrap().record().clone();
+    no_body.validate(&Catalog::bundled()).unwrap();
+    let Record::Part(part) = no_body.select_reference(&field, None, &catalog).unwrap() else { panic!() };
+    assert_eq!((part.packages["header"].model.as_ref(), part.authored_format()), (None, CURRENT_PART_FORMAT));
+
+    // A bound record that is not loaded blocks publication and names the package.
+    let unavailable = Record::Part(draft);
+    assert!(unavailable.validate(&Catalog::bundled()).unwrap_err().contains("Package header 3D model"));
 }

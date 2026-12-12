@@ -18,6 +18,11 @@ pub trait Publication {
     fn reference(&self) -> crate::library::parts::Reference;
     /// Record kind, independently of its item identity.
     fn kind(&self) -> crate::library::sources::Kind;
+    /// One optional immutable binary file (a model's geometry) under its portable relative path,
+    /// written before the record. Text-only publications have none.
+    fn asset(&self) -> Option<(&str, &[u8])> {
+        None
+    }
 }
 
 impl Publication for Prepared {

@@ -1,16 +1,31 @@
 //! Dispatch MCP tools to a headless session or an open desktop editor.
 
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
 use pcbcraft_engine::{
-    Project, Session, SessionScope,
+    CommandError, Project, Session, SessionScope,
     board::Pad,
     catalog,
-    command_api::{self, CAPABILITIES, COMMAND_API_VERSION, DEPRECATIONS, Deprecation},
+    command_api::{self, CAPABILITIES, COMMAND_API_VERSION, DEPRECATIONS, Deprecation, catalog_revision},
+    command_rank::usage_rank,
     error_codes::ErrorCode,
+    persistence::Encoding,
     schematic::Terminal,
 };
 use serde_json::{Value, json};
 
-use crate::Failure;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::timing::{EditorTiming, elapsed_ns};
+use crate::{Failure, timing::PhaseDetails};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 /// Command namespaces that act on an open editor window instead of the project document.
 /// Only a live editor can run them. Presentation commands retain document history; `file.save`
@@ -34,9 +49,111 @@ In the desktop app choose Help → Connect AI assistants…, then connect with `
     )
 }
 
+/// Why an open editor refuses a headless-only command; the same answer whether the editor or
+/// the client in front of it refuses.
+pub(crate) fn headless_only_refusal(id: &str) -> Failure {
+    if id == pcbcraft_engine::library::check::CHECK {
+        return Failure::new(ErrorCode::Unavailable, "Run `library.check` in headless MCP, or use Check library in the desktop Parts Library");
+    }
+    if id == pcbcraft_engine::library::sources::PREPARE_MODEL_IMPORT {
+        return Failure::new(
+            ErrorCode::Unavailable,
+            "Import a STEP model in an open editor with `app.library_import_model`, which reads the file on a worker; `library.prepare_model_import` runs only in headless MCP",
+        );
+    }
+    Failure::new(ErrorCode::Unavailable, format!("`{id}` runs only in a headless MCP session or from the command line, not in an open editor"))
+}
+
 /// The `command` of an `engine.execute` request.
 pub(crate) fn command_id(params: &Value) -> Result<&str, Failure> {
     params["command"].as_str().ok_or_else(|| Failure::new(ErrorCode::InvalidRequest, "missing `command`"))
+}
+
+/// A discovered command catalog: the descriptors in discovery order, the serving backend's API
+/// metadata, the `catalog_revision` of the whole list and an index by command ID. It is built once
+/// per discovery, so a backend that caches it (the live bridge does) answers `list_commands`,
+/// `describe_command` and `describe_commands` without describing or hashing the catalog again.
+#[derive(Debug)]
+pub struct Catalog {
+    commands: Vec<Value>,
+    metadata: Value,
+    revision: String,
+    index: HashMap<String, usize>,
+    /// Each descriptor's static usage rank, in discovery order.
+    ranks: Vec<Option<u32>>,
+    /// Descriptor positions, most used first.
+    by_rank: Vec<usize>,
+    /// How long computing `revision` took, in nanoseconds, until a timed call takes it.
+    hash_ns: AtomicU64,
+}
+
+impl Catalog {
+    /// Index `commands`, a discovery array (anything else is an empty catalog, as discovery has
+    /// always read it), compute its revision and attach each entry's static usage rank
+    /// ([`usage_rank`]). A repeated ID resolves to its first entry. Ranks sit beside the
+    /// descriptors, so neither the descriptors, their contracts nor the revision change.
+    pub fn new(commands: Value, metadata: Value) -> Self {
+        let commands = match commands {
+            Value::Array(commands) => commands,
+            _ => Vec::new(),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = Instant::now();
+        let revision = catalog_revision(&commands);
+        #[cfg(not(target_arch = "wasm32"))]
+        let hash_ns = AtomicU64::new(elapsed_ns(started));
+        #[cfg(target_arch = "wasm32")]
+        let hash_ns = AtomicU64::new(0);
+        let mut index = HashMap::with_capacity(commands.len());
+        for (position, command) in commands.iter().enumerate() {
+            if let Some(id) = command["id"].as_str() {
+                index.entry(id.to_owned()).or_insert(position);
+            }
+        }
+        let ranks: Vec<Option<u32>> = commands.iter().map(|command| command["id"].as_str().and_then(usage_rank)).collect();
+        let mut by_rank: Vec<usize> = (0..commands.len()).collect();
+        by_rank.sort_by_key(|&position| (ranks[position].unwrap_or(u32::MAX), position));
+        Self { commands, metadata, revision, index, ranks, by_rank, hash_ns }
+    }
+
+    /// The static usage rank of the descriptor at `position` in discovery order, from 1 (most
+    /// used), or `None` when it is unranked or out of range.
+    pub fn rank(&self, position: usize) -> Option<u32> {
+        self.ranks.get(position).copied().flatten()
+    }
+
+    /// Every descriptor's position in discovery order, most used first: ranked commands by rank,
+    /// then unranked ones in discovery order.
+    pub fn by_rank(&self) -> &[usize] {
+        &self.by_rank
+    }
+
+    /// The time hashing this catalog's revision took, the first time it is asked, and zero after:
+    /// a timed call that built the catalog counts the hash once, and one that reuses a cached
+    /// catalog hashed nothing.
+    pub(crate) fn take_hash_ns(&self) -> u64 {
+        self.hash_ns.swap(0, Ordering::Relaxed)
+    }
+
+    /// Every descriptor, in discovery order.
+    pub fn commands(&self) -> &[Value] {
+        &self.commands
+    }
+
+    /// The serving backend's command API metadata.
+    pub fn metadata(&self) -> &Value {
+        &self.metadata
+    }
+
+    /// The `catalog_revision` of the whole, unfiltered catalog.
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
+    /// The first descriptor with this ID.
+    pub fn get(&self, id: &str) -> Option<&Value> {
+        self.index.get(id).map(|&position| &self.commands[position])
+    }
 }
 
 /// Something that answers `engine.commands`, `engine.execute`, `project.inspect`,
@@ -52,12 +169,23 @@ pub trait Backend {
     fn scope(&self) -> Option<SessionScope> {
         None
     }
+    /// Whether this backend admits command `id` under its current scope.
+    fn admits_command(&self, id: &str) -> bool {
+        self.scope().is_none_or(|scope| scope.admits(id))
+    }
     /// Where the commands run, for the client's information.
     fn describe(&self) -> String;
     /// Discover commands and their serving backend's API metadata. The default retains the
     /// legacy metadata; a backend must explicitly opt in to version checks or warnings.
     fn command_catalog(&mut self) -> Result<(Value, Value), Failure> {
         self.call("engine.commands", json!({})).map(|commands| (commands, legacy_api_metadata()))
+    }
+    /// The discovered catalog that `list_commands`, `describe_command` and `describe_commands`
+    /// read. The default discovers it afresh through [`Backend::command_catalog`] on every call; a
+    /// backend may return a cached catalog, but only one whose revision, scope and connection
+    /// it has confirmed are still current.
+    fn catalog(&mut self) -> Result<Arc<Catalog>, Failure> {
+        self.command_catalog().map(|(commands, metadata)| Arc::new(Catalog::new(commands, metadata)))
     }
     /// Execute a command, returning its ordinary result and any deprecation warnings separately.
     /// The default only accepts unpinned requests, since a legacy handler may ignore a pin.
@@ -66,6 +194,12 @@ pub trait Backend {
             return Err(Failure::new(ErrorCode::InvalidRequest, "This backend does not support command API version pins"));
         }
         self.call("engine.execute", request).map(|result| (result, Vec::new()))
+    }
+    /// Enable or disable per-phase backend timing. Off by default.
+    fn set_timing_enabled(&mut self, _enabled: bool) {}
+    /// Take and clear the phase timings recorded during the most recent backend call, if any.
+    fn take_timing(&mut self) -> Option<PhaseDetails> {
+        None
     }
 }
 
@@ -93,17 +227,203 @@ pub(crate) fn describe_engine_commands(deprecations: &[Deprecation]) -> Vec<Valu
         .collect()
 }
 
+/// The `file.` command that writes a new project copy when the host supplies [`SaveAs`].
+pub const SAVE_AS: &str = "file.save_as";
+
+/// The `file.` command that writes the session back to the project it opened when the host
+/// supplies [`Save`].
+pub const SAVE: &str = "file.save";
+
+/// The longest `file.save_as` path accepted, in characters, as the live editor's path schema.
+const MAX_PATH_CHARS: usize = 4096;
+
+/// A host's way to write a validated snapshot as a new project at an unused absolute
+/// destination, in the given encoding: [`Encoding::Zip`] for a `.pc` archive, else a folder.
+/// The host owns the storage path and its refusals; it must never replace an existing file or
+/// folder or touch the project the session was opened from. Errors are coded tool failures.
+pub struct SaveAs(Box<SaveAsWriter>);
+
+/// The writer behind [`SaveAs`]: snapshot, destination and encoding in, a coded failure out.
+type SaveAsWriter = dyn FnMut(std::sync::Arc<Project>, PathBuf, Encoding) -> Result<(), Failure> + Send;
+
+impl SaveAs {
+    /// Wrap the host's writer. Nothing is written until an edit-scope session runs `file.save_as`.
+    pub fn new(write: impl FnMut(std::sync::Arc<Project>, PathBuf, Encoding) -> Result<(), Failure> + Send + 'static) -> Self {
+        Self(Box::new(write))
+    }
+}
+
+impl std::fmt::Debug for SaveAs {
+    /// The writer is opaque; say only that one is installed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SaveAs(..)")
+    }
+}
+
+/// `file.save_as` as a headless session describes it, with the live editor's parameter names.
+fn save_as_descriptor() -> Value {
+    json!({
+        "id": SAVE_AS,
+        "title": "Save As",
+        "summary": "Write the session's current project as a new project folder or .pc archive, through the same storage path as `pcbcraft-cli import-kicad`. An existing file or folder, or one inside the project folder this session opened, is refused; the opened project is never changed. The session's saved location does not change: file.save, where offered, still writes to the project the session opened. Edit-scope sessions only; read-only sessions refuse it.",
+        "params": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_PATH_CHARS,
+                    "description": "Absolute path of the new project folder or archive; an archive without .pc gets it",
+                },
+                "format": {"type": "string", "enum": ["folder", "archive"], "description": "A project folder or a portable .pc archive"},
+            },
+            "required": ["path", "format"],
+            "additionalProperties": false,
+        },
+    })
+}
+
+/// Read `file.save_as` parameters: an absolute `path` of at most 4096 characters and a `format`
+/// of `folder` or `archive`. An archive name without `.pc`, in any case, gains it. Missing,
+/// unknown or ill-typed parameters are refused with `invalid_params` before anything is written.
+fn save_as_target(params: &Value) -> Result<(PathBuf, Encoding), Failure> {
+    let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+    let empty = serde_json::Map::new();
+    let fields = match params {
+        Value::Null => &empty,
+        Value::Object(fields) => fields,
+        _ => return Err(invalid(format!("`{SAVE_AS}` params must be an object"))),
+    };
+    if let Some(key) = fields.keys().find(|key| !matches!(key.as_str(), "path" | "format")) {
+        return Err(invalid(format!("`{SAVE_AS}` has no parameter `{key}`")));
+    }
+    let path = fields
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty() && path.chars().count() <= MAX_PATH_CHARS && Path::new(path).is_absolute())
+        .ok_or_else(|| invalid(format!("`path` must be an absolute path of at most {MAX_PATH_CHARS} characters")))?;
+    let encoding = match fields.get("format").and_then(Value::as_str) {
+        Some("folder") => Encoding::Json,
+        Some("archive") => Encoding::Zip,
+        _ => return Err(invalid("`format` must be \"folder\" or \"archive\"".to_owned())),
+    };
+    let mut path = PathBuf::from(path);
+    if encoding == Encoding::Zip && !path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pc")) {
+        let mut name = path.file_name().ok_or_else(|| invalid("`path` has no file name".to_owned()))?.to_os_string();
+        name.push(".pc");
+        path.set_file_name(name);
+    }
+    Ok((path, encoding))
+}
+
+/// Write `session`'s snapshot through the host's writer. Scope is checked before the parameters,
+/// and the parameters before the open project, so a read-only session never reaches the writer.
+/// Success reports the written path and format and the revision that was written; the session,
+/// its history and its revision stay unchanged, and a failed write leaves them as they were.
+fn write_copy(session: &Session, write: &mut SaveAs, params: &Value) -> Result<Value, Failure> {
+    if session.scope() != SessionScope::Edit {
+        return Err(Failure::from(CommandError::OutOfScope { command: SAVE_AS }));
+    }
+    let (path, encoding) = save_as_target(params)?;
+    let project = session.snapshot().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "No project is open."))?;
+    (write.0)(project, path.clone(), encoding)?;
+    let format = if encoding == Encoding::Zip { "archive" } else { "folder" };
+    Ok(json!({"path": path.display().to_string(), "format": format, "revision": session.revision()}))
+}
+
+/// What a host's in-place save wrote, for [`Save`].
+#[derive(Clone, Debug)]
+pub struct SavedProject {
+    /// The snapshot as written. Storage may have added layout metadata, which the session
+    /// adopts without a new revision so the next save compares against what is on disk.
+    pub snapshot: std::sync::Arc<Project>,
+    /// The project folder or `.pc` archive written.
+    pub path: PathBuf,
+    /// [`Encoding::Zip`] for an archive, else a folder.
+    pub encoding: Encoding,
+}
+
+/// A host's way to write a validated snapshot back to the project the session opened. The
+/// host owns the saved location, its baseline and its refusals: it must leave the files as
+/// they were when they changed on disk since they were opened or last saved, write nothing
+/// for an unchanged project, and refuse when the session has no saved location. Errors are
+/// coded tool failures.
+pub struct Save(Box<SaveWriter>);
+
+/// The writer behind [`Save`]: the snapshot in, what was written or a coded failure out.
+type SaveWriter = dyn FnMut(std::sync::Arc<Project>) -> Result<SavedProject, Failure> + Send;
+
+impl Save {
+    /// Wrap the host's writer. Nothing is written until an edit-scope session runs `file.save`.
+    pub fn new(write: impl FnMut(std::sync::Arc<Project>) -> Result<SavedProject, Failure> + Send + 'static) -> Self {
+        Self(Box::new(write))
+    }
+}
+
+impl std::fmt::Debug for Save {
+    /// The writer is opaque; say only that one is installed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Save(..)")
+    }
+}
+
+/// `file.save` as a headless session describes it: like the live editor's, without parameters.
+fn save_descriptor() -> Value {
+    json!({
+        "id": SAVE,
+        "title": "Save",
+        "summary": "Write the session's current project back to the project folder or .pc archive it opened, through the same storage path as the desktop editor's File › Save, and return when the write is done. Documents the session did not change keep their exact bytes, and an unchanged project writes nothing. A project changed on disk since this session opened or last saved it is refused with `unavailable` and left as it was; use file.save_as to keep the session's edits. A session started without a project file has no saved location and refuses it. Edit-scope sessions only; read-only sessions refuse it.",
+        "params": {"type": "object", "properties": {}, "additionalProperties": false},
+    })
+}
+
+/// Write `session`'s snapshot back through the host's in-place writer. Scope is checked before
+/// the parameters (none, or an empty object) and the parameters before the open project, so a
+/// read-only session never reaches the writer. On success the session adopts the saved
+/// snapshot's storage metadata without a new revision, and the written path, format and
+/// unchanged revision are reported; a failed write leaves the session as it was.
+fn save_in_place(session: &mut Session, write: &mut Save, params: &Value) -> Result<Value, Failure> {
+    if session.scope() != SessionScope::Edit {
+        return Err(Failure::from(CommandError::OutOfScope { command: SAVE }));
+    }
+    let unexpected = match params {
+        Value::Null => None,
+        Value::Object(fields) => fields.keys().next(),
+        _ => return Err(Failure::new(ErrorCode::InvalidParams, format!("`{SAVE}` params must be an object"))),
+    };
+    if let Some(key) = unexpected {
+        return Err(Failure::new(ErrorCode::InvalidParams, format!("`{SAVE}` has no parameter `{key}`")));
+    }
+    let project = session.snapshot().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "No project is open."))?;
+    let saved = (write.0)(std::sync::Arc::clone(&project))?;
+    session.adopt_saved_metadata(&project, &saved.snapshot);
+    let format = if saved.encoding == Encoding::Zip { "archive" } else { "folder" };
+    Ok(json!({"path": saved.path.display().to_string(), "format": format, "revision": session.revision()}))
+}
+
 /// A session of its own, with no window.
 #[derive(Debug)]
 pub struct Headless {
     session: Session,
     api_version: u32,
     deprecations: &'static [Deprecation],
+    save_as: Option<SaveAs>,
+    save: Option<Save>,
+    timing_enabled: bool,
+    last_timing: Option<PhaseDetails>,
 }
 
 impl Default for Headless {
     fn default() -> Self {
-        Self { session: Session::default(), api_version: COMMAND_API_VERSION, deprecations: DEPRECATIONS }
+        Self {
+            session: Session::default(),
+            api_version: COMMAND_API_VERSION,
+            deprecations: DEPRECATIONS,
+            save_as: None,
+            save: None,
+            timing_enabled: false,
+            last_timing: None,
+        }
     }
 }
 
@@ -122,6 +442,48 @@ impl Headless {
         Self { session, ..Self::default() }
     }
 
+    /// Borrow an immutable snapshot of the open project, if one is loaded.
+    pub fn project(&self) -> Option<std::sync::Arc<Project>> {
+        self.session.snapshot()
+    }
+
+    /// Offer `file.save_as` through the host's storage writer. Discovery then lists it; an
+    /// edit-scope session runs it and a read-only one refuses it with `out_of_scope`. Without
+    /// this, `file.save_as` is refused like every other window command.
+    pub fn with_save_as(mut self, save_as: SaveAs) -> Self {
+        self.save_as = Some(save_as);
+        self
+    }
+
+    /// Offer `file.save` through the host's in-place writer. Discovery then lists it; an
+    /// edit-scope session runs it and a read-only one refuses it with `out_of_scope`. Without
+    /// this, `file.save` is refused like every other window command.
+    pub fn with_save(mut self, save: Save) -> Self {
+        self.save = Some(save);
+        self
+    }
+
+    /// Run `file.save_as` or `file.save` when the host offered it, else `None` so ordinary
+    /// dispatch refuses it like any other window command. A stated command API `version` is
+    /// checked first, as for every other command, so a call pinned to another version writes
+    /// nothing.
+    fn try_file_command(&mut self, request: &Value) -> Option<Result<Value, Failure>> {
+        let command = if request["command"] == SAVE_AS {
+            SAVE_AS
+        } else if request["command"] == SAVE {
+            SAVE
+        } else {
+            return None;
+        };
+        let pinned = |api_version| command_api::check_version(command, &request["version"], api_version).map_err(Failure::from);
+        if command == SAVE_AS {
+            let write = self.save_as.as_mut()?;
+            return Some(pinned(self.api_version).and_then(|()| write_copy(&self.session, write, &request["params"])));
+        }
+        let write = self.save.as_mut()?;
+        Some(pinned(self.api_version).and_then(|()| save_in_place(&mut self.session, write, &request["params"])))
+    }
+
     /// Install a trusted in-memory fixture source without granting MCP catalog mutation.
     #[cfg(test)]
     pub(crate) fn install_fixture_source(&mut self, id: &str, documents: &pcbcraft_engine::library::sources::Documents) {
@@ -133,15 +495,42 @@ impl Headless {
     pub(crate) fn with_command_api(api_version: u32, deprecations: &'static [Deprecation]) -> Self {
         Self { api_version, deprecations, ..Self::default() }
     }
+
+    /// Open a validated snapshot in this existing session, preserving its monotonic revision
+    /// counter, scope, libraries and installed file writers.
+    pub fn open_snapshot(&mut self, project: std::sync::Arc<Project>) {
+        self.session.open_snapshot(project);
+    }
+
+    /// Check occupancy without inspecting or traversing the open project.
+    pub fn has_project(&self) -> bool {
+        self.session.project().is_some()
+    }
+
+    /// Return the current session revision without inspecting the project.
+    pub fn revision(&self) -> u64 {
+        self.session.revision()
+    }
 }
 
 impl Backend for Headless {
     /// Apply the requested command and return either inspection or the resulting revision.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
-        if method == "engine.commands" {
-            return Ok(Value::Array(describe_engine_commands(self.deprecations)));
+        if !self.timing_enabled {
+            return self.call_untimed(method, params);
         }
-        serve_session(&mut self.session, method, &params, self.api_version)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.last_timing = None;
+            let mut details = PhaseDetails::default();
+            let result = self.call_timed(method, &params, &mut details);
+            self.last_timing = Some(details);
+            result
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.call_untimed(method, params)
+        }
     }
 
     fn command_catalog(&mut self) -> Result<(Value, Value), Failure> {
@@ -149,8 +538,51 @@ impl Backend for Headless {
     }
 
     fn execute(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
-        let result = serve_session(&mut self.session, "engine.execute", &request, self.api_version)?;
-        Ok((result, execute_warnings(&request, self.deprecations)))
+        if !self.timing_enabled {
+            let result = match self.try_file_command(&request) {
+                Some(result) => result?,
+                None => serve_session(&mut self.session, "engine.execute", &request, self.api_version)?,
+            };
+            return Ok((result, execute_warnings(&request, self.deprecations)));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.last_timing = None;
+            let mut details = PhaseDetails::default();
+            let result = self.call_timed("engine.execute", &request, &mut details);
+            let output = match result {
+                Ok(value) => {
+                    let warnings_start = Instant::now();
+                    let warnings = execute_warnings(&request, self.deprecations);
+                    details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(warnings_start));
+                    Ok((value, warnings))
+                }
+                Err(error) => Err(error),
+            };
+            self.last_timing = Some(details);
+            output
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let result = match self.try_file_command(&request) {
+                Some(result) => result?,
+                None => serve_session(&mut self.session, "engine.execute", &request, self.api_version)?,
+            };
+            Ok((result, execute_warnings(&request, self.deprecations)))
+        }
+    }
+
+    /// Enable or disable per-phase timing on this headless backend.
+    fn set_timing_enabled(&mut self, enabled: bool) {
+        self.timing_enabled = enabled;
+        if !enabled {
+            self.last_timing = None;
+        }
+    }
+
+    /// Take and clear the phase timings captured during the previous headless call.
+    fn take_timing(&mut self) -> Option<PhaseDetails> {
+        self.last_timing.take()
     }
 
     /// Report the engine's fixed scope, not a client-provided preference.
@@ -158,23 +590,85 @@ impl Backend for Headless {
         Some(self.session.scope())
     }
 
-    /// Describe this headless process and the scope it actually enforces.
+    /// Describe this headless process, the scope it actually enforces and which file commands
+    /// its host offers: `file.save` and `file.save_as`.
     fn describe(&self) -> String {
+        let save = if self.save.is_some() { "; file.save writes back to the project this session opened, in edit scope" } else { "" };
+        let save_as = if self.save_as.is_some() { "; file.save_as writes a new project copy in edit scope" } else { "" };
         format!(
-            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor",
+            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}",
             self.session.scope().as_str()
         )
+    }
+}
+
+impl Headless {
+    /// Execute a backend call with zero timing overhead when timing is off. It is also the
+    /// baseline the off-cost test compares [`Backend::call`] against.
+    pub(crate) fn call_untimed(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        if method == "engine.commands" {
+            let mut commands = describe_engine_commands(self.deprecations);
+            if self.save.is_some() {
+                commands.push(save_descriptor());
+            }
+            if self.save_as.is_some() {
+                commands.push(save_as_descriptor());
+            }
+            return Ok(Value::Array(commands));
+        }
+        if method == "engine.execute"
+            && let Some(result) = self.try_file_command(&params)
+        {
+            return result;
+        }
+        serve_session(&mut self.session, method, &params, self.api_version)
+    }
+
+    /// Execute a backend call while populating per-phase durations in `details`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn call_timed(&mut self, method: &str, params: &Value, details: &mut PhaseDetails) -> Result<Value, Failure> {
+        if method == "engine.commands" {
+            let started = Instant::now();
+            let mut commands = describe_engine_commands(self.deprecations);
+            if self.save.is_some() {
+                commands.push(save_descriptor());
+            }
+            if self.save_as.is_some() {
+                commands.push(save_as_descriptor());
+            }
+            details.execute_ns = details.execute_ns.saturating_add(elapsed_ns(started));
+            return Ok(Value::Array(commands));
+        }
+        if method == "engine.execute" {
+            let started = Instant::now();
+            if let Some(result) = self.try_file_command(params) {
+                details.execute_ns = details.execute_ns.saturating_add(elapsed_ns(started));
+                return result;
+            }
+        }
+        let mut timing = EditorTiming::default();
+        let result = serve_session_timed(&mut self.session, method, params, self.api_version, &mut timing);
+        details.check_args_ns = details.check_args_ns.saturating_add(timing.editor_dispatch_ns);
+        details.execute_ns = details.execute_ns.saturating_add(timing.execute_ns);
+        details.post_edit_inspect_ns = details.post_edit_inspect_ns.saturating_add(timing.post_edit_inspect_ns);
+        result
     }
 }
 
 /// Run an operation against the supplied session. Its owner controls execution policy.
 /// Window commands and editor inspection fail with a reason instead of silently succeeding,
 /// because a bare session has no window to act on. Clipboard/export queries, provisional
-/// property, annotation and pair previews, connection unroute and the KiCad import's report
-/// retain their result data even when project inspection is suppressed.
+/// property, annotation and pair previews, relation commands, connection unroute and the KiCad
+/// import's report retain their result data even when project inspection is suppressed.
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) fn call_session(session: &mut Session, method: &str, params: &Value) -> Result<Value, Failure> {
     serve_session(session, method, params, COMMAND_API_VERSION)
+}
+
+/// Like [`call_session`], recording dispatch checks, execution and post-edit inspection into `timing`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn call_session_timed(session: &mut Session, method: &str, params: &Value, timing: &mut EditorTiming) -> Result<Value, Failure> {
+    serve_session_timed(session, method, params, COMMAND_API_VERSION, timing)
 }
 
 /// Whether `inspect: false` still returns this command's own data because the engine admits
@@ -185,10 +679,109 @@ fn read_command_keeps_result(id: &str) -> bool {
     pcbcraft_engine::is_read_command(id) && !matches!(id, pcbcraft_engine::CANCEL_UPDATE | pcbcraft_engine::CANCEL_BOARD_SETUP_PREVIEW)
 }
 
+/// Whether an `engine.execute` call with `inspect: false` suppresses the trailing inspection
+/// and runs [`Session::execute_without_inspection`].
+fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
+    let pair_preview = matches!(id, pcbcraft_engine::nets::CREATE_PAIR | pcbcraft_engine::nets::UPDATE_PAIR | pcbcraft_engine::nets::REMOVE_PAIR)
+        && params["params"]["dry_run"].as_bool() == Some(true);
+    params["inspect"].as_bool() == Some(false)
+        && !pair_preview
+        && !pcbcraft_engine::is_document_preview(id, &params["params"])
+        && !pcbcraft_engine::schematic::align::is_preview(id, &params["params"])
+        && !(id == pcbcraft_engine::ADD_TRACKS
+            && (params["params"]["remove_loops"].as_bool() == Some(true) || params["params"]["dry_run"].as_bool() == Some(true)))
+        && !read_command_keeps_result(id)
+        && !pcbcraft_engine::is_relation_command(id)
+        && !matches!(
+            id,
+            pcbcraft_engine::nets::INSPECT_CLASSES
+                | pcbcraft_engine::nets::FIND_CLASS_CANDIDATES
+                | pcbcraft_engine::nets::intent::INSPECT
+                | pcbcraft_engine::nets::SHEET_OVERVIEW
+                | pcbcraft_engine::nets::INSPECT_APPEARANCE
+                | pcbcraft_engine::board::class_rules::ROUTE_RULES
+                | pcbcraft_engine::board::replication::MATCH_BLOCK_TARGETS
+                | pcbcraft_engine::board::power::TRACK_CAPACITY
+                | pcbcraft_engine::board::region::INSPECT_REGION
+                | pcbcraft_engine::board::power::VOLTAGE_DROP
+                | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
+                | pcbcraft_engine::board::route_length::MEASURE_ROUTES
+                | pcbcraft_engine::board::route_length::MEASURE_SIGNAL_PATH
+                | pcbcraft_engine::board::route::PLAN_ROUTE
+                | pcbcraft_engine::board::route_quality::ROUTE_QUALITY
+                | pcbcraft_engine::UNROUTE_CONNECTION
+                | pcbcraft_engine::FANOUT_PADS
+                | pcbcraft_engine::net_classes::INSPECT
+                | pcbcraft_engine::net_classes::RESOLVE
+                | pcbcraft_engine::part_groups::INSPECT
+                | pcbcraft_engine::part_groups::INSPECT_GROUPS
+                | pcbcraft_engine::board::matching_groups::CREATE
+                | pcbcraft_engine::board::matching_groups::UPDATE
+                | pcbcraft_engine::board::matching_groups::REMOVE
+                | pcbcraft_engine::PREVIEW_UPDATE
+                | pcbcraft_engine::annotation::PREVIEW
+                | pcbcraft_engine::PREVIEW_REFERENCE_RENAME
+                | pcbcraft_engine::sheet_split::PREVIEW
+                | pcbcraft_engine::sheet_split::PREVIEW_MERGE
+                | pcbcraft_engine::wire::cleanup::PREVIEW
+                | pcbcraft_engine::PREVIEW_ASSEMBLY_PROFILE
+                | pcbcraft_engine::PREVIEW_BOARD_SETUP
+                | pcbcraft_engine::INSPECT_LAYER_GROUPS
+                | pcbcraft_engine::COMPLETE_PACKAGES
+                | pcbcraft_engine::part_instances::SET_FIELDS
+                | pcbcraft_engine::JOIN_WIRES
+                | pcbcraft_engine::no_connect::CHECK
+                | pcbcraft_engine::pin_functions::SET
+                | pcbcraft_engine::CHECK_DESIGN
+                | pcbcraft_engine::CHECK_ASSEMBLY
+                | pcbcraft_engine::REFILL_ZONES
+                | pcbcraft_engine::UNFILL_ZONES
+                | pcbcraft_engine::board::fill::INSPECT_FILL
+                | pcbcraft_engine::EXPORT_FABRICATION
+                | pcbcraft_engine::board::arc::SET_ARCS
+                | pcbcraft_engine::board::arc::TRANSFORM_ARCS
+                | pcbcraft_engine::MERGE_TRACKS
+                | pcbcraft_engine::EDIT_OUTLINE_CORNERS
+                | pcbcraft_engine::REPLACE_TRACK_PATH
+                | pcbcraft_engine::TUNE_TRACK_LENGTH
+                | pcbcraft_engine::board::radius_route::ROUTE_RADIUS
+                | pcbcraft_engine::board::circular_guide::ROUTE_GUIDE
+                | pcbcraft_engine::board::circular_guide::INSPECT_GUIDES
+                | pcbcraft_engine::board::teardrop::EDIT_TEARDROPS
+                | pcbcraft_engine::netlist::EXPORT_NETLIST
+                | pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST
+                | pcbcraft_engine::netlist::COMPARE_NETLIST
+                | pcbcraft_engine::clipboard::COPY
+                | pcbcraft_engine::clipboard::CUT
+                | pcbcraft_engine::board::clipboard::COPY
+                | pcbcraft_engine::board::clipboard::CUT
+                | pcbcraft_engine::clipboard_text::LABELS
+                | pcbcraft_engine::clipboard_text::OUTLINE
+                | pcbcraft_engine::library::sources::AVAILABLE_REVISIONS
+                | pcbcraft_engine::library::sources::PREVIEW_ADOPTION
+                | pcbcraft_engine::library::sources::APPLY_ADOPTION
+                | pcbcraft_engine::library::sources::WHERE_USED
+                | pcbcraft_engine::library::sources::PREVIEW_FOOTPRINT_REVISION
+                | pcbcraft_engine::library::sources::lifecycle::ADOPT
+                | pcbcraft_engine::library::sources::RESOLVE_PART
+                | pcbcraft_engine::library::sources::REVIEW_PACKAGE_MAP
+                | pcbcraft_engine::library::sources::PARSE_QUANTITY
+                | pcbcraft_engine::library::sources::PREPARE_PART_PUBLICATION
+                | pcbcraft_engine::library::sources::PREPARE_PUBLICATION
+                | pcbcraft_engine::library::sources::PREVIEW_PIN_REMAP
+                | pcbcraft_engine::library::sources::PREVIEW_PIN_TABLE
+                | pcbcraft_engine::library::sources::CHECK_LAND_PATTERN_DEVIATION
+                | pcbcraft_engine::kicad_import::IMPORT
+                | pcbcraft_engine::library::check::CHECK
+        )
+}
+
 /// Dispatch with the serving backend's version before invoking engine handlers.
-/// Symbol-field, net-label, and pair previews return the engine result even when inspection is disabled.
+/// Symbol-field, net-label, pair and symbol-arrangement previews return the engine result even when
+/// inspection is disabled.
 /// Other commands with `inspect: false` answer the engine's inspection-free result: the revision,
-/// plus `dragged_tracks` for footprint moves.
+/// plus `dragged_tracks` and `courtyard_overlaps` for footprint moves. `project.inspect` reads an
+/// optional `board_view` projection and refuses an unknown one as invalid parameters.
 fn serve_session(session: &mut Session, method: &str, params: &Value, api_version: u32) -> Result<Value, Failure> {
     match method {
         "engine.commands" => Ok(Value::Array(describe_engine_commands(DEPRECATIONS))),
@@ -200,74 +793,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
             if !params["version"].is_null() && pcbcraft_engine::command(id).is_some() {
                 command_api::check_version(id, &params["version"], api_version)?;
             }
-            let pair_preview =
-                matches!(id, pcbcraft_engine::nets::CREATE_PAIR | pcbcraft_engine::nets::UPDATE_PAIR | pcbcraft_engine::nets::REMOVE_PAIR)
-                    && params["params"]["dry_run"].as_bool() == Some(true);
-            if params["inspect"].as_bool() == Some(false)
-                && !pair_preview
-                && !pcbcraft_engine::is_document_preview(id, &params["params"])
-                && !read_command_keeps_result(id)
-                && !matches!(
-                    id,
-                    pcbcraft_engine::nets::INSPECT_CLASSES
-                        | pcbcraft_engine::nets::intent::INSPECT
-                        | pcbcraft_engine::nets::SHEET_OVERVIEW
-                        | pcbcraft_engine::nets::INSPECT_APPEARANCE
-                        | pcbcraft_engine::board::class_rules::ROUTE_RULES
-                        | pcbcraft_engine::board::power::TRACK_CAPACITY
-                        | pcbcraft_engine::board::power::VOLTAGE_DROP
-                        | pcbcraft_engine::board::route::PLAN_ROUTE
-                        | pcbcraft_engine::UNROUTE_CONNECTION
-                        | pcbcraft_engine::net_classes::INSPECT
-                        | pcbcraft_engine::net_classes::RESOLVE
-                        | pcbcraft_engine::part_groups::INSPECT
-                        | pcbcraft_engine::part_groups::INSPECT_GROUPS
-                        | pcbcraft_engine::PREVIEW_UPDATE
-                        | pcbcraft_engine::annotation::PREVIEW
-                        | pcbcraft_engine::sheet_split::PREVIEW
-                        | pcbcraft_engine::wire::cleanup::PREVIEW
-                        | pcbcraft_engine::PREVIEW_ASSEMBLY_PROFILE
-                        | pcbcraft_engine::PREVIEW_BOARD_SETUP
-                        | pcbcraft_engine::INSPECT_LAYER_GROUPS
-                        | pcbcraft_engine::COMPLETE_PACKAGES
-                        | pcbcraft_engine::part_instances::SET_FIELDS
-                        | pcbcraft_engine::JOIN_WIRES
-                        | pcbcraft_engine::no_connect::CHECK
-                        | pcbcraft_engine::pin_functions::SET
-                        | pcbcraft_engine::CHECK_DESIGN
-                        | pcbcraft_engine::CHECK_ASSEMBLY
-                        | pcbcraft_engine::REFILL_ZONES
-                        | pcbcraft_engine::UNFILL_ZONES
-                        | pcbcraft_engine::board::fill::INSPECT_FILL
-                        | pcbcraft_engine::EXPORT_FABRICATION
-                        | pcbcraft_engine::board::arc::SET_ARCS
-                        | pcbcraft_engine::MERGE_TRACKS
-                        | pcbcraft_engine::board::teardrop::EDIT_TEARDROPS
-                        | pcbcraft_engine::netlist::EXPORT_NETLIST
-                        | pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST
-                        | pcbcraft_engine::netlist::COMPARE_NETLIST
-                        | pcbcraft_engine::clipboard::COPY
-                        | pcbcraft_engine::clipboard::CUT
-                        | pcbcraft_engine::board::clipboard::COPY
-                        | pcbcraft_engine::board::clipboard::CUT
-                        | pcbcraft_engine::clipboard_text::LABELS
-                        | pcbcraft_engine::clipboard_text::OUTLINE
-                        | pcbcraft_engine::library::sources::AVAILABLE_REVISIONS
-                        | pcbcraft_engine::library::sources::PREVIEW_ADOPTION
-                        | pcbcraft_engine::library::sources::APPLY_ADOPTION
-                        | pcbcraft_engine::library::sources::WHERE_USED
-                        | pcbcraft_engine::library::sources::PREVIEW_FOOTPRINT_REVISION
-                        | pcbcraft_engine::library::sources::lifecycle::ADOPT
-                        | pcbcraft_engine::library::sources::RESOLVE_PART
-                        | pcbcraft_engine::library::sources::PARSE_QUANTITY
-                        | pcbcraft_engine::library::sources::PREPARE_PART_PUBLICATION
-                        | pcbcraft_engine::library::sources::PREPARE_PUBLICATION
-                        | pcbcraft_engine::library::sources::PREVIEW_PIN_REMAP
-                        | pcbcraft_engine::library::sources::PREVIEW_PIN_TABLE
-                        | pcbcraft_engine::kicad_import::IMPORT
-                        | pcbcraft_engine::library::check::CHECK
-                )
-            {
+            if should_execute_without_inspection(id, params) {
                 let mut result = session.execute_without_inspection(id, &params["params"]).map_err(Failure::from)?;
                 if id == pcbcraft_engine::board::identity::CREATE_BOARD
                     && let Some(next) = session.create_board_next()
@@ -279,7 +805,10 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                 session.execute(id, &params["params"]).map_err(Failure::from)
             }
         }
-        "project.inspect" => Ok(session.inspect()),
+        "project.inspect" => {
+            let (projection, effective_fields) = inspect_options(params)?;
+            Ok(session.inspect_with(projection, effective_fields))
+        }
         "project.cross_probe" => cross_probe(session, params),
         "project.resolve_counterparts" => {
             let source = pcbcraft_engine::board::correspondence::Source::parse(&params["source"])
@@ -290,6 +819,128 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
             let mut result = session.resolve_counterparts(source, revision).inspect();
             result["revision"] = json!(session.revision());
             result["opening"] = json!(session.history_root_revision());
+            Ok(result)
+        }
+        "editor.inspect" => Err(needs_live_editor("Editor inspection")),
+        _ => Err(Failure::new(ErrorCode::InvalidRequest, format!("unknown method `{method}`"))),
+    }
+}
+
+/// Read `project.inspect`'s optional `board_view` projection and `effective_fields` flag
+/// (default false); an unknown view or a non-boolean flag is refused as invalid parameters.
+fn inspect_options(params: &Value) -> Result<(pcbcraft_engine::board::projection::BoardProjection, bool), Failure> {
+    let projection = pcbcraft_engine::board::projection::BoardProjection::parse(&params["board_view"])
+        .map_err(|message| Failure::new(ErrorCode::InvalidParams, message))?;
+    match params.get("effective_fields") {
+        None => Ok((projection, false)),
+        Some(Value::Bool(value)) => Ok((projection, *value)),
+        _ => Err(Failure::new(ErrorCode::InvalidParams, "effective_fields must be a boolean")),
+    }
+}
+
+/// Like [`serve_session`], separating dispatch checks, engine execution and post-edit inspection.
+#[cfg(not(target_arch = "wasm32"))]
+fn serve_session_timed(session: &mut Session, method: &str, params: &Value, api_version: u32, timing: &mut EditorTiming) -> Result<Value, Failure> {
+    match method {
+        "engine.commands" => {
+            let started = Instant::now();
+            let result = Ok(Value::Array(describe_engine_commands(DEPRECATIONS)));
+            timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(started));
+            result
+        }
+        "engine.execute" => {
+            let dispatch_start = Instant::now();
+            let id = match command_id(params) {
+                Ok(id) => id,
+                Err(error) => {
+                    timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                    return Err(error);
+                }
+            };
+            if is_window_command(id) {
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                return Err(needs_live_editor(&format!("`{id}`")));
+            }
+            if !params["version"].is_null()
+                && pcbcraft_engine::command(id).is_some()
+                && let Err(error) = command_api::check_version(id, &params["version"], api_version)
+            {
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                return Err(error.into());
+            }
+            let without_inspection = should_execute_without_inspection(id, params);
+            timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+
+            if without_inspection {
+                let exec_start = Instant::now();
+                let mut result = match session.execute_without_inspection(id, &params["params"]) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+                        return Err(Failure::from(error));
+                    }
+                };
+                if id == pcbcraft_engine::board::identity::CREATE_BOARD
+                    && let Some(next) = session.create_board_next()
+                {
+                    result["next"] = next;
+                }
+                timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+                Ok(result)
+            } else {
+                let exec_start = Instant::now();
+                let mut inspect_ns: u64 = 0;
+                let result = session
+                    .execute_with_inspector(id, &params["params"], |session| {
+                        let inspect_start = Instant::now();
+                        let value = session.inspect();
+                        inspect_ns = inspect_ns.saturating_add(elapsed_ns(inspect_start));
+                        value
+                    })
+                    .map_err(Failure::from);
+                let wall_ns = elapsed_ns(exec_start);
+                timing.execute_ns = timing.execute_ns.saturating_add(wall_ns.saturating_sub(inspect_ns));
+                timing.post_edit_inspect_ns = timing.post_edit_inspect_ns.saturating_add(inspect_ns);
+                result
+            }
+        }
+        "project.inspect" => {
+            let dispatch_start = Instant::now();
+            let options = inspect_options(params);
+            timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+            let (projection, effective_fields) = options?;
+
+            let started = Instant::now();
+            let result = Ok(session.inspect_with(projection, effective_fields));
+            timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(started));
+            result
+        }
+        "project.cross_probe" => {
+            let started = Instant::now();
+            let result = cross_probe(session, params);
+            timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(started));
+            result
+        }
+        "project.resolve_counterparts" => {
+            let dispatch_start = Instant::now();
+            let source = match pcbcraft_engine::board::correspondence::Source::parse(&params["source"]) {
+                Ok(source) => source,
+                Err(message) => {
+                    timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                    return Err(Failure::new(ErrorCode::InvalidParams, message));
+                }
+            };
+            let Some(revision) = params["expected_revision"].as_u64() else {
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                return Err(Failure::new(ErrorCode::InvalidParams, "expected_revision must be an unsigned integer"));
+            };
+            timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+
+            let exec_start = Instant::now();
+            let mut result = session.resolve_counterparts(source, revision).inspect();
+            result["revision"] = json!(session.revision());
+            result["opening"] = json!(session.history_root_revision());
+            timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
             Ok(result)
         }
         "editor.inspect" => Err(needs_live_editor("Editor inspection")),

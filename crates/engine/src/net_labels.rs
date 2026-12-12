@@ -11,6 +11,8 @@ pub const SET: &str = "schematic.set_net_label";
 pub const DELETE: &str = "schematic.delete_net_label";
 /// Per-sheet limit independent of component and wire counts.
 pub const MAX_LABELS: usize = 256;
+/// Refusal for a shape on a local or bus label, from commands and stored documents alike.
+const SHAPE_NEEDS_GLOBAL: &str = "only a global label has a shape";
 /// Refusal returned whenever a command or document tries to end a wire on a bus label.
 pub(crate) const BUS_WIRE_ENDPOINT_REFUSAL: &str = "a bus label cannot end a wire; connect its members through ordinary labels";
 
@@ -46,10 +48,26 @@ pub struct Label {
     pub id: u64,
     pub name: String,
     pub style: Style,
+    /// Signal direction drawn by a global label's outline. Only global labels carry one; it
+    /// changes the drawing, never which names connect. Absent means the plain global tag.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "shape")]
+    pub shape: Option<Shape>,
     pub at: Point,
     pub rotation: u16,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "text_layout")]
     pub text: Option<schematic::fields::Layout>,
+}
+/// Global-label shapes share the five hierarchical interface directions and spellings.
+pub type Shape = crate::hierarchy::Direction;
+/// Omission means no shape; an explicit null in a stored record is refused like `text`. Only
+/// one of the five strings is accepted, never serde's map form such as `{"input": null}`.
+fn shape<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Shape>, D::Error> {
+    let spelling = String::deserialize(d)?;
+    parse_shape(&spelling).map(Some).ok_or_else(|| serde::de::Error::custom(format!("unknown global label shape {spelling:?}")))
+}
+/// The shape a stored or command spelling names, or `None` for any other text.
+pub(crate) fn parse_shape(spelling: &str) -> Option<Shape> {
+    Shape::ALL.into_iter().find(|shape| shape.as_str() == spelling)
 }
 /// Omission preserves legacy text; explicit null cannot erase an authored appearance.
 fn text_layout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<schematic::fields::Layout>, D::Error> {
@@ -66,6 +84,9 @@ impl Label {
         let mut value = json!({"id":self.object_id(),"name":self.name,"style":self.style,"at":self.at,"rotation":self.rotation});
         if self.style.contact() {
             value["endpoint"] = WireEndpoint::NetLabel(self.id).inspect();
+        }
+        if let Some(shape) = self.shape {
+            value["shape"] = json!(shape);
         }
         if let Some(text) = &self.text {
             value["text"] = json!(text);
@@ -131,6 +152,9 @@ impl Project {
                     || label.name.chars().any(char::is_control)
                 {
                     return Err("net name must contain 1–200 characters without surrounding whitespace or control characters".into());
+                }
+                if label.shape.is_some() && !label.style.global() {
+                    return Err(SHAPE_NEEDS_GLOBAL.into());
                 }
                 if label.style == Style::Bus {
                     bus::members(&label.name)?;
@@ -282,10 +306,13 @@ impl Session {
                 Some(index) => project.net_labels[index].id,
                 None => self.next_object_id()?,
             };
+            let style: Style =
+                serde_json::from_value(params["style"].clone()).map_err(|_| CommandError::InvalidParams("unknown label style".into()))?;
             let label = Label {
                 id,
                 name: params["name"].as_str().unwrap_or_default().into(),
-                style: serde_json::from_value(params["style"].clone()).map_err(|_| CommandError::InvalidParams("unknown label style".into()))?,
+                style,
+                shape: requested_shape(params, style, index.and_then(|i| project.net_labels[i].shape))?,
                 at: Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() },
                 rotation: params["rotation"].as_u64().unwrap_or(0) as u16,
                 text: params
@@ -329,6 +356,26 @@ impl Session {
         self.change(project)?;
         Ok(())
     }
+}
+/// The shape a placed or edited label keeps. An explicit `shape` sets it and `null` clears it.
+/// Omitting it keeps the edited label's shape while the label stays global, so callers that do
+/// not know about shapes leave them alone; a label that stops being global loses its shape.
+/// A shape requested for a local or bus label, or an unknown spelling, is refused.
+fn requested_shape(params: &Value, style: Style, existing: Option<Shape>) -> Result<Option<Shape>, CommandError> {
+    let shape = match params.get("shape") {
+        None => return Ok(existing.filter(|_| style.global())),
+        Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .and_then(parse_shape)
+                .ok_or_else(|| CommandError::InvalidParams("shape must be input, output, bidirectional, tri_state, passive or null".into()))?,
+        ),
+    };
+    if shape.is_some() && !style.global() {
+        return Err(CommandError::InvalidParams(SHAPE_NEEDS_GLOBAL.into()));
+    }
+    Ok(shape)
 }
 #[cfg(test)]
 mod tests;
