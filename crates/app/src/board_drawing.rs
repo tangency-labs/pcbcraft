@@ -716,7 +716,7 @@ pub(super) fn paint(
         if !filled || stroke.is_some() {
             pcbcraft_chrome::board::drawing(painter, screen, drawing.closed, stroke, selected, false, color);
         } else if selected {
-            pcbcraft_chrome::board::drawing_vertices(painter, screen);
+            pcbcraft_chrome::board::drawing_vertices(painter, &screen, drawing.closed);
         }
     }
     state.filled_meshes.retain(|id, _| visible_fills.contains(id));
