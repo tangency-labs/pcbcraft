@@ -2868,7 +2868,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: parameters::SET,
         title: "Set Parameter",
-        summary: "Set, rename or remove a project or sheet parameter that texts show as @project.Name or @sheet.Name. Null removes; a removed standard sheet parameter returns to its default. Undoable.",
+        summary: "Set, rename or remove a project or sheet parameter that texts show as @project.Name, @sheet.Name or ${name}. Null removes; a removed standard sheet parameter returns to its default. Undoable.",
         params: &[parameters::SCOPE, parameters::SHEET, parameters::NAME, parameters::VALUE, parameters::RENAME, EXPECTED_REVISION],
     },
     Command {
@@ -2880,7 +2880,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: parameters::RESOLVE,
         title: "Resolve Parameters",
-        summary: "Resolve @project, @sheet and @instance references in a text as the given sheet shows it; unknown ones stay as typed and are listed.",
+        summary: "Resolve @project, @sheet, @instance and ${variable} references in a text as the given sheet shows it; unknown ones stay as typed and are listed.",
         params: &[parameters::TEXT, parameters::SHEET],
     },
     Command {
@@ -6277,7 +6277,11 @@ impl Project {
                     .map(|part| {
                         schematic::fields::drawn(symbol, &symbol.display_reference(part.reference()), &part.display_value(), &part.metadata)
                             .iter()
-                            .map(|field| field.inspect(symbol.position))
+                            .map(|field| {
+                                let mut field = field.clone();
+                                field.text = self.resolve_symbol_text(symbol, &field.text).text;
+                                field.inspect(symbol.position)
+                            })
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default()
@@ -9465,6 +9469,8 @@ impl Session {
         let reference_only_board = source.is_some_and(|old| {
             !Self::board_changed_beyond_reference_intent(&old.board, &project.board)
                 && Arc::ptr_eq(&old.components, &project.components)
+                && Arc::ptr_eq(&old.parameters, &project.parameters)
+                && old.name == project.name
                 && Arc::ptr_eq(&old.sheets, &project.sheets)
                 && Arc::ptr_eq(&old.net_registry, &project.net_registry)
                 && Arc::ptr_eq(&old.net_classes, &project.net_classes)

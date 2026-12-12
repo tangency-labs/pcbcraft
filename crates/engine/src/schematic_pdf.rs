@@ -171,6 +171,7 @@ fn draw_buses(sheet: &Project, page: &mut Drawing) {
 /// a multi-line note where the canvas draws it.
 fn draw_texts(sheet: &Project, page: &mut Drawing) -> Result<(), PdfError> {
     for text in sheet.texts() {
+        let text = text.resolved(sheet);
         let (degrees, align) = text.drawn();
         for (at, line) in text.lines() {
             page.text(at, text.height_nm, degrees, align, line)?;
@@ -226,8 +227,39 @@ impl Drawing {
         self.pdf.path(points.into_iter().map(|p| [pt(p.x_nm - left), pt(bottom - p.y_nm)]), pt(width_nm), closed, fill);
     }
 
+    /// Measure the same visible formatted ink used for vector output and link outlines.
+    fn text_width(&mut self, height: i64, text: &str) -> Result<i64, PdfError> {
+        if pcbcraft_text::has_markup(text) {
+            let note = crate::sheet_text::Text {
+                id: 0,
+                text: text.into(),
+                at: Point { x_nm: 0, y_nm: 0 },
+                rotation: 0,
+                height_nm: height,
+                align: TextAlign::Start,
+            };
+            let (left, right) = note
+                .graphics()
+                .iter()
+                .flat_map(|graphic| graphic.paths())
+                .flatten()
+                .fold((i64::MAX, i64::MIN), |(lo, hi), p| (lo.min(p.x_nm), hi.max(p.x_nm)));
+            return Ok(if left <= right { right - left } else { 0 });
+        }
+        Ok((self.pdf.text_width(pt(height), text)? / PT_PER_NM).ceil() as i64)
+    }
+
     /// Anchor regular text at its mid height; angles are counter-clockwise on the finished page.
     fn text(&mut self, at: Point, height: i64, degrees: u16, align: TextAlign, text: &str) -> Result<(), PdfError> {
+        if pcbcraft_text::has_markup(text) {
+            let note = crate::sheet_text::Text { id: 0, text: text.into(), at, rotation: degrees, height_nm: height, align };
+            for graphic in note.graphics() {
+                for path in graphic.paths() {
+                    self.path(path, graphic.stroke_nm, false, Fill::None);
+                }
+            }
+            return Ok(());
+        }
         self.pdf.text(self.point(at), pt(height), f64::from(degrees).to_radians(), align, text)
     }
 
@@ -332,6 +364,8 @@ fn draw_symbol(sheet: &Project, page: &mut Drawing, symbol: &SymbolPlacement) ->
     for (i, (id, name, value)) in
         fields.into_iter().chain(part.metadata.fields.iter().map(|(id, f)| (id.as_str(), f.name.as_str(), f.value.as_str()))).enumerate()
     {
+        let resolved = sheet.resolve_symbol_text(symbol, value);
+        let value = resolved.text.as_str();
         let default = Layout { visible: i < 2, ..Layout::default() };
         let layout = symbol.field_layout.get(id).unwrap_or(&default);
         if !layout.visible || value.is_empty() {
@@ -468,10 +502,14 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
             page.path([pose(0, 0), pose(20 * unit, 0)], 3 * STROKE_NM, false, Fill::None);
             page.path([pose(7 * unit, 4 * unit), pose(13 * unit, -4 * unit)], STROKE_NM, false, Fill::None);
         }
-        let shown = if layout.show_name { format!("Net name: {}", label.name) } else { label.name.clone() };
+        let shown = if layout.show_name {
+            format!("Net name: {}", sheet.resolved_net_name(&label.name))
+        } else {
+            sheet.resolved_net_name(&label.name).into_owned()
+        };
         let at = if global {
             let h = layout.height_nm.max(LABEL_NM);
-            let width = (page.pdf.text_width(pt(h), &shown)? / PT_PER_NM).ceil() as i64 + 2 * h;
+            let width = page.text_width(h, &shown)? + 2 * h;
             let tag = global_tag(label.shape, width, h);
             page.path(tag.outline.iter().map(|&(x, y)| pose(x, y)), STROKE_NM, true, Fill::None);
             if let Some([a, b]) = tag.bar {
@@ -499,10 +537,10 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
         let (dx, align) = if label.direction.right() { (GRID_NM / 2, TextAlign::Start) } else { (-GRID_NM / 2, TextAlign::End) };
         let wing = GRID_NM / 4;
         page.path([add(label.at, dx, -wing), label.at, add(label.at, dx, wing)], STROKE_NM, false, Fill::None);
-        page.text(add(label.at, dx + dx / 2, 0), LABEL_NM, 0, align, &label.name)?;
+        page.text(add(label.at, dx + dx / 2, 0), LABEL_NM, 0, align, &sheet.resolved_net_name(&label.name))?;
         if let Some(destination) = nav.and_then(|(nav, _)| nav.net(WireEndpoint::Label(label.id))) {
             // Cover the marker and the name on whichever side the direction puts it.
-            let width = (page.pdf.text_width(pt(LABEL_NM), &label.name)? / PT_PER_NM).ceil() as i64;
+            let width = page.text_width(LABEL_NM, &sheet.resolved_net_name(&label.name))?;
             let end = dx + dx / 2 + dx.signum() * width;
             page.link(add(label.at, 0, -LABEL_NM), add(label.at, end, LABEL_NM), destination);
         }
@@ -527,7 +565,7 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
                 PinEdge::Bottom => (0, -GRID_NM, along, -LABEL_NM),
             };
             page.path([pin.at, add(pin.at, dx, dy)], STROKE_NM, false, Fill::None);
-            page.text(add(pin.at, dx, dy + gap), LABEL_NM, 0, align, &pin.label.name)?;
+            page.text(add(pin.at, dx, dy + gap), LABEL_NM, 0, align, &sheet.resolved_net_name(&pin.label.name))?;
         }
     }
     Ok(())

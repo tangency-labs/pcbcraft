@@ -32,7 +32,7 @@ pub(super) struct Content<'a> {
 
 /// Paint read-only component text with the same layout as interactive canvas fields.
 pub(super) fn paint_labels(painter: &Painter, symbol: &SymbolPlacement, content: Content<'_>, center: Pos2, step: f32, color: egui::Color32) {
-    for ink in ink(painter, symbol, content, center, step, color) {
+    for ink in ink(painter, symbol, content, center, step, color, None) {
         painter.add(ink.shape);
     }
 }
@@ -61,6 +61,7 @@ fn instance_ink(
         camera.screen(symbol.position, rect),
         camera.unit_step(),
         color,
+        Some(project),
     )
 }
 
@@ -68,7 +69,16 @@ fn instance_ink(
 /// canvas and project inspection agree. Zoomed far out, automatic text below or beside the body
 /// keeps a minimum screen gap from the symbol center, and a turned body's value clears its
 /// reference by a small screen nudge; neither changes the sheet geometry.
-fn ink(painter: &Painter, symbol: &SymbolPlacement, content: Content<'_>, center: Pos2, step: f32, color: egui::Color32) -> Vec<Ink> {
+#[allow(clippy::too_many_arguments)]
+fn ink(
+    painter: &Painter,
+    symbol: &SymbolPlacement,
+    content: Content<'_>,
+    center: Pos2,
+    step: f32,
+    color: egui::Color32,
+    project: Option<&Project>,
+) -> Vec<Ink> {
     if step < theme::SCHEMATIC_MIN_GRID_SPACING {
         return Vec::new();
     }
@@ -77,7 +87,12 @@ fn ink(painter: &Painter, symbol: &SymbolPlacement, content: Content<'_>, center
     let reference = symbol.display_reference(content.reference);
     drawn(symbol, &reference, content.value, content.metadata)
         .into_iter()
-        .map(|field| {
+        .map(|mut field| {
+            if let Some(project) = project
+                && pcbcraft_engine::parameters::has_references(&field.text)
+            {
+                field.text = project.resolve_symbol_text(symbol, &field.text).text;
+            }
             let mut anchor = center + grid_pos(field.offset).to_vec2() * step;
             if field.layout.offset.is_none() && field.index == 1 && vertical {
                 anchor.x = anchor.x.max(center.x + t.space_12);

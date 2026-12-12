@@ -215,7 +215,7 @@ pub(super) fn paint(
             let chosen = selected == Some((Kind::SheetPin, pin.label.id));
             let (stroke, text_color) =
                 if chosen { (Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent), tokens.accent) } else { (stroke, tokens.text) };
-            let ink = pin_ink(painter, bounds, camera.screen(point, rect), pin.edge, &pin.label.name, step, text_color);
+            let ink = pin_ink(painter, bounds, camera.screen(point, rect), pin.edge, &project.resolved_net_name(&pin.label.name), step, text_color);
             painter.line_segment(ink.stub, stroke);
             if let Some((text, galley)) = ink.text {
                 painter.galley(text.min, galley, text_color);
@@ -238,7 +238,7 @@ pub(super) fn paint(
     for label in project.hierarchical_labels() {
         let at = moving.filter(|(kind, id, _)| *kind == Kind::Label && *id == Some(label.id)).and_then(|(_, _, at)| at).unwrap_or(label.at);
         let color = if selected == Some((Kind::Label, label.id)) { tokens.accent } else { tokens.schematic_wire };
-        paint_label(painter, camera.screen(at, rect), &label.name, label.direction, label.orientation(), step, color);
+        paint_label(painter, camera.screen(at, rect), &project.resolved_net_name(&label.name), label.direction, label.orientation(), step, color);
     }
     if let Some((kind, None, Some(at))) = moving {
         let pos = camera.screen(at, rect);
@@ -287,12 +287,20 @@ pub(super) fn bounds(painter: &Painter, project: &Project, camera: &Camera, rect
         }),
         Kind::Label => project.hierarchical_labels().iter().find(|label| label.id == id).map(|label| {
             let pos = camera.screen(label.at, rect);
-            let ink = label_ink(painter, pos, &label.name, label.direction, label.orientation(), shown, color);
+            let ink = label_ink(painter, pos, &project.resolved_net_name(&label.name), label.direction, label.orientation(), shown, color);
             let drawn = ink.text.map_or(Rect::NOTHING, |text| text.visual_bounding_rect()).union(Rect::from_points(&ink.outline));
             scaled(drawn, pos, step / shown)
         }),
         Kind::SheetPin => sheet_pin(project, id).map(|(block, pin)| {
-            let ink = pin_ink(painter, block_rect(project, block, camera, rect), camera.screen(pin.at, rect), pin.edge, &pin.label.name, step, color);
+            let ink = pin_ink(
+                painter,
+                block_rect(project, block, camera, rect),
+                camera.screen(pin.at, rect),
+                pin.edge,
+                &project.resolved_net_name(&pin.label.name),
+                step,
+                color,
+            );
             ink.text.map_or(Rect::NOTHING, |(text, _)| text).union(Rect::from_two_pos(ink.stub[0], ink.stub[1]))
         }),
     }
@@ -367,7 +375,15 @@ fn pin_at<'a>(
         project
             .sheet_pins(block)
             .filter_map(|pin| {
-                let ink = pin_ink(painter, bounds, camera.screen(pin.at, rect), pin.edge, &pin.label.name, step, egui::Color32::PLACEHOLDER);
+                let ink = pin_ink(
+                    painter,
+                    bounds,
+                    camera.screen(pin.at, rect),
+                    pin.edge,
+                    &project.resolved_net_name(&pin.label.name),
+                    step,
+                    egui::Color32::PLACEHOLDER,
+                );
                 let [a, b] = ink.stub;
                 let t = ((pointer - a).dot(b - a) / (b - a).length_sq().max(0.001)).clamp(0., 1.);
                 let distance = (a + (b - a) * t).distance(pointer);
@@ -504,7 +520,8 @@ pub(super) fn hit(
     let tokens = Tokens::drawing();
     for label in project.hierarchical_labels().iter().rev().filter(|_| filters.labels) {
         let pos = camera.screen(label.at, rect);
-        let ink = label_ink(&painter, pos, &label.name, label.direction, label.orientation(), step, tokens.schematic_wire);
+        let ink =
+            label_ink(&painter, pos, &project.resolved_net_name(&label.name), label.direction, label.orientation(), step, tokens.schematic_wire);
         let marker = Rect::from_points(&ink.outline).expand(theme::SCHEMATIC_PIN_HIT_RADIUS);
         if marker.contains(pointer) || ink.text.is_some_and(|text| text.visual_bounding_rect().contains(pointer)) {
             return Some((Kind::Label, label.id, label.at));

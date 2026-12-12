@@ -1955,3 +1955,41 @@ fn lost_content_and_other_sheet_reasons_are_named_together() {
         "{message}"
     );
 }
+
+/// Scalar formatting and variable delimiters must not be mistaken for group buses.
+#[test]
+fn scalar_text_expressions_are_not_bus_groups() {
+    for name in ["~{RESET}", "~{SPI_SS}", "V_{out}", "V^{2}", "${SIGNAL}", "~{V_{out}}", "~{A{B}}"] {
+        let imported = import(&file(&format!("(label \"{name}\" (at 0 0 0))")), "Expressions").unwrap();
+        assert_eq!(imported.project.net_labels()[0].name, name);
+        let docs = encode_documents(imported.project.clone()).unwrap();
+        assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
+    }
+}
+
+/// Project variables use native commands before matching scalar names and keep unsupported entries visible in the report.
+#[test]
+fn imported_project_text_variables_drive_scalar_names_and_roundtrip() {
+    let mut imported = import(&file("(label \"${SIGNAL}\" (at 0 0 0))"), "Expressions").unwrap();
+    super::project_settings::apply(&mut imported, &json!({"text_variables":{"SIGNAL":"~{RESET}","bad name":"value","NotText":42}})).unwrap();
+    assert_eq!(imported.project.resolved_net_name("${SIGNAL}"), "~{RESET}");
+    assert_eq!(imported.project.net_labels()[0].name, "${SIGNAL}");
+    assert!(imported.report.notes().any(|(note, _)| note.contains("bad name")));
+    assert!(imported.report.notes().any(|(note, _)| note.contains("NotText")));
+    let docs = encode_documents(imported.project.clone()).unwrap();
+    let reopened = decode_documents(&docs).unwrap();
+    assert_eq!(reopened.resolved_net_name("${SIGNAL}"), "~{RESET}");
+    assert_eq!(encode_documents(reopened).unwrap(), docs);
+}
+
+/// Case-sensitive source variables must not overwrite each other through native case folding.
+#[test]
+fn project_variable_case_collisions_are_refused_without_publishing_partial_settings() {
+    for variables in [json!({"SIGNAL":"A","signal":"B"}), json!({"revision":"C"})] {
+        let mut imported = import(&file("(label \"${SIGNAL}\" (at 0 0 0))"), "Expressions").unwrap();
+        let before = encode_documents(imported.project.clone()).unwrap();
+        let error = super::project_settings::apply(&mut imported, &json!({"text_variables":variables})).unwrap_err();
+        assert!(error.to_string().contains("case"), "{error}");
+        assert_eq!(encode_documents(imported.project).unwrap(), before);
+    }
+}

@@ -1,5 +1,6 @@
 //! Parameters: named values kept on the project and on each sheet, and the `@scope.Name`
-//! references that texts use to show them.
+//! references that texts use to show them. `${name}` document variables share the same
+//! bounded expansion path and retain their authored spelling when context is unavailable.
 //!
 //! A reference always names its scope (`@project`, `@sheet` or `@instance`) and never falls back
 //! to another scope. A value may hold references itself; they are resolved a few levels deep, so
@@ -95,7 +96,7 @@ pub(crate) const VALUE: Param = Param {
 pub(crate) const RENAME: Param =
     Param { required: false, name: "rename", summary: "A new name, keeping the value unless `value` is given", kind: ParamKind::ParameterName };
 pub(crate) const TEXT: Param =
-    Param { required: true, name: "text", summary: "Text such as `Rev @project.Revision`", kind: ParamKind::ParameterText };
+    Param { required: true, name: "text", summary: "Text containing @scope.Name or ${variable} references", kind: ParamKind::ParameterText };
 
 /// Why a parameter list was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,6 +211,27 @@ impl Scope {
     }
 }
 
+/// The sheet-scoped system names whose values may change when text moves between sheets.
+fn variable_sheet_key(name: &str) -> Option<&'static str> {
+    match name {
+        "TITLE" => Some("Title"),
+        "SHEETNAME" => Some("Name"),
+        "REVISION" => Some("Revision"),
+        "ISSUE_DATE" => Some("Date"),
+        "COMPANY" => Some("Company"),
+        _ => None,
+    }
+}
+
+/// A part field in text-expression spelling; the metadata map retains its own stable IDs.
+fn component_variable(part: &crate::schematic::PartInstance, name: &str) -> Option<String> {
+    match name {
+        "REFERENCE" => Some(part.reference().into()),
+        "VALUE" => Some(part.display_value().into_owned()),
+        _ => part.metadata.fields.values().find(|field| field.name == name).map(|field| field.value.clone()),
+    }
+}
+
 /// One piece of a text: plain text or a reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Piece<'a> {
@@ -224,6 +246,8 @@ pub enum Piece<'a> {
         /// The reference as typed, for messages and unknown references.
         raw: &'a str,
     },
+    /// A document text variable such as `${Revision}` or `${U1:VALUE}`.
+    Variable { name: &'a str, raw: &'a str },
 }
 
 /// Split a text into plain text and references. `@@` becomes a plain `@`; an `@` that is not
@@ -232,8 +256,22 @@ pub fn pieces(text: &str) -> Vec<Piece<'_>> {
     let mut out = Vec::new();
     let mut plain_from = 0;
     let mut i = 0;
-    while let Some(offset) = text.get(i..).and_then(|rest| rest.find('@')) {
+    while let Some(offset) = text.get(i..).and_then(|rest| rest.find(['@', '$'])) {
         let at = i + offset;
+        if text.as_bytes()[at] == b'$' {
+            if let Some((name, raw)) = pcbcraft_text::variable_at(&text[at..]) {
+                push_text(&mut out, text.get(plain_from..at));
+                out.push(Piece::Variable { name, raw });
+                i = at + raw.len();
+                plain_from = i;
+            } else if text[at..].starts_with("${") {
+                // A malformed variable stays atomic, including any nested-looking token.
+                i = text[at..].find('}').map_or(text.len(), |end| at + end + 1);
+            } else {
+                i = at + 1;
+            }
+            continue;
+        }
         let after = text.get(at + 1..).unwrap_or("");
         if after.starts_with('@') {
             push_text(&mut out, text.get(plain_from..=at));
@@ -275,7 +313,7 @@ fn reference_at(text: &str) -> Option<(Scope, &str, usize)> {
 
 /// Whether a text holds at least one reference.
 pub fn has_references(text: &str) -> bool {
-    text.contains('@') && pieces(text).iter().any(|piece| matches!(piece, Piece::Reference { .. }))
+    (text.contains('@') || text.contains("${")) && pieces(text).iter().any(|piece| matches!(piece, Piece::Reference { .. } | Piece::Variable { .. }))
 }
 
 /// A text with its references replaced.
@@ -485,16 +523,65 @@ impl Project {
     /// typed and are listed in [`Resolved::unknown`]. The result is never longer than that limit
     /// or `text` itself, whichever is longer.
     pub fn resolve_text(&self, sheet: Option<SheetTarget>, text: &str) -> Resolved {
-        Self::resolve_text_with(text, &|scope, name| self.parameter_value(scope, sheet, name))
+        self.resolve_component_text(sheet, None, text)
+    }
+
+    /// Resolve text belonging to a placed symbol on this explicitly addressed sheet. Output
+    /// outside the native field's printable-text budget retains its authored references.
+    pub fn resolve_symbol_text(&self, symbol: &crate::schematic::SymbolPlacement, text: &str) -> Resolved {
+        let resolved = self.resolve_component_text(Some(self.sheet_target()), Some(symbol.component), text);
+        if resolved.text.chars().count() > text.chars().count().max(2048) || resolved.text.chars().any(char::is_control) {
+            return Self::resolve_text_with(text, &|_, _| None);
+        }
+        resolved
+    }
+
+    /// Resolve document variables in an optional component context without editing authored
+    /// text or component identities. Unavailable fields retain their original expression.
+    pub(crate) fn resolve_component_text(&self, sheet: Option<SheetTarget>, component: Option<u64>, text: &str) -> Resolved {
+        Self::resolve_text_with(text, &|scope, name| match scope {
+            Some(scope) => self.parameter_value(scope, sheet, name),
+            None => self.variable_value(sheet, component, name),
+        })
+    }
+
+    /// Resolve one variable against explicit context, project parameters and stable part data.
+    /// Cross-references require a unique matching designator; no first-match guess is made.
+    fn variable_value(&self, sheet: Option<SheetTarget>, component: Option<u64>, name: &str) -> Option<String> {
+        if let Some((reference, field)) = name.split_once(':') {
+            let mut parts = self.components.values().filter(|part| part.reference() == reference);
+            let part = parts.next()?;
+            return parts.next().is_none().then(|| component_variable(part, field)).flatten();
+        }
+        if let Some(part) = component.and_then(|id| self.components.get(&id))
+            && let Some(value) = component_variable(part, name)
+        {
+            return Some(value);
+        }
+        match name {
+            "SHEETNAME" if sheet.is_none() => None,
+            "PROJECTNAME" => self.parameter_value(Scope::Project, sheet, "Name"),
+            "#" => self.parameter_value(Scope::Instance, sheet, "Page"),
+            "##" => self.parameter_value(Scope::Instance, sheet, "Pages"),
+            _ => {
+                if let Some(key) = variable_sheet_key(name) {
+                    return self.parameter_value(if sheet.is_some() { Scope::Sheet } else { Scope::Project }, sheet, key);
+                }
+                self.parameters.get(name).cloned()
+            }
+        }
     }
 
     /// Resolve frame text for an output occurrence, using its one-based page number and the
     /// output page count instead of the editor's Browser order.
     pub(crate) fn resolve_text_for_output_page(&self, sheet: SheetTarget, text: &str, page: usize, pages: usize) -> Resolved {
         Self::resolve_text_with(text, &|scope, name| match scope {
-            Scope::Instance if name.eq_ignore_ascii_case("Page") => Some(page.to_string()),
-            Scope::Instance if name.eq_ignore_ascii_case("Pages") => Some(pages.to_string()),
-            _ => self.parameter_value(scope, Some(sheet), name),
+            Some(Scope::Instance) if name.eq_ignore_ascii_case("Page") => Some(page.to_string()),
+            Some(Scope::Instance) if name.eq_ignore_ascii_case("Pages") => Some(pages.to_string()),
+            None if name == "#" => Some(page.to_string()),
+            None if name == "##" => Some(pages.to_string()),
+            Some(scope) => self.parameter_value(scope, Some(sheet), name),
+            None => self.variable_value(Some(sheet), None, name),
         })
     }
 
@@ -510,12 +597,18 @@ impl Project {
         let reached = RefCell::new(BTreeSet::new());
         let resolve = |sheet: SheetTarget, text: &str| {
             Self::resolve_text_with(text, &|scope, name| match scope {
-                Scope::Instance => None,
-                Scope::Sheet => {
+                Some(Scope::Instance) => None,
+                Some(Scope::Sheet) => {
                     reached.borrow_mut().insert(name.to_owned());
-                    self.parameter_value(scope, Some(sheet), name)
+                    self.parameter_value(Scope::Sheet, Some(sheet), name)
                 }
-                Scope::Project => self.parameter_value(scope, Some(sheet), name),
+                Some(Scope::Project) => self.parameter_value(Scope::Project, Some(sheet), name),
+                None => {
+                    if let Some(key) = variable_sheet_key(name) {
+                        reached.borrow_mut().insert(key.into());
+                    }
+                    self.variable_value(Some(sheet), None, name)
+                }
             })
             .text
         };
@@ -552,7 +645,7 @@ impl Project {
     }
 
     /// Resolve all references, including nested ones, through the same lookup for this text.
-    fn resolve_text_with(text: &str, lookup: &dyn Fn(Scope, &str) -> Option<String>) -> Resolved {
+    fn resolve_text_with(text: &str, lookup: &dyn Fn(Option<Scope>, &str) -> Option<String>) -> Resolved {
         let mut out = Resolved::default();
         Self::resolve_into(lookup, text, 0, 0, &mut { MAX_EXPANSIONS }, &mut out);
         out
@@ -564,7 +657,7 @@ impl Project {
     /// `text` and `pending` all fit in [`MAX_RESOLVED_LEN`], so appending a reference as typed
     /// instead always keeps the result inside it. Depth and budget are checked before any lookup.
     fn resolve_into(
-        lookup: &dyn Fn(Scope, &str) -> Option<String>,
+        lookup: &dyn Fn(Option<Scope>, &str) -> Option<String>,
         text: &str,
         pending: usize,
         depth: usize,
@@ -572,29 +665,30 @@ impl Project {
         out: &mut Resolved,
     ) {
         for piece in pieces(text) {
-            match piece {
-                Piece::Text(text) => out.text.push_str(text),
-                Piece::Reference { scope, name, raw } => {
-                    // Bytes of `text` after this reference; `raw` is a slice of `text`.
-                    let after = text.len() - (raw.as_ptr() as usize - text.as_ptr() as usize) - raw.len();
-                    let value = (depth < MAX_DEPTH && *budget > 0)
-                        .then(|| lookup(scope, name))
-                        .flatten()
-                        .filter(|value| out.text.len() + value.len() + after + pending <= MAX_RESOLVED_LEN);
-                    match value {
-                        Some(value) => {
-                            *budget -= 1;
-                            Self::resolve_into(lookup, &value, after + pending, depth + 1, budget, out);
-                        }
-                        None => {
-                            let start = out.text.len();
-                            out.text.push_str(raw);
-                            out.unknown_spans.push(start..out.text.len());
-                            if !out.unknown.iter().any(|u| u == raw) {
-                                out.unknown.push(raw.to_owned());
-                            }
-                        }
-                    }
+            let (scope, name, raw) = match piece {
+                Piece::Text(text) => {
+                    out.text.push_str(text);
+                    continue;
+                }
+                Piece::Reference { scope, name, raw } => (Some(scope), name, raw),
+                Piece::Variable { name, raw } => (None, name, raw),
+            };
+            let after = text.len() - (raw.as_ptr() as usize - text.as_ptr() as usize) - raw.len();
+            let value = (depth < MAX_DEPTH && *budget > 0)
+                .then(|| {
+                    *budget -= 1;
+                    lookup(scope, name)
+                })
+                .flatten()
+                .filter(|value| out.text.len() + value.len() + after + pending <= MAX_RESOLVED_LEN);
+            if let Some(value) = value {
+                Self::resolve_into(lookup, &value, after + pending, depth + 1, budget, out);
+            } else {
+                let start = out.text.len();
+                out.text.push_str(raw);
+                out.unknown_spans.push(start..out.text.len());
+                if !out.unknown.iter().any(|u| u == raw) {
+                    out.unknown.push(raw.to_owned());
                 }
             }
         }

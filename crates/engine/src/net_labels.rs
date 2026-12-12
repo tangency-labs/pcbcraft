@@ -95,6 +95,25 @@ impl Label {
     }
 }
 impl Project {
+    /// Resolve scalar name variables for connectivity and presentation without rewriting the
+    /// authored label. Unknowns or values outside native net-name limits keep the literal name.
+    /// Formatting markers remain part of the net identity; this never strips an overbar.
+    pub fn resolved_net_name<'a>(&self, name: &'a str) -> std::borrow::Cow<'a, str> {
+        if !name.contains("${") {
+            return std::borrow::Cow::Borrowed(name);
+        }
+        let resolved = self.resolve_text(Some(self.sheet_target()), name);
+        if !resolved.unknown.is_empty()
+            || resolved.text.trim().is_empty()
+            || resolved.text.trim() != resolved.text
+            || resolved.text.chars().count() > MAX_NAME
+            || resolved.text.chars().any(char::is_control)
+        {
+            return std::borrow::Cow::Borrowed(name);
+        }
+        std::borrow::Cow::Owned(resolved.text)
+    }
+
     /// Whether names, hierarchy or multi-unit parts require project-wide electrical resolution.
     pub(crate) fn requires_project_graph(&self) -> bool {
         self.sheets.iter().any(|sheet| {
@@ -229,8 +248,9 @@ impl Project {
             for label in project.hierarchical_labels() {
                 let end = WireEndpoint::Label(label.id);
                 links.push([end, end]);
-                names.insert(end, (1, label.name.clone()));
-                local.insert(label.name.clone(), end);
+                let name = project.resolved_net_name(&label.name).into_owned();
+                names.insert(end, (1, name.clone()));
+                local.insert(name, end);
             }
             for block in project.sheet_symbols() {
                 links.extend(project.sheet_pins(block).map(|pin| [WireEndpoint::SheetPin(pin.label.id), WireEndpoint::Label(pin.label.id)]));
@@ -244,12 +264,13 @@ impl Project {
                 .map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at, label.style.global()))
                 .chain(project.power_terminals().map(|(end, name, at)| (end, name, at, true)));
             for (end, name, at, global) in markers {
+                let name = project.resolved_net_name(name);
                 links.push([end, end]);
-                names.insert(end, (u8::from(!global), name.to_owned()));
-                if let Some(previous) = local.insert(name.to_owned(), end) {
+                names.insert(end, (u8::from(!global), name.to_string()));
+                if let Some(previous) = local.insert(name.to_string(), end) {
                     links.push([previous, end]);
                 }
-                if global && let Some(previous) = globals.insert(name.to_owned(), end) {
+                if global && let Some(previous) = globals.insert(name.to_string(), end) {
                     links.push([previous, end]);
                 }
                 // A label is an explicit contact marker. Ordinary coincident endpoints and

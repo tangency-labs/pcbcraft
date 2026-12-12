@@ -108,8 +108,9 @@ Folder saves and packed exports write `pcbcraft-project/68` for `project.json`
 [assembly variants](#assembly-variants) without pinned 3D model records, and
 `pcbcraft-project/70` while any placed part pins a 3D model record, with
 assembly variants optional, `pcbcraft-project/71` when a placed component
-has simulation source settings, and `pcbcraft-project/72` while the
-[3D model storage](#3d-model-storage) setting is not all Link), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/20 for the
+has simulation source settings, `pcbcraft-project/72` while the
+[3D model storage](#3d-model-storage) setting is not all Link, or `pcbcraft-project/73`
+when scalar electrical names contain `${...}` variables), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/20 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the
 [other current board write formats](#current-board-records). The instance document uses `pcbcraft-instances/12`.

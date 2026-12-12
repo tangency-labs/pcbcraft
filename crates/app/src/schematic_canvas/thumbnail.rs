@@ -56,7 +56,12 @@ impl Thumbnail {
             }
             bounds = bounds
                 .union(grid_bounds(symbol.unit_definition(), symbol.turns(), symbol.is_mirrored()).translate(grid_pos(symbol.position).to_vec2()));
-            let metadata = project.component(symbol)?.metadata.clone();
+            let mut metadata = project.component(symbol)?.metadata.clone();
+            for field in metadata.fields.values_mut() {
+                if pcbcraft_engine::parameters::has_references(&field.value) {
+                    field.value = project.resolve_symbol_text(symbol, &field.value).text;
+                }
+            }
             points += metadata.fields.values().map(|f| f.value.len()).sum::<usize>();
             if points > MAX_POINTS {
                 return None;
@@ -64,7 +69,7 @@ impl Thumbnail {
             symbols.push(Symbol {
                 placement: symbol.clone(),
                 reference: project.reference(symbol),
-                value: project.display_value(symbol).into_owned(),
+                value: project.resolve_symbol_text(symbol, &project.display_value(symbol)).text,
                 metadata,
             });
         }
@@ -91,7 +96,9 @@ impl Thumbnail {
                 return None;
             }
             bounds = bounds.union(Rect::from_pos(grid_pos(label.at)));
-            net_labels.push((label.clone(), attached.contains(&label.id)));
+            let mut resolved = label.clone();
+            resolved.name = project.resolved_net_name(&label.name).into_owned();
+            net_labels.push((resolved, attached.contains(&label.id)));
         }
         let blocks = project
             .sheet_symbols()
@@ -110,7 +117,7 @@ impl Thumbnail {
             .map(|label| {
                 let at = grid_pos(label.at);
                 bounds = bounds.union(Rect::from_pos(at));
-                (at, label.name.clone(), label.direction, label.orientation())
+                (at, project.resolved_net_name(&label.name).into_owned(), label.direction, label.orientation())
             })
             .collect();
         let paper = project.page().zip(project.frame()).map(|(page, frame)| {

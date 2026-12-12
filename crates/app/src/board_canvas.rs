@@ -2335,7 +2335,7 @@ fn geometry_for_box(
         .filter(|d| {
             let width = d.stroke_nm.map_or(0., radius);
             if d.text.is_some() {
-                let paths = d.text_paths();
+                let paths = project.drawing_text_paths(d);
                 let mut hits = paths.iter().map(|points| stroke(points.iter().map(|p| camera.screen(*p, rect)).collect(), points.len() == 1, width));
                 return !paths.is_empty() && if crossing { hits.any(|hit| hit) } else { hits.all(|hit| hit) };
             }

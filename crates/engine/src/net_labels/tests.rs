@@ -389,3 +389,29 @@ fn obsolete_power_marker_styles_are_refused_atomically() {
     }
     assert_eq!(crate::command(ADD).unwrap().to_json()["params"]["properties"]["style"]["enum"], json!(["local", "global", "bus"]));
 }
+
+/// Variable edits rebuild named connectivity, while authored expressions survive Undo and save.
+#[test]
+fn scalar_variable_names_follow_parameters_without_losing_authored_text() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    let a = resistor(&mut s, sheet, 0);
+    let b = resistor(&mut s, sheet, 20 * G);
+    label(&mut s, sheet, a, "${SIGNAL}", "local");
+    label(&mut s, sheet, b, "~{RESET}", "local");
+    apply(&mut s, crate::parameters::SET, json!({"scope":"project","name":"SIGNAL","value":"~{RESET}"}));
+    let old = s.snapshot().unwrap();
+    assert_eq!(old.electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+    assert_eq!(old.net_labels()[0].name, "${SIGNAL}");
+    let docs = persistence::encode_documents(old.clone()).unwrap();
+    let header: Value = serde_json::from_slice(&docs[persistence::ENTRY_POINT]).unwrap();
+    assert_eq!(header["format"], "pcbcraft-project/73");
+    let reopened = persistence::decode_documents(&docs).unwrap();
+    assert_eq!(reopened.electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+    assert_eq!(persistence::encode_documents(reopened).unwrap(), docs);
+    apply(&mut s, crate::parameters::SET, json!({"scope":"project","name":"SIGNAL","value":"OTHER"}));
+    assert_eq!(s.project().unwrap().electrical_connectivity().net_for(a).unwrap(), &[a]);
+    assert_eq!(old.electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.project().unwrap().electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+}

@@ -368,12 +368,14 @@ pub struct GraphicView {
 }
 
 /// One disposable board presentation cache shared by history and sheet projections. Changing
-/// either immutable input replaces its slots, so history cannot retain a cache per revision.
+/// geometry, component text, project parameters or name replaces its slots, so history cannot retain a cache per revision.
 /// A worker holding an older slot can finish independently without publishing into a newer slot.
 #[derive(Debug, Default)]
 pub(crate) struct GraphicsCache {
     board: Weak<super::Board>,
     components: Weak<BTreeMap<u64, crate::PartInstance>>,
+    parameters: Weak<crate::parameters::Parameters>,
+    name: String,
     slots: BTreeMap<u64, Arc<OnceLock<FootprintPaths>>>,
 }
 
@@ -381,9 +383,15 @@ impl GraphicsCache {
     /// Capture a per-placement slot under the short cache lock; expensive path generation runs
     /// after releasing that lock. Weak keys keep allocation identity without retaining history.
     fn slot(&mut self, project: &Project, id: u64) -> Arc<OnceLock<FootprintPaths>> {
-        if self.board.as_ptr() != Arc::as_ptr(&project.board) || self.components.as_ptr() != Arc::as_ptr(&project.components) {
+        if self.board.as_ptr() != Arc::as_ptr(&project.board)
+            || self.components.as_ptr() != Arc::as_ptr(&project.components)
+            || self.parameters.as_ptr() != Arc::as_ptr(&project.parameters)
+            || self.name != project.name
+        {
             self.board = Arc::downgrade(&project.board);
             self.components = Arc::downgrade(&project.components);
+            self.parameters = Arc::downgrade(&project.parameters);
+            self.name.clone_from(&project.name);
             self.slots.clear();
         }
         self.slots.entry(id).or_default().clone()
@@ -399,6 +407,44 @@ pub struct UserGraphicView {
     pub closed: bool,
     pub stroke_nm: i64,
     pub triangles: Vec<[u32; 3]>,
+}
+
+/// Resolve only expression-bearing footprint text on disposable copies. Byte-budget checks
+/// and geometry consume this same bounded projection; ordinary definitions stay borrowed.
+#[allow(clippy::type_complexity)]
+fn resolved_user_text<'a>(
+    project: &Project,
+    footprint: &super::Footprint,
+    definition: &'a super::definition::FootprintDefinition,
+) -> (std::borrow::Cow<'a, [super::user_artwork::Artwork]>, std::borrow::Cow<'a, [super::user_artwork::Field]>) {
+    let expand = |raw: &str| {
+        let resolved = project.resolve_component_text(None, Some(footprint.component), raw);
+        if resolved.text.chars().count() <= 128 && !resolved.text.chars().any(char::is_control) { resolved.text } else { raw.to_owned() }
+    };
+    let mut artwork = std::borrow::Cow::Borrowed(definition.layer_artwork.as_slice());
+    if definition.layer_artwork.iter().any(|item| matches!(item, super::user_artwork::Artwork::Text { text, .. } if matches!(&text.content, super::user_artwork::Content::Literal { value } if crate::parameters::has_references(value)))) {
+        artwork = std::borrow::Cow::Owned(definition.layer_artwork.iter()
+        .map(|item| {
+            let mut item = item.clone();
+            if let super::user_artwork::Artwork::Text { text, .. } = &mut item
+                && let super::user_artwork::Content::Literal { value } = &mut text.content
+                && crate::parameters::has_references(value)
+            {
+                *value = expand(value);
+            }
+            item
+        })
+        .collect());
+    }
+    let mut fields = std::borrow::Cow::Borrowed(definition.fields.as_slice());
+    if definition.fields.iter().any(|field| crate::parameters::has_references(&field.value)) {
+        for field in fields.to_mut() {
+            if crate::parameters::has_references(&field.value) {
+                field.value = expand(&field.value);
+            }
+        }
+    }
+    (artwork, fields)
 }
 
 /// Cached paths for both manufacturing and documentation graphics.
@@ -574,7 +620,8 @@ impl<'a> BoardView<'a> {
         let Some(reference) = footprint.reference_on(self.project) else { return 0 };
         let value = footprint.display_value(self.project);
         let resolve = user_artwork_layers(self.project, footprint, definition);
-        super::user_artwork::text_bytes(&definition.layer_artwork, &definition.fields, (reference, &value), |layer| resolve(layer).is_some())
+        let (artwork, fields) = resolved_user_text(self.project, footprint, definition);
+        super::user_artwork::text_bytes(&artwork, &fields, (reference, &value), |layer| resolve(layer).is_some())
     }
 
     /// Resolve canonical selected IDs in their set order, omitting unknown or unresolved IDs.
@@ -1060,22 +1107,22 @@ fn user_graphics(
             })
             .collect();
     }
-    let mut graphics: Vec<_> =
-        super::user_artwork::paths(&definition.layer_artwork, &definition.fields, Some((reference, value)), |layer| resolve(layer).is_some())
-            .filter_map(|(local_layer, path)| {
-                Some(UserGraphicView {
-                    layer: resolve(local_layer)?,
-                    copper_owner: match local_layer {
-                        super::user_artwork::LayerRef::Copper { owner, .. } => Some(owner.clone()),
-                        _ => None,
-                    },
-                    points: path.points.into_iter().map(|point| footprint.point(point)).collect(),
-                    closed: path.closed,
-                    stroke_nm: path.stroke_nm,
-                    triangles: path.triangles,
-                })
+    let (artwork, fields) = resolved_user_text(project, footprint, definition);
+    let mut graphics: Vec<_> = super::user_artwork::paths(&artwork, &fields, Some((reference, value)), |layer| resolve(layer).is_some())
+        .filter_map(|(local_layer, path)| {
+            Some(UserGraphicView {
+                layer: resolve(local_layer)?,
+                copper_owner: match local_layer {
+                    super::user_artwork::LayerRef::Copper { owner, .. } => Some(owner.clone()),
+                    _ => None,
+                },
+                points: path.points.into_iter().map(|point| footprint.point(point)).collect(),
+                closed: path.closed,
+                stroke_nm: path.stroke_nm,
+                triangles: path.triangles,
             })
-            .collect();
+        })
+        .collect();
     if (!definition.outline_cutouts.is_empty() || !definition.outline_segments.is_empty())
         && let Some(layer) =
             project.boards().next().and_then(|board| board.layers().into_iter().find(|layer| layer.purpose == super::setup::LayerPurpose::Outline))
@@ -1192,15 +1239,24 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
 /// with `height_explicit` false. A placement whose definition is missing yields no paths.
 fn reference_graphics(project: &Project, footprint: &super::Footprint, reference: &str, offset: Point) -> Vec<GraphicView> {
     let Some(definition) = project.board.definition_for(footprint) else { return Vec::new() };
+    let mut appearance = footprint.reference_text.clone();
+    if let Some(raw) = appearance.as_mut().and_then(|appearance| appearance.text.as_mut())
+        && crate::parameters::has_references(raw)
+    {
+        let resolved = project.resolve_component_text(None, Some(footprint.component), raw);
+        if resolved.text.chars().count() <= 128 && !resolved.text.chars().any(char::is_control) {
+            *raw = resolved.text;
+        }
+    }
     let style = project.board.silkscreen.unwrap_or_default();
-    let stroke_nm = super::reference::Resolved::new(Some(definition), reference, style, footprint.reference_text.as_ref()).size.stroke_width_nm;
+    let stroke_nm = super::reference::Resolved::new(Some(definition), reference, style, appearance.as_ref()).size.stroke_width_nm;
     let side = if footprint.bottom { super::setup::Side::Back } else { super::setup::Side::Front };
     definition
         .reference_paths_with(
             reference,
             style,
             offset,
-            footprint.reference_text.as_ref(),
+            appearance.as_ref(),
             definition.pads.iter().map(|pad| footprint.pad_overrides.get(&pad.number).unwrap_or(pad)),
         )
         .into_iter()
