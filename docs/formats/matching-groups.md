@@ -201,9 +201,9 @@ the stubs of every segment.
 A member's `status` is `measured`, or one of:
 
 - `not_connected`: no routed copper joins the two pads and the two sides do not
-  both touch filled zones of this net, or a path segment is unrouted.
-- `ambiguous`: parallel copper or a filled same-net zone makes the length uncertain.
-  This includes pads with no routed path between them when both sides touch filled zones.
+  both touch zones of this net, or a path segment is unrouted.
+- `ambiguous`: parallel copper or a same-net zone makes the length uncertain.
+  This includes pads with no routed path between them when both sides touch same-net zones.
 - `unsupported`: the net has other than two pads, a path's series chain cannot
   be followed, or the copper model refuses a contact;
 - `unavailable`: the net is retired or ambiguous in the registry, has no board
@@ -212,17 +212,13 @@ A member's `status` is `measured`, or one of:
 
 A path whose chain is tied between two candidates is `ambiguous`.
 
-Zone contacts come from the board's current zone fill, as in
-`pcb.measure_routes`: the report does not fill zones itself. While a board's
-zones are unfilled, a member whose copper touches a same-net pour can report
-`measured` rather than `ambiguous`. Before relying on a `pass` for a board with
-pours, check that `pcb.inspect_zone_fill` reports `ready`. If it does not, run
-`pcb.refill_zones` from an edit session (read-only sessions refuse it); in the
-live editor the refill can return `pending`, so wait until
-`pcb.inspect_zone_fill` reports `ready` before running the report. Removing or
-refilling pours does not change the revision, so make no fill change between
-that check and the report; reporting the fill state the report used is tracked
-in #1167.
+Zone contacts are judged as in
+[`pcb.measure_routes`](../pcb/route-length.md#zone-contact): by the board's
+current zone fill, or, while no fill is current, by each same-net zone's
+outline on its layers. The report does not fill zones itself, and a member
+does not need a refill to report `ambiguous` for a pour it touches. Without a
+current fill the outline errs towards `ambiguous` where the fill would leave a
+gap, so a member can become `measured` after a refill.
 
 An unmeasured member has `reasons` and `null` lengths, deviation and verdict.
 
