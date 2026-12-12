@@ -3661,7 +3661,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::impedance::CALCULATE_IMPEDANCE,
         title: "Calculate Trace Impedance",
-        summary: "Evaluate stackup impedance inputs with explicit status, provenance and unverified disclaimer, without editing.",
+        summary: "Evaluate stackup impedance inputs without editing. Returns explicit status, provenance and unverified disclaimer.",
         params: &[
             BOARD,
             Param {
