@@ -236,7 +236,7 @@ impl Preview {
             points.fold(min_radius.max(1), |radius, point| radius.max((point.x_nm - origin.x_nm).abs()).max((point.y_nm - origin.y_nm).abs()));
         let scale = rect.width().min(rect.height()) * 0.40 / radius as f32;
         board::canvas(&painter, rect, center, 0.5, 0, pcbcraft_chrome::grid::Style::Lines);
-        let axis = Stroke::new(1., Tokens::get().board_ink.gamma_multiply(0.35));
+        let axis = Stroke::new(1., pcbcraft_chrome::canvas_scheme::active().text.gamma_multiply(0.35));
         painter.hline(rect.x_range(), center.y, axis);
         painter.vline(center.x, rect.y_range(), axis);
         Self { painter: painter.with_clip_rect(rect), origin, center, scale }
@@ -264,29 +264,39 @@ impl Preview {
         }
     }
 
-    /// Draw the physical opening with the same scale as its surrounding copper.
-    fn opening(&self, center: Point, diameter: i64) {
+    /// Draw the physical opening with the same scale as its surrounding copper, in the scheme's
+    /// plated or non-plated hole colour as `plated` says.
+    fn opening(&self, center: Point, diameter: i64, plated: bool) {
         if diameter > 0 {
             self.painter.circle(
                 self.point(center),
                 diameter as f32 * self.scale / 2.,
-                Tokens::get().board_canvas,
-                Stroke::new(1., Tokens::get().board_ink),
+                hole_color(plated),
+                Stroke::new(1., pcbcraft_chrome::canvas_scheme::active().text),
             );
         }
     }
 
-    /// Draw a plated slot using its physical cap centers and finished width.
-    fn slot(&self, slot: pcbcraft_engine::board::slot::ResolvedPlatedSlot) {
+    /// Draw a slot using its physical cap centers and finished width, in the scheme's plated or
+    /// non-plated hole colour as `plated` says.
+    fn slot(&self, slot: pcbcraft_engine::board::slot::ResolvedPlatedSlot, plated: bool) {
         let [a, b] = slot.cap_centres();
         let a = self.point(a);
         let b = self.point(b);
         let width = slot.width_nm() as f32 * self.scale;
-        self.painter.line_segment([a, b], Stroke::new(width, Tokens::get().board_canvas));
+        let color = hole_color(plated);
+        self.painter.line_segment([a, b], Stroke::new(width, color));
         for center in [a, b] {
-            self.painter.circle_filled(center, width / 2., Tokens::get().board_canvas);
+            self.painter.circle_filled(center, width / 2., color);
         }
     }
+}
+
+/// The active canvas scheme's fill for a plated opening (pad drill or plated slot) or a
+/// non-plated one (mounting hole or mechanical slot).
+fn hole_color(plated: bool) -> egui::Color32 {
+    let scheme = pcbcraft_chrome::canvas_scheme::active();
+    if plated { scheme.plated_hole } else { scheme.non_plated_hole }
 }
 
 /// Paint the chosen copper layer and opening as the pad draft changes.
@@ -303,13 +313,13 @@ fn pad_preview(ui: &mut Ui, pad: &RectPad, original: &RectPad, draft: pad_proper
         board::paint_pad_copper(&preview.painter, &preview.pad_drawing(land), tokens.accent);
     }
     if let Some(diameter) = pad.drill_nm {
-        preview.opening(pad.center, diameter);
+        preview.opening(pad.center, diameter, true);
     }
     if let Some(slot) = slot {
-        preview.slot(slot);
+        preview.slot(slot, true);
     }
     if let Some(aperture) = aperture {
-        preview.painter.add(board::pad_outline(&preview.pad_drawing(aperture), Stroke::new(1.5, tokens.board_ink)));
+        preview.painter.add(board::pad_outline(&preview.pad_drawing(aperture), Stroke::new(1.5, pcbcraft_chrome::canvas_scheme::active().text)));
     }
 }
 
@@ -344,7 +354,7 @@ fn footprint_preview(
     let tokens = Tokens::get();
     for graphic in &footprint.graphics {
         let points = graphic.points.iter().map(|&point| preview.point(point)).collect();
-        let stroke = Stroke::new(1., tokens.board_ink);
+        let stroke = Stroke::new(1., pcbcraft_chrome::canvas_scheme::active().text);
         preview.painter.add(if graphic.closed { egui::Shape::closed_line(points, stroke) } else { egui::Shape::line(points, stroke) });
     }
     for pad in &footprint.pads {
@@ -359,16 +369,34 @@ fn footprint_preview(
             board::paint_pad_copper(&preview.painter, &preview.pad_drawing(land), tokens.accent);
         }
         if let Some(diameter) = pad.drill_nm {
-            preview.opening(pad.center, diameter);
+            preview.opening(pad.center, diameter, true);
         }
         if let Some(slot) = pad.plated_slot {
-            preview.slot(slot);
+            preview.slot(slot, true);
         }
     }
     for hole in &footprint.non_plated_holes {
-        preview.opening(hole.center, hole.diameter_nm);
+        preview.opening(hole.center, hole.diameter_nm, false);
     }
     for &slot in &footprint.mechanical_slots {
-        preview.slot(slot);
+        preview.slot(slot, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hole_color;
+    use pcbcraft_chrome::canvas_scheme;
+
+    /// Pad drills and plated slots take the scheme's plated hole colour; mounting holes and
+    /// mechanical slots take its non-plated one, even when a scheme sets them apart.
+    #[test]
+    fn previews_colour_plated_and_non_plated_openings_apart() {
+        let mut scheme = canvas_scheme::classic().clone();
+        scheme.plated_hole = egui::Color32::from_rgb(0x10, 0x20, 0x30);
+        scheme.non_plated_hole = egui::Color32::from_rgb(0x40, 0x50, 0x60);
+        canvas_scheme::apply(Some(&scheme));
+        assert_eq!((hole_color(true), hole_color(false)), (scheme.plated_hole, scheme.non_plated_hole));
+        canvas_scheme::apply(None);
     }
 }

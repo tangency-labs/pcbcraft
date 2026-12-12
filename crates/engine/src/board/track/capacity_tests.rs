@@ -81,6 +81,7 @@ fn crowded(tracks: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>, [Uuid; 2]) {
         .map(|k| Via {
             test_points: Default::default(),
             id: Uuid::from_u128(100_000 + k as u128),
+            stitch_group: None,
             locked: false,
             net_assignment: None,
             protection: None,
@@ -205,6 +206,7 @@ fn board_validation_names_the_track_and_via_limits() {
     let via = |k: usize| Via {
         test_points: Default::default(),
         id: Uuid::from_u128(1 << 64 | k as u128),
+        stitch_group: None,
         locked: false,
         net_assignment: None,
         protection: None,
@@ -471,6 +473,7 @@ fn classified_capacity_board(track_count: usize) -> (Project, Value, Point, [Uui
     board.vias.extend((0..MAX_VIAS - 1).map(|i| Via {
         test_points: Default::default(),
         id: Uuid::from_u128((MAX_TRACKS + i + 1) as u128),
+        stitch_group: None,
         locked: false,
         at: sparse_point(i, -500),
         diameter_nm: DEFAULT_VIA_DIAMETER_NM,
@@ -582,33 +585,11 @@ fn board_document_budget_refuses_pad_mark_on_unrouted_board_atomically() {
     let mut project = s.project().unwrap().clone();
     let path = project.board_document_path().unwrap();
     assert!(project.board.tracks.is_empty() && project.board.vias.is_empty() && project.board.arcs.is_empty());
-    let bytes = encode_documents(Arc::new(project.clone())).unwrap()[&path].len();
     let pad = view(&s).footprints().next().unwrap().id;
     let board = project.board_target().unwrap().board;
-
-    // Fill the document with bounded historical labels, not route geometry. Two accepted
-    // multi-terminal nets share the load so neither exceeds its per-net label limit.
-    let baseline = Arc::make_mut(Arc::make_mut(&mut project.board).baseline.as_mut().unwrap());
-    let nets: Vec<_> = baseline.nets.iter_mut().filter(|net| net.terminals.len() >= 2).take(2).collect();
-    let mut nets: [&mut crate::board::update::NetState; 2] = nets.try_into().unwrap();
-    let suffix = "🟦".repeat(185);
-    let mut remaining = MAX_DOCUMENT_BYTES - bytes - 32;
-    for i in 0.. {
-        let net = &mut nets[i % 2];
-        let name = format!("budget-{i:05}-{suffix}");
-        let framing = if net.names.is_empty() { 2 } else { 3 }; // quotes and optional comma
-        if remaining < name.len() + framing {
-            if remaining >= 4 {
-                let len = remaining - framing - 1;
-                net.names.push(format!("z{}{}", "🟦".repeat(len / 4), "x".repeat(len % 4)));
-            }
-            break;
-        }
-        remaining -= name.len() + framing;
-        net.names.push(name);
-    }
+    fill_board_to_slack(&mut project, 32);
     let saved = encode_documents(Arc::new(project)).unwrap();
-    assert!((32..36).contains(&(MAX_DOCUMENT_BYTES - saved[&path].len())));
+    assert_eq!(MAX_DOCUMENT_BYTES - saved[&path].len(), 32);
     s.open_snapshot(decode_documents(&saved).unwrap());
     check_atomic_refusals(
         &mut s,
@@ -619,6 +600,101 @@ fn board_document_budget_refuses_pad_mark_on_unrouted_board_atomically() {
         )],
     );
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// Leave exactly `slack` bytes available in a valid board with a routed fixture baseline.
+fn fill_board_to_slack(project: &mut Project, slack: usize) {
+    let path = project.board_document_path().unwrap();
+    let bytes = encode_documents(Arc::new(project.clone())).unwrap()[&path].len();
+    // Fill the document with bounded historical labels, not route geometry. Two accepted
+    // multi-terminal nets share the load so neither exceeds its per-net label limit.
+    let baseline = Arc::make_mut(Arc::make_mut(&mut project.board).baseline.as_mut().unwrap());
+    let nets: Vec<_> = baseline.nets.iter_mut().filter(|net| net.terminals.len() >= 2).take(2).collect();
+    let mut nets: [&mut crate::board::update::NetState; 2] = nets.try_into().unwrap();
+    let suffix = "🟦".repeat(185);
+    let mut remaining = MAX_DOCUMENT_BYTES - bytes - slack;
+    for i in 0.. {
+        let net = &mut nets[i % 2];
+        let name = format!("budget-{i:05}-{suffix}");
+        let framing = if net.names.is_empty() { 2 } else { 3 }; // quotes and optional comma
+        if remaining < name.len() + framing {
+            if remaining >= 4 {
+                let len = remaining - framing - 1;
+                net.names.push(format!("z{}{}", "🟦".repeat(len / 4), "x".repeat(len % 4)));
+            } else {
+                net.names.last_mut().unwrap().push_str(&"x".repeat(remaining));
+            }
+            break;
+        }
+        remaining -= name.len() + framing;
+        net.names.push(name);
+    }
+}
+
+/// Six coordinates grow by 36 decimal bytes: preview and apply both admit equality and reject one over.
+#[test]
+fn transformed_arc_preview_and_apply_share_the_last_native_board_byte() {
+    use super::super::arc::{SET_ARCS, TRANSFORM_ARCS};
+    let mut s = routed_fixture();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let front = copper_layers(&s)[0];
+    let id = Uuid::from_u128(0xa11c);
+    s.apply(
+        SET_ARCS,
+        &json!({"board":board,"expected_revision":s.revision(),"arcs":[{"id":id,"layer":front,"width_nm":250000,
+        "center":at(0,0),"start":at(MM,0),"end":at(0,MM),"direction":"clockwise"}]}),
+    )
+    .unwrap();
+    let base = s.project().unwrap().clone();
+    assert!(base.board.tracks.is_empty() && base.board.vias.is_empty());
+    let path = base.board_document_path().unwrap();
+    for slack in [35, 36] {
+        let mut project = base.clone();
+        fill_board_to_slack(&mut project, slack);
+        let docs = encode_documents(Arc::new(project)).unwrap();
+        assert_eq!(docs[&path].len(), MAX_DOCUMENT_BYTES - slack);
+        s.open_snapshot(decode_documents(&docs).unwrap());
+        let snapshot = s.snapshot().unwrap();
+        let revision = s.revision();
+        let history = (s.undo.len(), s.redo.len());
+        let mut preview = Value::Null;
+        let mut dry_error = None;
+        for dry_run in [true, false] {
+            let result = s.execute(
+                TRANSFORM_ARCS,
+                &json!({"board":board,"arcs":[id],"expected_revision":revision,
+                "dx_nm":100*MM,"dy_nm":100*MM,"dry_run":dry_run}),
+            );
+            if slack == 35 {
+                let reason = match result {
+                    Err(crate::CommandError::InvalidParams(reason)) if reason.contains("limit") => reason,
+                    other => panic!("expected native byte limit refusal, got {other:?}"),
+                };
+                if dry_run {
+                    dry_error = Some(reason);
+                } else {
+                    assert_eq!(Some(reason), dry_error);
+                }
+                assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), docs);
+            } else {
+                let diff = result.unwrap()["arc_tracks"].clone();
+                assert_eq!(diff["changed"], true);
+                assert_eq!(diff["dry_run"], dry_run);
+                if !dry_run {
+                    assert_eq!(diff["before"], preview["before"]);
+                    assert_eq!(diff["after"], preview["after"]);
+                    assert_eq!(s.revision(), revision + 1);
+                    assert_eq!((s.undo.len(), s.redo.len()), (history.0 + 1, 0));
+                    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap()[&path].len(), MAX_DOCUMENT_BYTES);
+                    continue;
+                }
+                preview = diff;
+            }
+            assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+            assert_eq!(s.revision(), revision);
+            assert_eq!((s.undo.len(), s.redo.len()), history);
+        }
+    }
 }
 
 /// A valid, reopened board with only a few bytes left must reject the same teardrop draft

@@ -39,6 +39,7 @@ fn source(board: bool) -> (Session, sources::Documents, Draft) {
     part.packages.insert(
         "test".into(),
         Package {
+            model: None,
             name: "Synthetic regulator package".into(),
             footprint: Reference { library: LIBRARY.into(), id: "regulator-package".into(), revision: 1 },
             mapping: BTreeMap::from([("1".into(), vec!["2".into()]), ("2".into(), vec!["1".into()])]),
@@ -600,8 +601,10 @@ fn supply_range_limit_matches_draft_writer_reader_and_schema() {
     part.id = "max-supply-device".into();
     part.name = "Max supply device".into();
     let mapping = (1..=MAX_TERMINAL_RATINGS).map(|index| (index.to_string(), vec![index.to_string()])).collect();
-    part.packages
-        .insert("test".into(), Package { name: "Max supply package".into(), footprint: footprint_ref, mapping, unconnected_pads: Vec::new() });
+    part.packages.insert(
+        "test".into(),
+        Package { model: None, name: "Max supply package".into(), footprint: footprint_ref, mapping, unconnected_pads: Vec::new() },
+    );
     let mut editor = DraftSession::new(unrated.clone(), false).unwrap();
     let mut rated = unrated.clone();
     for index in 1..=MAX_TERMINAL_RATINGS {
