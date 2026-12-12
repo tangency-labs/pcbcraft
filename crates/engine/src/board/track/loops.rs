@@ -13,7 +13,8 @@
 //! precedence: a wider path that also holds protected copper is reported in `kept_locked`
 //! only. A segment that is only split keeps its board-local assignment on the surviving
 //! tails, so splitting it never counts as losing the island's net. Removals that would
-//! disconnect any surviving item, or delete an island's only board-local assignment whole,
+//! disconnect any surviving item, create a new contact between a split tail and copper
+//! outside the original island, or delete an island's only board-local assignment whole,
 //! are cancelled for the island.
 use super::*;
 use crate::board::{
@@ -51,6 +52,10 @@ const MAX_CONTACT_PAIRS: usize = 262_144;
 /// Maximum interior contact split entries (and added-via bridge links) accumulated on one
 /// affected island before refusing loop cleanup. Bounds graph expansion in memory and time.
 const MAX_INTERIOR_CONTACTS: usize = 65_536;
+
+/// Materialized split-tail count at or above which external-copper contact checks build a
+/// resumable spatial index over the split tails instead of testing every tail directly.
+const TAIL_INDEX_THRESHOLD: usize = 16;
 
 /// Result of loop removal for one `pcb.add_tracks` edit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -189,7 +194,7 @@ async fn remove_redundant_loops_async(
         added_vias: collect_set_async(&added_vias).await,
         ..LoopRemovalReport::default()
     };
-    if added_tracks.is_empty() {
+    if added_tracks.is_empty() || !candidate.board.arcs.is_empty() {
         return Ok((candidate, report));
     }
     let new_width_nm = new_width_nm.unwrap_or(0);
@@ -207,8 +212,9 @@ async fn remove_redundant_loops_async(
     let mut kept_vias = BTreeSet::new();
     let mut member_steps = 0usize;
     let mut pours = PourScan::new(candidate.board.zones.len());
+    let mut accepted_split_tails: Vec<AcceptedSplitTail> = Vec::new();
 
-    for island in &members {
+    for (island_idx, island) in members.iter().enumerate() {
         member_steps = member_steps.saturating_add(1);
         if member_steps.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
@@ -282,10 +288,29 @@ async fn remove_redundant_loops_async(
             displaced_tracks: &displaced_tracks,
             displaced_vias: &displaced_vias,
             pour_items: &pour_items,
+            prior_split_tails: &accepted_split_tails,
             new_width_nm,
             remove_vias,
         };
         let outcome = ctx.solve_async().await?;
+        if island_idx + 1 < members.len() && !outcome.planned_splits.is_empty() {
+            for split in &outcome.planned_splits {
+                member_steps = member_steps.saturating_add(1);
+                if member_steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                let radius = split.original.width_nm as f64 / 2.;
+                for &(start, end) in &split.tail_spans {
+                    member_steps = member_steps.saturating_add(1);
+                    if member_steps.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
+                    let contour = PadContour::capsule(start, end, radius);
+                    let bounds = contour.bounds();
+                    accepted_split_tails.push(AcceptedSplitTail { layer: split.original.layer, bounds, contour });
+                }
+            }
+        }
         extend_set_async(&mut removed_tracks, outcome.removed_tracks).await;
         extend_set_async(&mut removed_vias, outcome.removed_vias).await;
         extend_vec_async(&mut planned_splits, outcome.planned_splits).await;
@@ -424,6 +449,20 @@ async fn remove_redundant_loops_async(
     report.kept_locked = into_vec_async(kept_locked, kept_locked_len).await;
     report.kept_vias = into_vec_async(kept_vias, kept_vias_len).await;
     Ok((Arc::new(project), report))
+}
+
+/// One materialized surviving tail of a split track with its precomputed bounding box.
+struct SurvivingTail {
+    node: usize,
+    bounds: [f64; 4],
+    contour: PadContour,
+}
+
+/// One materialized split tail already accepted on an earlier island in the same edit.
+struct AcceptedSplitTail {
+    layer: Uuid,
+    bounds: [f64; 4],
+    contour: PadContour,
 }
 
 /// One straight track with a strict subset of its sub-edges removed, ready to materialize kept tails.
@@ -878,6 +917,8 @@ struct IslandContext<'a> {
     /// Old island tracks and vias that touch an authored copper pour which may carry this
     /// island's net; see [`PourScan::old_items_in_pours_async`].
     pour_items: &'a BTreeSet<Uuid>,
+    /// Materialized split tails already accepted on earlier islands in this edit.
+    prior_split_tails: &'a [AcceptedSplitTail],
     new_width_nm: i64,
     remove_vias: bool,
 }
@@ -1368,13 +1409,14 @@ impl IslandContext<'_> {
             return Ok(IslandOutcome { kept_locked, kept_narrower, kept_vias, ..IslandOutcome::default() });
         }
 
-        // Verify exact surviving-copper connectivity before publishing removals: if deleting the
-        // planned old chains or split spans would split any surviving item from the copper it
-        // touched (a pad group when a new route only touched an old track tip, two pads bridged
-        // only by a deleted end cap, or an old spur whose only contact was a deleted end cap or a
-        // removed middle span), keep the old copper on this island.
+        // Verify exact surviving-copper connectivity and split-tail isolation before publishing
+        // removals: if deleting the planned old chains or split spans would split any surviving
+        // item from the copper it touched (a pad group when a new route only touched an old track
+        // tip, two pads bridged only by a deleted end cap, or an old spur whose only contact was
+        // a deleted end cap or a removed middle span), or if a rounded split tail would create a
+        // new contact with copper outside this island, keep the old copper on this island.
         if !outcome.removed_tracks.is_empty() || !outcome.removed_vias.is_empty() || !outcome.planned_splits.is_empty() {
-            let preserves_connectivity = verify_surviving_connectivity_async(
+            let mut safe = verify_surviving_connectivity_async(
                 n_pads,
                 n_vias,
                 n_items,
@@ -1393,7 +1435,20 @@ impl IslandContext<'_> {
                 &outcome,
             )
             .await;
-            if !preserves_connectivity {
+            if safe && !outcome.planned_splits.is_empty() {
+                safe = verify_split_tails_clear_external_copper_async(
+                    lands,
+                    tracks,
+                    vias,
+                    island_lands,
+                    island_tracks,
+                    island_vias,
+                    &outcome.planned_splits,
+                    self.prior_split_tails,
+                )
+                .await;
+            }
+            if !safe {
                 // Cancel only the removals. Restoring every old chain gives back the pre-removal
                 // graph, so the retention reasons that apply are those of the first pass.
                 let initial_kept_locked = std::mem::take(&mut outcome.initial_kept_locked);
@@ -3616,6 +3671,20 @@ fn record_added_via_contact(
     Ok(())
 }
 
+/// Whether two axis-aligned bounding boxes `[min_x, min_y, max_x, max_y]` touch or overlap.
+fn boxes_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+}
+
+/// Whether two copper layer sets (`None` = through via spanning every copper layer) share a layer.
+fn layers_overlap(li: &Option<Vec<Uuid>>, lj: &Option<Vec<Uuid>>) -> bool {
+    match (li, lj) {
+        (Some(a), Some(b)) => a.iter().any(|l| b.contains(l)),
+        (None, Some(b)) | (Some(b), None) => !b.is_empty(),
+        (None, None) => true,
+    }
+}
+
 /// Test whether items `j < i` share a copper layer and touch geometrically.
 #[allow(clippy::too_many_arguments)]
 fn test_contact_pair(
@@ -3631,13 +3700,7 @@ fn test_contact_pair(
     let (Some(&bj), Some(cj), Some(lj)) = (bounds.get(j), contours.get(j), layers.get(j)) else {
         return false;
     };
-    let share_layer = match (li, lj) {
-        (Some(a), Some(b)) => a.iter().any(|l| b.contains(l)),
-        (None, Some(b)) => !b.is_empty(),
-        (Some(a), None) => !a.is_empty(),
-        (None, None) => true,
-    };
-    share_layer && bi[0] <= bj[2] && bj[0] <= bi[2] && bi[1] <= bj[3] && bj[1] <= bi[3] && ci.touches(cj)
+    layers_overlap(li, lj) && boxes_overlap(bi, bj) && ci.touches(cj)
 }
 
 /// Connect surviving union-find nodes of items `i` and `j`. Non-split items occupy their own
@@ -3655,7 +3718,7 @@ async fn connect_surviving_pair_async(
     bounds: &[[f64; 4]],
     layers: &[Option<Vec<Uuid>>],
     pad_ties: &[Option<(usize, usize)>],
-    split_tails: &BTreeMap<usize, Vec<(usize, PadContour)>>,
+    split_tails: &BTreeMap<usize, Vec<SurvivingTail>>,
     surviving_uf: &mut UnionFind,
     tested: &mut usize,
 ) {
@@ -3672,24 +3735,24 @@ async fn connect_surviving_pair_async(
     if is_direct_pad_tie_pair(j, i, n_pads, pad_ties) {
         return;
     }
-    let Some(cj) = contours.get(j) else {
+    let (Some(&bj), Some(cj), Some(lj)) = (bounds.get(j), contours.get(j), layers.get(j)) else {
         return;
     };
     let first_root = match tails_i {
         Some(ts) => match ts.first() {
-            Some(&(node, _)) => surviving_uf.find(node),
+            Some(tail) => surviving_uf.find(tail.node),
             None => return,
         },
         None => surviving_uf.find(i),
     };
     let mut all_connected = true;
     if let Some(ts) = tails_i {
-        for &(node, _) in ts {
+        for tail in ts {
             *tested = tested.saturating_add(1);
             if tested.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
-            if surviving_uf.find(node) != first_root {
+            if surviving_uf.find(tail.node) != first_root {
                 all_connected = false;
                 break;
             }
@@ -3698,12 +3761,12 @@ async fn connect_surviving_pair_async(
     if all_connected {
         match tails_j {
             Some(ts) => {
-                for &(node, _) in ts {
+                for tail in ts {
                     *tested = tested.saturating_add(1);
                     if tested.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
                     }
-                    if surviving_uf.find(node) != first_root {
+                    if surviving_uf.find(tail.node) != first_root {
                         all_connected = false;
                         break;
                     }
@@ -3716,47 +3779,360 @@ async fn connect_surviving_pair_async(
             }
         }
     }
-    if all_connected || !test_contact_pair(i, j, bi, ci, li, contours, bounds, layers) {
+    // Rounded split tails stay inside the original track's bounding box (their endpoints lie
+    // between the original endpoints on each axis), even though rounding can step off the
+    // original centerline; gate only on shared layer and original bounds, then test the actual
+    // materialized tail contours.
+    if all_connected || !layers_overlap(li, lj) || !boxes_overlap(bi, bj) {
         return;
     }
     match (tails_i, tails_j) {
         (Some(ti), Some(tj)) => {
-            for (na, a) in ti {
-                for (nb, b) in tj {
+            for a in ti {
+                for b in tj {
                     *tested = tested.saturating_add(1);
                     if tested.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
                     }
-                    if surviving_uf.find(*na) != surviving_uf.find(*nb) && a.touches(b) {
-                        surviving_uf.union(*na, *nb);
+                    if surviving_uf.find(a.node) != surviving_uf.find(b.node) && boxes_overlap(a.bounds, b.bounds) && a.contour.touches(&b.contour) {
+                        surviving_uf.union(a.node, b.node);
                     }
                 }
             }
         }
         (Some(ti), None) => {
-            for (na, a) in ti {
+            for a in ti {
                 *tested = tested.saturating_add(1);
                 if tested.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
-                if surviving_uf.find(*na) != surviving_uf.find(j) && a.touches(cj) {
-                    surviving_uf.union(*na, j);
+                if surviving_uf.find(a.node) != surviving_uf.find(j) && boxes_overlap(a.bounds, bj) && a.contour.touches(cj) {
+                    surviving_uf.union(a.node, j);
                 }
             }
         }
         (None, Some(tj)) => {
-            for (nb, b) in tj {
+            for b in tj {
                 *tested = tested.saturating_add(1);
                 if tested.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
-                if surviving_uf.find(i) != surviving_uf.find(*nb) && ci.touches(b) {
-                    surviving_uf.union(i, *nb);
+                if surviving_uf.find(i) != surviving_uf.find(b.node) && boxes_overlap(bi, b.bounds) && ci.touches(&b.contour) {
+                    surviving_uf.union(i, b.node);
                 }
             }
         }
         (None, None) => {}
     }
+}
+
+/// Lazily resolved contour for an external board copper item tested against split tails.
+enum ExternalContour<'a> {
+    Ready(&'a PadContour),
+    Track { start: Point, end: Point, radius: f64 },
+    Via { at: Point, radius: f64 },
+}
+
+impl<'a> ExternalContour<'a> {
+    fn get<'b>(&'a self, cached: &'b mut Option<PadContour>) -> &'b PadContour
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Ready(contour) => contour,
+            Self::Track { start, end, radius } => cached.get_or_insert_with(|| PadContour::capsule(*start, *end, *radius)),
+            Self::Via { at, radius } => cached.get_or_insert_with(|| round_end(*at, *radius)),
+        }
+    }
+}
+
+/// Test whether one copper item outside the current island touches any materialized split tail
+/// (or hits the narrow-phase pair cap, failing closed). Yields every [`WORK_CHUNK`] operations.
+#[allow(clippy::too_many_arguments)]
+async fn external_touches_any_tail_async(
+    ext_layers: Option<&[Uuid]>,
+    ext_bounds: [f64; 4],
+    ext_contour: ExternalContour<'_>,
+    tail_contours: &[PadContour],
+    tail_bounds: &[[f64; 4]],
+    tail_layer_ids: &[Uuid],
+    tail_index: Option<&PairIndex>,
+    search: &mut Search,
+    narrow_checks: &mut usize,
+    steps: &mut usize,
+) -> bool {
+    let mut cached: Option<PadContour> = None;
+    if let Some(idx) = tail_index {
+        let contour = ext_contour.get(&mut cached);
+        let target = PairBounds::from_contour(contour);
+        idx.begin(search, 0.);
+        loop {
+            match idx.next_for(target, search) {
+                Hit::Pending => {
+                    *steps = steps.saturating_add(1);
+                    if steps.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
+                }
+                Hit::Candidate(ti) => {
+                    *steps = steps.saturating_add(1);
+                    if steps.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
+                    let (Some(&tb), Some(&tl), Some(tc)) = (tail_bounds.get(ti), tail_layer_ids.get(ti), tail_contours.get(ti)) else {
+                        continue;
+                    };
+                    if ext_layers.is_some_and(|ls| !ls.contains(&tl)) || !boxes_overlap(ext_bounds, tb) {
+                        continue;
+                    }
+                    *narrow_checks = narrow_checks.saturating_add(1);
+                    if *narrow_checks > MAX_CONTACT_PAIRS || tc.touches(contour) {
+                        return true;
+                    }
+                }
+                Hit::Done => break,
+            }
+        }
+        return false;
+    }
+    for (ti, (&tb, &tl)) in tail_bounds.iter().zip(tail_layer_ids).enumerate() {
+        *steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if ext_layers.is_some_and(|ls| !ls.contains(&tl)) || !boxes_overlap(ext_bounds, tb) {
+            continue;
+        }
+        *narrow_checks = narrow_checks.saturating_add(1);
+        if *narrow_checks > MAX_CONTACT_PAIRS {
+            return true;
+        }
+        let contour = ext_contour.get(&mut cached);
+        if tail_contours.get(ti).is_some_and(|tc| tc.touches(contour)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Verify that no materialized split tail creates a new geometric contact with copper outside
+/// the current island (external pads, tracks, vias, or split tails already accepted on earlier
+/// islands). Returns `false` if any new contact is detected or the narrow-phase cap is reached.
+#[allow(clippy::too_many_arguments)]
+async fn verify_split_tails_clear_external_copper_async(
+    lands: &[Land],
+    tracks: &[Track],
+    vias: &[Via],
+    island_lands: &[usize],
+    island_tracks: &[usize],
+    island_vias: &[usize],
+    planned_splits: &[PlannedSplit],
+    prior_split_tails: &[AcceptedSplitTail],
+) -> bool {
+    let mut tail_layers: BTreeSet<Uuid> = BTreeSet::new();
+    let mut tail_contours: Vec<PadContour> = Vec::new();
+    let mut tail_bounds: Vec<[f64; 4]> = Vec::new();
+    let mut tail_layer_ids: Vec<Uuid> = Vec::new();
+    let mut union_bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut steps = 0usize;
+
+    for split in planned_splits {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        let radius = split.original.width_nm as f64 / 2.;
+        for &(start, end) in &split.tail_spans {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let contour = PadContour::capsule(start, end, radius);
+            let b = contour.bounds();
+            union_bounds = [union_bounds[0].min(b[0]), union_bounds[1].min(b[1]), union_bounds[2].max(b[2]), union_bounds[3].max(b[3])];
+            tail_layers.insert(split.original.layer);
+            tail_layer_ids.push(split.original.layer);
+            tail_bounds.push(b);
+            tail_contours.push(contour);
+        }
+    }
+    if tail_contours.is_empty() {
+        return true;
+    }
+
+    let mut in_island_land = vec![false; lands.len()];
+    let mut in_island_count = 0usize;
+    for &li in island_lands {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if let Some(slot) = in_island_land.get_mut(li)
+            && !*slot
+        {
+            *slot = true;
+            in_island_count += 1;
+        }
+    }
+    let mut in_island_track = vec![false; tracks.len()];
+    for &ti in island_tracks {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if let Some(slot) = in_island_track.get_mut(ti)
+            && !*slot
+        {
+            *slot = true;
+            in_island_count += 1;
+        }
+    }
+    let mut in_island_via = vec![false; vias.len()];
+    for &vi in island_vias {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if let Some(slot) = in_island_via.get_mut(vi)
+            && !*slot
+        {
+            *slot = true;
+            in_island_count += 1;
+        }
+    }
+    if in_island_count == lands.len() + tracks.len() + vias.len() && prior_split_tails.is_empty() {
+        return true;
+    }
+
+    let tail_index = if tail_contours.len() >= TAIL_INDEX_THRESHOLD { Some(PairIndex::new_async(&tail_contours, WORK_CHUNK).await) } else { None };
+    let mut search = Search::default();
+    let mut narrow_checks = 0usize;
+
+    for (li, land) in lands.iter().enumerate() {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if in_island_land.get(li).copied().unwrap_or(false) || !land.layers.iter().any(|layer| tail_layers.contains(layer)) {
+            continue;
+        }
+        let contour = land.contour();
+        let eb = contour.bounds();
+        if !boxes_overlap(eb, union_bounds) {
+            continue;
+        }
+        if external_touches_any_tail_async(
+            Some(&land.layers),
+            eb,
+            ExternalContour::Ready(&contour),
+            &tail_contours,
+            &tail_bounds,
+            &tail_layer_ids,
+            tail_index.as_ref(),
+            &mut search,
+            &mut narrow_checks,
+            &mut steps,
+        )
+        .await
+        {
+            return false;
+        }
+    }
+
+    for (ti, track) in tracks.iter().enumerate() {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if in_island_track.get(ti).copied().unwrap_or(false) || !tail_layers.contains(&track.layer) {
+            continue;
+        }
+        let radius = track.width_nm as f64 / 2.;
+        let eb = [
+            track.start.x_nm.min(track.end.x_nm) as f64 - radius,
+            track.start.y_nm.min(track.end.y_nm) as f64 - radius,
+            track.start.x_nm.max(track.end.x_nm) as f64 + radius,
+            track.start.y_nm.max(track.end.y_nm) as f64 + radius,
+        ];
+        if !boxes_overlap(eb, union_bounds) {
+            continue;
+        }
+        if external_touches_any_tail_async(
+            Some(std::slice::from_ref(&track.layer)),
+            eb,
+            ExternalContour::Track { start: track.start, end: track.end, radius },
+            &tail_contours,
+            &tail_bounds,
+            &tail_layer_ids,
+            tail_index.as_ref(),
+            &mut search,
+            &mut narrow_checks,
+            &mut steps,
+        )
+        .await
+        {
+            return false;
+        }
+    }
+
+    for (vi, via) in vias.iter().enumerate() {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if in_island_via.get(vi).copied().unwrap_or(false) {
+            continue;
+        }
+        let radius = via.diameter_nm as f64 / 2.;
+        let eb = [via.at.x_nm as f64 - radius, via.at.y_nm as f64 - radius, via.at.x_nm as f64 + radius, via.at.y_nm as f64 + radius];
+        if !boxes_overlap(eb, union_bounds) {
+            continue;
+        }
+        if external_touches_any_tail_async(
+            None,
+            eb,
+            ExternalContour::Via { at: via.at, radius },
+            &tail_contours,
+            &tail_bounds,
+            &tail_layer_ids,
+            tail_index.as_ref(),
+            &mut search,
+            &mut narrow_checks,
+            &mut steps,
+        )
+        .await
+        {
+            return false;
+        }
+    }
+
+    for prev in prior_split_tails {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if !tail_layers.contains(&prev.layer) || !boxes_overlap(prev.bounds, union_bounds) {
+            continue;
+        }
+        if external_touches_any_tail_async(
+            Some(std::slice::from_ref(&prev.layer)),
+            prev.bounds,
+            ExternalContour::Ready(&prev.contour),
+            &tail_contours,
+            &tail_bounds,
+            &tail_layer_ids,
+            tail_index.as_ref(),
+            &mut search,
+            &mut narrow_checks,
+            &mut steps,
+        )
+        .await
+        {
+            return false;
+        }
+    }
+
+    true
 }
 
 /// Verify that every surviving item (pad, via or track, old or added — and each surviving tail
@@ -3806,10 +4182,12 @@ async fn verify_surviving_connectivity_async(
 
     // A split old track survives only as its kept tail capsules; each tail gets its own
     // union-find node (tail 0 reuses the original item index; tails 1.. get fresh indices)
-    // so an isolated tail cannot pass via another tail's contact. Tails lie inside the
-    // original capsule, so the original bounds and spatial index still return every candidate
-    // a tail can touch.
-    let mut split_tails: BTreeMap<usize, Vec<(usize, PadContour)>> = BTreeMap::new();
+    // so an isolated tail cannot pass via another tail's contact. Rounding can move a cut
+    // point up to half a nanometer on each axis off the original centerline, so a tail can
+    // extend slightly outside the original capsule laterally; its endpoints remain within
+    // the original segment's axis and diagonal coordinate ranges, so the original bounds
+    // and spatial index still return every within-island candidate a tail can touch.
+    let mut split_tails: BTreeMap<usize, Vec<SurvivingTail>> = BTreeMap::new();
     let mut extra_tail_owners: Vec<(usize, usize)> = Vec::new();
     let mut total_nodes = n_items;
     let mut split_steps = 0usize;
@@ -3837,7 +4215,9 @@ async fn verify_surviving_connectivity_async(
                 extra_tail_owners.push((id, item));
                 id
             };
-            tails.push((node, PadContour::capsule(start, end, radius)));
+            let contour = PadContour::capsule(start, end, radius);
+            let bounds = contour.bounds();
+            tails.push(SurvivingTail { node, bounds, contour });
         }
         split_tails.insert(item, tails);
     }
@@ -3868,11 +4248,12 @@ async fn verify_surviving_connectivity_async(
             if split_steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
-            if let [(na, a), (nb, b)] = pair
-                && surviving_uf.find(*na) != surviving_uf.find(*nb)
-                && a.touches(b)
+            if let [a, b] = pair
+                && surviving_uf.find(a.node) != surviving_uf.find(b.node)
+                && boxes_overlap(a.bounds, b.bounds)
+                && a.contour.touches(&b.contour)
             {
-                surviving_uf.union(*na, *nb);
+                surviving_uf.union(a.node, b.node);
             }
         }
     }
