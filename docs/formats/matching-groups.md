@@ -252,7 +252,9 @@ A board that also has [via stitch groups](../pcb/stitch-groups.md) saves as
 `pcbcraft-board/86`. Boards without groups keep their earlier format and bytes. Removing the last
 group restores the format required by the board’s other records. Older builds
 identify a board saved with groups as a newer board format. Path members use
-the same array and formats. The reader applies the same rules as the commands,
+the same array, and a board with one saves as
+[`pcbcraft-board/89`](native-project-storage.md#matching-group-path-members), so builds
+that only read earlier formats report a newer board file. The reader applies the same rules as the commands,
 apart from those that check what an edit adds (`inactive_net`, `unknown_pad`,
 `pad_without_net` and `no_series_chain`), and also requires canonical member
 and group order. See

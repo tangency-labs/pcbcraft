@@ -393,6 +393,52 @@ fn path_members_are_measured_through_series_parts() {
     assert_eq!(evaluated["status"], "fail", "{evaluated:#}");
 }
 
+/// A board with a path member saves as format 89, which older builds report as newer. It keeps a
+/// solder mask rule beside it, refuses other headers, and requires the member; without path members
+/// the board returns to its earlier format and bytes.
+#[test]
+fn path_members_save_under_their_own_board_format() {
+    use crate::{
+        board::matching_groups::REMOVE,
+        persistence::{Documents, decode_documents, encode_documents},
+    };
+    let bytes = |session: &Session| encode_documents(session.snapshot().unwrap()).unwrap();
+    let board = |documents: &Documents| documents.iter().find(|(path, _)| path.ends_with("/board.json")).map(|(path, _)| path.clone()).unwrap();
+    let relabel = |documents: &Documents, format: &str| {
+        let path = board(documents);
+        let text = String::from_utf8(documents[&path].clone()).unwrap();
+        let start = text.find("pcbcraft-board/").unwrap();
+        let end = start + text[start..].find('"').unwrap();
+        let mut changed = documents.clone();
+        changed.insert(path, format!("{}{format}{}", &text[..start], &text[end..]).into_bytes());
+        decode_documents(&changed).unwrap_err()
+    };
+    let (mut session, ends, _) = two_paths(0);
+    let plain = bytes(&session);
+    let params = json!({"expected_revision":session.revision(),"name":"TX","members":[path(&ends[0]),path(&ends[1])],
+        "reference":null,"tolerance":{"kind":"absolute","length_nm":1_000_000}});
+    let created = session.execute(CREATE, &params).unwrap();
+    let grouped = bytes(&session);
+    let header = "\"format\": \"pcbcraft-board/89\"";
+    assert!(String::from_utf8_lossy(&grouped[&board(&grouped)]).contains(header));
+    assert!(relabel(&grouped, "pcbcraft-board/88").contains("path members require board format pcbcraft-board/89"));
+    assert!(relabel(&plain, "pcbcraft-board/89").contains("that format requires one"));
+
+    let values = json!(crate::board::rules::Values::default());
+    let rules = json!({"rules":values,"solder_mask":{"min_mask_sliver_nm":100_000},"expected_revision":session.revision()});
+    session.apply(crate::SET_RULES, &rules).unwrap();
+    let ruled = bytes(&session);
+    assert!(String::from_utf8_lossy(&ruled[&board(&ruled)]).contains(header));
+    let reopened = decode_documents(&ruled).unwrap();
+    assert!(reopened.board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule));
+    assert_eq!(encode_documents(reopened).unwrap(), ruled);
+
+    session.apply(crate::SET_RULES, &json!({"rules":null,"expected_revision":session.revision()})).unwrap();
+    assert_eq!(bytes(&session), grouped);
+    session.execute(REMOVE, &json!({"group":created["matching_group"]["id"],"expected_revision":session.revision()})).unwrap();
+    assert_eq!(bytes(&session), plain);
+}
+
 /// A path member is checked when an edit adds it: the pads must differ, be placed and be on
 /// nets, and one chain of two-pad series parts must join them. Malformed pad addresses are
 /// shape errors. Every refusal leaves the revision unchanged.

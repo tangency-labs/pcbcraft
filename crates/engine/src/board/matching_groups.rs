@@ -120,6 +120,11 @@ impl From<PadRef> for PadText {
     }
 }
 
+/// Whether any group lists a signal path, which needs its own native board format.
+pub(crate) fn has_path_members(groups: &[MatchingGroup]) -> bool {
+    groups.iter().flat_map(|group| &group.members).any(|member| matches!(member, Member::Path { .. }))
+}
+
 /// How far member lengths may differ.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

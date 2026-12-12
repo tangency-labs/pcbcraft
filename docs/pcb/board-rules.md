@@ -161,7 +161,8 @@ it is set. A board that sets it saves as
 [`pcbcraft-board/88`](../formats/native-project-storage.md#solder-mask-rules), so builds
 that only read earlier formats report a newer board file. An empty, null or out-of-range
 `solder_mask` is refused on load. A board that leaves it unset keeps its format and exact
-bytes, and clearing it restores them.
+bytes, and clearing it restores them. A board that also has a
+[matching-group path member](../formats/matching-groups.md) saves as format 89.
 
 An unchanged canonical board without authored rules round-trips byte-for-byte
 through the codec. Clearing authored rules rewrites the board document and can
