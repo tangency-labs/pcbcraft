@@ -121,3 +121,89 @@ fn star_branches_are_independent() {
     assert_eq!(flow.edge_currents_a, vec![1.0, 2.0, 3.0]);
     assert_eq!(flow.load_drops_v, vec![1.0, 2.0, 3.0]);
 }
+
+fn net_edge(from: usize, to: usize, resistance_ohm: f64, is_via: bool) -> NetworkEdge {
+    NetworkEdge { from, to, resistance_ohm, is_via }
+}
+
+/// Via barrel IPC-2221 ampacity bounds follow the 20–35 µm plating range and
+/// refuse drills that cannot carry the plating ceiling or nonpositive rises.
+#[test]
+fn via_barrel_capacity_bounds_match_ipc2221() {
+    let BarrelCapacity::Range { pessimistic_a, optimistic_a } = via_barrel_capacity_bounds_a(300_000, 10.0) else {
+        panic!("0.3 mm drill must have valid barrel capacity bounds");
+    };
+    assert!(close(pessimistic_a, 1.452), "pessimistic was {pessimistic_a}");
+    assert!(close(optimistic_a, 2.094), "optimistic was {optimistic_a}");
+    assert!(pessimistic_a < optimistic_a);
+    assert_eq!(via_barrel_capacity_bounds_a(70_000, 10.0), BarrelCapacity::Unsupported);
+    assert_eq!(via_barrel_capacity_bounds_a(300_000, 0.0), BarrelCapacity::Unsupported);
+}
+
+/// Four equal parallel vias split 10 A evenly into 2.5 A each and quarter the drop.
+#[test]
+fn solve_network_splits_equal_parallel_vias() {
+    let edges = [net_edge(0, 1, 0.004, true), net_edge(0, 1, 0.004, true), net_edge(0, 1, 0.004, true), net_edge(0, 1, 0.004, true)];
+    let flow = solve_network(2, &edges, 0, &[load(1, 10.0)]).unwrap();
+    assert!((flow.load_drops_v[0] - 0.01).abs() < 1e-12);
+    for current in flow.edge_currents_a {
+        assert!((current - 2.5).abs() < 1e-12, "via carried {current}");
+    }
+}
+
+/// Unequal parallel vias divide current inversely with resistance.
+#[test]
+fn solve_network_splits_unequal_parallel_vias() {
+    let edges = [net_edge(0, 1, 1.0, true), net_edge(0, 1, 3.0, true)];
+    let flow = solve_network(2, &edges, 0, &[load(1, 4.0)]).unwrap();
+    assert!((flow.edge_currents_a[0] - 3.0).abs() < 1e-12);
+    assert!((flow.edge_currents_a[1] - 1.0).abs() < 1e-12);
+    assert!((flow.load_drops_v[0] - 3.0).abs() < 1e-12);
+}
+
+/// Parallel vias stitched along finite-resistance top and bottom track buses obey KCL.
+#[test]
+fn solve_network_solves_track_stitched_via_ladder() {
+    // Top bus: 0-1-2-3, Bottom bus: 4-5-6-7, 4 vias: (0,4), (1,5), (2,6), (3,7).
+    let edges = [
+        net_edge(0, 1, 0.0002, false),
+        net_edge(1, 2, 0.0002, false),
+        net_edge(2, 3, 0.0002, false),
+        net_edge(4, 5, 0.0002, false),
+        net_edge(5, 6, 0.0002, false),
+        net_edge(6, 7, 0.0002, false),
+        net_edge(0, 4, 0.004, true),
+        net_edge(1, 5, 0.004, true),
+        net_edge(2, 6, 0.004, true),
+        net_edge(3, 7, 0.004, true),
+    ];
+    let flow = solve_network(8, &edges, 0, &[load(7, 10.0)]).unwrap();
+    let via_sum: f64 = flow.edge_currents_a[6..10].iter().sum();
+    assert!((via_sum - 10.0).abs() < 1e-10, "via sum was {via_sum}");
+    assert!(flow.load_drops_v[0] > 0.0);
+}
+
+/// Same-layer non-via cycles remain refused even when the network solver is used.
+#[test]
+fn solve_network_refuses_non_via_cycles() {
+    let parallel_tracks = [net_edge(0, 1, 1.0, false), net_edge(0, 1, 2.0, false)];
+    assert_eq!(solve_network(2, &parallel_tracks, 0, &[load(1, 1.0)]).unwrap_err(), FlowError::ParallelPaths);
+
+    let track_ring = [net_edge(0, 1, 1.0, false), net_edge(1, 2, 1.0, false), net_edge(2, 0, 1.0, false), net_edge(2, 3, 0.5, true)];
+    assert_eq!(solve_network(4, &track_ring, 0, &[load(3, 1.0)]).unwrap_err(), FlowError::ParallelPaths);
+}
+
+/// Zero-resistance series edges contract cleanly alongside parallel vias, while
+/// parallel zero-resistance edges are refused as an undefined current split.
+#[test]
+fn solve_network_handles_zero_ohm_series_and_refuses_parallel_shorts() {
+    let series_zero = [net_edge(0, 1, 0.0, false), net_edge(1, 2, 1.0, true), net_edge(1, 2, 1.0, true)];
+    let flow = solve_network(3, &series_zero, 0, &[load(2, 4.0)]).unwrap();
+    assert!((flow.edge_currents_a[0] - 4.0).abs() < 1e-12);
+    assert!((flow.edge_currents_a[1] - 2.0).abs() < 1e-12);
+    assert!((flow.edge_currents_a[2] - 2.0).abs() < 1e-12);
+    assert!((flow.load_drops_v[0] - 2.0).abs() < 1e-12);
+
+    let parallel_zero = [net_edge(0, 1, 0.0, true), net_edge(0, 1, 0.0, true)];
+    assert_eq!(solve_network(2, &parallel_zero, 0, &[load(1, 1.0)]).unwrap_err(), FlowError::ParallelPaths);
+}

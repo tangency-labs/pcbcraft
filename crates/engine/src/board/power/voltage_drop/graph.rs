@@ -52,6 +52,10 @@ pub(crate) struct GraphEdge {
     pub optimistic_ohm: f64,
     pub object: Uuid,
     pub kind: EdgeKind,
+    /// Copper layer of a track/arc, or first contacted copper layer of a via barrel segment.
+    pub layer: Uuid,
+    /// Second contacted copper layer of a via barrel segment (`None` for tracks and arcs).
+    pub barrel_to: Option<Uuid>,
 }
 
 /// The net's solved-shape graph plus the named reasons that leave it unsolved.
@@ -60,6 +64,8 @@ pub(crate) struct RoutedGraph {
     pub edges: Vec<GraphEdge>,
     /// Node index of each pad on the net, keyed by its geometry name `footprint:pad`.
     pub pads: BTreeMap<String, usize>,
+    /// Drill diameter in nanometres for each feasible via on the net, keyed by via UUID.
+    pub via_drills_nm: BTreeMap<Uuid, i64>,
     /// Model refusals — parallel-shaped boundaries the analysis will not guess
     /// around. One refusal leaves the net `unsupported`.
     pub refusals: Vec<String>,
@@ -337,6 +343,7 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
             node_count: topology.builder.parent.len(),
             edges: Vec::new(),
             pads: topology.raw_pads(),
+            via_drills_nm: BTreeMap::new(),
             refusals: topology.builder.refusals,
             reasons: Vec::new(),
         });
@@ -362,6 +369,8 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
             optimistic_ohm,
             object: edge.object,
             kind: edge.kind,
+            layer: edge.layer,
+            barrel_to: edge.barrel_to,
         };
         match edge.kind {
             EdgeKind::Track | EdgeKind::Arc => {
@@ -387,7 +396,7 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
     }
     let (node_count, edges, pads) = topology.compact(kept);
     let edges = edges.into_iter().map(|(from, to, edge)| GraphEdge { from, to, ..edge }).collect();
-    Ok(RoutedGraph { node_count, edges, pads, refusals: topology.builder.refusals, reasons: topology.builder.reasons })
+    Ok(RoutedGraph { node_count, edges, pads, via_drills_nm: drills, refusals: topology.builder.refusals, reasons: topology.builder.reasons })
 }
 
 /// How [`topology`] treats same-net zone copper.

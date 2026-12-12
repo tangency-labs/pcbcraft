@@ -30,8 +30,8 @@ specify how it divides among branches. A trial temperature rise is an explicit
 resistivity assumption, not a thermal prediction. The voltage budget is
 optional; without one the check does not make a pass/fail judgment.
 
-Start with the per-load results. If a budget is given, an interval that crosses
-it is inconclusive; no optimistic-bound finding alone is not a pass. Choose a
+Start with the per-load results and the **Via current** table. If a budget is given, an interval that crosses
+it is inconclusive; no optimistic-bound finding alone is not a pass. When the net changes layers through vias, the **Via current** table lists each via's solved current, share of parallel layer-change vias, IPC-2221 barrel capacity range, utilization, and status (`Within limit`, `Straddles limit`, or `Over limit`), and lets you sort by utilization or by current. Choose a
 listed straight track to center and select it, edit **Properties → Width**, then
 run the same conditions again. Track contributions describe the listed solver
 edges, not the improvement a particular load is guaranteed to see. Run DRC
@@ -59,22 +59,31 @@ their true swept length.
 Via barrels contribute `R = ρ · h / (π · t · (d − t))`, where the hole wall
 plating `t` spans the published fabrication range of 20–35 µm, so every barrel
 reports a **pessimistic and an optimistic bound** and every load drop is
-reported between those bounds. Drills at or below twice the plating ceiling
-cannot carry the published range without plugging and report an unsupported
-barrel instead of a guessed one; the plating range follows published
-fabrication norms such as the
+reported between those bounds. Each via barrel's solved current is also checked
+against the IPC-2221 external-layer ampacity relationship
+`I = 0.048 · ΔT^0.44 · A_mil^0.725` over its annular copper cross-section
+`A = π · t · (d − t)` across the same 20–35 µm plating range, reporting
+`within`, `straddles`, or `exceeded` status and emitting a `via_current` finding
+when the current exceeds the barrel's pessimistic (20 µm) capacity. Drills at or
+below twice the plating ceiling cannot carry the published range without
+plugging and report an unsupported barrel instead of a guessed one; the plating
+range follows published fabrication norms such as the
 [poe-pcba plating overview](https://www.poe-pcba.com/blogs-detail/pcb-knowledge-blog/pcb-via-plating-thickness)
 and the [JLCPCB capability page](https://jlcpcb.com/blog/pcb-plating-thickness).
 
-Branch currents are resolved, unlike the capacity check: the routed copper is
-built into a resistive tree, each load's current is accumulated back through
-the shared trunk, and every segment reports the current it actually carries
-under both plating bounds. The model's boundaries are explicit, never silent:
+Branch currents are resolved, unlike the capacity check: tree-shaped nets accumulate
+load currents directly back through the shared trunk, and nets with parallel via
+arrays (multiple vias sharing a layer transition, stitched by zones, pads, or
+track trees) are solved by exact resistive nodal analysis under both plating
+bounds, reporting each via's current share of its parallel transition in the
+`vias` table sorted worst-utilization-first. The model's boundaries are explicit,
+never silent:
 
-- **Parallel copper paths** — two routes between the same points, shallow
-  fan-outs that overlap, collinear tracks overlapping over a length, or arcs
-  overlapping along one circle — share current in a way a tree cannot split, and the
-  net reports `unsupported` with that reason.
+- **Same-layer parallel copper paths** — two parallel routes on the same layer,
+  shallow fan-outs that overlap, collinear tracks overlapping over a length, or
+  arcs overlapping along one circle — share current in a way that requires a
+  full planar mesh, and the net reports `unsupported` with that reason. Parallel
+  layer-change vias whose non-via copper forms a forest are solved.
 - **Zone copper** joins as an ideal equipotential node through the fill's
   contact lists; fill the zones before analyzing — authored zones without a
   current fill are named as a reason rather than reported as unreachable pads.
@@ -150,9 +159,13 @@ The reply is a versioned report: the resolved net, the request inputs with
 their provenance, a method block naming formulas, constants, sources and the
 assumption boundaries above, per-load drops between the plating bounds,
 per-segment currents and voltage contributions for both bounds — so the
-biggest drop segment is directly readable — and findings when the
-**optimistic** bound exceeds the drop limit. Segment rows and findings share one listing
-budget with totals and omitted counts, matching the capacity report's
-truncation contract. The command is read-only: it changes no revision, history
+biggest drop segment is directly readable — a `vias` table sorted by
+utilization (then current) with each via's solved current, share of parallel
+layer-change vias, barrel ampacity range, utilization and status, and findings
+when the **optimistic** drop bound exceeds `max_drop` (`voltage_drop`) or a via
+exceeds its barrel current limit (`via_current`). Segment rows and findings share
+one listing budget with totals and omitted counts, matching the capacity
+report's truncation contract, and `vias` carries its own `via_total` and
+`vias_omitted` counts. The command is read-only: it changes no revision, history
 or saved bytes, and is available to agents through MCP with the same contract
 as the editor.

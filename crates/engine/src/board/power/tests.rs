@@ -1759,5 +1759,287 @@ pub(crate) mod command {
             assert_eq!(report["edges"].as_array().unwrap().len(), 1000);
             assert_eq!(report["edges_omitted"], 1002);
         }
+
+        /// Build a single layer-change fixture with the load footprint flipped to the
+        /// back layer and 4 symmetric parallel vias connecting Top and Bottom.
+        fn parallel_four_via_fixture(drills_nm: [i64; 4]) -> (crate::Session, Value, Value, Value, Vec<uuid::Uuid>) {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layers = copper_layers(&session);
+            known_thickness(&mut session, board);
+            let (_, pads_before, _) = net_pads(&session);
+            let load_fp_name = pads_before[2].1["footprint"].as_str().unwrap().to_owned();
+            let load_fp = view(&session).footprints().find(|fp| fp.id == load_fp_name).unwrap();
+            let (fx, fy, frot) = (load_fp.position.x_nm, load_fp.position.y_nm, load_fp.rotation);
+            session
+                .apply(
+                    crate::SET_FOOTPRINT_TRANSFORM,
+                    &json!({
+                        "board": board,
+                        "footprint": load_fp_name,
+                        "x_nm": fx,
+                        "y_nm": fy,
+                        "rotation": frot,
+                        "side": "back",
+                        "expected_revision": session.revision()
+                    }),
+                )
+                .unwrap();
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let hub = crate::schematic::Point { x_nm: a.x_nm.midpoint(b.x_nm), y_nm: 0 };
+            let offsets = [(-2_000_000, -2_000_000), (2_000_000, -2_000_000), (-2_000_000, 2_000_000), (2_000_000, 2_000_000)];
+            let mut via_ids = Vec::with_capacity(4);
+            for ((dx, dy), drill_nm) in offsets.into_iter().zip(drills_nm) {
+                let at = crate::schematic::Point { x_nm: hub.x_nm + dx, y_nm: hub.y_nm + dy };
+                let before: std::collections::BTreeSet<_> = view(&session).vias().iter().map(|v| v.id).collect();
+                session
+                    .apply(
+                        crate::ADD_VIA,
+                        &json!({
+                            "board": board,
+                            "at": at,
+                            "via_diameter_nm": drill_nm + 400_000,
+                            "via_drill_nm": drill_nm,
+                            "expected_revision": session.revision()
+                        }),
+                    )
+                    .unwrap();
+                let added = view(&session).vias().iter().find(|v| !before.contains(&v.id)).unwrap().id;
+                via_ids.push(added);
+            }
+            // Top tree: source pad -> hub, plus 4 equal spokes from hub to each via.
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[0],"points":[a,hub],"width_nm":500_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            // Bottom tree: hub -> load pad, plus 4 equal spokes from hub to each via.
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[1],"points":[hub,b],"width_nm":500_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            for (dx, dy) in offsets {
+                let at = crate::schematic::Point { x_nm: hub.x_nm + dx, y_nm: hub.y_nm + dy };
+                for layer in [layers[0], layers[1]] {
+                    session
+                        .apply(
+                            ADD_TRACKS,
+                            &json!({"board":board,"layer":layer,"points":[hub,at],"width_nm":500_000,"expected_revision":session.revision()}),
+                        )
+                        .unwrap();
+                }
+            }
+            (session, source, load, target, via_ids)
+        }
+
+        /// A 10 A net changing layer through 4 equal vias splits into 2.5 A +/- 2% per
+        /// via within barrel limits; removing 3 vias leaves the remaining via carrying
+        /// 10 A and flagged against its barrel limit. Also verifies the 2 A 4-via share sum.
+        #[test]
+        fn parallel_four_via_array_10a_and_single_via_over_limit() {
+            let (mut session, source, load, target, via_ids) = parallel_four_via_fixture([800_000; 4]);
+            let rev_before = session.revision();
+
+            // Issue #1270 check: 2 A through 4 equal vias reports 4 shares summing to 2 A.
+            let reply_2a = drop_query(&mut session, &target, &source, &[(load.clone(), "2")]).unwrap();
+            assert_eq!(session.revision(), rev_before, "voltage drop analysis must be read-only");
+            let report_2a = &reply_2a["voltage_drop"];
+            assert_eq!(report_2a["status"], "calculated", "reasons: {}", report_2a["reasons"]);
+            let vias_2a = report_2a["vias"].as_array().unwrap();
+            assert_eq!(vias_2a.len(), 4);
+            let sum_2a: f64 = vias_2a.iter().map(|v| v["current_a"]["pessimistic"]["value"].as_str().unwrap().parse::<f64>().unwrap()).sum();
+            let share_sum_2a: f64 = vias_2a.iter().map(|v| v["share"]["pessimistic"].as_f64().unwrap()).sum();
+            assert!((sum_2a - 2.0).abs() < 1e-6, "sum was {sum_2a}");
+            assert!((share_sum_2a - 1.0).abs() < 1e-9, "share sum was {share_sum_2a}");
+
+            // Done test part 1: 10 A through 4 equal 0.8 mm vias -> 2.5 A +/- 2% each, within limits.
+            let reply_10a = drop_query(&mut session, &target, &source, &[(load.clone(), "10")]).unwrap();
+            assert_eq!(session.revision(), rev_before);
+            let report_10a = &reply_10a["voltage_drop"];
+            assert_eq!(report_10a["status"], "calculated", "reasons: {}", report_10a["reasons"]);
+            let vias = report_10a["vias"].as_array().unwrap();
+            assert_eq!(vias.len(), 4);
+            assert_eq!(report_10a["via_total"], 4);
+            assert_eq!(report_10a["vias_omitted"], 0);
+            for via in vias {
+                let pess: f64 = via["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+                let opt: f64 = via["current_a"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+                assert!((pess - 2.5).abs() <= 2.5 * 0.02, "pessimistic current was {pess}");
+                assert!((opt - 2.5).abs() <= 2.5 * 0.02, "optimistic current was {opt}");
+                assert_eq!(via["parallel_vias"], 4);
+                assert!((via["share"]["pessimistic"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+                assert_eq!(via["status"], "within");
+            }
+            let via_findings_4: Vec<_> = report_10a["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "via_current").collect();
+            assert!(via_findings_4.is_empty(), "4 equal 0.8 mm vias at 2.5 A should not be flagged: {via_findings_4:?}");
+
+            // Done test part 2: remove 3 vias; the remaining via carries 10 A and is flagged.
+            let board = view(&session).target.board;
+            session
+                .apply(
+                    crate::board::clipboard::DELETE,
+                    &json!({"board": board, "items": {"vias": &via_ids[1..]}, "expected_revision": session.revision()}),
+                )
+                .unwrap();
+            let reply_1 = drop_query(&mut session, &target, &source, &[(load.clone(), "10")]).unwrap();
+            let report_1 = &reply_1["voltage_drop"];
+            assert_eq!(report_1["status"], "calculated", "reasons: {}", report_1["reasons"]);
+            let vias_1 = report_1["vias"].as_array().unwrap();
+            assert_eq!(vias_1.len(), 1);
+            let sole = &vias_1[0];
+            assert_eq!(sole["object"].as_str().unwrap(), via_ids[0].to_string());
+            let sole_cur: f64 = sole["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((sole_cur - 10.0).abs() < 1e-6, "sole via current was {sole_cur}");
+            assert_eq!(sole["parallel_vias"], 1);
+            assert!((sole["share"]["pessimistic"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+            assert_eq!(sole["status"], "exceeded");
+            assert!(sole["utilization"]["optimistic"].as_f64().unwrap() > 2.0);
+            assert!(sole["utilization"]["pessimistic"].as_f64().unwrap() > 3.0);
+            let via_findings_1: Vec<_> = report_1["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "via_current").collect();
+            assert_eq!(via_findings_1.len(), 1);
+            assert_eq!(via_findings_1[0]["items"], json!([via_ids[0].to_string()]));
+            assert_eq!(via_findings_1[0]["detail"]["status"], "exceeded");
+        }
+
+        /// Unequal parallel vias divide current by conductance, sort by descending
+        /// pessimistic utilization, and distinguish straddling from exceeded status.
+        #[test]
+        fn unequal_parallel_vias_sort_by_utilization_and_flag_straddling() {
+            // One 0.3 mm drill via and three 0.8 mm drill vias sharing a 7 A transition.
+            let (mut session, source, load, target, via_ids) = parallel_four_via_fixture([300_000, 800_000, 800_000, 800_000]);
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "7")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let vias = report["vias"].as_array().unwrap();
+            assert_eq!(vias.len(), 4);
+            // Total current sums to 7 A under both plating bounds.
+            let sum_pess: f64 = vias.iter().map(|v| v["current_a"]["pessimistic"]["value"].as_str().unwrap().parse::<f64>().unwrap()).sum();
+            let sum_opt: f64 = vias.iter().map(|v| v["current_a"]["optimistic"]["value"].as_str().unwrap().parse::<f64>().unwrap()).sum();
+            assert!((sum_pess - 7.0).abs() < 1e-6, "pessimistic sum {sum_pess}");
+            assert!((sum_opt - 7.0).abs() < 1e-6, "optimistic sum {sum_opt}");
+            // Sorted by descending pessimistic utilization.
+            for pair in vias.windows(2) {
+                assert!(pair[0]["utilization"]["pessimistic"].as_f64().unwrap() >= pair[1]["utilization"]["pessimistic"].as_f64().unwrap());
+            }
+            // A 0.3 mm drill carries less absolute current than each 0.8 mm drill.
+            let small = vias.iter().find(|v| v["object"] == via_ids[0].to_string()).unwrap();
+            let large = vias.iter().find(|v| v["object"] == via_ids[1].to_string()).unwrap();
+            let small_i: f64 = small["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+            let large_i: f64 = large["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!(large_i > small_i, "expected 0.8 mm via ({large_i}) to carry more than 0.3 mm via ({small_i})");
+
+            // Now test straddling on a single 0.3 mm via (capacity 1.452 – 2.094 A at 10 K) at 1.7 A.
+            let board = view(&session).target.board;
+            session
+                .apply(
+                    crate::board::clipboard::DELETE,
+                    &json!({"board": board, "items": {"vias": &via_ids[1..]}, "expected_revision": session.revision()}),
+                )
+                .unwrap();
+            let reply_straddle = drop_query(&mut session, &target, &source, &[(load.clone(), "1.7")]).unwrap();
+            let report_straddle = &reply_straddle["voltage_drop"];
+            let sole = &report_straddle["vias"][0];
+            assert_eq!(sole["status"], "straddles");
+            let via_findings: Vec<_> = report_straddle["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "via_current").collect();
+            assert_eq!(via_findings.len(), 1);
+            assert_eq!(via_findings[0]["detail"]["status"], "straddles");
+        }
+
+        /// Two separate layer transitions on the same net (Top->Bottom via 4 vias, then
+        /// Bottom->Top via 2 vias) report independent parallel group sizes and shares.
+        #[test]
+        fn separate_layer_transitions_keep_independent_parallel_shares() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layers = copper_layers(&session);
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let hub_y = a.y_nm.min(b.y_nm) - 8_000_000;
+            let hub_a = crate::schematic::Point { x_nm: a.x_nm - 4_000_000, y_nm: hub_y };
+            let hub_b = crate::schematic::Point { x_nm: b.x_nm + 4_000_000, y_nm: hub_y };
+            let off4 = [(-1_500_000, -1_500_000), (1_500_000, -1_500_000), (-1_500_000, 1_500_000), (1_500_000, 1_500_000)];
+            let off2 = [(-1_500_000, -1_500_000), (1_500_000, -1_500_000)];
+            for (dx, dy) in off4 {
+                let at = crate::schematic::Point { x_nm: hub_a.x_nm + dx, y_nm: hub_a.y_nm + dy };
+                session
+                    .apply(
+                        crate::ADD_VIA,
+                        &json!({"board":board,"at":at,"via_diameter_nm":900_000,"via_drill_nm":500_000,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+                for layer in [layers[0], layers[1]] {
+                    session
+                        .apply(
+                            ADD_TRACKS,
+                            &json!({"board":board,"layer":layer,"points":[hub_a,at],"width_nm":400_000,"expected_revision":session.revision()}),
+                        )
+                        .unwrap();
+                }
+            }
+            for (dx, dy) in off2 {
+                let at = crate::schematic::Point { x_nm: hub_b.x_nm + dx, y_nm: hub_b.y_nm + dy };
+                session
+                    .apply(
+                        crate::ADD_VIA,
+                        &json!({"board":board,"at":at,"via_diameter_nm":900_000,"via_drill_nm":500_000,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+                for layer in [layers[0], layers[1]] {
+                    session
+                        .apply(
+                            ADD_TRACKS,
+                            &json!({"board":board,"layer":layer,"points":[hub_b,at],"width_nm":400_000,"expected_revision":session.revision()}),
+                        )
+                        .unwrap();
+                }
+            }
+            let bend_a = crate::schematic::Point { x_nm: hub_a.x_nm, y_nm: a.y_nm - 4_000_000 };
+            let bend_b = crate::schematic::Point { x_nm: hub_b.x_nm, y_nm: b.y_nm - 4_000_000 };
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[0],"points":[a,bend_a,hub_a],"width_nm":400_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[1],"points":[hub_a,hub_b],"width_nm":400_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[0],"points":[hub_b,bend_b,b],"width_nm":400_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "4")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let vias = report["vias"].as_array().unwrap();
+            assert_eq!(vias.len(), 6);
+            let group2: Vec<_> = vias.iter().filter(|v| v["parallel_vias"] == 2).collect();
+            let group4: Vec<_> = vias.iter().filter(|v| v["parallel_vias"] == 4).collect();
+            assert_eq!(group2.len(), 2);
+            assert_eq!(group4.len(), 4);
+            for v in group2 {
+                let i: f64 = v["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+                assert!((i - 2.0).abs() < 1e-3, "2-via group current was {i}");
+                assert!((v["share"]["pessimistic"].as_f64().unwrap() - 0.5).abs() < 1e-3);
+            }
+            for v in group4 {
+                let i: f64 = v["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+                assert!((i - 1.0).abs() < 1e-3, "4-via group current was {i}");
+                assert!((v["share"]["pessimistic"].as_f64().unwrap() - 0.25).abs() < 1e-3);
+            }
+        }
     }
 }

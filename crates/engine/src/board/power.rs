@@ -62,10 +62,10 @@ pub(crate) const IPC2221_K_OUTER: f64 = 0.048;
 pub(crate) const IPC2221_K_INNER: f64 = 0.024;
 
 /// The IPC-2221 temperature-rise exponent.
-const RISE_EXPONENT: f64 = 0.44;
+pub(crate) const RISE_EXPONENT: f64 = 0.44;
 
 /// The IPC-2221 cross-sectional-area exponent, with the area in square mils.
-const AREA_EXPONENT: f64 = 0.725;
+pub(crate) const AREA_EXPONENT: f64 = 0.725;
 
 /// Which IPC-2221 constant applies to a copper layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -538,31 +538,43 @@ impl Session {
         } else {
             None
         };
-        let (status, reason, drop_rows, edge_rows, findings) = if let Some((status, reasons)) = unsolved {
-            (status, Some(reasons), Vec::new(), Vec::new(), Vec::new())
+        let (status, reason, drop_rows, edge_rows, via_rows, findings) = if let Some((status, reasons)) = unsolved {
+            (status, Some(reasons), Vec::new(), Vec::new(), Vec::new(), Vec::new())
         } else {
             let solve_loads: Vec<voltage_drop::Load> =
                 load_nodes.iter().zip(&loads).map(|(node, (_, current))| voltage_drop::Load { node: *node, current_a: *current }).collect();
-            let pessimistic: Vec<voltage_drop::ResistiveEdge> = graph
+            let pessimistic: Vec<voltage_drop::NetworkEdge> = graph
                 .edges
                 .iter()
-                .map(|edge| voltage_drop::ResistiveEdge { from: edge.from, to: edge.to, resistance_ohm: edge.pessimistic_ohm })
+                .map(|edge| voltage_drop::NetworkEdge {
+                    from: edge.from,
+                    to: edge.to,
+                    resistance_ohm: edge.pessimistic_ohm,
+                    is_via: edge.kind == voltage_drop::graph::EdgeKind::ViaBarrel,
+                })
                 .collect();
-            let optimistic: Vec<voltage_drop::ResistiveEdge> = graph
+            let optimistic: Vec<voltage_drop::NetworkEdge> = graph
                 .edges
                 .iter()
-                .map(|edge| voltage_drop::ResistiveEdge { from: edge.from, to: edge.to, resistance_ohm: edge.optimistic_ohm })
+                .map(|edge| voltage_drop::NetworkEdge {
+                    from: edge.from,
+                    to: edge.to,
+                    resistance_ohm: edge.optimistic_ohm,
+                    is_via: edge.kind == voltage_drop::graph::EdgeKind::ViaBarrel,
+                })
                 .collect();
-            let solved = voltage_drop::accumulate(graph.node_count, &pessimistic, source_node, &solve_loads).and_then(|pessimistic| {
-                voltage_drop::accumulate(graph.node_count, &optimistic, source_node, &solve_loads).map(|optimistic| (pessimistic, optimistic))
+            let solved = voltage_drop::solve_network(graph.node_count, &pessimistic, source_node, &solve_loads).and_then(|pessimistic| {
+                voltage_drop::solve_network(graph.node_count, &optimistic, source_node, &solve_loads).map(|optimistic| (pessimistic, optimistic))
             });
             match solved {
                 Ok((pessimistic, optimistic)) => {
                     let mut drop_rows = Vec::with_capacity(loads.len());
                     let mut findings = Vec::new();
                     for (index, (pad, current)) in loads.iter().enumerate() {
-                        let low = optimistic.load_drops_v[index];
-                        let high = pessimistic.load_drops_v[index];
+                        let d_opt = optimistic.load_drops_v[index];
+                        let d_pess = pessimistic.load_drops_v[index];
+                        let low = d_opt.min(d_pess);
+                        let high = d_opt.max(d_pess);
                         if let Some(limit) = max_drop_v
                             && low > limit
                         {
@@ -585,6 +597,10 @@ impl Session {
                         .zip(&pessimistic.edge_currents_a)
                         .zip(&optimistic.edge_currents_a)
                         .map(|((edge, high), low)| {
+                            let drop_pess = high * edge.pessimistic_ohm;
+                            let drop_opt = low * edge.optimistic_ohm;
+                            let drop_low = drop_opt.min(drop_pess);
+                            let drop_high = drop_opt.max(drop_pess);
                             // Each edge's own voltage contribution under the matching
                             // plating bound, so the biggest drop segment is directly
                             // readable without re-deriving resistances.
@@ -600,17 +616,20 @@ impl Session {
                                     "optimistic": {"value": format!("{low}"), "unit": "A"}
                                 },
                                 "drop_v": {
-                                    "pessimistic": {"value": format!("{}", high * edge.pessimistic_ohm), "unit": "V"},
-                                    "optimistic": {"value": format!("{}", low * edge.optimistic_ohm), "unit": "V"}
+                                    "pessimistic": {"value": format!("{drop_high}"), "unit": "V"},
+                                    "optimistic": {"value": format!("{drop_low}"), "unit": "V"}
                                 }
                             })
                         })
                         .collect();
-                    ("calculated", None, drop_rows, edge_rows, findings)
+                    let (via_rows, via_findings) = build_via_current_table(&graph, &pessimistic, &optimistic, rise_k);
+                    findings.extend(via_findings);
+                    ("calculated", None, drop_rows, edge_rows, via_rows, findings)
                 }
                 Err(voltage_drop::FlowError::ParallelPaths) => (
                     "unsupported",
-                    Some(vec!["parallel copper paths share current and a tree cannot split it".to_owned()]),
+                    Some(vec!["parallel copper paths on the same layer share current and cannot be split".to_owned()]),
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -618,6 +637,7 @@ impl Session {
                 Err(voltage_drop::FlowError::UnreachableLoad) => (
                     "unsupported",
                     Some(vec!["a load pad is not reachable from the source through routed copper".to_owned()]),
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -633,6 +653,9 @@ impl Session {
         let listed_edges = total_edges.min(MAX_LISTED - listed_findings);
         let edges_omitted = total_edges - listed_edges;
         let findings_omitted = total_findings - listed_findings;
+        let total_vias = via_rows.len();
+        let listed_vias = total_vias.min(MAX_LISTED);
+        let vias_omitted = total_vias - listed_vias;
 
         Ok(json!({
             "revision": self.revision(),
@@ -649,7 +672,7 @@ impl Session {
                 "status": status,
                 "reasons": reason.unwrap_or_default(),
                 "method": {
-                    "name": "dc_tree_v1",
+                    "name": "dc_network_v1",
                     "resistivity": {
                         "rho_20c_ohm_m": format!("{}", voltage_drop::COPPER_RHO_20C_OHM_M),
                         "alpha_per_k": "0.00393",
@@ -662,12 +685,17 @@ impl Session {
                     },
                     "via": {
                         "barrel_formula": "R = rho * h / (pi * t * (d - t))",
+                        "capacity_formula": "I = k * temperature_rise^0.44 * area_mil^0.725",
+                        "capacity_k_outer": IPC2221_K_OUTER,
                         "plating_range_nm": [voltage_drop::VIA_PLATING_RANGE_NM.0, voltage_drop::VIA_PLATING_RANGE_NM.1],
                         "drill_floor": "drills at or below twice the plating ceiling report an unsupported barrel",
                         "annular_rings": "not modeled; both bounds are raised accordingly",
+                        "parallel_vias": "solved by exact resistive nodal analysis when non-via copper forms a forest",
                         "sources": [
                             "https://www.poe-pcba.com/blogs-detail/pcb-knowledge-blog/pcb-via-plating-thickness",
-                            "https://jlcpcb.com/blog/pcb-plating-thickness"
+                            "https://jlcpcb.com/blog/pcb-plating-thickness",
+                            "IPC-2221B figure 6-4 current-capacity chart",
+                            "https://a2z.tools/pcb-via-current-calculator"
                         ]
                     },
                     "zones": "ideal equipotential nodes through the fill's contact lists",
@@ -678,12 +706,220 @@ impl Session {
                 "edges": edge_rows.into_iter().take(listed_edges).collect::<Vec<_>>(),
                 "edge_total": total_edges,
                 "edges_omitted": edges_omitted,
+                "vias": via_rows.into_iter().take(listed_vias).collect::<Vec<_>>(),
+                "via_total": total_vias,
+                "vias_omitted": vias_omitted,
                 "findings": findings.into_iter().take(listed_findings).collect::<Vec<_>>(),
                 "finding_total": total_findings,
                 "findings_omitted": findings_omitted
             }
         }))
     }
+}
+
+/// Group parallel via barrels by their layer transition between non-via copper
+/// components, compute each via's solved current, transition share, barrel
+/// ampacity bounds and utilization, sort worst-utilization-first, and emit
+/// `via_current` findings for vias exceeding their barrel limit.
+fn build_via_current_table(
+    graph: &voltage_drop::graph::RoutedGraph,
+    pessimistic: &voltage_drop::Flow,
+    optimistic: &voltage_drop::Flow,
+    rise_k: f64,
+) -> (Vec<Value>, Vec<Value>) {
+    // Non-via connected components partition planar copper regions so separate
+    // layer transitions between the same copper layers stay in distinct groups.
+    let mut comp_parent: Vec<usize> = (0..graph.node_count).collect();
+    let find = |parent: &mut [usize], mut x: usize| {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    };
+    for edge in &graph.edges {
+        if edge.kind == voltage_drop::graph::EdgeKind::ViaBarrel {
+            continue;
+        }
+        let ra = find(&mut comp_parent, edge.from);
+        let rb = find(&mut comp_parent, edge.to);
+        if ra != rb {
+            comp_parent[rb] = ra;
+        }
+    }
+
+    type TransitionKey = (usize, usize, Uuid, Uuid);
+    struct GroupTotals {
+        vias: BTreeSet<Uuid>,
+        pessimistic_a: f64,
+        optimistic_a: f64,
+    }
+    struct ViaBest {
+        group: TransitionKey,
+        from_layer: Uuid,
+        to_layer: Uuid,
+        pessimistic_a: f64,
+        optimistic_a: f64,
+    }
+
+    let mut groups: BTreeMap<TransitionKey, GroupTotals> = BTreeMap::new();
+    let mut per_via: BTreeMap<Uuid, ViaBest> = BTreeMap::new();
+    for (index, edge) in graph.edges.iter().enumerate() {
+        if edge.kind != voltage_drop::graph::EdgeKind::ViaBarrel {
+            continue;
+        }
+        let Some(to_layer) = edge.barrel_to else { continue };
+        let ca = find(&mut comp_parent, edge.from);
+        let cb = find(&mut comp_parent, edge.to);
+        let key: TransitionKey = (ca.min(cb), ca.max(cb), edge.layer.min(to_layer), edge.layer.max(to_layer));
+        let i_pess = pessimistic.edge_currents_a[index];
+        let i_opt = optimistic.edge_currents_a[index];
+        let totals = groups.entry(key).or_insert_with(|| GroupTotals { vias: BTreeSet::new(), pessimistic_a: 0.0, optimistic_a: 0.0 });
+        totals.vias.insert(edge.object);
+        totals.pessimistic_a += i_pess;
+        totals.optimistic_a += i_opt;
+
+        per_via
+            .entry(edge.object)
+            .and_modify(|best| {
+                if i_pess > best.pessimistic_a || (i_pess == best.pessimistic_a && i_opt > best.optimistic_a) {
+                    *best = ViaBest { group: key, from_layer: edge.layer, to_layer, pessimistic_a: i_pess, optimistic_a: i_opt };
+                }
+            })
+            .or_insert(ViaBest { group: key, from_layer: edge.layer, to_layer, pessimistic_a: i_pess, optimistic_a: i_opt });
+    }
+
+    struct ViaRecord {
+        id: Uuid,
+        drill_nm: i64,
+        from_layer: Uuid,
+        to_layer: Uuid,
+        parallel_vias: usize,
+        i_opt: f64,
+        i_pess: f64,
+        share: Option<(f64, f64)>,
+        cap_pess: f64,
+        cap_opt: f64,
+        util_low: f64,
+        util_high: f64,
+        status: &'static str,
+    }
+
+    let mut records = Vec::with_capacity(per_via.len());
+    for (id, best) in per_via {
+        let Some(&drill_nm) = graph.via_drills_nm.get(&id) else { continue };
+        let voltage_drop::BarrelCapacity::Range { pessimistic_a: cap_pess, optimistic_a: cap_opt } =
+            voltage_drop::via_barrel_capacity_bounds_a(drill_nm, rise_k)
+        else {
+            continue;
+        };
+        let group = &groups[&best.group];
+        let share = if group.pessimistic_a > 0.0 || group.optimistic_a > 0.0 {
+            let s_opt = if group.optimistic_a > 0.0 { best.optimistic_a / group.optimistic_a } else { 0.0 };
+            let s_pess = if group.pessimistic_a > 0.0 { best.pessimistic_a / group.pessimistic_a } else { 0.0 };
+            Some((s_opt, s_pess))
+        } else {
+            None
+        };
+        let u_opt = best.optimistic_a / cap_opt;
+        let u_pess = best.pessimistic_a / cap_pess;
+        let util_low = u_opt.min(u_pess);
+        let util_high = u_opt.max(u_pess);
+        let status = if util_low > 1.0 {
+            "exceeded"
+        } else if util_high > 1.0 {
+            "straddles"
+        } else {
+            "within"
+        };
+        records.push(ViaRecord {
+            id,
+            drill_nm,
+            from_layer: best.from_layer,
+            to_layer: best.to_layer,
+            parallel_vias: group.vias.len(),
+            i_opt: best.optimistic_a,
+            i_pess: best.pessimistic_a,
+            share,
+            cap_pess,
+            cap_opt,
+            util_low,
+            util_high,
+            status,
+        });
+    }
+
+    // Sort deterministically by worst utilization descending, then current descending, then via UUID.
+    records.sort_by(|left, right| {
+        right.util_high.total_cmp(&left.util_high).then_with(|| right.i_pess.total_cmp(&left.i_pess)).then_with(|| left.id.cmp(&right.id))
+    });
+
+    let mut via_rows = Vec::with_capacity(records.len());
+    let mut findings = Vec::new();
+    for rec in records {
+        let share_json = match rec.share {
+            Some((s_opt, s_pess)) => json!({"optimistic": s_opt, "pessimistic": s_pess}),
+            None => Value::Null,
+        };
+        if rec.util_high > 1.0 {
+            let message = if rec.status == "exceeded" {
+                format!(
+                    "Via {} carries {:.3} A ({:.0}% of optimistic {:.3} A barrel limit at {:.0} K rise).",
+                    rec.id,
+                    rec.i_opt,
+                    rec.util_low * 100.0,
+                    rec.cap_opt,
+                    rise_k,
+                )
+            } else {
+                format!(
+                    "Via {} carries {:.3} A, straddling its {:.3}–{:.3} A barrel limit at {:.0} K rise ({:.0}% of pessimistic limit).",
+                    rec.id,
+                    rec.i_pess,
+                    rec.cap_pess,
+                    rec.cap_opt,
+                    rise_k,
+                    rec.util_high * 100.0,
+                )
+            };
+            findings.push(json!({
+                "kind": "via_current",
+                "message": message,
+                "items": [rec.id.to_string()],
+                "detail": {
+                    "status": rec.status,
+                    "drill_nm": rec.drill_nm,
+                    "parallel_vias": rec.parallel_vias,
+                    "current_a": {"optimistic": rec.i_opt, "pessimistic": rec.i_pess},
+                    "capacity_a": {"pessimistic": rec.cap_pess, "optimistic": rec.cap_opt},
+                    "utilization": {"optimistic": rec.util_low, "pessimistic": rec.util_high},
+                    "share": share_json
+                }
+            }));
+        }
+        via_rows.push(json!({
+            "object": rec.id,
+            "drill_nm": rec.drill_nm,
+            "from_layer": rec.from_layer,
+            "to_layer": rec.to_layer,
+            "parallel_vias": rec.parallel_vias,
+            "current_a": {
+                "optimistic": {"value": format!("{}", rec.i_opt), "unit": "A"},
+                "pessimistic": {"value": format!("{}", rec.i_pess), "unit": "A"}
+            },
+            "share": share_json,
+            "capacity_a": {
+                "pessimistic": {"value": format!("{}", rec.cap_pess), "unit": "A"},
+                "optimistic": {"value": format!("{}", rec.cap_opt), "unit": "A"}
+            },
+            "utilization": {
+                "optimistic": rec.util_low,
+                "pessimistic": rec.util_high
+            },
+            "status": rec.status
+        }));
+    }
+    (via_rows, findings)
 }
 
 /// Parse one `{footprint, pad}` parameter into its geometry pad name.
