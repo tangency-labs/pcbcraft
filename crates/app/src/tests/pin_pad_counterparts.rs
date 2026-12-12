@@ -1,5 +1,6 @@
 //! #398 exact pin/pad counterparts of an inspection paint in the other visible views.
 use super::*;
+use crate::preferences::SelectionFollow;
 use pcbcraft_engine::{
     ASSIGN_FOOTPRINT, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL,
     board::correspondence::{PadTarget, Source, TerminalTarget},
@@ -205,4 +206,158 @@ fn counterparts_paint_while_the_receiving_selection_filters_are_off() {
     h.state_mut().set_selection_filters(sch, &json!({"pins":false})).unwrap();
     h.run();
     assert!(amber_ring(&h, sch, pin_1_at), "the sheet pane has its Pins filter off");
+}
+
+/// Model points closer than 0.1 mm: the camera rounds its center to the screen raster.
+fn near(a: pcbcraft_engine::schematic::Point, b: pcbcraft_engine::schematic::Point) -> bool {
+    (a.x_nm - b.x_nm).abs() < 100_000 && (a.y_nm - b.y_nm).abs() < 100_000
+}
+
+/// The board point midway between R1's lands `a` and `b`, the center of their equal lands.
+fn pads_mid(h: &Harness<'_, PcbApp>, a: &str, b: &str) -> pcbcraft_engine::schematic::Point {
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let footprint = board.footprints().next().unwrap();
+    let at = |number: &str| footprint.pads.iter().find(|pad| pad.number == number).unwrap().center;
+    let (a, b) = (at(a), at(b));
+    pcbcraft_engine::schematic::Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: (a.y_nm + b.y_nm) / 2 }
+}
+
+/// Pan `view` far from every object, so a reveal has to move it.
+fn park(h: &mut Harness<'_, PcbApp>, view: ViewId) {
+    let far = pcbcraft_engine::schematic::Point { x_nm: 200_000_000, y_nm: 200_000_000 };
+    h.state_mut().views.view_mut(view).unwrap().camera.center_on(far);
+    h.run();
+}
+
+/// The model point at the middle of `view`'s uncovered canvas and its zoom.
+fn camera(h: &Harness<'_, PcbApp>, view: ViewId) -> (pcbcraft_engine::schematic::Point, f32) {
+    let camera = &h.state().views.view(view).unwrap().camera;
+    (camera.center(), camera.zoom())
+}
+
+/// Where `view`'s pan puts the model origin, and its zoom, whatever panels cover the canvas.
+fn placement(h: &Harness<'_, PcbApp>, view: ViewId) -> (egui::Pos2, f32) {
+    let camera = &h.state().views.view(view).unwrap().camera;
+    (camera.screen(pcbcraft_engine::schematic::Point { x_nm: 0, y_nm: 0 }, egui::Rect::ZERO), camera.zoom())
+}
+
+/// Press Reveal in the focused PCB pane: the Analyze tab, then its Cross-probe button.
+fn reveal(h: &mut Harness<'_, PcbApp>) {
+    click(h, "Analyze");
+    click(h, "Reveal highlighted counterpart");
+}
+
+/// Reveal in the PCB pane, and Follow selection when it is on, center the exact lands of an
+/// inspected pin (pads 1 and 3), not its footprint, at the receiving zoom. The source keeps focus
+/// and its inspection; the PCB pane selects and inspects nothing; the document is unchanged.
+#[test]
+fn reveal_and_follow_frame_the_exact_pads_of_an_inspected_pin() {
+    let (mut h, sch, pcb) = fixture();
+    let ctx = h.ctx.clone();
+    let before = super::inspection_selection::document(&h);
+    let lands = pads_mid(&h, "1", "3");
+    let (pin_1, _) = terminal(&h, "R1", "1");
+    park(&mut h, pcb);
+    let parked = placement(&h, pcb);
+    let zoom = parked.1;
+    h.state_mut().activate_editor(&ctx, sch);
+    h.state_mut().select_inspection(sch, vec![pin_1], "replace").unwrap();
+    h.run();
+    assert_eq!(placement(&h, pcb), parked, "Follow selection is off");
+
+    h.state_mut().activate_editor(&ctx, pcb);
+    h.run();
+    reveal(&mut h);
+    let (center, revealed_zoom) = camera(&h, pcb);
+    assert!(near(center, lands), "Reveal centers pads 1 and 3 at {lands:?}, not at {center:?}");
+    assert_eq!(revealed_zoom, zoom);
+    assert_eq!(h.state().views.view(sch).unwrap().inspection, [pin_1]);
+    assert!(h.state().views.view(pcb).unwrap().board.selection.is_empty());
+    assert!(h.state().views.view(pcb).unwrap().inspection.is_empty());
+
+    park(&mut h, pcb);
+    h.state_mut().activate_editor(&ctx, sch);
+    h.state_mut().preferences.selection_follow = SelectionFollow::Both;
+    h.state_mut().select_inspection(sch, vec![pin_1], "replace").unwrap();
+    h.run();
+    let (center, followed_zoom) = camera(&h, pcb);
+    assert!(near(center, lands), "Follow centers pads 1 and 3 at {lands:?}, not at {center:?}");
+    assert_eq!(followed_zoom, zoom);
+    assert_eq!(h.state().views.active.id(), sch);
+    assert_eq!(h.state().views.pending_reveals(), 0);
+    assert!(h.state().views.view(pcb).unwrap().board.selection.is_empty());
+    assert_eq!(super::inspection_selection::document(&h), before);
+}
+
+/// With Follow selection on, an inspected pad shows the sheet that holds its exact pin in the
+/// schematic pane (the cached view of that sheet) and centers that pin, not its symbol, at the
+/// receiving zoom; a pane already showing the pin keeps its sheet. Focus stays on the PCB pane.
+#[test]
+fn follow_shows_the_sheet_holding_the_exact_pin_of_an_inspected_pad() {
+    use crate::editor_view::DocumentTarget;
+
+    let (mut h, sch, pcb) = fixture();
+    let ctx = h.ctx.clone();
+    let root = h.state().session.project().unwrap().sheet_target();
+    edit(&mut h, pcbcraft_engine::hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"Child","x_nm":0,"y_nm":30_000_000}));
+    let (_, pin_1_at) = terminal(&h, "R1", "1");
+    let (_, pin_2_at) = terminal(&h, "R1", "2");
+    park(&mut h, sch);
+    let (_, zoom) = camera(&h, sch);
+    let child = {
+        let app = h.state_mut();
+        let project = app.session.project().unwrap();
+        let child = project.child_sheet(project.sheet_symbols()[0].id).unwrap();
+        app.views.open_document(sch, DocumentTarget::Sheet(child), &app.session).unwrap()
+    };
+    h.run();
+    assert_eq!(h.state().views.pane(sch), (vec![sch, child], child));
+    h.state_mut().activate_editor(&ctx, pcb);
+    h.state_mut().preferences.selection_follow = SelectionFollow::Both;
+    let land = pad(&h, "3");
+    h.state_mut().select_inspection(pcb, vec![land], "replace").unwrap();
+    h.run();
+    assert_eq!(h.state().views.pane(sch), (vec![sch, child], sch), "the pane shows the sheet holding pin 1");
+    let (center, followed_zoom) = camera(&h, sch);
+    assert!(near(center, pin_1_at), "Follow centers pin 1 at {pin_1_at:?}, not at {center:?}");
+    assert_eq!(followed_zoom, zoom);
+    assert_eq!(h.state().views.active.id(), pcb);
+    assert!(h.state().views.view(sch).unwrap().schematic.selection.is_empty());
+    assert!(h.state().views.view(sch).unwrap().inspection.is_empty());
+    assert_eq!(h.state().views.pending_reveals(), 0);
+
+    park(&mut h, sch);
+    let land = pad(&h, "2");
+    h.state_mut().select_inspection(pcb, vec![land], "replace").unwrap();
+    h.run();
+    assert_eq!(h.state().views.pane(sch), (vec![sch, child], sch));
+    let (center, _) = camera(&h, sch);
+    assert!(near(center, pin_2_at), "Follow centers pin 2 at {pin_2_at:?}, not at {center:?}");
+}
+
+/// An unavailable counterpart moves no camera and no owner stands in: an unconnected pad leaves
+/// its symbol off screen, an unassigned pin leaves the board alone, and Reveal reports its state.
+#[test]
+fn unavailable_counterparts_reveal_nothing_and_report_their_state() {
+    let (mut h, sch, pcb) = fixture();
+    let ctx = h.ctx.clone();
+    h.state_mut().preferences.selection_follow = SelectionFollow::Both;
+    park(&mut h, sch);
+    park(&mut h, pcb);
+    let (sch_parked, pcb_parked) = (placement(&h, sch), placement(&h, pcb));
+    h.state_mut().activate_editor(&ctx, pcb);
+    let land = pad(&h, "4");
+    h.state_mut().select_inspection(pcb, vec![land], "replace").unwrap();
+    h.run();
+    assert_eq!(placement(&h, sch), sch_parked, "no R1 symbol stands in for the unconnected pad");
+
+    h.state_mut().activate_editor(&ctx, sch);
+    let (unassigned, _) = terminal(&h, "R2", "1");
+    h.state_mut().select_inspection(sch, vec![unassigned], "replace").unwrap();
+    h.run();
+    h.state_mut().activate_editor(&ctx, pcb);
+    h.run();
+    reveal(&mut h);
+    assert_eq!(placement(&h, pcb), pcb_parked);
+    h.get_by_label("Pin R2.1 counterpart: unassigned");
 }

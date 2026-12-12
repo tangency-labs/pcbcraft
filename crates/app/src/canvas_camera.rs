@@ -327,11 +327,14 @@ impl Camera {
         (f64::from(self.unit_step()) * self.snap_nm as f64 / GRID_NM as f64) as f32
     }
 
-    /// Reveal the selected symbols and wire paths if they extend outside the usable canvas.
-    /// Zoom remains unchanged; oversized groups are centered even when they cannot fully fit.
-    /// Empty selections, stale IDs and unavailable host geometry do not move the camera.
-    pub(crate) fn reveal_selection(&mut self, project: &Project, selection: &Selection) {
-        self.reveal_bounds(self.selection_bounds(project, selection));
+    /// Reveal the selected symbols and wire paths, and the exact `pins` positions, if they extend
+    /// outside the usable canvas. Zoom remains unchanged; oversized groups are centered even
+    /// when they cannot fully fit. Empty selections, stale IDs and unavailable host geometry do
+    /// not move the camera.
+    pub(crate) fn reveal_selection(&mut self, project: &Project, selection: &Selection, pins: &[Point]) {
+        let bounds =
+            pins.iter().fold(self.selection_bounds(project, selection), |bounds, &pin| bounds.union(Rect::from_pos(self.screen(pin, Rect::ZERO))));
+        self.reveal_bounds(bounds);
     }
 
     /// Zoom and pan so the selected board objects fill the usable canvas, including track and
@@ -827,12 +830,20 @@ impl Camera {
         self.interact(response, rect, enabled, navigation);
     }
 
-    /// Reveal selected board placements in their own coordinate space without changing zoom.
-    pub(crate) fn reveal_board(&mut self, project: pcbcraft_engine::board::view::BoardView<'_>, selected: &std::collections::BTreeSet<String>) {
-        let bounds =
-            project.footprints().filter(|footprint| selected.contains(&footprint.id)).flat_map(board_extent).fold(Rect::NOTHING, |bounds, point| {
-                bounds.union(Rect::from_pos(self.screen(point, Rect::ZERO)).expand(theme::SCHEMATIC_FIT_MARGIN))
-            });
+    /// Reveal selected board placements, and the exact lands addressed as `footprint:pad` in
+    /// `pads`, in their own coordinate space without changing zoom.
+    pub(crate) fn reveal_board(
+        &mut self,
+        project: pcbcraft_engine::board::view::BoardView<'_>,
+        selected: &std::collections::BTreeSet<String>,
+        pads: &[String],
+    ) {
+        let lands = if pads.is_empty() { Rect::NOTHING } else { self.board_finding_bounds(project, pads).expand(theme::SCHEMATIC_FIT_MARGIN) };
+        let bounds = project
+            .footprints()
+            .filter(|footprint| selected.contains(&footprint.id))
+            .flat_map(board_extent)
+            .fold(lands, |bounds, point| bounds.union(Rect::from_pos(self.screen(point, Rect::ZERO)).expand(theme::SCHEMATIC_FIT_MARGIN)));
         self.reveal_bounds(bounds);
     }
 

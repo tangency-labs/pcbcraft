@@ -912,26 +912,40 @@ impl EditorViews {
     }
 
     /// Make a changed inspection the latest selection source, as an edit selection change does,
-    /// so the other views paint its exact counterparts. Nothing is revealed or focused.
-    pub(super) fn inspection_changed(&mut self, id: ViewId) {
+    /// so the other views paint its exact counterparts, and queue Follow selection under `policy`
+    /// through the same one-shot reveals. Nothing is focused or selected.
+    pub(super) fn inspection_changed(&mut self, id: ViewId, session: &Session, policy: SelectionFollow) {
         let Some(workspace) = self.view(id).map(|view| view.workspace) else { return };
         self.selection_source = Some((id, workspace));
         self.report_probe = None;
         self.pending_reveal.clear();
+        if let Some(source) = self.view(id).and_then(|view| view.input(session)) {
+            self.schedule_follow(source, session, policy, false);
+        }
     }
 
-    /// Exact pin/pad counterparts of the latest source's inspection that view `id` shows: its
-    /// sheet's terminals or its board's visible lands. Only identities the resolver returns are
-    /// used, so an unavailable mapping paints nothing and no owner or other pad stands in.
-    pub(super) fn inspection_counterparts(&self, id: ViewId, session: &Session) -> Vec<Source> {
-        let (Some((source, _)), Some(view)) = (self.probe_source(id, session), self.view(id)) else { return Vec::new() };
-        let found = source.inspection.iter().flat_map(|target| {
+    /// The inspection of the latest source that view `id` receives, empty when it receives none.
+    pub(super) fn probe_inspection(&self, id: ViewId, session: &Session) -> &[Source] {
+        self.probe_source(id, session).map_or(&[], |(source, _)| source.inspection.as_slice())
+    }
+
+    /// Exact pin/pad counterparts of the inspection view `id` receives, on any sheet or board.
+    /// Only identities the resolver returns are used, so an unavailable mapping gives nothing
+    /// and no owner or other pad stands in.
+    fn inspection_resolved<'a>(&'a self, id: ViewId, session: &'a Session) -> impl Iterator<Item = Source> + 'a {
+        self.probe_inspection(id, session).iter().flat_map(|target| {
             let found = session.resolve_counterparts(*target, session.revision());
             // An unavailable mapping keeps its source side in the result: it is not a counterpart.
             let resolved = found.status == Status::Resolved;
             found.terminals.into_iter().map(Source::Terminal).chain(found.pads.into_iter().map(Source::Pad)).filter(move |_| resolved)
-        });
-        crate::inspection_selection::shown_among(view, session, found)
+        })
+    }
+
+    /// Exact pin/pad counterparts of the latest source's inspection that view `id` shows: its
+    /// sheet's terminals or its board's visible lands.
+    pub(super) fn inspection_counterparts(&self, id: ViewId, session: &Session) -> Vec<Source> {
+        let Some(view) = self.view(id) else { return Vec::new() };
+        crate::inspection_selection::shown_among(view, session, self.inspection_resolved(id, session))
     }
 
     /// Resolve an ordinary edit selection and whether it may reveal across sheets.
@@ -1077,8 +1091,10 @@ impl EditorViews {
         }
     }
 
-    /// Reveal the counterpart without selecting it. PCB selections or report results may change
-    /// the sheet a schematic pane displays. Report that change so the host paints the pane again.
+    /// Reveal the counterpart without selecting it. PCB selections, inspected pads or report
+    /// results may change the sheet a schematic pane displays. Report that change so the host
+    /// paints the pane again. A board view frames the exact lands of an inspected pin, not their
+    /// footprint.
     pub(super) fn reveal_highlight(&mut self, id: ViewId, session: &Session, policy: SelectionFollow) -> bool {
         if let Some(probe) = self.report_probe_for(id, session) {
             return self.reveal_report(id, session, probe.source.view());
@@ -1087,11 +1103,22 @@ impl EditorViews {
             Some(Workspace::Schematic) => self.reveal_schematic(id, session, policy),
             Some(Workspace::Board) => {
                 let highlight = self.board_selection_highlight(id, session);
+                let pads: Vec<_> = self
+                    .inspection_counterparts(id, session)
+                    .into_iter()
+                    .filter_map(|source| match source {
+                        Source::Pad(target) => {
+                            let address = target.pad.inspect();
+                            Some(format!("{}:{}", address["footprint"].as_str()?, address["pad"].as_str()?))
+                        }
+                        Source::Terminal(_) => None,
+                    })
+                    .collect();
                 if let Some(view) = self.view_mut(id)
                     && let Some(project) = view.snapshot(session)
                     && let Some(target) = view.board.target.and_then(|target| project.board_view(target))
                 {
-                    view.camera.reveal_board(target, &highlight);
+                    view.camera.reveal_board(target, &highlight, &pads);
                 }
                 false
             }
@@ -1139,6 +1166,7 @@ impl EditorViews {
     /// project order. Match the resolved unit IDs, never a reference, sheet name or definition.
     /// A sheet change shows that sheet's document in the same pane and reveals there on its next
     /// paint, once the pane has supplied geometry; the matching sheet then settles in place.
+    /// Exact pins of an inspected pad match the same way: by their placed terminal on a sheet.
     fn reveal_schematic(&mut self, id: ViewId, session: &Session, policy: SelectionFollow) -> bool {
         let Some((may_change_sheet, all)) = self.schematic_probe(id, session) else {
             return false;
@@ -1146,18 +1174,39 @@ impl EditorViews {
         let Some(current) = self.view(id).and_then(|view| view.snapshot(session)) else {
             return false;
         };
+        let pins: Vec<_> = self
+            .inspection_resolved(id, session)
+            .filter_map(|source| match source {
+                Source::Terminal(target) => Some(target),
+                Source::Pad(_) => None,
+            })
+            .collect();
+        let on_sheet: Vec<_> = self.view(id).map_or_else(Vec::new, |view| {
+            crate::inspection_selection::shown_among(view, session, pins.iter().copied().map(Source::Terminal))
+                .into_iter()
+                .filter_map(|source| match source {
+                    Source::Terminal(target) => current.terminal_position(target.terminal),
+                    Source::Pad(_) => None,
+                })
+                .collect()
+        });
         let mut matches = all.clone();
         matches.retain(&current);
-        if !matches.is_empty() {
+        if !matches.is_empty() || !on_sheet.is_empty() {
             if let Some(view) = self.view_mut(id) {
-                view.camera.reveal_selection(&current, &matches);
+                view.camera.reveal_selection(&current, &matches, &on_sheet);
             }
             return false;
         }
-        if !may_change_sheet || all.symbols.is_empty() {
+        if !may_change_sheet {
             return false;
         }
-        let Some(sheet) = current.first_sheet_for_symbols(&all) else {
+        let sheet = if all.symbols.is_empty() {
+            current.sheets().map(|sheet| sheet.target).find(|sheet| pins.iter().any(|pin| pin.sheet == *sheet))
+        } else {
+            current.first_sheet_for_symbols(&all)
+        };
+        let Some(sheet) = sheet else {
             return false;
         };
         let Some(shown) = self.show_sheet_in_pane(id, sheet, session) else {
