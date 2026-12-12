@@ -929,8 +929,9 @@ or primary following other views. Following reveals out-of-view items once while
 preserving zoom. When you select a PCB footprint, a following schematic pane
 can switch to the sheet containing its linked symbol. The pane does not take
 focus or select that symbol for editing. An inspected pin or pad highlights its exact
-[counterparts](schematic/pin-pad-selection.md#counterparts-in-other-views) in the other views
-without following them, and the status bar names one that has none. Primary is the original view even if detached, and its
+[counterparts](schematic/pin-pad-selection.md#counterparts-in-other-views) in the other views,
+and Follow selection or Reveal [moves to them](schematic/pin-pad-selection.md#reveal-and-follow-selection);
+the status bar names one that has none. Primary is the original view even if detached, and its
 pane keeps the role whichever sheet it shows; closing it transfers that role to the main window's focused view. Delete acts only on the
 focused view's own selection, and clearing the source selection clears its
 highlights.
@@ -1294,7 +1295,10 @@ paste, silkscreen, outline and drill hits. Drill layers list tool diameters
 and hit counts. Preflight checks the included files and reports empty outlines
 and open ends. Packages generated with the default export command are also
 checked for required copper, outline and plated drill files. Select an open
-outline finding to center on an endpoint.
+outline finding to center on an endpoint. **Check connectivity** compares the package's copper with
+the schematic nets and lists opens, shorts and missing pads; select one to center on its
+first pad, when that pad has plotted copper marks. The check needs the desktop app; in the
+browser the command is disabled. See [connectivity checking](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic).
 
 The review uses the exported coordinates and checks that frame identifiers agree
 when present. The workspace is read-only. Its bottom status bar names the project

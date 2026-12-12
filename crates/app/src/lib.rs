@@ -19,6 +19,7 @@ mod autosave;
 mod board_appearance;
 mod board_canvas;
 mod board_clipboard;
+mod board_dimensions;
 mod board_drawing;
 mod board_drc;
 mod board_fills;
@@ -477,6 +478,7 @@ pub struct PcbApp {
     library_checks: library_workspace::checks::Checks,
     library_inventory: std::cell::RefCell<library_workspace::project::Cache>,
     manufacturing_files: manufacturing::Files,
+    manufacturing_checks: manufacturing::Checks,
     #[cfg(not(target_arch = "wasm32"))]
     render_worker: render_workspace::Worker,
     #[cfg(not(target_arch = "wasm32"))]
@@ -548,6 +550,8 @@ pub struct PcbApp {
     startup_reports: Vec<String>,
     /// Why the last command failed, until the next one runs.
     message: Option<String>,
+    /// The revision whose model warnings the message line has shown.
+    model_notice_revision: u64,
     /// Selection inspector visibility belongs to this native host.
     properties_open: bool,
     /// Set once closing the window has been answered for, so the next close request passes.
@@ -1669,8 +1673,9 @@ impl PcbApp {
         response.background
     }
 
-    /// The View tab: control the workspace grid, contextual panels, navigation and editor layout.
-    /// Each group's caption also lists its actions in a menu, with check marks for the panels.
+    /// The View tab: control the workspace grid, PCB dimension and relation display, contextual
+    /// panels, navigation and editor layout. Each group's caption also lists its actions in a
+    /// menu, with check marks for the toggles.
     fn view_tab(&mut self, ui: &mut Ui) {
         use workspace::{RibbonTool, ToolIcon};
 
@@ -1690,8 +1695,41 @@ impl PcbApp {
             active: self.preferences.grid_visible(!schematic),
             menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
         }];
-        if workspace::ribbon_group(ui, "Display", &grid).is_some() {
-            self.preferences.set_grid_visible(!schematic, !self.preferences.grid_visible(!schematic));
+        // PCB Layout lists the board's placement dimensions and relations as menu rows, so the
+        // ribbon row keeps its width.
+        let board = &self.views.active.board;
+        let overlays = [
+            RibbonTool {
+                icon: ToolIcon::Measure,
+                label: "Show dimensions",
+                description: "Show placement dimensions",
+                shortcut: "",
+                enabled: board_nets,
+                active: board.dimensions_visible(),
+                menu_check: Some(CheckKind::Toggle),
+            },
+            RibbonTool {
+                icon: ToolIcon::Align,
+                label: "Show relations",
+                description: "Show alignment relations",
+                shortcut: "",
+                enabled: board_nets,
+                active: board.relations_visible(),
+                menu_check: Some(CheckKind::Toggle),
+            },
+        ];
+        let overlays: &[RibbonTool<'_>] = if schematic { &[] } else { &overlays };
+        match workspace::ribbon_group_with_menu(ui, "Display", &grid, overlays) {
+            Some(0) => self.preferences.set_grid_visible(!schematic, !self.preferences.grid_visible(!schematic)),
+            Some(1) => {
+                let board = &mut self.views.active.board;
+                board.set_dimensions_visible(!board.dimensions_visible());
+            }
+            Some(2) => {
+                let board = &mut self.views.active.board;
+                board.set_relations_visible(!board.relations_visible());
+            }
+            _ => {}
         }
         workspace::ribbon_separator(ui);
         let panels = [
@@ -3687,7 +3725,7 @@ impl PcbApp {
 
     /// Dispatch an authenticated live request, deferring expensive snapshot work before execution.
     #[cfg(not(target_arch = "wasm32"))]
-    fn run_live_request(&mut self, ctx: &egui::Context, request: live_control::Request) {
+    fn run_live_request(&mut self, ctx: &egui::Context, mut request: live_control::Request) {
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, false);
             return;
@@ -3714,6 +3752,7 @@ impl PcbApp {
             let title = request.body()["params"]["command"].as_str().and_then(command).map_or("Edit", |command| command.title);
             self.message = None;
             self.file_notice = Some(format!("{title} through MCP"));
+            request.warn(self.session.model_notices());
         }
         self.answer_or_hold(request, result, false);
         self.repaint_editors(ctx);
@@ -3917,6 +3956,14 @@ impl PcbApp {
         self.checkpoint_arrangements();
         if let Some(notice) = self.arrangements.notice.take() {
             self.message = Some(notice);
+        }
+        // An edit that pins a model it could not embed says so once, on every platform.
+        if self.session.revision() != self.model_notice_revision {
+            self.model_notice_revision = self.session.revision();
+            let notices: Vec<&str> = self.session.model_notices().iter().filter_map(|notice| notice["message"].as_str()).collect();
+            if !notices.is_empty() {
+                self.message = Some(notices.join(" "));
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {

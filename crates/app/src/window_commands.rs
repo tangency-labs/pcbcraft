@@ -1433,6 +1433,16 @@ mod live {
             params: &[VIEW, Param { name: "visible", summary: "Use personal net colors", required: true, kind: Kind::Bool }],
         },
         WindowCommand {
+            id: "view.set_relation_visibility",
+            title: "Dimension and Relation Visibility",
+            summary: "Show or hide the board's placement dimensions, alignment relations or both in one PCB view, as View > Display does. Project data and undo are unchanged.",
+            params: &[
+                VIEW,
+                Param { name: "dimensions", summary: "Show placement dimensions", required: false, kind: Kind::Bool },
+                Param { name: "relations", summary: "Show alignment relations", required: false, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
             id: "view.set_dim_inactive_layers",
             title: "Dim Inactive Layers",
             summary: "Dim copper that is not on the active layer in one PCB view, as the Layers card does. Dimmed copper stays visible and selectable; project data and undo are unchanged.",
@@ -2191,7 +2201,7 @@ mod live {
                     "workspace": if view.is_simulation() {"simulate"} else if view.render.is_some() {"render"} else if view.manufacturing.is_some() {"manufacturing"} else if view.library.is_some() {"library"} else {view.definition.and_then(|id|app.library_kind(id)).map(|kind|if kind==pcbcraft_engine::authoring::Kind::Symbol {"symbol_editor"} else {"footprint_editor"}).unwrap_or(match view.workspace {Workspace::Schematic=>"schematic",Workspace::Board=>"board"})},
                     "definition":view.definition,
                     "library_view":app.inspect_library_view(id),
-                    "manufacturing":view.manufacturing.as_ref().map(|state| state.inspect(&app.manufacturing_files, id)),
+                    "manufacturing":view.manufacturing.as_ref().map(|state| state.inspect(&app.manufacturing_files, &app.manufacturing_checks, id)),
                     "render":view.render.as_ref().map(|state| app.inspect_render_state(state)),
                     "library_workspace":view.library.as_ref().map(|state|app.inspect_library_workspace(state)),
                     "sheet": view.sheet_path(&app.session),
@@ -2234,6 +2244,8 @@ mod live {
                 entry["grid_snap"] = json!(view.camera.snap_enabled());
                 if let Some(board) = entry["board"].as_object_mut() {
                     board.insert("dim_inactive_layers".into(), json!(view.board.dim_inactive_layers()));
+                    board.insert("dimensions_visible".into(), json!(view.board.dimensions_visible()));
+                    board.insert("relations_visible".into(), json!(view.board.relations_visible()));
                 }
                 entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
                 entry["selected_bus"] = json!(view.schematic.selected_bus.map(crate::bus::Item::object_id));
@@ -2614,6 +2626,20 @@ mod live {
                     let state =
                         self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
                     state.board.set_net_colors_visible(params["visible"].as_bool() == Some(true));
+                }
+                ("view.set_relation_visibility", Some((view, _)), _) => {
+                    let (dimensions, relations) = (params["dimensions"].as_bool(), params["relations"].as_bool());
+                    if dimensions.is_none() && relations.is_none() {
+                        return Err("Give `dimensions`, `relations` or both".into());
+                    }
+                    let state =
+                        self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
+                    if let Some(visible) = dimensions {
+                        state.board.set_dimensions_visible(visible);
+                    }
+                    if let Some(visible) = relations {
+                        state.board.set_relations_visible(visible);
+                    }
                 }
                 ("view.set_dim_inactive_layers", Some((view, _)), _) => {
                     let state =

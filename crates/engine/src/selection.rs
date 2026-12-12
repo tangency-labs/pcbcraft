@@ -138,6 +138,21 @@ impl Selection {
         self.wires.retain(|id| parse_id(id, "wire-").is_some_and(|id| project.wires.binary_search_by_key(&id, |wire| wire.ordinal).is_ok()));
     }
 
+    /// Parse as [`Self::parse`] does, with the `symbols` and `wires` lists optional as well: a
+    /// missing list is empty. Moves and transforms accept this form, so a caller moving only a
+    /// net label need not pass empty symbol and wire lists.
+    pub fn parse_partial(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        if object.contains_key("symbols") && object.contains_key("wires") {
+            return Self::parse(value);
+        }
+        let mut object = object.clone();
+        for key in ["symbols", "wires"] {
+            object.entry(key).or_insert_with(|| Value::Array(Vec::new()));
+        }
+        Self::parse(&Value::Object(object))
+    }
+
     /// Parse bounded canonical ID lists, rejecting extra fields and duplicate identities.
     /// Optional `net_labels`, `no_connects` and `texts` lists extend the original symbol/wire contract.
     /// Identities are checked for form only; [`Self::retain`] drops those absent from a project.
@@ -534,7 +549,7 @@ impl Session {
     /// the selection; its default false preserves connected grabs for existing command clients.
     pub(crate) fn move_items(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
-        let items = Selection::parse(&params["items"]).ok_or_else(|| CommandError::InvalidParams("invalid selection".to_owned()))?;
+        let items = Selection::parse_partial(&params["items"]).ok_or_else(|| CommandError::InvalidParams("invalid selection".to_owned()))?;
         let project = self.open_project()?;
         let delta = Point { x_nm: params["dx_nm"].as_i64().unwrap_or_default(), y_nm: params["dy_nm"].as_i64().unwrap_or_default() };
         let next =
@@ -549,7 +564,7 @@ impl Session {
     /// lone straight wire across its own axis, publishes nothing.
     pub(crate) fn mirror_items(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
-        let items = Selection::parse(&params["items"]).ok_or_else(|| CommandError::InvalidParams("invalid selection".to_owned()))?;
+        let items = Selection::parse_partial(&params["items"]).ok_or_else(|| CommandError::InvalidParams("invalid selection".to_owned()))?;
         let axis = params["axis"]
             .as_str()
             .and_then(MirrorAxis::parse)
