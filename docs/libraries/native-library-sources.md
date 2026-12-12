@@ -486,12 +486,13 @@ validate those files; use `library.load_source` to validate the whole source.
 
 Every footprint format this build reads is accepted, including footprints with
 plated slots, opposite-side copper (`pcbcraft-footprint/8`), per-layer pad
-stacks (`pcbcraft-footprint/9`), polygon pads (`pcbcraft-footprint/10`) and assembly label settings
-(`pcbcraft-footprint/21`). Format `pcbcraft-footprint/7` and later accept
+stacks (`pcbcraft-footprint/9`), polygon pads (`pcbcraft-footprint/10`), assembly label settings
+(`pcbcraft-footprint/21`) and courtyard height metadata (`pcbcraft-footprint/22`). Format `pcbcraft-footprint/7` and later accept
 any supported mix of holes and optional orientation metadata;
 `pcbcraft-footprint/6` refuses orientation metadata, formats 8 and 9 must
-match their authored pad-stack fields, and only `pcbcraft-footprint/21`
-accepts `assembly_label` (with optional per-layer pad stacks). An older format
+match their authored pad-stack fields, only `pcbcraft-footprint/21` and `pcbcraft-footprint/22`
+accept `assembly_label` (with optional per-layer pad stacks), and only `pcbcraft-footprint/22`
+accepts courtyard height bands and `courtyard_required`. An older format
 must match the authored holes. Part documents and
 drafts must meet the [native format requirements](part-schema.md#native-format-requirements),
 including the format-specific rules for symbols, ratings and descriptive metadata.
@@ -561,7 +562,7 @@ The result has `capture_digest`, the SHA-256 of the canonical capture, the
 number of findings of each rule that ran. A report with no findings, listed or
 omitted, is clean. Findings are sorted by rule and exact
 identity, independent of document or authored order. Each finding has `rule`, its `severity` in this run, a
-`subject` (`kind` is `pad`, `terminal`, `package_pad` or `contact`, with its exact
+`subject` (`kind` is `footprint`, `pad`, `terminal`, `package_pad` or `contact`, with its exact
 footprint, part or symbol reference and a `source` whose `kind` is `document` with its
 `path`, `draft` or `catalog`; a `contact` also has the symbol `unit`, the shared
 position `at_nm` and the `terminals` there, each with its pin number `terminal`, its
@@ -577,12 +578,14 @@ the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
 | `package.pad.not_in_footprint` | A package names a pad number its footprint does not have. |
 | `package.pad.repeated` | A package assigns the same pad number more than once. |
 | `symbol.contact.mixed` | Terminals share one pin position in a unit of a transported symbol (`pcbcraft-symbol/7` and later) but do not belong together: they have different names or different electrical types, for example a `power_out` with a `power_in`. The measured count is the number of groups the contact joins. Terminals with the same name and electrical type form one group and stay silent whatever their pin numbers, such as GND pins 1, 2 and 3; unnamed terminals of one type form one group of their own. |
+| `footprint.courtyard.missing` | A footprint with `courtyard_required: true` and at least one pad draws no courtyard outline. |
 
 Every rule has a severity (`error`, `warning` or `info`), the stages it runs at
 (`edit`, `publish` and `place`) and whether it is required. Every rule runs at
 every stage. The five footprint and package rules are required errors.
 `symbol.contact.mixed` is an optional warning, because such a symbol loads and
-publishes; symbols resolved only from the loaded catalog are not checked for it. The optional `stage` parameter
+publishes; symbols resolved only from the loaded catalog are not checked for it.
+`footprint.courtyard.missing` is also an optional warning. The optional `stage` parameter
 (default `edit`) runs only the rules for that stage. `blocks_publish` is true
 when a finding is an error from a rule that also runs at `publish`.
 
@@ -590,7 +593,7 @@ The optional `severity` parameter maps rule IDs to a severity for this run, for
 example `{"package.pad.repeated": "warning"}`. Discovery lists each registered
 rule and its allowed override values. An unknown rule or `info` for a required
 rule returns `invalid_params`. The five required rules accept `error` or
-`warning`, and `symbol.contact.mixed` also accepts `info`. Overrides change only the report, never the capture digest,
+`warning`; `symbol.contact.mixed` and `footprint.courtyard.missing` also accept `info`. Overrides change only the report, never the capture digest,
 loading or publication. An override applies to every finding of the rule in that run;
 a single intentional contact cannot be acknowledged on its own yet. Rules are registered by ID; user-written rules are not
 supported yet.
@@ -837,8 +840,19 @@ diagnostics rather than silently choosing another revision.
 | --- | --- |
 | `library.resolve_part` | `library`, `definition`, `definition_revision`. Returns the exact part, symbol, category and package footprints after semantic validation. |
 | `library.parse_quantity` | `quantity`, `value`. Normalizes compatible unit-aware input into exact canonical base-unit JSON. |
+| `library.compare_parts` | `candidates` (exactly two `part` or `manufacturer_part` keys of one category), optional typed `requirements` and optional `present` (field IDs that must have a value). Returns each candidate's part, manufacturer, MPN and packages, then one row per category field with both values, `same`, the requirement and a `pass`, `fail` or `unknown` result per candidate. |
 
-Both are read-only shared engine operations and need no open project. Resolving
+All three are read-only shared engine operations and need no open project.
+A comparison covers loaded sources only, and both candidates need one shared
+category. Values are canonical, so 0.1 µF and 100 nF compare as the same value.
+A missing value is `null`. When that field has a requirement, its result is
+`unknown` and it never satisfies the requirement; a field without a requirement
+has `results: null` and does not affect `suitability`. A field named in `present`
+without a typed requirement keeps `requirement: null`; its result is `pass` for any
+value and `unknown` for a missing one. A candidate's
+`suitability` is `fail` when any result fails, else `unknown` when any required
+value is missing, else `pass`; it is `null` without requirements or `present` fields. Package names are shown as authored;
+they do not establish mapping compatibility or an approved substitution. Resolving
 a definition neither pins it into a project nor changes assignment/placement.
 Native part Value controls normalize the explicit primary quantity. The part
 selection form edits typed requirements, package and MPN; symbol-only Value
@@ -1064,12 +1078,33 @@ the categories shown follow the same rule. **P** (Power) clears it, because powe
 symbols have no orderable option, and keeps the saved placement filters. Below them, **Use
 placement filters**, **Require manufacturer and MPN** and **Require footprint
 and pin map** are the saved Preferences → Libraries placement filters above;
-changing one there saves it. **Library preferences…** opens that page for the
+changing one there saves it. **Package name** and **Manufacturer name** list
+every declared package name and manufacturer name of the loaded sources; choosing
+one keeps only the choices whose package or orderable record has that name, as a
+whole name ignoring case, and **Any package** or **Any manufacturer** clears it.
+A choice with no package, or with no orderable record, never meets a set name, and
+a package name never establishes mapping compatibility or an approved substitute.
+**Library preferences…** opens that page for the
 category and typed parameter filters. A row stays listed while at least one of
 its placement choices meets the active filters, and only the orderable options
 that meet them are listed, searched or selected by an exact MPN, so a search
 cannot bypass them. When manufacturer and MPN are required, Place stays disabled
 until an eligible orderable option is chosen.
+
+**Add to comparison**, under the details of the selected native part, picks that
+part, or its chosen manufacturer part, as a candidate. After two picks, the large
+catalog shows **Comparison** in place of the parts list: one row per category
+field with both values, the requirement and whether the values are the same,
+then each candidate's packages. This is the same comparison as
+`library.compare_parts` (see [Part definitions and categories](#part-definitions-and-categories)),
+so 0.1 µF and 100 nF are the same value and a missing value reads **Unknown**.
+When **Use placement filters** is on and its category is the candidates'
+category, its parameter filters are the requirements: each value shows
+whether it meets or fails them, and a **Suitability** row sums each candidate up.
+A **Present** filter requires only a value. A missing value never meets a requirement. Two candidates of different
+categories show the reason instead of a table. **Close comparison** returns to the
+parts list. Enter on a focused comparison button presses only that button; it
+does not also place the selected part. Comparing never changes the project.
 
 A **Categories** list above **Libraries** shows **All categories**, every loaded
 category name that has rows, with its row count, and, when some rows have no
@@ -1090,8 +1125,10 @@ the dialog size; the side panel is 180 to 640 points wide, and the initial
 preview is narrower so additional results fit beside it.
 
 Live MCP uses `app.set_preferences` for the same discovery settings:
-`builtin_basic_components`, `builtin_power` and an optional complete
-`placement_filter` object. Missing top-level settings stay unchanged, while the
+`builtin_basic_components`, `builtin_power`, `builtin_simulation`, and an optional
+complete `placement_filter` object. Its optional `package_name` (1 to 64 characters)
+and `manufacturer_name` (1 to 128 characters) match the Filters menu's names,
+trimmed and on one line. Missing top-level settings stay unchanged, while the
 filter object replaces its prior criteria. Inspection returns
 `library_preferences` including the exact saved category and typed comparisons.
 Invalid criteria reject the complete settings update before changing preferences,

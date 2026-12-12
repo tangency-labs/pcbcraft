@@ -15,6 +15,7 @@ mod pin_type_labels;
 pub(super) mod publishing;
 mod reference_images;
 pub(super) mod remap;
+pub(super) mod simulation_model;
 #[cfg(test)]
 mod tests;
 mod views;
@@ -1006,14 +1007,15 @@ impl PcbApp {
         );
         self.apply_utilities(&ctx, picked);
         // Like the project workspaces, Assistant focus withholds editing keys but not Preferences.
-        if enabled && !ctx.egui_wants_keyboard_input() && self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_PREFERENCES, &inactive) {
+        let shortcut_focus = || !ctx.egui_wants_keyboard_input() || pcbcraft_chrome::workspace::browser_has_keyboard_focus(&ctx);
+        if enabled && shortcut_focus() && self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_PREFERENCES, &inactive) {
             self.open_preferences();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if enabled && !ctx.egui_wants_keyboard_input() && self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_COMMAND_SEARCH, &inactive) {
+        if enabled && shortcut_focus() && self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_COMMAND_SEARCH, &inactive) {
             self.open_command_search(&ctx);
         }
-        if enabled && !assistant_keys && !ctx.egui_wants_keyboard_input() {
+        if enabled && !assistant_keys && shortcut_focus() {
             // Preserve #418's Shift+Save Publish alias: Save As, Open and the other actions these
             // editors never dispatch are ignored, so extra Shift on FILE_SAVE's chord still reaches
             // Publish unless an action active here is bound to it.
@@ -1161,6 +1163,7 @@ impl PcbApp {
         let title = if kind == Kind::Symbol { "Symbol Editor" } else { "Footprint Editor" };
         let mut tab = doc.ribbon_tab;
         let mut file_action = None;
+        let mut edit_simulation = false;
         let mut browse = false;
         // Other windows may show this document; they repaint when a display toggle changes.
         let display_before = (doc.show_pin_types, doc.show_courtyard);
@@ -1197,6 +1200,20 @@ impl PcbApp {
                         menu_check: None,
                     });
                     file_action = workspace::ribbon_group(ui, "Definition", &tools);
+                    if kind == Kind::Symbol {
+                        workspace::ribbon_separator(ui);
+                        let has_model = doc.session.snapshot().simulation.as_ref().is_some_and(|binding| binding.model.semiconductor().is_some());
+                        let tool = RibbonTool {
+                            icon: ToolIcon::Settings,
+                            label: "Simulation model",
+                            description: "Edit the symbol's SPICE semiconductor parameters",
+                            shortcut: "",
+                            enabled: can_save && has_model,
+                            active: false,
+                            menu_check: None,
+                        };
+                        edit_simulation = workspace::ribbon_group(ui, "Simulation", &[tool]).is_some();
+                    }
                     workspace::ribbon_separator(ui);
                     let browse_tool = [RibbonTool {
                         icon: ToolIcon::Shared("library"),
@@ -1234,6 +1251,9 @@ impl PcbApp {
         }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);
+        } else if edit_simulation {
+            self.message = None;
+            self.library_editors.notice = self.begin_library_simulation_model(id).err();
         } else if browse {
             self.message = None;
             self.library_editors.notice = self.browse_library_beside(ui.ctx(), self.views.active.id()).err();

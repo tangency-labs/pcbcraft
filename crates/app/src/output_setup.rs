@@ -45,6 +45,10 @@ pub(super) struct Draft {
     x: String,
     y: String,
     feedback: Option<Result<(), String>>,
+    /// The board's User layers, offered as the assembly drawing's notes layer.
+    user_layers: Vec<Layer>,
+    /// The chosen notes layer; never saved in a recipe.
+    notes: Option<Uuid>,
 }
 
 impl Draft {
@@ -117,8 +121,9 @@ fn output_stem(name: &str) -> Result<String, String> {
     output_recipe::file_stem_from_name(name_without_extension)
 }
 
-/// Draw the fields using the existing Craft form and selection controls.
-fn form(ui: &mut Ui, draft: &mut Draft) {
+/// Draw the fields using the existing Craft form and selection controls. Returns whether
+/// **Generate assembly drawing** was clicked; it is enabled only when `idle`.
+fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> bool {
     let mut picked = draft.recipe;
     let recipe_keys: Vec<_> = draft.recipes.iter().map(|entry| entry.id.to_string()).collect();
     let options: Vec<_> = std::iter::once((None, "new", "New recipe"))
@@ -194,6 +199,19 @@ fn form(ui: &mut Ui, draft: &mut Draft) {
     if changed {
         draft.feedback = None;
     }
+    ui.separator();
+    ui.label(egui::RichText::new("Assembly drawing").strong());
+    let keys: Vec<_> = draft.user_layers.iter().map(|layer| layer.id.to_string()).collect();
+    let notes: Vec<_> = std::iter::once((None, "none", "None"))
+        .chain(draft.user_layers.iter().zip(&keys).map(|(layer, key)| (Some(layer.id), key.as_str(), layer.name.as_str())))
+        .collect();
+    settings::named_choice(ui, "Notes layer", &mut draft.notes, &notes, &format!("{scope}:notes_layer"));
+    let generate = ui.horizontal_wrapped(|ui| {
+        let clicked = controls::named_button(ui, idle, "Generate assembly drawing", format!("{scope}:assembly_drawing")).clicked();
+        ui.label(shell::dim("One PDF page per side with parts"));
+        clicked
+    });
+    generate.inner
 }
 
 /// Group the physical board and surface films, keeping both groups reachable in narrow windows.
@@ -283,7 +301,9 @@ impl PcbApp {
         let Some(target) = self.output_board() else { return };
         let Some(project) = self.session.project() else { return };
         let Some(board) = project.board_view(target) else { return };
-        let mut layers: Vec<_> = crate::board_panels::ordered_layers(board).into_iter().filter(supports_gerber_layer).collect();
+        let ordered = crate::board_panels::ordered_layers(board);
+        let user_layers = ordered.iter().filter(|layer| layer.purpose == LayerPurpose::User).cloned().collect();
+        let mut layers: Vec<_> = ordered.into_iter().filter(supports_gerber_layer).collect();
         // Keep copper in stack order and pair front/back for each surface process.
         layers.sort_by_key(|layer| {
             let purpose = match layer.purpose {
@@ -323,6 +343,8 @@ impl PcbApp {
             x: "0".into(),
             y: "0".into(),
             feedback: None,
+            user_layers,
+            notes: None,
         }));
     }
 
@@ -333,14 +355,16 @@ impl PcbApp {
             return;
         }
         let stale = self.session.revision() != draft.revision;
+        let idle = !stale && !self.fabrication_exports.busy();
         let mut action = shell::FormAction::None;
+        let mut drawing = false;
         let closing = shell::form_dialog_width(
             ctx,
             "output_setup",
             "Output Setup",
             540.0,
             &mut draft,
-            |ui, draft| form(ui, draft),
+            |ui, draft| drawing = form(ui, draft, idle),
             |ui, draft| {
                 let validation = draft.validated_content();
                 let supported = draft.content.units == Units::Mm && draft.content.assembly_profile.is_none();
@@ -371,6 +395,12 @@ impl PcbApp {
         );
         if closing || action == shell::FormAction::Cancel {
             return;
+        }
+        if drawing {
+            match self.generate_assembly_drawing(ctx, &draft) {
+                Ok(()) => return,
+                Err(error) => self.message = Some(error),
+            }
         }
         match action {
             shell::FormAction::Save => {
@@ -421,6 +451,19 @@ impl PcbApp {
         let source = board_outputs::Source { board: draft.board, opening: draft.opening, kind: board_outputs::Kind::Fabrication };
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.fabrication_exports.start(ctx, source, archive_name(&content.file_stem), archive, directory)?;
+        self.message = None;
+        Ok(())
+    }
+
+    /// Draw the form's board through `BoardView::assembly_drawing`, the function behind the
+    /// `pcb.export_assembly_drawing` command, with the chosen notes layer, then hand the PDF to
+    /// the export slot. A refusal returns the engine's reason; nothing is saved or edited.
+    fn generate_assembly_drawing(&mut self, ctx: &Context, draft: &Draft) -> Result<(), String> {
+        let board = self.session.project().and_then(|project| project.board_view(draft.board)).ok_or("The board is no longer available.")?;
+        let drawing = board.assembly_drawing(draft.notes).map_err(|error| error.to_string())?;
+        let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
+        self.file_notice = None;
+        self.fabrication_exports.start_file(ctx, board_outputs::Kind::Drawing, drawing.name, drawing.bytes, directory)?;
         self.message = None;
         Ok(())
     }

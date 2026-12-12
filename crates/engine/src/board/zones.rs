@@ -457,6 +457,24 @@ pub(crate) fn material(points: &[Point], holes: &[Vec<Point>]) -> Result<pcbcraf
     validate_holes_topology(points, holes)
 }
 
+/// Check whether one ordinary addition fits the board's authored zone, point and zone-layer
+/// budgets. This is useful before allocating the native UUID in a reviewed creation workflow;
+/// the limits are the same ones commit validation enforces, so a board one entry below a
+/// limit still admits the addition and a board at the limit refuses before any allocation.
+pub(super) fn validate_addition_capacity(existing: &[Zone], points: usize, layers: usize) -> Result<(), String> {
+    let count = existing.iter().fold(points, |total, zone| total + point_count(zone));
+    let filled: usize = existing.iter().map(|zone| zone.layers.len()).sum();
+    if existing.len() >= MAX_ZONES || count > MAX_TOTAL_POINTS || layers > MAX_LAYERS || filled + layers > MAX_FILLED_LAYERS {
+        return Err("Zone resource limit exceeded.".into());
+    }
+    Ok(())
+}
+
+/// Count every authored vertex, including the hole rings.
+fn point_count(zone: &Zone) -> usize {
+    zone.points.len() + zone.holes.iter().map(Vec::len).sum::<usize>()
+}
+
 /// Validate all authored records against this physical board; inactive net identities remain inspectable.
 pub(crate) fn validate(project: &Project) -> Result<(), String> {
     let mut check = ZoneValidation::default();
@@ -648,7 +666,9 @@ impl Project {
     /// unique recorded successor (see `Project::reconcile_nets`); ambiguous, removed and older
     /// historical identities stay on the zone and are reported here rather than guessed.
     pub fn zone_net_state(&self, net: Uuid) -> &'static str {
-        match self.net_registry.record(net).map(|r| &r.state) {
+        let records = &self.net_registry.records;
+        let state = records.binary_search_by_key(&net, |record| record.id).ok().map(|index| &records[index].state);
+        match state {
             Some(State::Active {}) => "active",
             Some(State::Ambiguous { .. }) => "ambiguous",
             Some(State::Retired { .. }) => "retired",
@@ -688,7 +708,29 @@ impl<'a> super::view::BoardView<'a> {
         self.project().zone_net_state(net)
     }
 }
+/// Authored ordinary zone inputs with the owner already resolved, before UUID allocation.
+pub(super) struct ZoneDraft {
+    pub layers: Vec<Uuid>,
+    pub net: Uuid,
+    pub points: Vec<Point>,
+    pub holes: Vec<Vec<Point>>,
+    pub options: Options,
+}
+
 impl Session {
+    /// Append one zone to the same-session candidate and publish once. Callers have already
+    /// checked the board and revision, and may have promoted a net in `next` without publishing.
+    pub(super) fn add_zone_to_candidate(&mut self, mut next: Project, draft: ZoneDraft) -> Result<Uuid, CommandError> {
+        let id = crate::fresh_id()?;
+        let ZoneDraft { layers, net, points, holes, options } = draft;
+        let zones = &mut Arc::make_mut(&mut next.board).zones;
+        zones.push(Zone { id, layers, net, points, holes, options });
+        zones.sort_by_key(|zone| zone.id);
+        validate(&next).map_err(CommandError::InvalidParams)?;
+        self.change(next)?;
+        Ok(id)
+    }
+
     /// Add/edit/delete zone intent atomically. Net promotion shares the creation transaction;
     /// malformed paths, foreign owners, stale requests and resource limits publish nothing.
     /// Returns the new zone's ID when `pcb.add_zone` published one, otherwise `None`.
@@ -723,12 +765,9 @@ impl Session {
                     .map(|v| serde_json::from_value::<Uuid>(v.clone()).map_err(|e| CommandError::InvalidParams(e.to_string())))
                     .transpose()?
             };
-            let zones = &mut Arc::make_mut(&mut next.board).zones;
             if command == ADD_ZONE {
-                let id = crate::fresh_id()?;
-                created = Some(id);
                 let z = Zone {
-                    id,
+                    id: crate::fresh_id()?,
                     layers: layer_params(params)?
                         .ok_or_else(|| CommandError::InvalidParams("Choose a copper layer or layers for the zone.".into()))?,
                     net: net.ok_or_else(|| CommandError::InvalidParams("Choose a registered net or a current derived target.".into()))?,
@@ -746,8 +785,14 @@ impl Session {
                         .map_err(|e| CommandError::InvalidParams(e.to_string()))?
                         .unwrap_or_default(),
                 };
-                zones.push(z);
+                created =
+                    Some(self.add_zone_to_candidate(
+                        next,
+                        ZoneDraft { layers: z.layers, net: z.net, points: z.points, holes: z.holes, options: z.options },
+                    )?);
+                return Ok(created);
             } else {
+                let zones = &mut Arc::make_mut(&mut next.board).zones;
                 let id: Uuid = serde_json::from_value(params["zone"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
                 let zone = zones.iter_mut().find(|z| z.id == id).ok_or_else(|| CommandError::InvalidParams("Unknown zone.".into()))?;
                 if let Some(net) = net {
@@ -765,8 +810,8 @@ impl Session {
                 if let Some(v) = params.get("options") {
                     zone.options = serde_json::from_value(v.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
                 }
+                zones.sort_by_key(|z| z.id);
             }
-            zones.sort_by_key(|z| z.id);
         }
         validate(&next).map_err(CommandError::InvalidParams)?;
         if next.board != original.board || next.net_registry != original.net_registry {

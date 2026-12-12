@@ -73,6 +73,16 @@ pub struct FootprintRow {
     pub length_nm: i64,
 }
 
+/// Straight distance from one capacitor pad on a supply net to the nearest pad of one IC on
+/// that net.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DecouplingRow {
+    pub net: String,
+    pub distance_nm: i64,
+    pub capacitor: ReportEndpoint,
+    pub ic: ReportEndpoint,
+}
+
 /// Crossings between the airwires of two nets, or of one net with itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct NetPairRow {
@@ -114,6 +124,14 @@ pub struct PlacementReport {
     pub footprints: Ranked<FootprintRow>,
     pub crossing_net_pairs: Ranked<NetPairRow>,
     pub longest_airwires: Ranked<LongAirwire>,
+    /// Capacitor pads on supply nets by distance to each IC on the same net, farthest first.
+    pub decoupling: Ranked<DecouplingRow>,
+    /// Whether every part on a supply net could be classified. `false` when a part whose
+    /// schematic symbol was deleted cannot be told apart from an IC: `decoupling` may then
+    /// lack rows.
+    pub decoupling_complete: bool,
+    /// Why `decoupling` may lack rows, or `None` when it is complete.
+    pub decoupling_incomplete_reason: Option<String>,
 }
 
 /// Straight pad-to-pad length of one airwire, rounded to the nearest nanometre.
@@ -270,6 +288,9 @@ fn rank_net_pairs(pairs: BTreeMap<(usize, usize), usize>, name: impl Fn(usize) -
     rows.into_iter().map(|(row, _)| row).collect()
 }
 
+/// Finds the symbol an accepted part names once its schematic part is deleted.
+pub type RetiredSymbol<'a> = &'a dyn Fn(&super::update::PartInstanceState) -> Option<std::sync::Arc<crate::schematic::SymbolDefinition>>;
+
 impl BoardView<'_> {
     /// Summarise the airwires the ratsnest draws on this board. `footprints` keeps only
     /// airwires with an end on one of those placements and lists only those placements;
@@ -279,15 +300,27 @@ impl BoardView<'_> {
     /// errors, such as a board without accepted connectivity, are `unavailable`; crossings
     /// among more than [`MAX_CROSSING_NET_PAIRS`] net pairs are `cap_exceeded`, with no
     /// partial totals. A crossing sweep that examines [`MAX_CROSSING_CANDIDATES`] candidate
-    /// pairs stops there and reports crossings as incomplete.
-    pub fn placement_report(self, footprints: Option<&BTreeSet<u64>>, limit: usize) -> Result<PlacementReport, crate::CommandError> {
-        self.placement_report_within(footprints, limit, MAX_CROSSING_CANDIDATES)
+    /// pairs stops there and reports crossings as incomplete. `retired_symbol` finds the symbol
+    /// an accepted part names once its schematic part is deleted, to classify it for `decoupling`.
+    pub fn placement_report(
+        self,
+        footprints: Option<&BTreeSet<u64>>,
+        limit: usize,
+        retired_symbol: RetiredSymbol,
+    ) -> Result<PlacementReport, crate::CommandError> {
+        self.placement_report_within(footprints, limit, MAX_CROSSING_CANDIDATES, retired_symbol)
     }
 
     /// [`Self::placement_report`] with an explicit crossing candidate budget. When the sweep
     /// stops at `budget`, the report keeps the crossings found so far, sets
     /// `crossings_complete` to `false` and names the reason; every other figure is exact.
-    fn placement_report_within(self, footprints: Option<&BTreeSet<u64>>, limit: usize, budget: u64) -> Result<PlacementReport, crate::CommandError> {
+    fn placement_report_within(
+        self,
+        footprints: Option<&BTreeSet<u64>>,
+        limit: usize,
+        budget: u64,
+        retired_symbol: RetiredSymbol,
+    ) -> Result<PlacementReport, crate::CommandError> {
         let ratsnest = self.ratsnest().map_err(crate::CommandError::Unavailable)?;
         let project = self.project();
         let baseline = project.board.baseline.as_ref();
@@ -375,6 +408,7 @@ impl BoardView<'_> {
                 })
             })
             .count();
+        let (decoupling, decoupling_incomplete) = self.decoupling_rows(footprints, limit, retired_symbol);
         Ok(PlacementReport {
             airwires: lines.len(),
             length_nm: lengths.iter().sum(),
@@ -390,8 +424,141 @@ impl BoardView<'_> {
             footprints: Ranked::cut(part_rows.into_iter().map(|(_, row)| row).collect(), limit),
             crossing_net_pairs: Ranked::cut(rank_net_pairs(pairs, net_name), limit),
             longest_airwires: Ranked { omitted: lines.len() - longest.len(), rows: longest_rows },
+            decoupling,
+            decoupling_complete: decoupling_incomplete.is_none(),
+            decoupling_incomplete_reason: decoupling_incomplete,
         })
     }
+
+    /// Distances from capacitor pads to the ICs they may decouple, farthest first. A supply net
+    /// is an accepted net that reaches a `power_in` terminal of a part that is not a capacitor;
+    /// every such part on it is an IC. A capacitor is a part whose symbol's reference prefix
+    /// is `C`. Each capacitor pad on a supply net gets one row per IC on that net, measured
+    /// straight to the nearest pad the IC has on the net, at the pad positions the ratsnest
+    /// uses. Unplaced or unmapped terminals are left out. `footprints` keeps rows whose
+    /// capacitor or IC is one of those placements. Ties rank by capacitor reference and pad,
+    /// then IC reference, then footprint IDs and net index. A part whose symbol was deleted
+    /// keeps its accepted footprint until Update PCB, so it is classified from the symbol the
+    /// accepted baseline names (`retired_symbol`), by primary pin types because its pin
+    /// function choices went with it; when that symbol is not loaded, its saved reference
+    /// still shows a capacitor and nothing shows an IC. Only the
+    /// best `limit` rows are kept while the pairs are counted, so a large board never holds
+    /// every capacitor and IC pair at once.
+    fn decoupling_rows(
+        self,
+        footprints: Option<&BTreeSet<u64>>,
+        limit: usize,
+        retired_symbol: RetiredSymbol,
+    ) -> (Ranked<DecouplingRow>, Option<String>) {
+        let project = self.project();
+        let board = &project.board;
+        let Some(baseline) = board.baseline.as_ref() else { return (Ranked { rows: Vec::new(), omitted: 0 }, None) };
+        let reference = |footprint: u64| board.placement(footprint).and_then(|placement| placement.reference_on(project)).map(str::to_owned);
+        let mut ranked = Vec::new();
+        let mut total = 0usize;
+        let mut unclassified = false;
+        for (net, state) in baseline.nets.iter().enumerate() {
+            // Placed pads of each footprint on this net, and whether that part is a capacitor
+            // or has a supply pin here.
+            let mut parts = BTreeMap::<u64, (bool, bool, Vec<(String, Point)>)>::new();
+            let mut unknown = false;
+            for key in &state.terminals {
+                let Some(footprint) = board.by_component.get(&key.component).and_then(|&index| board.footprints.get(index)) else { continue };
+                let (capacitor, supply) = match project.components.get(&key.component) {
+                    Some(part) => (
+                        part.definition.reference_prefix() == "C",
+                        part.definition
+                            .pins()
+                            .iter()
+                            .any(|pin| pin.number == key.terminal && project.effective_pin(part, pin).1 == crate::schematic::ElectricalType::PowerIn),
+                    ),
+                    None => match baseline.components.get(&key.component) {
+                        Some(retired) => match retired_symbol(retired) {
+                            Some(symbol) => {
+                                let pin = symbol.pins().iter().find(|pin| pin.number == key.terminal);
+                                let power = crate::schematic::ElectricalType::PowerIn;
+                                // The deleted part no longer records its chosen function. The
+                                // supply role is still known if every function agrees on it.
+                                let ambiguous = pin.is_some_and(|pin| {
+                                    pin.alternates.iter().any(|function| (function.electrical_type == power) != (pin.electrical_type == power))
+                                });
+                                unknown |= ambiguous;
+                                (symbol.reference_prefix() == "C", !ambiguous && pin.is_some_and(|pin| pin.electrical_type == power))
+                            }
+                            None => {
+                                unknown = true;
+                                (retired.reference.split(|c: char| !c.is_ascii_alphabetic()).next() == Some("C"), false)
+                            }
+                        },
+                        None => continue,
+                    },
+                };
+                let entry = parts.entry(footprint.id).or_default();
+                entry.0 = capacitor;
+                entry.1 |= supply;
+                for number in footprint.pads_for(&key.terminal) {
+                    if let Some(position) = footprint.pad_position(number, board) {
+                        entry.2.push((number.as_str().to_owned(), position));
+                    }
+                }
+            }
+            // An unclassified part could be a capacitor or an IC, so it matters on any net it shares.
+            unclassified |= unknown && parts.len() > 1;
+            let end = |footprint: u64, (pad, position): &(String, Point)| ReportEndpoint {
+                footprint: format!("footprint-{footprint}"),
+                reference: reference(footprint),
+                pad: pad.clone(),
+                position: *position,
+            };
+            let ics: Vec<_> = parts.iter().filter(|(_, (capacitor, supply, pads))| !capacitor && *supply && !pads.is_empty()).collect();
+            for (&capacitor, (_, _, pads)) in parts.iter().filter(|(_, (capacitor, _, _))| *capacitor) {
+                for pad in pads {
+                    for &(&ic, (_, _, ic_pads)) in &ics {
+                        if footprints.is_some_and(|set| !set.contains(&capacitor) && !set.contains(&ic)) {
+                            continue;
+                        }
+                        let Some((distance_nm, nearest)) = ic_pads
+                            .iter()
+                            .map(|other| (airwire_length_nm(pad.1, other.1), other))
+                            .min_by_key(|(distance, other)| (*distance, &other.0))
+                        else {
+                            continue;
+                        };
+                        let row = DecouplingRow {
+                            net: baseline.net_name(net).unwrap_or_else(|| "Unresolved net".into()),
+                            distance_nm,
+                            capacitor: end(capacitor, pad),
+                            ic: end(ic, nearest),
+                        };
+                        total += 1;
+                        ranked.push((
+                            (Reverse(distance_nm), row.capacitor.reference.clone(), pad.0.clone(), row.ic.reference.clone(), capacitor, ic, net),
+                            row,
+                        ));
+                        if ranked.len() >= limit.saturating_mul(2).max(64) {
+                            settle_decoupling(&mut ranked, limit);
+                        }
+                    }
+                }
+            }
+        }
+        settle_decoupling(&mut ranked, limit);
+        let incomplete = unclassified.then(|| {
+            "A part whose schematic symbol was deleted could not be classified from the accepted board, so decoupling rows may be missing; Update PCB accepts its removal."
+                .to_owned()
+        });
+        (Ranked { omitted: total - ranked.len(), rows: ranked.into_iter().map(|entry| entry.1).collect() }, incomplete)
+    }
+}
+
+/// Ranking key of one decoupling row: distance (farthest first), capacitor reference and pad,
+/// IC reference, then capacitor ID, IC ID and net index.
+type DecouplingKey = (Reverse<i64>, Option<String>, String, Option<String>, u64, u64, usize);
+
+/// Sort ranked decoupling entries and drop all but the best `limit`.
+fn settle_decoupling(ranked: &mut Vec<(DecouplingKey, DecouplingRow)>, limit: usize) {
+    ranked.sort_by(|a, b| a.0.cmp(&b.0));
+    ranked.truncate(limit);
 }
 
 impl crate::Session {
@@ -417,7 +584,8 @@ impl crate::Session {
                     .collect::<Result<BTreeSet<u64>, _>>()?,
             ),
         };
-        let report = view.placement_report(footprints.as_ref(), limit)?;
+        let report =
+            view.placement_report(footprints.as_ref(), limit, &|state| self.libraries.symbol(&state.library, &state.definition, state.revision))?;
         let mut value = serde_json::to_value(&report).map_err(|error| crate::CommandError::Unavailable(error.to_string()))?;
         value["version"] = json!(REPORT_VERSION);
         value["board"] = json!(board.board);

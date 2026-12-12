@@ -173,10 +173,10 @@ impl PcbApp {
         }
     }
 
-    /// Canvas edits cannot operate on geometry that the canvas cannot pick or edit.
+    /// Refuse unsupported teardrop intents without blocking edits to ordinary objects beside arcs.
     fn require_canvas_clipboard_board(&self) -> Result<(), String> {
         let board = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target)).ok_or("No board is open.")?;
-        board.require_linear_copper()
+        board.require_no_teardrops()
     }
 
     /// Reject canvas paste if the board or clipboard fragment contains unsupported copper geometry.
@@ -431,7 +431,7 @@ impl PcbApp {
         let valid = enabled
             && !authored_tool(&view.board)
             && view.accepts(placement.source, &self.session)
-            && !ctx.egui_wants_keyboard_input()
+            && !crate::clipboard::clipboard_keyboard_blocked(ctx)
             && !ctx.input(|i| i.events.iter().any(|event| matches!(event, Event::WindowFocused(false))));
         if !valid || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             view.board.clipboard = State::default();
@@ -462,7 +462,7 @@ impl PcbApp {
             view.board.clipboard.paste = Some(placement.clone());
         }
         let rect = ui.available_rect_before_wrap();
-        let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
+        let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|_| ui.rect_contains_pointer(rect));
         let at = pointer.map(|p| view.camera.snap(p, rect)).unwrap_or_else(|| placement.fragment.anchor());
         let candidate = placement.preview.at(at, placement.options.items.quarter_turns);
         let error = candidate.as_ref().err().map(ToString::to_string);
@@ -620,7 +620,7 @@ impl PcbApp {
     pub(super) fn select_all_board(&mut self) {
         let Some(project) = self.session.project() else { return };
         let Some(board) = self.views.active.board.target.and_then(|t| project.board_view(t)) else { return };
-        if let Err(error) = board.require_linear_copper() {
+        if let Err(error) = board.require_no_teardrops() {
             self.message = Some(error);
             return;
         }

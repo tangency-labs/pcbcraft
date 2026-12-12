@@ -65,7 +65,8 @@ Copy, Cut, Duplicate and Paste carry drawings with the rest of the selection,
 onto the same sheet or another one; paste rotation turns them with the fragment.
 Each pasted drawing gets a new identity. **Move to New Sheet…** moves circuitry,
 so it carries selected drawings only together with at least one symbol or net
-label.
+label. **Merge into Parent Sheet…** moves the child sheet's drawings onto the parent
+with everything else.
 
 The schematic PDF export draws each drawing on its own sheet's page at its line
 width, beneath the wires and symbols, in the label ink when printing in colour.
@@ -97,7 +98,8 @@ are `{"x_nm":…,"y_nm":…}`. A rectangle is stored with `start` as its top-lef
 corner. Like other sheet edits, each command takes `expected_revision`, an
 optional `sheet` and `dry_run`. An edit that changes nothing records no step.
 
-Project inspection lists each sheet's drawings under `schematic.graphics`.
+Project inspection lists each sheet's drawings under `schematic.graphics`, and
+`schematic.inspect_sheet` pages them as the `graphics` kind.
 Selection-based commands such as `schematic.move_items`,
 `schematic.mirror_items`, `schematic.delete_items`, `schematic.copy`,
 `schematic.cut` and `schematic.split_sheet` accept drawing IDs in the

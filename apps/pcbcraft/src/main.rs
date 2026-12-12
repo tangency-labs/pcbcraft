@@ -70,6 +70,10 @@ fn native_options() -> eframe::NativeOptions {
     }
 }
 
+/// Read the command line and open the desktop window. A usage error prints to stderr and exits
+/// with status 2 before any window opens. Otherwise the app starts with the integrated title bar
+/// and the animated launch splash, then opens a project named on the command line. A launch with
+/// a live MCP connection file skips the splash and starts that connection.
 fn main() -> eframe::Result {
     // Usage errors exit before the window is created, so a mistyped command line never opens one.
     let mut startup = match startup_options(std::env::args_os()) {
@@ -87,6 +91,8 @@ fn main() -> eframe::Result {
             // additional full-sized temporaries on Windows' 1 MiB debug startup stack.
             let mut app = Box::new(PcbApp::new(cc));
             app.set_integrated_titlebar(true);
+            // A launch driven by an MCP client starts straight at the window it will control.
+            app.set_launch_splash(startup.connection_file.is_none());
             if let Some(path) = startup.project.take() {
                 app.set_startup_project(path);
             }

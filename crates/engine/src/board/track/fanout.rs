@@ -499,6 +499,7 @@ impl<'q> Planner<'q> {
                     diameter_nm,
                     drill_nm,
                     test_points: Default::default(),
+                    stitch_group: None,
                 };
                 let stub = Track { id: crate::fresh_id()?, locked: false, layer, width_nm, start: center, end: at };
                 self.overlay.add(via.id, via_contour, self.copper.clone(), Some(index))?;
