@@ -235,6 +235,9 @@ fn saved_mask_rule_round_trips_and_unset_keeps_bytes() {
 
     set_rules(&mut s, json!(Values { clearance_nm: 250_000, ..Values::default() }), None).unwrap();
     assert_eq!(view(&s).effective_rules().solder_mask.min_mask_sliver_nm, Some(100_000), "omitted mask rules are kept");
+    for array in [json!([]), json!([100_000])] {
+        assert!(set_rules(&mut s, json!(Values::default()), Some(array)).is_err(), "an array cannot clear or set mask rules");
+    }
     set_rules(&mut s, json!(Values::default()), Some(json!({}))).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), plain);
     for bad in [json!({"min_mask_sliver_nm":-1}), json!({"min_mask_sliver_nm":null}), json!({"other_nm":1})] {
