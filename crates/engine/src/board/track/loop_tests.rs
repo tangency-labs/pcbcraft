@@ -4236,6 +4236,15 @@ fn via_inspection_rebuilds_when_loop_removal_changes_candidate_and_reuses_when_u
         (s, front, a, b, old_tracks)
     };
 
+    let inspected_track_ids = |inspection: &Value| -> Vec<Uuid> {
+        inspection["project"]["boards"][0]["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| serde_json::from_value(row["id"].clone()).unwrap())
+            .collect()
+    };
+
     // 1) `remove_loops: true` + `replacements: []` + `with_via_inspection()` where cleanup removes
     //    the old detour: returned inspection must match `s.inspect()` and omit deleted tracks.
     {
@@ -4254,6 +4263,8 @@ fn via_inspection_rebuilds_when_loop_removal_changes_candidate_and_reuses_when_u
         let prepared = job.take_result().unwrap().unwrap();
         assert_eq!(prepared.loop_removal().unwrap().removed_tracks, old_tracks);
         let inspection = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
+        let inspected_tracks = inspected_track_ids(&inspection);
+        assert!(old_tracks.iter().all(|id| !inspected_tracks.contains(id)), "removed tracks must be absent from returned inspection");
         assert_eq!(inspection, s.inspect());
         let current = all_tracks(&s);
         assert!(old_tracks.iter().all(|id| !current.contains(id)));
@@ -4288,6 +4299,8 @@ fn via_inspection_rebuilds_when_loop_removal_changes_candidate_and_reuses_when_u
         let prepared = job.take_result().unwrap().unwrap();
         assert!(!prepared.loop_removal().unwrap().changed());
         let inspection = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
+        let inspected_tracks = inspected_track_ids(&inspection);
+        assert!(old_tracks.iter().all(|id| inspected_tracks.contains(id)));
         assert_eq!(inspection, s.inspect());
         let current = all_tracks(&s);
         assert!(old_tracks.iter().all(|id| current.contains(id)));
@@ -4296,7 +4309,7 @@ fn via_inspection_rebuilds_when_loop_removal_changes_candidate_and_reuses_when_u
     // 3) Plain `remove_loops: true` (without `replacements`) + `with_via_inspection()` also
     //    produces a matching inspection whether cleanup changed the candidate or not.
     for (old_w, new_w, expect_changed) in [(DEFAULT_WIDTH_NM, DEFAULT_WIDTH_NM, true), (500_000, 250_000, false)] {
-        let (mut s, front, a, b, _) = build(old_w);
+        let (mut s, front, a, b, old_tracks) = build(old_w);
         let params = json!({
             "board": board(&s),
             "layer": front,
@@ -4310,6 +4323,49 @@ fn via_inspection_rebuilds_when_loop_removal_changes_candidate_and_reuses_when_u
         let prepared = job.take_result().unwrap().unwrap();
         assert_eq!(prepared.loop_removal().unwrap().changed(), expect_changed);
         let inspection = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
+        let inspected_tracks = inspected_track_ids(&inspection);
+        assert_eq!(old_tracks.iter().all(|id| !inspected_tracks.contains(id)), expect_changed);
+        assert_eq!(inspection, s.inspect());
+    }
+
+    // 4) Interactive route with non-empty displacements (`replacements` + `via_moves`) and
+    //    `remove_loops: true` + `with_via_inspection()`: removed detour tracks must be absent
+    //    from the returned inspection while the displaced neighbor copper remains present.
+    {
+        let (mut s, front, a, b, old_tracks) = build(DEFAULT_WIDTH_NM);
+        let nb_start = at(a.x_nm, -20 * MM);
+        let nb_end = at(b.x_nm, -20 * MM);
+        add(&mut s, front, 150_000, &[nb_start, nb_end]);
+        let nb_track_id = all_tracks(&s).into_iter().find(|id| !old_tracks.contains(id)).unwrap();
+        let nb_via_orig = at(a.x_nm - 15 * MM, -20 * MM);
+        let nb_via_moved = at(a.x_nm - 15 * MM, -22 * MM);
+        s.apply(ADD_VIA, &json!({"board": board(&s), "at": nb_via_orig, "expected_revision": s.revision()})).unwrap();
+        let nb_via_id = all_vias(&s)[0];
+        let nb_replacement = vec![nb_start, at(a.x_nm + 2 * MM, -22 * MM), at(b.x_nm - 2 * MM, -22 * MM), nb_end];
+
+        let params = json!({
+            "board": board(&s),
+            "layer": front,
+            "width_nm": DEFAULT_WIDTH_NM,
+            "points": detour(a, b, -6 * MM),
+            "replacements": [{"track": nb_track_id, "points": nb_replacement}],
+            "via_moves": [{"via": nb_via_id, "at": nb_via_moved}],
+            "remove_loops": true,
+            "expected_revision": s.revision(),
+        });
+        let preparation = s.copper_preparation(tests::view(&s).target).unwrap();
+        let mut job = s.prepare_interactive_route_with(&preparation, &params).unwrap().with_via_inspection();
+        while !job.step(1) {}
+        let prepared = job.take_result().unwrap().unwrap();
+        assert_eq!(prepared.loop_removal().unwrap().removed_tracks, old_tracks);
+        let inspection = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
+        let inspected_tracks = inspected_track_ids(&inspection);
+        assert!(old_tracks.iter().all(|id| !inspected_tracks.contains(id)), "removed detour tracks must be absent from returned inspection");
+        assert!(inspected_tracks.contains(&nb_track_id), "displaced neighbor track must remain in returned inspection");
+        let inspected_vias = inspection["project"]["boards"][0]["vias"].as_array().unwrap();
+        assert_eq!(inspected_vias.len(), 1);
+        assert_eq!(inspected_vias[0]["id"], json!(nb_via_id));
+        assert_eq!(inspected_vias[0]["at"], json!(nb_via_moved));
         assert_eq!(inspection, s.inspect());
     }
 }
