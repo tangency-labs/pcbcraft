@@ -794,11 +794,8 @@ fn board_rules_mcp_discovery_authorship_and_diagnostics_agree() {
     assert_eq!(drill_report["design_check"]["sources"]["max_plated_drill_nm"]["kind"], "board");
     let weaken = call(&mut s, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":{"board":board,"min_non_plated_drill_nm":400_000}}));
     assert_eq!(weaken["isError"], true);
-    let weaken_slot = call(
-        &mut s,
-        "execute",
-        json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":{"board":board,"min_non_plated_slot_width_nm":500_000}}),
-    );
+    let weaken_slot =
+        call(&mut s, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":{"board":board,"min_non_plated_slot_width_nm":500_000}}));
     assert_eq!(weaken_slot["isError"], true);
 }
 

@@ -358,10 +358,7 @@ fn hole_drill_rules_validate_persist_override_and_decode_legacy_rules() {
     );
     assert!(
         session
-            .apply(
-                SET_RULES,
-                &json!({"board":board,"expected_revision":session.revision(),"rules":authored,"min_non_plated_slot_width_nm":500_000})
-            )
+            .apply(SET_RULES, &json!({"board":board,"expected_revision":session.revision(),"rules":authored,"min_non_plated_slot_width_nm":500_000}))
             .is_err()
     );
 

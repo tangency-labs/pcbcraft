@@ -1931,15 +1931,27 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::board::transform::ALIGN_FOOTPRINTS | crate::SET_FOOTPRINT_TRANSFORM => {
                 assert!(props.remove("dry_run").is_some());
             }
-            // Optional report paging (#276) and drill-spacing (#906) inputs; every other check
-            // field is unchanged.
+            // Optional report paging (#276), drill-spacing (#906) and per-hole-kind drill range
+            // inputs; every other check field is unchanged.
             crate::board::drc::CHECK_DESIGN => {
                 for field in ["offset", "after", "limit", "fingerprint", "hole_to_hole_nm", "hole_to_copper_nm"] {
                     assert!(props.remove(field).is_some(), "{field}");
                 }
+                for field in board::rules::HOLE_DRILL_LIMIT_FIELDS {
+                    assert!(props.remove(*field).is_some(), "{field}");
+                }
             }
             crate::board::rules::SET_RULES => {
                 assert!(props.remove("hole_spacing").is_some());
+                for field in board::rules::HOLE_DRILL_LIMIT_FIELDS {
+                    assert!(props.remove(*field).is_some(), "{field}");
+                }
+            }
+            crate::net_classes::CREATE | crate::net_classes::UPDATE => {
+                let rules = props["rules"]["properties"].as_object_mut().unwrap();
+                for field in ["min_plated_drill_nm", "max_plated_drill_nm", "min_plated_slot_width_nm", "max_plated_slot_width_nm"] {
+                    assert!(rules.remove(field).is_some(), "{name}:{field}");
+                }
             }
             board::fabrication::EXPORT_FABRICATION => {
                 assert!(props.remove("recipe").is_some());

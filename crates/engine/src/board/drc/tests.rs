@@ -760,10 +760,7 @@ fn per_hole_kind_drill_size_ranges_done_test_boundaries_and_parity() {
         .filter(|v| v["kind"] == "non_plated_slot_width")
         .map(|v| v["items"].clone())
         .collect();
-    assert!(
-        !np_slot_items.contains(&json!([format!("{fp}:np_slot:1")])),
-        "0.6 mm x 2.0 mm slot should pass 1.0 mm max width: {np_slot_items:?}"
-    );
+    assert!(!np_slot_items.contains(&json!([format!("{fp}:np_slot:1")])), "0.6 mm x 2.0 mm slot should pass 1.0 mm max width: {np_slot_items:?}");
     // SMD pad 4 is never flagged.
     let smd_key = format!("{fp}:4");
     assert!(report.violations.iter().all(|v| !v.items.iter().any(|i| i == &smd_key)));
