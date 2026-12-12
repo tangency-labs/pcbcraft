@@ -40,9 +40,11 @@ pub(crate) fn render(size: [u32; 2], dark: bool, paint: impl FnOnce(&Painter, Re
 }
 
 /// The textures a single pass uploaded, with later patches applied.
-fn textures(delta: TexturesDelta) -> Result<HashMap<TextureId, ColorImage>, String> {
+fn textures(mut delta: TexturesDelta) -> Result<HashMap<TextureId, ColorImage>, String> {
     let mut textures = HashMap::new();
-    for (id, patches) in delta.set {
+    let uploads = std::mem::take(&mut delta.set);
+    delta.clear();
+    for (id, patches) in uploads {
         for patch in patches {
             let ImageData::Color(image) = patch.image;
             let Some([left, top]) = patch.pos else {
