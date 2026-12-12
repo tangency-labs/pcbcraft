@@ -4456,7 +4456,7 @@ fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
         )
         .unwrap();
         let via_id = all_vias(&s)[0];
-        {
+        let orig_local_net = {
             let mut project = s.project().unwrap().clone();
             let board_data = std::sync::Arc::make_mut(&mut project.board);
             board_data.local_nets = std::sync::Arc::new(
@@ -4471,8 +4471,10 @@ fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
                 )
                 .unwrap(),
             );
+            let net = board_data.local_nets.copper(old_id).unwrap();
             s.open_snapshot(std::sync::Arc::new(project));
-        }
+            net
+        };
         let report = reroute(&mut s, front, w, &rounded_route, false);
         assert_eq!(report["changed"], true, "+1 nm shifted via clears rounded tail: {report}");
         assert_eq!(report["removed_tracks"], json!([old_id]));
@@ -4481,7 +4483,7 @@ fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
         let tail_id: Uuid = serde_json::from_value(splits[0]["kept_tracks"][0].clone()).unwrap();
         let copper_after = tests::view(&s).copper().unwrap();
         assert_ne!(copper_after.tracks[&tail_id], copper_after.vias[&via_id]);
-        assert_eq!(s.project().unwrap().board.local_nets.copper(tail_id), Some(1));
+        assert_eq!(s.project().unwrap().board.local_nets.copper(tail_id), Some(orig_local_net));
     }
 
     // 1c) Exact on-center split at (3_600_000, 1_500_000) with the unshifted 0.231 nm via
