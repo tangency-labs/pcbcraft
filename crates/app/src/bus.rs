@@ -555,7 +555,7 @@ mod tests {
                 let paper = pcbcraft_chrome::paper::Appearance { canvas: other, surround, paper: None };
                 let surface = |x_nm| crate::schematic_canvas::surface_at(project, Point { x_nm, y_nm: 0 }, paper);
                 assert_eq!([surface(0), surface(25_400_000)], [surround, other], "the bus crosses the page edge");
-                paint(ui, ui.max_rect(), &Camera::default(), project, None, None, None, paper);
+                paint(&ui.painter_at(ui.max_rect()), ui.max_rect(), &Camera::default(), project, None, None, None, paper);
             });
             h.run();
             let lines = h.output().shapes.iter().filter_map(|shape| match &shape.shape {
