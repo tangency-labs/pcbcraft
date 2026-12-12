@@ -576,6 +576,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("sheet.rename", Edit, json!({"sheet":sheet,"name":"Control","expected_revision":null})),
             ("sheet.set_page", Edit, json!({"sheet":sheet,"paper":"a3","orientation":"portrait","expected_revision":null})),
             ("sheet.set_template", Edit, json!({"sheet":sheet,"template":null,"expected_revision":null})),
+            ("simulation.set_setup", Edit, json!({"sheet":sheet,"configuration":{"playback_speed":2.0},"expected_revision":null})),
             ("template.list", Read, json!({})),
         ],
     );
