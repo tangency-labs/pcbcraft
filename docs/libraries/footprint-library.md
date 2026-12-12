@@ -205,6 +205,42 @@ editing the footprint hides the old result.
 Select **Run check** to compare again. The maximum deviation and pass/fail
 limit are shown in exact nanometers.
 
+### Footprints generated from a land pattern
+
+The read-only `library.generate_land_pattern_footprint` command builds a new
+footprint draft from the same `input` (`board::land_pattern::generate`). The
+`footprint` parameter names it: an explicit `id` and display `name`, never
+derived from each other; `body_length` limits along the lead rows, required for
+`gull_wing` and refused for `chip`; and optional `reference_prefix` (default
+`U`, at most 4 bytes in UTF-8) and `default_value` (default the name, at most 256
+bytes). A gull-wing `input` must include
+`body_width`. The reply has `standard_edition`, `pattern`, the authoring
+`item` and `saved: false`; no library, document, project or history changes,
+including in read-only sessions and live or headless MCP with `inspect: false`.
+Pass the `item` to `library.prepare_publication` to publish it like any other
+footprint.
+
+The draft is in IPC-7351 zero orientation, with the calculator's lands and
+values before round-off:
+
+- one rectangular surface pad per computed land, so
+  `library.check_land_pattern_deviation` with the same `input` reports zero
+  deviation;
+- a fabrication rectangle of the nominal body (the midpoint of each limit): a
+  chip's `lead_span` by `terminal_width`, a gull-wing's `body_width` by
+  `body_length`;
+- a courtyard rectangle around every land and the maximum body, grown by the
+  courtyard excess of the selected IPC-7351 table;
+- silkscreen lines along the two body edges that cross the gap between the land
+  rows, just outside the maximum body, stopping the default silkscreen pad
+  clearance (0.25 mm) plus half the default 0.15 mm silkscreen stroke short of the
+  lands. When the gap is too narrow, as on small chips, the lines are left out.
+  Gull-wing drafts also get a pin 1 bar, the width of land 1 and the same
+  distance beyond its outer end along the row.
+
+The source summary records the edition, table and density level. The Footprint
+Editor dialog is not available yet.
+
 ## Definition and placement contract
 
 The [footprint format specification](footprint-schema.md) defines field ownership,
