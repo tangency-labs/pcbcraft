@@ -481,14 +481,14 @@ fn ambiguous_meeting_outlines_report_ambiguity_with_drawing_ids() {
         assert_eq!(ambiguous[0].items, ids, "({x},{y},{size}): {report:#?}");
     }
 }
-/// Build a validated library footprint holding plated circular drills, a plated slot, an SMD pad
-/// and non-plated circular holes, and place it on a board.
+/// Build a validated library footprint holding plated circular drills, a plated slot, an SMD pad,
+/// non-plated circular holes and non-plated mechanical slots, and place it on a board.
 fn mixed_holes_board(setup_layers: bool) -> Session {
     use crate::{
         ASSIGN_FOOTPRINT, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR,
         board::{
             definition::{CURRENT_FORMAT, CircularNpth, CopperBinding, FootprintDefinition, PadShape, RectPad, Source},
-            slot::PlatedSlot,
+            slot::{MechanicalSlot, PlatedSlot},
         },
     };
     let library_id = "mixed-holes-lib";
@@ -575,7 +575,35 @@ fn mixed_holes_board(setup_layers: bool) -> Session {
             CircularNpth { center: Point { x_nm: 5_000_000, y_nm: 15_000_000 }, diameter_nm: 200_000, machining: Vec::new() },
             CircularNpth { center: Point { x_nm: 15_000_000, y_nm: 5_000_000 }, diameter_nm: 8_000_000, machining: Vec::new() },
         ],
-        mechanical_slots: Vec::new(),
+        mechanical_slots: vec![
+            // Slot 1: 0.6 mm x 2.0 mm non-plated slot (measured by width 0.6 mm, not length 2.0 mm).
+            MechanicalSlot {
+                center: Point { x_nm: 25_000_000, y_nm: 5_000_000 },
+                width_nm: 600_000,
+                length_nm: 2_000_000,
+                rotation_mdeg: 0,
+                mounting_mask: false,
+                opposite_mask: false,
+            },
+            // Slot 2: 0.3 mm x 1.2 mm non-plated slot (NPTH slot min-limit and boundary test).
+            MechanicalSlot {
+                center: Point { x_nm: 25_000_000, y_nm: 15_000_000 },
+                width_nm: 300_000,
+                length_nm: 1_200_000,
+                rotation_mdeg: 90_000,
+                mounting_mask: false,
+                opposite_mask: false,
+            },
+            // Slot 3: 5.0 mm x 8.0 mm non-plated slot (NPTH slot max-limit and boundary test).
+            MechanicalSlot {
+                center: Point { x_nm: 35_000_000, y_nm: 5_000_000 },
+                width_nm: 5_000_000,
+                length_nm: 8_000_000,
+                rotation_mdeg: 0,
+                mounting_mask: false,
+                opposite_mask: false,
+            },
+        ],
         user_layers: Vec::new(),
         layer_artwork: Vec::new(),
         fields: Vec::new(),
@@ -643,7 +671,7 @@ fn per_hole_kind_drill_size_ranges_done_test_boundaries_and_parity() {
 
     // Default rules pass every supported hole size without findings.
     let default_report = check(&s);
-    for kind in [Kind::ViaDrill, Kind::PlatedDrill, Kind::PlatedSlotWidth, Kind::NonPlatedDrill] {
+    for kind in [Kind::ViaDrill, Kind::PlatedDrill, Kind::PlatedSlotWidth, Kind::NonPlatedDrill, Kind::NonPlatedSlotWidth] {
         assert_eq!(count(&default_report, kind), 0, "unexpected {kind:?} on default rules");
     }
 
@@ -679,7 +707,9 @@ fn per_hole_kind_drill_size_ranges_done_test_boundaries_and_parity() {
     );
 
     // Issue #1279: 0.2 mm NPTH < 0.3 mm min (0.4 mm NPTH passes!), 6 mm PTH > 5 mm max,
-    // plated slot checked by width (0.5 mm) not length (1.5 mm), NPTH max 6 mm flags 8 mm NPTH.
+    // plated slot checked by width (0.5 mm) not length (1.5 mm), NPTH max 6 mm flags 8 mm NPTH,
+    // and non-plated slots checked by width (0.6 mm passes 0.5..=4.0 mm even though length is 2.0 mm;
+    // 0.3 mm < 0.5 mm min and 5.0 mm > 4.0 mm max fail).
     let authored = Rules {
         min_via_drill_nm: 150_000,
         min_plated_drill_nm: 300_000,
@@ -688,6 +718,8 @@ fn per_hole_kind_drill_size_ranges_done_test_boundaries_and_parity() {
         max_plated_slot_width_nm: 1_000_000,
         min_non_plated_drill_nm: 300_000,
         max_non_plated_drill_nm: 6_000_000,
+        min_non_plated_slot_width_nm: 500_000,
+        max_non_plated_slot_width_nm: 4_000_000,
         ..Rules::default()
     };
     s.apply(SET_RULES, &set_rules_params(board, s.revision(), Some(authored))).unwrap();
@@ -708,6 +740,30 @@ fn per_hole_kind_drill_size_ranges_done_test_boundaries_and_parity() {
     let npth_high = report.violations.iter().find(|v| v.items == vec![format!("{fp}:npth:3")]).unwrap();
     assert_eq!(npth_high.kind, Kind::NonPlatedDrill);
     assert!(npth_high.message.contains("8.000 mm") && npth_high.message.contains("6.000 mm maximum"), "{}", npth_high.message);
+    // Non-plated slot 1 (0.6 mm width, 2.0 mm length) passes 0.5..=4.0 mm; slot 2 (0.3 mm < 0.5 mm)
+    // and slot 3 (5.0 mm > 4.0 mm) fail -> 2 NonPlatedSlotWidth.
+    assert_eq!(count(&report, Kind::NonPlatedSlotWidth), 2, "{report:#?}");
+    let np_slot_low = report.violations.iter().find(|v| v.items == vec![format!("{fp}:np_slot:2")]).unwrap();
+    assert_eq!(np_slot_low.kind, Kind::NonPlatedSlotWidth);
+    assert_eq!(np_slot_low.at, Point { x_nm: 27_000_000, y_nm: 18_000_000 });
+    assert!(np_slot_low.message.contains("0.300 mm") && np_slot_low.message.contains("0.500 mm minimum"), "{}", np_slot_low.message);
+    let np_slot_high = report.violations.iter().find(|v| v.items == vec![format!("{fp}:np_slot:3")]).unwrap();
+    assert_eq!(np_slot_high.kind, Kind::NonPlatedSlotWidth);
+    assert_eq!(np_slot_high.at, Point { x_nm: 37_000_000, y_nm: 8_000_000 });
+    assert!(np_slot_high.message.contains("5.000 mm") && np_slot_high.message.contains("4.000 mm maximum"), "{}", np_slot_high.message);
+    // Verify non-plated slot 1 (0.6 mm width, 2.0 mm length) passes max 1.0 mm (checked by width, not length).
+    let np_slot_width_not_length = s.check_design(&json!({"board": board, "max_non_plated_slot_width_nm": 1_000_000})).unwrap();
+    let np_slot_items: Vec<_> = np_slot_width_not_length["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["kind"] == "non_plated_slot_width")
+        .map(|v| v["items"].clone())
+        .collect();
+    assert!(
+        !np_slot_items.contains(&json!([format!("{fp}:np_slot:1")])),
+        "0.6 mm x 2.0 mm slot should pass 1.0 mm max width: {np_slot_items:?}"
+    );
     // SMD pad 4 is never flagged.
     let smd_key = format!("{fp}:4");
     assert!(report.violations.iter().all(|v| !v.items.iter().any(|i| i == &smd_key)));
@@ -734,36 +790,46 @@ fn per_hole_kind_drill_size_ranges_done_test_boundaries_and_parity() {
         max_plated_slot_width_nm: 500_000,
         min_non_plated_drill_nm: 200_000,
         max_non_plated_drill_nm: 8_000_000,
+        min_non_plated_slot_width_nm: 300_000,
+        max_non_plated_slot_width_nm: 5_000_000,
         ..Rules::default()
     };
     s.apply(SET_RULES, &set_rules_params(board, s.revision(), Some(exact))).unwrap();
     let clean = view(&s).check_design(exact);
-    for kind in [Kind::ViaDrill, Kind::PlatedDrill, Kind::PlatedSlotWidth, Kind::NonPlatedDrill] {
+    for kind in [Kind::ViaDrill, Kind::PlatedDrill, Kind::PlatedSlotWidth, Kind::NonPlatedDrill, Kind::NonPlatedSlotWidth] {
         assert_eq!(count(&clean, kind), 0, "boundary equality failed for {kind:?}: {clean:#?}");
     }
 
-    // Reset board rules to defaults before testing slot max (0.5 mm > 0.4 mm max) + direct/CheckJob parity.
+    // Reset board rules to defaults before testing slot max (plated 0.5 mm > 0.4 mm max;
+    // non-plated 0.6 mm & 5.0 mm > 0.4 mm max) + direct/CheckJob parity.
     s.apply(SET_RULES, &set_rules_params(board, s.revision(), None)).unwrap();
-    let over_slot = s.check_design(&json!({"board": board, "max_plated_slot_width_nm": 400_000})).unwrap();
+    let over_slot_params = json!({"board": board, "max_plated_slot_width_nm": 400_000, "max_non_plated_slot_width_nm": 400_000});
+    let over_slot = s.check_design(&over_slot_params).unwrap();
     assert_eq!(over_slot["counts"]["plated_slot_width"], 1);
+    assert_eq!(over_slot["counts"]["non_plated_slot_width"], 2);
     for budget in [1, 3, 256] {
-        let mut job = s.design_check_job(&json!({"board": board, "max_plated_slot_width_nm": 400_000})).unwrap();
+        let mut job = s.design_check_job(&over_slot_params).unwrap();
         while !job.step(budget) {}
         assert_eq!(json!(job.take_report().unwrap()), over_slot, "budget={budget}");
     }
 
-    // Rotated 90° and back-mirrored footprint reports transformed board coordinates.
+    // Rotated 90° and back-mirrored footprint reports transformed board coordinates for both circular NPTH and mechanical slots.
     s.apply(
         SET_FOOTPRINT_TRANSFORM,
         &json!({"footprint":fp,"x_nm":2_000_000,"y_nm":3_000_000,"rotation":90,"side":"back","expected_revision":s.revision()}),
     )
     .unwrap();
-    let rotated = s.check_design(&json!({"board": board, "min_non_plated_drill_nm": 500_000})).unwrap();
-    let expected_npth_pos = view(&s).footprints().next().unwrap().non_plated_holes[0].center;
+    let rotated = s.check_design(&json!({"board": board, "min_non_plated_drill_nm": 500_000, "min_non_plated_slot_width_nm": 700_000})).unwrap();
+    let fp_view = view(&s).footprints().next().unwrap();
+    let expected_npth_pos = fp_view.non_plated_holes[0].center;
     let rotated_npth = rotated["violations"].as_array().unwrap().iter().find(|v| v["items"] == json!([format!("{fp}:npth:1")])).unwrap();
     assert_eq!(rotated_npth["at"], json!(expected_npth_pos));
+    let [cap_a, cap_b] = fp_view.mechanical_slots[0].cap_centres();
+    let expected_np_slot_pos = Point { x_nm: (cap_a.x_nm + cap_b.x_nm) / 2, y_nm: (cap_a.y_nm + cap_b.y_nm) / 2 };
+    let rotated_np_slot = rotated["violations"].as_array().unwrap().iter().find(|v| v["items"] == json!([format!("{fp}:np_slot:1")])).unwrap();
+    assert_eq!(rotated_np_slot["at"], json!(expected_np_slot_pos));
 
-    // Unconfigured stackup board still checks PTH, plated slot, and NPTH drill sizes.
+    // Unconfigured stackup board still checks PTH, plated slot, circular NPTH, and non-plated slot drill sizes.
     let unconfigured = mixed_holes_board(false);
     let u_board = unconfigured.project().unwrap().board_target().unwrap().board;
     let u_report = unconfigured
@@ -772,11 +838,14 @@ fn per_hole_kind_drill_size_ranges_done_test_boundaries_and_parity() {
             "max_plated_drill_nm": 5_000_000,
             "min_plated_slot_width_nm": 600_000,
             "min_non_plated_drill_nm": 500_000,
+            "min_non_plated_slot_width_nm": 500_000,
+            "max_non_plated_slot_width_nm": 4_000_000,
         }))
         .unwrap();
     assert_eq!(u_report["counts"]["plated_drill"], 1);
     assert_eq!(u_report["counts"]["plated_slot_width"], 1);
     assert_eq!(u_report["counts"]["non_plated_drill"], 2);
+    assert_eq!(u_report["counts"]["non_plated_slot_width"], 2);
 }
 
 /// Net-class plated drill and plated slot width limits tighten per net without altering other

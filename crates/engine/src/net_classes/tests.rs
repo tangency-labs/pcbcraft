@@ -348,13 +348,15 @@ fn classes_round_trip_with_board_rules_net_registry_and_no_connects() {
 }
 
 /// Geometry vocabulary/ranges stay aligned with board defaults, with no new unit convention.
-/// Non-plated hole limits are board-only because non-plated holes belong to no electrical net.
+/// Non-plated hole and slot limits are board-only because non-plated openings belong to no electrical net.
 #[test]
 fn property_vocabulary_matches_board_rules() {
     let fields: BTreeSet<_> = Property::ALL.into_iter().map(Property::as_str).collect();
     let mut board_fields: BTreeSet<_> = crate::board::rules::LIMIT_FIELDS.iter().chain(crate::board::rules::PREFERENCE_FIELDS).copied().collect();
     assert!(board_fields.remove("min_non_plated_drill_nm"));
     assert!(board_fields.remove("max_non_plated_drill_nm"));
+    assert!(board_fields.remove("min_non_plated_slot_width_nm"));
+    assert!(board_fields.remove("max_non_plated_slot_width_nm"));
     assert_eq!(fields, board_fields);
     let schema = super::rules_schema();
     for field in fields {

@@ -286,7 +286,7 @@ fn hole_drill_rules_validate_persist_override_and_decode_legacy_rules() {
     let board = session.project().unwrap().board_target().unwrap().board;
     let initial = encode_documents(session.snapshot().unwrap()).unwrap();
 
-    // Schema-strict top-level parameters set all 6 hole drill bounds in one undo step.
+    // Schema-strict top-level parameters set all 8 hole drill bounds in one undo step.
     let authored = Values {
         min_plated_drill_nm: 300_000,
         max_plated_drill_nm: 5_000_000,
@@ -294,6 +294,8 @@ fn hole_drill_rules_validate_persist_override_and_decode_legacy_rules() {
         max_plated_slot_width_nm: 3_000_000,
         min_non_plated_drill_nm: 400_000,
         max_non_plated_drill_nm: 6_000_000,
+        min_non_plated_slot_width_nm: 500_000,
+        max_non_plated_slot_width_nm: 4_000_000,
         ..Values::default()
     };
     session.apply(SET_RULES, &set_rules_params(board, session.revision(), Some(authored))).unwrap();
@@ -319,15 +321,22 @@ fn hole_drill_rules_validate_persist_override_and_decode_legacy_rules() {
     assert_eq!(legacy_values.max_plated_slot_width_nm, MAX_HOLE_DRILL_NM);
     assert_eq!(legacy_values.min_non_plated_drill_nm, 0);
     assert_eq!(legacy_values.max_non_plated_drill_nm, MAX_HOLE_DRILL_NM);
+    assert_eq!(legacy_values.min_non_plated_slot_width_nm, 0);
+    assert_eq!(legacy_values.max_non_plated_slot_width_nm, MAX_HOLE_DRILL_NM);
 
     // Invalid ranges, reversed min/max pairs, top-level params with null reset, and duplicate keys are rejected.
     for (bad, needle) in [
         (Values { max_plated_drill_nm: 0, ..Values::default() }, "Maximum plated pad drill"),
         (Values { max_plated_slot_width_nm: 0, ..Values::default() }, "Maximum plated slot width"),
         (Values { max_non_plated_drill_nm: 0, ..Values::default() }, "Maximum non-plated hole drill"),
+        (Values { max_non_plated_slot_width_nm: 0, ..Values::default() }, "Maximum non-plated slot width"),
         (Values { min_plated_drill_nm: 600_000, max_plated_drill_nm: 500_000, ..Values::default() }, "Maximum plated pad drill"),
         (Values { min_plated_slot_width_nm: 600_000, max_plated_slot_width_nm: 500_000, ..Values::default() }, "Maximum plated slot width"),
         (Values { min_non_plated_drill_nm: 600_000, max_non_plated_drill_nm: 500_000, ..Values::default() }, "Maximum non-plated hole drill"),
+        (
+            Values { min_non_plated_slot_width_nm: 600_000, max_non_plated_slot_width_nm: 500_000, ..Values::default() },
+            "Maximum non-plated slot width",
+        ),
     ] {
         assert!(bad.validate().unwrap_err().contains(needle));
         assert!(session.apply(SET_RULES, &set_rules_params(board, session.revision(), Some(bad))).is_err());
@@ -339,7 +348,20 @@ fn hole_drill_rules_validate_persist_override_and_decode_legacy_rules() {
     );
     assert!(
         session
+            .apply(SET_RULES, &json!({"board":board,"expected_revision":session.revision(),"rules":null,"min_non_plated_slot_width_nm":500_000}))
+            .is_err()
+    );
+    assert!(
+        session
             .apply(SET_RULES, &json!({"board":board,"expected_revision":session.revision(),"rules":authored,"min_non_plated_drill_nm":500_000}))
+            .is_err()
+    );
+    assert!(
+        session
+            .apply(
+                SET_RULES,
+                &json!({"board":board,"expected_revision":session.revision(),"rules":authored,"min_non_plated_slot_width_nm":500_000})
+            )
             .is_err()
     );
 
@@ -353,10 +375,16 @@ fn hole_drill_rules_validate_persist_override_and_decode_legacy_rules() {
             "max_plated_slot_width_nm": 2_000_000,
             "min_non_plated_drill_nm": 500_000,
             "max_non_plated_drill_nm": 5_000_000,
+            "min_non_plated_slot_width_nm": 600_000,
+            "max_non_plated_slot_width_nm": 3_000_000,
         }))
         .unwrap();
     assert_eq!(tightened.values.min_non_plated_drill_nm, 500_000);
+    assert_eq!(tightened.values.min_non_plated_slot_width_nm, 600_000);
+    assert_eq!(tightened.values.max_non_plated_slot_width_nm, 3_000_000);
     assert_eq!(tightened.sources["min_non_plated_drill_nm"], Source::Request);
+    assert_eq!(tightened.sources["min_non_plated_slot_width_nm"], Source::Request);
+    assert_eq!(tightened.sources["max_non_plated_slot_width_nm"], Source::Request);
     assert_eq!(tightened.sources["max_plated_drill_nm"], Source::Request);
     for weakening in [
         json!({"min_plated_drill_nm": 200_000}),
@@ -365,6 +393,8 @@ fn hole_drill_rules_validate_persist_override_and_decode_legacy_rules() {
         json!({"max_plated_slot_width_nm": 4_000_000}),
         json!({"min_non_plated_drill_nm": 300_000}),
         json!({"max_non_plated_drill_nm": 7_000_000}),
+        json!({"min_non_plated_slot_width_nm": 400_000}),
+        json!({"max_non_plated_slot_width_nm": 5_000_000}),
     ] {
         assert!(view.resolve_rules(&weakening).is_err(), "weakening should fail: {weakening}");
     }

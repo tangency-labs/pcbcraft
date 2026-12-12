@@ -26,6 +26,8 @@ pub(super) fn field_label(field: Field) -> &'static str {
         MaxPlatedSlotWidthNm => "Maximum plated slot width",
         MinNonPlatedDrillNm => "Minimum non-plated drill",
         MaxNonPlatedDrillNm => "Maximum non-plated drill",
+        MinNonPlatedSlotWidthNm => "Minimum non-plated slot width",
+        MaxNonPlatedSlotWidthNm => "Maximum non-plated slot width",
         PreferredTrackWidthNm => "Preferred track width",
         PreferredViaDiameterNm => "Preferred via diameter",
         PreferredViaDrillNm => "Preferred via drill",
@@ -45,6 +47,9 @@ fn description(field: Field) -> &'static str {
         MinPlatedDrillNm | MaxPlatedDrillNm => "Finished diameter of the plated circular drill inside a through-hole component pad.",
         MinPlatedSlotWidthNm | MaxPlatedSlotWidthNm => "Finished width across the narrow dimension of a plated slot.",
         MinNonPlatedDrillNm | MaxNonPlatedDrillNm => "Finished diameter of a non-plated mounting or tooling hole without copper plating.",
+        MinNonPlatedSlotWidthNm | MaxNonPlatedSlotWidthNm => {
+            "Finished width across the narrow dimension of a non-plated mechanical slot without copper plating."
+        }
     }
 }
 
@@ -143,6 +148,14 @@ pub(super) fn show_field(ui: &mut Ui, field: Field) {
             painter.circle_filled(center, 15., t.dialog_body);
             painter.circle_stroke(center, 15., Stroke::new(1.5, t.text_dim));
             measure(&painter, at(33., 24.), at(63., 24.), dimension);
+        }
+        MinNonPlatedSlotWidthNm | MaxNonPlatedSlotWidthNm => {
+            painter.rect_filled(Rect::from_min_max(at(14., 14.), at(70., 34.)), 10., t.dialog_body);
+            painter.rect_stroke(Rect::from_min_max(at(14., 14.), at(70., 34.)), 10., Stroke::new(1.5, t.text_dim), egui::StrokeKind::Middle);
+            for y in [14., 34.] {
+                painter.line_segment([at(74., y), at(98., y)], Stroke::new(1., t.text_dim));
+            }
+            measure(&painter, at(89., 14.), at(89., 34.), dimension);
         }
         MinAnnularRingNm
         | MinViaDiameterNm

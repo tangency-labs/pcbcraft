@@ -4426,6 +4426,18 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::HoleDrillMax,
             },
             Param {
+                name: "min_non_plated_slot_width_nm",
+                required: false,
+                summary: "Minimum non-plated slot finished width in nanometers; 0 disables the check",
+                kind: ParamKind::HoleDrillMin,
+            },
+            Param {
+                name: "max_non_plated_slot_width_nm",
+                required: false,
+                summary: "Maximum non-plated slot finished width in nanometers; defaults to 100000000 nm",
+                kind: ParamKind::HoleDrillMax,
+            },
+            Param {
                 name: "hole_spacing",
                 required: false,
                 summary: "Optional drill-spacing minimums hole_to_hole_nm and hole_to_copper_nm; an omitted field is unchecked. Omit the parameter to keep the saved ones",
@@ -4995,6 +5007,18 @@ const CATALOG: &[Command] = &[
                 name: "max_non_plated_drill_nm",
                 required: false,
                 summary: "Request-local non-plated hole drill limit; cannot weaken saved hard limits",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "min_non_plated_slot_width_nm",
+                required: false,
+                summary: "Request-local non-plated slot width limit; cannot weaken saved hard limits",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "max_non_plated_slot_width_nm",
+                required: false,
+                summary: "Request-local non-plated slot width limit; cannot weaken saved hard limits",
                 kind: ParamKind::RuleLength,
             },
             Param {

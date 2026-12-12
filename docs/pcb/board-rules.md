@@ -14,6 +14,10 @@ cancelling the form changes no project data.
 | Minimum annular ring | 0.1 mm | Minimum radial via copper around the drill |
 | Minimum / maximum via diameter | 0.050001 / 10 mm | Supported outer-diameter bounds |
 | Minimum / maximum via drill | 0.05 / 9.999999 mm | Supported drill-diameter bounds |
+| Minimum / maximum plated pad drill | 0 / 100 mm | Plated circular pad drill bounds (0 disables minimum) |
+| Minimum / maximum plated slot width | 0 / 100 mm | Plated slot finished width bounds (0 disables minimum) |
+| Minimum / maximum non-plated drill | 0 / 100 mm | Non-plated circular hole diameter bounds (0 disables minimum) |
+| Minimum / maximum non-plated slot width | 0 / 100 mm | Non-plated mechanical slot finished width bounds (0 disables minimum) |
 | Preferred track width | 0.25 mm | Initial width for upcoming routes |
 | Preferred via diameter / drill | 0.6 / 0.3 mm | Initial dimensions for upcoming vias |
 | Hole to hole (optional) | Not checked | Minimum drill edge to drill edge distance |
@@ -64,9 +68,14 @@ from its built-in value. Board inspection includes `rules.authored` and
 board supplies the scope. DRC reports the values and sources it actually used.
 
 `pcb.set_rules` requires `board`, `expected_revision` and `rules`. The latter is
-a complete object containing the eight `LIMIT_FIELDS` and three
+a complete object containing the eight core limit fields and three
 `PREFERENCE_FIELDS` listed by command discovery, or explicit `null` to remove
-authored defaults. The optional `hole_spacing` parameter holds the drill-spacing
+authored defaults. Optional top-level parameters (`min_plated_drill_nm`,
+`max_plated_drill_nm`, `min_plated_slot_width_nm`, `max_plated_slot_width_nm`,
+`min_non_plated_drill_nm`, `max_non_plated_drill_nm`,
+`min_non_plated_slot_width_nm`, `max_non_plated_slot_width_nm`) set per-hole-kind
+drill size ranges alongside `rules` (and are refused when `rules` is `null`).
+The optional `hole_spacing` parameter holds the drill-spacing
 minimums `hole_to_hole_nm` and `hole_to_copper_nm`, integer nanometres from 0 to the
 board coordinate range. A given `hole_spacing` replaces both: an omitted field (or
 `{}`) leaves that rule unchecked, and explicit `null` fields are refused. Omitting the

@@ -49,8 +49,9 @@ widths cannot exceed 10 mm, via outer diameters range from 0.050001 to 10 mm,
 via drills range from 0.05 to 9.999999 mm, plated pad drills and plated slot
 widths range from 0 to 100 mm for minimums and 1 nm to 100 mm for maximums.
 Non-plated hole drill limits (`min_non_plated_drill_nm` and
-`max_non_plated_drill_nm`) are board-level rules only because non-plated holes
-belong to no electrical net. Preferred track width has the
+`max_non_plated_drill_nm`) and non-plated slot width limits
+(`min_non_plated_slot_width_nm` and `max_non_plated_slot_width_nm`) are
+board-level rules only because non-plated openings belong to no electrical net. Preferred track width has the
 existing supported geometry minimum, 0.01 mm. Clearance, edge clearance and
 annular ring permit zero through the supported coordinate range. Limits describe
 supported representation, not fabrication qualification. Class validation refuses

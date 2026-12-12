@@ -240,6 +240,8 @@ pub enum Kind {
     PlatedSlotWidth,
     /// Non-plated circular mounting/tooling hole diameter outside the configured minimum/maximum range.
     NonPlatedDrill,
+    /// Non-plated mechanical slot finished width outside the configured minimum/maximum range.
+    NonPlatedSlotWidth,
     AnnularRing,
     /// Two drilled holes are closer than the optional hole-to-hole rule, or overlap.
     HoleToHole,
@@ -280,7 +282,8 @@ pub struct ShortNet {
 
 /// One finding: what, where (a representative point in board nanometers) and which items.
 /// Items are footprint IDs (`footprint-N`), pads (`footprint-N:pad`), mechanical
-/// openings (`footprint-N:npth:index`, 1-based in the pinned definition), or track/via UUIDs.
+/// openings (`footprint-N:npth:index` and `footprint-N:np_slot:index`, 1-based in the pinned
+/// definition), or track/via UUIDs.
 /// A copper item or non-plated hole inside a board cut-out also lists the cut-out's Board
 /// Outline drawing UUID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -945,6 +948,16 @@ impl BoardView<'_> {
                     (rules.min_non_plated_drill_nm, rules.max_non_plated_drill_nm),
                     hole.center,
                     format!("footprint-{}:npth:{}", footprint.id, index + 1),
+                );
+            }
+            for (index, (center, slot)) in footprint.mechanical_slots(definition).enumerate() {
+                check_hole(
+                    Kind::NonPlatedSlotWidth,
+                    "Non-plated slot width",
+                    slot.width_nm(),
+                    (rules.min_non_plated_slot_width_nm, rules.max_non_plated_slot_width_nm),
+                    center,
+                    format!("footprint-{}:np_slot:{}", footprint.id, index + 1),
                 );
             }
         }

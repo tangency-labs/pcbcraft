@@ -9694,6 +9694,11 @@
             "minimum": 0,
             "type": "integer"
           },
+          "max_non_plated_slot_width_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
           "max_plated_drill_nm": {
             "maximum": 987300000,
             "minimum": 0,
@@ -9720,6 +9725,11 @@
             "type": "integer"
           },
           "min_non_plated_drill_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "min_non_plated_slot_width_nm": {
             "maximum": 987300000,
             "minimum": 0,
             "type": "integer"
@@ -24995,6 +25005,11 @@
             "minimum": 1,
             "type": "integer"
           },
+          "max_non_plated_slot_width_nm": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "max_plated_drill_nm": {
             "maximum": 100000000,
             "minimum": 1,
@@ -25006,6 +25021,11 @@
             "type": "integer"
           },
           "min_non_plated_drill_nm": {
+            "maximum": 100000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "min_non_plated_slot_width_nm": {
             "maximum": 100000000,
             "minimum": 0,
             "type": "integer"

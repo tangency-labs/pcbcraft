@@ -123,6 +123,7 @@ fn label(kind: Kind) -> &'static str {
         Kind::PlatedDrill => "Plated drill",
         Kind::PlatedSlotWidth => "Plated slot width",
         Kind::NonPlatedDrill => "Non-plated drill",
+        Kind::NonPlatedSlotWidth => "Non-plated slot width",
         Kind::AnnularRing => "Annular ring",
         Kind::HoleToHole => "Hole to hole",
         Kind::HoleToCopper => "Hole to copper",
@@ -827,14 +828,15 @@ mod tests {
         assert!(first.markers(Some(target)).is_empty());
         assert_eq!(first.notice.as_deref(), Some("Board changed; check discarded"));
     }
-    /// Drill range findings carry distinct labels for plated pads, plated slots, non-plated holes
-    /// and vias in the GUI DRC presentation.
+    /// Drill range findings carry distinct labels for plated pads, plated slots, non-plated holes,
+    /// non-plated slots and vias in the GUI DRC presentation.
     #[test]
     fn drill_range_finding_labels_are_distinct() {
         assert_eq!(label(Kind::ViaDrill), "Via drill");
         assert_eq!(label(Kind::PlatedDrill), "Plated drill");
         assert_eq!(label(Kind::PlatedSlotWidth), "Plated slot width");
         assert_eq!(label(Kind::NonPlatedDrill), "Non-plated drill");
+        assert_eq!(label(Kind::NonPlatedSlotWidth), "Non-plated slot width");
     }
 
     /// Mechanical opening addresses (`slot:N`, `np_slot:N`, `hole:N`, `npth:N`) and pad addresses

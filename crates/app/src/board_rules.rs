@@ -257,7 +257,12 @@ impl PcbApp {
     /// Submit board-default values and optional drill-spacing minimums for an explicitly addressed
     /// source through the shared command, as [`Edit::rules`] produces them.
     /// Both containing hosts receive errors without losing their drafts or refreshing stale input.
-    pub(super) fn apply_board_rule_values(&mut self, source: ViewInput, board: BoardTarget, rules: Option<(Values, HoleSpacing)>) -> Result<(), String> {
+    pub(super) fn apply_board_rule_values(
+        &mut self,
+        source: ViewInput,
+        board: BoardTarget,
+        rules: Option<(Values, HoleSpacing)>,
+    ) -> Result<(), String> {
         if !self.views.view(source.view()).is_some_and(|view| view.accepts(source, &self.session)) {
             return Err("The project or view changed. Close and reopen Rules to continue.".into());
         }
@@ -373,6 +378,7 @@ mod tests {
             replace(&mut h, "Copper clearance", "0.35 mm");
             replace(&mut h, "Maximum plated pad drill", "5 mm");
             replace(&mut h, "Minimum non-plated drill", "0.5 mm");
+            replace(&mut h, "Minimum non-plated slot width", "0.6 mm");
             replace(&mut h, "Preferred track width", "0.400001 mm");
             let revision = h.state().session.revision();
             click(&mut h, "Apply");
@@ -382,6 +388,7 @@ mod tests {
             assert_eq!(board.effective_rules().values.clearance_nm, 350_000);
             assert_eq!(board.effective_rules().values.max_plated_drill_nm, 5_000_000);
             assert_eq!(board.effective_rules().values.min_non_plated_drill_nm, 500_000);
+            assert_eq!(board.effective_rules().values.min_non_plated_slot_width_nm, 600_000);
             assert_eq!(h.state().views.active.board.tracks.width_nm, 400_001);
             let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
             h.state_mut().begin_board_rules();

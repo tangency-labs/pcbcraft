@@ -21,7 +21,7 @@ pub(crate) const CORE_LIMIT_FIELDS: &[&str] = &[
     "min_via_drill_nm",
     "max_via_drill_nm",
 ];
-/// Per-hole-kind plated pad, plated slot and non-plated hole drill limits.
+/// Per-hole-kind plated pad, plated slot, non-plated hole and non-plated slot drill limits.
 pub const HOLE_DRILL_LIMIT_FIELDS: &[&str] = &[
     "min_plated_drill_nm",
     "max_plated_drill_nm",
@@ -29,6 +29,8 @@ pub const HOLE_DRILL_LIMIT_FIELDS: &[&str] = &[
     "max_plated_slot_width_nm",
     "min_non_plated_drill_nm",
     "max_non_plated_drill_nm",
+    "min_non_plated_slot_width_nm",
+    "max_non_plated_slot_width_nm",
 ];
 /// Hard dimensions accepted as request-local diagnostic overrides.
 pub const LIMIT_FIELDS: &[&str] = &[
@@ -46,6 +48,8 @@ pub const LIMIT_FIELDS: &[&str] = &[
     "max_plated_slot_width_nm",
     "min_non_plated_drill_nm",
     "max_non_plated_drill_nm",
+    "min_non_plated_slot_width_nm",
+    "max_non_plated_slot_width_nm",
 ];
 /// Optional drill-spacing minimums, authored through `hole_spacing` beside the complete values.
 pub const HOLE_FIELDS: &[&str] = &["hole_to_hole_nm", "hole_to_copper_nm"];
@@ -74,6 +78,8 @@ pub enum Field {
     MaxPlatedSlotWidthNm,
     MinNonPlatedDrillNm,
     MaxNonPlatedDrillNm,
+    MinNonPlatedSlotWidthNm,
+    MaxNonPlatedSlotWidthNm,
     PreferredTrackWidthNm,
     PreferredViaDiameterNm,
     PreferredViaDrillNm,
@@ -81,7 +87,7 @@ pub enum Field {
 
 impl Field {
     /// Stable vocabulary order, independent of file order and display labels.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::ClearanceNm,
         Self::MinTrackWidthNm,
         Self::EdgeClearanceNm,
@@ -96,6 +102,8 @@ impl Field {
         Self::MaxPlatedSlotWidthNm,
         Self::MinNonPlatedDrillNm,
         Self::MaxNonPlatedDrillNm,
+        Self::MinNonPlatedSlotWidthNm,
+        Self::MaxNonPlatedSlotWidthNm,
         Self::PreferredTrackWidthNm,
         Self::PreferredViaDiameterNm,
         Self::PreferredViaDrillNm,
@@ -118,6 +126,8 @@ impl Field {
             Self::MaxPlatedSlotWidthNm => "max_plated_slot_width_nm",
             Self::MinNonPlatedDrillNm => "min_non_plated_drill_nm",
             Self::MaxNonPlatedDrillNm => "max_non_plated_drill_nm",
+            Self::MinNonPlatedSlotWidthNm => "min_non_plated_slot_width_nm",
+            Self::MaxNonPlatedSlotWidthNm => "max_non_plated_slot_width_nm",
             Self::PreferredTrackWidthNm => "preferred_track_width_nm",
             Self::PreferredViaDiameterNm => "preferred_via_diameter_nm",
             Self::PreferredViaDrillNm => "preferred_via_drill_nm",
@@ -131,7 +141,15 @@ impl Field {
 
     /// Whether this hard limit is an upper bound rather than a lower bound.
     pub fn is_maximum(self) -> bool {
-        matches!(self, Self::MaxViaDiameterNm | Self::MaxViaDrillNm | Self::MaxPlatedDrillNm | Self::MaxPlatedSlotWidthNm | Self::MaxNonPlatedDrillNm)
+        matches!(
+            self,
+            Self::MaxViaDiameterNm
+                | Self::MaxViaDrillNm
+                | Self::MaxPlatedDrillNm
+                | Self::MaxPlatedSlotWidthNm
+                | Self::MaxNonPlatedDrillNm
+                | Self::MaxNonPlatedSlotWidthNm
+        )
     }
 
     /// Read the corresponding dimension from a resolved or authored `Values` record.
@@ -151,6 +169,8 @@ impl Field {
             Self::MaxPlatedSlotWidthNm => values.max_plated_slot_width_nm,
             Self::MinNonPlatedDrillNm => values.min_non_plated_drill_nm,
             Self::MaxNonPlatedDrillNm => values.max_non_plated_drill_nm,
+            Self::MinNonPlatedSlotWidthNm => values.min_non_plated_slot_width_nm,
+            Self::MaxNonPlatedSlotWidthNm => values.max_non_plated_slot_width_nm,
             Self::PreferredTrackWidthNm => values.preferred_track_width_nm,
             Self::PreferredViaDiameterNm => values.preferred_via_diameter_nm,
             Self::PreferredViaDrillNm => values.preferred_via_drill_nm,
@@ -196,6 +216,12 @@ pub struct Values {
     /// Hard upper bound on non-plated circular hole diameter.
     #[serde(default = "default_max_hole_drill_nm")]
     pub max_non_plated_drill_nm: i64,
+    /// Hard lower bound on non-plated mechanical slot finished width; zero disables this diagnostic.
+    #[serde(default)]
+    pub min_non_plated_slot_width_nm: i64,
+    /// Hard upper bound on non-plated mechanical slot finished width.
+    #[serde(default = "default_max_hole_drill_nm")]
+    pub max_non_plated_slot_width_nm: i64,
     /// Initial upcoming track width, independently validated against hard limits.
     pub preferred_track_width_nm: i64,
     /// Initial upcoming via outer diameter.
@@ -222,6 +248,8 @@ impl Default for Values {
             max_plated_slot_width_nm: MAX_HOLE_DRILL_NM,
             min_non_plated_drill_nm: 0,
             max_non_plated_drill_nm: MAX_HOLE_DRILL_NM,
+            min_non_plated_slot_width_nm: 0,
+            max_non_plated_slot_width_nm: MAX_HOLE_DRILL_NM,
             preferred_track_width_nm: track::DEFAULT_WIDTH_NM,
             preferred_via_diameter_nm: track::DEFAULT_VIA_DIAMETER_NM,
             preferred_via_drill_nm: track::DEFAULT_VIA_DRILL_NM,
@@ -259,6 +287,8 @@ impl Values {
             ("Maximum plated slot width", self.max_plated_slot_width_nm, 1, MAX_HOLE_DRILL_NM),
             ("Minimum non-plated hole drill", self.min_non_plated_drill_nm, 0, MAX_HOLE_DRILL_NM),
             ("Maximum non-plated hole drill", self.max_non_plated_drill_nm, 1, MAX_HOLE_DRILL_NM),
+            ("Minimum non-plated slot width", self.min_non_plated_slot_width_nm, 0, MAX_HOLE_DRILL_NM),
+            ("Maximum non-plated slot width", self.max_non_plated_slot_width_nm, 1, MAX_HOLE_DRILL_NM),
         ] {
             length_in_range(field, value, min, max)?;
         }
@@ -276,6 +306,9 @@ impl Values {
         }
         if self.max_non_plated_drill_nm < self.min_non_plated_drill_nm {
             return Err("Maximum non-plated hole drill must be at least the minimum non-plated hole drill.".into());
+        }
+        if self.max_non_plated_slot_width_nm < self.min_non_plated_slot_width_nm {
+            return Err("Maximum non-plated slot width must be at least the minimum non-plated slot width.".into());
         }
         if self.min_via_drill_nm + (2 * self.min_annular_ring_nm).max(1) > self.max_via_diameter_nm {
             return Err("Maximum via diameter must accommodate the minimum via drill plus twice the minimum annular ring.".into());
@@ -495,8 +528,8 @@ pub(crate) fn field_schema(name: &str) -> Value {
         "preferred_track_width_nm" => (track::MIN_WIDTH_NM, track::MAX_WIDTH_NM),
         "min_via_drill_nm" | "max_via_drill_nm" | "preferred_via_drill_nm" => (track::MIN_VIA_DRILL_NM, track::MAX_VIA_DIAMETER_NM - 1),
         "min_via_diameter_nm" | "max_via_diameter_nm" | "preferred_via_diameter_nm" => (track::MIN_VIA_DRILL_NM + 1, track::MAX_VIA_DIAMETER_NM),
-        "min_plated_drill_nm" | "min_plated_slot_width_nm" | "min_non_plated_drill_nm" => (0, MAX_HOLE_DRILL_NM),
-        "max_plated_drill_nm" | "max_plated_slot_width_nm" | "max_non_plated_drill_nm" => (1, MAX_HOLE_DRILL_NM),
+        "min_plated_drill_nm" | "min_plated_slot_width_nm" | "min_non_plated_drill_nm" | "min_non_plated_slot_width_nm" => (0, MAX_HOLE_DRILL_NM),
+        "max_plated_drill_nm" | "max_plated_slot_width_nm" | "max_non_plated_drill_nm" | "max_non_plated_slot_width_nm" => (1, MAX_HOLE_DRILL_NM),
         _ => (0, crate::schematic::MAX_CENTER_NM),
     };
     json!({"type":"integer","minimum":min,"maximum":max})
@@ -536,6 +569,8 @@ pub fn set_rules_params(board: Uuid, expected_revision: u64, values: Option<Valu
         "max_plated_slot_width_nm": values.max_plated_slot_width_nm,
         "min_non_plated_drill_nm": values.min_non_plated_drill_nm,
         "max_non_plated_drill_nm": values.max_non_plated_drill_nm,
+        "min_non_plated_slot_width_nm": values.min_non_plated_slot_width_nm,
+        "max_non_plated_slot_width_nm": values.max_non_plated_slot_width_nm,
     })
 }
 
@@ -587,6 +622,8 @@ impl Session {
                         "max_plated_slot_width_nm" => values.max_plated_slot_width_nm = value,
                         "min_non_plated_drill_nm" => values.min_non_plated_drill_nm = value,
                         "max_non_plated_drill_nm" => values.max_non_plated_drill_nm = value,
+                        "min_non_plated_slot_width_nm" => values.min_non_plated_slot_width_nm = value,
+                        "max_non_plated_slot_width_nm" => values.max_non_plated_slot_width_nm = value,
                         _ => {}
                     }
                 }

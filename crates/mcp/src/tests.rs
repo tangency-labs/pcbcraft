@@ -772,19 +772,34 @@ fn board_rules_mcp_discovery_authorship_and_diagnostics_agree() {
         "max_plated_slot_width_nm": 3_000_000,
         "min_non_plated_drill_nm": 500_000,
         "max_non_plated_drill_nm": 6_000_000,
+        "min_non_plated_slot_width_nm": 600_000,
+        "max_non_plated_slot_width_nm": 4_000_000,
     });
     let drill_set = call(&mut s, "execute", json!({"command":pcbcraft_engine::SET_RULES,"params":drill_params}));
     assert_ne!(drill_set["isError"], true, "{drill_set}");
     let drill_set = body(&drill_set);
     assert_eq!(drill_set["project"]["boards"][0]["rules"]["effective"]["values"]["min_non_plated_drill_nm"], 500_000);
+    assert_eq!(drill_set["project"]["boards"][0]["rules"]["effective"]["values"]["min_non_plated_slot_width_nm"], 600_000);
+    assert_eq!(drill_set["project"]["boards"][0]["rules"]["effective"]["values"]["max_non_plated_slot_width_nm"], 4_000_000);
     assert_eq!(drill_set["project"]["boards"][0]["rules"]["effective"]["values"]["max_plated_drill_nm"], 5_000_000);
-    let drill_report =
-        body(&call(&mut s, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":{"board":board,"min_non_plated_drill_nm":600_000}})));
+    let drill_report = body(&call(
+        &mut s,
+        "execute",
+        json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":{"board":board,"min_non_plated_drill_nm":600_000,"min_non_plated_slot_width_nm":700_000}}),
+    ));
     assert_eq!(drill_report["design_check"]["rules"]["min_non_plated_drill_nm"], 600_000);
+    assert_eq!(drill_report["design_check"]["rules"]["min_non_plated_slot_width_nm"], 700_000);
     assert_eq!(drill_report["design_check"]["sources"]["min_non_plated_drill_nm"]["kind"], "request");
+    assert_eq!(drill_report["design_check"]["sources"]["min_non_plated_slot_width_nm"]["kind"], "request");
     assert_eq!(drill_report["design_check"]["sources"]["max_plated_drill_nm"]["kind"], "board");
     let weaken = call(&mut s, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":{"board":board,"min_non_plated_drill_nm":400_000}}));
     assert_eq!(weaken["isError"], true);
+    let weaken_slot = call(
+        &mut s,
+        "execute",
+        json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":{"board":board,"min_non_plated_slot_width_nm":500_000}}),
+    );
+    assert_eq!(weaken_slot["isError"], true);
 }
 
 /// Real JSON-RPC tool dispatch preserves class query data when full inspection is suppressed.
