@@ -28,6 +28,20 @@ struct Wanted {
     key: Key,
     generation: u64,
     commit: bool,
+    route: Option<RoutePublication>,
+}
+
+/// Captured placement geometry belongs to the requesting command, never the live hover.
+#[derive(Clone)]
+pub(super) struct RoutePublication {
+    pub landing: (String, Point),
+    pub continuation: Option<Point>,
+}
+struct Completion {
+    source: ViewInput,
+    command: &'static str,
+    edit: PreparedCopperEdit,
+    route: Option<RoutePublication>,
 }
 struct Ready {
     key: Key,
@@ -83,6 +97,23 @@ impl Preparation {
         self.request_copper(edit, layer, sizes, commit, cursor)
     }
 
+    /// Capture a route landing alongside the exact command being prepared. Property edits
+    /// use `request` and therefore never acquire the active gesture's publication authority.
+    pub(super) fn request_route(
+        &mut self,
+        edit: Command,
+        layer: String,
+        sizes: (i64, i64, i64),
+        commit: bool,
+        route: RoutePublication,
+    ) -> Result<(), &'static str> {
+        self.request(edit, Some(layer), sizes, commit)?;
+        if let Some(wanted) = &mut self.wanted {
+            wanted.route = Some(route);
+        }
+        Ok(())
+    }
+
     /// A matching request can be promoted in place. Any new input invalidates old work before
     /// the next poll, including a changed cursor whose serialized reshape command is identical.
     fn request_copper(
@@ -115,7 +146,7 @@ impl Preparation {
         }
         self.queue.cancel();
         self.ready = None;
-        self.wanted = Some(Wanted { key, generation: self.generation, commit });
+        self.wanted = Some(Wanted { key, generation: self.generation, commit, route: None });
         self.notice = None;
         self.collisions.clear();
         self.zone_choices = None;
@@ -222,7 +253,7 @@ impl Preparation {
         target: Option<BoardTarget>,
         layer: Option<&str>,
         sizes: (i64, i64, i64),
-    ) -> Option<Result<(ViewInput, PreparedCopperEdit), String>> {
+    ) -> Option<Result<Completion, String>> {
         let obsolete = self.wanted.as_ref().is_some_and(|w| Some(w.key.source) != source || w.key.layer.as_deref() != layer || w.key.sizes != sizes)
             || self.context.as_ref().is_some_and(|c| !c.source().is_current(session));
         if obsolete {
@@ -283,12 +314,14 @@ impl Preparation {
         if let Some(ready) = self.ready.take() {
             if ready.key == wanted.key && wanted.commit {
                 let source = wanted.key.source;
+                let route = wanted.route.clone();
+                let command = wanted.key.command;
                 self.wanted = None;
                 self.queue.cancel();
                 // Publication retires this source even before the next host poll. A new
                 // property edit must capture the published revision rather than inherit it.
                 self.context = None;
-                return Some(Ok((source, ready.edit)));
+                return Some(Ok(Completion { source, command, edit: ready.edit, route }));
             }
             self.ready = Some(ready);
         }
@@ -391,6 +424,7 @@ impl PcbApp {
                 match result {
                     Ok(planning::Adoption { points, narrowed, replacements, via_moves, action }) => {
                         if let Some(mut draft) = tracks.draft.take().filter(|draft| Some(draft.source) == source) {
+                            let original = matches!(action, planning::Action::CircleEntry).then(|| draft.clone());
                             draft.adopt_path(points, sizes.0, narrowed);
                             draft.replacements = replacements;
                             draft.via_moves = via_moves;
@@ -398,14 +432,32 @@ impl PcbApp {
                             tracks.last_preview = None;
                             self.message = None;
                             match action {
-                                planning::Action::Vertex { finish: true } => {
-                                    if let Some(mut edit) = add(tracks, draft) {
+                                planning::Action::Vertex { finish: true } | planning::Action::CircleEntry => {
+                                    let circle_entry = matches!(action, planning::Action::CircleEntry);
+                                    let landing = draft.points.last().copied();
+                                    let edit =
+                                        if let Some(original) = original { tracks.prepare_circle_entry(original, draft) } else { add(tracks, draft) };
+                                    if let Some(mut edit) = edit {
                                         if let Some(target) = target {
                                             edit.params["board"] = json!(target.board);
                                         }
-                                        if let Err(error) = tracks.preparation.request(edit, layer.clone(), sizes, true) {
+                                        let request = if circle_entry && let (Some(layer), Some(point)) = (layer.clone(), landing) {
+                                            tracks.preparation.request_route(
+                                                edit,
+                                                layer.clone(),
+                                                sizes,
+                                                true,
+                                                RoutePublication { landing: (layer, point), continuation: Some(point) },
+                                            )
+                                        } else {
+                                            tracks.preparation.request(edit, layer.clone(), sizes, true)
+                                        };
+                                        if let Err(error) = request {
                                             self.message = Some(error.into());
                                         }
+                                    } else if circle_entry && let Some(source) = source {
+                                        tracks.draft = None;
+                                        tracks.radius.placed(source, landing);
                                     }
                                 }
                                 planning::Action::Vertex { finish: false } | planning::Action::NextSection { .. } => tracks.draft = Some(draft),
@@ -434,7 +486,17 @@ impl PcbApp {
                 && tracks.preparation.refusal().is_none();
             let completion = tracks.preparation.poll(&self.session, source, target, layer.as_deref(), sizes);
             if let Some(completion) = completion {
-                let result = completion.and_then(|(input, edit)| {
+                let mut route = None;
+                let result = completion.and_then(|completion| {
+                    let Completion { source: input, command, edit, route: captured } = completion;
+                    route = captured.filter(|_| {
+                        matches!(
+                            command,
+                            pcbcraft_engine::board::radius_route::ROUTE_RADIUS
+                                | pcbcraft_engine::board::circular_guide::ROUTE_GUIDE
+                                | pcbcraft_engine::ADD_TRACKS
+                        )
+                    });
                     if Some(input) != source {
                         return Err("route input changed before publication".into());
                     }
@@ -445,6 +507,26 @@ impl PcbApp {
                 tracks.committed_move = None;
                 match result {
                     Ok(_) => {
+                        if let Some(mut current) = source {
+                            current.revision = self.session.revision();
+                            let landing = route
+                                .as_ref()
+                                .map(|r| r.landing.clone())
+                                .or_else(|| tracks.retry_route.as_ref().and_then(|d| d.points.last().map(|p| (d.layer.clone(), *p))));
+                            if let Some((layer, point)) = landing {
+                                tracks.last_route_head = Some((current, layer, point));
+                            }
+                        }
+                        if tracks.radius.active {
+                            if let (Some(route), Some(mut placed_source)) = (route, source) {
+                                placed_source.revision = self.session.revision();
+                                tracks.draft = None;
+                                tracks.radius.placed(placed_source, route.continuation);
+                            } else {
+                                tracks.radius.reset();
+                                tracks.radius.active = false;
+                            }
+                        }
                         tracks.retry_route = None;
                         self.message = None;
                         changed = true;
@@ -513,7 +595,7 @@ mod tests {
         )
     }
     /// Poll the deterministic browser scheduler with the same authority used by the live host.
-    fn poll(p: &mut Preparation, s: &Session, view: &EditorView, layer: &str) -> Option<Result<(ViewInput, PreparedCopperEdit), String>> {
+    fn poll(p: &mut Preparation, s: &Session, view: &EditorView, layer: &str) -> Option<Result<Completion, String>> {
         p.poll(s, view.input(s), view.board.target, Some(layer), (250_000, 600_000, 300_000))
     }
     /// Only scheduler failures retry on explicit promotion; invalid geometry remains cached.
@@ -571,7 +653,7 @@ mod tests {
         let revision = s.revision();
         for _ in 0..30 {
             if let Some(result) = poll(&mut state.preparation, &s, &view, &layer) {
-                s.commit_copper_edit(result.unwrap().1).unwrap();
+                s.commit_copper_edit(result.unwrap().edit).unwrap();
                 break;
             }
         }
@@ -581,7 +663,7 @@ mod tests {
         state.preparation.request(edit(&s, via.diameter_nm, 400_000), Some(layer.clone()), (250_000, 600_000, 300_000), true).unwrap();
         for _ in 0..30 {
             if let Some(result) = poll(&mut state.preparation, &s, &view, &layer) {
-                s.commit_copper_edit(result.unwrap().1).unwrap();
+                s.commit_copper_edit(result.unwrap().edit).unwrap();
                 break;
             }
         }
@@ -610,7 +692,7 @@ mod tests {
         assert!(p.ready());
         let revision = s.revision();
         p.request(command(&s, &view, &layer, 99_000_000), Some(layer.clone()), (250_000, 600_000, 300_000), true).unwrap();
-        let (_, edit) = poll(&mut p, &s, &view, &layer).unwrap().unwrap();
+        let Completion { edit, .. } = poll(&mut p, &s, &view, &layer).unwrap().unwrap();
         s.commit_copper_edit(edit).unwrap();
         assert_eq!(s.revision(), revision + 1);
         assert_eq!(s.project().unwrap().board_view(view.board.target.unwrap()).unwrap().tracks()[0].end.x_nm, 99_000_000);
@@ -649,7 +731,7 @@ mod tests {
         assert_eq!(p.stop_landing().unwrap().offset, (0, 50_000));
         let completions = p.queue.completed;
         p.promote_stop();
-        let (_, edit) = poll(&mut p, &s, &view, &layer).unwrap().unwrap();
+        let Completion { edit, .. } = poll(&mut p, &s, &view, &layer).unwrap().unwrap();
         assert_eq!(p.queue.completed, completions);
         s.commit_copper_edit(edit).unwrap();
         assert_eq!(s.project().unwrap().board_view(board).unwrap().tracks()[0].start.y_nm, 50_000);

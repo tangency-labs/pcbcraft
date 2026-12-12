@@ -48,8 +48,20 @@ pub(super) struct State {
     where_used: Option<project::WhereUsedPreview>,
     symbol_camera: crate::library_preview::Camera,
     footprint_camera: crate::library_preview::Camera,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) model_preview: crate::model_preview::State,
 }
 impl State {
+    /// Only source-owned model selections can resolve saved library geometry.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn model_selection(&self) -> Option<(&String, &Key)> {
+        if self.project.is_some() || self.part_document.is_some() {
+            return None;
+        }
+        let key = self.selected.as_ref().filter(|key| key.kind == Kind::Model)?;
+        Some((self.source.as_ref()?, key))
+    }
+
     /// Authoring actions retain the exact selected revision rather than choosing the latest item.
     pub(crate) fn selected_key(&self) -> Option<&Key> {
         self.selected.as_ref()
@@ -102,13 +114,15 @@ impl State {
             self.where_used = None;
             self.symbol_camera = Default::default();
             self.footprint_camera = Default::default();
+            #[cfg(not(target_arch = "wasm32"))]
+            self.model_preview.clear_selection();
         }
     }
 
     /// Inspect stable source/item identities without granting project edit authority.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn inspect(&self) -> Value {
-        json!({"scope":if self.project.is_some(){"project"}else{"sources"},"project":self.project,"library":self.project_library,"source":self.source,"type":self.kind,"query":self.query,"selected":self.selected,"part_document":self.part_document,"preview_collapsed":self.preview_collapsed,"browser_collapsed":self.browser.collapsed,"browser_width":self.browser.width(),"preview_width":self.preview_width.preferred(),"tree_open":self.opened,"tree_open_kinds":self.opened_kinds.iter().map(|(source, kind)| json!({"source":source,"kind":kind_slug(*kind).0})).collect::<Vec<_>>(),"previews":{"symbol":self.symbol_camera.inspect(),"footprint":self.footprint_camera.inspect()},"ribbon_tab":if self.tab==0 {"manage"}else{"view"}})
+        json!({"scope":if self.project.is_some(){"project"}else{"sources"},"project":self.project,"library":self.project_library,"source":self.source,"type":self.kind,"query":self.query,"selected":self.selected,"part_document":self.part_document,"preview_collapsed":self.preview_collapsed,"browser_collapsed":self.browser.collapsed,"browser_width":self.browser.width(),"preview_width":self.preview_width.preferred(),"tree_open":self.opened,"tree_open_kinds":self.opened_kinds.iter().map(|(source, kind)| json!({"source":source,"kind":kind_slug(*kind).0})).collect::<Vec<_>>(),"previews":{"symbol":self.symbol_camera.inspect(),"footprint":self.footprint_camera.inspect(),"model":self.model_preview.inspect()},"ribbon_tab":if self.tab==0 {"manage"}else{"view"}})
     }
 }
 
@@ -959,7 +973,15 @@ impl PcbApp {
         } else if fit || zoom.is_some() || pan.is_some() {
             return Err("Choose a preview before changing its camera".into());
         }
-        self.views.view_mut(view).ok_or("Library pane is unavailable")?.library = Some(state);
+        let pane = self.views.view_mut(view).ok_or("Library pane is unavailable")?;
+        // Validation uses a navigation clone, whose model runtime is deliberately empty for
+        // independent pane forks. A commit within this pane must keep its unchanged runtime.
+        if let Some(previous) = pane.library.as_mut()
+            && state.model_selection() == previous.model_selection()
+        {
+            state.model_preview = std::mem::take(&mut previous.model_preview);
+        }
+        pane.library = Some(state);
         self.repaint_editors(ctx);
         Ok(())
     }
@@ -1025,7 +1047,7 @@ impl PcbApp {
                     if let Some(id) = state.part_document {
                         self.part_document_preview(ui, id);
                     } else {
-                        self.library_item_preview(ui, &mut state);
+                        self.library_item_preview(ui, &mut state, view);
                     }
                 }
             });
@@ -1391,25 +1413,34 @@ impl PcbApp {
         });
     }
     /// Preview exact metadata and dependencies, with an opt-in use report for an open project.
-    fn library_item_preview(&self, ui: &mut egui::Ui, state: &mut State) {
+    fn library_item_preview(&mut self, ui: &mut egui::Ui, state: &mut State, _view: ViewId) {
         state.sync_preview();
         let inventory = state.project.and_then(|_| self.project_library_inventory().ok());
-        let all: Vec<_> = if let Some(inventory) = &inventory {
+        let all: Vec<&Item> = if let Some(inventory) = &inventory {
             inventory.entries().map(|entry| &entry.item).collect()
         } else {
             self.session.libraries().source_items(state.source.as_deref().unwrap_or("")).iter().collect()
         };
-        let Some(item) = state.selected.as_ref().and_then(|key| all.iter().find(|i| i.key == *key)) else {
+        let Some(item) = state.selected.as_ref().and_then(|key| all.iter().find(|i| i.key == *key)).map(|item| (*item).clone()) else {
+            #[cfg(not(target_arch = "wasm32"))]
+            state.model_preview.clear_selection();
             ui.label("Select an item");
             return;
         };
+        let mut revisions: Vec<Key> = all
+            .iter()
+            .filter(|other| other.key.library == item.key.library && other.key.kind == item.key.kind && other.key.id == item.key.id)
+            .map(|other| other.key.clone())
+            .collect();
+        revisions.sort_by_key(|key| std::cmp::Reverse(key.revision));
+        revisions.dedup();
         egui::ScrollArea::vertical().id_salt("library_preview_content").auto_shrink([false, false]).show(ui, |ui| {
             chrome::title(ui, &item.name);
             ui.label(
                 egui::RichText::new(format!("{} · {}/{} · r{}", kind_name(item.key.kind), item.key.library, item.key.id, item.key.revision)).small(),
             );
             if let Some(inventory) = &inventory {
-                chrome::detail(ui, "Source status", inventory.status(item, self.session.libraries()));
+                chrome::detail(ui, "Source status", inventory.status(&item, self.session.libraries()));
                 let usage = inventory
                     .entries()
                     .find(|entry| entry.item.key == item.key)
@@ -1431,6 +1462,16 @@ impl PcbApp {
             }
             if let Some(footprint) = item.footprint() {
                 crate::library_preview::workspace_footprint(ui, &footprint, &mut state.footprint_camera);
+            }
+            if let Some(model) = item.model() {
+                chrome::detail(ui, "Geometry", &format!("STEP · {} bytes", model.geometry.size_bytes));
+                chrome::detail(ui, "Source", &model.source.reference);
+                chrome::detail(ui, "Source kind", &model.source.kind);
+                chrome::detail(ui, "Source locator", &model.source.locator);
+                #[cfg(not(target_arch = "wasm32"))]
+                self.library_model_preview(ui, _view, state);
+                #[cfg(target_arch = "wasm32")]
+                ui.label("STEP previews require the desktop renderer.");
             }
             chrome::detail(ui, "License", &item.license);
             let mut references = Vec::new();
@@ -1468,16 +1509,10 @@ impl PcbApp {
                 references.push(binding.definition.clone());
             }
             chrome::section(ui, "Revisions");
-            let mut revisions: Vec<_> = all
-                .iter()
-                .filter(|other| other.key.library == item.key.library && other.key.kind == item.key.kind && other.key.id == item.key.id)
-                .collect();
-            revisions.sort_by_key(|i| std::cmp::Reverse(i.key.revision));
-            revisions.dedup_by_key(|i| i.key.revision);
             for revision in revisions {
-                let label = format!("r{}", revision.key.revision);
-                if chrome::revision(ui, &label, revision.key == item.key) {
-                    state.selected = Some(revision.key.clone());
+                let label = format!("r{}", revision.revision);
+                if chrome::revision(ui, &label, revision == item.key) {
+                    state.selected = Some(revision);
                 }
             }
             chrome::section(ui, "Depends on");

@@ -391,6 +391,26 @@ fn requirements_preserve_precision_types_and_unknown_specifications() {
     assert_eq!(field.parse_input("100 mΩ").unwrap(), quantity("0.1"));
 }
 
+/// The advertised value shape for a quantity requires `unit`, as the parser does, in every operator branch.
+#[test]
+fn advertised_quantity_requirements_require_a_unit() {
+    let schema = unit_requirements_schema();
+    let branches = schema["additionalProperties"]["oneOf"].as_array().unwrap();
+    let mut shapes =
+        vec![branches[0]["properties"]["value"].clone(), branches[1]["properties"]["minimum"].clone(), branches[1]["properties"]["maximum"].clone()];
+    shapes.push(branches[2]["properties"]["values"]["items"].clone());
+    for shape in shapes {
+        let variants = shape["oneOf"].as_array().expect("value shape lists one variant per value type");
+        let quantity = variants.iter().find(|variant| variant["properties"]["type"]["const"] == "quantity").expect("quantity variant");
+        let required: Vec<&str> = quantity["required"].as_array().unwrap().iter().filter_map(|name| name.as_str()).collect();
+        assert!(required.contains(&"unit"), "{required:?}");
+        let others = variants.iter().find(|variant| variant["properties"]["type"]["enum"].is_array()).expect("other variant");
+        assert_eq!(others["properties"]["type"]["enum"], json!(["integer", "choice", "text", "boolean"]));
+    }
+    // The runtime parser refuses the same quantity without a unit, so the advertised shape and the parser agree.
+    assert!(serde_json::from_value::<Requirement>(json!({"operator":"exact","value":{"type":"quantity","value":"1"}})).is_err());
+}
+
 /// Manufacturer records accept only canonical declared fields and explicit native package relationships.
 #[test]
 fn manufacturer_records_validate_metadata_and_category_meaning() {
@@ -658,6 +678,595 @@ fn part_description_and_keywords_are_searchable_but_links_are_not() {
         assert!(catalog.search(query, Some(Kind::Part)).is_empty(), "{query}");
     }
     assert_eq!(catalog.search("low-noise", Some(Kind::Symbol)).len(), 0);
+}
+
+/// Build a synthetic 32×32 (1,024-pad) BGA footprint via the shared ball-grid array generator
+/// (0.8 mm pitch, JEDEC skip set per IPC-SM-782A Section 14.0 ¶4.5 / IPC-7351 §14.2.5) and a
+/// matching symbol omitting `omitted_terminals`.
+fn synthetic_bga_1024_fixture(
+    omitted_terminals: &[&str],
+) -> (crate::schematic::SymbolDefinition, crate::board::definition::FootprintDefinition, String, String) {
+    use crate::authoring::{Action, ArrayNumbering, Item, Kind as AuthoringKind, Session as AuthoringSession};
+    use crate::schematic::Point;
+
+    let mut authoring = AuthoringSession::new(Item::new(AuthoringKind::Footprint).unwrap(), false).unwrap();
+    authoring.execute(0, Action::Delete { objects: vec![2, 3] }).unwrap();
+    authoring
+        .execute(
+            1,
+            Action::Array {
+                objects: vec![1],
+                columns: 32,
+                rows: 32,
+                column_step: Point { x_nm: 800_000, y_nm: 0 },
+                row_step: Point { x_nm: 0, y_nm: 800_000 },
+                numbering: Some(ArrayNumbering::BallGrid { skip_jedec: true }),
+            },
+        )
+        .unwrap();
+    let mut native_fp = authoring.snapshot().export_native().unwrap();
+    native_fp["library"] = json!("bga-review");
+    native_fp["id"] = json!("bga-1024");
+    native_fp["revision"] = json!(1);
+    let footprint_text = serde_json::to_string_pretty(&native_fp).unwrap();
+    let footprint: crate::board::definition::FootprintDefinition = serde_json::from_value(native_fp).unwrap();
+    footprint.validate().unwrap();
+    assert_eq!(footprint.pads.len(), 1024);
+
+    let names: Vec<String> = footprint.pads.iter().map(|pad| pad.number.clone()).filter(|name| !omitted_terminals.contains(&name.as_str())).collect();
+    let units: Vec<_> = names
+        .chunks(128)
+        .enumerate()
+        .map(|(unit, chunk)| {
+            let pins: Vec<_> = chunk
+                .iter()
+                .enumerate()
+                .map(|(index, name)| json!({"terminal":name,"at_nm":[(index as i64 % 16 - 8) * 1_270_000,(index as i64 / 16 - 4) * 1_270_000]}))
+                .collect();
+            json!({"id":format!("u{}", unit + 1),"drawing":[{"type":"rect","min_nm":[-11_430_000,-6_350_000],"max_nm":[10_160_000,5_080_000]}],"pins":pins})
+        })
+        .collect();
+    let terminals: Vec<_> = names.iter().map(|name| json!({"id":name,"electrical_type":"passive"})).collect();
+    let symbol_json = json!({"format":"pcbcraft-symbol/4","id":"bga-1024","revision":1,"name":"BGA 32x32","reference_prefix":"U",
+        "default_value":"BGA1024","terminals":terminals,"units":units});
+    let symbol_text = serde_json::to_string_pretty(&symbol_json).unwrap();
+    let mut symbol = crate::library::parse_symbol(&symbol_text).unwrap();
+    symbol.library = "bga-review".into();
+    (symbol, footprint, symbol_text, footprint_text)
+}
+
+/// Save-time `Package::validate` and `Package::validate_definitions` preserve their exact existing
+/// error strings alongside the new bounded review API.
+#[test]
+fn package_validate_preserves_existing_error_messages() {
+    let docs = documents();
+    let symbol = crate::library::parse_symbol(&docs["symbols/resistor.json"]).unwrap();
+    let footprint = (*crate::board::definition::read_saved(docs["footprints/resistor-0603.json"].as_bytes()).unwrap()).clone();
+    let base = PartDefinition::read(&docs["parts/resistor.json"]).unwrap().packages["0603"].clone();
+
+    let mut dup = base.clone();
+    dup.mapping.get_mut("1").unwrap().push("2".into());
+    assert_eq!(dup.validate(), Err("Pad 2 is mapped more than once.".into()));
+
+    let mut both = base.clone();
+    both.unconnected_pads.push("1".into());
+    assert_eq!(both.validate(), Err("Pad 1 cannot be both mapped and unconnected, or repeated.".into()));
+
+    let mut wrong_fp = base.clone();
+    wrong_fp.footprint.revision = 99;
+    assert_eq!(wrong_fp.validate_definitions(&symbol, &footprint), Err("Package footprint identity/revision does not match.".into()));
+
+    let mut missing_term = base.clone();
+    missing_term.mapping.remove("2");
+    assert_eq!(
+        missing_term.validate_definitions(&symbol, &footprint),
+        Err("Package must map every symbol terminal exactly once; missing terminal 2.".into())
+    );
+
+    let mut extra_fp = footprint.clone();
+    let mut pad = extra_fp.pads[0].clone();
+    pad.number = "3".into();
+    extra_fp.pads.push(pad);
+    assert_eq!(
+        base.validate_definitions(&symbol, &extra_fp),
+        Err("Package must account for every footprint pad, mapped or explicitly unconnected; missing pad 3.".into())
+    );
+}
+
+/// Done test: a synthetic 32×32 (1,024-pad) BGA with 3 unmapped pads and 1 pad mapped to two
+/// terminals produces exactly 4 naturally sorted findings and returns all 1,024 pads via the
+/// shared read-only `library.review_package_map` command.
+#[test]
+fn package_map_review_bga_1024_done_test() {
+    let omitted = ["A2", "A10", "AA1"];
+    let (symbol, footprint, symbol_text, footprint_text) = synthetic_bga_1024_fixture(&omitted);
+    assert_eq!(symbol.pins.len(), 1021);
+
+    let mut mapping: BTreeMap<String, Vec<String>> = symbol.pins.iter().map(|pin| (pin.number.clone(), vec![pin.number.clone()])).collect();
+    // Map pad A3 to two terminals (A1 and A3) while leaving A2, A10, AA1 unmapped.
+    mapping.get_mut("A1").unwrap().push("A3".into());
+    let package = Package {
+        name: "BGA-1024".into(),
+        footprint: Reference { library: "bga-review".into(), id: "bga-1024".into(), revision: 1 },
+        mapping,
+        unconnected_pads: Vec::new(),
+        model: None,
+    };
+
+    let review = package.review_definitions(&symbol, &footprint);
+    assert!(!review.is_clean());
+    assert_eq!(review.total_findings, 4);
+    assert_eq!(review.truncated_count, 0);
+    assert_eq!(review.truncated_notice.as_deref(), None);
+    assert_eq!(review.findings.len(), 4);
+    assert_eq!(
+        review.findings.iter().map(|f| (f.kind, f.pad.as_deref())).collect::<Vec<_>>(),
+        vec![
+            (PackageMapFindingKind::UnmappedPad, Some("A2")),
+            (PackageMapFindingKind::PadMappedTwice, Some("A3")),
+            (PackageMapFindingKind::UnmappedPad, Some("A10")),
+            (PackageMapFindingKind::UnmappedPad, Some("AA1")),
+        ]
+    );
+    assert_eq!(review.findings[1].terminals, vec!["A1", "A3"]);
+    assert!(review.findings[1].message.contains("mapped to two terminals"), "{}", review.findings[1].message);
+
+    // Run through the shared read-only engine command in both Edit and ReadOnly sessions.
+    let part = PartDefinition {
+        format: PART_FORMAT.into(),
+        library: "bga-review".into(),
+        id: "bga-1024-part".into(),
+        revision: 1,
+        name: "BGA 1024".into(),
+        license: "MIT OR Apache-2.0".into(),
+        source: crate::board::definition::Source {
+            kind: "original".into(),
+            reference: "Synthetic 32x32 BGA review fixture".into(),
+            locator: "bga-1024".into(),
+        },
+        symbol: Some(Reference { library: "bga-review".into(), id: "bga-1024".into(), revision: 1 }),
+        category: None,
+        fixed_parameters: BTreeMap::new(),
+        packages: BTreeMap::from([("bga".into(), package)]),
+        terminal_ratings: BTreeMap::new(),
+        description: None,
+        keywords: Vec::new(),
+        links: Vec::new(),
+    };
+    let source_docs: Documents = [
+        ("library.json", r#"{"format":"pcbcraft-library/1","id":"bga-review","name":"BGA review","license":"MIT OR Apache-2.0"}"#.to_owned()),
+        ("symbols/bga-1024.json", symbol_text),
+        ("footprints/bga-1024.json", footprint_text),
+    ]
+    .into_iter()
+    .map(|(path, text)| (path.into(), text))
+    .collect();
+    let loaded_source = Arc::new(NativeSource::load(&source_docs).unwrap());
+    assert!(loaded_source.problems().is_empty(), "{:?}", loaded_source.problems());
+
+    let mut session = crate::Session::default();
+    session.install_library_source("bga-review", Arc::clone(&loaded_source)).unwrap();
+    assert!(session.available(crate::library::sources::REVIEW_PACKAGE_MAP));
+    assert!(session.available(crate::library::sources::PREPARE_PART_PUBLICATION));
+    assert!(crate::command(crate::library::sources::REVIEW_PACKAGE_MAP).is_some());
+    assert!(crate::command(crate::library::sources::PREPARE_PART_PUBLICATION).is_some());
+    let revision = session.revision();
+    let params = json!({"record": part, "package": "bga"});
+    let result = session.execute(crate::library::sources::REVIEW_PACKAGE_MAP, &params).unwrap();
+    assert_eq!(session.revision(), revision);
+
+    let mut reader = crate::Session::with_scope(crate::SessionScope::ReadOnly);
+    reader.install_library_source("bga-review", loaded_source).unwrap();
+    assert!(reader.available(crate::library::sources::REVIEW_PACKAGE_MAP));
+    assert_eq!(reader.execute(crate::library::sources::REVIEW_PACKAGE_MAP, &params).unwrap(), result);
+
+    let pkg = &result["packages"][0];
+    assert_eq!(pkg["pad_count"], 1024);
+    assert_eq!(pkg["terminal_count"], 1021);
+    let pads = pkg["pads"].as_array().unwrap();
+    assert_eq!(pads.len(), 1024);
+    let pad_names: Vec<&str> = pads.iter().map(|entry| entry["pad"].as_str().unwrap()).collect();
+    let pos = |label: &str| pad_names.iter().position(|p| *p == label).unwrap();
+    assert!(pos("A2") < pos("A10"));
+    assert!(pos("Y32") < pos("AA1"));
+    assert_eq!(pads[pos("A2")]["status"], "unmapped");
+    assert_eq!(pads[pos("A3")]["status"], "duplicate");
+    assert_eq!(pads[pos("A3")]["terminals"], json!(["A1", "A3"]));
+    assert_eq!(pads[pos("A1")]["status"], "mapped");
+    assert_eq!(pkg["review"]["total_findings"], 4);
+    assert_eq!(pkg["review"]["truncated_count"], 0);
+    assert_eq!(pkg["review"]["findings"].as_array().unwrap().len(), 4);
+    assert!(pkg["review"].get("truncated_notice").is_none());
+    let decoded_review: PackageMapReview = serde_json::from_value(pkg["review"].clone()).unwrap();
+    assert_eq!(decoded_review, review);
+
+    // One package at the footprint and symbol limits fits the inventory budget alone, with or
+    // without `package`; two such packages are refused as an aggregate before any inventory is
+    // built, the refusal names the `package` selector, and each package still reviews alone.
+    let mut both = part.clone();
+    both.packages.insert("bga-alt".into(), both.packages["bga"].clone());
+    let alone = session.execute(crate::library::sources::REVIEW_PACKAGE_MAP, &json!({"record": &part})).unwrap();
+    assert_eq!(alone, result);
+    let aggregate = session.execute(crate::library::sources::REVIEW_PACKAGE_MAP, &json!({"record": &both}));
+    assert!(
+        matches!(&aggregate, Err(crate::CommandError::InvalidParams(message))
+            if message == &format!("Reviewing all 2 packages needs 6134 inventory entries (footprint pads, symbol terminals and assigned pads); the limit is {MAX_MAP_REVIEW_INVENTORY_ENTRIES}. Name one `package` to review it alone.")),
+        "{aggregate:?}"
+    );
+    for package in ["bga", "bga-alt"] {
+        let named = session.execute(crate::library::sources::REVIEW_PACKAGE_MAP, &json!({"record": &both, "package": package})).unwrap();
+        assert_eq!(named["packages"][0]["pad_count"], 1024);
+        assert_eq!(named["packages"][0]["review"], result["packages"][0]["review"]);
+    }
+
+    // A draft key that `package` cannot name (not a portable ID) turns the refusal into a rename
+    // request rather than a retry the selector would refuse; portable keys still review alone.
+    let mut upper = part.clone();
+    upper.packages.insert("BGA".into(), upper.packages["bga"].clone());
+    let aggregate = session.execute(crate::library::sources::REVIEW_PACKAGE_MAP, &json!({"record": &upper}));
+    assert!(
+        matches!(&aggregate, Err(crate::CommandError::InvalidParams(message))
+            if message == &format!("Reviewing all 2 packages needs 6134 inventory entries (footprint pads, symbol terminals and assigned pads); the limit is {MAX_MAP_REVIEW_INVENTORY_ENTRIES}. 1 package key(s) are not portable package IDs (1 to 64 lowercase letters, digits and inner hyphens) and cannot be named with `package`; rename them as save requires, then name one `package` to review it alone.")),
+        "{aggregate:?}"
+    );
+    assert!(session.execute(crate::library::sources::REVIEW_PACKAGE_MAP, &json!({"record": &upper, "package": "BGA"})).is_err());
+    let named = session.execute(crate::library::sources::REVIEW_PACKAGE_MAP, &json!({"record": &upper, "package": "bga"})).unwrap();
+    assert_eq!(named["packages"][0]["review"], result["packages"][0]["review"]);
+    assert_eq!(session.revision(), revision);
+}
+
+/// A draft over the part package limit, a named draft package whose assigned pads overrun the
+/// inventory budget, and a draft with a terminal or pad ID over the review ID limit are refused
+/// before any review or inventory is built.
+#[test]
+fn review_package_map_refuses_oversized_drafts() {
+    use crate::{CommandError, library::sources::REVIEW_PACKAGE_MAP};
+
+    let docs = documents();
+    let part = PartDefinition::read(&docs["parts/resistor.json"]).unwrap();
+    let mut session = crate::Session::default();
+    session.execute("library.load_source", &json!({"source":"parts-demo","documents": docs})).unwrap();
+    let revision = session.revision();
+
+    let mut at_limit = part.clone();
+    let template = at_limit.packages["0603"].clone();
+    for index in at_limit.packages.len()..crate::library::check::MAX_PACKAGES {
+        at_limit.packages.insert(format!("copy-{index}"), template.clone());
+    }
+    assert_eq!(at_limit.packages.len(), 64);
+    let accepted = session.execute(REVIEW_PACKAGE_MAP, &json!({"record": &at_limit})).unwrap();
+    assert_eq!(accepted["packages"].as_array().unwrap().len(), 64);
+
+    let mut oversized = at_limit.clone();
+    oversized.packages.insert("copy-64".into(), template.clone());
+    for selector in [json!({"record": &oversized}), json!({"record": &oversized, "package": "0603"})] {
+        let refused = session.execute(REVIEW_PACKAGE_MAP, &selector);
+        assert!(
+            matches!(&refused, Err(CommandError::InvalidParams(message)) if message == "A part supports at most 64 packages, not 65; review a smaller draft."),
+            "{refused:?}"
+        );
+    }
+
+    // A mapping row with an empty pad list costs one entry, so rows that list no pad cannot
+    // carry unknown-terminal findings past the budget: three packages of 1,024 rows (1,022 of
+    // them empty) cost 3 × (2 pads + 2 terminals + 1,024 rows) = 3,084 entries.
+    let mut empty_rows = part.clone();
+    let package = empty_rows.packages.get_mut("0603").unwrap();
+    for index in package.mapping.len()..crate::library::MAX_TERMINALS {
+        package.mapping.insert(format!("e{index}"), Vec::new());
+    }
+    let template = package.clone();
+    empty_rows.packages.insert("copy-1".into(), template.clone());
+    empty_rows.packages.insert("copy-2".into(), template);
+    let refused = session.execute(REVIEW_PACKAGE_MAP, &json!({"record": &empty_rows}));
+    assert!(
+        matches!(&refused, Err(CommandError::InvalidParams(message))
+            if message == &format!("Reviewing all 3 packages needs 3084 inventory entries (footprint pads, symbol terminals and assigned pads); the limit is {MAX_MAP_REVIEW_INVENTORY_ENTRIES}. Name one `package` to review it alone.")),
+        "{refused:?}"
+    );
+    let alone = session.execute(REVIEW_PACKAGE_MAP, &json!({"record": &empty_rows, "package": "copy-1"})).unwrap();
+    assert_eq!(alone["packages"][0]["review"]["total_findings"], 2 * 1022);
+
+    let mut flooded = part.clone();
+    let package = flooded.packages.get_mut("0603").unwrap();
+    package.mapping.insert("1".into(), vec!["1".into(); MAX_MAP_REVIEW_INVENTORY_ENTRIES]);
+    let refused = session.execute(REVIEW_PACKAGE_MAP, &json!({"record": &flooded, "package": "0603"}));
+    assert!(
+        matches!(&refused, Err(CommandError::InvalidParams(message))
+            if message.starts_with("Package 0603 needs ") && message.ends_with(&format!("the limit is {MAX_MAP_REVIEW_INVENTORY_ENTRIES}."))),
+        "{refused:?}"
+    );
+
+    // A terminal or pad ID at the review ID limit is reviewed and reported as a finding; one byte
+    // more, as a mapping key, a mapped pad or an unconnected pad, refuses the draft before its IDs
+    // are copied into any pad row or finding, with or without `package`.
+    let at_id_limit = "T".repeat(MAX_MAP_REVIEW_ID_BYTES);
+    let mut long_ok = part.clone();
+    long_ok.packages.get_mut("0603").unwrap().mapping.insert(at_id_limit.clone(), vec!["1".into()]);
+    let reviewed = session.execute(REVIEW_PACKAGE_MAP, &json!({"record": &long_ok, "package": "0603"})).unwrap();
+    let findings = reviewed["packages"][0]["review"]["findings"].as_array().unwrap();
+    assert!(findings.iter().any(|finding| finding["kind"] == "invalid_package" && finding["terminal"] == at_id_limit.as_str()), "{findings:?}");
+    let over = "T".repeat(MAX_MAP_REVIEW_ID_BYTES + 1);
+    let expected = format!(
+        "Package 0603 has a terminal or pad ID of {} bytes; review IDs of at most {MAX_MAP_REVIEW_ID_BYTES} bytes (pin numbers are 1 to 8 characters).",
+        MAX_MAP_REVIEW_ID_BYTES + 1
+    );
+    let edits: [fn(&mut Package, String); 3] = [
+        |package, id| {
+            package.mapping.insert(id, vec!["1".into()]);
+        },
+        |package, id| package.mapping.get_mut("1").unwrap().push(id),
+        |package, id| package.unconnected_pads.push(id),
+    ];
+    for edit in edits {
+        let mut long = part.clone();
+        edit(long.packages.get_mut("0603").unwrap(), over.clone());
+        for selector in [json!({"record": &long}), json!({"record": &long, "package": "0603"})] {
+            let refused = session.execute(REVIEW_PACKAGE_MAP, &selector);
+            assert!(matches!(&refused, Err(CommandError::InvalidParams(message)) if message == &expected), "{refused:?}");
+        }
+    }
+    assert_eq!(session.revision(), revision);
+}
+
+/// Package-map review collects every finding category, caps at `MAX_MAP_REVIEW_FINDINGS` with an
+/// `"and N more"` notice, and rejects unknown fields during strict JSON decoding.
+#[test]
+fn package_map_review_collects_all_finding_kinds_and_caps_at_limit() {
+    let docs = documents();
+    let symbol = crate::library::parse_symbol(&docs["symbols/resistor.json"]).unwrap();
+    let footprint = (*crate::board::definition::read_saved(docs["footprints/resistor-0603.json"].as_bytes()).unwrap()).clone();
+    let package = Package {
+        name: "Mixed errors".into(),
+        footprint: Reference { library: "parts-demo".into(), id: "resistor-0603".into(), revision: 99 },
+        mapping: BTreeMap::from([("1".into(), vec!["1".into(), "GHOST".into()]), ("EXTRA".into(), vec!["1".into()])]),
+        unconnected_pads: vec!["1".into()],
+        model: None,
+    };
+    let review = package.review_definitions(&symbol, &footprint);
+    let kinds: Vec<PackageMapFindingKind> = review.findings.iter().map(|f| f.kind).collect();
+    assert!(kinds.contains(&PackageMapFindingKind::FootprintMismatch));
+    assert!(kinds.contains(&PackageMapFindingKind::PadMappedTwice));
+    assert!(kinds.contains(&PackageMapFindingKind::TerminalWithoutPad));
+    assert!(kinds.contains(&PackageMapFindingKind::UnmappedPad));
+    assert!(kinds.contains(&PackageMapFindingKind::UnknownPad));
+    assert!(kinds.contains(&PackageMapFindingKind::UnknownTerminal));
+
+    // Verify truncation cap on a 300-pad unmapped footprint.
+    let mut many_fp = footprint.clone();
+    many_fp.pads.clear();
+    for i in 1..=300 {
+        let mut pad = footprint.pads[0].clone();
+        pad.number = format!("P{i}");
+        many_fp.pads.push(pad);
+    }
+    let empty_pkg = Package {
+        name: "Empty".into(),
+        footprint: Reference { library: many_fp.library.clone(), id: many_fp.id.clone(), revision: many_fp.revision },
+        mapping: BTreeMap::new(),
+        unconnected_pads: Vec::new(),
+        model: None,
+    };
+    let capped = empty_pkg.review_definitions(&symbol, &many_fp);
+    assert_eq!(capped.findings.len(), MAX_MAP_REVIEW_FINDINGS);
+    assert_eq!(capped.total_findings, 302); // 300 unmapped pads + 2 unmapped symbol terminals
+    assert_eq!(capped.truncated_count, 302 - MAX_MAP_REVIEW_FINDINGS);
+    assert_eq!(capped.truncated_notice.as_deref(), Some("and 102 more"));
+
+    // Command output for a capped review round-trips through strict PackageMapReview decoding.
+    let mut cap_docs = docs.clone();
+    cap_docs.insert("footprints/resistor-0603.json".into(), serde_json::to_string_pretty(&many_fp).unwrap());
+    let mut cap_part = PartDefinition::read(&docs["parts/resistor.json"]).unwrap();
+    cap_part.packages.insert("0603".into(), empty_pkg);
+    let mut cap_session = crate::Session::default();
+    cap_session.execute("library.load_source", &json!({"source":"parts-demo","documents": cap_docs})).unwrap();
+    let cap_result = cap_session.execute(crate::library::sources::REVIEW_PACKAGE_MAP, &json!({"record": cap_part, "package": "0603"})).unwrap();
+    let cap_decoded: PackageMapReview = serde_json::from_value(cap_result["packages"][0]["review"].clone()).unwrap();
+    assert_eq!(cap_decoded, capped);
+    assert_eq!(cap_decoded.truncated_notice.as_deref(), Some("and 102 more"));
+
+    // Negative raw-JSON tests: unknown fields are rejected by strict serde decoding.
+    let decoded_finding = serde_json::from_str::<PackageMapFinding>(r#"{"kind":"unmapped_pad","pad":"A1","message":"m","extra":true}"#);
+    let decoded_review =
+        serde_json::from_str::<PackageMapReview>(r#"{"findings":[],"total_findings":0,"truncated_count":0,"max_findings":200,"extra":1}"#);
+    assert!(matches!(&decoded_finding, Err(error) if error.is_data() && error.to_string().contains("unknown field `extra`")), "{decoded_finding:?}");
+    assert!(matches!(&decoded_review, Err(error) if error.is_data() && error.to_string().contains("unknown field `extra`")), "{decoded_review:?}");
+}
+
+/// `library.review_package_map` rejects missing or ambiguous inputs, unknown packages or
+/// parameters, and orderable records; it reports repeated pads in accepted generic records.
+#[test]
+fn review_package_map_command_refuses_malformed_requests() {
+    use crate::{CommandError, library::sources::REVIEW_PACKAGE_MAP};
+
+    let docs = documents();
+    let mut part = PartDefinition::read(&docs["parts/resistor.json"]).unwrap();
+    let mut session = crate::Session::default();
+    session.execute("library.load_source", &json!({"source":"parts-demo","documents": docs})).unwrap();
+    let rev_before = session.revision();
+    let root_before = session.history_root_revision();
+    let inspect_before = session.inspect();
+
+    let missing_input = session.execute(REVIEW_PACKAGE_MAP, &json!({}));
+    assert!(matches!(&missing_input, Err(CommandError::InvalidParams(message)) if message.contains("Provide either")), "{missing_input:?}");
+    let ambiguous_input =
+        session.execute(REVIEW_PACKAGE_MAP, &json!({"record": &part, "library":"parts-demo","definition":"resistor","definition_revision":1}));
+    assert!(matches!(&ambiguous_input, Err(CommandError::InvalidParams(message)) if message.contains("Provide either")), "{ambiguous_input:?}");
+    let partial_ref_library = session.execute(REVIEW_PACKAGE_MAP, &json!({"library":"parts-demo"}));
+    assert!(
+        matches!(&partial_ref_library, Err(CommandError::InvalidParams(message)) if message.contains("Missing `definition`")),
+        "{partial_ref_library:?}"
+    );
+    let partial_ref_rev = session.execute(REVIEW_PACKAGE_MAP, &json!({"library":"parts-demo","definition":"resistor"}));
+    assert!(matches!(&partial_ref_rev, Err(CommandError::InvalidParams(message)) if message.contains("definition_revision")), "{partial_ref_rev:?}");
+    let zero_rev = session.execute(REVIEW_PACKAGE_MAP, &json!({"library":"parts-demo","definition":"resistor","definition_revision":0}));
+    assert!(matches!(&zero_rev, Err(CommandError::InvalidParams(_))), "{zero_rev:?}");
+    let missing_package =
+        session.execute(REVIEW_PACKAGE_MAP, &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"package":"missing"}));
+    assert!(matches!(&missing_package, Err(CommandError::NotFound(message)) if message == "Unknown package missing."), "{missing_package:?}");
+    let unknown_parameter =
+        session.execute(REVIEW_PACKAGE_MAP, &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"unknown":true}));
+    assert!(
+        matches!(&unknown_parameter, Err(CommandError::InvalidParams(message)) if message.contains("has no parameter `unknown`")),
+        "{unknown_parameter:?}"
+    );
+    let orderable = ManufacturerPart::read(include_str!("../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")).unwrap();
+    let orderable_record = session.execute(REVIEW_PACKAGE_MAP, &json!({"record": orderable}));
+    assert!(
+        matches!(&orderable_record, Err(CommandError::InvalidParams(message)) if message == "Expected a generic part record, not an orderable manufacturer part."),
+        "{orderable_record:?}"
+    );
+    assert_eq!((session.revision(), session.history_root_revision()), (rev_before, root_before));
+    assert_eq!(session.inspect(), inspect_before);
+
+    // Symbol-less part: clean with empty mapping/unconnected_pads, reports finding when mapping is present.
+    let mut symbolless = part.clone();
+    symbolless.symbol = None;
+    symbolless.packages.get_mut("0603").unwrap().mapping.clear();
+    symbolless.packages.get_mut("0603").unwrap().unconnected_pads.clear();
+    let clean_symbolless = session.execute(REVIEW_PACKAGE_MAP, &json!({"record": &symbolless, "package": "0603"})).unwrap();
+    assert_eq!(clean_symbolless["packages"][0]["review"]["total_findings"], 0);
+    assert_eq!(clean_symbolless["packages"][0]["terminal_count"], 0);
+    symbolless.packages.get_mut("0603").unwrap().mapping.insert("1".into(), vec!["1".into()]);
+    let dirty_symbolless = session.execute(REVIEW_PACKAGE_MAP, &json!({"record": &symbolless, "package": "0603"})).unwrap();
+    assert_eq!(dirty_symbolless["packages"][0]["review"]["total_findings"], 1);
+    assert_eq!(dirty_symbolless["packages"][0]["review"]["findings"][0]["kind"], "invalid_package");
+
+    // Repeated pad on the same terminal and repeated pad in unconnected_pads both report status "duplicate".
+    let pkg = part.packages.get_mut("0603").unwrap();
+    pkg.mapping.insert("1".into(), vec!["1".into(), "1".into()]);
+    pkg.mapping.remove("2");
+    pkg.unconnected_pads = vec!["2".into(), "2".into()];
+    let reviewed = session.execute(REVIEW_PACKAGE_MAP, &json!({"record": part, "package": "0603"})).unwrap();
+    let pads = reviewed["packages"][0]["pads"].as_array().unwrap();
+    assert_eq!(pads[0]["pad"], "1");
+    assert_eq!(pads[0]["status"], "duplicate");
+    assert_eq!(pads[1]["pad"], "2");
+    assert_eq!(pads[1]["status"], "duplicate");
+}
+
+/// A pad repeated inside one terminal is reported as a repeat even when another terminal also
+/// claims it; a pad claimed once by each of two terminals gives only the cross-terminal finding.
+#[test]
+fn package_map_review_reports_in_terminal_repeats_beside_cross_terminal_claims() {
+    let docs = documents();
+    let symbol = crate::library::parse_symbol(&docs["symbols/resistor.json"]).unwrap();
+    let footprint = (*crate::board::definition::read_saved(docs["footprints/resistor-0603.json"].as_bytes()).unwrap()).clone();
+    let base = PartDefinition::read(&docs["parts/resistor.json"]).unwrap().packages["0603"].clone();
+    let twice = |review: &PackageMapReview| -> Vec<(Option<String>, Vec<String>, String)> {
+        review
+            .findings
+            .iter()
+            .filter(|f| f.kind == PackageMapFindingKind::PadMappedTwice)
+            .map(|f| (f.terminal.clone(), f.terminals.clone(), f.message.clone()))
+            .collect()
+    };
+
+    // Terminal 1 lists pad 1 twice and terminal 2 also claims it: both findings.
+    let mut both = base.clone();
+    both.mapping.insert("1".into(), vec!["1".into(), "1".into()]);
+    both.mapping.insert("2".into(), vec!["1".into(), "2".into()]);
+    let mut found = twice(&both.review_definitions(&symbol, &footprint));
+    found.sort();
+    assert_eq!(
+        found,
+        vec![
+            (None, vec!["1".into(), "2".into()], "Pad 1 is mapped to two terminals (1, 2).".into()),
+            (Some("1".into()), vec!["1".into()], "Pad 1 is mapped more than once on terminal 1.".into()),
+        ]
+    );
+
+    // Pad 1 claimed once by each terminal: only the cross-terminal finding.
+    let mut once_each = base.clone();
+    once_each.mapping.insert("2".into(), vec!["1".into(), "2".into()]);
+    assert_eq!(
+        twice(&once_each.review_definitions(&symbol, &footprint)),
+        vec![(None, vec!["1".into(), "2".into()], "Pad 1 is mapped to two terminals (1, 2).".into())]
+    );
+
+    // Mapped pad 1 listed twice in `unconnected_pads`: the conflict and the repeat.
+    let mut repeated = base.clone();
+    repeated.unconnected_pads = vec!["1".into(), "1".into()];
+    for review in [repeated.review(), repeated.review_definitions(&symbol, &footprint)] {
+        assert_eq!(
+            twice(&review),
+            vec![
+                (None, vec!["1".into()], "Pad 1 cannot be both mapped and unconnected.".into()),
+                (None, Vec::new(), "Pad 1 is listed more than once in unconnected_pads.".into()),
+            ]
+        );
+    }
+
+    // Mapped pad 1 listed once in `unconnected_pads`: only the conflict.
+    let mut listed_once = base.clone();
+    listed_once.unconnected_pads = vec!["1".into()];
+    assert_eq!(
+        twice(&listed_once.review_definitions(&symbol, &footprint)),
+        vec![(None, vec!["1".into()], "Pad 1 cannot be both mapped and unconnected.".into())]
+    );
+}
+
+/// A selected symbol without terminals and an empty map gives the package-level publication
+/// failure; a symbol with terminals keeps its per-terminal findings, and a symbol-less package
+/// with an empty map stays clean.
+#[test]
+fn package_map_review_reports_empty_map_for_terminal_less_symbol() {
+    let docs = documents();
+    let symbol = crate::library::parse_symbol(&docs["symbols/resistor.json"]).unwrap();
+    let footprint = (*crate::board::definition::read_saved(docs["footprints/resistor-0603.json"].as_bytes()).unwrap()).clone();
+    let mut package = PartDefinition::read(&docs["parts/resistor.json"]).unwrap().packages["0603"].clone();
+    package.mapping.clear();
+    package.unconnected_pads = footprint.pads.iter().map(|pad| pad.number.clone()).collect();
+
+    let mut terminal_less = crate::library::parse_symbol(&docs["symbols/resistor.json"]).unwrap();
+    terminal_less.pins.clear();
+    let review = package.review_definitions(&terminal_less, &footprint);
+    assert_eq!(review.total_findings, 1, "{review:?}");
+    assert_eq!(review.findings[0].kind, PackageMapFindingKind::InvalidPackage);
+    assert_eq!(review.findings[0].message, "A package with a symbol requires a terminal mapping.");
+
+    let with_terminals = package.review_definitions(&symbol, &footprint);
+    assert!(with_terminals.findings.iter().all(|f| f.kind == PackageMapFindingKind::TerminalWithoutPad), "{with_terminals:?}");
+    assert_eq!(with_terminals.total_findings, symbol.pins.len());
+
+    package.unconnected_pads.clear();
+    assert!(package.review_without_symbol().is_clean());
+}
+
+/// `library.review_package_map` publishes its two input forms as a top-level `oneOf`, live and in
+/// the committed contract: `record` alone, or `library` + `definition` + `definition_revision`
+/// alone, with `package` optional in both.
+#[test]
+fn review_package_map_schema_publishes_two_input_forms() {
+    /// Keys-only evaluation of `required`, `not`, `anyOf` and `oneOf` (the keywords the forms use).
+    fn matches(schema: &serde_json::Value, keys: &[&str]) -> bool {
+        let required = schema["required"].as_array().is_none_or(|names| names.iter().all(|name| keys.contains(&name.as_str().unwrap())));
+        let not = schema.get("not").is_none_or(|neg| !matches(neg, keys));
+        let any = schema["anyOf"].as_array().is_none_or(|subs| subs.iter().any(|sub| matches(sub, keys)));
+        let one = schema["oneOf"].as_array().is_none_or(|subs| subs.iter().filter(|sub| matches(sub, keys)).count() == 1);
+        required && not && any && one
+    }
+    /// The parameter names `keys` plus the optional `package`.
+    fn with<'a>(keys: &[&'a str], package: Option<&'a str>) -> Vec<&'a str> {
+        keys.iter().copied().chain(package).collect()
+    }
+    let live = crate::command(crate::library::sources::REVIEW_PACKAGE_MAP).unwrap().to_json()["params"].clone();
+    let snapshot: serde_json::Value = serde_json::from_str(include_str!("../../../../../docs/schemas/command-contracts.json")).unwrap();
+    let committed = snapshot["commands"][crate::library::sources::REVIEW_PACKAGE_MAP]["params"].clone();
+    let reference = ["library", "definition", "definition_revision"];
+    for schema in [&live, &committed] {
+        assert_eq!(schema["oneOf"].as_array().map(Vec::len), Some(2), "{schema}");
+        for package in [None, Some("package")] {
+            assert!(matches(schema, &with(&["record"], package)));
+            assert!(matches(schema, &with(&reference, package)));
+            assert!(!matches(schema, &with(&[], package)));
+            assert!(!matches(schema, &with(&["library"], package)));
+            assert!(!matches(schema, &with(&["library", "definition"], package)));
+            assert!(!matches(schema, &with(&["record", "library"], package)));
+            assert!(!matches(schema, &with(&["record", "definition_revision"], package)));
+            assert!(!matches(schema, &with(&["record", "library", "definition", "definition_revision"], package)));
+        }
+    }
 }
 
 /// A fixed quantity written `"1.0"` is refused with the parameter, the rule and the canonical

@@ -1,18 +1,23 @@
 //! Authored via intent and transient projection onto accepted physical net memberships.
 use super::{
+    fill::{FillObservation, SlotStamp},
     track::{Land, Via},
     view::BoardView,
 };
 use crate::{
-    CommandError, Project,
+    CommandError, Project, Session,
     nets::{ClassTarget, NetAddress, State},
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Weak};
 use uuid::Uuid;
 
 /// Assign selected vias to one current scoped net, or return them to automatic mode.
 pub const SET_VIA_NET: &str = "pcb.set_via_net";
+
+/// Resolve selected vias' physical contacts after clipping copper to the Board Outline.
+pub const INSPECT_VIA_CONTACTS: &str = "pcb.inspect_via_contacts";
 
 /// Snapshot-local memberships include synthetic indices for active intent with no accepted pads.
 /// These indices are never persisted and never join physically separate islands.
@@ -77,7 +82,8 @@ impl BoardView<'_> {
     /// Each via reports its authored `protection` (null follows the board default) and the
     /// `effective_protection` it is manufactured with (null when unspecified).
     /// Unsupported teardrop geometry leaves derived fields null and reports its error, while
-    /// retaining the authored assignment and its registry state.
+    /// retaining the authored assignment and its registry state. Use `pcb.inspect_via_contacts`
+    /// to account for board-profile clipping and current poured copper.
     pub fn inspect_vias(self) -> Vec<Value> {
         if self.vias().is_empty() {
             return Vec::new();
@@ -181,6 +187,103 @@ impl BoardView<'_> {
                 .collect(),
         }
     }
+
+    /// Answer `connected_to_pad` from copper clipped to the resolved Board Outline, preserving
+    /// unknown contact and reporting any geometry failure in the row.
+    fn apply_profile_contacts(value: &mut Value, via: Uuid, contacts: &ContactReport) {
+        match contacts {
+            Ok(answers) => {
+                value["connected_to_pad"] = match answers.get(&via) {
+                    Some(Some(true)) => json!(true),
+                    Some(Some(false)) => json!(false),
+                    // Unknown includes boundary ambiguity and, without a current fill, a
+                    // disconnect that unseen zone copper could heal.
+                    _ => Value::Null,
+                };
+            }
+            Err(message) => {
+                value["connected_to_pad"] = Value::Null;
+                value["geometry_error"] = json!(message);
+            }
+        }
+    }
+
+    /// Reuse a physical via-contact report for the same board, part definitions and captured
+    /// fill slot. Pending and suppressed pours both omit zone copper from the calculation.
+    fn profile_contact_report(self, capture: &FillObservation) -> ContactReport {
+        let project = self.project();
+        let board = Arc::downgrade(&project.board);
+        let components = Arc::downgrade(&project.components);
+        let observation = match capture {
+            FillObservation::Pending | FillObservation::Suppressed => ContactFill::Absent,
+            FillObservation::Failed { stamp, .. } => ContactFill::Failed(stamp.clone()),
+            FillObservation::Ready { stamp, .. } => ContactFill::Ready(stamp.clone()),
+        };
+        let mut cache = project.via_contacts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) =
+            cache.as_ref().filter(|cached| cached.board.ptr_eq(&board) && cached.components.ptr_eq(&components) && cached.observation == observation)
+        {
+            return cached.report.clone();
+        }
+        let report = match capture {
+            FillObservation::Ready { fill, .. } => super::track::profile_pad_connections(self, Some(fill), || Ok(())),
+            FillObservation::Failed { message, .. } => Err(message.clone()),
+            FillObservation::Pending | FillObservation::Suppressed => super::track::profile_pad_connections(self, None, || Ok(())),
+        }
+        .map(Arc::new);
+        *cache = Some(ViaContactCache { board, components, observation, report: report.clone() });
+        report
+    }
+}
+
+impl Session {
+    /// Answer the selected vias against one captured board and zone fill. Ordinary project
+    /// inspection continues to use its authored island projection and never runs this query.
+    pub(crate) fn inspect_via_contacts(&self, params: &Value) -> Result<Value, CommandError> {
+        let project = self.open_project()?;
+        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        let vias = super::track::ids(params, "vias", |id| view.vias().binary_search_by_key(id, |via| via.id).is_ok())?;
+        let (_, fill) = view.observe_zone_fill();
+        let fill_state = match &fill {
+            FillObservation::Pending => "pending",
+            FillObservation::Suppressed => "suppressed",
+            FillObservation::Ready { .. } => "ready",
+            FillObservation::Failed { .. } => "failed",
+        };
+        let contacts = view.profile_contact_report(&fill);
+        let rows: Vec<_> = vias
+            .into_iter()
+            .map(|via| {
+                let mut row = json!({"id":via});
+                BoardView::apply_profile_contacts(&mut row, via, &contacts);
+                row
+            })
+            .collect();
+        Ok(json!({"revision":self.revision(),"board":target.board,"fill_state":fill_state,"vias":rows}))
+    }
+}
+
+/// One physical via-contact report: every via's definite, disconnected or unknown pad contact.
+pub(crate) type ContactReport = Result<Arc<BTreeMap<Uuid, Option<bool>>>, String>;
+
+/// Which fill observation a retained physical via-contact report was computed from. Completed
+/// observations retain the slot's identity without retaining the fill itself.
+#[derive(Debug, PartialEq)]
+enum ContactFill {
+    Absent,
+    Failed(SlotStamp),
+    Ready(SlotStamp),
+}
+
+/// One cached physical via-contact report with the board allocation and fill observation it
+/// was computed from, so only an unchanged snapshot and observation can reuse it.
+#[derive(Debug)]
+pub(crate) struct ViaContactCache {
+    board: Weak<crate::Board>,
+    components: Weak<BTreeMap<u64, crate::PartInstance>>,
+    observation: ContactFill,
+    report: ContactReport,
 }
 
 /// Map each naming membership index to its active persistent net and that net's accepted name,

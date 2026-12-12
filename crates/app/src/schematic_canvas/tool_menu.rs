@@ -22,6 +22,8 @@ pub(crate) enum Action {
     Fit,
     ZoomToSelection,
     Grid(i64),
+    /// Align or distribute the selected symbols, as the Modify menu row of the same name does.
+    Arrange(crate::ribbon::Arrange),
 }
 
 /// Placement and wire modes keep their tool while a context popup temporarily owns input.
@@ -116,4 +118,30 @@ pub(super) fn split(ui: &mut Ui, selected: bool, any: bool) -> Option<Action> {
         return Some(Action::MoveToNewSheet);
     }
     MenuItem::new("Zoom to Selection").enabled(any).show(ui).then_some(Action::ZoomToSelection)
+}
+
+/// The Align submenu of a multi-object selection's menu, followed by a divider: the Modify
+/// menu's align and distribute rows, with its labels, glyph and order. It appears only when
+/// `symbols`, the number of selected symbols, is at least two; each row is enabled under the
+/// Modify menu's rule, so distributing still needs three. Choosing a row only reports it; the
+/// host applies the edit.
+pub(super) fn align(ui: &mut Ui, symbols: usize) -> Option<Action> {
+    use crate::ribbon::Arrange;
+    if !Arrange::ALL.iter().any(|arrange| arrange.available(symbols)) {
+        return None;
+    }
+    let chosen = MenuItem::new("Align")
+        .tool_icon(ToolIcon::Align)
+        .submenu(ui, |ui| {
+            Arrange::ALL.into_iter().find_map(|arrange| {
+                MenuItem::new(arrange.label())
+                    .tool_icon(ToolIcon::Align)
+                    .enabled(arrange.available(symbols))
+                    .show(ui)
+                    .then_some(Action::Arrange(arrange))
+            })
+        })
+        .and_then(|menu| menu.inner);
+    menu::separator(ui);
+    chosen
 }

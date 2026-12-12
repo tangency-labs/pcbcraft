@@ -7,7 +7,11 @@ returns native dependency documents. It never fetches or substitutes definitions
 `library.parse_quantity` takes a declared `quantity` and input `value`; for
 example, resistance `100 mΩ` produces
 `{"type":"quantity","value":"0.1","unit":"Ohm"}`. Both operations are read-only
-and work without an open project. [The native contracts](../libraries/part-schema.md)
+and work without an open project. `library.compare_parts` shows two loaded
+candidates of one category side by side against optional typed `requirements`
+and `present` fields that must have a value;
+see [native library sources](../libraries/native-library-sources.md#part-definitions-and-categories).
+[The native contracts](../libraries/part-schema.md)
 distinguish part definitions from placed part instances. `schematic.place_part`
 pins the full native dependency set; `part.set_selection` edits package, MPN and
 typed requirements through the same revision-checked command path as the GUI.

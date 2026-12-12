@@ -319,7 +319,7 @@ impl Session {
                 return Err(CommandError::CapExceeded("project exceeds the symbol or wire limit".into()));
             }
             project.sheet_index = 0;
-            crate::phase_timing::timed("adopt", || self.change(project))?;
+            crate::phase_timing::timed("adopt", || self.change_with_relocated_anchors(project, transaction.relocated_net_anchors))?;
             self.wire_lineage = transaction.wire_lineage.take();
         }
         Ok(self.revision)
