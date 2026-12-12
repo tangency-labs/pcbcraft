@@ -108,13 +108,14 @@ fn routes(h: &Harness<'_, PcbApp>) -> Vec<Vec<Point>> {
     project.wires().iter().map(|wire| project.wire_path(wire)).collect()
 }
 
-/// Whether the last frame drew a wide accent stroke along exactly `points` (screen positions).
+/// Whether the last frame drew an accent highlight or selection outline along exactly `points`
+/// (screen positions).
 fn accent_path(h: &Harness<'_, PcbApp>, points: &[Pos2]) -> bool {
     h.output().shapes.iter().any(|shape| match &shape.shape {
         egui::Shape::Path(path) => {
             path.points == points
-                && path.stroke.width == 2.0 * theme::SCHEMATIC_SYMBOL_STROKE
-                && path.stroke.color == egui::epaint::ColorMode::Solid(Tokens::get().accent)
+                && path.stroke.width > theme::SCHEMATIC_SYMBOL_STROKE
+                && path.stroke.color == egui::epaint::ColorMode::Solid(Tokens::drawing().accent)
         }
         _ => false,
     })
@@ -129,7 +130,7 @@ fn free_end_mark(h: &Harness<'_, PcbApp>, at: Pos2) -> bool {
             rect.rect.center().distance(at) < 0.5
                 && (rect.rect.width() - size).abs() < 0.01
                 && rect.stroke.width == 1.0
-                && rect.stroke.color == Tokens::get().accent
+                && rect.stroke.color == Tokens::drawing().accent
         }
         _ => false,
     })
