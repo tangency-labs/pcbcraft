@@ -112,34 +112,59 @@ const PAGE_SHEET_FORMAT: &str = "pcbcraft-sheet/9";
 pub const CURRENT_SHEET_FORMAT: &str = "pcbcraft-sheet/10";
 pub(super) const SHEET_PIN_FORMAT: &str = "pcbcraft-sheet/11";
 /// Sheet format 12: format 11's vocabulary (optional parent-pin positions) plus wire locks.
-/// Written when a sheet has a locked wire and no multi-line note or bus record, so sheets
-/// without locks keep format 10, 11, 14 or 15 and stay readable by builds that know only those;
-/// format 12 requires at least one locked wire and refuses a multi-line note and bus records.
-/// A locked sheet with a multi-line note is written as format 16, and one with a bus record as
-/// format 17.
+/// Written when a sheet has a locked wire and no multi-line note, bus record or drawing, so
+/// sheets without locks keep format 10, 11, 14 or 15 and stay readable by builds that know only
+/// those; format 12 requires at least one locked wire and refuses a multi-line note, bus records
+/// and drawings. A locked sheet with a multi-line note is written as format 16, one with a bus
+/// record as format 17, and one with a drawing as format 20.
 pub(super) const LOCKED_WIRE_SHEET_FORMAT: &str = "pcbcraft-sheet/12";
+/// Sheet format 18: sheet format 14's vocabulary (format 11 plus multi-line notes, both
+/// optional) plus standalone drawings. Written whenever a sheet has a drawing and neither bus
+/// records nor a locked wire, so sheets without drawings keep their earlier format and stay
+/// readable by builds that know only those; older builds refuse a drawing by version, not by an
+/// unknown field. Format 18 requires at least one drawing and refuses bus records and wire locks.
+/// The drawing formats sit above format 17, the newest that earlier releases read, so those
+/// releases report a sheet with drawings as saved by a newer build.
+pub(super) const DRAWING_SHEET_FORMAT: &str = "pcbcraft-sheet/18";
+/// Sheet format 13 is unassigned. It was once reserved for drawings, but no release writes it,
+/// so the reader refuses it by name instead of reading it as any other format.
+const UNASSIGNED_SHEET_FORMAT: &str = "pcbcraft-sheet/13";
 /// Sheet format 15: sheet format 14's vocabulary (format 11 plus multi-line notes, both
-/// optional) plus buses and bus entries. Written whenever a sheet has a bus or an entry, so
-/// sheets without them keep format 10, 11 or 14 and stay readable by builds that know only
-/// those; older builds refuse bus records by version. Format 15 requires a bus or an entry and
-/// refuses a locked wire; a sheet with both is written as format 17.
+/// optional) plus buses and bus entries. Written whenever a sheet has a bus or an entry and
+/// neither a locked wire nor a drawing, so sheets without them keep format 10, 11 or 14 and stay
+/// readable by builds that know only those; older builds refuse bus records by version. Format
+/// 15 requires a bus or an entry and refuses a locked wire and drawings; a sheet with a locked
+/// wire is written as format 17, and one with a drawing as format 19 or 20.
 pub(super) const BUS_SHEET_FORMAT: &str = "pcbcraft-sheet/15";
+/// Sheet format 19: sheet format 15's vocabulary plus standalone drawings, for a sheet that has
+/// both a drawing and a bus or bus entry and no locked wire. It requires at least one drawing and
+/// at least one bus record, so each feature alone keeps its own format (18 or 15), and it refuses
+/// wire locks; a sheet that also has a locked wire is written as format 20.
+pub(super) const DRAWING_BUS_SHEET_FORMAT: &str = "pcbcraft-sheet/19";
+/// Sheet format 20: every optional sheet record (parent-pin positions, multi-line notes, buses
+/// and bus entries) plus drawings and wire locks, for a sheet that has both a drawing and a
+/// locked wire. It requires at least one drawing and at least one locked wire, so a sheet with
+/// only one of them keeps format 18, 19, 12, 16 or 17 and its bytes; builds that know only those
+/// refuse the combination by version.
+pub(super) const DRAWING_LOCK_SHEET_FORMAT: &str = "pcbcraft-sheet/20";
 /// Sheet format 14: format 11 plus text notes with line breaks. Written only when a sheet has
-/// a multi-line note and no locked wire or bus record, so sheets with single-line notes keep
-/// their format 10 or 11 bytes and stay readable by builds that know only those; older builds
-/// refuse a multi-line note by version. A sheet that also has a bus or an entry is written as
-/// format 15, and one that also has a locked wire as format 16.
-/// (Format 13 is reserved for drawings, #1104.)
+/// a multi-line note and no locked wire, bus record or drawing, so sheets with single-line notes
+/// keep their format 10 or 11 bytes and stay readable by builds that know only those; older
+/// builds refuse a multi-line note by version. A sheet that also has a drawing is written as
+/// format 18, 19 or 20, one with a bus or an entry as format 15 or 17, and one with a locked
+/// wire as format 16.
 pub(super) const MULTILINE_SHEET_FORMAT: &str = "pcbcraft-sheet/14";
 /// Sheet format 16: format 14's vocabulary plus wire locks. Written only when a sheet has both a
 /// locked wire and a multi-line note, and it requires both, so each sheet has one canonical
 /// header and builds that know only format 12 or 14 refuse the combination by version.
-/// Format 16 refuses bus records; a sheet with them and a locked wire is written as format 17.
+/// Format 16 refuses bus records and drawings; a sheet with bus records and a locked wire is
+/// written as format 17, and one with a drawing and a locked wire as format 20.
 pub(super) const LOCKED_MULTILINE_SHEET_FORMAT: &str = "pcbcraft-sheet/16";
 /// Sheet format 17: format 15's vocabulary (format 14 plus buses and bus entries) plus wire
 /// locks. Written only when a sheet has both a bus record and a locked wire, and it requires
 /// both, so each sheet has one canonical header and builds that know only format 12, 15 or 16
-/// refuse the combination by version. Multi-line notes and parent-pin positions stay optional.
+/// refuse the combination by version. Multi-line notes and parent-pin positions stay optional;
+/// drawings are refused, and a locked sheet with a drawing is written as format 20.
 pub(super) const LOCKED_BUS_SHEET_FORMAT: &str = "pcbcraft-sheet/17";
 const MIRROR_SHEET_FORMAT: &str = "pcbcraft-sheet/6";
 const TEXT_LAYOUT_FORMAT: &str = "pcbcraft-sheet/5";
@@ -263,6 +288,12 @@ pub(crate) const STITCH_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/86";
 /// boards whose dimensions use axis edges keep their earlier format. This format requires such a
 /// witness.
 pub(crate) const SLANTED_RELATION_BOARD_FORMAT: &str = "pcbcraft-board/87";
+/// Format 87 vocabulary with every record optional (slanted relation witnesses, via stitch groups
+/// and drawing arcs included) plus the `solder_mask` object in `rules`. Written whenever the board
+/// rules set a solder mask minimum, and required by one, so a release that reads formats up to 87
+/// reports the board as newer instead of refusing an unknown rules field. Clearing the rule returns
+/// the board to the format its other records need.
+pub(crate) const MASK_RULE_BOARD_FORMAT: &str = "pcbcraft-board/88";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -313,6 +344,7 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
             let format = sheet_write_format(
                 sheet.labels.iter().any(|label| label.parent_pin.is_some()),
                 has_multiline_note(&sheet.texts),
+                !sheet.graphics.is_empty(),
                 has_bus_records(sheet),
                 sheet.wires.iter().any(|wire| wire.locked),
             );
@@ -373,14 +405,28 @@ fn variant_path(id: Uuid) -> String {
     format!("variants/{id}.json")
 }
 
-/// Select the oldest sheet writer generation that expresses the sheet: format 17 when the sheet
-/// has a bus or bus entry and a locked wire, else format 15 when it has a bus or bus entry (both
-/// also carry multi-line notes), else format 16 when a wire is locked and a note holds a line
-/// break, else format 12 when a wire is locked, else format 14 when the sheet has a multi-line
-/// note, else format 11 when a parent-pin position is authored, else 10. Every format from 11
-/// on carries parent-pin positions.
-fn sheet_write_format(has_parent_pin: bool, has_multiline_note: bool, has_bus_records: bool, has_locked_wire: bool) -> &'static str {
-    if has_bus_records && has_locked_wire {
+/// Select the sheet writer generation that expresses the sheet: format 20 when the sheet has a
+/// drawing and a locked wire, else format 19 when it has a drawing and a bus or bus entry, else
+/// format 18 for drawings alone, else format 17 when it has a bus or bus entry and a locked
+/// wire, else format 15 when it has a bus or bus entry (formats 15, 17, 18, 19 and 20 also carry
+/// multi-line notes, and 20 also carries bus records), else format 16 when a wire is locked and
+/// a note holds a line break, else format 12 when a wire is locked, else format 14 when the
+/// sheet has a multi-line note, else format 11 when a parent-pin position is authored, else 10.
+/// Every format from 11 on carries parent-pin positions.
+fn sheet_write_format(
+    has_parent_pin: bool,
+    has_multiline_note: bool,
+    has_drawing: bool,
+    has_bus_records: bool,
+    has_locked_wire: bool,
+) -> &'static str {
+    if has_drawing && has_locked_wire {
+        DRAWING_LOCK_SHEET_FORMAT
+    } else if has_drawing && has_bus_records {
+        DRAWING_BUS_SHEET_FORMAT
+    } else if has_drawing {
+        DRAWING_SHEET_FORMAT
+    } else if has_bus_records && has_locked_wire {
         LOCKED_BUS_SHEET_FORMAT
     } else if has_bus_records {
         BUS_SHEET_FORMAT
@@ -397,12 +443,12 @@ fn sheet_write_format(has_parent_pin: bool, has_multiline_note: bool, has_bus_re
     }
 }
 
-/// Whether a sheet holds a bus or a bus entry, which only sheet formats 15 and 17 may carry.
+/// Whether a sheet holds a bus or a bus entry, which only sheet formats 15, 17, 19 and 20 may carry.
 fn has_bus_records(sheet: &crate::sheets::SchematicSheet) -> bool {
     !sheet.buses.is_empty() || !sheet.bus_entries.is_empty()
 }
 
-/// Whether any note holds a line break, which only sheet formats 14 to 17 may carry.
+/// Whether any note holds a line break, which only sheet formats 14 to 20 may carry.
 fn has_multiline_note(texts: &[crate::sheet_text::Text]) -> bool {
     texts.iter().any(|text| text.text.contains('\n'))
 }
@@ -638,6 +684,8 @@ struct SheetDocument {
     #[serde(default, deserialize_with = "present")]
     texts: Option<Vec<crate::sheet_text::Text>>,
     #[serde(default, deserialize_with = "present")]
+    graphics: Option<Vec<crate::sheet_graphics::SheetGraphic>>,
+    #[serde(default, deserialize_with = "present")]
     buses: Option<Vec<crate::buses::Bus>>,
     #[serde(default, deserialize_with = "present")]
     bus_entries: Option<Vec<crate::buses::BusEntry>>,
@@ -788,8 +836,8 @@ pub fn is_document_path(path: &str) -> bool {
 /// a front or back solder mask entry; formats 59 through 68 and 71 also accept the entries, as
 /// saved before format 72 existed.
 /// Board formats 83 and 84 require nonempty reference intent and validate it against the board's
-/// copper stack and net registry. Only format 84 requires an exact lineage review; formats 84, 85,
-/// 86 and 87 permit one, and formats 85, 86 and 87 accept reference intent optionally.
+/// copper stack and net registry. Only format 84 requires an exact lineage review; formats 84 to
+/// 88 permit one, and formats 85 to 88 accept reference intent optionally.
 /// Board format 80 accepts every format 75 and 79 record (zone minimum widths, multi-layer
 /// zones, matching groups and solder mask entries each optional), and requires a driving
 /// relation. Board format 82 accepts every format 80 record with driving relations optional,
@@ -797,10 +845,11 @@ pub fn is_document_path(path: &str) -> bool {
 /// zone minimum width or a driving relation. Board format 85 accepts every format 84 record with
 /// each optional and requires a circular-arc drawing edge. Board format 86 accepts every format
 /// 85 record with each optional, drawing arcs included, and requires a via stitch group, which only
-/// formats 86 and 87 accept; a board whose vias carry one is also refused unless it has a board
+/// formats 86 to 88 accept; a board whose vias carry one is also refused unless it has a board
 /// setup. Board format 87 accepts every format 86 record, each optional, and requires a relation
-/// witness on a slanted edge; other headers refuse such witnesses. Other headers refuse driving
-/// relations.
+/// witness on a slanted edge. Board format 88 accepts every format 87 record, each optional, and
+/// requires a solder mask rule; other headers refuse the rule. Only formats 87 and 88 accept
+/// slanted witnesses. Other headers refuse driving relations.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
@@ -1248,55 +1297,76 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Read all interfaces before resolving parent-side endpoint ownership.
     for reference in &project.sheets {
         let mut sheet: SheetDocument = parse_versioned(documents, &reference.file)?;
+        if sheet.format == UNASSIGNED_SHEET_FORMAT {
+            return Err(format!("{}: sheet format 13 is not a PCBCraft sheet format; drawings use sheet format 18, 19 or 20", reference.file));
+        }
         let explicit_pins = sheet.format == SHEET_PIN_FORMAT;
+        let drawing_lock_format = sheet.format == DRAWING_LOCK_SHEET_FORMAT;
+        let drawing_bus_format = sheet.format == DRAWING_BUS_SHEET_FORMAT;
+        let drawing_format = drawing_lock_format || drawing_bus_format || sheet.format == DRAWING_SHEET_FORMAT;
         let combined = sheet.format == LOCKED_MULTILINE_SHEET_FORMAT;
         let locked_buses = sheet.format == LOCKED_BUS_SHEET_FORMAT;
-        let locks = combined || locked_buses || sheet.format == LOCKED_WIRE_SHEET_FORMAT;
-        let bus_format = locked_buses || sheet.format == BUS_SHEET_FORMAT;
+        let locks = drawing_lock_format || combined || locked_buses || sheet.format == LOCKED_WIRE_SHEET_FORMAT;
+        // Formats 15, 17 and 19 require a bus record; format 20 carries them optionally.
+        let bus_required = drawing_bus_format || locked_buses || sheet.format == BUS_SHEET_FORMAT;
+        let bus_allowed = bus_required || drawing_lock_format;
+        // Formats 14 and 16 require a multi-line note; formats 15 and 17 to 20 allow one.
         let multiline = combined || sheet.format == MULTILINE_SHEET_FORMAT;
-        let current = explicit_pins || locks || bus_format || multiline || sheet.format == CURRENT_SHEET_FORMAT;
+        let multiline_allowed = multiline || drawing_format || bus_allowed;
+        let current = explicit_pins || locks || drawing_format || bus_allowed || multiline || sheet.format == CURRENT_SHEET_FORMAT;
         let has_pin_positions = sheet.labels.as_ref().is_some_and(|labels| labels.iter().any(|label| label.parent_pin.is_some()));
-        // Buses and bus entries have their own format so older builds refuse them by version, not
-        // by an unknown field. Formats 15 and 17 require at least one of them, other formats refuse them,
-        // and neither list is written empty. Checked before the pin rule so a bus sheet labelled
-        // with an older format reports the bus requirement.
+        // Drawings, buses, bus entries and wire locks have their own formats so older builds
+        // refuse them by version, not by an unknown field. Format 18 requires a drawing, formats
+        // 19 and 20 require one beside a bus record or a locked wire, every other format refuses
+        // drawings, and no list is written empty. Checked before the pin rule so a sheet
+        // labelled with an older format reports the missing format.
+        if drawing_format != sheet.graphics.as_ref().is_some_and(|graphics| !graphics.is_empty())
+            || sheet.graphics.as_ref().is_some_and(Vec::is_empty)
+        {
+            return Err(format!(
+                "{}: drawings require sheet format 18 (or 19 with a bus or bus entry, or 20 with a locked wire); format 18 requires at least one drawing, as do formats 19 and 20",
+                reference.file
+            ));
+        }
         let has_buses = sheet.buses.as_ref().is_some_and(|buses| !buses.is_empty());
         let has_entries = sheet.bus_entries.as_ref().is_some_and(|entries| !entries.is_empty());
-        if bus_format != (has_buses || has_entries)
+        if (bus_required && !(has_buses || has_entries))
+            || (!bus_allowed && (has_buses || has_entries))
             || sheet.buses.as_ref().is_some_and(Vec::is_empty)
             || sheet.bus_entries.as_ref().is_some_and(Vec::is_empty)
         {
             return Err(format!(
-                "{}: buses and bus entries require sheet format 15 (or 17 with a locked wire), and format 15 requires a bus or bus entry, as does 17",
+                "{}: buses and bus entries require sheet format 15 (or 17 with a locked wire, 19 with a drawing, or 20 with a drawing and a locked wire); format 15 requires a bus or bus entry, as do formats 17 and 19",
                 reference.file
             ));
         }
         // Notes are an optional record of the current formats; the writer omits an empty one.
         if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
-            return Err(format!("{}: text notes require sheet format 10, 11, 12 or 14 to 17 and at least one note", reference.file));
+            return Err(format!("{}: text notes require sheet format 10 or a later sheet format and at least one note", reference.file));
         }
         // Line breaks have their own formats so older builds refuse them by version: format 14,
-        // format 16 beside a locked wire, or format 15 or 17 beside bus records. Formats 14 and
-        // 16 require one; formats 15 and 17 allow one; format 12 refuses one.
+        // format 16 beside a locked wire, or formats 15, 17, 18, 19 and 20 beside drawings or bus
+        // records. Formats 14 and 16 require one; format 12 refuses one.
         let has_line_break = sheet.texts.as_deref().is_some_and(has_multiline_note);
-        if (has_line_break && !(multiline || bus_format)) || (multiline && !has_line_break) {
+        if (has_line_break && !multiline_allowed) || (multiline && !has_line_break) {
             return Err(format!(
-                "{}: multi-line text notes require sheet format 14 (or 16 with a locked wire, or 15 or 17 with a bus or bus entry), and formats 14 and 16 require one",
+                "{}: multi-line text notes require sheet format 14 (or 16 with a locked wire, 18, 19 or 20 with a drawing, or 15 or 17 with a bus or bus entry), and formats 14 and 16 require one",
                 reference.file
             ));
         }
-        if !locks && !bus_format && !multiline && explicit_pins != has_pin_positions {
+        if !locks && !drawing_format && !bus_allowed && !multiline && explicit_pins != has_pin_positions {
             return Err(format!(
-                "{}: explicit parent pin positions require sheet format 11, 12 or 14 to 17, and format 11 requires a position",
+                "{}: explicit parent pin positions require sheet format 11 or later, and format 11 requires a position",
                 reference.file
             ));
         }
         // Wire locks have their own formats so older builds refuse them by version, not by an
-        // unknown field: format 12, format 16 beside a multi-line note or format 17 beside bus
-        // records. Each requires at least one lock, and formats 14 and 15 refuse one.
+        // unknown field: format 12, format 16 beside a multi-line note, format 17 beside bus
+        // records or format 20 beside a drawing. Each requires at least one lock; formats 14, 15,
+        // 18 and 19 refuse one.
         if locks != sheet.wires.iter().any(|wire| wire.locked) {
             return Err(format!(
-                "{}: wire locks require sheet format 12 (or 16 with a multi-line note, or 17 with a bus or bus entry), and formats 12, 16 and 17 require a locked wire",
+                "{}: wire locks require sheet format 12 (or 16 with a multi-line note, 17 with a bus or bus entry, or 20 with a drawing), and formats 12, 16, 17 and 20 require a locked wire",
                 reference.file
             ));
         }
@@ -1314,10 +1384,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 | CURRENT_SHEET_FORMAT
                 | SHEET_PIN_FORMAT
                 | LOCKED_WIRE_SHEET_FORMAT
+                | DRAWING_SHEET_FORMAT
                 | MULTILINE_SHEET_FORMAT
                 | BUS_SHEET_FORMAT
                 | LOCKED_MULTILINE_SHEET_FORMAT
-                | LOCKED_BUS_SHEET_FORMAT,
+                | LOCKED_BUS_SHEET_FORMAT
+                | DRAWING_BUS_SHEET_FORMAT
+                | DRAWING_LOCK_SHEET_FORMAT,
                 true,
                 true,
                 true,
@@ -1424,6 +1497,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             validate_id(&mut hierarchy_ids, text.id)?;
         }
         metadata.texts = Arc::new(texts);
+        let mut graphics = sheet.graphics.take().unwrap_or_default();
+        graphics.sort_by_key(|graphic| graphic.id);
+        for graphic in &graphics {
+            validate_id(&mut hierarchy_ids, graphic.id)?;
+        }
+        metadata.graphics = Arc::new(graphics);
         let mut buses = sheet.buses.take().unwrap_or_default();
         buses.sort_by_key(|bus| bus.id);
         let mut entries = sheet.bus_entries.take().unwrap_or_default();
@@ -1471,6 +1550,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     metadata.validate_hierarchy()?;
     metadata.validate_net_labels()?;
     metadata.validate_texts()?;
+    metadata.validate_graphics()?;
     metadata.validate_buses()?;
     for sheet in metadata.sheets() {
         let projection = metadata.for_sheet(sheet.target).ok_or("missing sheet")?;
@@ -1573,24 +1653,29 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // zones, solder mask entries, matching groups, driving relations, island area limits,
     // reference intent and exact reviews, each optional) and requires via stitch groups. Format
     // 87 accepts every format 86 record, stitch groups included, each optional, and requires a
-    // slanted relation witness, checked once the relations are decoded below.
+    // slanted relation witness, checked once the relations are decoded below. Format 88 accepts
+    // every format 87 record, each optional, and requires a solder mask rule.
     let curved_drawings = board.format == CURVED_DRAWING_BOARD_FORMAT;
     let stitch_group_format = board.format == STITCH_GROUP_BOARD_FORMAT;
     let slanted_format = board.format == SLANTED_RELATION_BOARD_FORMAT;
-    // Formats 85, 86 and 87 carry the whole current vocabulary, each record optional.
-    let curved_vocabulary = curved_drawings || stitch_group_format || slanted_format;
+    let mask_rule_format = board.format == MASK_RULE_BOARD_FORMAT;
+    // Formats 85 to 88 carry the whole current vocabulary, each record optional.
+    let curved_vocabulary = curved_drawings || stitch_group_format || slanted_format || mask_rule_format;
     let reference_format = board.format == REFERENCE_INTENT_BOARD_FORMAT || board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
     let has_drawing_arcs = board.graphics.as_ref().is_some_and(|data| data.items.iter().any(|item| !item.arcs.is_empty()));
     if (curved_drawings && !has_drawing_arcs) || (has_drawing_arcs && !curved_vocabulary) {
         return Err(format!(
-            "board.json: curved drawings require {CURVED_DRAWING_BOARD_FORMAT}, {STITCH_GROUP_BOARD_FORMAT} or {SLANTED_RELATION_BOARD_FORMAT}, and {CURVED_DRAWING_BOARD_FORMAT} requires at least one drawing arc"
+            "board.json: curved drawings require {CURVED_DRAWING_BOARD_FORMAT}, {STITCH_GROUP_BOARD_FORMAT}, {SLANTED_RELATION_BOARD_FORMAT} or {MASK_RULE_BOARD_FORMAT}, and {CURVED_DRAWING_BOARD_FORMAT} requires at least one drawing arc"
         ));
     }
     let has_stitch_groups = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.stitch_group.is_some()));
-    if (stitch_group_format && !has_stitch_groups) || (has_stitch_groups && !stitch_group_format && !slanted_format) {
+    if (stitch_group_format && !has_stitch_groups) || (has_stitch_groups && !stitch_group_format && !slanted_format && !mask_rule_format) {
         return Err(format!(
-            "board.json: via stitch groups require board format {SLANTED_RELATION_BOARD_FORMAT} or {STITCH_GROUP_BOARD_FORMAT}, which requires a via stitch group."
+            "board.json: via stitch groups require board format {MASK_RULE_BOARD_FORMAT}, {SLANTED_RELATION_BOARD_FORMAT} or {STITCH_GROUP_BOARD_FORMAT}, which requires a via stitch group."
         ));
+    }
+    if mask_rule_format != board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule) {
+        return Err(format!("board.json: solder mask rules require board format {MASK_RULE_BOARD_FORMAT}, and that format requires one."));
     }
     if board.setup.is_none() && has_stitch_groups {
         return Err("board.json: via stitch groups require a board setup.".into());
@@ -1606,7 +1691,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // unconnected-island area limit; format 81 accepts the format 79 records and requires both a
     // multi-layer zone and that limit. Format 82 accepts every format 80 record with driving
     // relations optional, and requires an island area limit together with a zone minimum width
-    // or a driving relation. Formats 85, 86 and 87 accept every format 75, 80 and 82 record
+    // or a driving relation. Formats 85 to 88 accept every format 75, 80 and 82 record
     // without requiring any of them. Format 70 and older refuse matching groups.
     let driving_format = board.format == DRIVING_RELATION_BOARD_FORMAT;
     let combined_island_area_format = board.format == COMBINED_ISLAND_AREA_BOARD_FORMAT;
@@ -1619,7 +1704,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let solder_mask_format = board.format == SOLDER_MASK_BOARD_FORMAT;
     let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
     // Format 71 exists for matching groups and requires them; the solder-mask format 72, the
-    // reference formats 83 and 84 and formats 85, 86 and 87 carry the group vocabulary with the
+    // reference formats 83 and 84 and formats 85 to 88 carry the group vocabulary with the
     // groups optional.
     if (matching_group_format && board.matching_groups.is_none())
         || (!matching_group_format
@@ -1632,23 +1717,23 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             && board.matching_groups.is_some())
     {
         return Err(
-            "board.json: matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86 or 87, and format 71 requires matching_groups"
+            "board.json: matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87 or 88, and format 71 requires matching_groups"
                 .into(),
         );
     }
-    // Formats 83 and 84 require reference intent. Formats 85, 86 and 87 carry those records
+    // Formats 83 and 84 require reference intent. Formats 85 to 88 carry those records
     // optionally, with the exact lineage itself identifying the stronger review.
     if (reference_format && board.reference_intent.is_none())
         || (!reference_format && !curved_vocabulary && board.reference_intent.is_some())
         || board.reference_intent.as_ref().is_some_and(|intent| intent.is_empty())
     {
         return Err(
-            "board.json: reference_intent requires board format 83, 84, 85, 86 or 87 and must be nonempty; formats 83 and 84 require it".into()
+            "board.json: reference_intent requires board format 83, 84, 85, 86, 87 or 88 and must be nonempty; formats 83 and 84 require it".into()
         );
     }
     if let Some(marker) = board.pad_override_format {
         if !reference_format && !curved_vocabulary {
-            return Err("board.json: pad_override_format is a board format 83, 84, 85, 86 or 87 record".into());
+            return Err("board.json: pad_override_format is a board format 83, 84, 85, 86, 87 or 88 record".into());
         }
         if !marker {
             return Err("board.json: pad_override_format must be true when present".into());
@@ -1656,20 +1741,22 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let has_exact_lineage = board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage());
     if !curved_vocabulary && (board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT) != has_exact_lineage {
-        return Err("board.json: exact reference review requires board format 84, 85, 86 or 87; format 84 requires at least one exact review".into());
+        return Err(
+            "board.json: exact reference review requires board format 84, 85, 86, 87 or 88; format 84 requires at least one exact review".into()
+        );
     }
-    // Formats 69 and 75 require a zone minimum width; formats 80, 82, 83, 84, 85, 86 and 87 also
+    // Formats 69 and 75 require a zone minimum width; formats 80 and 82 to 88 also
     // accept one, and every other format refuses one.
     let zone_min_width_format = board.format == ZONE_MIN_WIDTH_BOARD_FORMAT || min_width_format;
     let supports_zone_min_width = zone_min_width_format || curved_vocabulary || driving_format || combined_island_area_format || reference_format;
-    // Formats 70, 79 and 81 require a zone on several copper layers; formats 75, 80, 82, 83, 84,
-    // 85, 86 and 87 also accept one.
+    // Formats 70, 79 and 81 require a zone on several copper layers; formats 75, 80 and 82 to
+    // 88 also accept one.
     let multi_layer_zone_format =
         matching_multi_layer_format || matches!(board.format.as_str(), MULTI_LAYER_ZONE_BOARD_FORMAT | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT);
     let supports_multi_layer_zones =
         multi_layer_zone_format || min_width_format || curved_vocabulary || driving_format || combined_island_area_format || reference_format;
-    // Formats 73, 81 and 82 require a zone's unconnected-island area limit; formats 83, 84, 85,
-    // 86 and 87 also accept one, and every other format refuses one.
+    // Formats 73, 81 and 82 require a zone's unconnected-island area limit; formats 83 to 88
+    // also accept one, and every other format refuses one.
     let supports_island_area = island_area_format || curved_vocabulary || reference_format;
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
     let supports_via_protection = supports_zone_min_width
@@ -1728,24 +1815,24 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let current = supports_test_points || board.format == UNMARKED_BOARD_FORMAT;
     let grouped = board.format == GROUP_BOARD_FORMAT;
     if (!supports_test_points && board.test_points.is_some()) || board.test_points.as_ref().is_some_and(Vec::is_empty) {
-        return Err("board.json: test-point marks require format 43, 59–73, 75 or 79–87 and a nonempty array.".into());
+        return Err("board.json: test-point marks require format 43, 59–73, 75 or 79–88 and a nonempty array.".into());
     }
     let with_teardrops = board.format == TEARDROP_BOARD_FORMAT;
     if (!current && !grouped && with_teardrops != board.teardrops.is_some()) || board.teardrops.as_ref().is_some_and(Vec::is_empty) {
-        return Err("board.json: teardrops require board format 37, 41, 42, 43, 59–73, 75 or 79–87 and a nonempty array".into());
+        return Err("board.json: teardrops require board format 37, 41, 42, 43, 59–73, 75 or 79–88 and a nonempty array".into());
     }
     let arc_and_footprint_lock_format = board.format == ARC_LOCKED_FOOTPRINT_BOARD_FORMAT;
     let curved = board.format == ARC_BOARD_FORMAT || arc_and_footprint_lock_format;
     if (!current && !grouped && curved != board.arcs.is_some()) || board.arcs.as_ref().is_some_and(Vec::is_empty) {
         return Err(
-            "board.json: circular copper arcs require format 26, 35, 41, 42, 43, 59–73, 75 or 79–87 and a nonempty array; format 26 requires arcs, as does format 35."
+            "board.json: circular copper arcs require format 26, 35, 41, 42, 43, 59–73, 75 or 79–88 and a nonempty array; format 26 requires arcs, as does format 35."
                 .into(),
         );
     }
     let footprint_locks = board.format == LOCKED_FOOTPRINT_BOARD_FORMAT || arc_and_footprint_lock_format;
     if !current && !grouped && !with_teardrops && footprint_locks != board.footprints.iter().any(|footprint| footprint.locked) {
         return Err(
-            "board.json: active footprint locks require board format 34, 35, 37, 41, 42, 43, 59–73, 75 or 79–87; each of formats 34 and 35 requires an authored footprint lock."
+            "board.json: active footprint locks require board format 34, 35, 37, 41, 42, 43, 59–73, 75 or 79–88; each of formats 34 and 35 requires an authored footprint lock."
                 .into(),
         );
     }
@@ -1755,7 +1842,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_assigned_vias = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.net_assignment.is_some()));
     if (assigned_vias && !has_assigned_vias) || (!extended_board_format && !reported && !assigned_vias && has_assigned_vias) {
         return Err(
-            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–87; format 24 requires an assignment."
+            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–88; format 24 requires an assignment."
                 .into(),
         );
     }
@@ -1765,7 +1852,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!extended_board_format && !reported && !assigned_vias && !profiled && !stacked && board.assembly_profiles.is_some())
     {
         return Err(
-            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–87. Format 22 requires at least one profile."
+            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–88. Format 22 requires at least one profile."
                 .into(),
         );
     }
@@ -1778,7 +1865,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!extended_board_format && !reported && !assigned_vias && !originated && !profiled && !stacked && board.placement_origin.is_some())
     {
         return Err(
-            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–87, and format 21 requires a placement origin."
+            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–88, and format 21 requires a placement origin."
                 .into(),
         );
     }
@@ -1791,7 +1878,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || board.zones.as_ref().is_some_and(|zones| zones.is_empty())
     {
         return Err(
-            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–87 and a nonempty array; format 20 requires zones."
+            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–88 and a nonempty array; format 20 requires zones."
                 .into(),
         );
     }
@@ -2037,7 +2124,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         let value: serde_json::Value = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
         if let Some(groups) = value["stackup"].get("layer_groups") {
             if !current {
-                return Err("board.json: the layer_groups field requires board format 41, 42, 43, 59–73, 75 or 79–87.".into());
+                return Err("board.json: the layer_groups field requires board format 41, 42, 43, 59–73, 75 or 79–88.".into());
             }
             if groups.as_array().is_some_and(Vec::is_empty) {
                 return Err("board.json: layer_groups must be omitted when empty.".into());
@@ -2046,7 +2133,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            SLANTED_RELATION_BOARD_FORMAT
+            MASK_RULE_BOARD_FORMAT
+            | SLANTED_RELATION_BOARD_FORMAT
             | EXACT_REFERENCE_REVIEW_BOARD_FORMAT
             | REFERENCE_INTENT_BOARD_FORMAT
             | CURVED_DRAWING_BOARD_FORMAT
@@ -2077,7 +2165,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            SLANTED_RELATION_BOARD_FORMAT
+            MASK_RULE_BOARD_FORMAT
+            | SLANTED_RELATION_BOARD_FORMAT
             | EXACT_REFERENCE_REVIEW_BOARD_FORMAT
             | REFERENCE_INTENT_BOARD_FORMAT
             | CURVED_DRAWING_BOARD_FORMAT
@@ -2199,29 +2288,32 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if (driving_format && !has_driving) || (has_driving && !driving_format && !combined_island_area_format && !curved_vocabulary && !reference_format)
     {
         return Err(
-            "board.json: driving relations require board format 80, 82, 83, 84, 85, 86 or 87, and format 80 requires a driving relation".into()
+            "board.json: driving relations require board format 80, 82, 83, 84, 85, 86, 87 or 88, and format 80 requires a driving relation".into()
         );
     }
-    if slanted_format != relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted) {
-        return Err(format!("board.json: relation witnesses on slanted edges require {SLANTED_RELATION_BOARD_FORMAT}, and that format requires one"));
+    let has_slanted = relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted);
+    if (slanted_format && !has_slanted) || (has_slanted && !slanted_format && !mask_rule_format) {
+        return Err(format!(
+            "board.json: relation witnesses on slanted edges require {SLANTED_RELATION_BOARD_FORMAT} or {MASK_RULE_BOARD_FORMAT}, and {SLANTED_RELATION_BOARD_FORMAT} requires one"
+        ));
     }
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
         return Err(
-            "board.json: named layer groups require board format 41, 42, 43, 59–73, 75 or 79–87; format 41 requires at least one group.".into()
+            "board.json: named layer groups require board format 41, 42, 43, 59–73, 75 or 79–88; format 41 requires at least one group.".into()
         );
     }
     let material_reports = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_report_format);
     if (reported && !material_reports) || (!extended_board_format && !reported && material_reports) {
         return Err(
-            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–87; format 25 requires at least one of them."
+            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–88; format 25 requires at least one of them."
                 .into(),
         );
     }
     let stack_fields = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_stack_format);
     if (stacked && !stack_fields) || (!extended_board_format && !reported && !assigned_vias && !stacked && stack_fields) {
         return Err(
-            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–87; format 23 requires at least one of them."
+            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–88; format 23 requires at least one of them."
                 .into(),
         );
     }
@@ -2267,7 +2359,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::CURRENT_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::FILLED_SILK_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
@@ -2410,6 +2502,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 page: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.page,
                 parameters: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.parameters.clone(),
                 texts: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.texts.clone(),
+                graphics: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.graphics.clone(),
                 buses: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.buses.clone(),
                 bus_entries: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.bus_entries.clone(),
             })
@@ -2565,9 +2658,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
 /// `min_unconnected_island_area_nm2` is accepted only when `supports_island_area` (format 73, 81,
-/// 82, 83, 84, 85, 86 or 87) and a minimum width only when `supports_min_width` (format 69, 75, 80,
-/// 82, 83, 84, 85, 86 or 87); each is omitted, never stored as 0, when disabled. A `layers` list needs
-/// board format 70, 75 or 79–87 (`supports_multi_layer`); the shared record refuses it with fewer
+/// 82, 83, 84, 85, 86, 87 or 88) and a minimum width only when `supports_min_width` (format 69, 75, 80,
+/// 82, 83, 84, 85, 86, 87 or 88); each is omitted, never stored as 0, when disabled. A `layers` list needs
+/// board format 70, 75 or 79–88 (`supports_multi_layer`); the shared record refuses it with fewer
 /// than two layers, so a one-layer zone has the single `layer` encoding only.
 fn decode_zone(
     raw: &serde_json::value::RawValue,
@@ -2599,22 +2692,23 @@ fn decode_zone(
         return Err("board.json: zone holes require board format 63 and must be omitted when empty".into());
     }
     if policy.layers.is_some() && !supports_multi_layer {
-        return Err("board.json: a zone layers list requires board format 70, 75 or 79–87".into());
+        return Err("board.json: a zone layers list requires board format 70, 75 or 79–88".into());
     }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
-            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT}–73, 75 and 79–87 zone options and forbidden in earlier formats"
+            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT}–73, 75 and 79–88 zone options and forbidden in earlier formats"
         ));
     }
     if let Some(limit) = policy.options.min_unconnected_island_area_nm2
         && (!supports_island_area || limit == 0)
     {
         return Err(
-            "board.json: min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86 or 87 and must be omitted when 0".into()
+            "board.json: min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87 or 88 and must be omitted when 0"
+                .into(),
         );
     }
     if policy.options.min_width_nm.is_some_and(|width| !supports_min_width || width == 0) {
-        return Err("board.json: a zone minimum width requires board format 69, 75, 80 or 82–87 and must be omitted when 0".into());
+        return Err("board.json: a zone minimum width requires board format 69, 75, 80 or 82–88 and must be omitted when 0".into());
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
 }
@@ -2723,7 +2817,7 @@ impl Versioned for InstancesDocument {
 }
 
 impl Versioned for SheetDocument {
-    const NEWEST: &'static str = LOCKED_BUS_SHEET_FORMAT;
+    const NEWEST: &'static str = DRAWING_LOCK_SHEET_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2731,7 +2825,7 @@ impl Versioned for SheetDocument {
 
 impl Versioned for BoardDocument {
     // The highest board format number this reader knows; the newer-format refusal compares numbers.
-    const NEWEST: &'static str = SLANTED_RELATION_BOARD_FORMAT;
+    const NEWEST: &'static str = MASK_RULE_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3621,6 +3715,14 @@ impl DocumentsEncoder {
                         record(&mut self.bytes, &mut self.first, text)?;
                         self.cursor += 1;
                     } else {
+                        self.finish_sheet_graphics()?;
+                    }
+                }
+                SHEET_GRAPHICS => {
+                    if let Some(graphic) = self.project.sheets[self.sheet_cursor].graphics.get(self.cursor as usize) {
+                        record(&mut self.bytes, &mut self.first, graphic)?;
+                        self.cursor += 1;
+                    } else {
                         self.finish_sheet_buses()?;
                     }
                 }
@@ -3963,6 +4065,7 @@ impl DocumentsEncoder {
         let format = sheet_write_format(
             self.sheet_has_parent_pin,
             has_multiline_note(&sheet.texts),
+            !sheet.graphics.is_empty(),
             has_bus_records(sheet),
             sheet.wires.iter().any(|wire| wire.locked),
         );
@@ -3988,7 +4091,7 @@ impl DocumentsEncoder {
     /// keeps its exact bytes.
     fn finish_sheet_texts(&mut self) -> Result<(), String> {
         if self.project.sheets[self.sheet_cursor].texts.is_empty() {
-            return self.finish_sheet_buses();
+            return self.finish_sheet_graphics();
         }
         self.bytes.extend_from_slice(b"  ],\n  \"texts\": [\n");
         self.cursor = 0;
@@ -3997,8 +4100,22 @@ impl DocumentsEncoder {
         Ok(())
     }
 
-    /// Append buses after any notes, only on sheets that have them, one record per line, so a
-    /// sheet without buses keeps its exact bytes and an edit to one bus changes only its line.
+    /// Append standalone drawings after any notes, only on sheets that have them, so a sheet
+    /// without drawings keeps its exact bytes; buses and bus entries follow.
+    fn finish_sheet_graphics(&mut self) -> Result<(), String> {
+        if self.project.sheets[self.sheet_cursor].graphics.is_empty() {
+            return self.finish_sheet_buses();
+        }
+        self.bytes.extend_from_slice(b"  ],\n  \"graphics\": [\n");
+        self.cursor = 0;
+        self.first = true;
+        self.phase = SHEET_GRAPHICS;
+        Ok(())
+    }
+
+    /// Append buses after any notes and drawings, only on sheets that have them, one record per
+    /// line, so a sheet without buses keeps its exact bytes and an edit to one bus changes only
+    /// its line.
     fn finish_sheet_buses(&mut self) -> Result<(), String> {
         if self.project.sheets[self.sheet_cursor].buses.is_empty() {
             return self.finish_sheet_bus_entries();
@@ -4041,6 +4158,7 @@ impl DocumentsEncoder {
 }
 
 const SHEET_TEXTS: u8 = 41;
+const SHEET_GRAPHICS: u8 = 45;
 const ASSET_PAYLOADS: u8 = 42;
 const BOARD_RELATIONS: u8 = 43;
 const BOARD_MATCHING_GROUPS: u8 = 44;
@@ -4688,9 +4806,10 @@ impl BoardDrawingFormat {
     }
 }
 
-/// Select the native writer's generation from the board's features. A relation witness on a
-/// slanted edge needs format 87, which carries every other record optionally, via stitch groups and
-/// drawing arcs included. Otherwise a via stitch group needs format 86, which carries every record
+/// Select the native writer's generation from the board's features. A solder mask rule needs format
+/// 88, which carries every other record optionally. Otherwise a relation witness on a slanted edge
+/// needs format 87, which carries every record below optionally, via stitch groups and drawing arcs
+/// included. Otherwise a via stitch group needs format 86, which carries every record
 /// below optionally, drawing arcs included. Without either, drawing arcs need format 85, which
 /// carries all other current records, including reference intent. Without those, exact review
 /// lineage uses 84 and reference intent uses 83. Otherwise:
@@ -4730,7 +4849,9 @@ fn board_write_format(
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
     let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted) {
+    if board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule) {
+        MASK_RULE_BOARD_FORMAT
+    } else if board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted) {
         SLANTED_RELATION_BOARD_FORMAT
     } else if has_stitch_groups {
         STITCH_GROUP_BOARD_FORMAT

@@ -103,6 +103,9 @@ struct MergePreview {
     /// Free text notes on the child sheet, which move onto the parent sheet.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     texts: Vec<String>,
+    /// Standalone lines and rectangles on the child sheet, which move onto the parent sheet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    graphics: Vec<String>,
     no_connects: Vec<Attachment>,
     removed_ports: Vec<RemovedPort>,
     renamed_nets: Vec<RenamedNet>,
@@ -176,7 +179,8 @@ fn removed_child_wire_ordinals(child: &crate::sheets::SchematicSheet) -> BTreeSe
 /// their coordinates (`(0, 0)`). Otherwise—including when preexisting coincident anchors were
 /// split across parent and child—the child's bounding box is shifted right of the parent's
 /// rightmost checked anchor with a `4 * GRID_NM` margin so merged child objects do not stack
-/// on those parent anchors.
+/// on those parent anchors. Standalone drawings move by the same offset but never cause one:
+/// they carry no connection, and neighbouring frames often share a corner.
 fn placement_offset(project: &Project, parent_index: usize, child_index: usize) -> Result<Point, CommandError> {
     let Some(parent) = project.sheets.get(parent_index) else {
         return Err(CommandError::NotFound("unknown parent sheet".into()));
@@ -576,6 +580,7 @@ fn merge_plan(project: &Project, child_id: Uuid) -> Result<MergePreview, Command
     let junctions: Vec<String> = child.junctions.keys().map(|id| format!("junction-{id}")).collect();
     let net_labels: Vec<String> = child.net_labels.iter().map(|label| label.object_id()).collect();
     let texts: Vec<String> = child.texts.iter().map(|text| text.object_id()).collect();
+    let graphics: Vec<String> = child.graphics.iter().map(|graphic| graphic.object_id()).collect();
     let child_buses: Vec<String> = child.buses.iter().map(|bus| bus.object_id()).collect();
     let child_bus_entries: Vec<String> = child.bus_entries.iter().map(|entry| entry.object_id()).collect();
     let no_connects: Vec<Attachment> = project
@@ -607,6 +612,7 @@ fn merge_plan(project: &Project, child_id: Uuid) -> Result<MergePreview, Command
         junctions,
         net_labels,
         texts,
+        graphics,
         no_connects,
         removed_ports,
         renamed_nets,
@@ -772,6 +778,9 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
     if parent_before.texts.len() + child_before.texts.len() > crate::sheet_text::MAX_TEXTS {
         return Err(CommandError::CapExceeded(format!("parent sheet would exceed {} text notes", crate::sheet_text::MAX_TEXTS)));
     }
+    if parent_before.graphics.len() + child_before.graphics.len() > crate::sheet_graphics::MAX_GRAPHICS {
+        return Err(CommandError::CapExceeded(format!("parent sheet would exceed {} drawings", crate::sheet_graphics::MAX_GRAPHICS)));
+    }
 
     let before_graph = project.borrowed_electrical_connectivity();
     let before_nets = EndpointNets::new(before_graph);
@@ -877,6 +886,13 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
         copy.validate().map_err(CommandError::InvalidParams)?;
         moved_texts.push(copy);
     }
+    let mut moved_graphics = Vec::with_capacity(child_before.graphics.len());
+    for graphic in child_before.graphics.iter() {
+        let mut copy = graphic.clone();
+        copy.shape = copy.shape.mapped(|point| shift_point(point, offset))?;
+        copy.validate().map_err(CommandError::InvalidParams)?;
+        moved_graphics.push(copy);
+    }
     let mut moved_wires = Vec::new();
     for wire in child_before.wires.iter() {
         if removed_child_wires.contains(&wire.ordinal) {
@@ -938,6 +954,10 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
         let texts = Arc::make_mut(&mut parent.texts);
         texts.extend(moved_texts);
         texts.sort_by_key(|text| text.id);
+
+        let graphics = Arc::make_mut(&mut parent.graphics);
+        graphics.extend(moved_graphics);
+        graphics.sort_by_key(|graphic| graphic.id);
 
         let legs = Arc::make_mut(&mut parent.generated_legs);
         legs.extend(moved_generated_legs);

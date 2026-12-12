@@ -132,6 +132,12 @@ fn draw_page(
         };
         page.text(text.at, text.size_nm, 0, align, &text.text)?;
     }
+    // Drawings are annotations like text notes, so colour print uses the note/label ink. Only
+    // sheets that have drawings switch ink, keeping other pages' ink stream unchanged.
+    if style == PrintStyle::Color && !sheet.graphics().is_empty() {
+        page.pdf.set_ink(LABEL_INK);
+    }
+    draw_graphics(sheet, &mut page);
     if style == PrintStyle::Color {
         page.pdf.set_ink(WIRE_INK);
     }
@@ -173,6 +179,17 @@ fn draw_texts(sheet: &Project, page: &mut Drawing) -> Result<(), PdfError> {
     Ok(())
 }
 
+/// Draw the sheet's standalone lines and rectangles beneath the circuitry, with their own line
+/// width, even one below the minimum print stroke of other ink, and dash pattern; each dash or
+/// dot is a round-capped path.
+fn draw_graphics(sheet: &Project, page: &mut Drawing) {
+    for graphic in sheet.graphics() {
+        for piece in graphic.strokes() {
+            page.exact_path(piece, graphic.stroke_width_nm, false, Fill::None);
+        }
+    }
+}
+
 struct Drawing {
     pdf: pdf::Page,
     left: i64,
@@ -199,8 +216,14 @@ impl Drawing {
 
     /// Write one connected vector path in physical units, with a minimum print stroke.
     fn path(&mut self, points: impl IntoIterator<Item = Point>, width_nm: i64, closed: bool, fill: Fill) {
+        self.exact_path(points, width_nm.max(100_000), closed, fill);
+    }
+
+    /// Write one connected vector path at exactly `width_nm`, for sheet drawings whose saved
+    /// width is part of the design and may be thinner than the minimum print stroke.
+    fn exact_path(&mut self, points: impl IntoIterator<Item = Point>, width_nm: i64, closed: bool, fill: Fill) {
         let (left, bottom) = (self.left, self.bottom);
-        self.pdf.path(points.into_iter().map(|p| [pt(p.x_nm - left), pt(bottom - p.y_nm)]), pt(width_nm.max(100_000)), closed, fill);
+        self.pdf.path(points.into_iter().map(|p| [pt(p.x_nm - left), pt(bottom - p.y_nm)]), pt(width_nm), closed, fill);
     }
 
     /// Anchor regular text at its mid height; angles are counter-clockwise on the finished page.
