@@ -3156,6 +3156,12 @@ fn interrupted_preferences_does_not_confirm_or_persist_unapplied_shortcuts() {
     h.state_mut().begin_project_close(&ctx);
     assert!(matches!(h.state().dialog, Dialog::SaveChanges(unsaved::Then::Close)));
     assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("F6"));
+    assert_eq!(h.state().persisted_keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("F6"));
+    h.run();
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("F6"));
+    assert_eq!(h.state().persisted_keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("F6"));
 }
 
 /// Opening AI settings from the Assistant while Preferences is open keeps the existing

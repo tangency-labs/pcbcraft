@@ -2373,6 +2373,39 @@ mod tests {
         assert!(km.matches_mods(SCHEMATIC_DRAW_WIRE, egui::Key::J, control_command, true));
         assert!(!km.matches_mods(SCHEMATIC_DRAW_WIRE, egui::Key::J, control, true));
 
+        // Exhaustively verify every macOS (ctrl, mac_cmd, alt, shift) combination: physical
+        // Control without Command is rejected, while every accepted chord binds and dispatches
+        // through `consume_with` on macOS.
+        for ctrl in [false, true] {
+            for mac_cmd in [false, true] {
+                for alt in [false, true] {
+                    for shift in [false, true] {
+                        let mods = egui::Modifiers { alt, ctrl, shift, mac_cmd, command: mac_cmd };
+                        let mut rec = Recorder::default();
+                        let mut press = input_at(5.0, mods);
+                        press.keys_down.insert(egui::Key::J);
+                        press.events.push(pressed(egui::Key::J, mods));
+                        assert_eq!(rec.update_on(&press, false, true), Recording::Waiting);
+                        assert_eq!(rec.update_on(&input_at(5.1, egui::Modifiers::NONE), false, true), Recording::Waiting);
+                        let outcome = rec.update_on(&input_at(5.1 + RECORD_SETTLE_SECONDS, egui::Modifiers::NONE), false, true);
+                        if ctrl && !mac_cmd {
+                            assert_eq!(outcome, Recording::UnsupportedMacControl, "mods={mods:?}");
+                        } else {
+                            let expected = key_name(egui::Key::J, mods);
+                            assert_eq!(outcome, Recording::Complete(expected.clone()), "mods={mods:?}");
+                            let mut km = Keymap::default();
+                            assert_eq!(km.bind(SCHEMATIC_DRAW_WIRE, &expected, false), Ok(()), "chord={expected}");
+                            let mut dispatch = input_at(6.0, mods);
+                            dispatch.events.push(pressed(egui::Key::J, mods));
+                            let mac_opts = ConsumeOptions { mac: true, ..ConsumeOptions::new(&[]) };
+                            assert!(km.consume_with(&mut dispatch, SCHEMATIC_DRAW_WIRE, mac_opts), "dispatch {expected} ({mods:?})");
+                            assert!(dispatch.events.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+
         // On non-macOS platforms, Control+J still completes normally.
         let mut rec = Recorder::default();
         let mut press = input_at(4.0, CTRL);
