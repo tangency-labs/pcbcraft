@@ -169,6 +169,10 @@ pub trait Backend {
     fn scope(&self) -> Option<SessionScope> {
         None
     }
+    /// Whether this backend admits command `id` under its current scope.
+    fn admits_command(&self, id: &str) -> bool {
+        self.scope().is_none_or(|scope| scope.admits(id))
+    }
     /// Where the commands run, for the client's information.
     fn describe(&self) -> String;
     /// Discover commands and their serving backend's API metadata. The default retains the
@@ -438,6 +442,11 @@ impl Headless {
         Self { session, ..Self::default() }
     }
 
+    /// Borrow an immutable snapshot of the open project, if one is loaded.
+    pub fn project(&self) -> Option<std::sync::Arc<Project>> {
+        self.session.snapshot()
+    }
+
     /// Offer `file.save_as` through the host's storage writer. Discovery then lists it; an
     /// edit-scope session runs it and a read-only one refuses it with `out_of_scope`. Without
     /// this, `file.save_as` is refused like every other window command.
@@ -679,6 +688,8 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
         && !pair_preview
         && !pcbcraft_engine::is_document_preview(id, &params["params"])
         && !pcbcraft_engine::schematic::align::is_preview(id, &params["params"])
+        && !(id == pcbcraft_engine::ADD_TRACKS
+            && (params["params"]["remove_loops"].as_bool() == Some(true) || params["params"]["dry_run"].as_bool() == Some(true)))
         && !read_command_keeps_result(id)
         && !pcbcraft_engine::is_relation_command(id)
         && !matches!(
@@ -711,6 +722,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::annotation::PREVIEW
                 | pcbcraft_engine::PREVIEW_REFERENCE_RENAME
                 | pcbcraft_engine::sheet_split::PREVIEW
+                | pcbcraft_engine::sheet_split::PREVIEW_MERGE
                 | pcbcraft_engine::wire::cleanup::PREVIEW
                 | pcbcraft_engine::PREVIEW_ASSEMBLY_PROFILE
                 | pcbcraft_engine::PREVIEW_BOARD_SETUP
@@ -732,6 +744,9 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::EDIT_OUTLINE_CORNERS
                 | pcbcraft_engine::REPLACE_TRACK_PATH
                 | pcbcraft_engine::TUNE_TRACK_LENGTH
+                | pcbcraft_engine::board::radius_route::ROUTE_RADIUS
+                | pcbcraft_engine::board::circular_guide::ROUTE_GUIDE
+                | pcbcraft_engine::board::circular_guide::INSPECT_GUIDES
                 | pcbcraft_engine::board::teardrop::EDIT_TEARDROPS
                 | pcbcraft_engine::netlist::EXPORT_NETLIST
                 | pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST
@@ -749,6 +764,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::library::sources::PREVIEW_FOOTPRINT_REVISION
                 | pcbcraft_engine::library::sources::lifecycle::ADOPT
                 | pcbcraft_engine::library::sources::RESOLVE_PART
+                | pcbcraft_engine::library::sources::REVIEW_PACKAGE_MAP
                 | pcbcraft_engine::library::sources::PARSE_QUANTITY
                 | pcbcraft_engine::library::sources::PREPARE_PART_PUBLICATION
                 | pcbcraft_engine::library::sources::PREPARE_PUBLICATION

@@ -89,12 +89,17 @@
 - `pcb.replace_track_path` replaces one connected run of segments with a new path between the
   same two ends, such as a meander, in one undo step, with the short, lock and rule-area checks
   of `pcb.add_tracks`. It has no canvas tool yet.
+- Loop removal after re-route in the same undo step: `pcb.add_tracks` with `remove_loops` and
+  optional `dry_run` keeps and reports wider old paths, paths with locked copper, paths that
+  touch a copper pour that may carry the same net, and paths with internal vias that have an explicit net assignment or a test-point mark. The flags
+  cannot be used with `replacements` or `via_moves`.
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
   clearance to resolved pad contours, width, annular ring, optional hole-to-hole and
   hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), unrouted
   connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
-  per-net and per-footprint airwire lengths from the accepted ratsnest, read-only, so
+  per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
+  nets, from the accepted ratsnest, read-only, so
   agents can compare placements before routing; see
   [Placement report](../pcb/board-ratsnest.md#placement-report).
 - `pcb.analyze_track_capacity` checks every routed track of one addressed net, straight or arc,
@@ -272,6 +277,27 @@
   neighbors across layers.
 - Further propagation and zone integration remain in #248.
 
+## 3D board snapshots
+
+### Available
+
+- The desktop 3D render workspace supports named-view and fit keyboard shortcuts (`1`–`6` for
+  `top`, `bottom`, `front`, `back`, `left`, `right`; `0` for `isometric`; `F` for `fit`) matching
+  `StandardView`.
+- `pcbcraft-cli snapshot` and headless MCP `pcb.render_snapshot` reuse the shared 3D render
+  workspace scene and CPU software rasterizer to produce deterministic PNG snapshots of named views
+  without a window, with copper pours filled as in the desktop 3D view; undeclared board thickness
+  is labelled nominal. `pcbcraft-cli snapshot` and `pcbcraft-cli mcp --read-only` open the project
+  without taking a writer lock or recovering an interrupted save (editable
+  `pcbcraft-cli mcp --project` startup still opens through the in-place reader, which can acquire
+  the writer lock and run recovery).
+
+### Remaining scope
+
+- Part bodies, picking, measuring and sectioning, and CLI STEP export
+  (`pcbcraft-board-solid` already provides library STEP assembly export)
+  ([#86](https://github.com/tangency-labs/pcbcraft/issues/86)).
+
 ## Implementation notes
 
 The engine can [compare board objects by UUID](../pcb/board-object-diff.md) across two
@@ -302,10 +328,19 @@ integer transforms (`pcb.transform_arc_tracks`, `pcb.move_items`) and board
 clipboard (`pcbcraft-clipboard/14`). Their geometry contributes to
 connectivity, ratsnest, via inspection, clearance, DRC, zone refill and
 [native Gerber fabrication export](../pcb/circular-copper-records.md#gerber-export).
-PCB Layout lets the Track tool route on boards with circular copper.
+PCB Layout offers [circular guide routing](../pcb/radius-routing.md) through
+Layout → Route → Follow circle and `pcb.route_circular_guide`. Select a native round
+footprint hole, circular graphic or complete circular Board Outline, then connect
+endpoints with tangent leads and a concentric arc at a copper-edge clearance.
+Alt following is enabled by default and preserves the current route offset.
+The optional Radius track tool and `pcb.route_radius`
+construct an arc at an explicit centerline radius. Both use validated previews
+and one-step Undo.
+The Track tool can also route on boards with circular copper.
 Walkaround and Shove treat arcs as fixed obstacles through the same route
-planner and validated track edit available to MCP. Canvas picking and
-other straight-only edits still refuse boards containing arcs.
+planner and validated track edit available to MCP. Ordinary straight-track and via
+selection/editing remain enabled beside arcs; direct arc picking and reshaping
+remain separate work in #779.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
 undo step and native save/reopen. Shared native track and via edits regenerate or

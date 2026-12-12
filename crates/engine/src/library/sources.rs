@@ -1,4 +1,5 @@
 //! Validated native source snapshots and a disposable catalog, independent of project history.
+mod compare;
 mod deletion;
 mod export;
 pub mod inventory;
@@ -10,6 +11,7 @@ pub mod where_used;
 use super::parts::{Category, ManufacturerPart, ModelRecord, PartDefinition, Reference};
 use super::{parse_manifest, parse_symbol, saved_copy};
 use crate::{Command, CommandError, Param, ParamKind, Session, board::definition::FootprintDefinition, schematic::SymbolDefinition};
+pub use compare::compare as compare_parts;
 pub use deletion::ItemRemoval;
 pub use export::Export;
 use serde::{Deserialize, Serialize};
@@ -57,11 +59,15 @@ pub const WHERE_USED: &str = "library.where_used";
 pub const PREVIEW_FOOTPRINT_REVISION: &str = "library.preview_footprint_revision";
 /// Resolve a part's exact dependencies and validate its typed values and complete package maps.
 pub const RESOLVE_PART: &str = "library.resolve_part";
+/// Review package terminal-to-pad maps and inspect all pads and terminals in natural order.
+pub const REVIEW_PACKAGE_MAP: &str = "library.review_package_map";
 /// Read one symbol definition's pins, drawings and default fields from a loaded library record
 /// or a placed symbol's pinned definition, without editing the project.
 pub const READ_SYMBOL: &str = "library.read_symbol";
 /// Normalize typed quantity input into the canonical base-unit representation.
 pub const PARSE_QUANTITY: &str = "library.parse_quantity";
+/// Compare two loaded candidates of one category: values, packages and typed requirement findings.
+pub const COMPARE_PARTS: &str = "library.compare_parts";
 /// Prepare validated native revision documents; only a host can confirm a durable publication.
 pub const PREPARE_PART_PUBLICATION: &str = "library.prepare_part_publication";
 /// Prepare drawing documents through the same durable host boundary.
@@ -106,7 +112,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 19] = [
+pub(crate) const COMMANDS: [Command; 21] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -216,6 +222,43 @@ pub(crate) const COMMANDS: [Command; 19] = [
         ],
     },
     Command {
+        id: REVIEW_PACKAGE_MAP,
+        title: "Review part package map",
+        summary: "Review a part's package terminal-to-pad maps. Inspects every pad and terminal of a loaded part or draft in natural order with one bounded findings list per package. A draft holds at most 64 packages with terminal and pad IDs of at most 64 bytes, and the selected packages share one inventory budget; name `package` to review a large package alone. Read-only; no project edit or undo step.",
+        params: &[
+            Param {
+                name: "library",
+                summary: "Exact library identity when reviewing a loaded catalog part",
+                required: false,
+                kind: ParamKind::LibrarySource,
+            },
+            Param {
+                name: "definition",
+                summary: "Exact native part identity when reviewing a loaded catalog part",
+                required: false,
+                kind: ParamKind::LibrarySource,
+            },
+            Param {
+                name: "definition_revision",
+                summary: "Pinned part revision when reviewing a loaded catalog part",
+                required: false,
+                kind: ParamKind::DefinitionRevision,
+            },
+            Param {
+                name: "record",
+                summary: "Captured native generic part draft to review against loaded symbol and footprint definitions",
+                required: false,
+                kind: ParamKind::PartDraft,
+            },
+            Param {
+                name: "package",
+                summary: "Optional package variant ID; omit to review every package on the part within one inventory budget",
+                required: false,
+                kind: ParamKind::LibrarySource,
+            },
+        ],
+    },
+    Command {
         id: READ_SYMBOL,
         title: "Read symbol definition",
         summary: "Return one symbol's pins, drawings and default fields in nanometres, by library record or placed symbol. No project edit.",
@@ -279,6 +322,31 @@ pub(crate) const COMMANDS: [Command; 19] = [
                 summary: "Decimal input with an optional compatible unit or SI prefix",
                 required: true,
                 kind: ParamKind::LibraryQuery,
+            },
+        ],
+    },
+    Command {
+        id: COMPARE_PARTS,
+        title: "Compare native candidates",
+        summary: "Show two loaded parts or manufacturer parts of one category side by side: canonical values, packages and typed requirement findings. Missing values stay unknown. No project edit.",
+        params: &[
+            Param {
+                name: "candidates",
+                summary: "Exactly two part or manufacturer_part item keys",
+                required: true,
+                kind: ParamKind::CompareCandidates,
+            },
+            Param {
+                name: "requirements",
+                summary: "Typed requirements keyed by category field ID",
+                required: false,
+                kind: ParamKind::CompareRequirements,
+            },
+            Param {
+                name: "present",
+                summary: "Category field IDs that must have a value; a missing value stays unknown",
+                required: false,
+                kind: ParamKind::CompareFields,
             },
         ],
     },
@@ -1034,6 +1102,167 @@ impl Catalog {
             .collect();
         super::compatibility::migration::resolved_part(ResolvedPart { definition: part, symbol, category, footprints, models }, self)
     }
+    /// Review package terminal-to-pad maps for a part and return naturally sorted pad/terminal
+    /// inventories alongside one bounded list of findings per package.
+    ///
+    /// The part may hold at most [`super::check::MAX_PACKAGES`] packages, the draft limit, and the
+    /// selected packages together may cost at most [`super::parts::MAX_MAP_REVIEW_INVENTORY_ENTRIES`]
+    /// inventory entries (footprint pads, symbol terminals and assigned pad entries), and every
+    /// terminal and pad ID of a selected package's map is at most
+    /// [`super::parts::MAX_MAP_REVIEW_ID_BYTES`] bytes, so the entries and findings built from
+    /// those IDs are bounded in size as well as in number. These limits are checked before any
+    /// review or inventory is built; an all-packages request over the budget is refused and names
+    /// the `package` selector, under which one valid 1,024-pad package fits. When a draft package
+    /// key is not a portable ID, which `package` cannot name, that refusal asks for the rename
+    /// first. A `mapping` row costs at least one entry even with an empty pad list.
+    ///
+    /// The package footprint is resolved exactly: an unavailable revision is an
+    /// [`CommandError::InvalidParams`] error, never a substituted revision, so the
+    /// `FootprintMismatch` finding of [`super::parts::Package::review_definitions`] does not
+    /// arise on this path.
+    pub fn review_part_packages(&self, part: &PartDefinition, package_filter: Option<&str>) -> Result<Value, CommandError> {
+        use super::{
+            check::MAX_PACKAGES,
+            parts::{MAX_MAP_REVIEW_ID_BYTES, MAX_MAP_REVIEW_INVENTORY_ENTRIES},
+        };
+        if part.packages.len() > MAX_PACKAGES {
+            return Err(CommandError::InvalidParams(format!(
+                "A part supports at most {MAX_PACKAGES} packages, not {}; review a smaller draft.",
+                part.packages.len()
+            )));
+        }
+        let symbol = part
+            .symbol
+            .as_ref()
+            .map(|reference| self.exact(reference, Kind::Symbol).and_then(|item| item.symbol().ok_or_else(|| "Expected a symbol record.".to_owned())))
+            .transpose()
+            .map_err(CommandError::InvalidParams)?;
+        let selected: Vec<(&String, &super::parts::Package)> = if let Some(pkg_id) = package_filter {
+            let (id, package) = part.packages.get_key_value(pkg_id).ok_or_else(|| CommandError::NotFound(format!("Unknown package {pkg_id}.")))?;
+            vec![(id, package)]
+        } else {
+            part.packages.iter().collect()
+        };
+        let mut resolved = Vec::with_capacity(selected.len());
+        let terminal_count = symbol.as_ref().map_or(0, |symbol| symbol.pins.len());
+        let mut cost = 0usize;
+        for (pkg_id, package) in selected {
+            let longest = package
+                .mapping
+                .iter()
+                .flat_map(|(terminal, pads)| std::iter::once(terminal).chain(pads))
+                .chain(&package.unconnected_pads)
+                .map(String::len)
+                .max()
+                .unwrap_or(0);
+            if longest > MAX_MAP_REVIEW_ID_BYTES {
+                return Err(CommandError::InvalidParams(format!(
+                    "Package {pkg_id} has a terminal or pad ID of {longest} bytes; review IDs of at most {MAX_MAP_REVIEW_ID_BYTES} bytes (pin numbers are 1 to 8 characters)."
+                )));
+            }
+            let footprint = self
+                .exact(&package.footprint, Kind::Footprint)
+                .and_then(|item| item.footprint().ok_or_else(|| "Expected a footprint record.".to_owned()))
+                .map_err(CommandError::InvalidParams)?;
+            // Every mapping row costs at least one entry: review reports each row (an empty pad
+            // list or a terminal missing from the symbol) even when it lists no pad.
+            let assigned = package.mapping.values().map(|pads| pads.len().max(1)).fold(package.unconnected_pads.len(), usize::saturating_add);
+            cost = cost.saturating_add(footprint.pads.len()).saturating_add(terminal_count).saturating_add(assigned);
+            resolved.push((pkg_id, package, footprint));
+        }
+        if cost > MAX_MAP_REVIEW_INVENTORY_ENTRIES {
+            // `package` takes a portable package ID; a draft key that is not one cannot be named,
+            // so the refusal asks for a rename (as save requires) instead of an impossible retry.
+            let unselectable = part.packages.keys().filter(|id| !crate::board::definition::valid_id(id)).count();
+            let message = match package_filter {
+                Some(pkg_id) => format!(
+                    "Package {pkg_id} needs {cost} review inventory entries (footprint pads, symbol terminals and assigned pads); the limit is {MAX_MAP_REVIEW_INVENTORY_ENTRIES}."
+                ),
+                None if unselectable > 0 => format!(
+                    "Reviewing all {} packages needs {cost} inventory entries (footprint pads, symbol terminals and assigned pads); the limit is {MAX_MAP_REVIEW_INVENTORY_ENTRIES}. {unselectable} package key(s) are not portable package IDs (1 to 64 lowercase letters, digits and inner hyphens) and cannot be named with `package`; rename them as save requires, then name one `package` to review it alone.",
+                    resolved.len()
+                ),
+                None => format!(
+                    "Reviewing all {} packages needs {cost} inventory entries (footprint pads, symbol terminals and assigned pads); the limit is {MAX_MAP_REVIEW_INVENTORY_ENTRIES}. Name one `package` to review it alone.",
+                    resolved.len()
+                ),
+            };
+            return Err(CommandError::InvalidParams(message));
+        }
+        let mut reviewed = Vec::with_capacity(resolved.len());
+        for (pkg_id, package, footprint) in resolved {
+            let review = if let Some(symbol) = &symbol { package.review_definitions(symbol, &footprint) } else { package.review_without_symbol() };
+            let mut pad_claims: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+            let mut raw_claim_counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for (terminal, pad_list) in &package.mapping {
+                for pad in pad_list {
+                    pad_claims.entry(pad.as_str()).or_default().push(terminal.as_str());
+                    *raw_claim_counts.entry(pad.as_str()).or_default() += 1;
+                }
+            }
+            for claiming in pad_claims.values_mut() {
+                claiming.sort_by(|a, b| crate::authoring::natural_cmp(a, b));
+                claiming.dedup();
+            }
+            let mut unconnected_counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for pad in &package.unconnected_pads {
+                *unconnected_counts.entry(pad.as_str()).or_default() += 1;
+            }
+            let mut pad_numbers: Vec<&str> = footprint.pads.iter().map(|pad| pad.number.as_str()).collect();
+            pad_numbers.sort_by(|a, b| crate::authoring::natural_cmp(a, b));
+            let pads: Vec<Value> = pad_numbers
+                .into_iter()
+                .map(|pad| {
+                    let claiming = pad_claims.get(pad).cloned().unwrap_or_default();
+                    let raw_claims = raw_claim_counts.get(pad).copied().unwrap_or(0);
+                    let unconnected_count = unconnected_counts.get(pad).copied().unwrap_or(0);
+                    let status = if raw_claims > 1 || unconnected_count > 1 || (raw_claims > 0 && unconnected_count > 0) {
+                        "duplicate"
+                    } else if raw_claims == 1 {
+                        "mapped"
+                    } else if unconnected_count == 1 {
+                        "unconnected"
+                    } else {
+                        "unmapped"
+                    };
+                    json!({"pad": pad, "status": status, "terminals": claiming})
+                })
+                .collect();
+            let terminals: Vec<Value> = if let Some(symbol) = &symbol {
+                let mut term_numbers: Vec<&str> = symbol.pins.iter().map(|pin| pin.number.as_str()).collect();
+                term_numbers.sort_by(|a, b| crate::authoring::natural_cmp(a, b));
+                term_numbers
+                    .into_iter()
+                    .map(|terminal| {
+                        let mut mapped_pads: Vec<&str> =
+                            package.mapping.get(terminal).map(|list| list.iter().map(String::as_str).collect()).unwrap_or_default();
+                        mapped_pads.sort_by(|a, b| crate::authoring::natural_cmp(a, b));
+                        let status = if mapped_pads.is_empty() { "unmapped" } else { "mapped" };
+                        json!({"terminal": terminal, "status": status, "pads": mapped_pads})
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let review_json = serde_json::to_value(&review).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+            reviewed.push(json!({
+                "package": pkg_id,
+                "name": package.name,
+                "footprint": package.footprint,
+                "pad_count": pads.len(),
+                "terminal_count": terminals.len(),
+                "pads": pads,
+                "terminals": terminals,
+                "review": review_json,
+            }));
+        }
+        Ok(json!({
+            "part": part.reference(),
+            "symbol": part.symbol,
+            "packages": reviewed,
+        }))
+    }
+
     /// Install read-only embedded registrations through the ordinary validator and conflict index.
     /// Broken bundled manifests remain visible as unavailable registrations rather than hiding
     /// another library. This adapter has no project or history ownership.
@@ -1416,6 +1645,9 @@ impl Catalog {
                 if let Some(record) = item.manufacturer_part() && let Err(error) = self.manufacturer_part(&record.reference()) {
                     problems.push(format!("{}: {error}",item.file));
                 }
+                if let Some(problem) = item.footprint().and_then(|footprint| footprint.missing_courtyard()) {
+                    problems.push(format!("{}: {problem}",item.file));
+                }
                 if let Some(symbol) = item.symbol()
                     && let Some(binding) = &symbol.category
                     && let Err(error) = self.category(&binding.definition).and_then(|category| binding.validate_category(&category))
@@ -1605,7 +1837,57 @@ impl Session {
                 };
                 self.libraries.resolve_part(&reference).map(|part| part.inspect()).map_err(CommandError::InvalidParams)
             }
+            REVIEW_PACKAGE_MAP => {
+                let has_record = params.get("record").is_some();
+                let has_ref_any =
+                    params.get("library").is_some() || params.get("definition").is_some() || params.get("definition_revision").is_some();
+                if has_record == has_ref_any {
+                    return Err(CommandError::InvalidParams("Provide either `record` or `library` + `definition` + `definition_revision`.".into()));
+                }
+                let package_filter = params.get("package").and_then(Value::as_str);
+                let part = if let Some(record_value) = params.get("record") {
+                    let record: crate::part_authoring::Record =
+                        serde_json::from_value(record_value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+                    match record {
+                        crate::part_authoring::Record::Part(part) => Arc::new(part),
+                        crate::part_authoring::Record::Orderable(_) => {
+                            return Err(CommandError::InvalidParams("Expected a generic part record, not an orderable manufacturer part.".into()));
+                        }
+                    }
+                } else {
+                    let library =
+                        params.get("library").and_then(Value::as_str).ok_or_else(|| CommandError::InvalidParams("Missing `library`.".into()))?;
+                    let definition = params
+                        .get("definition")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| CommandError::InvalidParams("Missing `definition`.".into()))?;
+                    let revision = params
+                        .get("definition_revision")
+                        .and_then(Value::as_u64)
+                        .and_then(|revision| u32::try_from(revision).ok())
+                        .ok_or_else(|| CommandError::InvalidParams("Missing or invalid `definition_revision`.".into()))?;
+                    let reference = Reference { library: library.into(), id: definition.into(), revision };
+                    self.libraries
+                        .exact(&reference, Kind::Part)
+                        .and_then(|item| item.part().ok_or_else(|| "Expected a part record.".to_owned()))
+                        .map_err(CommandError::InvalidParams)?
+                };
+                self.libraries.review_part_packages(&part, package_filter)
+            }
             READ_SYMBOL => self.read_symbol(params),
+            COMPARE_PARTS => {
+                let invalid = |error: serde_json::Error| CommandError::InvalidParams(error.to_string());
+                let keys: Vec<Key> = serde_json::from_value(params["candidates"].clone()).map_err(invalid)?;
+                let requirements = match params.get("requirements") {
+                    Some(requirements) => serde_json::from_value(requirements.clone()).map_err(invalid)?,
+                    None => BTreeMap::new(),
+                };
+                let present = match params.get("present") {
+                    Some(present) => serde_json::from_value(present.clone()).map_err(invalid)?,
+                    None => BTreeSet::new(),
+                };
+                compare::compare(&self.libraries, &keys, &requirements, &present).map_err(CommandError::InvalidParams)
+            }
             SEARCH => {
                 let query = params["query"].as_str().unwrap_or_default().trim().to_lowercase();
                 let kind = params

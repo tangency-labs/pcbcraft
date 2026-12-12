@@ -494,9 +494,11 @@ impl PcbApp {
             Ok(p) => (p, preview.selection().clone(), preview.sheet_symbol(), None),
             Err(error) => (std::sync::Arc::new(project.clone()), Default::default(), None, Some(error.to_string())),
         };
+        let sources = self.views.active.source_labels(&candidate);
         crate::schematic_canvas::show(
             ui,
             &candidate,
+            &sources,
             self.session.revision(),
             self.views.active.id(),
             &mut self.views.active.camera,
@@ -510,6 +512,7 @@ impl PcbApp {
             None,
             &Default::default(),
             None,
+            &[],
             &[],
             self.views.active.filters,
             false,

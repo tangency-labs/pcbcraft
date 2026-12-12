@@ -69,6 +69,7 @@ mod net_labels;
 mod no_connect;
 mod optional_board;
 mod panel_docking;
+mod pin_pad_counterparts;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
 mod redo_shortcut;
@@ -243,6 +244,13 @@ pub(super) fn click_ribbon(harness: &mut Harness<'_, PcbApp>, description: &str,
     harness.run();
 }
 
+/// Click the theme card `name` in Preferences. The filter buttons above the cards share the
+/// names Light and Dark, so the card is found by its radio role.
+fn click_theme_card(harness: &mut Harness<'_, PcbApp>, name: &str) {
+    harness.get_by_role_and_label(egui::accesskit::Role::RadioButton, name).click();
+    harness.run();
+}
+
 /// Whether a ribbon command is enabled, read from its button on the row or, when the ribbon
 /// folds it, from its published folded target `toolbar:GROUP:LABEL`. Folded commands are
 /// collected only while UI automation observes the window, so this turns observing on.
@@ -365,6 +373,66 @@ fn startup_opens_home_and_cancelled_dialogs_leave_it_visible() {
     new_project_tile(&harness);
     assert!(harness.state().home);
     assert!(harness.state().session().project().is_none());
+}
+
+/// Build the app as the desktop launcher does, splash included, stepping at 60 frames a second.
+/// Construction runs only a few frames, so the splash is still on its first stack.
+fn splash_harness<'a>() -> Harness<'a, PcbApp> {
+    Harness::builder().with_step_dt(1.0 / 60.0).with_max_steps(4).with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| {
+        let mut app = PcbApp::new(cc);
+        app.set_launch_splash(true);
+        app
+    })
+}
+
+/// Step frames until the splash has gone, and return the input clock when it went.
+fn until_the_splash_leaves(harness: &mut Harness<'_, PcbApp>) -> f64 {
+    for _ in 0..600 {
+        if harness.state().launch_splash.is_none() {
+            return harness.ctx.input(|input| input.time);
+        }
+        harness.step();
+    }
+    panic!("the splash never left");
+}
+
+/// The desktop launcher's splash covers Home and is named for assistive technology; a click
+/// skips it mid-stack, and once it has faded Home is the same as a launch without it.
+#[test]
+fn the_launch_splash_covers_home_until_skipped() {
+    let mut harness = splash_harness();
+    assert!(harness.state().launch_splash.is_some());
+    harness.get_by_label("Loading PCBCraft").click();
+    let left = until_the_splash_leaves(&mut harness);
+    assert!(left < f64::from(pcbcraft_chrome::loading_mark::COMPLETE_SECONDS), "the skip did not wait for the stack: {left} s");
+    harness.run();
+    assert!(harness.query_by_label("Loading PCBCraft").is_none());
+    assert!(harness.state().home);
+    new_project_tile(&harness);
+}
+
+/// A shortcut pressed during the splash only skips it, so nothing opens unseen behind it. The
+/// same shortcut works as usual once the splash has gone.
+#[test]
+fn a_shortcut_during_the_launch_splash_only_skips_it() {
+    let mut harness = splash_harness();
+    harness.step();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    let left = until_the_splash_leaves(&mut harness);
+    assert!(left < f64::from(pcbcraft_chrome::loading_mark::COMPLETE_SECONDS), "the key did not skip the splash: left after {left} s");
+    assert!(matches!(harness.state().dialog, Dialog::None), "the shortcut reached the window behind the splash");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    harness.run();
+    assert!(matches!(harness.state().dialog, Dialog::Preferences(_)));
+}
+
+/// Without a skip the splash plays the stack once, holds the logo and leaves by itself.
+#[test]
+fn the_launch_splash_leaves_after_one_stack() {
+    let mut harness = splash_harness();
+    let left = until_the_splash_leaves(&mut harness);
+    let complete = f64::from(pcbcraft_chrome::loading_mark::COMPLETE_SECONDS);
+    assert!(left > complete && left < complete + 1.0, "left after {left} s");
 }
 
 /// Creating a project from the initial Home page enters an Untitled schematic through the shared
@@ -686,11 +754,9 @@ fn the_help_menu_holds_about_shortcuts_issues_and_ai_connection() {
     harness.get_by_label("Enable local connection");
 }
 
-/// The workspace tile opens a picker that lists Schematic as current and the planned
-/// simulation workspace as a disabled row. Clicking it does nothing; Escape, a click outside and
-/// choosing Schematic each close the picker. Keys pressed in the picker don't reach the canvas.
+/// The workspace picker closes on Escape or selection and enables Simulation only on desktop.
 #[test]
-fn the_workspace_tile_opens_a_picker_with_planned_workspaces() {
+fn the_workspace_tile_opens_a_picker_with_desktop_simulation() {
     let mut harness = harness();
     harness.set_size(egui::vec2(1000.0, 900.0));
     harness.run();
@@ -698,12 +764,14 @@ fn the_workspace_tile_opens_a_picker_with_planned_workspaces() {
     click(&mut harness, "Choose workspace");
     assert!(picker_open(&harness));
     harness.get_by_label("Symbol and footprint definitions keep their own histories while schematic and PCB views share the project.");
-    assert!(harness.get_by_label("Simulate").accesskit_node().is_disabled());
+    assert_eq!(harness.get_by_label("Simulation").accesskit_node().is_disabled(), crate::IN_BROWSER);
     assert!(!harness.get_by_label("Schematic").accesskit_node().is_disabled());
 
-    harness.get_by_label("Simulate").click();
-    harness.run();
-    assert!(picker_open(&harness), "a planned row doesn't close the picker");
+    if crate::IN_BROWSER {
+        harness.get_by_label("Simulation").click();
+        harness.run();
+        assert!(picker_open(&harness), "a disabled row keeps the picker open");
+    }
     harness.key_press(Key::Escape);
     harness.run();
     assert!(!picker_open(&harness));
@@ -961,8 +1029,7 @@ fn typing_ctrl_z_in_a_name_field_does_not_undo_the_project() {
 fn preferences_change_the_palette_and_the_scale_and_the_about_box_opens() {
     let mut harness = harness();
     click(&mut harness, "Preferences");
-    harness.get_by_label("Light").click();
-    harness.run();
+    click_theme_card(&mut harness, "Light");
     assert_eq!(harness.state().preferences().theme, ThemeChoice::Light);
     assert_eq!(harness.ctx.global_style().visuals.panel_fill, Tokens::light().panel);
     // The theme browser sits above the scale, so it may be below the fold.
@@ -1056,7 +1123,7 @@ fn preferences_scale_applies_after_release_or_numeric_confirmation() {
 fn preferences_cancel_restores_and_apply_keeps() {
     let mut harness = harness();
     click(&mut harness, "Preferences");
-    click(&mut harness, "Light");
+    click_theme_card(&mut harness, "Light");
     assert_eq!(harness.state().preferences().theme, ThemeChoice::Light);
     click(&mut harness, "Cancel");
     assert_eq!(harness.state().preferences().theme, ThemeChoice::Dark);
@@ -1066,14 +1133,19 @@ fn preferences_cancel_restores_and_apply_keeps() {
     assert!(harness.get_by_label("Apply").accesskit_node().is_disabled());
     click(&mut harness, "110%");
     click(&mut harness, "Apply");
-    click(&mut harness, "Light");
+    // At 110% a pointer click misses the card, so choose it from the keyboard.
+    harness.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Light").focus();
+    harness.run();
+    harness.key_press(Key::Space);
+    harness.run();
+    assert_eq!(harness.state().preferences().theme, ThemeChoice::Light);
     harness.key_press(Key::Escape);
     harness.run();
     assert!(matches!(harness.state().dialog, Dialog::None));
     assert_eq!((harness.state().preferences().theme, harness.state().preferences().scale_percent), (ThemeChoice::Dark, 110));
 
     click(&mut harness, "Preferences");
-    click(&mut harness, "Light");
+    click_theme_card(&mut harness, "Light");
     click(&mut harness, "Close");
     assert_eq!(harness.state().preferences().theme, ThemeChoice::Dark);
 }
@@ -1096,10 +1168,90 @@ fn narrow_preferences_keep_theme_choices_available() {
         let rect = h.get_by_role_and_label(role, label).rect();
         assert!(rect.width() > 0.0 && rect.left() >= 0.0 && rect.right() <= 340.0, "{label} at {rect:?}");
     }
-    click(&mut h, "Light");
+    click_theme_card(&mut h, "Light");
     assert_eq!(h.state().preferences().theme, ThemeChoice::Light);
     click(&mut h, "Cancel");
     assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
+}
+
+/// The Theme heading counts the themes, and the filter buttons above the cards (Light, Dark,
+/// Standard, High contrast and Imported) are live targets that limit the cards. A filter that
+/// leaves no card says so, and its Clear filters link brings every card back.
+#[test]
+fn theme_filters_limit_the_cards_and_say_when_nothing_matches() {
+    let mut h = harness();
+    h.state_mut().automation.observing = true;
+    click(&mut h, "Preferences");
+    let total = pcbcraft_chrome::theme_picker::choices(&[], true).len();
+    h.get_by_label(&format!("{total} themes"));
+    let names: Vec<_> = pcbcraft_chrome::automation::targets(&h.ctx).into_iter().map(|target| target.name).collect();
+    for filter in ["light", "dark", "standard", "high_contrast", "imported"] {
+        let name = format!("preferences:theme_filter:{filter}");
+        assert!(names.contains(&name), "{name} is not a live target: {names:?}");
+    }
+    let card = |h: &Harness<'_, PcbApp>, label: &str| h.query_by_role_and_label(egui::accesskit::Role::RadioButton, label).is_some();
+    let filter = |h: &mut Harness<'_, PcbApp>, label: &str| {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, label).click();
+        h.run();
+    };
+    assert!(card(&h, "Light") && card(&h, "Dark"));
+
+    filter(&mut h, "Dark");
+    assert!(card(&h, "Dark") && !card(&h, "Light"), "the Dark filter keeps only dark themes");
+
+    // No theme is imported, so the Imported filter leaves nothing.
+    filter(&mut h, "Imported");
+    assert!(!card(&h, "Dark"));
+    h.get_by_label("No theme matches these filters.");
+    click(&mut h, "Clear filters");
+    assert!(card(&h, "Light") && card(&h, "Dark"), "Clear filters shows every theme again");
+    assert_eq!(h.state().preferences().theme, ThemeChoice::Dark, "filtering never changes the theme");
+}
+
+/// In a narrow window every filter button stays inside the window, so its label and count can be
+/// read and clicked, and a click still filters the cards.
+#[test]
+fn narrow_preferences_keep_theme_filters_reachable() {
+    let mut h = harness();
+    h.set_size(egui::vec2(340.0, 800.0));
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    h.run();
+    let button = egui::accesskit::Role::Button;
+    for label in ["Light", "Dark", "Standard", "High contrast", "Imported"] {
+        h.get_by_role_and_label(button, label).scroll_to_me();
+        h.run();
+        let rect = h.get_by_role_and_label(button, label).rect();
+        assert!(rect.width() > 0.0 && rect.left() >= 0.0 && rect.right() <= 340.0, "{label} filter at {rect:?}");
+    }
+    h.get_by_role_and_label(button, "High contrast").click();
+    h.run();
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::RadioButton, "Light").is_none(), "the High contrast filter hides the plain Light theme");
+}
+
+/// Clear filters scrolls the selected theme back into view, as choosing a filter does: the cards
+/// were not drawn while no theme matched, so the grid kept the scroll position it had.
+#[test]
+fn clearing_the_theme_filters_scrolls_the_selected_theme_into_view() {
+    let mut h = harness();
+    h.state_mut().automation.observing = true;
+    click(&mut h, "Preferences");
+    let visible = |h: &Harness<'_, PcbApp>, id: &str| {
+        let name = format!("preferences:theme:{id}");
+        pcbcraft_chrome::automation::targets(&h.ctx).iter().any(|target| target.name == name)
+    };
+    assert!(visible(&h, "dark"), "the selected theme shows when Preferences opens");
+    // Scroll the grid to its last card, so the selected one is out of sight.
+    let last = pcbcraft_chrome::theme_picker::choices(&[], true).pop().expect("there are themes").name;
+    h.get_by_role_and_label(egui::accesskit::Role::RadioButton, &last).scroll_to_me();
+    h.run();
+    assert!(!visible(&h, "dark"), "scrolling to the last card hides the selected one");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Imported").click();
+    h.run();
+    h.get_by_label("No theme matches these filters.");
+    click(&mut h, "Clear filters");
+    h.run();
+    assert!(visible(&h, "dark"), "Clear filters brings the selected theme back into view");
 }
 
 /// An imported theme is used while Preferences is open, and re-importing it with new colours
@@ -1275,7 +1427,7 @@ fn preferences_backdrop_cancels_without_activating_home() {
     new_project(&mut h);
     let pos = h.get_by_label("Home").rect().center();
     click(&mut h, "Preferences");
-    click(&mut h, "Light");
+    click_theme_card(&mut h, "Light");
     h.event(egui::Event::PointerMoved(pos));
     for pressed in [true, false] {
         h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
@@ -1339,7 +1491,7 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
 fn adding_an_agent_from_preferences_returns_to_the_same_window() {
     let mut harness = harness();
     click(&mut harness, "Preferences");
-    click(&mut harness, "Light");
+    click_theme_card(&mut harness, "Light");
     click(&mut harness, "AI");
     harness.get_by_label("Show AI features");
     click(&mut harness, "Add agent…");
@@ -1357,7 +1509,7 @@ fn adding_an_agent_from_preferences_returns_to_the_same_window() {
 fn preferences_restore_defaults_for_the_open_page() {
     let mut harness = harness();
     click(&mut harness, "Preferences");
-    click(&mut harness, "Light");
+    click_theme_card(&mut harness, "Light");
     click(&mut harness, "Navigation");
     click(&mut harness, "Reversed");
     click(&mut harness, "Center of view");
