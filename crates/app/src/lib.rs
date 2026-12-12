@@ -511,8 +511,6 @@ pub struct PcbApp {
     outline_corner_memory: board_outline_corners::Memory,
     /// The one fabrication export that may be saving at a time.
     fabrication_exports: board_outputs::Exports,
-    /// Session-only choice for Output Setup: open Manufacturing once a fabrication ZIP finishes saving.
-    open_manufacturing_after_export: bool,
     net_inspector: net_inspector::NetInspector,
     parts: parts_browser::PartsBrowser,
     library_preferences: placement_filters::Settings,
