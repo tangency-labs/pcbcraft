@@ -2,6 +2,34 @@
 
 PCBCraft's own code is MIT OR Apache-2.0. This file lists what came from elsewhere. Add to it in the same PR whenever you bring something in: source, revision, license, and what changed.
 
+## SolidCraft v0.61.0 library consolidation
+
+The shared UI, viewport/rendering, vendored egui/winit patches and six direct
+SolidCore dependencies use [SolidCraft v0.61.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.61.0),
+commit `4779e45a4dc7e81bded1b43a708281fc55cd3988`. This replaces the split
+`de3c68956eebed3aa0ac0ba26e91492fa6adaea8` UI and
+`f8c2d0d9db0c64e53e885526fed3247143da1c09` kernel dependency pins. Historical
+source ports and independently copied assets below retain their recorded revisions.
+
+The release's Rust UI code, theme tokens and icon parser are MIT OR Apache-2.0;
+SolidCore retains its Apache-2.0 NVIDIA notices. `solidcraft-look` includes MIT/Apache
+code, interface SVG artwork under `LicenseRef-SolidCraft-Brand`, and IBM Plex fonts
+under OFL-1.1. The exact [Brand Licence](https://github.com/tangency-labs/solidcraft/blob/v0.61.0/LICENSE-BRAND)
+is retained in `crates/chrome/assets/shared-ui/SOLIDCRAFT-BRAND-LICENSE` and shown
+in About alongside the previous shared-UI licence and font notices. PCBcraft's
+locally authorized official Tangency Labs adoption, recorded below, continues to
+apply; the unanswered external request #14690 is not described as a grant.
+PCBcraft keeps its own branding. No SolidCraft executable or mechanical document
+engine becomes a prerequisite for PCB editing.
+
+The local egui-winit patch also carries the release's macOS
+`TitlebarButtonsHidden` viewport-command handler from
+`vendor/egui/crates/egui-winit/src/lib.rs` (MIT OR Apache-2.0). Its original empty
+clipboard completion and test seams are retained. PCBcraft's narrative update
+log composes the shared list frame and scroll area because the release's
+`report_list` owns table columns. Ribbon overflow adapts the shared `Item` model
+while keeping host command identities and icon painters.
+
 ## Centralized keyboard shortcut registry
 
 The non-UI keymap core in `crates/app/src/keymap.rs` (sparse override model,

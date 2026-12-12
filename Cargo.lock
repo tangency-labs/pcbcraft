@@ -609,6 +609,42 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "cad-geom"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "cad-mesh",
+ "cad-values",
+ "serde",
+ "solidcore-numerics",
+]
+
+[[package]]
+name = "cad-mesh"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "cad-values",
+ "serde",
+]
+
+[[package]]
+name = "cad-refusals"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "cad-values"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "calloop"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1093,7 +1129,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 [[package]]
 name = "ecolor"
 version = "0.37.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
  "bytemuck",
  "emath",
@@ -1139,7 +1175,7 @@ dependencies = [
 [[package]]
 name = "egui"
 version = "0.37.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
  "accesskit",
  "ahash",
@@ -1160,7 +1196,7 @@ dependencies = [
 [[package]]
 name = "egui-wgpu"
 version = "0.37.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1252,7 +1288,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "emath"
 version = "0.37.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
  "bytemuck",
  "serde",
@@ -1319,7 +1355,7 @@ dependencies = [
 [[package]]
 name = "epaint"
 version = "0.37.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1345,7 +1381,7 @@ dependencies = [
 [[package]]
 name = "epaint_default_fonts"
 version = "0.37.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 
 [[package]]
 name = "equivalent"
@@ -3099,7 +3135,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
+ "solidcore-record",
  "solidcraft-geom",
  "solidcraft-gpu",
  "solidcraft-render",
@@ -3196,12 +3232,12 @@ dependencies = [
  "pcbcraft-units",
  "serde",
  "serde_json",
- "solidcore 1.0.1 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
- "solidcore-convert 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
+ "solidcore",
+ "solidcore-convert",
  "solidcore-ops",
- "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
+ "solidcore-record",
  "solidcore-step",
- "solidcore-tess 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
+ "solidcore-tess",
  "spade",
 ]
 
@@ -4337,66 +4373,157 @@ checksum = "8b8a731ed60e89177c8a7ab05fe0f1511cedd3e70e773f288f9de33a9cfdc21e"
 [[package]]
 name = "solidcore"
 version = "1.0.1"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "solidcore-blend",
+ "solidcore-deform",
+ "solidcore-develop",
+ "solidcore-forms",
+ "solidcore-hlr",
+ "solidcore-kernel",
+ "solidcore-local",
+ "solidcore-meshfit",
+ "solidcore-numerics",
+ "solidcore-offset",
+ "solidcore-sweep",
+ "solidcore-threads",
+]
+
+[[package]]
+name = "solidcore-blend"
+version = "1.0.1"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "solidcore-kernel",
+ "solidcore-sweep",
+]
+
+[[package]]
+name = "solidcore-convert"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "solidcore",
+ "solidcore-record",
+]
+
+[[package]]
+name = "solidcore-deform"
+version = "1.0.1"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "solidcore-kernel",
+]
+
+[[package]]
+name = "solidcore-develop"
+version = "1.0.1"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "solidcore-kernel",
+]
+
+[[package]]
+name = "solidcore-failure"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+
+[[package]]
+name = "solidcore-forms"
+version = "1.0.1"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "cad-geom",
+ "cad-values",
+ "solidcore-kernel",
+]
+
+[[package]]
+name = "solidcore-hlr"
+version = "1.0.1"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
  "serde",
+ "solidcore-kernel",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "solidcore"
+name = "solidcore-kernel"
 version = "1.0.1"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09#f8c2d0d9db0c64e53e885526fed3247143da1c09"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
+ "cad-geom",
+ "cad-refusals",
+ "rayon",
  "serde",
+ "solidcore-failure",
+ "solidcore-nurbs",
  "spade",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "solidcore-convert"
-version = "0.1.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+name = "solidcore-local"
+version = "1.0.1"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
- "solidcore 1.0.1 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
- "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
+ "solidcore-kernel",
 ]
 
 [[package]]
-name = "solidcore-convert"
-version = "0.1.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09#f8c2d0d9db0c64e53e885526fed3247143da1c09"
+name = "solidcore-meshfit"
+version = "1.0.1"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
- "solidcore 1.0.1 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
- "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
+ "solidcore-kernel",
+ "spade",
+]
+
+[[package]]
+name = "solidcore-numerics"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+
+[[package]]
+name = "solidcore-nurbs"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "solidcore-numerics",
+]
+
+[[package]]
+name = "solidcore-offset"
+version = "1.0.1"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "solidcore-blend",
+ "solidcore-kernel",
+ "solidcore-sweep",
 ]
 
 [[package]]
 name = "solidcore-ops"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09#f8c2d0d9db0c64e53e885526fed3247143da1c09"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
+ "cad-geom",
+ "cad-refusals",
  "serde",
- "solidcore 1.0.1 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
- "solidcore-convert 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
- "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
+ "solidcore",
+ "solidcore-convert",
+ "solidcore-failure",
+ "solidcore-nurbs",
+ "solidcore-record",
 ]
 
 [[package]]
 name = "solidcore-record"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "solidcore-record"
-version = "0.1.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09#f8c2d0d9db0c64e53e885526fed3247143da1c09"
-dependencies = [
+ "cad-values",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -4405,70 +4532,84 @@ dependencies = [
 [[package]]
 name = "solidcore-step"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09#f8c2d0d9db0c64e53e885526fed3247143da1c09"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
- "solidcore 1.0.1 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
- "solidcore-convert 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
+ "solidcore",
+ "solidcore-convert",
  "solidcore-ops",
- "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
+ "solidcore-record",
+]
+
+[[package]]
+name = "solidcore-sweep"
+version = "1.0.1"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "solidcore-kernel",
 ]
 
 [[package]]
 name = "solidcore-tess"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
+ "cad-geom",
+ "cad-mesh",
  "rayon",
  "serde",
- "solidcore 1.0.1 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
- "solidcore-convert 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
- "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
+ "solidcore",
+ "solidcore-convert",
+ "solidcore-record",
  "spade",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "solidcore-tess"
-version = "0.1.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09#f8c2d0d9db0c64e53e885526fed3247143da1c09"
+name = "solidcore-threads"
+version = "1.0.1"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
- "rayon",
- "serde",
- "solidcore 1.0.1 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
- "solidcore-convert 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
- "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
- "spade",
- "thiserror 2.0.21",
+ "solidcore-kernel",
 ]
 
 [[package]]
 name = "solidcraft-color"
-version = "0.50.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 
 [[package]]
 name = "solidcraft-geom"
-version = "0.50.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
+ "cad-geom",
+ "cad-mesh",
+ "cad-values",
  "serde",
- "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
- "solidcore-tess 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
+ "solidcore-nurbs",
+ "solidcore-record",
+ "solidcraft-kernel-api",
+ "solidcraft-kernel-services",
+ "solidcraft-math",
  "thiserror 2.0.21",
+ "unicode-general-category",
 ]
 
 [[package]]
 name = "solidcraft-gpu"
-version = "0.50.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
+ "cad-geom",
  "log",
  "pollster 0.4.0",
+ "rayon",
  "robust",
  "serde",
- "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
+ "sha2",
  "solidcraft-color",
  "solidcraft-geom",
+ "solidcraft-kernel-api",
  "solidcraft-render",
  "solidcraft-viewport",
  "solidcraft-viewport-gpu",
@@ -4478,28 +4619,84 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-icon-svg"
-version = "0.50.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
  "tiny-skia 0.12.0",
 ]
 
 [[package]]
+name = "solidcraft-image-orientation"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "image",
+ "png 0.18.1",
+]
+
+[[package]]
+name = "solidcraft-kernel-api"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "cad-geom",
+ "cad-mesh",
+ "cad-refusals",
+ "cad-values",
+ "serde",
+ "solidcore-record",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-kernel-services"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "cad-geom",
+ "cad-mesh",
+ "cad-values",
+ "solidcore-ops",
+ "solidcore-record",
+ "solidcore-tess",
+ "solidcraft-kernel-api",
+ "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcraft-look"
-version = "0.50.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
  "egui",
  "log",
+ "solidcraft-color",
  "solidcraft-theme",
  "solidcraft-ui-kit",
  "toml",
 ]
 
 [[package]]
+name = "solidcraft-math"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "cad-geom",
+ "cad-values",
+ "either",
+ "memchr",
+ "num-traits",
+ "serde",
+ "smallvec",
+ "syn 2.0.119",
+ "syn 3.0.9",
+]
+
+[[package]]
 name = "solidcraft-panel-layout"
-version = "0.50.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
  "schemars",
  "serde",
@@ -4509,9 +4706,10 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-render"
-version = "0.50.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
+ "cad-values",
  "image",
  "moxcms",
  "png 0.18.1",
@@ -4519,9 +4717,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
  "solidcraft-color",
  "solidcraft-geom",
+ "solidcraft-image-orientation",
+ "solidcraft-kernel-api",
  "solidcraft-viewport",
  "sysinfo",
  "web-time",
@@ -4529,9 +4728,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-space-mouse"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "solidcraft-theme"
-version = "0.50.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
  "egui",
  "serde",
@@ -4540,9 +4747,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-ui-intent"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcraft-ui-kit"
-version = "0.50.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
  "arboard",
  "egui",
@@ -4554,27 +4772,30 @@ dependencies = [
  "solidcraft-color",
  "solidcraft-icon-svg",
  "solidcraft-panel-layout",
+ "solidcraft-space-mouse",
  "solidcraft-theme",
+ "solidcraft-ui-intent",
  "solidcraft-ui-registry",
  "solidcraft-ui-text",
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",
+ "solidcraft-window-gpu",
  "tiny-skia 0.12.0",
  "web-time",
 ]
 
 [[package]]
 name = "solidcraft-ui-registry"
-version = "0.50.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "solidcraft-ui-text"
-version = "0.50.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
  "flate2",
  "log",
@@ -4585,20 +4806,22 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-viewport"
-version = "0.50.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
+ "cad-geom",
+ "cad-mesh",
+ "cad-values",
  "image",
  "serde",
- "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
- "solidcore-tess 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
+ "serde_json",
  "solidcraft-color",
 ]
 
 [[package]]
 name = "solidcraft-viewport-egui"
-version = "0.50.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
  "egui",
  "egui-wgpu",
@@ -4609,18 +4832,34 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-viewport-gpu"
-version = "0.50.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
+ "cad-mesh",
+ "cad-values",
  "log",
  "pollster 0.4.0",
  "serde",
- "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
- "solidcore-tess 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
  "solidcraft-color",
  "solidcraft-viewport",
  "thiserror 2.0.21",
  "wgpu",
+]
+
+[[package]]
+name = "solidcraft-window-gpu"
+version = "0.61.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
+dependencies = [
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "log",
+ "pollster 0.4.0",
+ "thiserror 2.0.21",
+ "web-time",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]
@@ -5978,7 +6217,7 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=4779e45a4dc7e81bded1b43a708281fc55cd3988#4779e45a4dc7e81bded1b43a708281fc55cd3988"
 dependencies = [
  "ahash",
  "android-activity",

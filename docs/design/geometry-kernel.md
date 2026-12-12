@@ -23,14 +23,14 @@ of NVIDIA's USD BRep. PCBcraft uses these crates from it:
 | `solidcore-tess` | Display triangulation for analytic zone fill and the derived substrate body |
 | `solidcore-step` | STEP read (AP203, AP214 and AP242 geometry and topology, units) and AP242 write with products, names and colours |
 
-PCBcraft's geometry adapter pins the six kernel crates to SolidCraft revision
-[`f8c2d0d`](https://github.com/tangency-labs/solidcraft/commit/f8c2d0d9db0c64e53e885526fed3247143da1c09).
-This revision creates the short-edge planar faces needed during copper clearance
-subtraction, a case that fails with the older pin and SolidCraft v0.53.0.
-The Craft UI crates still use their earlier pin, so Cargo resolves a separate
-kernel for UI dependencies. Kernel types stay inside their respective dependency
-closures. SolidCore is developed in SolidCraft's `solidcore/` folder and mirrored
-to `tangency-labs/solidcore`.
+PCBcraft's geometry adapter pins all six kernel crates to
+[SolidCraft v0.61.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.61.0),
+commit `4779e45a4dc7e81bded1b43a708281fc55cd3988`, together with the shared UI and
+renderer dependencies. The release includes the earlier `f8c2d0d` short-edge
+planar-face fix used during copper clearance subtraction. The former split UI
+and kernel pins are no longer needed, so viewport and geometry adapters resolve
+one set of kernel crates. SolidCore is developed in SolidCraft's `solidcore/`
+folder and mirrored to `tangency-labs/solidcore`.
 
 STEP transform composition uses the upstream correction from
 [SolidCraft #17776](https://github.com/tangency-labs/solidcraft/pull/17776), which the
@@ -57,7 +57,7 @@ Alternatives considered:
 `pcbcraft-geometry` owns the modelling, planar record/conversion and STEP
 adapters. `pcbcraft-engine` uses its kernel-neutral planar API for derived zone
 fill and analytic zone diagnostics; kernel types remain private to geometry.
-The existing UI toolkit's SolidCore dependency remains separate from this boundary.
+The UI toolkit shares the same dependency revision; that does not expose kernel types through PCBcraft's geometry API.
 
 - **Kernel-neutral API.** Callers use `Body`, `BoundingBox`, `Transform`, `Placement`,
   `StepRead`, `RefusedItem`, `planar::Regions`, `ErrorCode` and `GeometryError`, so a
@@ -181,6 +181,18 @@ Error codes are stable snake_case names that MCP and CLI replies can carry:
 | `kernel_internal` | The kernel panicked; the panic was caught |
 
 ## Qualification
+
+### v0.61.0 consolidation
+
+The unified release passed all 100 geometry tests and 19 saved STEP cases,
+including the short-edge/zone-clearance regression and existing transform,
+round-trip and refusal checks. The engine suite (3,680 tests) and app suite
+(2,465 tests) passed, covering fill and model previews; committed 3D snapshots
+were not rewritten. The WebAssembly kernel build also passed. The small saved
+STEP replay and its limitations are recorded in
+[the migration evidence](../../tools/performance/baselines/solidcraft-061/README.md).
+
+### Initial qualification
 
 At SolidCraft revision `73bdb6c`. This table records the initial native 3D/STEP
 qualification, before the engine adopted the planar adapter. Its dependency counts

@@ -143,6 +143,23 @@ pub fn options(ui: &mut Ui, place: &mut bool) {
     crate::automation::publish(ui, &response, "board_update:place_new");
 }
 
+/// Narrative reports retain their wrapping body inside the shared list frame. The toolkit's
+/// report_list now owns table columns; this composition keeps the log's existing live targets.
+fn message_list<R>(ui: &mut Ui, key: &str, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    kit::list_frame(ui, key, |ui| {
+        let output = egui::ScrollArea::vertical()
+            .id_salt(("report_list", key))
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .content_margin(egui::Margin::ZERO)
+            .auto_shrink([false, true])
+            .max_height(height)
+            .show(ui, add);
+        solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}:viewport"), output.inner_rect);
+        solidcraft_ui_registry::publish_count(&format!("dialog:list:{key}:content_width"), f64::from(output.content_size.x));
+        output.inner
+    })
+}
+
 /// Draw one scrollable log, unfiltered warning/error totals and independently selectable message
 /// categories. Stale results remain readable, filterable and copyable without enabling row actions.
 pub fn report(ui: &mut Ui, messages: &[&Message], filters: &mut Filters, trailing_actions: bool, current: bool, scope: &str) -> ReportAction {
@@ -152,7 +169,7 @@ pub fn report(ui: &mut Ui, messages: &[&Message], filters: &mut Filters, trailin
     let warnings = messages.iter().filter(|m| m.kind == Kind::Warning).count();
     ui.strong("Changes to Be Applied");
     let height = (ui.available_height() - t.control_height * (if trailing_actions { 6. } else { 3. }) - t.space_8 * 4.).max(t.control_height * 2.);
-    kit::report_list(ui, "pcb_update_report", height, |ui| {
+    message_list(ui, "pcb_update_report", height, |ui| {
         ui.set_min_height(height);
         let mut visible = false;
         for (index, message) in messages.iter().enumerate().filter(|(_, m)| filters.includes(m.kind)) {

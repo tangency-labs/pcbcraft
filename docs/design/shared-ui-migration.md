@@ -1,14 +1,17 @@
 # Shared Craft UI migration
 
-The current pin is SolidCraft revision `de3c68956eebed3aa0ac0ba26e91492fa6adaea8`
-(workspace version 0.50.0). The UI kit, look, theme, registry, text, renderer,
-window patches and kernel crates move together.
+The current pin is [SolidCraft v0.61.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.61.0),
+revision `4779e45a4dc7e81bded1b43a708281fc55cd3988`. The UI kit, look, theme,
+registry, text, viewport/renderer, egui/winit patches and direct kernel crates
+use the same release. Local eframe and egui-winit patches remain explicit
+exceptions, with their source and behavior recorded in `vendor/*/PATCH.md`.
+The geometry worker's compatibility fingerprint also names this release.
 
-This revision includes the [tree badge fix](https://github.com/tangency-labs/solidcraft/pull/22363)
-and the [fractional-scale table fix](https://github.com/tangency-labs/solidcraft/pull/22383)
-used by the Parts Library. The empty-state note also follows the snapped table header width. Part document tabs leave the new view-collapse handle
-empty and continue to show plain document tabs. The notes below
-record the earlier pins.
+This replaces the split `de3c6895` UI and `f8c2d0d9` geometry pins. It includes
+the tree badge and fractional-scale table fixes previously used by the Parts
+Library. The sections below retain the history and host boundaries of the
+initial migration; they do not assert that every later toolkit capability has
+been adopted by PCBcraft.
 
 ## Initial migration
 
@@ -462,21 +465,37 @@ At sizes above the largest raster bucket, the same mesh continues scaling.
 
 ## Source and licence record
 
-The shared UI kit, look and theme retain the SolidCraft Brand and Interface
-Licence. The local migration was explicitly authorized by Travis Lowe on
+At v0.61.0, the shared UI kit and theme code are MIT OR Apache-2.0.
+The look bundles separately licensed interface artwork under
+`LicenseRef-SolidCraft-Brand` and fonts under OFL-1.1, alongside its MIT/Apache
+code. The local migration was explicitly authorized by @travle1 on
 November 10, 2026, identifying PCBcraft as an official Tangency Labs subproject
 and directing inclusion of these crates. The request for an upstream written
-record remains [SolidCraft #14690](https://github.com/tangency-labs/solidcraft/issues/14690).
-This branch records that distinction rather than describing the shared material
-as MIT/Apache-licensed PCBcraft code.
+record remains [SolidCraft #14690](https://github.com/tangency-labs/solidcraft/issues/14690);
+that unanswered request is not itself a grant.
 
-`deny.toml` limits the custom licence exceptions to the three named 0.40.0-rc.3
-packages and fingerprints their licence text. The look's fonts retain OFL-1.1.
-Git sources are limited to the SolidCraft repository and require explicit
-revisions. The retained licence texts are available in About; exact provenance
-and hashes are in [ATTRIBUTION.md](../../ATTRIBUTION.md).
+`deny.toml` limits the custom artwork licence exception to `solidcraft-look`
+0.61.0. The previous Brand and Interface licence remains retained for historical
+material, and the release's root Brand Licence is retained separately. Both
+appear in About with the font notices. Git sources remain limited to the
+SolidCraft repository with explicit revisions. Exact provenance and the
+separate licences are recorded in [ATTRIBUTION.md](../../ATTRIBUTION.md).
 
 ## Validation
+
+### v0.61.0 consolidation
+
+The release consolidation passed 100 geometry, 19 STEP fixture, 143 chrome,
+3,680 engine and 2,465 app tests on Linux. Existing 3D-view goldens required no
+rewrite. Both normal and performance-harness all-target Clippy passed, as did
+the browser build and geometry's optional WebAssembly kernel build. Standard
+`egui_kittest/wgpu` rendered File and overflow menus in both themes. The hardware
+ray-tracing oracle and isolated software-X11 native window lifecycle check also
+passed. Windows and macOS still need hosted verification; these short checks
+do not resolve the recorded Wayland endurance issue. See the
+[raw evidence and replay limits](../../tools/performance/baselines/solidcraft-061/README.md).
+
+### Earlier migration checks
 
 The smooth-navigation follow-up passed 1,297 workspace tests with eight ignored,
 formatting, Clippy with warnings denied, WebAssembly compilation, Trunk packaging
