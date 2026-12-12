@@ -350,6 +350,9 @@ prefix. When density choices are visible, use `catalog:density:small`,
 `catalog:filters:has_manufacturer_parts` keeps parts with an orderable option,
 and `catalog:filters:enabled`, `catalog:filters:manufacturer` and
 `catalog:filters:footprint` change the saved placement filters.
+`catalog:filters:package_name` and `catalog:filters:manufacturer_name` open the
+name dropdowns; choose `:any` or the JSON-quoted name under that prefix, such as
+`catalog:filters:package_name:"0603"`.
 Where a pinned project part has an unplaced unit, open `catalog:existing_unit` and select
 `catalog:existing_unit:[COMPONENT_ID,UNIT_ID]`.
 

@@ -428,7 +428,8 @@ impl BoardFragment {
     /// component scope. Circuit fragments retain source sheet identities; no flattening is implicit.
     /// Selections containing zones and boards with unsupported copper are refused in full.
     /// Cut also refuses marked test points and vias with their own protection, which no board
-    /// clipboard format carries; Copy drops via protection instead.
+    /// clipboard format carries; Copy drops via protection instead. Likewise Cut refuses vias in a
+    /// stitch group, whose membership no clipboard format carries; Copy leaves the group behind.
     pub fn capture(project: &Project, selection: &BoardSelection, cut: bool) -> Result<Self, CommandError> {
         if !selection.zones.is_empty() {
             return Err(invalid("Zone clipboard copying is not supported yet. Deselect zones before copying or cutting."));
@@ -457,9 +458,14 @@ impl BoardFragment {
         if cut && vias.iter().any(|via| via.protection.is_some()) {
             return Err(invalid("Cut would discard via protection. Use Move to relocate protected vias."));
         }
-        // No board clipboard format carries via protection yet: copies follow the destination's
-        // board default rather than writing a field older readers would refuse.
+        if cut && vias.iter().any(|via| via.stitch_group.is_some()) {
+            return Err(invalid("Cut would discard stitch-group membership. Use Move to relocate grouped vias."));
+        }
+        // No board clipboard format carries stitch groups or via protection yet: copies start
+        // outside any group and follow the destination's board default rather than writing fields
+        // older readers would refuse.
         for via in &mut vias {
+            via.stitch_group = None;
             via.protection = None;
         }
         let components: BTreeSet<_> = footprints.iter().filter_map(Footprint::schematic_owner).collect();
@@ -533,7 +539,7 @@ impl BoardFragment {
 
     /// Decode untrusted bounded text, using native schematic codecs and the existing physical
     /// geometry validators before any destination is addressed or any identity is allocated.
-    /// Footprint lock intent has no clipboard envelope yet and is refused without adoption.
+    /// Refuse footprint lock intent and via stitch groups, which are not part of the clipboard format.
     pub fn from_text(text: &str) -> Result<Self, CommandError> {
         if text.len() > crate::clipboard::MAX_BYTES {
             return Err(invalid("clipboard exceeds the 8 MiB limit"));
@@ -542,6 +548,9 @@ impl BoardFragment {
             serde_json::from_str(text).map_err(|_| invalid("Clipboard does not contain a supported PCBcraft board fragment."))?;
         if envelope.footprints.iter().any(|footprint| footprint.locked) {
             return Err(invalid("footprint locks are not supported by the board clipboard format"));
+        }
+        if envelope.vias.iter().any(|via| via.stitch_group.is_some()) {
+            return Err(invalid("via stitch groups are not supported by the board clipboard format"));
         }
         let assigned = envelope.vias.iter().any(|v| v.net_assignment.is_some());
         let locked = envelope.tracks.iter().any(|track| track.locked) || envelope.vias.iter().any(|via| via.locked);
@@ -855,6 +864,7 @@ impl BoardFragment {
 
     /// Construct one complete candidate, optionally deferring the expensive copper check for a
     /// preview. Preview snapshots cannot be submitted as project mutations by a caller.
+    /// Pasted vias are placed outside any stitch group (`stitch_group` is cleared on each copy).
     fn build(
         &self,
         destination: &Project,
@@ -1002,6 +1012,7 @@ impl BoardFragment {
             let mut copy = source.clone();
             copy.id = crate::fresh_id()?;
             copy.test_points = Default::default();
+            copy.stitch_group = None;
             copy.at = crate::clipboard::transformed(source.at, self.anchor, at, options.items.quarter_turns)?;
             selected.vias.insert(copy.id);
             Arc::make_mut(&mut next.board).vias.push(copy);

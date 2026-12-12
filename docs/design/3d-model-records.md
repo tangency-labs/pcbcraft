@@ -258,7 +258,7 @@ assets/<sha256>.step                             # Embed only
   manifest's reserved `assets` list names each one with its path, size and
   SHA-256.
 - **Mode.** A project-level default with an override for each model, saved in
-  `project.json` as `model_storage` under `pcbcraft-project/71` and keyed by exact
+  `project.json` as `model_storage` under `pcbcraft-project/72` and keyed by exact
   model identity. Link is the default and is never stored, and an override equal
   to the default is omitted. Switching mode keeps the record identity and the
   alignment. Caching a linked model never changes the mode or marks the project
@@ -401,7 +401,7 @@ height stands in for a missing model in a mechanical output.
    `pcbcraft-project/68` (or `pcbcraft-project/69`) and leaves the bad file out;
    while another valid pinned model remains, the next save that re-encodes the
    documents leaves it out. Embed, the project default and per-model mode
-   (`pcbcraft-project/71`), model assets at `assets/<sha256>.step` and
+   (`pcbcraft-project/72`), model assets at `assets/<sha256>.step` and
    `pcbcraft-container/4` are implemented: a container/4 archive whose manifest
    names a missing or changed model record or asset opens without it.
 4. Binding authoring end to end: the `pcbcraft-part/7` codec and the package

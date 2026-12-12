@@ -1,0 +1,208 @@
+//! #398 exact pin/pad counterparts of an inspection paint in the other visible views.
+use super::*;
+use pcbcraft_engine::{
+    ASSIGN_FOOTPRINT, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL,
+    board::correspondence::{PadTarget, Source, TerminalTarget},
+};
+
+/// Apply a revision-bound fixture command through the shared dispatcher.
+fn edit(h: &mut Harness<'_, PcbApp>, command: &str, mut params: Value) {
+    params["expected_revision"] = json!(h.state().session.revision());
+    h.state_mut().run(command, &params);
+    assert!(h.state().message.is_none(), "{command}: {:?}", h.state().message);
+    h.run();
+}
+
+/// R1 maps pin 1 to two lands (pads 1 and 3), pin 2 to pad 2 and leaves pad 4 unconnected.
+/// R2 has no footprint. A schematic pane (inspecting pins) sits beside a PCB pane (pads).
+fn fixture<'a>() -> (Harness<'a, PcbApp>, ViewId, ViewId) {
+    let mut h = harness();
+    h.set_size(egui::vec2(1600., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    edit(&mut h, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    h.state_mut()
+        .session
+        .execute("library.load_source", &json!({"source":"multipad","documents":super::footprint_assignment::four_pad_source()}))
+        .unwrap();
+    let component = h.state().session.project().unwrap().components().next().unwrap().id();
+    edit(
+        &mut h,
+        ASSIGN_FOOTPRINT,
+        json!({"component":component,"library":"parts-demo","definition":"resistor-0603","definition_revision":1,
+        "mapping":{"1":["1","3"],"2":"2"},"unconnected_pads":["4"]}),
+    );
+    edit(&mut h, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":0}));
+    edit(&mut h, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    edit(&mut h, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":20_000_000,"y_nm":0}));
+    let (sch, pcb) = {
+        let app = h.state_mut();
+        app.browser.open = false;
+        let sch = app.views.active.id();
+        app.views.switch_workspace(sch, Workspace::Schematic, &app.session);
+        let pcb = app.views.open_beside(sch).unwrap();
+        app.views.switch_workspace(pcb, Workspace::Board, &app.session);
+        app.set_selection_filters(sch, &json!({"pins":true})).unwrap();
+        app.set_selection_filters(pcb, &json!({"pads":true})).unwrap();
+        (sch, pcb)
+    };
+    h.run();
+    (h, sch, pcb)
+}
+
+/// The qualified address and schematic position of `pin` on the symbol with `reference`.
+fn terminal(h: &Harness<'_, PcbApp>, reference: &str, pin: &str) -> (Source, pcbcraft_engine::schematic::Point) {
+    let project = h.state().session.project().unwrap();
+    let symbol = project.symbols().iter().find(|symbol| project.reference(symbol) == reference).unwrap();
+    let terminal = *symbol.terminals().iter().find(|terminal| terminal.number() == pin).unwrap();
+    (Source::Terminal(TerminalTarget { sheet: project.sheet_target(), terminal }), project.terminal_position(terminal).unwrap())
+}
+
+/// The qualified address of R1's land `number` on the board.
+fn pad(h: &Harness<'_, PcbApp>, number: &str) -> Source {
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let footprint = board.footprints().next().unwrap();
+    Source::Pad(PadTarget {
+        board: board.target,
+        pad: pcbcraft_engine::board::Pad::parse(&footprint.id, number).unwrap().on_board(board.target.board),
+    })
+}
+
+/// R1's lands, in pad-number order, whose filled copper the PCB pane paints in the emphasis ink.
+fn lit_pads(h: &Harness<'_, PcbApp>, pcb: ViewId) -> Vec<String> {
+    let app = h.state();
+    let board = app.session.project().unwrap().boards().next().unwrap();
+    let footprint = board.footprints().next().unwrap();
+    let rect = h.get_by_label(&format!("PCB canvas {}", pcb.0 + 1)).rect();
+    let camera = &app.views.view(pcb).unwrap().camera;
+    let lit = pcbcraft_chrome::board::copper_emphasis(pcbcraft_chrome::canvas_scheme::active().copper_front, Some(true));
+    let mut numbers: Vec<_> = footprint
+        .pads
+        .iter()
+        .filter(|pad| {
+            let at = camera.screen(pad.center, rect);
+            h.output().shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Path(path) if path.closed && path.fill == lit && egui::Rect::from_points(&path.points).contains(at))
+            })
+        })
+        .map(|pad| pad.number.clone())
+        .collect();
+    numbers.sort();
+    numbers
+}
+
+/// Whether the schematic pane paints a counterpart ring in the amber highlight ink at `at`.
+fn amber_ring(h: &Harness<'_, PcbApp>, sch: ViewId, at: pcbcraft_engine::schematic::Point) -> bool {
+    let rect = h.get_by_label(&format!("Schematic canvas {}", sch.0 + 1)).rect();
+    let at = h.state().views.view(sch).unwrap().camera.screen(at, rect);
+    let ink = pcbcraft_chrome::Tokens::drawing().schematic_highlight;
+    h.output().shapes.iter().any(|shape| {
+        matches!(&shape.shape, egui::Shape::Circle(circle) if circle.center.distance(at) < 0.01 && circle.radius == 7. && circle.stroke.color == ink)
+    })
+}
+
+/// A pin lights every exact land of its pin in the board pane (one-to-many), a pad rings the
+/// exact pin in the schematic pane, and both clear with the source or a new revision. Nothing
+/// else becomes selected or focused, and the document, history and dirty state stay as they are.
+#[test]
+fn inspected_pins_and_pads_paint_their_exact_counterparts_in_other_views() {
+    let (mut h, sch, pcb) = fixture();
+    let before = super::inspection_selection::document(&h);
+    let active = h.state().views.active.id();
+    assert!(lit_pads(&h, pcb).is_empty());
+    let (pin_1, pin_1_at) = terminal(&h, "R1", "1");
+    let (_, pin_2_at) = terminal(&h, "R1", "2");
+    h.state_mut().select_inspection(sch, vec![pin_1], "replace").unwrap();
+    h.run();
+    assert_eq!(lit_pads(&h, pcb), ["1", "3"]);
+    assert!(h.state().views.board_highlight_for(pcb, &h.state().session).is_empty(), "no whole owner stands in for the pads");
+    assert!(h.state().views.view(pcb).unwrap().board.selection.is_empty());
+    assert!(h.state().views.view(pcb).unwrap().inspection.is_empty());
+    h.state_mut().select_inspection(sch, vec![], "replace").unwrap();
+    h.run();
+    assert!(lit_pads(&h, pcb).is_empty());
+
+    let land = pad(&h, "3");
+    h.state_mut().select_inspection(pcb, vec![land], "replace").unwrap();
+    h.run();
+    assert!(amber_ring(&h, sch, pin_1_at));
+    assert!(!amber_ring(&h, sch, pin_2_at));
+    assert!(h.state().views.highlight_for(sch, &h.state().session).is_empty(), "no whole symbol stands in for the pin");
+    assert!(h.state().views.view(sch).unwrap().inspection.is_empty());
+    assert_eq!(h.state().views.active.id(), active);
+    assert_eq!(super::inspection_selection::document(&h), before);
+    h.state_mut().run("project.rename", &json!({"name":"Peer edit"}));
+    h.run();
+    assert!(!amber_ring(&h, sch, pin_1_at));
+}
+
+/// Unavailable counterparts are named in the status bar with the resolver's state; no owner or
+/// representative land is painted instead.
+#[test]
+fn unavailable_counterparts_show_their_state_in_the_status_bar() {
+    let (mut h, sch, pcb) = fixture();
+    let ctx = h.ctx.clone();
+    let (unassigned, _) = terminal(&h, "R2", "1");
+    h.state_mut().activate_editor(&ctx, sch);
+    h.state_mut().select_inspection(sch, vec![unassigned], "replace").unwrap();
+    h.run();
+    h.get_by_label("Pin R2.1 counterpart: unassigned");
+    assert!(lit_pads(&h, pcb).is_empty());
+    assert!(h.state().views.board_highlight_for(pcb, &h.state().session).is_empty());
+    h.state_mut().activate_editor(&ctx, pcb);
+    let land = pad(&h, "4");
+    h.state_mut().select_inspection(pcb, vec![land], "replace").unwrap();
+    h.run();
+    h.get_by_label("Pad R1.4 counterpart: unconnected pad");
+    assert!(h.query_by_label_contains("Pin R2.1").is_none());
+}
+
+/// Open one more pane of `workspace` beside `from`.
+fn open_pane(h: &mut Harness<'_, PcbApp>, from: ViewId, workspace: Workspace) -> ViewId {
+    let app = h.state_mut();
+    let id = app.views.open_beside(from).unwrap();
+    app.views.switch_workspace(id, workspace, &app.session);
+    h.run();
+    id
+}
+
+/// An unavailable counterpart paints nothing, even in another pane of the source's own kind:
+/// the resolver keeps the source land (unconnected pad) or the source pin's own appearance
+/// (unassigned symbol) in its result, and neither may stand in as a counterpart.
+#[test]
+fn unavailable_counterparts_paint_nothing_in_a_second_pane_of_the_same_kind() {
+    let (mut h, sch, pcb) = fixture();
+    let board_peer = open_pane(&mut h, pcb, Workspace::Board);
+    let sheet_peer = open_pane(&mut h, sch, Workspace::Schematic);
+    let land = pad(&h, "4");
+    h.state_mut().select_inspection(pcb, vec![land], "replace").unwrap();
+    h.run();
+    assert!(lit_pads(&h, board_peer).is_empty(), "the unconnected land is not its own counterpart");
+    let (unassigned, unassigned_at) = terminal(&h, "R2", "1");
+    h.state_mut().select_inspection(sch, vec![unassigned], "replace").unwrap();
+    h.run();
+    assert!(!amber_ring(&h, sheet_peer, unassigned_at), "the unassigned pin is not its own counterpart");
+    let (pin_1, pin_1_at) = terminal(&h, "R1", "1");
+    h.state_mut().select_inspection(sch, vec![pin_1], "replace").unwrap();
+    h.run();
+    assert_eq!(lit_pads(&h, board_peer), ["1", "3"], "a resolved mapping still paints in every board pane");
+    assert!(amber_ring(&h, sheet_peer, pin_1_at), "and rings its pin in every sheet pane");
+}
+
+/// The receiving pane's Pins/Pads selection filters govern picking only: with them off, the
+/// exact counterparts still paint.
+#[test]
+fn counterparts_paint_while_the_receiving_selection_filters_are_off() {
+    let (mut h, sch, pcb) = fixture();
+    let (pin_1, pin_1_at) = terminal(&h, "R1", "1");
+    h.state_mut().select_inspection(sch, vec![pin_1], "replace").unwrap();
+    h.state_mut().set_selection_filters(pcb, &json!({"pads":false})).unwrap();
+    h.run();
+    assert_eq!(lit_pads(&h, pcb), ["1", "3"], "the board pane has its Pads filter off");
+    h.state_mut().select_inspection(sch, vec![], "replace").unwrap();
+    let land = pad(&h, "3");
+    h.state_mut().set_selection_filters(pcb, &json!({"pads":true})).unwrap();
+    h.state_mut().select_inspection(pcb, vec![land], "replace").unwrap();
+    h.state_mut().set_selection_filters(sch, &json!({"pins":false})).unwrap();
+    h.run();
+    assert!(amber_ring(&h, sch, pin_1_at), "the sheet pane has its Pins filter off");
+}

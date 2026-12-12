@@ -49,6 +49,7 @@ pub(super) fn at(
 
 /// Name the filter rows that leave out objects under `point`, for the status-bar hint after a
 /// click that selected nothing. Pins are left out: a pin click inspects and never selects.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn excluded_at(
     ui: &egui::Ui,
     project: &Project,
@@ -57,6 +58,7 @@ pub(super) fn excluded_at(
     point: Pos2,
     filters: crate::selection_filters::Filters,
     appearances: &super::wires::Appearances,
+    sources: &super::fields::SourceLabels,
 ) -> Vec<&'static str> {
     let mut excluded = Vec::new();
     if !filters.no_connects && crate::no_connect::marker_at(project, camera, canvas, point).is_some() {
@@ -73,7 +75,7 @@ pub(super) fn excluded_at(
         excluded.push("text");
     }
     if !filters.symbols
-        && (super::symbol_at(project, camera, canvas, point).is_some() || super::fields::at(ui, project, camera, canvas, point).is_some())
+        && (super::symbol_at(project, camera, canvas, point).is_some() || super::fields::at(ui, project, camera, canvas, point, sources).is_some())
     {
         excluded.push("symbols");
     }

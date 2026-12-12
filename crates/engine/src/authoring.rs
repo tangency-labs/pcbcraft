@@ -47,6 +47,10 @@ const WINDOWED_PASTE_ITEM_FORMAT: &str = "pcbcraft-library-item/11";
 const SOURCED_SYMBOL_FORMAT: &str = "pcbcraft-library-item/12";
 /// Library item format 11 plus courtyard height bands or a courtyard requirement.
 const COURTYARD_HEIGHT_ITEM_FORMAT: &str = "pcbcraft-library-item/13";
+/// A version-10 symbol draft with optional simulation model bindings.
+const SIMULATION_SYMBOL_FORMAT: &str = "pcbcraft-library-item/14";
+/// A version-11 symbol draft with semiconductor model parameters.
+const SEMICONDUCTOR_SYMBOL_FORMAT: &str = "pcbcraft-library-item/15";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -277,6 +281,9 @@ pub struct Item {
     pub defaults: Option<library::Defaults>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<library::parts::CategoryBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    /// Optional model binding. Its terminal IDs and parameters are validated when publishing a symbol.
+    pub simulation: Option<library::SimulationBinding>,
     pub unit: String,
     /// Native drawing order, whose first entry remains the default independently of the active editor unit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -518,6 +525,10 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_assembly_label")]
         assembly_label: Option<Box<Option<footprint::AssemblyLabel>>>,
     },
+    /// Replace the parameters of the symbol's existing semiconductor model.
+    SetSimulationParameters {
+        parameters: BTreeMap<String, String>,
+    },
     /// Replace the footprint-local layer catalog and its artwork in one undoable edit.
     SetUserArtwork {
         user_layers: Vec<crate::board::user_artwork::Layer>,
@@ -626,6 +637,7 @@ impl Item {
             behavior: None,
             defaults: None,
             category: None,
+            simulation: None,
             unit: "main".into(),
             unit_order: Vec::new(),
             other_units: BTreeMap::new(),
@@ -758,6 +770,7 @@ impl Item {
         item.behavior = definition.behavior.clone();
         item.defaults = definition.defaults.clone();
         item.category = definition.category.clone();
+        item.simulation = definition.simulation.clone();
         item.original_source = definition.source.clone();
         item.allocation.object = 0;
         for unit in &definition.units {
@@ -797,6 +810,8 @@ impl Item {
             item.format = MULTI_UNIT_FORMAT.into();
         }
         match definition.format() {
+            library::SYMBOL_FORMAT_V10 => item.format = SIMULATION_SYMBOL_FORMAT.into(),
+            library::SYMBOL_FORMAT_V11 => item.format = SEMICONDUCTOR_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V9 => item.format = SOURCED_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V8 => item.format = WIDE_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V7 => item.format = SHARED_CONTACT_FORMAT.into(),
@@ -1024,6 +1039,8 @@ impl Item {
             }
             let terminals: Vec<_> = terminal_order.iter().map(|id| &terminal_map[id]).collect();
             let format = match self.format.as_str() {
+                SIMULATION_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V10,
+                SEMICONDUCTOR_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V11,
                 SOURCED_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V9,
                 WIDE_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V8,
                 SHARED_CONTACT_FORMAT => library::SYMBOL_FORMAT_V7,
@@ -1043,6 +1060,9 @@ impl Item {
             }
             if let Some(source) = &self.original_source {
                 value["source"] = json!(source);
+            }
+            if let Some(binding) = &self.simulation {
+                value["simulation"] = json!(binding);
             }
             if draft {
                 library::read_saved_draft(value.clone())?;
@@ -1118,7 +1138,15 @@ impl Item {
     pub(super) fn max_objects(&self) -> usize {
         match self.kind {
             Kind::Symbol
-                if matches!(self.format.as_str(), EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SOURCED_SYMBOL_FORMAT) =>
+                if matches!(
+                    self.format.as_str(),
+                    EXACT_SYMBOL_FORMAT
+                        | SHARED_CONTACT_FORMAT
+                        | WIDE_SYMBOL_FORMAT
+                        | SOURCED_SYMBOL_FORMAT
+                        | SIMULATION_SYMBOL_FORMAT
+                        | SEMICONDUCTOR_SYMBOL_FORMAT
+                ) =>
             {
                 MAX_EXACT_SYMBOL_OBJECTS
             }
@@ -1153,11 +1181,17 @@ impl Item {
                 | WIDE_SYMBOL_FORMAT
                 | PADSTACK_ITEM_FORMAT
                 | USER_ARTWORK_ITEM_FORMAT
+                | SIMULATION_SYMBOL_FORMAT
+                | SEMICONDUCTOR_SYMBOL_FORMAT
                 | WINDOWED_PASTE_ITEM_FORMAT
                 | SOURCED_SYMBOL_FORMAT
                 | COURTYARD_HEIGHT_ITEM_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
-            || (self.kind == Kind::Symbol && self.original_source.is_some() && self.format != SOURCED_SYMBOL_FORMAT)
+            || (self.kind == Kind::Symbol
+                && self.original_source.is_some()
+                && !matches!(self.format.as_str(), SOURCED_SYMBOL_FORMAT | SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT))
+            || (self.simulation.is_some()
+                && (self.kind != Kind::Symbol || !matches!(self.format.as_str(), SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT)))
             || (self.kind == Kind::Symbol
                 && matches!(
                     self.format.as_str(),
@@ -1186,7 +1220,13 @@ impl Item {
             || self.assembly_label.is_some_and(|label| label.validate().is_err())
             || (!matches!(
                 self.format.as_str(),
-                PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SOURCED_SYMBOL_FORMAT
+                PIN_FUNCTION_FORMAT
+                    | EXACT_SYMBOL_FORMAT
+                    | SHARED_CONTACT_FORMAT
+                    | WIDE_SYMBOL_FORMAT
+                    | SOURCED_SYMBOL_FORMAT
+                    | SIMULATION_SYMBOL_FORMAT
+                    | SEMICONDUCTOR_SYMBOL_FORMAT
             ) && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
             || (!self.unit_order.is_empty()
@@ -1280,6 +1320,17 @@ impl Item {
         let mut item: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if scope.saw_null() && (item.kind != Kind::Footprint || item.format != COURTYARD_HEIGHT_ITEM_FORMAT) {
             return Err("Invalid or oversized native library item.".into());
+        }
+        // Prototype simulation drafts occupied /13 and /14. Their binding distinguishes
+        // them from /13 footprint drafts and the published /14 primitive symbol envelope.
+        if item.kind == Kind::Symbol
+            && let Some(binding) = &item.simulation
+        {
+            match (item.format.as_str(), binding.model.semiconductor().is_some()) {
+                (COURTYARD_HEIGHT_ITEM_FORMAT, false) => item.format = SIMULATION_SYMBOL_FORMAT.into(),
+                (SIMULATION_SYMBOL_FORMAT, true) => item.format = SEMICONDUCTOR_SYMBOL_FORMAT.into(),
+                _ => {}
+            }
         }
         if item.unit_order.is_empty() && !item.other_units.is_empty() {
             item.unit_order = std::iter::once(item.unit.clone()).chain(item.other_units.keys().cloned()).collect();
@@ -1491,7 +1542,13 @@ impl Session {
                         }
                         if !matches!(
                             next.format.as_str(),
-                            PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SOURCED_SYMBOL_FORMAT
+                            PIN_FUNCTION_FORMAT
+                                | EXACT_SYMBOL_FORMAT
+                                | SHARED_CONTACT_FORMAT
+                                | WIDE_SYMBOL_FORMAT
+                                | SOURCED_SYMBOL_FORMAT
+                                | SIMULATION_SYMBOL_FORMAT
+                                | SEMICONDUCTOR_SYMBOL_FORMAT
                         ) {
                             next.format = MULTI_UNIT_FORMAT.into();
                         }
@@ -1579,6 +1636,15 @@ impl Session {
                             }
                         }
                     }
+                    Action::SetSimulationParameters { parameters } => {
+                        let binding = next
+                            .simulation
+                            .as_mut()
+                            .filter(|binding| binding.model.semiconductor().is_some())
+                            .ok_or("This symbol has no semiconductor model.")?;
+                        library::validate_simulation_parameters(&parameters)?;
+                        binding.parameters = parameters;
+                    }
                     Action::Metadata {
                         name,
                         license,
@@ -1605,7 +1671,7 @@ impl Session {
                                 next.category = category;
                             }
                             if let Some(source) = settings.source {
-                                if source.is_some() {
+                                if source.is_some() && !matches!(next.format.as_str(), SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT) {
                                     next.format = SOURCED_SYMBOL_FORMAT.into();
                                 }
                                 next.original_source = source;
@@ -1748,7 +1814,13 @@ impl Session {
                 }
                 if !matches!(
                     next.format.as_str(),
-                    PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SOURCED_SYMBOL_FORMAT
+                    PIN_FUNCTION_FORMAT
+                        | EXACT_SYMBOL_FORMAT
+                        | SHARED_CONTACT_FORMAT
+                        | WIDE_SYMBOL_FORMAT
+                        | SOURCED_SYMBOL_FORMAT
+                        | SIMULATION_SYMBOL_FORMAT
+                        | SEMICONDUCTOR_SYMBOL_FORMAT
                 ) && next.has_alternate_functions()
                 {
                     next.format = PIN_FUNCTION_FORMAT.into();
@@ -1859,6 +1931,7 @@ impl Item {
 }
 
 /// Supply the stable operation identifier recorded in a change result.
+/// Return the stable command name used in authoring results and operation logs.
 fn action_name(action: &Action) -> &'static str {
     match action {
         Action::SelectUnit { .. } => "select_unit",
@@ -1876,6 +1949,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::Paste { .. } => "paste",
         Action::Array { .. } => "array",
         Action::Metadata { .. } => "metadata",
+        Action::SetSimulationParameters { .. } => "set_simulation_parameters",
         Action::SetUserArtwork { .. } => "set_user_artwork",
         Action::SetFootprintOutline { .. } => "set_footprint_outline",
         Action::SetFootprintFields { .. } => "set_footprint_fields",
@@ -2370,5 +2444,22 @@ mod tests {
         let mut alias = serde_json::to_value(&original).unwrap();
         alias["objects"] = json!({"01":original.objects[&1]});
         assert!(Item::decode(&serde_json::to_vec(&alias).unwrap()).is_err());
+    }
+}
+#[test]
+/// Cover the two prototype migrations and the unchanged courtyard draft assignment.
+fn simulation_draft_formats_upgrade_without_reusing_the_footprint_envelope() {
+    for (text, old, current) in [
+        (include_str!("../../../libraries/simulation/symbols/voltage-source.json"), COURTYARD_HEIGHT_ITEM_FORMAT, SIMULATION_SYMBOL_FORMAT),
+        (include_str!("../../../libraries/simulation/symbols/npn.json"), SIMULATION_SYMBOL_FORMAT, SEMICONDUCTOR_SYMBOL_FORMAT),
+    ] {
+        let symbol = library::parse_symbol(text).unwrap();
+        let draft = Item::from_symbol(&symbol).unwrap();
+        assert_eq!(draft.format, current);
+        let mut prototype = serde_json::to_value(&draft).unwrap();
+        prototype["format"] = json!(old);
+        let reopened = Item::decode(&serde_json::to_vec(&prototype).unwrap()).unwrap();
+        assert_eq!(reopened.format, current);
+        assert_eq!(reopened.native().unwrap(), draft.native().unwrap());
     }
 }

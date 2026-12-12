@@ -62,6 +62,7 @@ pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
+pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, SET_COPPER_LOCKED,
@@ -204,6 +205,7 @@ enum ParamKind {
     ReferencePolicy,
     CreateBoard,
     PartMetadata,
+    SimulationSource,
     /// Bulk component edit rows, one per `component-N`.
     PartFieldEdits,
     OptionalNativeId,
@@ -333,6 +335,8 @@ enum ParamKind {
     OutlineCornerSize,
     /// Optional non-empty list of unique 0-based corner vertex indices on a closed outline.
     OutlineCorners,
+    CircularGuide,
+    CircularRoutePrefix,
     TrackPath,
     PreviousRoute,
     TrackWidth,
@@ -446,6 +450,8 @@ enum ParamKind {
     ViaArrayRadius,
     Closed,
     Locked,
+    /// A non-nil stitch group UUID.
+    StitchGroupId,
     BoardId,
     SheetId,
     CopperLayers,
@@ -553,6 +559,7 @@ impl ParamKind {
             Self::ReferencePolicy => json!({"type":"string","enum":["renumber","preserve"]}),
             Self::CreateBoard => json!({"type":"boolean"}),
             Self::PartMetadata => schematic::fields::metadata_schema(),
+            Self::SimulationSource => schematic::source::schema(),
             Self::PartFieldEdits => part_instances::fields::edits_schema(),
             Self::UnconnectedPads => {
                 json!({"type":"array","maxItems":board::definition::MAX_PADS,"uniqueItems":true,"items":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}})
@@ -674,6 +681,17 @@ impl ParamKind {
             }
             Self::DrawingId => json!({"type":"string","format":"uuid"}),
             Self::OutlineCornerStyle => json!({"type":"string","enum":["chamfer"]}),
+            Self::CircularGuide => board::circular_guide::address_schema(),
+            Self::CircularRoutePrefix => {
+                let Some(route) = command(ADD_TRACKS) else { return json!({"not":{}}) };
+                let mut schema = route.parameter_schema(Some("expected_revision"));
+                if let Some(properties) = schema["properties"].as_object_mut() {
+                    for name in ["board", "expected_revision", "dry_run", "remove_loops"] {
+                        properties.remove(name);
+                    }
+                }
+                schema
+            }
             Self::OutlineCornerSize => json!({"type":"integer","minimum":1,"maximum":crate::schematic::MAX_CENTER_NM}),
             Self::OutlineCorners => json!({
                 "type":"array",
@@ -758,6 +776,7 @@ impl ParamKind {
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
+            Self::StitchGroupId => non_nil_uuid_schema(),
             Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
                 "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"}),
             Self::PairName => nets::pair_name_schema(),
@@ -1057,6 +1076,9 @@ impl ParamKind {
                 .filter(|m| m.validate().is_ok())
                 .map(|_| ())
                 .ok_or("must contain valid component fields and attributes"),
+            Self::SimulationSource => serde_json::from_value::<Option<schematic::source::SourceSettings>>(value.clone())
+                .map(|_| ())
+                .map_err(|_| "must contain valid independent source settings or null"),
             Self::PartFieldEdits => part_instances::fields::validate_edits(value),
             Self::ReferenceText => serde_json::from_value::<Option<board::reference::Text>>(value.clone())
                 .ok()
@@ -1195,6 +1217,8 @@ impl ParamKind {
                 Ok(())
             }
             Self::Closed | Self::Locked if value.is_boolean() => Ok(()),
+            Self::StitchGroupId if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
+            Self::StitchGroupId => Err("must be a non-nil UUID"),
             Self::DragMode => {
                 if matches!(value.as_str(), Some("shove" | "shove_vias" | "walkaround" | "highlight")) {
                     Ok(())
@@ -1552,6 +1576,23 @@ impl ParamKind {
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
             Self::OutlineCornerStyle if value.as_str().and_then(board::drawing::CornerStyle::parse).is_some() => Ok(()),
             Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer)"),
+            Self::CircularRoutePrefix => {
+                if !value.is_object() || ["board", "expected_revision", "dry_run", "remove_loops"].iter().any(|name| value.get(name).is_some()) {
+                    return Err("must be an ordinary route prefix scoped by the outer board and revision");
+                }
+                {
+                    let mut checked = value.clone();
+                    checked["expected_revision"] = json!(1);
+                    let route = command(ADD_TRACKS).ok_or("ordinary routing is unavailable")?;
+                    check_params(route, &checked).map_err(|_| "must contain valid ordinary route parameters")
+                }
+            }
+            Self::CircularGuide => serde_json::from_value::<board::circular_guide::Address>(value.clone())
+                .ok()
+                .filter(board::circular_guide::Address::valid)
+                .ok_or(())
+                .map(|_| ())
+                .map_err(|_| "must address a circular guide as {kind: drawing, drawing: non-nil UUID} or {kind: hole/artwork, footprint: ID, index: revision-local index}"),
             Self::OutlineCornerSize if value.as_i64().is_some_and(|n| (1..=crate::schematic::MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::OutlineCornerSize => Err("must be a positive integer in nanometers within board coordinate bounds"),
             Self::OutlineCorners => value
@@ -1885,6 +1926,12 @@ impl Command {
             schema["if"] = json!({"required":["mode"]});
             schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
         }
+        if self.id == SET_VIA_STITCH_GROUP {
+            schema["oneOf"] = json!([
+                {"required": ["group"], "not": {"required": ["clear"]}},
+                {"required": ["clear"], "properties": {"clear": {"const": true}}, "not": {"required": ["group"]}},
+            ]);
+        }
         if self.id == ADD_TRACKS {
             schema["if"] = json!({"required":["segment_widths_nm"]});
             schema["then"] = board::track::segment_width_arity_schema();
@@ -1952,7 +1999,8 @@ pub const DELETE_SYMBOL: &str = "schematic.delete_symbol";
 pub const SET_SYMBOL_FIELDS: &str = "schematic.set_symbol_fields";
 /// `schematic.set_symbol_fields` parameters that edit the symbol; a request must name at least
 /// one of them, and each omitted one keeps its current state.
-const SYMBOL_FIELD_EDITS: [&str; 8] = ["reference", "value", "designator_locked", "metadata", "field_layout", "rotation", "x_nm", "y_nm"];
+const SYMBOL_FIELD_EDITS: [&str; 9] =
+    ["reference", "value", "designator_locked", "metadata", "field_layout", "rotation", "x_nm", "y_nm", "simulation_source"];
 /// Assign a pinned generic footprint and record its physical pad mapping.
 pub const PLACE_FOOTPRINT: &str = "pcb.place_footprint";
 pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS};
@@ -3112,6 +3160,12 @@ const CATALOG: &[Command] = &[
             },
             Param {
                 required: false,
+                name: "simulation_source",
+                summary: "Set independent simulation source parameters; null restores defaults",
+                kind: ParamKind::SimulationSource,
+            },
+            Param {
+                required: false,
                 name: "field_layout",
                 summary: "Replace this unit's field appearance; omission preserves it",
                 kind: ParamKind::FieldLayouts,
@@ -3782,6 +3836,88 @@ const CATALOG: &[Command] = &[
                 summary: "Validate and return the preview without changing the project or undo history",
                 kind: ParamKind::Flag,
             },
+        ],
+    },
+    Command {
+        id: board::circular_guide::INSPECT_GUIDES,
+        title: "Inspect Circular Routing Guides",
+        summary: "List exact circular holes and footprint graphics with revision-local addressed subpaths. No fitted polygons or authored changes.",
+        params: &[Param { required: true, ..BOARD }],
+    },
+    Command {
+        id: board::circular_guide::ROUTE_GUIDE,
+        title: "Route Along Circular Guide",
+        summary: "Connect two points by tangent lines and a concentric native arc at an explicit copper-edge clearance. Resolves the addressed guide against expected_revision and validates all copper in one Undo step. Physical holes allow outside routing only. Graphic clearance is measured from its nominal centerline. Complete circular board drawings are also supported.",
+        params: &[
+            Param { required: true, ..BOARD },
+            Param { required: true, ..EXPECTED_REVISION },
+            Param {
+                name: "guide",
+                required: true,
+                summary: "Address from pcb.circular_guides on the captured revision",
+                kind: ParamKind::CircularGuide,
+            },
+            Param {
+                name: "prefix",
+                required: false,
+                summary: "Unpublished ordinary route ending at from, validated and placed atomically with the arc",
+                kind: ParamKind::CircularRoutePrefix,
+            },
+            Param { name: "layer", required: true, summary: "Copper layer UUID", kind: ParamKind::DrawingId },
+            Param { name: "from", required: true, summary: "Route pickup; tangent entry is computed", kind: ParamKind::Point },
+            Param { name: "to", required: true, summary: "Route destination; tangent exit is computed", kind: ParamKind::Point },
+            Param {
+                name: "clearance_nm",
+                required: true,
+                summary: "Guide circumference to copper-edge distance in nanometres",
+                kind: ParamKind::RuleLength,
+            },
+            Param { name: "width_nm", required: true, summary: "Copper width in nanometres", kind: ParamKind::TrackWidth },
+            Param {
+                name: "inside",
+                required: false,
+                summary: "Route inside a graphic circle; default outside; invalid for physical holes",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "clockwise",
+                required: false,
+                summary: "Optional fixed sweep in board coordinates; omit to choose the shorter feasible tangent construction",
+                kind: ParamKind::Flag,
+            },
+            Param { name: "dry_run", required: false, summary: "Validate without publishing or history changes", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
+        id: board::radius_route::ROUTE_RADIUS,
+        title: "Route Radius Arc",
+        summary: "Add one true circular track from a start, outgoing tangent and endpoint direction at an explicit centerline radius. Checks copper and board-edge clearance and class width; one Undo step, dry_run publishes nothing. The endpoint is projected onto the radius, with native integer precision reported in the arc.",
+        params: &[
+            Param { required: true, ..BOARD },
+            Param { required: true, ..EXPECTED_REVISION },
+            Param { name: "layer", required: true, summary: "Copper layer UUID", kind: ParamKind::DrawingId },
+            Param { name: "start", required: true, summary: "Exact arc start", kind: ParamKind::Point },
+            Param { name: "tangent", required: true, summary: "Point defining the outgoing tangent from start", kind: ParamKind::Point },
+            Param {
+                name: "toward",
+                required: true,
+                summary: "Endpoint direction from the circle center; projected onto the radius",
+                kind: ParamKind::Point,
+            },
+            Param {
+                name: "radius_nm",
+                required: true,
+                summary: "Copper-centerline radius in nanometres; represented within 1 nm",
+                kind: ParamKind::OutlineCornerSize,
+            },
+            Param { name: "width_nm", required: true, summary: "Copper width in nanometres", kind: ParamKind::TrackWidth },
+            Param {
+                name: "clockwise",
+                required: false,
+                summary: "Clockwise in board coordinates (X right, Y down); default true",
+                kind: ParamKind::Flag,
+            },
+            Param { name: "dry_run", required: false, summary: "Check and report without changing the board or history", kind: ParamKind::Flag },
         ],
     },
     Command {
@@ -4507,7 +4643,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::placement_report::PLACEMENT_REPORT,
         title: "Placement Report",
-        summary: "Report ratsnest length and crossings without editing. Includes total airwire length and count, crossings overall and per net pair, lengths per net and footprint, and the longest airwires with their pads for comparing placements before routing.",
+        summary: "Report ratsnest length and crossings without editing. Includes total airwire length and count, crossings overall and per net pair, lengths per net and footprint, the longest airwires with their pads, and the distance from each capacitor pad on a supply net to the nearest same-net pad of each IC, for comparing placements before routing.",
         params: &[
             BOARD,
             Param {
@@ -4985,6 +5121,38 @@ const CATALOG: &[Command] = &[
             Param { name: "tracks", required: false, summary: "Unique track UUIDs on the addressed board", kind: ParamKind::TrackIds },
             Param { name: "vias", required: false, summary: "Unique via UUIDs on the addressed board", kind: ParamKind::TrackIds },
             Param { name: "locked", required: true, summary: "True fixes the copper; false unlocks it", kind: ParamKind::Locked },
+        ],
+    },
+    Command {
+        id: SET_VIA_STITCH_GROUP,
+        title: "Set Via Stitch Group",
+        summary: "Put vias into a stitch group or clear them from it. Either change is one undo step, and clear takes the vias out of any group. The group is saved with the vias so it can be removed together; copies leave it behind. Locked vias refuse the change.",
+        params: &[
+            Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "vias", required: true, summary: "Unique via UUIDs on the addressed board", kind: ParamKind::TrackIds },
+            Param {
+                name: "group",
+                required: false,
+                summary: "Stitch group UUID chosen by the caller; give this or clear",
+                kind: ParamKind::StitchGroupId,
+            },
+            Param {
+                name: "clear",
+                required: false,
+                summary: "True takes the vias out of any stitch group; give this or group",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: REMOVE_STITCH_GROUP,
+        title: "Remove Stitch Group",
+        summary: "Delete every via of one stitch group. The removal is one undo step and leaves other vias, tracks and footprints unchanged. An unknown group is not found; a locked via in the group refuses the whole removal.",
+        params: &[
+            Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "group", required: true, summary: "Stitch group UUID from board inspection", kind: ParamKind::StitchGroupId },
         ],
     },
     Command {
@@ -6509,6 +6677,7 @@ impl Session {
             | board::replication::MATCH_BLOCK_TARGETS
             | board::class_rules::ROUTE_RULES
             | board::via_nets::INSPECT_VIA_CONTACTS
+            | board::circular_guide::INSPECT_GUIDES
             | board::region::INSPECT_REGION
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
@@ -6530,6 +6699,8 @@ impl Session {
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
             | TUNE_TRACK_LENGTH
+            | board::radius_route::ROUTE_RADIUS
+            | board::circular_guide::ROUTE_GUIDE
             | MERGE_TRACKS
             | SET_TRACK_WIDTH
             | SET_VIA_NET
@@ -6539,6 +6710,8 @@ impl Session {
             | FANOUT_PADS
             | SET_COPPER_LOCKED
             | SET_TEST_POINT
+            | SET_VIA_STITCH_GROUP
+            | REMOVE_STITCH_GROUP
             | SET_VIA_PROTECTION
             | DRAW_WIRE
             | DELETE_WIRE
@@ -6940,6 +7113,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.inspect_net_appearance(params);
         }
+        if id == board::circular_guide::INSPECT_GUIDES {
+            self.validate_project_command(id, params)?;
+            return self.circular_guides(params);
+        }
         if id == board::class_rules::ROUTE_RULES {
             self.validate_project_command(id, params)?;
             return self.route_rule_query(params);
@@ -7055,6 +7232,12 @@ impl Session {
         }
         if id == REPLACE_TRACK_PATH {
             return self.replace_track_path(params);
+        }
+        if matches!(id, board::radius_route::ROUTE_RADIUS | board::circular_guide::ROUTE_GUIDE) {
+            return self.route_radius(
+                if id == board::circular_guide::ROUTE_GUIDE { board::circular_guide::ROUTE_GUIDE } else { board::radius_route::ROUTE_RADIUS },
+                params,
+            );
         }
         if id == TUNE_TRACK_LENGTH {
             self.validate_project_command(id, params)?;
@@ -7514,6 +7697,7 @@ impl Session {
                     | PREVIEW_REFERENCE_RENAME
                     | board::reference_check::CHECK
                     | board::via_nets::INSPECT_VIA_CONTACTS
+                    | board::circular_guide::INSPECT_GUIDES
                     | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                     | board::replication::MATCH_BLOCK_TARGETS
             );
@@ -7542,7 +7726,19 @@ impl Session {
                     | board::route_length::MEASURE_ROUTES
                     | board::route::PLAN_ROUTE
                     | board::class_rules::ROUTE_RULES
+                    | board::circular_guide::INSPECT_GUIDES
+                    | board::circular_guide::ROUTE_GUIDE
+                    | board::radius_route::ROUTE_RADIUS
                     | ADD_TRACKS
+                    | ADD_VIA
+                    | ADD_VIA_ARRAY
+                    | MOVE_TRACKS
+                    | RESHAPE_TRACKS
+                    | REPLACE_TRACK_PATH
+                    | SET_TRACK_WIDTH
+                    | SET_VIA_SIZE
+                    | SET_VIA_NET
+                    | DELETE_TRACKS
                     | board::matching_groups::report::REPORT
                     | board::route_length::MEASURE_SIGNAL_PATH
             )
@@ -7616,6 +7812,7 @@ impl Session {
                 | board::replication::MATCH_BLOCK_TARGETS
                 | board::class_rules::ROUTE_RULES
                 | board::via_nets::INSPECT_VIA_CONTACTS
+                | board::circular_guide::INSPECT_GUIDES
                 | board::region::INSPECT_REGION
                 | board::power::TRACK_CAPACITY
                 | board::power::VOLTAGE_DROP
@@ -7637,6 +7834,8 @@ impl Session {
                 | RESHAPE_TRACKS
                 | REPLACE_TRACK_PATH
                 | TUNE_TRACK_LENGTH
+                | board::radius_route::ROUTE_RADIUS
+                | board::circular_guide::ROUTE_GUIDE
                 | MERGE_TRACKS
                 | SET_TRACK_WIDTH
                 | SET_VIA_NET
@@ -7646,6 +7845,8 @@ impl Session {
                 | FANOUT_PADS
                 | SET_COPPER_LOCKED
                 | SET_TEST_POINT
+                | SET_VIA_STITCH_GROUP
+                | REMOVE_STITCH_GROUP
                 | SET_VIA_PROTECTION
         ) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -8128,6 +8329,9 @@ impl Session {
             board::fill::INSPECT_FILL => {
                 self.inspect_zone_fill(params)?;
             }
+            board::circular_guide::INSPECT_GUIDES => {
+                self.circular_guides(params)?;
+            }
             board::class_rules::ROUTE_RULES => {
                 self.route_rule_query(params)?;
             }
@@ -8193,8 +8397,16 @@ impl Session {
             MERGE_TRACKS => {
                 self.merge_tracks(params)?;
             }
+            SET_VIA_STITCH_GROUP => self.set_via_stitch_group(params)?,
+            REMOVE_STITCH_GROUP => self.remove_stitch_group(params)?,
             REPLACE_TRACK_PATH => {
                 self.replace_track_path(params)?;
+            }
+            board::radius_route::ROUTE_RADIUS | board::circular_guide::ROUTE_GUIDE => {
+                self.route_radius(
+                    if id == board::circular_guide::ROUTE_GUIDE { board::circular_guide::ROUTE_GUIDE } else { board::radius_route::ROUTE_RADIUS },
+                    params,
+                )?;
             }
             TUNE_TRACK_LENGTH => {
                 self.validate_project_command(id, params)?;
@@ -8290,6 +8502,7 @@ impl Session {
                 designator_locked: false,
                 value: params["value"].as_str().unwrap_or(definition.default_value()).to_owned(),
                 metadata: defaults.metadata,
+                simulation_source: None,
                 part: None,
                 no_connects: BTreeMap::new(),
             }
@@ -8466,7 +8679,7 @@ impl Session {
     /// Validation/contact failures reject the entire edit; unchanged edits are no-ops.
     fn set_symbol_fields(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
-        if !SYMBOL_FIELD_EDITS.iter().any(|name| params.get(*name).is_some_and(|value| !value.is_null())) {
+        if !SYMBOL_FIELD_EDITS.iter().any(|name| params.get(*name).is_some_and(|value| !value.is_null() || *name == "simulation_source")) {
             return Err(CommandError::InvalidParams(format!(
                 "`{SET_SYMBOL_FIELDS}` needs at least one of {}",
                 SYMBOL_FIELD_EDITS.map(|name| format!("`{name}`")).join(", ")
@@ -8515,6 +8728,15 @@ impl Session {
         {
             return Err(CommandError::InvalidParams("Remove the component's board footprint before excluding it from the board.".into()));
         }
+        let simulation_source = if let Some(value) = params.get("simulation_source") {
+            if !component.definition.simulation.as_ref().is_some_and(|binding| binding.model.is_source()) {
+                return Err(CommandError::InvalidParams("The symbol does not declare an independent simulation source.".into()));
+            }
+            serde_json::from_value::<Option<schematic::source::SourceSettings>>(value.clone())
+                .map_err(|error| CommandError::InvalidParams(error.to_string()))?
+        } else {
+            component.simulation_source
+        };
         let field_layout = params
             .get("field_layout")
             .map(|v| serde_json::from_value::<schematic::fields::Layouts>(v.clone()))
@@ -8527,6 +8749,7 @@ impl Session {
             && component.designator_locked == designator_locked
             && component.part == part_selection
             && component.metadata == metadata
+            && component.simulation_source == simulation_source
             && project.symbols[index].field_layout == field_layout
             && project.symbols[index].rotation == rotation
             && position == original_position
@@ -8539,6 +8762,7 @@ impl Session {
         component.designator_locked = designator_locked;
         component.part = part_selection;
         component.metadata = metadata;
+        component.simulation_source = simulation_source;
         let mut next = if position != original_position {
             project.transformed_symbol(
                 &project.symbols[index].id(),

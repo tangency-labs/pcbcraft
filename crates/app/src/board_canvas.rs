@@ -17,6 +17,7 @@ use pcbcraft_engine::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
 pub(super) const ARC_CANVAS_NOTICE: &str = "Circular tracks are fixed while routing. Canvas selection and other edits are unavailable.";
 
 /// A local transform draft retains its originating input authority until completion or cancellation.
@@ -173,6 +174,8 @@ impl FootprintCache {
 #[derive(Default)]
 pub(super) struct Overlays<'a> {
     pub(super) drc: &'a [(Point, bool)],
+    /// Exact lands of another view's pin/pad inspection, lit like this view's inspected lands.
+    pub(super) counterparts: &'a [pcbcraft_engine::board::correspondence::Source],
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) reference: Option<crate::board_reference_check::Location>,
 }
@@ -232,8 +235,9 @@ fn paint_reference_location(
 /// layer changes display priority for spanning lands without rebinding any geometry.
 /// Selection filters suppress picking and transform shortcuts, without hiding rendered geometry.
 /// Net highlighting shares derived connectivity keyed to the view's board/revision authority.
-/// Circular copper admits the Track tool through its validated route job, while other
-/// canvas gestures keep their ordinary circular-copper refusal.
+/// Circular copper supports ordinary selection, context actions and straight-track/via edits
+/// through validated commands; Track placement publishes only through the checked copper job.
+/// Unsupported transforms retain command-specific guards.
 /// Pad presses cannot start footprint/track drags; captured reference moves retain their
 /// ordinary source, enabled-input and focus checks while crossing pad copper.
 /// Eligible pad presses take priority over owner/track picks, and idle Shift+Space cycles
@@ -263,27 +267,20 @@ pub(super) fn show(
     keymap: &crate::keymap::Keymap,
     outline_preview: Option<&crate::board_outline_corners::CanvasPreview<'_>>,
 ) -> Interaction {
-    let circular = !project.arc_tracks().is_empty();
-    if let Err(error) = project.require_linear_copper() {
-        // A Delete pressed while the ruler owns input must not act once linear copper returns.
+    if let Err(error) = project.require_no_teardrops() {
         state.zones.delete_requested = false;
         state.drawing.delete_requested = false;
-        if !project.teardrops().is_empty() {
-            state.tracks.take_key_requests();
-            ui.label(error);
-            ui.label("Remove the saved teardrop intents with pcb.edit_teardrops to resume board editing.");
-            return Interaction::default();
-        }
-        ui.label(ARC_CANVAS_NOTICE);
+        state.tracks.take_key_requests();
+        ui.label(error);
+        ui.label("Remove the saved teardrop intents with pcb.edit_teardrops to resume board editing.");
+        return Interaction::default();
     }
     let idle = !crate::board_clipboard::busy(state);
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, Sense::CLICK | Sense::DRAG);
     let popup_open = egui::Popup::is_any_open(ui.ctx());
-    let enabled = owner_enabled && !circular && !popup_open;
-    let route_menu_open = state.tracks.tool && response.context_menu_opened();
-    let arc_route_enabled =
-        circular && state.tracks.tool && owner_enabled && !state.clipboard.active() && state.placement.is_none() && (!popup_open || route_menu_open);
+    let enabled = owner_enabled && !popup_open;
+    let route_menu_open = (state.tracks.tool || state.tracks.radius.active) && response.context_menu_opened();
     let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if routed.is_some() || secondary_pressed_here(&response) {
         state.context_menu_allowed = idle;
@@ -490,6 +487,13 @@ pub(super) fn show(
         state.tracks.move_requested = true;
     }
     // An actual pad can claim its click. The footprint envelope never masks exposed copper.
+    let route_eligible = state.draft.is_none()
+        && state.box_drag.is_none()
+        && !footprint_drag
+        && state.zones.tool.is_none()
+        && state.zones.source().is_none()
+        && state.drawing.tool.is_none()
+        && state.drawing.source().is_none();
     let route = crate::board_tracks::interact(
         ui,
         &response,
@@ -499,14 +503,8 @@ pub(super) fn show(
         state.active_layer.as_deref(),
         &state.hidden_layers,
         source,
-        (enabled || !circular && owner_enabled && route_menu_open || arc_route_enabled)
-            && state.draft.is_none()
-            && state.box_drag.is_none()
-            && !footprint_drag
-            && state.zones.tool.is_none()
-            && state.zones.source().is_none()
-            && state.drawing.tool.is_none()
-            && state.drawing.source().is_none(),
+        (enabled || owner_enabled && route_menu_open) && route_eligible,
+        owner_enabled && popup_open && route_eligible,
         if primary_drag { press_on_pad } else { over_pad.is_some() },
         copper_kinds,
     );
@@ -650,25 +648,29 @@ pub(super) fn show(
                 state.movement.request_drag(source, camera.snap(press, rect), items);
                 ui.ctx().request_repaint();
             } else if let Some(footprint) = picked {
-                state.drawing.select(None);
-                out.selection = Some(BTreeSet::from([footprint.id.clone()]));
-                let anchor = drag_origin.map_or(footprint.position, |p| camera.unsnapped(p, rect));
-                let draft = Draft {
-                    source,
-                    footprint: footprint.id.clone(),
-                    position: footprint.position,
-                    origin: footprint.position,
-                    anchor,
-                    rotation: footprint.rotation,
-                    bottom: footprint.bottom,
-                    drag: footprint_drag,
-                };
-                if moving || footprint_drag {
-                    state.draft = Some(draft);
-                } else if rotating {
-                    out.edit = Some(Draft { rotation: (draft.rotation + rotation) % 360, ..draft });
-                } else if flipping {
-                    out.edit = Some(Draft { bottom: !draft.bottom, ..draft });
+                if !project.arc_tracks().is_empty() {
+                    out.error = Some((source, "Footprint transforms on boards with circular tracks are not supported.".into()));
+                } else {
+                    state.drawing.select(None);
+                    out.selection = Some(BTreeSet::from([footprint.id.clone()]));
+                    let anchor = drag_origin.map_or(footprint.position, |p| camera.unsnapped(p, rect));
+                    let draft = Draft {
+                        source,
+                        footprint: footprint.id.clone(),
+                        position: footprint.position,
+                        origin: footprint.position,
+                        anchor,
+                        rotation: footprint.rotation,
+                        bottom: footprint.bottom,
+                        drag: footprint_drag,
+                    };
+                    if moving || footprint_drag {
+                        state.draft = Some(draft);
+                    } else if rotating {
+                        out.edit = Some(Draft { rotation: (draft.rotation + rotation) % 360, ..draft });
+                    } else if flipping {
+                        out.edit = Some(Draft { bottom: !draft.bottom, ..draft });
+                    }
                 }
             }
         }
@@ -825,7 +827,7 @@ pub(super) fn show(
         (Some(ratsnest), Some(connectivity)) if filter_airwires => Some(state.airwire_nets.get(ratsnest, connectivity)),
         _ => None,
     };
-    let inspected_pads = crate::inspection_selection::pad_numbers(project.target, inspection);
+    let inspected_pads = crate::inspection_selection::pad_numbers(project.target, inspection.iter().chain(overlays.counterparts));
     let mut collision_pads = Vec::new();
     let inks = PadInk {
         copper: color,
@@ -1037,7 +1039,7 @@ pub(super) fn show(
         board::empty(&p, rect);
     }
     out.placement = place_group(ui, &response, project, camera, state, source, appearance, placement_enabled, visible, color, rotation);
-    if let Some(source) = source.filter(|_| !circular && idle && state.context_menu_allowed && !crate::board_clipboard::busy(state)) {
+    if let Some(source) = source.filter(|_| idle && state.context_menu_allowed && !crate::board_clipboard::busy(state)) {
         if let Some(pointer) = routed.or_else(|| response.secondary_clicked().then(|| response.interact_pointer_pos()).flatten()) {
             state.vertex_menu = {
                 [(&state.zones, filters.zones), (&state.drawing, filters.graphics)]
@@ -1138,7 +1140,7 @@ pub(super) fn show(
     if state.draft.is_some() || state.placement.is_some() || state.reference_drag.is_some() {
         response.on_hover_cursor(egui::CursorIcon::Grabbing);
     }
-    if circular { Interaction { track_edit: out.track_edit, error: out.error, ..Interaction::default() } } else { out }
+    out
 }
 
 /// At overview scales, draw ordinary references as atlas text at their ink's

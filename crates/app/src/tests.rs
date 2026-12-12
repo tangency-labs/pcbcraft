@@ -69,6 +69,7 @@ mod net_labels;
 mod no_connect;
 mod optional_board;
 mod panel_docking;
+mod pin_pad_counterparts;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
 mod redo_shortcut;
@@ -693,11 +694,9 @@ fn the_help_menu_holds_about_shortcuts_issues_and_ai_connection() {
     harness.get_by_label("Enable local connection");
 }
 
-/// The workspace tile opens a picker that lists Schematic as current and the planned
-/// simulation workspace as a disabled row. Clicking it does nothing; Escape, a click outside and
-/// choosing Schematic each close the picker. Keys pressed in the picker don't reach the canvas.
+/// The workspace picker closes on Escape or selection and enables Simulation only on desktop.
 #[test]
-fn the_workspace_tile_opens_a_picker_with_planned_workspaces() {
+fn the_workspace_tile_opens_a_picker_with_desktop_simulation() {
     let mut harness = harness();
     harness.set_size(egui::vec2(1000.0, 900.0));
     harness.run();
@@ -705,12 +704,14 @@ fn the_workspace_tile_opens_a_picker_with_planned_workspaces() {
     click(&mut harness, "Choose workspace");
     assert!(picker_open(&harness));
     harness.get_by_label("Symbol and footprint definitions keep their own histories while schematic and PCB views share the project.");
-    assert!(harness.get_by_label("Simulate").accesskit_node().is_disabled());
+    assert_eq!(harness.get_by_label("Simulation").accesskit_node().is_disabled(), crate::IN_BROWSER);
     assert!(!harness.get_by_label("Schematic").accesskit_node().is_disabled());
 
-    harness.get_by_label("Simulate").click();
-    harness.run();
-    assert!(picker_open(&harness), "a planned row doesn't close the picker");
+    if crate::IN_BROWSER {
+        harness.get_by_label("Simulation").click();
+        harness.run();
+        assert!(picker_open(&harness), "a disabled row keeps the picker open");
+    }
     harness.key_press(Key::Escape);
     harness.run();
     assert!(!picker_open(&harness));

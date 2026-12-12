@@ -18,6 +18,8 @@ The machine-readable schemas describe canonical standalone library files:
 | `pcbcraft-symbol/7` | [Version 7](../schemas/symbol-v7.schema.json) | Distinct terminals can share an electrical contact within a unit |
 | `pcbcraft-symbol/8` | [Version 8](../schemas/symbol-v8.schema.json) | Pin positions, pin lead ends and drawings up to 500 mm from the origin |
 | `pcbcraft-symbol/9` | [Version 9](../schemas/symbol-v9.schema.json) | An optional `source` provenance record, as footprints and parts carry |
+| `pcbcraft-symbol/10` | [Version 10](../schemas/symbol-v10.schema.json) | An optional `simulation` model and ordered terminal mapping |
+| `pcbcraft-symbol/11` | [Version 11](../schemas/symbol-v11.schema.json) | Diode and bipolar transistor models with SPICE parameters |
 
 [The dispatcher](../schemas/symbol.schema.json) accepts these versions. All schemas
 use JSON Schema Draft 2020-12 and registered URNs; validation needs no network
@@ -139,9 +141,8 @@ Alternates and their order belong to the shared terminal, not its individual uni
 Formats 1–4 refuse the field. Adding an alternate adopts the
 `pcbcraft-library-item/5` draft envelope, which that editor item retains after
 the last alternate is removed. Editing a version-6 definition uses
-`pcbcraft-library-item/6`. Editing version 7 uses `pcbcraft-library-item/7`, and
-editing version 8 uses `pcbcraft-library-item/8`, and editing version 9 uses
-`pcbcraft-library-item/12`. All four retain alternate functions.
+`pcbcraft-library-item/6`. Editing versions 7, 8, 9, and 10 uses draft formats
+7, 8, 12, and 14 respectively. Each retains alternate functions.
 
 A placed part can select one alternate per terminal. Selection does not renumber,
 swap or move terminals or change connectivity. See [placed-part storage](../formats/native-project-storage.md#alternate-pin-function-records).
@@ -263,3 +264,38 @@ accepted board footprints and copper are unchanged until reviewed through
 [Update PCB](../pcb/single-board-update.md#preview-and-apply). The operation adds no
 saved format and Undo restores the previous grouping in one step. See the
 [MCP parameters and report](../automation/part-commands.md#native-part-definitions-and-quantities).
+
+
+## Simulation bindings
+
+A symbol can declare a primitive model in its native file. For
+example, a symbol with logical terminals `HI` and `LO` can use:
+
+```json
+{"simulation": {"model": "voltage_source", "terminals": ["HI", "LO"]}}
+```
+
+The first terminal is the positive voltage or the input for positive model
+current. The second is the return. Both terminal IDs must exist on the symbol
+and be distinct. The two-terminal models are `voltage_source`, `current_source`,
+`resistor`, and `capacitor`. Source values are edited on placed components.
+Resistors and capacitors use the schematic component's Value.
+
+Version 11 adds `diode` with anode and cathode in that order, and `npn` and
+`pnp` with collector, base and emitter in that order. This example maps a
+three-pin package and gives the model its ideal forward current gain and
+transport saturation current:
+
+```json
+{"simulation": {"model": "npn", "terminals": ["3", "1", "2"], "parameters": {"BF": "100", "IS": "10f"}}}
+```
+
+A semiconductor binding can use the normal symbol and package of a physical
+part. Its `parameters` map accepts finite SPICE scalars as strings. PCBcraft
+pins the model along with the symbol and keeps it in Symbol Editor drafts
+(`pcbcraft-library-item/14` for version 10 and `/15` for version 11). **Library → Simulation model** in the
+Symbol Editor edits the parameter set of an existing semiconductor binding in
+one Undo step. For a BJT, the current probe on the
+symbol body reads collector current. Click a pin to measure its current or use
+an expression such as `I(Q1.1)` with the symbol's logical terminal ID. Positive
+pin current enters the device.

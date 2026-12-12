@@ -12,6 +12,7 @@ pub mod assembly;
 pub mod assembly_profile;
 pub mod assignment;
 pub(crate) mod back_annotation;
+pub mod circular_guide;
 pub mod class_rules;
 pub mod clearance;
 pub mod clipboard;
@@ -37,6 +38,7 @@ pub(crate) mod local_nets;
 #[cfg(test)]
 mod lock_storage_tests;
 pub(crate) mod net_successors;
+pub mod radius_route;
 pub mod user_artwork;
 
 #[cfg(test)]
@@ -78,6 +80,7 @@ pub mod setup;
 mod side_tests;
 pub mod silkscreen;
 pub mod slot;
+pub mod stitch;
 pub mod teardrop;
 pub mod test_points;
 pub mod track;

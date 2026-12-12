@@ -20,7 +20,8 @@ const BODY: &[u8] = b"ISO-10303-21;\n/* body */\nEND-ISO-10303-21;\n";
 const TALL: &[u8] = b"ISO-10303-21;\n/* tall */\nEND-ISO-10303-21;\n";
 const WIDE: &[u8] = b"ISO-10303-21;\n/* wide */\nEND-ISO-10303-21;\n";
 const MODEL_FORMAT: &str = "pcbcraft-project/70";
-const STORAGE_FORMAT: &str = "pcbcraft-project/71";
+const SIMULATION_FORMAT: &str = "pcbcraft-project/71";
+const STORAGE_FORMAT: &str = "pcbcraft-project/72";
 const BODY_RECORD: &str = "library/models/parts-demo/resistor-body.r1.json";
 const TALL_RECORD: &str = "library/models/parts-demo/resistor-tall.r1.json";
 
@@ -124,7 +125,7 @@ fn zip(entries: &Documents) -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
-/// Embed saves the record and the bytes once, under project/71 and container/4; the project
+/// Embed saves the record and the bytes once, under project/72 and container/4; the project
 /// reopens offline from a folder or an archive, and an unchanged save changes no byte.
 #[test]
 fn embedded_models_save_their_bytes_and_reopen_offline() {
@@ -337,20 +338,23 @@ fn a_choice_outliving_its_part_can_be_removed() {
     assert!(session.inspect()["project"].get("model_storage").is_none());
 }
 
-/// The setting and model assets need project/71; an older header refuses them, and a stored
+/// The setting and model assets need project/72; an older header, project/71 included, refuses
+/// them, and a stored
 /// choice equal to the default is not canonical.
 #[test]
-fn model_storage_is_gated_to_project_71() {
+fn model_storage_is_gated_to_project_72() {
     let mut session = fixture(&[("resistor-body", BODY, "allowed")], library(&[BODY]));
     let linked = encode_documents(session.snapshot().unwrap()).unwrap();
     try_set(&mut session, json!({"default":"embed"})).unwrap();
     let native = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry = String::from_utf8(native[ENTRY_POINT].clone()).unwrap();
 
-    let mut older = native.clone();
-    older.insert(ENTRY_POINT.into(), entry.replacen(STORAGE_FORMAT, MODEL_FORMAT, 1).into_bytes());
-    let error = decode_documents(&older).unwrap_err();
-    assert!(error.contains("model_storage") && error.contains(MODEL_FORMAT), "{error}");
+    for format in [MODEL_FORMAT, SIMULATION_FORMAT] {
+        let mut older = native.clone();
+        older.insert(ENTRY_POINT.into(), entry.replacen(STORAGE_FORMAT, format, 1).into_bytes());
+        let error = decode_documents(&older).unwrap_err();
+        assert!(error.contains("model_storage") && error.contains(format), "{error}");
+    }
 
     let mut stray = linked.clone();
     stray.insert(asset(BODY), BODY.to_vec());

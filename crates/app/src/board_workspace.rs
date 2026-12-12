@@ -99,6 +99,10 @@ impl PcbApp {
                 view.library = None;
                 view.manufacturing = None;
                 view.render = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(flow) = &mut view.simulation {
+                    flow.deactivate();
+                }
                 view.release_input();
             }
             if let Some(project) = self.session.project() {
@@ -403,8 +407,28 @@ impl PcbApp {
                 menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
             },
         ];
-        let menu =
-            [planned(ToolIcon::Pair, "Pair", "Route differential pairs (planned)"), planned(ToolIcon::Tune, "Tune", "Tune track length (planned)")];
+        let menu = [
+            RibbonTool {
+                icon: ToolIcon::Track,
+                label: "Follow circle",
+                description: "Route around a circular hole or graphic with tangent connections",
+                shortcut: "",
+                enabled: enabled && self.can_route_circular() && !editing,
+                active: self.views.active.board.tracks.radius.active && self.views.active.board.tracks.radius.guided,
+                menu_check: None,
+            },
+            RibbonTool {
+                icon: ToolIcon::Track,
+                label: "Radius track",
+                description: "Route a circular track at a specified centerline radius",
+                shortcut: "",
+                enabled: enabled && self.can_route_circular() && !editing,
+                active: self.views.active.board.tracks.radius.active && !self.views.active.board.tracks.radius.guided,
+                menu_check: None,
+            },
+            planned(ToolIcon::Pair, "Pair", "Route differential pairs (planned)"),
+            planned(ToolIcon::Tune, "Tune", "Tune track length (planned)"),
+        ];
         match workspace::ribbon_group_with_menu(ui, "Route", &tools, &menu) {
             Some(0) => self.start_route(),
             Some(1) => self.start_via(),
@@ -415,6 +439,8 @@ impl PcbApp {
                     view.panels[crate::workspace_panels::ROUTER].cancel_drag();
                 }
             }
+            Some(3) => self.start_circle_route(),
+            Some(4) => self.start_radius_route(),
             _ => {}
         }
     }
@@ -427,6 +453,7 @@ impl PcbApp {
         use pcbcraft_engine::board::route::Mode;
 
         let enabled = matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
+        let unit = self.preferences.units;
         let view = &mut self.views.active;
         if !view.board.router_settings_open {
             return egui::Rect::NOTHING;
@@ -444,6 +471,19 @@ impl PcbApp {
         let mut drag_mode = state.tracks.drag_policy;
         let mut close = false;
         let (rect, toggle) = panel.show(ui, id, "Router Settings", area, dock, state.router_settings_collapsed, width, |ui| {
+            ui.add_enabled_ui(enabled && !state.tracks.committing(), |ui| {
+                let toggle = settings::checkbox(ui, "Follow circles with Alt", "Follow circles with Alt", &mut state.tracks.auto_follow_circle);
+                pcbcraft_chrome::automation::publish(ui, &toggle, "router:auto_follow_circle");
+            });
+            if state.tracks.radius.active {
+                ui.add_enabled_ui(enabled && !state.tracks.committing(), |ui| state.tracks.radius.controls(ui, unit));
+                if controls::named_button(ui, true, "Close", if state.tracks.radius.guided { "router:guide:close" } else { "router:radius:close" })
+                    .clicked()
+                {
+                    close = true;
+                }
+                return;
+            }
             ui.add_enabled_ui(available, |ui| {
                 let mut policy = if mode == Mode::ShoveVias { Mode::Shove } else { mode };
                 let routing_label = "Routing new tracks";
@@ -913,13 +953,73 @@ impl PcbApp {
     /// Arm the route tool (KiCad: X) in the focused board view when its active layer is visible
     /// copper and no footprint transform is in progress. Drawing tools are dropped first.
     pub(super) fn start_route(&mut self) {
+        if self.views.active.board.tracks.committing() {
+            return;
+        }
         if self.views.active.workspace != Workspace::Board || self.views.active.board.editing_footprint() || !self.can_route() {
             return;
         }
         self.views.active.board.drawing.cancel();
         self.views.active.board.zones.cancel();
         self.views.active.board.measure.cancel();
+        if let (Some(source), Some(target), Some(layer)) =
+            (self.views.active.input(&self.session), self.views.active.board.target, self.views.active.board.active_layer.clone())
+            && let Some(view) = self.session.project().and_then(|p| p.board_view(target))
+        {
+            match self.views.active.board.tracks.resume_route(view, source, &layer) {
+                Ok(true) => return,
+                Err(error) => {
+                    self.message = Some(error);
+                    return;
+                }
+                Ok(false) => {}
+            }
+        }
         self.views.active.board.tracks.start();
+    }
+
+    /// Circular placement additionally requires geometry without active teardrops.
+    fn can_route_circular(&self) -> bool {
+        self.can_route()
+            && self.views.active.board.target.and_then(|t| self.session.project()?.board_view(t)).is_some_and(|b| b.require_no_teardrops().is_ok())
+    }
+
+    /// Arm circular-guide routing with the same owner checks and cancellation as Track.
+    pub(super) fn start_circle_route(&mut self) {
+        if self.views.active.board.tracks.committing() {
+            return;
+        }
+        if self.views.active.workspace != Workspace::Board || self.views.active.board.editing_footprint() || !self.can_route_circular() {
+            return;
+        }
+        self.views.active.board.drawing.cancel();
+        self.views.active.board.zones.cancel();
+        self.views.active.board.measure.cancel();
+        self.views.active.board.tracks.follow_circle();
+        if !self.views.active.board.tracks.radius.approaching() {
+            self.views.active.board.router_settings_open = true;
+            self.views.active.board.router_settings_collapsed = false;
+        }
+    }
+
+    /// Start the optional explicit-radius arc construction tool.
+    pub(super) fn start_radius_route(&mut self) {
+        if self.views.active.board.tracks.committing() {
+            return;
+        }
+        if self.views.active.workspace != Workspace::Board || self.views.active.board.editing_footprint() || !self.can_route_circular() {
+            return;
+        }
+        let board = &mut self.views.active.board;
+        board.drawing.cancel();
+        board.zones.cancel();
+        board.measure.cancel();
+        board.tracks.cancel();
+        board.tracks.tool = false;
+        board.tracks.radius.active = true;
+        board.tracks.radius.guided = false;
+        board.router_settings_open = true;
+        board.router_settings_collapsed = false;
     }
 
     /// Return the live outline-corner canvas preview for `id` only while `id` is the dialog's
@@ -968,6 +1068,7 @@ impl PcbApp {
             return;
         }
         let highlighted = self.views.board_paint_highlight(id, &self.session);
+        let counterparts = self.views.inspection_counterparts(id, &self.session);
         let highlighted_net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.board_membership);
         let navigation = self.group_pan_navigation();
         let label = if self.views.is_split() { format!("PCB canvas {}", id.0 + 1) } else { "PCB canvas".to_owned() };
@@ -997,6 +1098,7 @@ impl PcbApp {
         let markers = view.board.drc.markers(view.board.target);
         let overlays = crate::board_canvas::Overlays {
             drc: &markers,
+            counterparts: &counterparts,
             #[cfg(not(target_arch = "wasm32"))]
             reference: view
                 .board
