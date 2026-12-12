@@ -362,7 +362,7 @@ fn an_assembly_drawing_refusal_shows_the_engine_reason_in_the_status_bar() {
     assert!(shown.top() > 900. - 48., "reason drawn at {shown:?}, not in the bottom status bar");
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PreferencesStorage(std::collections::BTreeMap<String, String>);
 
 impl eframe::Storage for PreferencesStorage {
@@ -380,8 +380,9 @@ impl eframe::Storage for PreferencesStorage {
 
 /// Start a fresh board workspace through the real `PcbApp::new` constructor backed by `storage`.
 fn board_with_storage<'a>(storage: &PreferencesStorage) -> Harness<'a, PcbApp> {
-    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400.0, 900.0)).build_eframe(|cc| {
-        cc.storage = Some(storage);
+    let initial = storage.clone();
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |cc| {
+        cc.storage = Some(&initial);
         let mut app = PcbApp::new(cc);
         app.home = false;
         app.properties_open = false;
