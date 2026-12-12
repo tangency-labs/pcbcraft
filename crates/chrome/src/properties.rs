@@ -75,6 +75,15 @@ pub fn field<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     .inner
 }
 
+/// Align one focusable control with its visible label and expose the same name to assistive tools.
+pub fn labelled_field(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
+    ui.horizontal(|ui| {
+        let label = label_cell(ui, label);
+        ui.with_layout(Layout::left_to_right(Align::Center), add).inner.labelled_by(label.id)
+    })
+    .inner
+}
+
 /// Shared single-line input padding and height keep table cells and labelled forms aligned.
 pub fn input(value: &mut String) -> egui::TextEdit<'_> {
     let t = Tokens::get();
@@ -750,7 +759,12 @@ pub fn geometry_preview_sized(ui: &mut Ui, label: &str, footprint: bool, height:
     let t = Tokens::get();
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height.max(40.)), egui::Sense::click_and_drag());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Pane, ui.is_enabled(), label));
-    ui.painter_at(rect).rect_filled(rect, t.radius_md, if footprint { crate::canvas_scheme::active().background } else { t.canvas });
+    // A symbol sits on the schematic's opaque sheet; a footprint on the board canvas.
+    if footprint {
+        ui.painter_at(rect).rect_filled(rect, t.radius_md, crate::canvas_scheme::active().background);
+    } else {
+        ui.painter().extend(crate::paper::card(rect, t.radius_md.into(), t.canvas));
+    }
     (rect.shrink(t.space_12), response)
 }
 

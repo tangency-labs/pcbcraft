@@ -198,6 +198,9 @@ impl PcbApp {
     }
     /// Native titles and pane headers resolve the actual document instead of its parked project target.
     pub(crate) fn view_title(&self, view: ViewId) -> String {
+        if self.views.view(view).is_some_and(crate::editor_view::EditorView::is_simulation) {
+            return "Simulation".into();
+        }
         if self.views.view(view).is_some_and(|view| view.render.is_some()) {
             return "3D render".into();
         }
