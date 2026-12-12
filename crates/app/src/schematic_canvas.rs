@@ -776,7 +776,7 @@ pub(crate) fn show(
         && ui.input(|i| i.pointer.press_origin()).is_some_and(|origin| {
             let over = selection::at(ui, project, camera, rect, origin, filters, &appearances);
             (!over.is_empty() && over.single_graphic().is_none())
-                || (filters.symbols && fields::at(ui, project, camera, rect, origin).is_some())
+                || (filters.symbols && fields::at(ui, project, camera, rect, origin, sources).is_some())
                 || (filters.pins && crate::no_connect::pin_at(project, camera, rect, origin, selected).is_some())
         });
     if let Some(click) = crate::sheet_graphics::input(
