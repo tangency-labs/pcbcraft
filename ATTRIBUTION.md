@@ -2251,8 +2251,11 @@ drawing authoring reuses the model merged in #1097.
 
 `craft-plugin` and `craft-plugin-wasm` are consumed from
 [SolidCraft v0.62.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.62.0),
-commit `dd93d97dabb9425838c3523bcd2a2a827ea37c09` (the revision of the other
-SolidCraft crates above), copyright (c) 2026 SolidCraft contributors, under
-`MIT OR Apache-2.0`, used unmodified. They are wired behind the opt-in `plugins`
-Cargo feature on `pcbcraft-engine` (`craft-plugin-wasm` on x86-64 and AArch64
-only), with no vendoring.
+release-branch commit `dd93d97dabb9425838c3523bcd2a2a827ea37c09` (tag `v0.62.0`,
+the revision `main` already uses for every other SolidCraft crate above; merges
+SolidCraft `main` commit `b46c34ecec520f849c120f0b5d47cd61f6e505a7` with an
+identical tree `7eafa4c255912d1cc992c3370628103d60691ffa`, descending from
+`de3c68956eeb` and `c8d28cfcfd7d`), copyright (c) 2026 SolidCraft contributors,
+under `MIT OR Apache-2.0`, used unmodified. They are wired behind the opt-in
+`plugins` Cargo feature on `pcbcraft-engine` (`craft-plugin-wasm` on x86-64 and
+AArch64 only), with no vendoring.
