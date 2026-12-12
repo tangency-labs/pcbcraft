@@ -870,6 +870,7 @@ impl PcbApp {
             &painter,
             canvas,
             tokens.canvas,
+            None,
             pcbcraft_chrome::canvas_scheme::classic().background.lerp_to_gamma(tokens.canvas, 0.6),
         );
         // The bar sits clear of the cards, the compass and what the window floats over the pane;
