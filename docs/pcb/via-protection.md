@@ -68,25 +68,26 @@ protection, the package also contains `<stem>-Via-Protection.csv`:
 
 ```text
 x_mm,y_mm,drill_mm,diameter_mm,protection,ipc_4761_type
-0.000,-20.000,0.300,0.600,filled,VI
+0.000000,-20.000000,0.300,0.600,filled,VI
 ```
 
-Each row is one via, in the plated drill file's frame and precision, sorted by
-protection and position. `ipc_4761_type` uses the spelling of the Gerber
+Each row is one via, in the plated drill file's frame and precision (exact
+nanometre positions, 0.001 mm drill and diameter), sorted by protection and position. `ipc_4761_type` uses the spelling of the Gerber
 `ViaDrill` aperture function. **Manufacture** review accepts the schedule only
 when every row matches a hit of the plated drill file and its type matches its
 protection. Boards without a stated protection write no schedule, so their
-packages are unchanged. If two listed vias round to the same 0.001 mm position,
+packages are unchanged. If two listed vias share the same position,
 generation is refused with both via IDs instead of writing rows a fabricator
 could not tell apart; move one of the vias.
 
 ## Storage
 
 A via's `protection` field and the board's `via_protection` field require
-[board format 68](../formats/native-project-storage.md#current-board-records).
-Both are omitted when absent, so boards without protection keep their format
-and bytes. Changing one via's protection changes only that via's row and the
-format line.
+[board format 68](../formats/native-project-storage.md#current-board-records),
+or format 72 when the stackup also records a solder mask entry, or format 85
+when a board drawing has circular-arc edges. Both are
+omitted when absent, so boards without protection keep their format and bytes.
+Changing one via's protection changes only that via's row and the format line.
 
 The board clipboard formats do not carry protection yet: copied, duplicated and
 pasted vias follow the destination's board default. **Cut** refuses a selection

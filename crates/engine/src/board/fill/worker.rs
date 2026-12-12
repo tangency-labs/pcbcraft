@@ -138,8 +138,9 @@ impl FillJob {
     }
 }
 
-/// Compare exact analytic profiles, zone reports and connectivity, not display tessellation.
-/// A losing checker's diagnostics can only be used with the winner if these all agree.
+/// Compare the exact profiles, zone reports and connectivity used by v1 diagnostics, not display
+/// tessellation or the native-only island partition. A losing checker's diagnostics can only be
+/// used with the winner if all compared material agrees.
 fn same_material(a: &Fill, b: &Fill) -> bool {
     a.board == b.board
         && a.copper == b.copper
@@ -228,16 +229,18 @@ fn encode_fill(fill: &Fill) -> Result<WireFill, String> {
 }
 
 /// Refuse malformed geometry or connectivity indices before they reach a canvas/query caller.
+/// Each `(zone, layer)` entry must name a layer of an active authored zone with the same net,
+/// at most once, and every layer of every active zone must be present.
 fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
-    if wire.board != view.target || wire.zones.len() > super::super::zones::MAX_ZONES || wire.members.len() > 1_000_000 {
+    if wire.board != view.target || wire.zones.len() > super::super::zones::MAX_FILLED_LAYERS || wire.members.len() > 1_000_000 {
         return Err("Invalid fill worker result owner or resource bound.".into());
     }
     let mut seen = BTreeSet::new();
     let mut zones = Vec::new();
     for zone in wire.zones {
-        if !seen.insert(zone.id)
+        if !seen.insert((zone.id, zone.layer))
             || !view.zones().iter().any(|authored| {
-                authored.id == zone.id && authored.net == zone.net && authored.layer == zone.layer && view.zone_net_state(authored.net) == "active"
+                authored.id == zone.id && authored.net == zone.net && authored.on_layer(zone.layer) && view.zone_net_state(authored.net) == "active"
             })
         {
             return Err("Invalid fill worker zone identity.".into());
@@ -276,7 +279,8 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
             clearance_nm: zone.clearance_nm,
         });
     }
-    if seen.len() != view.zones().iter().filter(|zone| view.zone_net_state(zone.net) == "active").count() {
+    // Every layer of every active zone has exactly one entry.
+    if seen.len() != view.zones().iter().filter(|zone| view.zone_net_state(zone.net) == "active").map(|zone| zone.layers.len()).sum::<usize>() {
         return Err("Fill worker omitted an active zone.".into());
     }
     if wire.tracks.keys().copied().collect::<BTreeSet<_>>() != view.tracks().iter().map(|track| track.id).collect()
@@ -296,5 +300,7 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
     {
         return Err("Invalid fill worker copper membership.".into());
     }
-    Ok(Fill { board: wire.board, zones, problems: wire.problems, copper, members: wire.members })
+    // v1 carries canonical copper membership and direct contacts, not the retained-island
+    // partition. Do not infer groups from zone IDs, contact emptiness or wire order.
+    Ok(Fill { board: wire.board, zones, problems: wire.problems, copper, members: wire.members, island_components: Vec::new() })
 }

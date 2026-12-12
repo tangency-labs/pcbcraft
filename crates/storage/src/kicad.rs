@@ -8,10 +8,17 @@ use std::{fs::File, io::Read, path::Path};
 /// Convert a root schematic and its bounded hierarchy without writing any source or destination.
 /// Child paths must resolve to regular UTF-8 files under the root schematic directory.
 pub fn import_schematic(source: &Path) -> Result<Imported, String> {
+    convert_schematic(source)?.map_err(|error| error.to_string())
+}
+
+/// [`import_schematic`], keeping the engine's error apart: the outer error is a path problem,
+/// the inner one what loading or converting the hierarchy returned, so a refusal can be told
+/// from other failures.
+fn convert_schematic(source: &Path) -> Result<Result<Imported, pcbcraft_engine::CommandError>, String> {
     let source = source.canonicalize().map_err(|error| format!("{}: {error}", source.display()))?;
     let folder = source.parent().ok_or("the KiCad schematic has no parent directory")?;
     let root = source.file_name().and_then(|name| name.to_str()).ok_or("the KiCad schematic filename is not UTF-8")?;
-    let occurrences = pcbcraft_engine::kicad_import::hierarchy::load(root, |file, remaining| {
+    let loaded = pcbcraft_engine::kicad_import::hierarchy::load(root, |file, remaining| {
         let path = folder.join(file).canonicalize().map_err(|error| error.to_string())?;
         if !path.starts_with(folder) || !path.is_file() {
             return Err("sheet source is outside the project directory or is not a regular file".into());
@@ -19,10 +26,9 @@ pub fn import_schematic(source: &Path) -> Result<Imported, String> {
         let mut bytes = Vec::new();
         std::fs::File::open(path).and_then(|source| source.take(remaining as u64 + 1).read_to_end(&mut bytes)).map_err(|error| error.to_string())?;
         String::from_utf8(bytes).map_err(|_| "sheet source is not UTF-8 text".to_owned())
-    })
-    .map_err(|error| error.to_string())?;
+    });
     let name = source.file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_else(|| "Imported".into());
-    pcbcraft_engine::kicad_import::hierarchy::import(&occurrences, &name).map_err(|error| error.to_string())
+    Ok(loaded.and_then(|occurrences| pcbcraft_engine::kicad_import::hierarchy::import(&occurrences, &name)))
 }
 
 /// Import a selected KiCad entry point into a new project. A project file supplies same-stem
@@ -80,8 +86,21 @@ pub fn is_board_file(path: &Path) -> bool {
 
 /// Convert a schematic hierarchy and, when supplied, its matching routed board. Verify the
 /// board against the converted schematic before returning either document to the caller.
+///
+/// When the schematic is refused (`invalid_params`) and a board is supplied, the board is still
+/// checked on its own ([`check_alone`](pcbcraft_engine::kicad_import::board::check_alone)) and
+/// its problems follow the schematic's in the same error, led by the board path, so one attempt
+/// names both (#1029). Any other schematic failure, such as a size limit, is returned alone.
 fn import_paired(schematic: &Path, board: Option<&Path>, settings: Option<&serde_json::Value>) -> Result<Imported, String> {
-    let mut imported = import_schematic(schematic)?;
+    let mut imported = match (convert_schematic(schematic)?, board) {
+        (Ok(imported), _) => imported,
+        (Err(error @ pcbcraft_engine::CommandError::InvalidParams(_)), Some(board)) => {
+            let checked = load_board(board, |text, _| Ok(pcbcraft_engine::kicad_import::board::check_alone(text)));
+            let board_part = checked.map_or_else(|error| error, |section| format!("{}: {section}", board.display()));
+            return Err(format!("{error}\n{board_part}"));
+        }
+        (Err(error), _) => return Err(error.to_string()),
+    };
     let Some(board) = board else {
         if let Some(settings) = settings {
             pcbcraft_engine::kicad_import::project_settings::apply(&mut imported, settings).map_err(|error| error.to_string())?;
@@ -92,13 +111,13 @@ fn import_paired(schematic: &Path, board: Option<&Path>, settings: Option<&serde
 }
 
 /// Read one bounded board source and resolve model paths relative to that source.
-fn load_board(
+fn load_board<T>(
     board: &Path,
     convert: impl FnOnce(
         &str,
         &mut dyn FnMut(&str) -> Option<pcbcraft_engine::board::footprint_assets::Asset>,
-    ) -> Result<Imported, pcbcraft_engine::CommandError>,
-) -> Result<Imported, String> {
+    ) -> Result<T, pcbcraft_engine::CommandError>,
+) -> Result<T, String> {
     use pcbcraft_engine::kicad_import::board::MAX_TEXT_BYTES;
     let read = |error: std::io::Error| format!("{}: {error}", board.display());
     let mut text = String::new();
@@ -147,7 +166,7 @@ mod tests {
         let definition = documents
             .values()
             .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
-            .find(|record| record["format"] == "pcbcraft-footprint/21")
+            .find(|record| record["format"] == "pcbcraft-footprint/22")
             .unwrap();
         let assets = definition["assets"].as_array().unwrap();
         assert_eq!(assets.len(), 1);
@@ -189,7 +208,7 @@ mod tests {
                 .unwrap()
                 .values()
                 .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
-                .find(|record| record["format"] == "pcbcraft-footprint/21")
+                .find(|record| record["format"] == "pcbcraft-footprint/22")
                 .map(|definition| definition["library"].clone())
                 .unwrap();
             (pin, archive)
@@ -321,6 +340,63 @@ mod tests {
     (min_thickness 0.2)
     (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3))
     (polygon (pts (xy 2 13) (xy 28 13) (xy 28 18) (xy 2 18) (xy 2 13)))))"#;
+
+    /// A root schematic refused for its diagonal bus, with nothing else in it.
+    const DIAGONAL_BUS_SCHEMATIC: &str = r#"(kicad_sch (version 20231120) (paper "A4") (lib_symbols)
+       (uuid "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee") (bus (pts (xy 0 20) (xy 5 25)))
+       (sheet_instances (path "/" (page "1"))))"#;
+    /// A board with a mounting hole's offset drill and a via to a layer it doesn't have.
+    const TWO_PROBLEM_BOARD: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/board-text-two-problems.kicad_pcb"));
+
+    /// The board's own problems, which need no schematic part, are named in the same refusal as
+    /// the schematic's, whether the board is given alongside or found next to a `.kicad_pro`
+    /// (#1029). Checks that need the schematic's parts are named as waiting.
+    #[test]
+    fn schematic_and_board_problems_are_refused_together() {
+        let source = tempfile::tempdir().unwrap();
+        let folder = source.path();
+        std::fs::write(folder.join("Board.kicad_sch"), DIAGONAL_BUS_SCHEMATIC).unwrap();
+        std::fs::write(folder.join("Board.kicad_pcb"), TWO_PROBLEM_BOARD).unwrap();
+        std::fs::write(folder.join("Board.kicad_pro"), "{}").unwrap();
+        let alongside = import_project(&folder.join("Board.kicad_sch"), Some(&folder.join("Board.kicad_pcb"))).err().unwrap();
+        let project = import_project(&folder.join("Board.kicad_pro"), None).err().unwrap();
+        for message in [alongside, project] {
+            let schematic = message.find("This KiCad schematic can't be imported exactly:").expect(&message);
+            let board = message.find("Board.kicad_pcb: This KiCad board can't be imported exactly:").expect(&message);
+            assert!(schematic < board, "{message}");
+            assert!(message[schematic..board].contains("\n- a bus from (0.00 mm, 20.00 mm) to (5.00 mm, 25.00 mm) is diagonal"), "{message}");
+            let board_part = &message[board..];
+            assert!(
+                board_part
+                    .lines()
+                    .any(|line| line.starts_with("- KiCad footprint H1: pad") && line.ends_with("offset non-plated drills are unsupported")),
+                "{message}"
+            );
+            assert!(
+                board_part.lines().any(|line| line.starts_with("- KiCad routing record 1") && line.ends_with("via must span F.Cu to B.Cu")),
+                "{message}"
+            );
+            assert!(
+                board_part.lines().any(|line| line.starts_with("Checked once these are fixed:") && line.contains("connections between the board and the schematic")),
+                "{message}"
+            );
+        }
+    }
+
+    /// A board that matches its schematic's parts isn't refused for them while the schematic is
+    /// refused: footprints owned by parts, their nets, routing and zones raise nothing, and the
+    /// refusal says the board has nothing of its own to fix (#1029).
+    #[test]
+    fn a_sound_board_beside_a_refused_schematic_adds_no_reasons() {
+        let source = tempfile::tempdir().unwrap();
+        let schematic = source.path().join("demo.kicad_sch");
+        let board = source.path().join("demo.kicad_pcb");
+        std::fs::write(&schematic, DIAGONAL_BUS_SCHEMATIC).unwrap();
+        std::fs::write(&board, DEMO_BOARD).unwrap();
+        let message = import_project(&schematic, Some(&board)).err().unwrap();
+        assert!(message.contains("\n- a bus from (0.00 mm, 20.00 mm) to (5.00 mm, 25.00 mm) is diagonal"), "{message}");
+        assert!(message.ends_with(&format!("demo.kicad_pcb: {}", pcbcraft_engine::kicad_import::board::CHECKED_ALONE)), "{message}");
+    }
 
     /// Every regular file under `root`, by `/`-separated relative path.
     fn tree(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {

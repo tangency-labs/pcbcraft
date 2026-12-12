@@ -248,9 +248,9 @@ fn footprint_browser_filters_and_preview_leave_assignment_untouched() {
     h.get_by_label("No footprints match");
     click(&mut h, "Clear filters");
     h.get_by_label("basic-components / Resistor 0402 (1005 metric) · r4");
-    h.get_by_label("basic-components / SOT-23 (TO-236AB) · r4");
+    h.get_by_label("basic-components / SOT-23 (TO-236AB) · r5");
     click(&mut h, "Match pin count");
-    assert!(h.query_by_label("basic-components / SOT-23 (TO-236AB) · r4").is_none());
+    assert!(h.query_by_label("basic-components / SOT-23 (TO-236AB) · r5").is_none());
     click(&mut h, "All libraries");
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
     click(&mut h, "Close");

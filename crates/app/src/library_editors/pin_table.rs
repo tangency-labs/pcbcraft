@@ -14,8 +14,8 @@ use pcbcraft_chrome::{
     shell,
 };
 use pcbcraft_engine::authoring::pin_table::{
-    self, ColumnMapping, ColumnRole, Delimiter, ImportPlan, MAX_BYTES, PinChange, PinChangeKind, PinFieldChange, PinSide, PinState, Preview,
-    PreviewRow, SymbolDiff,
+    self, ColumnMapping, ColumnRole, Delimiter, ImportPlan, MAX_BYTES, NumberMapping, PinChange, PinChangeKind, PinFieldChange, PinSide, PinState,
+    Preview, PreviewRow, SymbolDiff,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc;
@@ -118,11 +118,13 @@ impl Draft {
     /// previously staged source text and mapping so staging stays visible and editable.
     pub(super) fn new(document: u64, revision: u64, symbol: Arc<Item>, staged: Option<&StagedPinTable>) -> Self {
         let (raw_text, delimiter, has_header, manual_mapping, mapping_override) = match staged {
-            Some(prev) => (prev.raw_text.clone(), prev.delimiter, prev.has_header, prev.manual_mapping, prev.manual_mapping.then_some(prev.mapping)),
+            Some(prev) => {
+                (prev.raw_text.clone(), prev.delimiter, prev.has_header, prev.manual_mapping, prev.manual_mapping.then(|| prev.mapping.clone()))
+            }
             None => (String::new(), Delimiter::Auto, true, false, None),
         };
         let preview = pin_table::preview(&raw_text, delimiter, has_header, mapping_override);
-        let mapping = preview.mapping;
+        let mapping = preview.mapping.clone();
         let generation_error = preview.generation_error();
         let diff = preview.diff_against(&symbol).ok().flatten();
         Self {
@@ -167,9 +169,9 @@ impl Draft {
 
     /// Re-run pure engine parsing and validation after any text, delimiter, header or mapping edit.
     fn recompute(&mut self) {
-        let override_map = self.manual_mapping.then_some(self.mapping);
+        let override_map = self.manual_mapping.then(|| self.mapping.clone());
         self.preview = pin_table::preview(&self.raw_text, self.delimiter, self.has_header, override_map);
-        self.mapping = self.preview.mapping;
+        self.mapping = self.preview.mapping.clone();
         self.generation_error = self.preview.generation_error();
         self.diff = self.preview.diff_against(&self.symbol).ok().flatten();
         if self.preview.rows_with_findings_count() == 0 {
@@ -191,7 +193,7 @@ impl Draft {
 
     /// The parts of the draft a finished file load replaces: source text and any manual mapping.
     fn current_load_base(&self) -> LoadBase {
-        LoadBase { raw_text: self.raw_text.clone(), manual_mapping: self.manual_mapping.then_some(self.mapping) }
+        LoadBase { raw_text: self.raw_text.clone(), manual_mapping: self.manual_mapping.then(|| self.mapping.clone()) }
     }
 
     /// Track a started background file load, remembering the draft it will replace.
@@ -500,7 +502,7 @@ impl PcbApp {
             raw_text: draft.raw_text.clone(),
             delimiter: draft.delimiter,
             has_header: draft.has_header,
-            mapping: draft.mapping,
+            mapping: draft.mapping.clone(),
             manual_mapping: draft.manual_mapping,
         });
         self.library_editors.notice = Some(format!(
@@ -699,7 +701,10 @@ impl PcbApp {
                     // viewport and clips left-aligned controls off the left edge.
                     let dropdown_width = ((ui.available_width() - 280.0) / 3.0).clamp(120.0, 168.0);
                     ui.horizontal(|ui| {
-                        if column_selector(ui, ColumnRole::Number, &draft.preview, &mut draft.mapping.number, true, dropdown_width, &scope) {
+                        let mut number_col = draft.mapping.single_number();
+                        if column_selector(ui, ColumnRole::Number, &draft.preview, &mut number_col, true, dropdown_width, &scope) {
+                            draft.mapping.number = number_col.map(NumberMapping::Single);
+                            draft.mapping.number_separator = None;
                             draft.manual_mapping = true;
                             changed = true;
                         }
@@ -1289,7 +1294,7 @@ mod tests {
             assert_eq!(staged.plan.pins.len(), 256);
             assert_eq!(staged.plan.units.len(), 4);
             assert_eq!(staged.plan.pins[0].name.as_deref(), Some("SIG_1/ALT_1"));
-            (staged.mapping, staged.delimiter)
+            (staged.mapping.clone(), staged.delimiter)
         };
         assert!(h.state().library_editors.notice.as_deref().unwrap_or_default().contains("256 pins across 4 units"));
         let inspected = h.state().library_editors.inspect();
@@ -1387,7 +1392,7 @@ mod tests {
             };
             draft.raw_text = "Signal\tPin\tType\nTXD\t1\toutput\nRXD\t2\tinput\n".into();
             draft.recompute();
-            assert_eq!(draft.mapping.number, Some(1));
+            assert_eq!(draft.mapping.single_number(), Some(1));
         }
         h.run();
 
@@ -1399,7 +1404,7 @@ mod tests {
             let Dialog::LibraryPinTable(draft) = &h.state().dialog else {
                 panic!("expected pin table dialog");
             };
-            assert_eq!(draft.mapping.number, None);
+            assert_eq!(draft.mapping.single_number(), None);
             assert!(!draft.preview.can_accept());
         }
         h.get_by_label("Table finding (1) — fix before staging:");
@@ -1410,7 +1415,7 @@ mod tests {
             let Dialog::LibraryPinTable(draft) = &h.state().dialog else {
                 panic!("expected pin table dialog");
             };
-            assert_eq!(draft.mapping.number, Some(1));
+            assert_eq!(draft.mapping.single_number(), Some(1));
             assert!(draft.preview.can_accept());
         }
 
@@ -1597,7 +1602,7 @@ mod tests {
             };
             draft.raw_text = original_text.clone();
             draft.recompute();
-            draft.mapping
+            draft.mapping.clone()
         };
         h.run();
 
@@ -1791,7 +1796,7 @@ mod tests {
             };
             draft.raw_text = "Signal,Dir,Bank\nTXD,output,io\nRXD,input,io\n".into();
             draft.recompute();
-            assert_eq!(draft.mapping.number, None);
+            assert_eq!(draft.mapping.single_number(), None);
             assert_eq!(draft.preview.table_finding_count(), 1);
         }
         h.run();
@@ -1829,7 +1834,7 @@ mod tests {
             };
             draft.raw_text = "Signal\tPin\tDir\tBank\tEdge\nTXD\t1\toutput\tio\tright\nRXD\t2\tinput\tio\tleft\n".into();
             draft.recompute();
-            assert_eq!(draft.mapping.number, Some(1));
+            assert_eq!(draft.mapping.single_number(), Some(1));
         }
         h.run();
         h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pin number").click();
@@ -2115,7 +2120,7 @@ mod tests {
         assert!(draft.file_job.is_none());
         assert_eq!(draft.raw_text, text);
         assert!(draft.manual_mapping);
-        assert_eq!(draft.mapping.number, None);
+        assert_eq!(draft.mapping.single_number(), None);
         assert_eq!(draft.source_name, None);
         assert_eq!(draft.io_error.as_deref(), Some(STALE_LOAD_ERROR));
         h.get_by_label(STALE_LOAD_ERROR);
@@ -2151,7 +2156,7 @@ mod tests {
         assert_eq!(draft.source_name.as_deref(), Some("mcu-pins.csv"));
         assert_eq!(draft.io_error, None);
         assert!(!draft.manual_mapping);
-        assert_eq!(draft.mapping.number, Some(0));
+        assert_eq!(draft.mapping.single_number(), Some(0));
         assert!(draft.preview.can_accept());
         h.get_by_label("Loaded file: mcu-pins.csv");
         assert!(!h.get_by_role_and_label(egui::accesskit::Role::Button, "Stage pin table").accesskit_node().is_disabled());

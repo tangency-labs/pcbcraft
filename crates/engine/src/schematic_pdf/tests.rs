@@ -41,7 +41,7 @@ fn apply(session: &mut Session, command: &str, mut params: Value) {
 
 /// Follow the trailer's xref offsets and validate that every stream's declared byte count ends
 /// at its actual delimiter. Read the PDF rather than using any writer state as the oracle.
-fn objects(bytes: &[u8]) -> Vec<&str> {
+pub(crate) fn objects(bytes: &[u8]) -> Vec<&str> {
     let file = std::str::from_utf8(bytes).unwrap();
     let (xref, _) = file.rsplit_once("startxref\n").unwrap().1.split_once('\n').unwrap();
     let mut entries = file[xref.parse::<usize>().unwrap()..].lines();
@@ -77,7 +77,7 @@ fn runs(objects: &[&str], page: usize) -> Vec<(String, [f64; 2])> {
 
 /// Decode each PDF text object of the one-based page object with its full 6-number text
 /// matrix (`a b c d e f Tm`).
-fn text_runs(objects: &[&str], page: usize) -> Vec<(String, [f64; 6])> {
+pub(crate) fn text_runs(objects: &[&str], page: usize) -> Vec<(String, [f64; 6])> {
     let object = objects[page - 1];
     let contents = reference(object, "/Contents ").unwrap();
     let resources = object.split_once("/Font << ").unwrap().1.split_once(">>").unwrap().0;
@@ -425,7 +425,7 @@ fn hierarchy_fixture() -> (std::sync::Arc<Project>, SheetTarget, SheetTarget, Sh
 }
 
 /// Follow the page tree's actual references and verify their page-tree parent and distinctness.
-fn kids(objects: &[&str]) -> Vec<usize> {
+pub(crate) fn kids(objects: &[&str]) -> Vec<usize> {
     let tree = reference(objects[0], "/Pages ").unwrap();
     let node = objects[tree - 1];
     let refs = node.split_once("/Kids [").unwrap().1.split_once(']').unwrap().0;
@@ -539,7 +539,7 @@ fn reverse_sibling_placement_numbers_pdf_pages_and_bookmarks_together() {
 }
 
 /// The page content outside text objects, independent of that page's font codes.
-fn vector_ink<'a>(objects: &[&'a str], page: usize) -> Vec<&'a str> {
+pub(crate) fn vector_ink<'a>(objects: &[&'a str], page: usize) -> Vec<&'a str> {
     let id = reference(objects[page - 1], "/Contents ").unwrap();
     let (_, stream) = objects[id - 1].split_once("\nstream\n").unwrap();
     let mut sections = stream.split("BT\n");
@@ -556,9 +556,9 @@ fn repeated_definition_has_two_destinations_and_reproducible_bytes() {
     let parent = records.iter().find(|r| r.definition == right.id()).unwrap().id;
     let id = (1..).map(uuid::Uuid::from_u128).find(|id| records.iter().all(|r| r.id != *id)).unwrap();
     records.push(crate::instances::SheetOccurrence { id, parent: Some(parent), parent_slot: Some(1), ..shared_occurrence.clone() });
-    let bytes = export_occurrences(&project, &records).unwrap();
+    let bytes = export_occurrences(&project, &records, PrintStyle::Monochrome).unwrap();
     records.reverse();
-    assert_eq!(bytes, export_occurrences(&project, &records).unwrap());
+    assert_eq!(bytes, export_occurrences(&project, &records, PrintStyle::Monochrome).unwrap());
     let objects = objects(&bytes);
     let pages = kids(&objects);
     assert_eq!(pages.len(), 6);
@@ -598,7 +598,7 @@ fn hierarchy_export_refuses_an_incomplete_document() {
     let root = records.iter_mut().find(|r| r.definition == root.id()).unwrap();
     root.parent = Some(leaf);
     root.parent_slot = Some(1);
-    assert_eq!(export_occurrences(&project, &records), Err(PdfError::InvalidHierarchy));
+    assert_eq!(export_occurrences(&project, &records, PrintStyle::Monochrome), Err(PdfError::InvalidHierarchy));
     let mut active = project.for_sheet(shared).unwrap();
     active.sheet_mut().page = None;
     assert_eq!(export_project(&active), Err(PdfError::MissingPaper));
@@ -846,9 +846,106 @@ fn sheet_text_is_drawn_at_its_anchor_height_and_rotation() {
     assert!(!other.contains("Fit before power-up"));
 }
 
+/// Each line of a multi-line note is its own text run where the canvas draws it: one line
+/// pitch apart, below the first line upright and to its right at a quarter turn (#897).
+#[test]
+fn every_line_of_a_multi_line_note_is_drawn() {
+    let (mut session, target) = fixture();
+    let id = target.id();
+    apply(&mut session, "schematic.place_text", json!({"sheet":id,"text":"Upright one\n\nUpright three","x_nm":30*GRID_NM,"y_nm":40*GRID_NM}));
+    apply(
+        &mut session,
+        "schematic.place_text",
+        json!({"sheet":id,"text":"Turned one\nTurned two","x_nm":80*GRID_NM,"y_nm":40*GRID_NM,"rotation":90}),
+    );
+    let project = prepare_opened(decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap()).unwrap();
+    let pdf = export(&project, target).unwrap();
+    let objects = objects(&pdf);
+    let runs = text_runs(&objects, 3);
+    let run = |name: &str| runs.iter().find(|(text, _)| text == name).unwrap_or_else(|| panic!("{name} is drawn: {runs:?}")).1;
+    let mm = |pt: f64| pt * 25.4 / 72.;
+    let pitch = crate::sheet_text::line_pitch_nm(crate::sheet_text::DEFAULT_HEIGHT_NM) as f64 / 1e6;
+    let (one, three) = (run("Upright one"), run("Upright three"));
+    // PDF y grows upward: the third line is two pitches lower, at the same x.
+    assert!((mm(one[5] - three[5]) - 2. * pitch).abs() < 0.01 && (one[4] - three[4]).abs() < 1e-6, "{one:?} {three:?}");
+    let (first, second) = (run("Turned one"), run("Turned two"));
+    assert!((mm(second[4] - first[4]) - pitch).abs() < 0.01 && (first[5] - second[5]).abs() < 1e-6, "{first:?} {second:?}");
+    assert!(!runs.iter().any(|(text, _)| text.contains('\n')), "each line is its own run: {runs:?}");
+}
+
 /// The extracted text of the one page an export of a single sheet writes.
 fn objects_text(bytes: &[u8]) -> String {
     extract(&objects(bytes), 3)
+}
+
+/// Follow page font references to self-contained Type 3 subsets. Each code has an embedded
+/// drawing program and a Unicode mapping, with no need for a reader's installed fonts.
+fn embedded_fonts(objects: &[&str], page: usize) -> Vec<usize> {
+    let resources = objects[page - 1].split_once("/Font << ").unwrap().1.split_once(">>").unwrap().0;
+    let words: Vec<_> = resources.split_whitespace().collect();
+    assert_eq!(words.len() % 4, 0);
+    words
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|r| {
+            assert_eq!(r[2..], ["0", "R"]);
+            let id: usize = r[1].parse().unwrap();
+            let font = objects[id - 1];
+            assert!(font.starts_with("<< /Type /Font /Subtype /Type3 "));
+            let last: usize = font.split_once("/LastChar ").unwrap().1.split_whitespace().next().unwrap().parse().unwrap();
+            let programs = font.split_once("/CharProcs << ").unwrap().1.split_once(">>").unwrap().0;
+            let map = reference(font, "/ToUnicode ").unwrap();
+            let cmap = objects[map - 1];
+            assert!(cmap.contains("begincmap"));
+            for code in 1..=last {
+                let program = reference(programs, &format!("/g{code} ")).unwrap();
+                assert!(objects[program - 1].contains(" d1\n"));
+                assert!(cmap.contains(&format!("\n<{code:02X}> <")));
+            }
+            id
+        })
+        .collect()
+}
+
+/// Ordinary project output keeps all page text self-contained, including non-ASCII text
+/// resolved from the command-built fixture's frame parameters.
+#[test]
+fn ordinary_pdf_embeds_searchable_regular_text() {
+    let (session, target) = fixture();
+    let project = session.project().unwrap();
+    let bytes = export_project(project).unwrap();
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    assert_eq!(pages.len(), 2);
+    for &page in &pages {
+        assert!(!embedded_fonts(&objects, page).is_empty());
+    }
+    let labels = extract(&objects, pages[1]);
+    assert!(labels.lines().any(|line| line == "Révision (B)"));
+    let bytes = export(project, target).unwrap();
+    assert!(!embedded_fonts(&self::objects(&bytes), 3).is_empty());
+}
+
+/// Identical glyph-code orders share an indirect font object; reversed code orders are
+/// not aliased, even though both subsets draw the same glyphs.
+#[test]
+fn identical_codebooks_share_embedded_objects() {
+    let mut document = pdf::Document::new();
+    for text in ["Aµ", "Aµ", "µA"] {
+        let mut page = pdf::Page::new([80., 60.]);
+        page.text([15., 15.], 4., 0., TextAlign::Start, text).unwrap();
+        document.add_page(page);
+    }
+    let bytes = document.finish(&[]).unwrap();
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    let fonts: Vec<_> = pages.iter().map(|&page| embedded_fonts(&objects, page)).collect();
+    assert_eq!(fonts[0], fonts[1]);
+    assert_ne!(fonts[1], fonts[2]);
+    for (page, text) in pages.into_iter().zip(["Aµ", "Aµ", "µA"]) {
+        assert_eq!(extract(&objects, page).trim_end(), text);
+    }
 }
 
 /// Lettering over a Solid rectangle is printed black, then again in white clipped to the
@@ -884,8 +981,135 @@ fn lettering_on_a_solid_fill_prints_white() {
     let clips: Vec<_> = ink.split("re W n\n").collect();
     assert_eq!(clips.len(), 4, "paper, Solid rectangle, and covering Background clips: {ink}");
     let base = clips[1];
-    assert!(base.find("1 g B 0 g").unwrap() < base.find("BT\n").unwrap(), "lettering follows the fills: {ink}");
+    assert!(base.find("B\nQ\n").unwrap() < base.find("BT\n").unwrap(), "lettering follows the fills: {ink}");
     assert!(!base.contains("1 g 1 G"), "{ink}");
-    assert!(clips[2].starts_with("1 g 1 G\nBT\n"), "white lettering inside Solid: {ink}");
+    assert!(clips[2].starts_with("q\n1 g 1 G\nBT\n"), "white lettering inside Solid: {ink}");
     assert!(clips[3].starts_with("BT\n"), "black lettering across the covering Background: {ink}");
+}
+
+/// Both entry points stay monochrome by default. Colour adds only print-ink selections to
+/// the command-built drawing; extracted content and drawing coordinates must stay identical.
+#[test]
+fn print_styles_change_ink_not_the_drawing() {
+    let (session, target) = fixture();
+    let project = session.project().unwrap();
+    let mono = export_with_style(project, target, PrintStyle::Monochrome).unwrap();
+    let colour = export_with_style(project, target, PrintStyle::Color).unwrap();
+    assert_eq!(export(project, target).unwrap(), mono);
+    assert_eq!(export_project(project).unwrap(), export_project_with_style(project, PrintStyle::Monochrome).unwrap());
+    let mono = objects(&mono);
+    let colour = objects(&colour);
+    let ink_change = |line: &str| line.ends_with(" RG") || line.ends_with(" rg");
+    assert!(mono[3].lines().all(|line| !ink_change(line)));
+    let inks: Vec<_> = colour[3].lines().filter(|line| ink_change(line)).collect();
+    assert_eq!(inks.len(), 6);
+    assert_eq!(inks.iter().map(|line| line.rsplit_once(' ').unwrap().0).collect::<std::collections::BTreeSet<_>>().len(), 3);
+    // Compare the stream bodies: the `/Length` headers differ by exactly the added ink lines.
+    let body = |object: &str| object.split_once("\nstream\n").unwrap().1.to_owned();
+    let (mono_body, colour_body) = (body(mono[3]), body(colour[3]));
+    assert!(mono_body.lines().eq(colour_body.lines().filter(|line| !ink_change(line))));
+    let length = |object: &str| -> usize { object.split_once("/Length ").unwrap().1.split_once(' ').unwrap().0.parse().unwrap() };
+    assert_eq!(length(colour[3]) - length(mono[3]), inks.iter().map(|line| line.len() + 1).sum::<usize>());
+    assert_eq!(extract(&mono, 3), extract(&colour, 3));
+}
+
+/// A white knockout scopes its paper fill around the path, preserving both the coloured
+/// outline and the ink used by the next text object.
+#[test]
+fn paper_fill_does_not_leak_into_the_next_object() {
+    let mut page = pdf::Page::new([80., 60.]);
+    page.set_ink([255, 0, 0]);
+    page.path([[1., 2.], [3., 2.], [3., 4.]], 1., true, Fill::Background);
+    page.text([5., 7.], 2., 0., TextAlign::Start, "After").unwrap();
+    let data = page.finish().unwrap();
+    let objects = objects(&data);
+    let content = objects[3];
+    assert!(content.contains("1.00000 0.00000 0.00000 RG\n1.00000 0.00000 0.00000 rg\nq\n1 g\n1.00000 w\n"));
+    assert!(content.contains("h\nB\nQ\nBT\n"));
+    assert_eq!(extract(&objects, 3).trim_end(), "After");
+}
+
+/// White knockout lettering over a Solid fill scopes its paper-white ink so colour print
+/// mode restores the active symbol ink rather than leaking black into later text or paths.
+#[test]
+fn white_knockout_lettering_preserves_color_ink() {
+    use crate::{library_graphics::Geometry, schematic::Shape};
+    let (session, target) = fixture();
+    let sheet = session.project().unwrap().for_sheet(target).unwrap();
+    let symbol = sheet.symbols()[0].clone();
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let text = |x_nm, label: &str| {
+        Shape::Graphic(Graphic {
+            geometry: Geometry::Text { at: point(x_nm, 0), text: label.into(), height_nm: 1_270_000, rotation: 0, align: TextAlign::Middle },
+            stroke_nm: 120_000,
+            fill: Fill::None,
+        })
+    };
+    let solid =
+        Shape::Graphic(Graphic { geometry: Geometry::Circle { center: point(0, 0), radius_nm: 2_540_000 }, stroke_nm: 100_000, fill: Fill::Solid });
+    let mut page = Drawing::new(sheet.page().unwrap());
+    page.pdf.set_ink(SYMBOL_INK);
+    draw_shapes(&mut page, &symbol, vec![solid, text(0, "IN"), text(5_080_000, "OUT")], &mut [0; 2]).unwrap();
+    let ink = page.pdf.ink();
+    assert!(ink.contains("q\n1 g 1 G\nBT\n"), "{ink}");
+    assert!(ink.contains("ET\nQ\nBT\n"), "{ink}");
+    assert!(!ink.contains("0 g 0 G"), "{ink}");
+    let data = page.pdf.finish().unwrap();
+    let objects = objects(&data);
+    assert_eq!(extract(&objects, 3).trim_end(), "IN\nOUT");
+}
+
+/// Each sheet pin draws its stub into the box from the edge it sits on, and its name past the
+/// stub inside the box, whichever edge the pin was moved to and whatever its label direction.
+#[test]
+fn sheet_pins_draw_into_the_box_from_their_own_edge() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let main = session.project().unwrap().sheet_target();
+    apply(&mut session, crate::hierarchy::CREATE_CHILD, json!({"sheet":main.id(),"name":"Child","x_nm":40*GRID_NM,"y_nm":30*GRID_NM}));
+    let child = session.project().unwrap().sheets().last().unwrap().target;
+    let names = ["LEFT_IN", "RIGHT_IN", "TOP_IN", "BOTTOM_OUT"];
+    for (index, name) in names.into_iter().enumerate() {
+        let direction = if index == 3 { "output" } else { "input" };
+        let y = (10 + 4 * index as i64) * GRID_NM;
+        apply(&mut session, crate::hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":name,"direction":direction,"x_nm":10*GRID_NM,"y_nm":y}));
+    }
+    let project = session.project().unwrap().for_sheet(main).unwrap();
+    let block = project.sheet_symbols()[0].clone();
+    let size = project.sheet_symbol_size(&block);
+    let (x, y, w, h) = (block.at.x_nm, block.at.y_nm, size.x_nm, size.y_nm);
+    let ids: Vec<_> = project.sheet_pins(&block).map(|pin| (pin.label.name.clone(), pin.label.id)).collect();
+    // Edge point and the inward stub direction for each pin; the bottom pin sits near the right corner.
+    let targets = [(x, y + 2 * GRID_NM, 1, 0), (x + w, y + 2 * GRID_NM, -1, 0), (x + 2 * GRID_NM, y, 0, 1), (x + w - 2 * GRID_NM, y + h, 0, -1)];
+    for (name, (px, py, _, _)) in names.into_iter().zip(targets) {
+        let pin = ids.iter().find(|(n, _)| n == name).unwrap().1;
+        apply(
+            &mut session,
+            crate::hierarchy::MOVE_SHEET_PIN,
+            json!({"sheet":main.id(),"id":format!("sheet-symbol-{}",block.id),"pin":format!("label-{pin}"),"x_nm":px,"y_nm":py}),
+        );
+    }
+    let project = session.project().unwrap().for_sheet(main).unwrap();
+    let [top_left, bottom_right] = project.page().unwrap().corners();
+    let page = |px: i64, py: i64| ((px - top_left.x_nm) as f64 * PT_PER_NM, (bottom_right.y_nm - py) as f64 * PT_PER_NM);
+    let bytes = export(&project, main).unwrap();
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    let ink = objects[reference(objects[pages[0] - 1], "/Contents ").unwrap() - 1];
+    let runs = runs(&objects, pages[0]);
+    let (left, top) = page(x, y);
+    let (right, bottom) = page(x + w, y + h);
+    for (name, (px, py, ix, iy)) in names.into_iter().zip(targets) {
+        let (a, b) = (page(px, py), page(px + ix * GRID_NM, py + iy * GRID_NM));
+        let stub = format!("{:.5} {:.5} m\n{:.5} {:.5} l\nS\n", a.0, a.1, b.0, b.1);
+        assert!(ink.contains(&stub), "{name} stub does not run into the box from its edge");
+        let (_, [tx, ty]) = runs.iter().find(|(text, _)| text == name).unwrap();
+        assert!(*tx > left && *tx < right && *ty > bottom && *ty < top, "{name} text is outside the box");
+        match (ix, iy) {
+            (1, 0) => assert!(*tx >= b.0, "{name} text overlaps its stub"),
+            (-1, 0) => assert!(*tx < b.0, "{name} text overlaps its stub"),
+            (0, 1) => assert!(*ty < b.1 && *tx >= b.0, "{name} text is not below its stub, toward the far side"),
+            _ => assert!(*ty > b.1 && *tx < b.0, "{name} text is not above its stub, toward the far side"),
+        }
+    }
 }

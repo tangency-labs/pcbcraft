@@ -5,6 +5,28 @@
 use super::recent_projects::finish_file;
 use super::*;
 
+/// File completion depends on the adopted result, even when unrelated background work keeps
+/// requesting frames beyond the harness's idle budget.
+#[test]
+fn startup_file_completion_does_not_wait_for_unrelated_repaints() {
+    let (_copy, project_json) = dual_led_copy();
+    let mut h = Harness::builder().with_max_steps(4).with_size(egui::vec2(1000.0, 700.0)).build_ui_state(
+        |ui, app: &mut PcbApp| {
+            app.frame(ui);
+            ui.ctx().request_repaint();
+        },
+        PcbApp::default().with_startup_project(project_json),
+    );
+    h.step();
+    finish_file(&mut h);
+    assert_eq!(h.state().session.project().unwrap().name, "Dual LED · transistor flasher");
+    assert!(!h.state().files.busy());
+    assert!(!h.state().home);
+    assert!(!h.state().startup_open_pending);
+    assert!(h.state().startup_reports.is_empty());
+    assert!(!h.state().files.dirty(&h.state().session));
+}
+
 /// A project path named at startup opens without a native picker, in both the project folder
 /// and the `project.json` entry point spellings. The completed open enters the editor, leaves
 /// the project clean, and is remembered in desktop history like a recent-project reopen.

@@ -1,0 +1,39 @@
+{
+  "boundary": "budgeted compound circular-route dry-run validation, native CPU",
+  "base_revision": "68d8c7624a72a363916b27e587e36fd634863f70",
+  "fixture_sha256": "8d92e31cdabe984312fbc4244fcf653d2e5a319572559745264e809f42570d9b",
+  "outlines": 32,
+  "stationary_vias": 31,
+  "batch_budget": 8,
+  "samples_ms": {
+    "before": [
+      0.26,
+      0.257,
+      0.26
+    ],
+    "after": [
+      0.213,
+      0.218,
+      0.205
+    ]
+  },
+  "warmup_requests": 1,
+  "source_modules": {
+    "crates/engine/src/board/track/preparation.rs": {
+      "before_sha256": "32db0b36990288ff7adaca9f6a82159de7fee934a7163b614d1b545f60864f44",
+      "after_sha256": "ed75c30fb2f34cdb13fef25c18034059e62c74d53ddcfb159175fddc5aab8e0b"
+    },
+    "crates/engine/src/board/track/replacements.rs": {
+      "before_sha256": "c38683cf68d9aff2e199d5a1f149f2d7f93ca71f693836f0f9bb8f5e0edec129",
+      "after_sha256": "f61ff591f31da3d9f9cc48c9a1561331ac11e652c7137abdf8b1343e691c4ed9"
+    },
+    "crates/engine/src/board/track/replace_path.rs": {
+      "before_sha256": "40907329540f9de626b8680128a986caef5e1eb47904a326866ba58f91a05cdc",
+      "after_sha256": "6eace2e1869155d6ab35fa19a7f0923cd4e857670c556b19f5a879ddec701fdb"
+    }
+  },
+  "oracle": "Every dry run yielded a prepared candidate; production-encoded authored documents were unchanged.",
+  "build": "cargo run --offline --profile ci -p pcbcraft-engine --example review_phase4_perf",
+  "compiler": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "limitations": "Shared host, uncontrolled load, three samples per state; after also includes per-operand contact authorization. No isolated cache speedup, large-board bound, rendered/browser latency, allocation or endurance claim."
+}
