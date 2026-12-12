@@ -66,5 +66,6 @@
     "deny-initial.log.gz": "3a2b5264151a9e2df93a2402911a67501e3fcc20366bb90fab1829ebcdc055db",
     "clippy-window-final.log.gz": "a69126dbf1ed04f7ccb2ab1b4a01b7781029a570db9c9c134c045abe9013a119"
   },
-  "limitations": "Three shared-host process samples per state, one warmup; includes process startup and log write. No controlled isolation, tail latency, allocator or compositor claim. GPU baseline uses retained source32e9 with unchanged scene/renderer sources but intervening unrelated engine/storage changes, so GPU timings are contextual; correctness oracle passed both states."
+  "limitations": "Three shared-host process samples per state, one warmup; includes process startup and log write. No controlled isolation, tail latency, allocator or compositor claim. GPU baseline uses retained source32e9 with unchanged scene/renderer sources but intervening unrelated engine/storage changes, so GPU timings are contextual; correctness oracle passed both states.",
+  "after_measured_revision": "df62560170062e4176fc12760082ac469ff54444"
 }

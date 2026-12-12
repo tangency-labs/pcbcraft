@@ -18,18 +18,20 @@ def main():
     root, output = args.project.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     build = ["cargo", "test", "--locked", "--profile", "ci", "-j", "5", "-p", "pcbcraft-geometry", "--test", "step_fixtures", "--no-run", "--message-format=json"]
-    result = subprocess.run(build, cwd=root, capture_output=True, text=True, check=True)
+    result = subprocess.run(build, cwd=root, capture_output=True, text=True)
     (output / "build.jsonl").write_text(result.stdout)
     (output / "build.log").write_text(result.stderr)
+    result.check_returncode()
     artifacts = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
     binary = next(item["executable"] for item in artifacts if item.get("executable") and item["target"]["name"] == "step_fixtures")
     command = [binary, "--exact", "every_fixture_round_trips_within_one_micrometre", "--test-threads=1"]
     samples = []
     for index in range(4):
         started = time.perf_counter()
-        result = subprocess.run(command, cwd=root / "crates/geometry", capture_output=True, text=True, check=True)
+        result = subprocess.run(command, cwd=root / "crates/geometry", capture_output=True, text=True)
         (output / f"step-{index}.log").write_text(result.stdout + result.stderr)
         elapsed = time.perf_counter() - started
+        result.check_returncode()
         if "test result: ok. 1 passed; 0 failed;" not in result.stdout:
             raise RuntimeError("STEP oracle did not run exactly once")
         if index:

@@ -1712,6 +1712,9 @@ pub fn process_viewport_commands(
     }
 }
 
+/// Apply one viewport command to the native window, update viewport information,
+/// or queue an action for the integration to handle. `TitlebarButtonsHidden`
+/// changes the titlebar buttons on macOS and has no effect on other platforms.
 fn process_viewport_command(
     egui_ctx: &egui::Context,
     window: &Window,

@@ -4,7 +4,9 @@ This migration replaces the UI/kernel split with SolidCraft release `v0.61.0`,
 commit `4779e45a4dc7e81bded1b43a708281fc55cd3988`. The before geometry state is
 PCBcraft `d29f70128c16e116c93d046485b9f81f670ad5d4`; the after state is the source
 in the commit introducing this directory. `samples.json` fingerprints the
-relevant after sources and the retained raw evidence. The source audit found one
+relevant after sources and the retained raw evidence at `after_measured_revision`.
+Later review fixes retain these measured fingerprints rather than relabelling
+the original samples. The source audit found one
 SolidCraft Git revision, no duplicate SolidCraft package names and no imported
 SolidCraft application/document engine. No crates.io package version changed.
 
