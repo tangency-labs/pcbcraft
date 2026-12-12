@@ -118,7 +118,7 @@
   stackup again; it replaces `signal_layer`, `reference_layers`, `topology`, `selector` and the cover
   inputs, and a missing or invalid field is refused by name. Over a surface signal the cover height
   and Dk come from `cover_height_nm` and `cover_dk_millionths` when given (source `request`),
-  otherwise from that side's recorded [solder mask](../pcb/board-materials.md#solder-mask-entries)
+  otherwise from that side's solder mask recorded in the [stackup](../pcb/board-materials.md)
   (source `stackup_mask_965`); an unrecorded mask is `unresolved`, never zero. Set `uncoated` to
   declare a bare surface. Each result has one `status`: `calculated` (a built-in estimate),
   `qualified` (field-solved for this cross-section), `external` (an imported value), `unresolved` or
