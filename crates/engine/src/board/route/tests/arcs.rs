@@ -266,22 +266,32 @@ fn arc_board_preparation_resumes_in_bounded_steps_and_matches_the_synchronous_qu
     assert_eq!(s.plan_route(&prepared, &request, DEFAULT_BUDGET, &|| false).unwrap(), expected);
 }
 
-/// Straight-only copper edits still refuse a board with arcs, including through a captured
-/// preparation context, so a route job is the only copper edit that accepts the stored arcs.
+/// Both direct and prepared track moves preserve circular copper and undo together with it.
 #[test]
-fn non_route_copper_edits_still_refuse_arc_boards() {
+fn direct_and_prepared_track_moves_preserve_arc_boards() {
     let mut s = blank_board();
     let front = copper_layers(&s)[0];
     add(&mut s, ADD_TRACKS, json!({"layer":front,"width_nm":WIDTH,"points":[p(0, 30 * MM), p(4 * MM, 30 * MM)]}));
     let track = view(&s).tracks()[0].id;
-    add_arc(&mut s);
+    let arc = add_arc(&mut s);
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
-    let unsupported = CommandError::Unavailable(crate::board::arc::UNSUPPORTED.into());
-    let context = s.copper_preparation(view(&s).target).unwrap();
-    let moved = json!({"board":view(&s).target.board,"tracks":[track],"dx_nm":MM,"dy_nm":0,"expected_revision":s.revision()});
-    assert_eq!(s.prepare_copper_edit_with(&context, crate::MOVE_TRACKS, &moved).err().unwrap(), unsupported);
-    assert_eq!(s.apply(crate::MOVE_TRACKS, &moved).unwrap_err(), unsupported);
-    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    for prepared in [false, true] {
+        let moved = json!({"board":view(&s).target.board,"tracks":[track],"dx_nm":MM,"dy_nm":0,"expected_revision":s.revision()});
+        if prepared {
+            let context = s.copper_preparation(view(&s).target).unwrap();
+            let mut job = s.prepare_copper_edit_with(&context, crate::MOVE_TRACKS, &moved).unwrap();
+            while !job.step(5) {}
+            let edit = job.take_result().unwrap().unwrap();
+            assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+            s.commit_copper_edit(edit).unwrap();
+        } else {
+            s.apply(crate::MOVE_TRACKS, &moved).unwrap();
+        }
+        assert_eq!(view(&s).tracks()[0].start, p(MM, 30 * MM));
+        assert_eq!(view(&s).arc_tracks(), std::slice::from_ref(&arc));
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
 }
 
 /// [`blank_board`] with an 8 x 8 grid of separate front-layer semicircles of radius 0.5 mm.

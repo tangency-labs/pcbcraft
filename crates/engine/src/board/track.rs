@@ -82,15 +82,22 @@ pub(crate) mod chains;
 pub mod fanout;
 pub use fanout::FANOUT_PADS;
 mod locks;
+mod loops;
 mod merge;
 mod net_join;
 pub mod preparation;
+pub(in crate::board) mod profile_connectivity;
+#[cfg(test)]
+mod profile_connectivity_tests;
+pub(in crate::board) mod profile_material;
+pub(in crate::board) mod profile_pieces;
 mod replace_path;
 pub use replace_path::REPLACE_TRACK_PATH;
 pub mod meander;
 mod tune;
 pub use tune::TUNE_TRACK_LENGTH;
 pub mod replacements;
+pub(in crate::board) use profile_connectivity::profile_pad_connections;
 /// A directly dragged segment retains its source UUID, layer and width.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -142,10 +149,13 @@ pub(crate) fn dragged_span(track: &Track, points: &[Point]) -> usize {
 }
 
 pub(crate) use locks::protect_locked;
+pub use loops::LoopRemovalReport;
 #[cfg(test)]
 mod capacity_tests;
 #[cfg(test)]
 mod lock_tests;
+#[cfg(test)]
+mod loop_tests;
 #[cfg(test)]
 mod merge_tests;
 
@@ -229,6 +239,10 @@ pub struct Via {
     /// Lock intent travels with this via through native save and clipboard copies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
+    /// The stitch group this via was placed with, so the group can be removed together.
+    /// Omitted for vias outside any group; copies and pastes drop it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "stored_stitch_group")]
+    pub stitch_group: Option<Uuid>,
     /// Authored fabrication protection; omission follows the board default. An explicit null is refused.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::via_protection::stored")]
     pub protection: Option<super::via_protection::ViaProtection>,
@@ -238,6 +252,15 @@ pub struct Via {
     /// Authored face markings; the native board document owns their encoding.
     #[serde(skip)]
     pub test_points: super::test_points::Flags,
+}
+
+/// A present stitch group must be a non-nil UUID, not null. An absent field defaults to `None`.
+fn stored_stitch_group<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Uuid>, D::Error> {
+    let group = Uuid::deserialize(deserializer)?;
+    if group.is_nil() {
+        return Err(serde::de::Error::custom("a via needs a non-nil stitch group when one is set"));
+    }
+    Ok(Some(group))
 }
 
 impl Via {
@@ -251,16 +274,18 @@ impl Via {
         value
     }
 
-    /// Reject nil identities, out-of-range positions, and drills that do not fit inside the pad.
+    /// Reject nil identities (including a nil net assignment or stitch group), out-of-range
+    /// positions, and drills that do not fit inside the pad.
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.id.is_nil()
             || self.net_assignment.is_some_and(|a| a.project.is_nil() || a.scope.id.is_nil() || a.net.is_nil())
+            || self.stitch_group.is_some_and(|group| group.is_nil())
             || !crate::wire::valid_point(&self.at)
             || !(MIN_VIA_DRILL_NM..self.diameter_nm).contains(&self.drill_nm)
             || self.diameter_nm > MAX_VIA_DIAMETER_NM
         {
             return Err(format!(
-                "a via needs a non-nil identity, a bounded position, a diameter up to {MAX_VIA_DIAMETER_NM} nm and a drill from {MIN_VIA_DRILL_NM} nm up to but smaller than its diameter"
+                "a via needs a non-nil identity, a non-nil stitch group when one is set, a bounded position, a diameter up to {MAX_VIA_DIAMETER_NM} nm and a drill from {MIN_VIA_DRILL_NM} nm up to but smaller than its diameter"
             ));
         }
         Ok(())
@@ -1249,14 +1274,32 @@ impl IslandBuilder {
         self.advance(self.parent.len(), budget)
     }
 
-    /// Join each remaining node before `end` to every lower-numbered node whose copper touches it on a
-    /// shared layer. Each pair is decided once, from its higher node, by the same predicate
-    /// whatever the index returns, so the islands do not depend on the lookup strategy.
+    /// Advance the authored/contact projection with its existing pad-tie and tangency rules.
     fn advance(&mut self, end: usize, budget: usize) -> bool {
+        match self.advance_with(end, budget, 0.0, |builder, i, j| {
+            Ok::<_, std::convert::Infallible>(
+                builder.routed_contact(i, j)
+                    && (i >= builder.direct_pad_ties.len() || !allows_direct_pad_tie(builder.direct_pad_ties[i], builder.direct_pad_ties[j])),
+            )
+        }) {
+            Ok(done) => done,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Enumerate each lower-numbered candidate once and join only contacts admitted by the caller.
+    /// A refusal aborts this disposable build rather than exposing the partly joined roots.
+    fn advance_with<E>(
+        &mut self,
+        end: usize,
+        budget: usize,
+        margin: f64,
+        mut contact: impl FnMut(&Self, usize, usize) -> Result<bool, E>,
+    ) -> Result<bool, E> {
         for _ in 0..budget {
             let i = self.node;
             if i >= end {
-                return true;
+                return Ok(true);
             }
             // In tests count the same work envelope as the scheduler's budget: lookup,
             // every visited branch/leaf (including pruned visits), and end-of-source steps.
@@ -1267,7 +1310,7 @@ impl IslandBuilder {
             let next = match (&mut self.nearby, &self.index) {
                 (Nearby::Lookup, index) => {
                     if let Some(index) = index {
-                        index.begin(&mut self.search, 0.);
+                        index.begin(&mut self.search, margin);
                     }
                     self.nearby = Nearby::Active(i);
                     continue;
@@ -1288,9 +1331,7 @@ impl IslandBuilder {
             {
                 self.walk_work.candidates += 1;
             }
-            if self.routed_contact(i, j)
-                && (i >= self.direct_pad_ties.len() || !allows_direct_pad_tie(self.direct_pad_ties[i], self.direct_pad_ties[j]))
-            {
+            if contact(self, i, j)? {
                 join(&mut self.parent, i, j);
                 #[cfg(test)]
                 {
@@ -1298,7 +1339,7 @@ impl IslandBuilder {
                 }
             }
         }
-        self.node >= end
+        Ok(self.node >= end)
     }
 
     /// Test one pair in node order (`i > j`). Through vias span all copper layers. The
@@ -1939,7 +1980,7 @@ pub struct LayerChange {
 }
 
 /// Parse an optional list of unique existing IDs; absent means none.
-fn ids(params: &Value, name: &str, existing: impl Fn(&Uuid) -> bool) -> Result<BTreeSet<Uuid>, CommandError> {
+pub(super) fn ids(params: &Value, name: &str, existing: impl Fn(&Uuid) -> bool) -> Result<BTreeSet<Uuid>, CommandError> {
     if params.get(name).is_none() {
         return Ok(BTreeSet::new());
     }
@@ -1973,6 +2014,28 @@ impl Session {
         let created = prepared.take_created();
         self.commit_copper_edit(prepared)?;
         Ok(created)
+    }
+
+    /// Run `pcb.add_tracks` through the shared copper-preparation pipeline and return its
+    /// loop-removal diff (and revision), plus the created track and via IDs when published.
+    /// On a dry run, nothing changes and undo is untouched.
+    pub(crate) fn add_tracks_with_report(&mut self, params: &Value) -> Result<Value, CommandError> {
+        let mut job = self.prepare_copper_edit(ADD_TRACKS, params)?;
+        while !job.step(usize::MAX) {}
+        let mut prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("copper preparation returned no result".into()))?;
+        let board = prepared.source().target().board;
+        let dry_run = prepared.dry_run();
+        let report = prepared.loop_removal().map(|report| report.report(board, dry_run));
+        let created = prepared.take_created();
+        self.commit_copper_edit(prepared)?;
+        let mut result = match report {
+            Some(report) => json!({"revision": self.revision(), "loop_removal": report}),
+            None => json!({"revision": self.revision()}),
+        };
+        if let (Some(created), Some(fields)) = (created, result.as_object_mut()) {
+            fields.extend(created.report());
+        }
+        Ok(result)
     }
 }
 
@@ -2233,6 +2296,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                     id,
                     net_assignment: None,
                     locked: false,
+                    stitch_group: None,
                     protection: None,
                     at: pair[0],
                     diameter_nm,
@@ -2256,6 +2320,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                 id,
                 net_assignment: None,
                 locked: false,
+                stitch_group: None,
                 protection: None,
                 at: points[change.at],
                 diameter_nm,
@@ -2277,6 +2342,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             id,
             net_assignment: promoted.as_ref().map(|(_, a)| *a),
             locked: false,
+            stitch_group: None,
             protection: None,
             at,
             diameter_nm,

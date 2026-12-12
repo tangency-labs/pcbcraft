@@ -15,6 +15,8 @@ pub use corners::{CornerStyle, EDIT_OUTLINE_CORNERS, OutlineCornerPlan, eligible
 /// Add an open or closed graphic on a non-copper layer. Copper uses the conductive track commands.
 pub const ADD_DRAWING: &str = "pcb.add_drawing";
 /// Replace one graphic's vertices while retaining its identity and layer.
+/// The edit replaces the graphic's circular-arc edges too: omitting `arcs` clears
+/// any existing arcs and leaves every edge straight.
 pub const SET_DRAWING: &str = "pcb.set_drawing";
 /// Remove one graphic without changing its layer or other board objects.
 pub const DELETE_DRAWING: &str = "pcb.delete_drawing";
@@ -25,8 +27,62 @@ pub(crate) const MAX_FILLED_POINTS: usize = 2048;
 const MAX_TOTAL_FILLED_POINTS: usize = 16_384;
 const MAX_TOTAL_TEXT_CHARS: usize = 4096;
 
+/// One circular-arc edge on a drawing, replacing the straight segment from `points[edge]` to
+/// `points[(edge + 1) % points.len()]` with a circular arc around `center` in `direction`
+/// (board coordinates: X right, Y down). Uses the same integer-nm center and 1 nm endpoint
+/// contract as circular copper tracks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct DrawingArc {
+    pub edge: usize,
+    pub center: Point,
+    pub direction: super::arc::Direction,
+}
+
+/// Decode a `Point` strictly from a JSON object map, rejecting positional `[x, y]` arrays.
+fn deserialize_point_map<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Point, D::Error> {
+    struct PointObject;
+    impl<'de> serde::de::Visitor<'de> for PointObject {
+        type Value = Point;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a circular arc edge center object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            Point::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(PointObject)
+}
+
+impl<'de> Deserialize<'de> for DrawingArc {
+    /// Require an object and reject unknown or repeated members, including in the center.
+    /// Native storage and MCP's raw-wire check both use this codec before JSON normalization.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawDrawingArc {
+            edge: usize,
+            #[serde(deserialize_with = "deserialize_point_map")]
+            center: Point,
+            direction: super::arc::Direction,
+        }
+        struct ArcObject;
+        impl<'de> serde::de::Visitor<'de> for ArcObject {
+            type Value = DrawingArc;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a circular arc edge object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let raw = RawDrawingArc::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(DrawingArc { edge: raw.edge, center: raw.center, direction: raw.direction })
+            }
+        }
+        deserializer.deserialize_map(ArcObject)
+    }
+}
+
 /// An independently selectable non-copper layer graphic. Missing stroke width preserves
 /// legacy Board Outline hairlines; new technical graphics carry an explicit physical width.
+/// Optional circular-arc edges replace individual straight segments by index.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Drawing {
@@ -39,6 +95,8 @@ pub struct Drawing {
     pub filled: bool,
     #[serde(default, deserialize_with = "explicit_stroke", skip_serializing_if = "Option::is_none")]
     pub stroke_nm: Option<i64>,
+    #[serde(default, deserialize_with = "nonempty_arcs", skip_serializing_if = "Vec::is_empty")]
+    pub arcs: Vec<DrawingArc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<Text>,
 }
@@ -68,6 +126,15 @@ pub enum VerticalAlign {
 /// An omitted width retains a legacy hairline; an explicitly present width cannot be null.
 fn explicit_stroke<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<i64>, D::Error> {
     i64::deserialize(value).map(Some)
+}
+
+/// Omitted arcs stay empty; an explicitly serialized empty array or null is refused.
+fn nonempty_arcs<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Vec<DrawingArc>, D::Error> {
+    let arcs = Vec::<DrawingArc>::deserialize(value)?;
+    if arcs.is_empty() {
+        return Err(serde::de::Error::custom("an explicit arcs array must be nonempty"));
+    }
+    Ok(arcs)
 }
 
 /// Additional technical layers do not invent a copper stackup or rebind legacy footprints.
@@ -119,21 +186,35 @@ impl BoardView<'_> {
         layers
     }
 
-    /// The Board Outline's bounding box as (min, max) corners, from every outline drawing, or
-    /// None when the board has no outline geometry.
+    /// The Board Outline's bounding box as (min, max) corners, from every outline drawing
+    /// including circular-arc extrema, or None when the board has no outline geometry.
     pub fn outline_bounds(self) -> Option<(Point, Point)> {
         let layers = self.layers();
-        let points: Vec<Point> = self
+        let outline: Vec<Drawing> = self
             .drawings()
             .into_iter()
             .filter(|drawing| layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline))
             .chain(self.footprint_outline().filter(|drawing| !drawing.closed))
-            .flat_map(|drawing| drawing.points)
             .collect();
-        let first = *points.first()?;
-        Some(points.iter().fold((first, first), |(min, max), p| {
-            (Point { x_nm: min.x_nm.min(p.x_nm), y_nm: min.y_nm.min(p.y_nm) }, Point { x_nm: max.x_nm.max(p.x_nm), y_nm: max.y_nm.max(p.y_nm) })
-        }))
+        let first = outline.iter().find_map(|drawing| drawing.points.first().copied())?;
+        let mut min = first;
+        let mut max = first;
+        for drawing in &outline {
+            for p in &drawing.points {
+                min = Point { x_nm: min.x_nm.min(p.x_nm), y_nm: min.y_nm.min(p.y_nm) };
+                max = Point { x_nm: max.x_nm.max(p.x_nm), y_nm: max.y_nm.max(p.y_nm) };
+            }
+            for arc in &drawing.arcs {
+                if let Some(&start) = drawing.points.get(arc.edge)
+                    && let Some(&end) = drawing.points.get((arc.edge + 1) % drawing.points.len())
+                {
+                    let bounds = super::geometry::arc_bounds(super::geometry::ArcEdge { center: arc.center, start, end, direction: arc.direction });
+                    min = Point { x_nm: min.x_nm.min(bounds[0]), y_nm: min.y_nm.min(bounds[1]) };
+                    max = Point { x_nm: max.x_nm.max(bounds[2]), y_nm: max.y_nm.max(bounds[3]) };
+                }
+            }
+        }
+        Some((min, max))
     }
 
     /// Resolve authored drawings and the earlier local rectangle preview without mutating a file.
@@ -177,6 +258,7 @@ impl BoardView<'_> {
             closed: true,
             filled: false,
             stroke_nm: None,
+            arcs: Vec::new(),
             text: None,
         })
     }
@@ -230,15 +312,16 @@ impl Drawing {
         paths
     }
 
-    /// Bound path size and coordinates, rejecting collapsed segments and duplicated closing
-    /// vertices and out-of-range physical widths. Open paths are valid editing state;
-    /// closure never depends on a screen tolerance.
+    /// Bound path size and coordinates, rejecting collapsed segments, duplicated closing
+    /// vertices, out-of-range physical widths and invalid circular-arc edges. Open paths are
+    /// valid editing state; closure never depends on a screen tolerance.
     pub(crate) fn validate(&self) -> Result<(), String> {
         if let Some(style) = &self.text {
             if self.id.is_nil()
                 || self.layer.is_nil()
                 || self.closed
                 || self.filled
+                || !self.arcs.is_empty()
                 || self.points.len() != 1
                 || !crate::wire::valid_point(&self.points[0])
                 || style.content.trim().is_empty()
@@ -254,17 +337,23 @@ impl Drawing {
             }
             return Ok(());
         }
+        let min_points = if self.closed && self.arcs.is_empty() { 3 } else { 2 };
         let max_points = if self.filled { MAX_FILLED_POINTS } else { MAX_POINTS };
         if self.id.is_nil()
             || self.layer.is_nil()
             || (self.filled && !self.closed)
-            || !((if self.closed { 3 } else { 2 })..=max_points).contains(&self.points.len())
+            || !(min_points..=max_points).contains(&self.points.len())
             || self.points.iter().any(|point| !crate::wire::valid_point(point))
             || self.points.windows(2).any(|pair| pair[0] == pair[1])
             || (self.closed && self.points.first() == self.points.last())
             || self.stroke_nm.is_some_and(|width| !(super::track::MIN_WIDTH_NM..=super::track::MAX_WIDTH_NM).contains(&width))
         {
-            return Err(format!("a drawing needs a non-nil identity/layer, 2–{max_points} bounded points and a closed path for fill"));
+            return Err(format!(
+                "a drawing needs a non-nil identity/layer, {min_points}–{max_points} bounded distinct consecutive points and a closed path for fill"
+            ));
+        }
+        if self.filled && !self.arcs.is_empty() {
+            return Err("filled silkscreen polygons cannot carry circular-arc edges".into());
         }
         if self.filled {
             let path = pcbcraft_geometry::substrate::OutlinePath {
@@ -272,6 +361,16 @@ impl Drawing {
                 closed: true,
             };
             pcbcraft_geometry::substrate::outline_contours(&[path]).map_err(|error| format!("invalid filled polygon: {error}"))?;
+        }
+        let edge_count = if self.closed { self.points.len() } else { self.points.len().saturating_sub(1) };
+        let mut seen = BTreeSet::new();
+        for arc in &self.arcs {
+            if arc.edge >= edge_count || !seen.insert(arc.edge) {
+                return Err("arc edge index is out of range or duplicated".into());
+            }
+            let start = self.points[arc.edge];
+            let end = self.points[(arc.edge + 1) % self.points.len()];
+            super::arc::validate_arc_geometry(arc.center, start, end)?;
         }
         Ok(())
     }
@@ -356,8 +455,9 @@ impl Drawings {
         }
         validate_limits(&self.items)?;
         let mut ids = BTreeSet::new();
-        for item in &self.items {
+        for item in &mut self.items {
             item.validate()?;
+            item.arcs.sort_by_key(|arc| arc.edge);
             if !ids.insert(item.id) || !layers.get(&item.layer).is_some_and(|layer| item.accepts_layer(layer.purpose)) {
                 return Err("duplicate graphic, unknown/copper layer, or missing technical stroke width".into());
             }
@@ -372,6 +472,8 @@ impl Session {
     /// Create, replace or delete one layer graphic atomically. No view state, footprint placement
     /// or connectivity changes; stale/unknown addresses and invalid paths preserve undo and bytes.
     /// Returns the new drawing's ID when `pcb.add_drawing` published one, otherwise `None`.
+    /// `pcb.set_drawing` replaces the arc list as a whole: omitting `arcs` clears existing
+    /// arcs, so callers that change only vertices must resend the arcs they want to keep.
     pub(crate) fn edit_board_drawing(&mut self, command: &str, params: &Value) -> Result<Option<Uuid>, CommandError> {
         let mut created = None;
         self.check_revision(params)?;
@@ -392,6 +494,7 @@ impl Session {
             {
                 data.layers.push(record);
             }
+            let arcs = parse_drawing_arcs(params)?;
             let id = crate::fresh_id()?;
             created = Some(id);
             data.items.push(Drawing {
@@ -410,6 +513,7 @@ impl Session {
                     .map(|value| serde_json::from_value(value.clone()))
                     .transpose()
                     .map_err(|error| CommandError::InvalidParams(error.to_string()))?,
+                arcs,
             });
         } else {
             let id: Uuid = serde_json::from_value(params["drawing"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
@@ -431,6 +535,7 @@ impl Session {
                     data.items[index].stroke_nm =
                         Some(serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?);
                 }
+                data.items[index].arcs = parse_drawing_arcs(params)?;
             }
         }
         data.validate(project).map_err(CommandError::InvalidParams)?;
@@ -446,12 +551,33 @@ impl Session {
     }
 }
 
+/// Parse optional circular-arc edges with a consistent invalid-parameter prefix.
+fn parse_drawing_arcs(params: &Value) -> Result<Vec<DrawingArc>, CommandError> {
+    params
+        .get("arcs")
+        .map(|value| serde_json::from_value::<Vec<DrawingArc>>(value.clone()))
+        .transpose()
+        .map_err(|error| CommandError::InvalidParams(format!("invalid circular arc edge: {error}")))
+        .map(Option::unwrap_or_default)
+}
+
 /// Describe editable geometry without assuming closure or claiming manufacturing validity.
 pub(crate) fn geometry_schema(maximum: usize) -> Value {
     json!({"type":"array","minItems":2,"maxItems":maximum,"items":{"type":"object","properties":{
         "x_nm":{"type":"integer","minimum":-crate::schematic::MAX_CENTER_NM,"maximum":crate::schematic::MAX_CENTER_NM},
         "y_nm":{"type":"integer","minimum":-crate::schematic::MAX_CENTER_NM,"maximum":crate::schematic::MAX_CENTER_NM}
     },"required":["x_nm","y_nm"],"additionalProperties":false}})
+}
+
+/// Catalog vocabulary for optional circular-arc edges on a drawing polyline.
+pub(crate) fn arcs_schema() -> Value {
+    json!({"type":"array","maxItems":MAX_POINTS,"items":{"type":"object","additionalProperties":false,
+    "required":["edge","center","direction"],
+    "properties":{
+        "edge":{"type":"integer","minimum":0,"maximum":MAX_POINTS - 1},
+        "center":crate::point_schema(),
+        "direction":{"type":"string","enum":["clockwise","counterclockwise"]}
+    }}})
 }
 
 #[cfg(test)]

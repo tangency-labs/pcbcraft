@@ -27,7 +27,9 @@ class LibrarySchemaTests(unittest.TestCase):
         cls.symbol = checker.read_json(ROOT / "examples/native-parts/symbols/resistor.json")
 
     def test_land_pattern_command_source_and_family(self):
-        contracts = checker.read_json(ROOT / "docs/schemas/command-contracts.json")["commands"]
+        # The generated command catalog is repository metadata, not a native library record.
+        with (ROOT / "docs/schemas/command-contracts.json").open(encoding="utf-8") as snapshot:
+            contracts = json.load(snapshot, object_pairs_hook=checker.distinct_object)["commands"]
         schema = checker.Draft202012Validator(contracts["library.check_land_pattern_deviation"]["params"])
         chip = {"family": "chip", "density": "b", "nominal_length_nm": 1600000,
                 "lead_span": {"min_nm": 1500000.0, "max_nm": 1700000},

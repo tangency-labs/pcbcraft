@@ -26,10 +26,10 @@ use super::{
 
 const SIZE: [usize; 2] = [384, 216];
 /// Twenty micrometers is below one pixel on a typical card-sized board.
-const CHORD_NM: i64 = 20_000;
+pub(super) const CHORD_NM: i64 = 20_000;
 const MAX_BOARD_INPUT: usize = 12_000;
 const MAX_BOARD_SILK_INPUT: usize = 2_048;
-const MAX_RASTER_WORK: usize = 12_000_000;
+pub(super) const MAX_RASTER_WORK: usize = 12_000_000;
 
 /// One transparent still image owned by the preview cache. Upload lazily on the UI thread.
 pub(crate) struct Thumbnail(Mutex<Picture>);
@@ -133,11 +133,14 @@ fn thumbnail_detail(board: BoardView<'_>, layers: &[Layer]) -> Option<Detail> {
     let front_silk = layers.iter().find(|layer| layer.side == Some(Side::Front) && layer.purpose == LayerPurpose::Silkscreen).map(|layer| layer.id);
     let outline = board.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id).collect::<Vec<_>>();
     for drawing in board.drawings() {
+        let arc_extra = 3usize.saturating_mul(drawing.arcs.len());
         if Some(drawing.layer) == front_silk {
-            board_silk =
-                board_silk.saturating_add(drawing.points.len()).saturating_add(drawing.text.as_ref().map_or(0, |text| text_cost(text.content.len())));
+            board_silk = board_silk
+                .saturating_add(drawing.points.len())
+                .saturating_add(arc_extra)
+                .saturating_add(drawing.text.as_ref().map_or(0, |text| text_cost(text.content.len())));
         } else if Some(drawing.layer) == front_mask || outline.contains(&drawing.layer) {
-            remaining = remaining.checked_sub(drawing.points.len())?;
+            remaining = remaining.checked_sub(drawing.points.len().saturating_add(arc_extra))?;
         }
     }
     for id in footprint_ids {
@@ -180,7 +183,7 @@ fn text_cost(bytes: usize) -> usize {
 }
 
 /// Bounds in the supplied frame, ignoring any non-finite vertices.
-fn bounds(points: impl IntoIterator<Item = Vec3>) -> Bounds {
+pub(super) fn bounds(points: impl IntoIterator<Item = Vec3>) -> Bounds {
     let mut bounds = Bounds::EMPTY;
     for point in points {
         bounds.add(point);
@@ -190,7 +193,8 @@ fn bounds(points: impl IntoIterator<Item = Vec3>) -> Bounds {
 
 /// Fixed-size orthographic image with per-pixel depth so triangles can be consumed as the
 /// 3D scene emits them. Raster work and retained memory are independent of triangle storage.
-struct Raster {
+pub(super) struct Raster {
+    size: [usize; 2],
     center: Vec3,
     pixels_per_mm: f64,
     colors: Vec<Color32>,
@@ -201,26 +205,32 @@ struct Raster {
 impl Raster {
     /// Frame the complete stock silhouette with a margin for raised copper, mask and ink.
     fn new(bounds: Bounds) -> Result<Self, &'static str> {
-        let [width, height] = SIZE.map(|dimension| dimension as f64);
+        Self::new_sized(bounds, SIZE, MAX_RASTER_WORK)
+    }
+
+    /// Frame the complete stock silhouette in a caller-selected pixel buffer and work budget.
+    pub(super) fn new_sized(bounds: Bounds, size: [usize; 2], budget: usize) -> Result<Self, &'static str> {
+        let [width, height] = size.map(|dimension| dimension as f64);
         let pixels_per_mm = 0.88 * (width / (bounds.max.x - bounds.min.x)).min(height / (bounds.max.y - bounds.min.y));
         if bounds.is_empty() || !pixels_per_mm.is_finite() || pixels_per_mm <= 0.0 {
             return Err("no finite visible board surface");
         }
-        let size = SIZE[0] * SIZE[1];
+        let pixels = size[0].checked_mul(size[1]).ok_or("snapshot pixel count overflow")?;
         Ok(Self {
+            size,
             center: bounds.center(),
             pixels_per_mm,
-            colors: vec![Color32::TRANSPARENT; size],
-            depths: vec![f64::NEG_INFINITY; size],
-            budget: Some(MAX_RASTER_WORK),
+            colors: vec![Color32::TRANSPARENT; pixels],
+            depths: vec![f64::NEG_INFINITY; pixels],
+            budget: Some(budget),
         })
     }
 
     /// Rasterize one orthographic triangle. Screen Y increases down and depth increases toward
     /// the eye. Once the work budget is consumed, no further pixels are tested.
-    fn draw(&mut self, points: [Vec3; 3], color: Color32) {
+    pub(super) fn draw(&mut self, points: [Vec3; 3], color: Color32) {
         let Some(budget) = self.budget else { return };
-        let [width, height] = SIZE.map(|dimension| dimension as f64);
+        let [width, height] = self.size.map(|dimension| dimension as f64);
         let [a, b, c] = points.map(|point| {
             Vec3::new(
                 (point.x - self.center.x) * self.pixels_per_mm + width * 0.5,
@@ -249,7 +259,7 @@ impl Raster {
                     continue;
                 }
                 let depth = wa * a.z + wb * b.z + wc * c.z;
-                let index = y * SIZE[0] + x;
+                let index = y * self.size[0] + x;
                 if depth > self.depths[index] {
                     self.depths[index] = depth;
                     self.colors[index] = color;
@@ -258,15 +268,33 @@ impl Raster {
         }
     }
 
-    /// A completed image may be composited at any aspect ratio; incomplete data is discarded.
-    fn finish(self) -> Result<ColorImage, &'static str> {
+    /// Nearest in-bounds pixel to a projected point, for subpixel snapshot coverage.
+    pub(super) fn nearest_pixel(&self, point: Vec3) -> Option<[usize; 2]> {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return None;
+        }
+        let [width, height] = self.size.map(|dimension| dimension as f64);
+        let x = ((point.x - self.center.x) * self.pixels_per_mm + width * 0.5).floor().clamp(0.0, width - 1.0) as usize;
+        let y = ((point.y - self.center.y) * self.pixels_per_mm + height * 0.5).floor().clamp(0.0, height - 1.0) as usize;
+        Some([x, y])
+    }
+
+    /// Complete the rasterized image without rejecting empty subpixel coverage. Incomplete
+    /// budget-exhausted images are still discarded.
+    pub(super) fn finish_unchecked(self) -> Result<ColorImage, &'static str> {
         if self.budget.is_none() {
             return Err("board exceeds the preview raster work budget");
         }
-        if !self.colors.iter().any(|&color| color != Color32::TRANSPARENT) {
+        Ok(ColorImage::new(self.size, self.colors))
+    }
+
+    /// A completed image may be composited at any aspect ratio; incomplete data is discarded.
+    pub(super) fn finish(self) -> Result<ColorImage, &'static str> {
+        let image = self.finish_unchecked()?;
+        if !image.pixels.iter().any(|&color| color != Color32::TRANSPARENT) {
             return Err("board surface contains no visible pixels");
         }
-        Ok(ColorImage::new(SIZE, self.colors))
+        Ok(image)
     }
 }
 

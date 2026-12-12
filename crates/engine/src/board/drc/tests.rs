@@ -26,6 +26,12 @@ fn count(report: &Report, kind: Kind) -> usize {
     report.counts.get(&kind).copied().unwrap_or(0)
 }
 
+/// The findings that name at least one board item, leaving out board-wide findings that name
+/// none (such as connections that could not be checked on a board without accepted connectivity).
+fn item_findings(report: &Report) -> Vec<&Violation> {
+    report.violations.iter().filter(|violation| !violation.items.is_empty()).collect()
+}
+
 /// The two pad centers of a footprint whose pads are on two different accepted nets.
 fn two_net_pads(s: &Session) -> (Point, Point) {
     let f = view(s).footprints().find(|f| f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net).unwrap();
@@ -599,6 +605,603 @@ fn copper_starting_on_the_outline_is_marked_off_the_board() {
         assert_eq!(found.len(), 1, "{report:#?}");
         assert_eq!((found[0].kind, found[0].message.as_str()), (Kind::OutsideBoard, "Copper lies outside the Board Outline"));
         assert_eq!(found[0].at, Point { x_nm: 28_000_000, y_nm: 30_000_000 });
+    }
+}
+
+/// Build a 40×30 mm rounded-rectangle Board Outline with r = 3 mm corners as four straight edges
+/// and four clockwise circular arcs through the shared drawing command.
+fn rounded_rectangle_board() -> Session {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    let points = [
+        p(3_000_000, 0),
+        p(37_000_000, 0),
+        p(40_000_000, 3_000_000),
+        p(40_000_000, 27_000_000),
+        p(37_000_000, 30_000_000),
+        p(3_000_000, 30_000_000),
+        p(0, 27_000_000),
+        p(0, 3_000_000),
+    ];
+    let arcs = [
+        json!({"edge":1,"center":p(37_000_000, 3_000_000),"direction":"clockwise"}),
+        json!({"edge":3,"center":p(37_000_000, 27_000_000),"direction":"clockwise"}),
+        json!({"edge":5,"center":p(3_000_000, 27_000_000),"direction":"clockwise"}),
+        json!({"edge":7,"center":p(3_000_000, 3_000_000),"direction":"clockwise"}),
+    ];
+    s.apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"arcs":arcs,"closed":true,"expected_revision":s.revision()})).unwrap();
+    s
+}
+
+/// Rounded-rectangle board (40×30 mm, r = 3 mm corners): edge-clearance DRC measures radial
+/// distance to the true circular arc, not its chord. At the default 0.3 mm edge-clearance rule
+/// built into the engine, copper 0.29 mm from the arc
+/// reports exactly one edge-clearance violation, while copper 0.31 mm from the arc passes.
+/// Save, reopen and save again produce identical bytes.
+#[test]
+fn rounded_rectangle_arc_edge_clearance_and_round_trip() {
+    use crate::persistence::{decode_documents, encode_documents};
+
+    let via_at = |s: &mut Session, radial_gap_nm: i64| {
+        // Via diameter 1.0 mm (radius 0.5 mm) placed along the 45° diagonal of the top-right
+        // r = 3 mm corner arc centered at (37, 3) mm. Both 0.29 mm and 0.31 mm gaps place the
+        // center outside the corner chord (r / sqrt(2) ≈ 2.121 mm), proving true-arc geometry.
+        let r_arc = 3_000_000_f64;
+        let r_via = 500_000_f64;
+        let center_dist = r_arc - r_via - radial_gap_nm as f64;
+        let offset = (center_dist / std::f64::consts::SQRT_2).round() as i64;
+        s.apply(
+            ADD_VIA,
+            &json!({"at":{"x_nm":37_000_000 + offset,"y_nm":3_000_000 - offset},"via_diameter_nm":1_000_000,"via_drill_nm":400_000,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    };
+
+    let mut close = rounded_rectangle_board();
+    via_at(&mut close, 290_000);
+    let report = check(&close);
+    assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
+    assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
+    let finding = report.violations.iter().find(|v| v.kind == Kind::EdgeClearance).unwrap();
+    let radial_nm = ((finding.at.x_nm - 37_000_000) as f64).hypot((finding.at.y_nm - 3_000_000) as f64);
+    assert!(
+        (radial_nm - 2_855_000.0).abs() <= 2.0,
+        "marker should sit midway between via edge (2.71 mm) and arc (3.00 mm): {:?} (r={radial_nm})",
+        finding.at
+    );
+    let expected = close.check_design(&json!({})).unwrap();
+    let mut job = close.design_check_job(&json!({})).unwrap();
+    while !job.step(1) {}
+    assert_eq!(json!(job.take_report().unwrap()), expected);
+
+    let saved = encode_documents(close.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    let mut clear = rounded_rectangle_board();
+    via_at(&mut clear, 310_000);
+    let report = check(&clear);
+    assert_eq!(count(&report, Kind::EdgeClearance), 0, "{report:#?}");
+    assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
+}
+
+/// Curved outline fill must close at shared vertices, including quantized cardinal extremities.
+#[test]
+fn curved_outline_ray_joins_preserve_parity_and_exclude_boundary() {
+    const R: i64 = 5_000_000;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    for (direction, side) in [("clockwise", 1), ("counterclockwise", -1)] {
+        for delta in [-1, 0, 1] {
+            for two_arcs in [true, false] {
+                let mut s = Session::default();
+                s.apply("project.new", &json!({"create_board":true})).unwrap();
+                let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+                let (a, b) = (p(0, -R), p(0, R + delta));
+                let center = p(0, 0);
+                let mut points = vec![a, b];
+                let mut arcs = vec![json!({"edge":0,"center":center,"direction":direction})];
+                if two_arcs {
+                    arcs.push(json!({"edge":1,"center":center,"direction":direction}));
+                } else {
+                    points.push(p(-side * R, 0));
+                }
+                s.apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"arcs":arcs,"closed":true,"expected_revision":s.revision()})).unwrap();
+                let outline = view(&s).outline_edges();
+                assert!(outline.on_board(center));
+                for point in [a, b, p(side * R, 0)] {
+                    assert!(!outline.on_board(point), "curved boundary {point:?}");
+                }
+                if !two_arcs {
+                    assert!(!outline.on_board(p(-side * R / 2, -R / 2)), "straight boundary of curved contour");
+                }
+                for y in [-R - 1, -R, -R + 1, R - 1, R, R + 1] {
+                    for x in [-R / 2, R / 2] {
+                        assert!(!outline.on_board(p(x, y)), "{direction} {delta} {two_arcs}: ({x}, {y})");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Determinant-one crossings can be closer to the query than one f64 ULP at board scale.
+#[test]
+fn mixed_outline_counts_sub_ulp_line_crossings() {
+    const N: i64 = 500_000_000;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let (a, b, c) = (p(0, 0), p(N - 1, N), p(0, N));
+    for (points, edge, direction) in [([a, b, c], 2, "clockwise"), ([c, b, a], 2, "counterclockwise")] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        s.apply(
+            ADD_DRAWING,
+            &json!({"layer":layer,"points":points,"closed":true,"expected_revision":s.revision(),
+            "arcs":[{"edge":edge,"center":p(0,N/2),"direction":direction}]}),
+        )
+        .unwrap();
+        let outline = view(&s).outline_edges();
+        assert!(outline.on_board(p(N - 2, N - 1)), "X intersection is ahead by exactly 1/N nm");
+        assert!(!outline.on_board(p(N - 1, N - 1)), "the next integer X is outside");
+        assert!(!outline.on_board(p(0, 0)), "authored boundary is excluded");
+    }
+}
+
+/// The one-nanometer endpoint allowance is not an inter-contour proximity threshold.
+#[test]
+fn curved_outline_meeting_distinguishes_contact_from_nearness() {
+    use crate::board::arc::Direction::{Clockwise, Counterclockwise};
+    const R: i64 = 5_000_000;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let arc = |x, r: i64, direction| ArcEdge { center: p(x, 0), start: p(x, -r), end: p(x, r), direction };
+    let right = arc(0, R, Clockwise);
+    assert!(!arcs_meet(right, arc(2 * R + 1, R, Counterclockwise)));
+    assert!(arcs_meet(right, arc(2 * R, R, Counterclockwise)), "external tangency");
+    assert!(arcs_meet(right, arc(2 * R - 1, R, Counterclockwise)), "secant");
+    assert!(!arcs_meet(right, arc(0, R - 1, Clockwise)), "one-nm concentric gap");
+    assert!(arcs_meet(right, ArcEdge { start: p(R, 0), end: p(-R, 0), ..right }), "coincident sweeps overlap in the lower right quadrant");
+    let upper_left = ArcEdge { start: p(-R, 0), end: p(-3_000_000, -4_000_000), ..right };
+    assert!(!arcs_meet(right, upper_left), "disjoint sweeps on the same circle");
+    let contour_of = |edge: ContourEdge| {
+        let mut contour = OutlineContour::straight(&[]);
+        contour.bounds = edge.bounds();
+        contour.edges = vec![edge];
+        contour
+    };
+    let right_contour = contour_of(ContourEdge::Arc(right));
+    let line_meets = |a, b| contours_meet(&contour_of(ContourEdge::Line(a, b)), &right_contour);
+    for (x, meets) in [(R + 1, false), (R, true), (R - 1, true), (-R, false)] {
+        assert_eq!(line_meets(p(x, -R), p(x, R)), meets, "line X={x}");
+    }
+    assert!(line_meets(p(0, -R), p(-R, -R)), "shared authored endpoint");
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    for r in [R, R - 1] {
+        s.apply(
+            ADD_DRAWING,
+            &json!({"layer":layer,"points":[p(0,-r),p(0,r)],"closed":true,"expected_revision":s.revision(),
+            "arcs":[{"edge":0,"center":p(0,0),"direction":"clockwise"},{"edge":1,"center":p(0,0),"direction":"clockwise"}]}),
+        )
+        .unwrap();
+    }
+    let outline = view(&s).outline_edges();
+    assert_eq!(outline.component_count, 2);
+    assert!(outline.ambiguous.is_empty());
+    assert!(!outline.on_board(p(0, 0)), "the one-nanometer inset remains a cut-out");
+}
+
+/// Separate outlines crossing a radial join are ambiguous even without sweep contact.
+#[test]
+fn outlines_meet_on_the_radial_join_used_for_fill() {
+    use crate::board::arc::Direction::Clockwise;
+    const R: i64 = 5_000_000;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let (a, b, c) = (p(0, -R), p(R + 1, 0), p(R + 10, -10));
+    let center = p(0, 0);
+    let arc = ArcEdge { start: a, end: b, center, direction: Clockwise };
+    let triangle = [p(R, -1), p(R + 1, 1), p(R + 2, 2)];
+    assert!(segment_meets_arc(triangle[0], triangle[1], arc), "horizontal join at X=R+1/2");
+    assert!(segment_meets_arc(triangle[2], triangle[0], arc), "horizontal join at X=R+2/3");
+    assert!(!segment_meets_arc(p(R + 2, -1), p(R + 2, 1), arc), "no contact past the join");
+    assert!(segment_meets_arc(p(R, 0), p(R + 1, 0), arc), "collinear join overlap");
+    assert!(!segment_meets_arc(p(R + 2, 0), p(R + 3, 0), arc), "separate collinear segment");
+    let crossing_arc = ArcEdge { start: p(R + 2, 1), end: p(R + 2, -3), center: p(R + 2, -1), direction: Clockwise };
+    assert!(arcs_meet(arc, crossing_arc) && arcs_meet(crossing_arc, arc), "another sweep crosses only the radial join");
+    let separate_arc = ArcEdge { start: p(R + 3, 1), end: p(R + 3, -3), center: p(R + 3, -1), ..crossing_arc };
+    assert!(!arcs_meet(arc, separate_arc), "leftmost X meets the join range only at another ordinate");
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    s.apply(
+        ADD_DRAWING,
+        &json!({"layer":layer,"points":[a,b,c],"closed":true,"expected_revision":s.revision(),
+        "arcs":[{"edge":0,"center":center,"direction":"clockwise"}]}),
+    )
+    .unwrap();
+    s.apply(ADD_DRAWING, &json!({"layer":layer,"points":triangle,"closed":true,"expected_revision":s.revision()})).unwrap();
+    let outline = view(&s).outline_edges();
+    let mut ids: Vec<_> = view(&s).drawings().into_iter().map(|item| item.id).collect();
+    ids.sort_unstable();
+    assert_eq!(outline.component_count, 1);
+    assert_eq!(outline.ambiguous.len(), 1);
+    assert_eq!(outline.ambiguous[0].1, ids);
+}
+
+/// True-arc containment classifies copper outside a rounded corner as off-board, and a circular
+/// cut-out (two 180° arcs) nested inside a rounded-rectangle outline acts as a board hole.
+#[test]
+fn curved_outline_containment_and_circular_cut_out() {
+    let mut s = rounded_rectangle_board();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+
+    // Circular cut-out centered at (20, 15) mm with radius 5 mm, drawn as two semicircles.
+    let cutout_points = [p(15_000_000, 15_000_000), p(25_000_000, 15_000_000)];
+    let cutout_arcs = [
+        json!({"edge":0,"center":p(20_000_000, 15_000_000),"direction":"clockwise"}),
+        json!({"edge":1,"center":p(20_000_000, 15_000_000),"direction":"clockwise"}),
+    ];
+    s.apply(ADD_DRAWING, &json!({"layer":layer,"points":cutout_points,"arcs":cutout_arcs,"closed":true,"expected_revision":s.revision()})).unwrap();
+    let cutout_id = view(&s).drawings().into_iter().find(|d| d.points.len() == 2).unwrap().id;
+
+    // Via outside the top-right r = 3 mm corner (inside the 40×30 bounding box).
+    s.apply(ADD_VIA, &json!({"at":p(39_700_000, 300_000),"via_diameter_nm":400_000,"via_drill_nm":200_000,"expected_revision":s.revision()}))
+        .unwrap();
+    // Via inside the circular cut-out.
+    s.apply(ADD_VIA, &json!({"at":p(20_000_000, 15_000_000),"via_diameter_nm":400_000,"via_drill_nm":200_000,"expected_revision":s.revision()}))
+        .unwrap();
+    // Via 0.25 mm radially outside the circular cut-out (r = 5 mm, via radius 0.2 mm -> center at 5.45 mm).
+    s.apply(ADD_VIA, &json!({"at":p(25_450_000, 15_000_000),"via_diameter_nm":400_000,"via_drill_nm":200_000,"expected_revision":s.revision()}))
+        .unwrap();
+    // Via 0.35 mm radially outside the circular cut-out (center at 5.55 mm -> clears 0.3 mm rule).
+    s.apply(ADD_VIA, &json!({"at":p(14_450_000, 15_000_000),"via_diameter_nm":400_000,"via_drill_nm":200_000,"expected_revision":s.revision()}))
+        .unwrap();
+
+    let report = check(&s);
+    assert_eq!(count(&report, Kind::OutsideBoard), 2, "{report:#?}");
+    assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.kind == Kind::OutsideBoard && v.message == "Copper lies inside a board cut-out" && v.items.contains(&cutout_id.to_string())),
+        "{report:#?}"
+    );
+    assert!(report.violations.iter().any(|v| v.kind == Kind::OutsideBoard && v.message == "Copper lies outside the Board Outline"), "{report:#?}");
+}
+
+/// Copper that starts on the interior of a curved Board Outline arc and leaves the board is
+/// marked at the strictly outside point, not on the arc boundary where it starts.
+#[test]
+fn copper_starting_on_a_curved_outline_arc_is_marked_off_the_board() {
+    let mut s = rounded_rectangle_board();
+    let front = copper_layers(&s)[0];
+    // (38.8, 0.6) mm lies exactly on the top-right r = 3 mm corner arc centered at (37, 3) mm
+    // because 1.8^2 + 2.4^2 = 3.0^2, while (42, 0.6) mm is strictly outside.
+    s.apply(
+        ADD_TRACKS,
+        &json!({"layer":front,"width_nm":200_000,"points":[{"x_nm":38_800_000,"y_nm":600_000},{"x_nm":42_000_000,"y_nm":600_000}],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let leaving = view(&s).tracks()[0].id.to_string();
+    for report in [check(&s), job_report(&s)] {
+        let found = outline_findings(&report, &leaving);
+        assert_eq!(found.len(), 1, "{report:#?}");
+        assert_eq!((found[0].kind, found[0].message.as_str()), (Kind::OutsideBoard, "Copper lies outside the Board Outline"));
+        assert_eq!(found[0].at, Point { x_nm: 42_000_000, y_nm: 600_000 });
+    }
+}
+
+/// Author and place a two-pad footprint whose pad 1 is a sharp rectangle (`PadShape::Rectangle`,
+/// zero corner radius) centered at `center`, with pad 2 offset by `pad2_offset`, through the
+/// shared library, assignment and placement commands.
+fn place_sharp_rectangular_pad(s: &mut Session, size_nm: (i64, i64), center: Point, pad2_offset: Point) -> String {
+    use crate::authoring::{Action, Item, Kind as AuthoringKind, Primitive};
+    use crate::board::definition::PadShape;
+
+    let mut editor = crate::authoring::Session::new(Item::new(AuthoringKind::Footprint).unwrap(), false).unwrap();
+    editor.execute(editor.revision(), Action::Delete { objects: vec![2, 3] }).unwrap();
+    let Primitive::Pad { pad: template } = editor.snapshot().objects[&1].clone() else { panic!("pad") };
+
+    let mut pad1 = template.clone();
+    pad1.number = "1".into();
+    pad1.center = Point { x_nm: 0, y_nm: 0 };
+    pad1.shape = PadShape::Rectangle;
+    pad1.corner_radius_nm = 0;
+    pad1.width_nm = size_nm.0;
+    pad1.height_nm = size_nm.1;
+    pad1.rotation = 0;
+    editor.execute(editor.revision(), Action::Replace { object: 1, primitive: Primitive::Pad { pad: pad1 } }).unwrap();
+
+    let mut pad2 = template;
+    pad2.number = "2".into();
+    pad2.center = pad2_offset;
+    pad2.shape = PadShape::Rectangle;
+    pad2.corner_radius_nm = 0;
+    pad2.width_nm = 1_000_000;
+    pad2.height_nm = 1_000_000;
+    pad2.rotation = 0;
+    editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad: pad2 } }).unwrap();
+
+    let definition = editor.snapshot().footprint().unwrap();
+    let document = editor.snapshot().export_native().unwrap().to_string();
+    let manifest =
+        json!({"format":crate::library::LIBRARY_FORMAT,"id":definition.library,"name":"DRC pad test library","license":definition.license})
+            .to_string();
+    s.execute("library.load_source", &json!({"source":"drc-sharp-pad","documents":{"library.json":manifest,"footprints/rect.json":document}}))
+        .unwrap();
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let component = s.project().unwrap().components().next().unwrap().id();
+    s.apply(
+        crate::ASSIGN_FOOTPRINT,
+        &json!({
+            "component": component,
+            "library": definition.library,
+            "definition": definition.id,
+            "definition_revision": definition.revision,
+            "mapping": {"1": "1", "2": "2"},
+            "unconnected_pads": [],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":center.x_nm,"y_nm":center.y_nm,"expected_revision":s.revision()}))
+        .unwrap();
+    let footprint = view(s).footprints().next().unwrap();
+    let pad = footprint.pads.iter().find(|pad| pad.number == "1").unwrap();
+    assert_eq!(pad.shape, PadShape::Rectangle);
+    assert_eq!(pad.corner_radius_nm, 0);
+    assert_eq!(pad.center, center);
+    footprint.id
+}
+
+/// Rounded-rectangle board (40×30 mm, r = 3 mm corners): edge-clearance DRC on a sharp
+/// rectangular footprint pad (`Contour.radius == 0`) measures true-arc radial distance through
+/// the multi-edge contour path. A pad 0.29 mm from the corner arc is reported at the default
+/// 0.3 mm rule with the exact midpoint marker, matches the resumable job, round-trips cleanly
+/// through native save/reopen, and passes once moved to 0.31 mm.
+#[test]
+fn rounded_rectangle_arc_pad_edge_clearance_and_round_trip() {
+    use crate::persistence::{decode_documents, encode_documents};
+
+    // Place a 1.0 × 1.0 mm sharp rectangular pad so its top-right corner lies along the (3, -4)/5
+    // ray from the top-right r = 3 mm arc center (37, 3) mm. At radial distance 2.71 mm
+    // (0.29 mm from the arc), the corner is at (38.626, 0.832) mm — strictly outside the corner
+    // chord (x - y = 37.794 > 37) — and the nearest arc point is (38.800, 0.600) mm.
+    let mut s = rounded_rectangle_board();
+    let footprint = place_sharp_rectangular_pad(
+        &mut s,
+        (1_000_000, 1_000_000),
+        Point { x_nm: 38_126_000, y_nm: 1_332_000 },
+        Point { x_nm: -6_000_000, y_nm: 6_000_000 },
+    );
+    let pad_item = format!("{footprint}:1");
+
+    for report in [check(&s), job_report(&s)] {
+        assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
+        assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
+        let found = item_findings(&report);
+        assert_eq!(found.len(), 1, "{report:#?}");
+        let finding = found[0];
+        assert_eq!(finding.kind, Kind::EdgeClearance);
+        assert_eq!(finding.items, vec![pad_item.clone()]);
+        assert_eq!(finding.message, "Copper is 0.290 mm from the board edge, below the 0.300 mm rule");
+        assert_eq!(finding.at, Point { x_nm: 38_713_000, y_nm: 716_000 });
+    }
+    assert_eq!(json!(job_report(&s)), s.check_design(&json!({})).unwrap());
+
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    // Move the top-right corner along the same (3, -4)/5 ray to radial distance 2.69 mm
+    // (0.31 mm from the r = 3 mm arc, still strictly outside the corner chord: 38.614 - 0.848 > 37).
+    s.apply(
+        SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":footprint,"x_nm":38_114_000,"y_nm":1_348_000,"rotation":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    for report in [check(&s), job_report(&s)] {
+        assert_eq!(count(&report, Kind::EdgeClearance), 0, "{report:#?}");
+        assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
+        assert!(item_findings(&report).is_empty(), "{report:#?}");
+    }
+}
+
+/// Sharp rectangular pad (`Contour.radius == 0`) against a curved board edge whose endpoints lie
+/// outside the pad: exact tangency reports zero-distance clearance (and passes at zero required
+/// clearance), while an arc bowing into the pad's open core interior with all four corners still
+/// on-board reports an outline crossing even at zero required clearance.
+#[test]
+fn sharp_rectangular_pad_distinguishes_arc_tangency_from_interior_crossing() {
+    let mut s = rounded_rectangle_board();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+
+    // Circular cut-out centered at (20, 15) mm with radius 5 mm, split at (20, 10) and (20, 20)
+    // so the right semicircle sweeps through (25, 15) mm while both arc endpoints stay outside
+    // the sharp pad placed to its right.
+    let cutout_points = [p(20_000_000, 10_000_000), p(20_000_000, 20_000_000)];
+    let cutout_arcs = [
+        json!({"edge":0,"center":p(20_000_000, 15_000_000),"direction":"clockwise"}),
+        json!({"edge":1,"center":p(20_000_000, 15_000_000),"direction":"clockwise"}),
+    ];
+    s.apply(ADD_DRAWING, &json!({"layer":layer,"points":cutout_points,"arcs":cutout_arcs,"closed":true,"expected_revision":s.revision()})).unwrap();
+
+    // 2.0 × 4.0 mm sharp pad centered at (26, 15) mm: occupies x in [25, 27], y in [13, 17].
+    // All four corners lie strictly on-board (hypot(5, 2) > 5), and the left edge is exactly
+    // tangent to the cut-out arc at (25, 15) mm without entering the pad's open interior.
+    let footprint =
+        place_sharp_rectangular_pad(&mut s, (2_000_000, 4_000_000), Point { x_nm: 26_000_000, y_nm: 15_000_000 }, Point { x_nm: 6_000_000, y_nm: 0 });
+    let pad_item = format!("{footprint}:1");
+
+    for report in [check(&s), job_report(&s)] {
+        assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
+        assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
+        let found = item_findings(&report);
+        assert_eq!(found.len(), 1, "{report:#?}");
+        let finding = found[0];
+        assert_eq!(finding.kind, Kind::EdgeClearance);
+        assert_eq!(finding.items, vec![pad_item.clone()]);
+        assert_eq!(finding.message, "Copper is 0.000 mm from the board edge, below the 0.300 mm rule");
+        assert_eq!(finding.at, Point { x_nm: 25_000_000, y_nm: 15_000_000 });
+    }
+    let zero_tangent = view(&s).check_design(Rules { edge_clearance_nm: 0, ..Rules::default() });
+    assert_eq!(count(&zero_tangent, Kind::OutsideBoard), 0, "{zero_tangent:#?}");
+    assert_eq!(count(&zero_tangent, Kind::EdgeClearance), 0, "{zero_tangent:#?}");
+
+    // Shift the sharp pad 0.1 mm left to x in [24.9, 26.9], y in [13, 17]: all four corners
+    // remain strictly on-board (hypot(4.9, 2.0) > 5) and both arc endpoints remain outside the
+    // pad, while the arc mid-sweep enters the open core interior (x in (24.9, 25.0]).
+    s.apply(
+        SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":footprint,"x_nm":25_900_000,"y_nm":15_000_000,"rotation":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    for report in [check(&s), job_report(&s)] {
+        assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
+        assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
+        let found = item_findings(&report);
+        assert_eq!(found.len(), 1, "{report:#?}");
+        let finding = found[0];
+        assert_eq!(finding.kind, Kind::EdgeClearance);
+        assert_eq!(finding.items, vec![pad_item.clone()]);
+        assert_eq!(finding.message, "Copper crosses the Board Outline");
+        assert_eq!(finding.at.x_nm, 24_900_000);
+        assert!((13_000_000..17_000_000).contains(&finding.at.y_nm), "{:?}", finding.at);
+    }
+    let zero_crossing = view(&s).check_design(Rules { edge_clearance_nm: 0, ..Rules::default() });
+    assert_eq!(count(&zero_crossing, Kind::OutsideBoard), 0, "{zero_crossing:#?}");
+    assert_eq!(count(&zero_crossing, Kind::EdgeClearance), 1, "{zero_crossing:#?}");
+    let found = item_findings(&zero_crossing);
+    assert_eq!(found.len(), 1, "{zero_crossing:#?}");
+    assert_eq!((found[0].kind, found[0].message.as_str()), (Kind::EdgeClearance, "Copper crosses the Board Outline"));
+}
+
+/// Circular copper arcs are checked analytically against curved Board Outline edges (both sync
+/// `check_design` and resumable `design_check_job`): a mid-sweep approach with endpoints far from
+/// a circular cut-out respects exact clearance equality, 1 nm violation, exact tangency at zero
+/// edge clearance, 1 nm penetration as crossing, and cut-out containment naming the cut-out.
+#[test]
+fn circular_copper_arc_checked_against_curved_board_outline() {
+    use crate::persistence::{decode_documents, encode_documents};
+
+    let mut s = rounded_rectangle_board();
+    let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let copper_layer = copper_layers(&s)[0];
+    let board = view(&s).target.board;
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+
+    // Circular cut-out centered at (20, 15) mm with radius 5 mm, drawn as two semicircles.
+    let cutout_points = [p(15_000_000, 15_000_000), p(25_000_000, 15_000_000)];
+    let cutout_arcs = [
+        json!({"edge":0,"center":p(20_000_000, 15_000_000),"direction":"clockwise"}),
+        json!({"edge":1,"center":p(20_000_000, 15_000_000),"direction":"clockwise"}),
+    ];
+    s.apply(ADD_DRAWING, &json!({"layer":outline_layer,"points":cutout_points,"arcs":cutout_arcs,"closed":true,"expected_revision":s.revision()}))
+        .unwrap();
+    let cutout_id = view(&s).drawings().into_iter().find(|d| d.points.len() == 2).unwrap().id.to_string();
+
+    let arc_id = Uuid::from_u128(0xA4C0_0001);
+    let arc_name = arc_id.to_string();
+    let set_left_semicircle = |s: &mut Session, cx: i64| {
+        // Left-facing CW semicircle (radius 3 mm, width 0.2 mm -> half-width 0.1 mm):
+        // endpoints at (cx, 18 mm) and (cx, 12 mm) stay > 3.5 mm from the cut-out, while the
+        // mid-sweep reaches (cx - 3 mm, 15 mm) facing the cut-out's (25, 15) mm arc.
+        s.apply(
+            crate::board::arc::SET_ARCS,
+            &json!({
+                "board": board,
+                "expected_revision": s.revision(),
+                "arcs": [{
+                    "id": arc_id,
+                    "layer": copper_layer,
+                    "width_nm": 200_000,
+                    "center": p(cx, 15_000_000),
+                    "start": p(cx, 18_000_000),
+                    "end": p(cx, 12_000_000),
+                    "direction": "clockwise"
+                }]
+            }),
+        )
+        .unwrap();
+    };
+
+    // Exact default edge clearance (0.300 mm): mid-sweep at x = 25.4 mm -> gap = 0.4 - 0.1 = 0.300 mm.
+    set_left_semicircle(&mut s, 28_400_000);
+    for report in [check(&s), job_report(&s)] {
+        assert_eq!(report.total, 0, "{report:#?}");
+    }
+    assert_eq!(s.execute(CHECK_DESIGN, &json!({"board":board})).unwrap()["design_check"], json!(job_report(&s)));
+
+    // Native round-trip preserves both circular copper arcs and curved drawings on pcbcraft-board/85.
+    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/85");
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let board_path = crate::persistence::test_board_path(&saved);
+    let board_doc: serde_json::Value = serde_json::from_slice(&saved[&board_path]).unwrap();
+    assert_eq!(board_doc["format"], "pcbcraft-board/85");
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    // 1 nm below required clearance (gap = 299_999 nm): fails EdgeClearance, not crossing.
+    set_left_semicircle(&mut s, 28_399_999);
+    for report in [check(&s), job_report(&s)] {
+        assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
+        assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
+        assert_eq!(report.violations[0].items, vec![arc_name.clone()]);
+        assert_eq!(report.violations[0].message, "Copper is 0.300 mm from the board edge, below the 0.300 mm rule");
+    }
+
+    // Exact tangency (gap = 0 nm): passes at edge_clearance_nm = 0, fails clearance (not crossing) at 0.3 mm.
+    set_left_semicircle(&mut s, 28_100_000);
+    let zero_tangent = view(&s).check_design(Rules { edge_clearance_nm: 0, ..Rules::default() });
+    assert_eq!(zero_tangent.total, 0, "{zero_tangent:#?}");
+    for report in [check(&s), job_report(&s)] {
+        assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
+        assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
+        assert_eq!(report.violations[0].message, "Copper is 0.000 mm from the board edge, below the 0.300 mm rule");
+    }
+
+    // 1 nm penetration (gap = -1 nm) with both endpoints still on-board: crosses even at 0 clearance.
+    set_left_semicircle(&mut s, 28_099_999);
+    let zero_crossing = view(&s).check_design(Rules { edge_clearance_nm: 0, ..Rules::default() });
+    assert_eq!(count(&zero_crossing, Kind::OutsideBoard), 0, "{zero_crossing:#?}");
+    assert_eq!(count(&zero_crossing, Kind::EdgeClearance), 1, "{zero_crossing:#?}");
+    assert_eq!(zero_crossing.violations[0].message, "Copper crosses the Board Outline");
+    for report in [check(&s), job_report(&s)] {
+        assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
+        assert_eq!(report.violations[0].message, "Copper crosses the Board Outline");
+    }
+
+    // Circular copper arc placed inside the circular cut-out: OutsideBoard citing the curved cut-out.
+    s.apply(
+        crate::board::arc::SET_ARCS,
+        &json!({
+            "board": board,
+            "expected_revision": s.revision(),
+            "arcs": [{
+                "id": arc_id,
+                "layer": copper_layer,
+                "width_nm": 200_000,
+                "center": p(20_000_000, 15_000_000),
+                "start": p(22_000_000, 15_000_000),
+                "end": p(20_000_000, 17_000_000),
+                "direction": "clockwise"
+            }]
+        }),
+    )
+    .unwrap();
+    for report in [check(&s), job_report(&s)] {
+        assert_eq!(count(&report, Kind::OutsideBoard), 1, "{report:#?}");
+        assert_eq!(report.violations[0].message, "Copper lies inside a board cut-out");
+        assert!(report.violations[0].items.contains(&arc_name), "{report:#?}");
+        assert!(report.violations[0].items.contains(&cutout_id), "{report:#?}");
     }
 }
 
