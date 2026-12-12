@@ -196,7 +196,7 @@ and as `pcbcraft-net-classes/1` otherwise, so projects without them keep their
 bytes. Format 2 requires a class with thermal settings and format 1 refuses them,
 so each catalog has one encoding, and builds that know only format 1 refuse the
 settings by version instead of dropping them. Format 2 is accepted only under the
-current project vocabulary (`pcbcraft-project/68`, `/69` or `/70`); the project
+current project vocabulary (`pcbcraft-project/68` and later); the project
 header itself is unchanged.
 
 Inspection does not migrate a legacy snapshot. A successful authored class edit

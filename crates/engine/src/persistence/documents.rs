@@ -1095,7 +1095,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
     }
     // The catalog's own format versions class thermal settings; only the current project
-    // vocabulary (project/68, 69 or 70) ever carries a format 2 catalog.
+    // vocabulary (project/68 and later) ever carries a format 2 catalog.
     if !current_format && net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal) {
         return Err(format!("Class thermal settings require {CURRENT_PROJECT_FORMAT} or later."));
     }
