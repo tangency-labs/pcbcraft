@@ -349,11 +349,26 @@ fn id(value: &Value) -> Result<Uuid, CommandError> {
     value.as_str().and_then(|s| Uuid::parse_str(s).ok()).filter(|id| !id.is_nil()).ok_or_else(|| invalid("invalid relation or review ID"))
 }
 
+/// Why a draft pair has no measure, saying what to pick instead: the pair's own refusal, two
+/// edges that are not parallel, or a feature that is no longer available.
+fn unmeasured(resolver: &catalog::Resolver<'_>, kind: Kind, refs: &[Reference; 2]) -> &'static str {
+    if let Some(refusal) = kind.refusal(refs) {
+        return refusal;
+    }
+    match (catalog::resolve(resolver, &refs[0]), catalog::resolve(resolver, &refs[1])) {
+        (Some(first), Some(second)) if matches!(kind, Kind::Gap) && !catalog::parallel(first, second) => {
+            "The two edges are not parallel. Pick an edge parallel to the first one."
+        }
+        _ => "Pick two distinct native bodies and compatible currently available features.",
+    }
+}
+
 /// Author a reference from live geometry only; the historical witness is engine-generated.
 fn picked(project: &crate::Project, id: Uuid, draft: Draft) -> Result<Relation, CommandError> {
     use transaction::{pick_literal, reason};
-    let measure = catalog::measure(&catalog::Resolver::new(project), draft.kind, &draft.refs)
-        .ok_or_else(|| reason("lost_reference", "Pick two distinct native bodies and compatible currently available features.", Value::Null))?;
+    let resolver = catalog::Resolver::new(project);
+    let measure = catalog::measure(&resolver, draft.kind, &draft.refs)
+        .ok_or_else(|| reason("lost_reference", unmeasured(&resolver, draft.kind, &draft.refs), Value::Null))?;
     let (value, side) = pick_literal(draft.kind, measure)?;
     Ok(Relation {
         id,
