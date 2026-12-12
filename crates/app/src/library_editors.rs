@@ -15,6 +15,7 @@ mod pin_type_labels;
 pub(super) mod publishing;
 mod reference_images;
 pub(super) mod remap;
+pub(super) mod simulation_model;
 #[cfg(test)]
 mod tests;
 mod views;
@@ -1162,6 +1163,7 @@ impl PcbApp {
         let title = if kind == Kind::Symbol { "Symbol Editor" } else { "Footprint Editor" };
         let mut tab = doc.ribbon_tab;
         let mut file_action = None;
+        let mut edit_simulation = false;
         let mut browse = false;
         // Other windows may show this document; they repaint when a display toggle changes.
         let display_before = (doc.show_pin_types, doc.show_courtyard);
@@ -1198,6 +1200,20 @@ impl PcbApp {
                         menu_check: None,
                     });
                     file_action = workspace::ribbon_group(ui, "Definition", &tools);
+                    if kind == Kind::Symbol {
+                        workspace::ribbon_separator(ui);
+                        let has_model = doc.session.snapshot().simulation.as_ref().is_some_and(|binding| binding.model.semiconductor().is_some());
+                        let tool = RibbonTool {
+                            icon: ToolIcon::Settings,
+                            label: "Simulation model",
+                            description: "Edit the symbol's SPICE semiconductor parameters",
+                            shortcut: "",
+                            enabled: can_save && has_model,
+                            active: false,
+                            menu_check: None,
+                        };
+                        edit_simulation = workspace::ribbon_group(ui, "Simulation", &[tool]).is_some();
+                    }
                     workspace::ribbon_separator(ui);
                     let browse_tool = [RibbonTool {
                         icon: ToolIcon::Shared("library"),
@@ -1235,6 +1251,9 @@ impl PcbApp {
         }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);
+        } else if edit_simulation {
+            self.message = None;
+            self.library_editors.notice = self.begin_library_simulation_model(id).err();
         } else if browse {
             self.message = None;
             self.library_editors.notice = self.browse_library_beside(ui.ctx(), self.views.active.id()).err();

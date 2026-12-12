@@ -719,8 +719,9 @@ fn stitch_groups_coexist_with_curved_drawings() {
 /// stitch groups, so those releases report it as saved by a newer PCBCraft instead of refusing
 /// the via member. Every earlier header refuses the member (including the reference-intent
 /// headers 83 and 84; the curved-drawing header 85 is checked with a drawing arc in
-/// `stitch_groups_coexist_with_curved_drawings`), format 86 refuses a board without a group, and
-/// a header above 86 is reported as newer.
+/// `stitch_groups_coexist_with_curved_drawings`), format 86 refuses a board without a group,
+/// format 87 refuses a grouped board without a slanted dimension witness, and a header above 87
+/// is reported as newer.
 #[test]
 fn grouped_boards_use_a_header_above_format_85() {
     let mut s = routed_fixture();
@@ -746,9 +747,14 @@ fn grouped_boards_use_a_header_above_format_85() {
     }
     assert!(relabel(&grouped, "pcbcraft-board/77").is_err());
     assert!(matches!(relabel(&plain, STITCH_GROUP_BOARD_FORMAT), Err(error) if error.contains("which requires a via stitch group")));
+    // Format 87 accepts stitch groups only beside a slanted dimension witness, which this board lacks.
     assert!(matches!(
         relabel(&grouped, "pcbcraft-board/87"),
-        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/87; this version reads formats up to pcbcraft-board/86")
+        Err(error) if error.contains("relation witnesses on slanted edges require pcbcraft-board/87")
+    ));
+    assert!(matches!(
+        relabel(&grouped, "pcbcraft-board/88"),
+        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/88; this version reads formats up to pcbcraft-board/87")
     ));
 }
 

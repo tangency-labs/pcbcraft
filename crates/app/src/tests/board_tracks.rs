@@ -1,5 +1,8 @@
 //! Track routing exercises real canvas input and the same transactions used by MCP.
 use super::*;
+use pcbcraft_engine as engine;
+#[path = "../../../engine/examples/demo_support/circular_guide.rs"]
+mod guide_fixture;
 use pcbcraft_engine::{
     CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL,
     board::{ratsnest::Airwire, track::Track, update::INITIALIZE_BASELINE},
@@ -8,6 +11,62 @@ use pcbcraft_engine::{
 };
 use std::collections::BTreeSet;
 use uuid::Uuid;
+
+/// The radius tool uses real canvas clicks and the prepared edit queue, preserves the
+/// displayed radius in native copper, and commits one Undo step. It stays usable on arc boards.
+#[test]
+fn radius_tool_places_a_true_arc_and_cancels_the_next_pickup() {
+    let mut h = routable();
+    h.state_mut().preferences.units = pcbcraft_chrome::units::Unit::Mm;
+    h.state_mut().start_radius_route();
+    h.run();
+    click(&mut h, "Centerline radius");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.get_by_label("Centerline radius").type_text("2.54");
+    h.run();
+    h.state_mut().preferences.units = pcbcraft_chrome::units::Unit::Mil;
+    h.run();
+    click(&mut h, "Close");
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 3_810_000, y_nm: -5_080_000 });
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    click_route(&mut h, Point { x_nm: 1_270_000, y_nm: -7_620_000 });
+    click_route(&mut h, Point { x_nm: 2_540_000, y_nm: -7_620_000 });
+    click_route(&mut h, Point { x_nm: 3_810_000, y_nm: -5_080_000 });
+    h.run_steps(100);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let snapshot = h.state().session.snapshot().unwrap();
+    let board = snapshot.boards().next().unwrap();
+    assert_eq!(board.arc_tracks().len(), 1);
+    let arc = &board.arc_tracks()[0];
+    assert_eq!(arc.start, Point { x_nm: 1_270_000, y_nm: -7_620_000 });
+    assert_eq!(arc.end, Point { x_nm: 3_810_000, y_nm: -5_080_000 });
+    assert_eq!(arc.radius_squared_nm2().unwrap(), 2_540_000_i128.pow(2));
+    let after = encode_documents(snapshot).unwrap();
+    click_route(&mut h, Point { x_nm: 1_270_000, y_nm: -7_620_000 });
+    assert!(h.state().views.active.board.tracks.radius.has_start());
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(!h.state().views.active.board.tracks.radius.has_start());
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), after);
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A technical layer cannot retain a copper tool that consumes clicks but cannot place.
+#[test]
+fn radius_tool_releases_input_when_switching_to_outline() {
+    let mut h = routable();
+    h.state_mut().start_radius_route();
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    click(&mut h, "Activate layer Board Outline");
+    h.run();
+    assert!(!h.state().views.active.board.tracks.radius.active);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
 
 /// Sweeping into fixed copper keeps a visible legal ghost; exiting it restores a detour.
 #[test]
@@ -213,9 +272,9 @@ fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str]) -
     h
 }
 
-/// Curved copper and straight tracks remain visible with the circular-copper notice.
+/// Curved copper remains visible while ordinary selection, deletion and Undo stay available.
 #[test]
-fn circular_copper_paints_native_tracks_and_keeps_editing_guarded() {
+fn circular_copper_paints_native_tracks_and_keeps_ordinary_editing_enabled() {
     let mut h = routable();
     let top = layer_named(&h, "Top");
     let revision = h.state().session.revision();
@@ -234,7 +293,7 @@ fn circular_copper_paints_native_tracks_and_keeps_editing_guarded() {
     assert_eq!(h.state().message, None);
     let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     h.run();
-    assert!(h.query_all_by_label(crate::board_canvas::ARC_CANVAS_NOTICE).next().is_some());
+    assert!(h.query_all_by_label(crate::board_canvas::ARC_CANVAS_NOTICE).next().is_none());
     let arc_start = at(&h, Point { x_nm: 5_000_000, y_nm: 0 });
     let arc_end = at(&h, Point { x_nm: 0, y_nm: 5_000_000 });
     let arc_visible = |h: &Harness<'_, PcbApp>| {
@@ -245,8 +304,14 @@ fn circular_copper_paints_native_tracks_and_keeps_editing_guarded() {
         })
     };
     assert!(arc_visible(&h), "the arc is painted as a curve");
-    let tracks = tracks(&h);
-    let [track] = tracks.as_slice() else { panic!("expected one track") };
+    let end = hold_drag(&mut h, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 2_000_000, y_nm: 0 });
+    assert!(h.state().views.active.board.draft.is_none(), "unsupported footprint drag never creates a transform draft");
+    assert!(arc_visible(&h), "a refused footprint gesture does not blank the canvas");
+    h.event(egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run();
+    h.state_mut().views.active.board.selection.clear();
+    let painted_tracks = tracks(&h);
+    let [track] = painted_tracks.as_slice() else { panic!("expected one track") };
     assert!(track_has_color(&h, [track.start, track.end], pcbcraft_chrome::board::copper_color(Some(true))));
     h.state_mut().views.active.board.hidden_layers.insert(top.clone());
     h.run();
@@ -261,6 +326,17 @@ fn circular_copper_paints_native_tracks_and_keeps_editing_guarded() {
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+    let arcs = h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().to_vec();
+    click_route(&mut h, Point { x_nm: 6_500_000, y_nm: 0 });
+    assert_eq!(h.state().views.active.board.tracks.selected.len(), 1);
+    h.key_press(Key::Delete);
+    h.run_steps(100);
+    assert_eq!(h.state().message, None);
+    assert!(tracks(&h).is_empty());
+    assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().arc_tracks(), arcs.as_slice());
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert!(h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().is_empty());
@@ -416,7 +492,7 @@ fn teardrop_copper_explains_how_to_resume_board_editing() {
     h.get_by_label("PCB canvas");
 }
 
-/// Browser selection remains view-local on arc-bearing boards while canvas picking is disabled.
+/// Browser footprint selection remains view-local on arc-bearing boards without authored mutation.
 #[test]
 fn circular_copper_keeps_browser_footprint_picks_available() {
     for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
@@ -438,7 +514,7 @@ fn circular_copper_keeps_browser_footprint_picks_available() {
         for (label, footprint) in ["Footprint R1  R", "Footprint R2  R"].into_iter().zip(footprints) {
             click(&mut h, label);
             assert_eq!(h.state().views.active.board.selection, BTreeSet::from([footprint]));
-            assert!(h.query_all_by_label(crate::board_canvas::ARC_CANVAS_NOTICE).next().is_some());
+            assert!(h.query_all_by_label(crate::board_canvas::ARC_CANVAS_NOTICE).next().is_none());
             assert_eq!(h.state().session.revision(), revision);
             assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
         }
@@ -491,7 +567,7 @@ fn arc_board_measure_does_not_replay_delete(zone: bool) {
         "center":{"x_nm":0,"y_nm":0},"start":{"x_nm":5000000,"y_nm":0},"end":{"x_nm":0,"y_nm":5000000},"direction":"clockwise"}],"expected_revision":revision}));
     assert_eq!(h.state().message, None);
     h.run();
-    assert!(h.query_all_by_label(crate::board_canvas::ARC_CANVAS_NOTICE).next().is_some());
+    assert!(h.query_all_by_label(crate::board_canvas::ARC_CANVAS_NOTICE).next().is_none());
     h.key_press(Key::Delete);
     h.run();
     assert!(h.state().views.active.board.measure.tool);
@@ -1301,9 +1377,9 @@ fn overlap_cycle_selects_via_inside_footprint_envelope() {
     assert_eq!(h.state().session.revision(), revision + 1);
 }
 
-/// An unsupported-copper frame discards a queued Delete instead of replaying it once arcs are removed.
+/// A queued ordinary-track Delete is consumed once while existing arcs remain unchanged.
 #[test]
-fn unsupported_copper_discards_pending_track_delete() {
+fn pending_straight_track_delete_on_an_arc_board_is_consumed_once() {
     let mut h = routable();
     let top = layer_named(&h, "Top");
     let board = h.state().session.project().unwrap().board_target().unwrap().board;
@@ -1312,26 +1388,26 @@ fn unsupported_copper_discards_pending_track_delete() {
         pcbcraft_engine::ADD_TRACKS,
         &json!({"layer":top,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":2_540_000},{"x_nm":7_620_000,"y_nm":2_540_000}],"expected_revision":revision}),
     );
+    assert_eq!(h.state().message, None);
     let id = tracks(&h)[0].id;
     let revision = h.state().session.revision();
-    h.state_mut().run(pcbcraft_engine::board::arc::SET_ARCS, &json!({"board":board,"arcs":[{
-        "id":"00000000-0000-0000-0000-000000000001","layer":top,"width_nm":250000,
-        "center":{"x_nm":0,"y_nm":0},"start":{"x_nm":5000000,"y_nm":0},"end":{"x_nm":0,"y_nm":5000000},"direction":"clockwise"}],"expected_revision":revision}));
+    h.state_mut().run(
+        pcbcraft_engine::board::arc::SET_ARCS,
+        &json!({"board":board,"arcs":[{
+        "id":"00000000-0000-0000-0000-000000000001","layer":top,"width_nm":250_000,"center":{"x_nm":0,"y_nm":0},
+        "start":{"x_nm":5_000_000,"y_nm":0},"end":{"x_nm":0,"y_nm":5_000_000},"direction":"clockwise"}],"expected_revision":revision}),
+    );
     h.run();
-    assert!(h.query_all_by_label(crate::board_canvas::ARC_CANVAS_NOTICE).next().is_some());
-    let state = &mut h.state_mut().views.active.board.tracks;
-    state.selected.insert(id);
-    state.delete_requested = true; // Already queued by input dispatch, before canvas interaction.
-    h.run();
-    assert!(!h.state().views.active.board.tracks.delete_requested);
-    assert_eq!(tracks(&h)[0].id, id);
-
-    let revision = h.state().session.revision();
-    h.state_mut().run(pcbcraft_engine::board::arc::SET_ARCS, &json!({"board":board,"arcs":[],"expected_revision":revision}));
     h.state_mut().views.active.board.tracks.selected.insert(id);
-    h.run();
-    assert!(h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().is_empty());
-    assert_eq!(tracks(&h)[0].id, id);
+    h.state_mut().views.active.board.tracks.delete_requested = true;
+    h.run_steps(120);
+    assert_eq!(h.state().message, None);
+    assert!(!h.state().views.active.board.tracks.delete_requested);
+    assert!(tracks(&h).is_empty());
+    assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().len(), 1);
+    let revision = h.state().session.revision();
+    h.run_steps(60);
+    assert_eq!(h.state().session.revision(), revision);
 }
 
 /// The route tool is only available on visible copper: X does nothing on Board Outline, and hiding
@@ -8969,4 +9045,520 @@ fn shift_click_places_one_section_dims_tail_and_ctrl_shift_bypasses_grid() {
         Some([start, off_grid_first].as_slice()),
         "Ctrl+Shift+Click places only section 1 at the unsnapped preview vertex"
     );
+}
+
+/// Free endpoint clicks control the circular sweep without tangent tails, and one Undo
+/// restores the source. Copper-snapped tangent connections are covered by the combined demo.
+#[test]
+fn circular_guide_canvas_routes_around_hole_and_undoes_once() {
+    let source = guide_fixture::session().unwrap();
+    let mut h = routable();
+    let target = source.project().unwrap().board_target().unwrap();
+    let layer = source
+        .project()
+        .unwrap()
+        .board_view(target)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    h.state_mut().session.open_snapshot(source.snapshot().unwrap());
+    // This fixture replaces the project directly; capture its new board/layer identities
+    // as the normal open workflow does, rather than retaining the previous test board.
+    h.state_mut().views.active.board.target = Some(target);
+    h.state_mut().views.active.board.active_layer = Some(layer.to_string());
+    h.run();
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 20_000_000, y_nm: 20_000_000 });
+    h.state_mut().start_circle_route();
+    h.run();
+    assert!(h.state().views.active.board.tracks.radius.guided);
+    #[cfg(feature = "performance-harness")]
+    capture_circular_guide(&mut h, "settings");
+    click(&mut h, "Close");
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    click_route(&mut h, Point { x_nm: 23_000_000, y_nm: 20_000_000 });
+    click_route(&mut h, Point { x_nm: 10_000_000, y_nm: 20_000_000 });
+    #[cfg(feature = "performance-harness")]
+    {
+        let end = at(&h, Point { x_nm: 30_000_000, y_nm: 20_000_000 });
+        h.hover_at(end);
+        h.run_steps(100);
+        capture_circular_guide(&mut h, "preview");
+    }
+    click_route(&mut h, Point { x_nm: 30_000_000, y_nm: 20_000_000 });
+    h.run_steps(120);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    assert_eq!(board.arc_tracks().len(), 1);
+    assert!(board.tracks().is_empty(), "free-pointer gestures do not create tangent tails");
+    assert_eq!(board.arc_tracks()[0].center, Point { x_nm: 20_000_000, y_nm: 20_000_000 });
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
+}
+
+/// Ordinary regression builds do not enable egui_kittest's wgpu renderer or write captures.
+/// Reject the optional capture request explicitly; screenshots need a dedicated renderer-enabled
+/// diagnostic harness, which is compatible with the v0.61.0 rendering dependencies.
+#[cfg(feature = "performance-harness")]
+fn capture_circular_guide(_h: &mut Harness<'_, PcbApp>, stage: &str) {
+    assert!(std::env::var_os("PCBCRAFT_GUIDE_CAPTURE_DIR").is_none(), "guide capture {stage} needs a dedicated renderer-enabled diagnostic harness");
+}
+
+/// One real canvas project exercises both the circular perimeter and the internal hole.
+#[test]
+fn circular_board_demo_routes_the_edge_and_the_hole() {
+    let source = guide_fixture::demo().unwrap();
+    let mut h = routable();
+    let target = source.project().unwrap().board_target().unwrap();
+    let layer = source
+        .project()
+        .unwrap()
+        .board_view(target)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|l| l.purpose == engine::board::setup::LayerPurpose::Copper && l.side == Some(engine::board::setup::Side::Front))
+        .unwrap()
+        .id;
+    h.state_mut().session.open_snapshot(source.snapshot().unwrap());
+    h.state_mut().views.active.board.target = Some(target);
+    h.state_mut().views.active.board.active_layer = Some(layer.to_string());
+    h.run();
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    h.state_mut().start_circle_route();
+    h.run();
+    h.state_mut().views.active.board.tracks.width_nm = 250_000;
+    click(&mut h, "Close");
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    click_route(&mut h, Point { x_nm: 52_000_000, y_nm: 14_000_000 });
+    click_route(&mut h, Point { x_nm: -7_500_000, y_nm: 14_000_000 });
+    #[cfg(feature = "performance-harness")]
+    {
+        let pos = at(&h, Point { x_nm: 22_000_000, y_nm: -15_500_000 });
+        h.hover_at(pos);
+        h.run_steps(100);
+        capture_circular_guide(&mut h, "outer-preview");
+    }
+    click_route(&mut h, Point { x_nm: 22_000_000, y_nm: -15_500_000 });
+    h.run_steps(120);
+    assert_eq!(h.state().message, None);
+    let view = h.state().session.project().unwrap().board_view(target).unwrap();
+    assert_eq!(view.arc_tracks().len(), 1);
+    assert_eq!(view.arc_tracks()[0].center, Point { x_nm: 22_000_000, y_nm: 14_000_000 });
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
+    h.state_mut().start_circle_route();
+    h.run();
+    click(&mut h, "Close");
+    click_route(&mut h, Point { x_nm: 23_000_000, y_nm: 20_000_000 });
+    click_route(&mut h, Point { x_nm: 10_000_000, y_nm: 20_000_000 });
+    #[cfg(feature = "performance-harness")]
+    {
+        let pos = at(&h, Point { x_nm: 30_000_000, y_nm: 20_000_000 });
+        h.hover_at(pos);
+        h.run_steps(100);
+        capture_circular_guide(&mut h, "hole-preview");
+    }
+    click_route(&mut h, Point { x_nm: 30_000_000, y_nm: 20_000_000 });
+    h.run_steps(120);
+    assert_eq!(h.state().message, None);
+    let view = h.state().session.project().unwrap().board_view(target).unwrap();
+    assert_eq!(view.arc_tracks().len(), 1);
+    assert_eq!(view.arc_tracks()[0].center, Point { x_nm: 20_000_000, y_nm: 20_000_000 });
+}
+
+/// Free clicks place concentric copper and continue from its endpoint without another
+/// source-selection gesture or a return to the settings/pickup stage.
+#[test]
+fn circular_board_free_pointer_continues_after_placement() {
+    let source = guide_fixture::demo().unwrap();
+    let mut h = routable();
+    let target = source.project().unwrap().board_target().unwrap();
+    let layer = source
+        .project()
+        .unwrap()
+        .board_view(target)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|l| l.purpose == engine::board::setup::LayerPurpose::Copper && l.side == Some(engine::board::setup::Side::Front))
+        .unwrap()
+        .id;
+    h.state_mut().session.open_snapshot(source.snapshot().unwrap());
+    h.state_mut().views.active.board.target = Some(target);
+    h.state_mut().views.active.board.active_layer = Some(layer.to_string());
+    h.run();
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    h.state_mut().start_circle_route();
+    h.run();
+    h.state_mut().views.active.board.tracks.width_nm = 250_000;
+    click(&mut h, "Close");
+    click_route(&mut h, Point { x_nm: 52_000_000, y_nm: 14_000_000 });
+    click_route(&mut h, Point { x_nm: -7_500_000, y_nm: 14_000_000 });
+    click_route(&mut h, Point { x_nm: 2_000_000, y_nm: -10_000_000 });
+    h.run_steps(120);
+    assert_eq!(h.state().message, None);
+    let view = h.state().session.project().unwrap().board_view(target).unwrap();
+    assert_eq!(view.arc_tracks().len(), 1);
+    let end = view.arc_tracks()[0].end;
+    assert_eq!(view.tracks().len(), 5, "one entry lead, no free-pointer exit tail");
+    click_route(&mut h, Point { x_nm: 15_000_000, y_nm: -10_000_000 });
+    h.run_steps(120);
+    assert_eq!(h.state().message, None);
+    let view = h.state().session.project().unwrap().board_view(target).unwrap();
+    assert_eq!(view.arc_tracks().len(), 2);
+    assert!(view.arc_tracks().iter().any(|a| a.start == end));
+    assert_eq!(view.tracks().len(), 5);
+    // A genuinely new free pickup also projects onto the guide instead of asking
+    // for an impossible tangent from the inside of its offset radius.
+    h.state_mut().start_circle_route();
+    h.run();
+    click(&mut h, "Close");
+    click_route(&mut h, Point { x_nm: 52_000_000, y_nm: 14_000_000 });
+    click_route(&mut h, Point { x_nm: 40_000_000, y_nm: 30_000_000 });
+    click_route(&mut h, Point { x_nm: 35_000_000, y_nm: 35_000_000 });
+    h.run_steps(120);
+    assert_eq!(h.state().message, None);
+    let view = h.state().session.project().unwrap().board_view(target).unwrap();
+    assert_eq!(view.arc_tracks().len(), 3);
+    assert_eq!(view.tracks().len(), 5);
+}
+
+/// Switch shape inside one routing gesture: preserve the normal prefix, validate its
+/// approach, place a curve, then resume normally using both the shortcut and context menu.
+#[test]
+fn circular_board_dynamic_mode_preserves_the_route() {
+    for (theme, shortcut) in [(crate::ThemeChoice::Dark, true), (crate::ThemeChoice::Light, false)] {
+        let source = guide_fixture::demo().unwrap();
+        let mut h = routable();
+        let target = source.project().unwrap().board_target().unwrap();
+        let layer = source
+            .project()
+            .unwrap()
+            .board_view(target)
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|l| l.purpose == engine::board::setup::LayerPurpose::Copper && l.side == Some(engine::board::setup::Side::Front))
+            .unwrap()
+            .id;
+        h.state_mut().session.open_snapshot(source.snapshot().unwrap());
+        h.state_mut().views.active.board.target = Some(target);
+        h.state_mut().views.active.board.active_layer = Some(layer.to_string());
+        h.state_mut().preferences.theme = theme;
+        h.run();
+        h.query_all_by_label("Fit board").next().unwrap().click();
+        h.run();
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        h.key_press(Key::X);
+        h.run();
+        h.state_mut().views.active.board.tracks.width_nm = 250_000;
+        click_route(&mut h, Point { x_nm: 0, y_nm: 8_000_000 });
+        click_route(&mut h, Point { x_nm: 4_000_000, y_nm: 8_000_000 });
+        h.run_steps(120);
+        let prefix = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
+        assert!(prefix.len() >= 2);
+        right_click_route(&mut h, Point { x_nm: 6_000_000, y_nm: 8_000_000 });
+        #[cfg(feature = "performance-harness")]
+        {
+            capture_circular_guide(&mut h, "normal-route-menu");
+            assert_eq!(h.state().preferences.theme, theme);
+        }
+        click(&mut h, "Follow circle");
+        assert!(h.state().views.active.board.tracks.radius.guided);
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some(prefix.as_slice()));
+        assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
+        h.key_press(Key::X);
+        h.run();
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some(prefix.as_slice()));
+        h.state_mut().start_circle_route();
+        h.run();
+        click_route(&mut h, Point { x_nm: 52_000_000, y_nm: 14_000_000 });
+        h.key_press(Key::Escape);
+        h.run();
+        h.key_press(Key::Escape);
+        h.run();
+        assert!(h.state().views.active.board.tracks.tool);
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some(prefix.as_slice()));
+        assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
+        h.state_mut().start_circle_route();
+        h.run();
+        click_route(&mut h, Point { x_nm: 52_000_000, y_nm: 14_000_000 });
+        #[cfg(feature = "performance-harness")]
+        {
+            let pos = at(&h, Point { x_nm: 2_000_000, y_nm: -10_000_000 });
+            h.hover_at(pos);
+            h.run_steps(100);
+            capture_circular_guide(&mut h, "dynamic-approach");
+        }
+        click_route(&mut h, Point { x_nm: 2_000_000, y_nm: -10_000_000 });
+        h.run_steps(120);
+        assert_eq!(h.state().message, None);
+        assert!(h.state().views.active.board.tracks.fixed_route_points().is_none());
+        let approach = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        #[cfg(feature = "performance-harness")]
+        {
+            let pos = at(&h, Point { x_nm: 15_000_000, y_nm: -10_000_000 });
+            h.hover_at(pos);
+            h.run_steps(100);
+            capture_circular_guide(&mut h, "dynamic-curve");
+        }
+        click_route(&mut h, Point { x_nm: 15_000_000, y_nm: -10_000_000 });
+        h.run_steps(120);
+        assert_eq!(h.state().message, None);
+        let view = h.state().session.project().unwrap().board_view(target).unwrap();
+        assert_eq!(view.arc_tracks().len(), 1);
+        let end = view.arc_tracks()[0].end;
+        if shortcut {
+            h.key_press(Key::X);
+            h.run();
+        } else {
+            right_click_route(&mut h, end);
+            #[cfg(feature = "performance-harness")]
+            capture_circular_guide(&mut h, "circle-route-menu");
+            click(&mut h, "Route normally");
+        }
+        assert!(h.state().views.active.board.tracks.tool);
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([end].as_slice()));
+        click_route(&mut h, Point { x_nm: 16_000_000, y_nm: -5_000_000 });
+        h.key_press(Key::Enter);
+        h.run_steps(120);
+        assert_eq!(h.state().message, None);
+        let view = h.state().session.project().unwrap().board_view(target).unwrap();
+        assert_eq!(view.arc_tracks().len(), 1);
+        assert!(view.tracks().iter().any(|t| t.start == end || t.end == end));
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        assert_eq!(approach, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
+    }
+}
+
+/// Alt pickup defaults on, can be disabled, does not consume Ctrl free positioning, and publishes nothing
+/// merely by hovering or releasing. Accepted clicks still use the normal route workers.
+#[test]
+fn circular_board_alt_pickup_is_optional_and_returns_to_normal() {
+    let source = guide_fixture::demo().unwrap();
+    let mut h = routable();
+    let target = source.project().unwrap().board_target().unwrap();
+    let view = source.project().unwrap().board_view(target).unwrap();
+    let layer = view
+        .layers()
+        .into_iter()
+        .find(|l| l.purpose == engine::board::setup::LayerPurpose::Copper && l.side == Some(engine::board::setup::Side::Front))
+        .unwrap()
+        .id;
+    h.state_mut().session.open_snapshot(source.snapshot().unwrap());
+    h.state_mut().views.active.board.target = Some(target);
+    h.state_mut().views.active.board.active_layer = Some(layer.to_string());
+    h.run();
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    h.key_press(Key::X);
+    h.run();
+    h.state_mut().views.active.board.tracks.width_nm = 250_000;
+    click_route(&mut h, Point { x_nm: 0, y_nm: 8_000_000 });
+    click_route(&mut h, Point { x_nm: 4_000_000, y_nm: 8_000_000 });
+    h.run_steps(100);
+    let prefix = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
+    let head = *prefix.last().unwrap();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    let edge = Point { x_nm: 52_000_000, y_nm: 14_000_000 };
+    circular_hover_modifiers(&mut h, edge, alt);
+    assert!(h.state().views.active.board.tracks.radius.active, "Alt following works without opting in");
+    circular_hover_modifiers(&mut h, edge, Modifiers::NONE);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some(prefix.as_slice()));
+    h.state_mut().views.active.board.router_settings_open = true;
+    h.run();
+    click(&mut h, "Follow circles with Alt");
+    h.state_mut().views.active.board.router_settings_open = false;
+    h.run();
+    circular_hover_modifiers(&mut h, edge, alt);
+    assert!(!h.state().views.active.board.tracks.radius.active, "the opt-out disables pickup");
+    circular_hover_modifiers(&mut h, edge, Modifiers::NONE);
+    h.state_mut().views.active.board.router_settings_open = true;
+    h.run();
+    click(&mut h, "Follow circles with Alt");
+    #[cfg(feature = "performance-harness")]
+    capture_circular_guide(&mut h, "alt-setting");
+    h.state_mut().views.active.board.router_settings_open = false;
+    h.run();
+    circular_hover_modifiers(&mut h, edge, Modifiers { ctrl: true, alt: true, ..Modifiers::NONE });
+    assert!(!h.state().views.active.board.tracks.radius.active);
+    circular_hover_modifiers(&mut h, edge, alt);
+    assert!(h.state().views.active.board.tracks.radius.active);
+    assert!(!h.state().views.active.board.tracks.radius.approaching(), "Alt starts the arc at the existing head without a separate entry click");
+    assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
+    circular_hover_modifiers(&mut h, Point { x_nm: 2_000_000, y_nm: -10_000_000 }, Modifiers::NONE);
+    assert!(h.state().views.active.board.tracks.tool);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some(prefix.as_slice()));
+    circular_hover_modifiers(&mut h, Point { x_nm: 10_000_000, y_nm: 0 }, alt);
+    #[cfg(feature = "performance-harness")]
+    capture_circular_guide(&mut h, "offset-preview");
+    h.state_mut().views.active.board.tracks.width_nm = 500_000;
+    click_route_with_modifiers(&mut h, Point { x_nm: 12_000_000, y_nm: -6_000_000 }, alt);
+    h.run_steps(160);
+    assert_eq!(h.state().message, None);
+    let view = h.state().session.project().unwrap().board_view(target).unwrap();
+    assert_eq!(view.arc_tracks().len(), 1);
+    let arc = view.arc_tracks()[0].clone();
+    assert_eq!(arc.start, head);
+    assert_eq!(arc.center, Point { x_nm: 22_000_000, y_nm: 14_000_000 });
+    assert_eq!(view.tracks().len(), 4 + prefix.len() - 1, "one atomic prefix, no radial pull-in lead");
+    let placed = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    circular_hover_modifiers(&mut h, arc.end, Modifiers::NONE);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([arc.end].as_slice()));
+    assert_eq!(placed, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap(), "the prefix and arc undo together");
+    // Ordinary completed routes also retain a revision-scoped endpoint for later Alt pickup.
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, Point { x_nm: 26_000_000, y_nm: 30_000_000 });
+    click_route(&mut h, Point { x_nm: 30_000_000, y_nm: 30_000_000 });
+    h.key_press(Key::Enter);
+    h.run_steps(100);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.fixed_route_points().is_none());
+    let finished = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    circular_hover_modifiers(&mut h, Point { x_nm: 38_000_000, y_nm: 20_000_000 }, alt);
+    assert!(h.state().views.active.board.tracks.radius.active, "Alt works after finishing a segment");
+    click_route_with_modifiers(&mut h, Point { x_nm: 44_000_000, y_nm: 20_000_000 }, alt);
+    h.run_steps(160);
+    assert_eq!(h.state().message, None);
+    let view = h.state().session.project().unwrap().board_view(target).unwrap();
+    assert_eq!(view.arc_tracks().len(), 1);
+    assert_eq!(view.arc_tracks()[0].center, Point { x_nm: 35_000_000, y_nm: 20_000_000 });
+    assert!(view.arc_tracks()[0].start.y_nm >= 29_000_000, "graphic guide stays outside and preserves the finished route offset");
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(finished, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
+}
+
+fn circular_hover_modifiers(h: &mut Harness<'_, PcbApp>, point: Point, modifiers: Modifiers) {
+    h.event(egui::Event::ModifiersChanged(modifiers));
+    let pos = at(h, point);
+    h.hover_at(pos);
+    h.run_steps(100);
+}
+
+/// Clearing the displayed error with Escape cannot restore an older valid radius while
+/// the panel is closed. The same gesture remains usable once a valid value is entered.
+#[test]
+fn radius_closed_panel_rechecks_text_after_escape() {
+    let mut h = routable();
+    h.state_mut().start_radius_route();
+    h.run();
+    click(&mut h, "Centerline radius");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.get_by_label("Centerline radius").type_text("0 mm");
+    h.run();
+    click(&mut h, "Close");
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 3_810_000, y_nm: -5_080_000 });
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    click_route(&mut h, Point { x_nm: 1_270_000, y_nm: -7_620_000 });
+    click_route(&mut h, Point { x_nm: 2_540_000, y_nm: -7_620_000 });
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(h.state().views.active.board.tracks.radius.active);
+
+    click_route(&mut h, Point { x_nm: 2_540_000, y_nm: -7_620_000 });
+    click_route(&mut h, Point { x_nm: 3_810_000, y_nm: -5_080_000 });
+    h.run_steps(100);
+    assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
+    assert!(h.state().views.active.board.tracks.radius.active);
+    assert!(h.state().message.as_deref().is_some_and(|m| m.contains("positive radius")));
+    h.state_mut().views.active.board.router_settings_open = true;
+    h.run();
+    click(&mut h, "Centerline radius");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.get_by_label("Centerline radius").type_text("2.54 mm");
+    h.run();
+    click(&mut h, "Close");
+    click_route(&mut h, Point { x_nm: 3_810_000, y_nm: -5_080_000 });
+    h.run_steps(100);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().len(), 1);
+}
+
+/// An unrelated property publication cannot adopt the arc endpoint being hovered. A radius
+/// tool request during that publication must also leave the accepted property edit intact.
+#[test]
+fn circular_hover_does_not_advance_after_property_publication() {
+    let source = guide_fixture::demo().unwrap();
+    let target = source.project().unwrap().board_target().unwrap();
+    let board = source.project().unwrap().board_view(target).unwrap();
+    let layer = board
+        .layers()
+        .into_iter()
+        .find(|l| l.purpose == engine::board::setup::LayerPurpose::Copper && l.side == Some(engine::board::setup::Side::Front))
+        .unwrap()
+        .id;
+    let track = board.tracks()[0].id;
+    let mut h = routable();
+    h.state_mut().session.open_snapshot(source.snapshot().unwrap());
+    h.state_mut().views.active.board.target = Some(target);
+    h.state_mut().views.active.board.active_layer = Some(layer.to_string());
+    h.run();
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    h.state_mut().start_circle_route();
+    h.run();
+    click(&mut h, "Close");
+    click_route(&mut h, Point { x_nm: 23_000_000, y_nm: 20_000_000 });
+    click_route(&mut h, Point { x_nm: 10_000_000, y_nm: 20_000_000 });
+    let end = at(&h, Point { x_nm: 30_000_000, y_nm: 20_000_000 });
+    h.hover_at(end);
+    h.run_steps(100);
+    for (text, visible) in [("invalid", false), ("0.5 mm", true)] {
+        h.state_mut().views.active.board.router_settings_open = true;
+        h.run();
+        click(&mut h, "Guide clearance");
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.get_by_label("Guide clearance").type_text(text);
+        h.run();
+        click(&mut h, "Close");
+        h.hover_at(end);
+        h.run_steps(100);
+        let curve = h.output().shapes.iter().any(|shape| {
+            matches!(&shape.shape,
+            egui::Shape::Path(path) if path.points.len() > 2 && path.stroke.color == egui::epaint::ColorMode::Solid(pcbcraft_chrome::board::copper_color(Some(true))))
+        });
+        assert_eq!(curve, visible, "invalid clearance clears the previous curve and valid clearance rebuilds it");
+    }
+    let input = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().prepare_canvas_copper(crate::board_drawing::Command::new(
+        input,
+        engine::SET_TRACK_WIDTH,
+        json!({"tracks":[track],"width_nm":300_000,"expected_revision":input.revision}),
+    ));
+    assert!(h.state().views.active.board.tracks.committing());
+    h.state_mut().start_radius_route();
+    assert!(h.state().views.active.board.tracks.radius.guided);
+    assert!(h.state().views.active.board.tracks.committing());
+    h.run_steps(120);
+    assert_eq!(h.state().message, None);
+    assert!(!h.state().views.active.board.tracks.radius.active);
+    let board = h.state().session.project().unwrap().board_view(target).unwrap();
+    assert!(board.arc_tracks().is_empty());
+    assert_eq!(board.tracks().iter().find(|t| t.id == track).unwrap().width_nm, 300_000);
+    assert!(h.state().views.active.board.tracks.remembered_route_head().is_none());
+    h.state_mut().start_route();
+    assert!(h.state().views.active.board.tracks.fixed_route_points().is_none());
 }
