@@ -377,6 +377,13 @@ fn matches_any_surface(color: Color32, paper: pcbcraft_chrome::paper::Appearance
     color == paper.canvas || color == paper.fill() || color == paper.surround
 }
 
+/// The wider stroke to paint under unselected `ink` that matches a surface it may cross, by the
+/// rule for wires ([`matches_any_surface`]), or `None` when the ink needs no cue.
+pub(crate) fn surface_underlay(ink: Stroke, paper: pcbcraft_chrome::paper::Appearance) -> Option<Stroke> {
+    let [(width, outline), _] = emphasis_strokes(ink.color, ink.width);
+    matches_any_surface(ink.color, paper).then(|| Stroke::new(width, outline))
+}
+
 /// Paint a model-space polyline with the emphasis underlay and ink from [`emphasis_strokes`].
 fn paint_emphasized(painter: &Painter, rect: Rect, camera: &Camera, points: Vec<Point>, color: Color32, width: f32) {
     let [(outline_width, outline_color), (ink_width, ink_color)] = emphasis_strokes(color, width);
