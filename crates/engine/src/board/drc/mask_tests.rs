@@ -381,7 +381,6 @@ fn strips_beside_analytic_openings_are_probed_between_the_measured_boundaries() 
 #[test]
 fn an_arc_opening_over_the_strip_covers_it() {
     use crate::board::arc::{ArcTrack, Direction};
-    let s = two_layers();
     let at = |x_nm, y_nm| Point { x_nm, y_nm };
     let sweep = |y_nm: i64| {
         Contour::circular(&ArcTrack {
@@ -398,7 +397,7 @@ fn an_arc_opening_over_the_strip_covers_it() {
     let front = |arc: Option<Contour>| {
         let mut front = vec![disk(1, 10 * MM, 10 * MM, 300_000.), disk(2, 10_650_000, 10 * MM, 300_000.)];
         front.extend(arc.map(|arc| opening(3, arc)));
-        finish(sliver_check(&s, front, 100_000), 1)
+        finish(sliver_check(front, 100_000), 1)
     };
     let between = |found: &[Violation]| found.iter().any(|finding| finding.items == ["opening-1", "opening-2"]);
     assert!(between(&front(None)), "the strip is reported without the arc");
