@@ -135,6 +135,30 @@ fn wrap(fragment: &mut Fragment) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// Narrow a schematic capture to what a portable block may carry. Only the block path applies
+/// this: plain Copy keeps its own fragment scope. Project records, binary asset payloads and
+/// source layout state stay with the source project, and a captured footprint that needs a
+/// packaged asset is refused rather than inserted with a missing payload.
+fn block_scope(fragment: &mut Fragment) -> Result<(), CommandError> {
+    let project = Arc::make_mut(&mut fragment.project);
+    project.net_classes = Arc::default();
+    project.parameters = Arc::default();
+    project.assembly_profiles = Arc::default();
+    project.lifecycle = Arc::default();
+    project.output_recipes = Arc::default();
+    project.assembly_variants = Arc::default();
+    project.prefer_compact_part_groups = false;
+    project.asset_payloads = Arc::default();
+    project.layout = None;
+    project.upgraded_from = None;
+    if super::fragment_footprints(project)
+        .any(|definition| definition.assets.iter().any(|asset| asset.storage == crate::board::footprint_assets::Storage::Packaged))
+    {
+        return Err(invalid("Reusable blocks cannot carry packaged footprint assets. Keep them in the project archive."));
+    }
+    Ok(())
+}
+
 /// Capture the selected content or an entire closed sheet subtree without a board owner.
 /// Reject partial packages rather than duplicating a subset of their placed units.
 fn capture(project: &Project, params: &Value) -> Result<Fragment, CommandError> {
@@ -152,6 +176,7 @@ fn capture(project: &Project, params: &Value) -> Result<Fragment, CommandError> 
         let cursor = project.allocation_high_water().checked_add(1).ok_or_else(|| invalid("block exhausts object IDs"))?;
         Fragment::captured(project, sheets, cursor, false, IntentScope::CapturedParts)?
     };
+    block_scope(&mut fragment)?;
     if project.units.iter().any(|(unit, _)| fragment.project.components.contains_key(&unit.0) && !fragment.project.units.contains_key(unit)) {
         return Err(invalid("a reusable block must include all placed units of each captured part"));
     }

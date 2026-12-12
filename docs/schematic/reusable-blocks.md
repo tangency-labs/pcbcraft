@@ -47,6 +47,9 @@ and package choice.
 - Capturing never mutates the source project, revision or undo history, and is
   available in `--read-only` headless sessions.
 
+These rules apply only to `schematic.capture_block` and `schematic.insert_block`.
+Ordinary schematic Copy, Cut and Paste are unchanged.
+
 ## Independent copy insertion and net isolation
 
 `schematic.insert_block` decodes and validates the `.pcblock` document before

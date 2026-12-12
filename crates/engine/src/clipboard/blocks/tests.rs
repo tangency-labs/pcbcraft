@@ -939,28 +939,6 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
             assert_eq!((target.undo.len(), target.redo.len()), history, "{label} mutated history");
         }
     }
-
-    // Clipboard envelopes carrying unreferenced UTF-8 asset payloads are rejected too.
-    let copied = Fragment::capture(&base_project, &Selection::one_symbol(base_project.symbols()[0].id())).unwrap().to_text().unwrap();
-    let mut clipboard_env: Value = serde_json::from_str(&copied).unwrap();
-    let mut payloads = crate::persistence::assets::Payloads::new();
-    let (asset_path, _) = crate::persistence::assets::store(&mut payloads, b"clipboard utf8 asset".to_vec()).unwrap();
-    clipboard_env["documents"].as_object_mut().unwrap().insert(asset_path, Value::String("clipboard utf8 asset".into()));
-    let err = Fragment::from_text(&clipboard_env.to_string()).unwrap_err();
-    assert!(matches!(&err, CommandError::InvalidParams(reason) if reason.contains("binary project assets")), "{err:?}");
-
-    // Clipboard copy omits the source project's assembly variants, and a crafted clipboard
-    // fragment listing a variant is refused.
-    let mut variant_session = Session::default();
-    variant_session.open_snapshot(base_project.clone());
-    apply(&mut variant_session, crate::CREATE_VARIANT, json!({"variant":Uuid::from_u128(0x789),"name":"Lite"}));
-    let variant_project = variant_session.snapshot().unwrap();
-    assert_eq!(variant_project.assembly_variants().len(), 1);
-    let copied = Fragment::capture(&variant_project, &Selection::one_symbol(variant_project.symbols()[0].id())).unwrap();
-    assert!(copied.project.assembly_variants().is_empty(), "clipboard copy kept source variants");
-    let crafted = Fragment { project: variant_project.clone(), anchor: copied.anchor, cut_sheets: false };
-    let err = Fragment::from_text(&crafted.to_text().unwrap()).unwrap_err();
-    assert!(matches!(&err, CommandError::InvalidParams(reason) if reason.contains("assembly variants")), "{err:?}");
 }
 
 /// Minimal binary PNG header + IHDR bytes (non-UTF-8) for testing asset payload stripping and rejection.
@@ -1213,4 +1191,62 @@ fn capture_refuses_packaged_footprint_assets_on_captured_components_only() {
     assert!(Arc::ptr_eq(&before, &part_source.snapshot().unwrap()));
     assert_eq!(part_source.revision(), revision);
     assert_eq!((part_source.undo.len(), part_source.redo.len()), history);
+}
+
+/// Plain schematic Copy/Paste keep their behaviour from before reusable blocks: a component whose
+/// footprint needs a packaged asset, in a project with variants and project records, copies with
+/// its payload and those records and pastes back, while only block capture refuses it.
+#[test]
+fn plain_copy_paste_keeps_packaged_assets_and_project_records() {
+    use crate::board::{assignment::Assignment, footprint_assets::Storage};
+
+    let mut source = Session::default();
+    source.apply("project.new", &json!({"name":"Clipboard source","create_board":true})).unwrap();
+    let root = source.project().unwrap().sheet_target();
+    apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":0,"y_nm":0}));
+    apply(&mut source, crate::net_classes::CREATE, json!({"name":"Power","rules":{"min_track_width_nm":400_000}}));
+    apply(&mut source, crate::parameters::SET, json!({"scope":"project","name":"Customer","value":"SecretCo"}));
+    apply(&mut source, crate::CREATE_VARIANT, json!({"variant":Uuid::from_u128(0x789),"name":"Lite"}));
+
+    let payload = b"packaged drawing".to_vec();
+    let mut project = Project::clone(&source.snapshot().unwrap());
+    let (path, digest) = crate::persistence::assets::store(Arc::make_mut(&mut project.asset_payloads), payload.clone()).unwrap();
+    source.open_snapshot(Arc::new(project));
+    let packaged = footprint_with_png_asset("r-packaged", Storage::Packaged, path.clone(), digest);
+    let (symbol, component) = source.project().unwrap().symbols().iter().map(|s| (s.id(), s.component)).next().unwrap();
+    let mapping = BTreeMap::from([("1".into(), vec!["1".into()].into()), ("2".into(), vec!["2".into()].into())]);
+    source
+        .assign_native_footprint(
+            Assignment {
+                component,
+                library: packaged.library.clone(),
+                definition: packaged.id.clone(),
+                definition_revision: packaged.revision,
+                mapping,
+                unconnected_pads: Vec::new(),
+            },
+            packaged.clone(),
+        )
+        .unwrap();
+
+    let items = json!({"symbols":[symbol],"wires":[]});
+    let copied =
+        source.execute(crate::clipboard::COPY, &json!({"sheet":root.id(),"items":items.clone(),"expected_revision":source.revision()})).unwrap();
+    let text = copied["clipboard"].as_str().unwrap().to_owned();
+    let fragment = Fragment::from_text(&text).unwrap();
+    assert_eq!(fragment.project.asset_payload(&path), Some(payload.as_slice()), "Copy dropped the packaged asset payload");
+    assert!(fragment.project.schematic_packages.definitions.contains_key(&packaged.key()));
+    assert_eq!(fragment.project.assembly_variants().len(), 1, "Copy dropped the project variant");
+    assert!(!fragment.project.parameters.is_empty(), "Copy dropped project parameters");
+    assert!(!fragment.project.net_classes.definitions.is_empty(), "Copy dropped net classes");
+
+    let before = source.project().unwrap().all_symbols().count();
+    apply(&mut source, crate::clipboard::PASTE, json!({"sheet":root.id(),"text":text,"x_nm":24*GRID_NM,"y_nm":0}));
+    let pasted = source.snapshot().unwrap();
+    assert_eq!(pasted.all_symbols().count(), before + 1);
+    assert!(pasted.all_symbols().all(|symbol| pasted.package_assignments()[&symbol.component].key() == packaged.key()));
+    assert!(crate::persistence::encode_documents(pasted).is_ok());
+
+    let err = source.execute(CAPTURE, &json!({"name":"Packaged","sheet":root.id(),"items":items,"expected_revision":source.revision()})).unwrap_err();
+    assert!(matches!(&err, CommandError::InvalidParams(reason) if reason.contains("packaged footprint assets")), "{err:?}");
 }
