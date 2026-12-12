@@ -233,6 +233,44 @@ pub fn measurement(p: &Painter, a: Pos2, b: Pos2, label: &str) {
     p.galley(rect.center() - galley.size() / 2., galley, t.text);
 }
 
+/// The stroke of an alignment relation between two placement picks: thin and see-through.
+pub fn relation_stroke() -> Stroke {
+    Stroke::new(1., canvas_scheme::active().text.gamma_multiply(0.45))
+}
+
+/// Join two aligned placement picks with a dashed relation line.
+pub fn placement_relation(p: &Painter, a: Pos2, b: Pos2) {
+    p.extend(Shape::dashed_line(&[a, b], relation_stroke(), 4., 3.));
+}
+
+/// Draw a placement dimension: the value line from `ends`, moved by `offset`, with end ticks; an
+/// extension line from each anchor that is off the moved line; and `label` beside its middle.
+/// A driving dimension is drawn at full strength, a reference one thinner and dimmer.
+pub fn placement_dimension(p: &Painter, anchors: [Pos2; 2], ends: [Pos2; 2], offset: Vec2, label: &str, driving: bool) {
+    let t = Tokens::plain();
+    let text = canvas_scheme::active().text;
+    let color = if driving { text } else { text.gamma_multiply(0.6) };
+    let stroke = Stroke::new(if driving { 1.5 } else { 1. }, color);
+    let [a, b] = ends.map(|end| end + offset);
+    let outward = if offset.length_sq() > 0. { offset.normalized() } else { vec2(0., -1.) };
+    for (anchor, end) in anchors.into_iter().zip([a, b]) {
+        if anchor.distance(end) > 0.5 {
+            p.line_segment([anchor, end + outward * 3.], stroke);
+        }
+    }
+    p.line_segment([a, b], stroke);
+    let direction = (b - a).normalized();
+    let across = if direction.is_finite() && direction.length_sq() > 0. { vec2(-direction.y, direction.x) } else { outward };
+    for end in [a, b] {
+        p.line_segment([end - across * 4., end + across * 4.], stroke);
+    }
+    let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), color);
+    let at = a + (b - a) / 2. + outward * (galley.size().y / 2. + t.space_4);
+    let rect = Rect::from_center_size(at, galley.size() + vec2(t.space_8, t.space_4));
+    p.rect_filled(rect, t.radius_sm, t.panel.gamma_multiply(0.85));
+    p.galley(rect.center() - galley.size() / 2., galley, color);
+}
+
 /// Mark a design rules finding: a small warning triangle in the error color, filled and ringed
 /// when it is the focused finding.
 pub fn drc_marker(p: &Painter, at: Pos2, focused: bool) {

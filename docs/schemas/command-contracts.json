@@ -34859,6 +34859,28 @@
       },
       "scope": "window"
     },
+    "view.set_relation_visibility": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dimensions": {
+            "type": "boolean"
+          },
+          "relations": {
+            "type": "boolean"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "view.set_render_card": {
       "params": {
         "additionalProperties": false,

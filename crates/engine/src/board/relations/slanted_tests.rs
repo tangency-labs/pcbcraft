@@ -438,3 +438,24 @@ fn a_stitch_group_and_a_slanted_edge_save_under_a_newer_header() {
     run(&mut s, DELETE, json!({"ids":[id]})).unwrap();
     assert_eq!(board_format(&s), "pcbcraft-board/86");
 }
+
+/// On the canvas a dimension to a slanted edge runs along the edge normal: its far end lies on
+/// the edge's line, one measured value from the first pick.
+#[test]
+fn a_slanted_dimension_is_drawn_along_the_edge_normal() {
+    let mut s = fixture(false);
+    let point = pick(&mut s, 0, "fp.origin", None);
+    turn(&mut s, 1, 30);
+    let edge = pad_edge(&mut s, 1, "right");
+    let id = add(&mut s, "point_edge", point, edge);
+    let listed = row(&mut s, &id);
+    let p = s.project().unwrap();
+    let drawn = p.board_view(p.board_target().unwrap()).unwrap().placement_dimensions();
+    let [first, foot] = drawn[0].ends;
+    let value = drawn[0].value_nm.unwrap();
+    assert_eq!(value, listed["measure"]["signed_nm"].as_i64().unwrap().abs());
+    let length = ((foot.x_nm - first.x_nm) as f64).hypot((foot.y_nm - first.y_nm) as f64);
+    assert!((length - value as f64).abs() <= 2., "{length} against {value}");
+    let on_line = from_line((foot.x_nm as f64, foot.y_nm as f64), &listed["measure"]["witnesses"][1]);
+    assert!(on_line.abs() <= 2., "the foot is {on_line} nm off the edge line");
+}

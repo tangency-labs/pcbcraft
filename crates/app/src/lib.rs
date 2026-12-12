@@ -19,6 +19,7 @@ mod autosave;
 mod board_appearance;
 mod board_canvas;
 mod board_clipboard;
+mod board_dimensions;
 mod board_drawing;
 mod board_drc;
 mod board_fills;
@@ -1669,8 +1670,9 @@ impl PcbApp {
         response.background
     }
 
-    /// The View tab: control the workspace grid, contextual panels, navigation and editor layout.
-    /// Each group's caption also lists its actions in a menu, with check marks for the panels.
+    /// The View tab: control the workspace grid, PCB dimension and relation display, contextual
+    /// panels, navigation and editor layout. Each group's caption also lists its actions in a
+    /// menu, with check marks for the toggles.
     fn view_tab(&mut self, ui: &mut Ui) {
         use workspace::{RibbonTool, ToolIcon};
 
@@ -1690,8 +1692,41 @@ impl PcbApp {
             active: self.preferences.grid_visible(!schematic),
             menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
         }];
-        if workspace::ribbon_group(ui, "Display", &grid).is_some() {
-            self.preferences.set_grid_visible(!schematic, !self.preferences.grid_visible(!schematic));
+        // PCB Layout lists the board's placement dimensions and relations as menu rows, so the
+        // ribbon row keeps its width.
+        let board = &self.views.active.board;
+        let overlays = [
+            RibbonTool {
+                icon: ToolIcon::Measure,
+                label: "Show dimensions",
+                description: "Show placement dimensions",
+                shortcut: "",
+                enabled: board_nets,
+                active: board.dimensions_visible(),
+                menu_check: Some(CheckKind::Toggle),
+            },
+            RibbonTool {
+                icon: ToolIcon::Align,
+                label: "Show relations",
+                description: "Show alignment relations",
+                shortcut: "",
+                enabled: board_nets,
+                active: board.relations_visible(),
+                menu_check: Some(CheckKind::Toggle),
+            },
+        ];
+        let overlays: &[RibbonTool<'_>] = if schematic { &[] } else { &overlays };
+        match workspace::ribbon_group_with_menu(ui, "Display", &grid, overlays) {
+            Some(0) => self.preferences.set_grid_visible(!schematic, !self.preferences.grid_visible(!schematic)),
+            Some(1) => {
+                let board = &mut self.views.active.board;
+                board.set_dimensions_visible(!board.dimensions_visible());
+            }
+            Some(2) => {
+                let board = &mut self.views.active.board;
+                board.set_relations_visible(!board.relations_visible());
+            }
+            _ => {}
         }
         workspace::ribbon_separator(ui);
         let panels = [

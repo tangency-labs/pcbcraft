@@ -1023,6 +1023,7 @@ pub(super) fn show(
     if !collision_pads.is_empty() {
         p.extend(collision_pads);
     }
+    crate::board_dimensions::paint(&p, rect, camera, project, state, unit);
     crate::board_measure::paint(ui, rect, camera, project, &state.measure, unit);
     if footprints.is_empty()
         && project.zones().is_empty()
