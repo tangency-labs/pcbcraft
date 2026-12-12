@@ -131,7 +131,6 @@ impl Thumbnail {
     /// Fit saved geometry and paper in the card using the resolved personal appearance, like
     /// the canvas. Canvas labels follow
     /// the existing zoom threshold; library strokes, rotations and wire corners use the same data.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn paint(&self, painter: &Painter, rect: Rect, appearance: pcbcraft_chrome::paper::Appearance) {
         self.paint_frame(painter, rect, appearance, self.bounds, &[], false);
     }
@@ -213,7 +212,7 @@ impl Thumbnail {
         if self.is_empty() || !rect.is_positive() {
             return;
         }
-        let t = Tokens::get();
+        let t = Tokens::drawing();
         let (step, screen) = fit(rect, frame);
         let painter = painter.with_clip_rect(painter.clip_rect().intersect(rect));
         painter.rect_filled(rect, 0, appearance.canvas);
@@ -242,7 +241,7 @@ impl Thumbnail {
                     &painter,
                     screen(grid_pos(label.at)),
                     &label.name,
-                    crate::net_labels::visual(label.style),
+                    crate::net_labels::visual(label),
                     label.rotation,
                     step,
                     t.text,
@@ -304,7 +303,7 @@ const LABEL_MARKER: f32 = 4.0;
 /// Fit `frame`, in grid steps, into the card `rect`: the screen points per grid step and the
 /// mapping from a grid position to the screen.
 fn fit(rect: Rect, frame: Rect) -> (f32, impl Fn(Pos2) -> Pos2 + Copy) {
-    let target = rect.shrink(Tokens::get().space_8);
+    let target = rect.shrink(Tokens::drawing().space_8);
     let bounds = frame.expand(theme::SCHEMATIC_FIT_MARGIN / theme::SCHEMATIC_GRID_SPACING);
     let step = (target.width() / bounds.width()).min(target.height() / bounds.height()).min(theme::SCHEMATIC_PREVIEW_MAX_STEP);
     (step, move |point: Pos2| target.center() + (point - bounds.center()) * step)

@@ -1,4 +1,4 @@
-use egui::{Event, MouseWheelUnit, PointerButton, Pos2, Rect, Response, Vec2, pos2, vec2};
+use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Response, Vec2, pos2, vec2};
 use pcbcraft_chrome::{grid, theme};
 use pcbcraft_engine::{
     Project,
@@ -17,7 +17,7 @@ const BOARD_FIT_MAX_ZOOM: f32 = 8.0;
 /// Closest zoom Zoom to selection reaches, so one small or point-like object stays in context.
 const SELECTION_MAX_ZOOM: f32 = 8.0;
 /// Scale change of one Zoom in or Zoom out step.
-const ZOOM_STEP: f32 = 1.25;
+pub(crate) const ZOOM_STEP: f32 = 1.25;
 /// Start empty boards at 32 logical points/mm so ordinary copper widths are visible.
 const INITIAL_BOARD_ZOOM: f32 = 4.0;
 /// A wheel notch settles within this interval; live pinch gestures remain immediate.
@@ -28,16 +28,21 @@ const MIDDLE_DRAG_ZOOM_PER_POINT: f32 = 0.01;
 /// Get the active button's first release position in canvas coordinates. Later motion
 /// in the same frame must not change where an already-held gesture ends.
 pub(super) fn pointer_release(response: &Response, button: PointerButton) -> Option<Pos2> {
-    let position = response.ctx.input(|input| {
+    pointer_release_with_modifiers(response, button).map(|(position, _)| position)
+}
+
+/// Capture the active button's first release and the modifiers carried by that event.
+pub(super) fn pointer_release_with_modifiers(response: &Response, button: PointerButton) -> Option<(Pos2, Modifiers)> {
+    let (position, modifiers) = response.ctx.input(|input| {
         if !input.pointer.button_released(button) {
             return None;
         }
         input.events.iter().find_map(|event| match event {
-            Event::PointerButton { pos, button: released, pressed: false, .. } if *released == button => Some(*pos),
+            Event::PointerButton { pos, button: released, pressed: false, modifiers } if *released == button => Some((*pos, *modifiers)),
             _ => None,
         })
     })?;
-    Some(response.ctx.layer_transform_from_global(response.layer_id).map_or(position, |transform| transform * position))
+    Some((response.ctx.layer_transform_from_global(response.layer_id).map_or(position, |transform| transform * position), modifiers))
 }
 
 /// Transient wheel motion belongs to one camera and is never saved in an arrangement.
@@ -107,6 +112,8 @@ enum FitRequest {
 enum CenterRequest {
     NextLayout(Point),
     GeometryChange(Point),
+    /// Frame these opposite model-space corners once the canvas has settled its geometry.
+    Frame([Point; 2]),
 }
 
 /// Viewport and snapping state in egui points. Navigation and the snap grid stay outside the
@@ -183,6 +190,19 @@ impl Camera {
         self.painted_rect
     }
 
+    /// Whether a deferred [`Self::request_frame`] is still waiting for usable canvas geometry.
+    pub(crate) fn has_pending_frame(&self) -> bool {
+        matches!(self.center_requested, Some(CenterRequest::Frame(_)))
+    }
+
+    /// Cancel a pending deferred [`Self::request_frame`] without disturbing fit or other
+    /// centering requests.
+    pub(crate) fn cancel_pending_frame(&mut self) {
+        if matches!(self.center_requested, Some(CenterRequest::Frame(_))) {
+            self.center_requested = None;
+        }
+    }
+
     /// Whether the next paint still needs to apply a Fit or a deferred center request.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn navigation_pending(&self) -> bool {
@@ -221,8 +241,8 @@ impl Camera {
     }
 
     /// Seed another view from the currently displayed transform and grid, leaving its host
-    /// geometry unset. Splitting cancels wheel motion, explicit Fit and centering. If a board
-    /// has yet to be framed, each copy fits to its own canvas on first paint.
+    /// geometry unset. Splitting cancels wheel motion, explicit Fit and centering. If the
+    /// document has yet to be framed, each copy fits to its own canvas on first paint.
     pub(crate) fn fork_navigation(&mut self) -> Self {
         self.cancel_zoom();
         self.fit_requested = self.fit_requested.filter(|fit| *fit == FitRequest::Initial);
@@ -322,6 +342,16 @@ impl Camera {
         board: pcbcraft_engine::board::view::BoardView<'_>,
         selection: &pcbcraft_engine::board::clipboard::BoardSelection,
     ) -> bool {
+        self.frame_bounds(self.board_selection_bounds(board, selection))
+    }
+
+    /// Canvas-relative bounds of the selected board objects at the current zoom, including
+    /// track and graphic widths and via lands. Nothing when no selected object is on this board.
+    pub(crate) fn board_selection_bounds(
+        &self,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+        selection: &pcbcraft_engine::board::clipboard::BoardSelection,
+    ) -> Rect {
         // Only the selected placements are resolved and only selected drawings are copied.
         let footprints = board.footprints_for_ids(&selection.footprints).flat_map(board_extent);
         let tracks = board
@@ -333,15 +363,82 @@ impl Camera {
         let zones = board.zones().iter().filter(|zone| selection.zones.contains(&zone.id)).flat_map(|zone| zone.points.iter().copied());
         let drawings = board.drawings_for_ids(&selection.drawings).into_iter().flat_map(|drawing| {
             let half = (drawing.stroke_nm.unwrap_or(0) + 1) / 2;
-            drawing.points.into_iter().flat_map(move |point| extents(point, half))
+            drawing_extent(drawing).flat_map(move |point| extents(point, half))
         });
-        let bounds = footprints
+        footprints
             .chain(tracks)
             .chain(vias)
             .chain(zones)
             .chain(drawings)
-            .fold(Rect::NOTHING, |bounds, point| bounds.union(Rect::from_pos(self.screen(point, Rect::ZERO))));
-        self.frame_bounds(bounds)
+            .fold(Rect::NOTHING, |bounds, point| bounds.union(Rect::from_pos(self.screen(point, Rect::ZERO))))
+    }
+
+    /// Canvas-relative bounds for a DRC finding's reported item addresses at the current zoom.
+    /// Individual pads (`owner:pad`) and 1-based mechanical openings (`owner:slot:N`, `owner:hole:N`,
+    /// `owner:np_slot:N`, `owner:npth:N[:diameter]`) frame only the referenced sub-feature, falling
+    /// back to the whole footprint only when the sub-feature does not exist on `owner`. Bare
+    /// footprint IDs frame the whole footprint, and arc-track UUIDs contribute their copper extent
+    /// for framing without entering editable selection. Unknown or malformed addresses are ignored.
+    pub(crate) fn board_finding_bounds(&self, board: pcbcraft_engine::board::view::BoardView<'_>, items: &[String]) -> Rect {
+        use std::collections::{BTreeMap, BTreeSet};
+        use uuid::Uuid;
+
+        let mut owner_ids = BTreeSet::new();
+        let mut owner_targets: BTreeMap<&str, Vec<Option<&str>>> = BTreeMap::new();
+        let mut ids = BTreeSet::new();
+        for item in items {
+            let (owner, suffix) = match item.split_once(':') {
+                Some((owner, suffix)) => (owner, Some(suffix)),
+                None => (item.as_str(), None),
+            };
+            if board.footprint_locked(owner).is_some() {
+                owner_ids.insert(owner.to_owned());
+                owner_targets.entry(owner).or_default().push(suffix);
+            } else if let Ok(id) = Uuid::parse_str(item) {
+                ids.insert(id);
+            }
+        }
+        let mut bounds = Rect::NOTHING;
+        let mut include = |point: Point| bounds = bounds.union(Rect::from_pos(self.screen(point, Rect::ZERO)));
+        if !owner_ids.is_empty() {
+            for footprint in board.footprints_for_ids(&owner_ids) {
+                for suffix in owner_targets.get(footprint.id.as_str()).into_iter().flatten() {
+                    extend_footprint_target_points(&footprint, *suffix, &mut include);
+                }
+            }
+        }
+        if !ids.is_empty() {
+            for track in board.tracks().iter().filter(|track| ids.contains(&track.id)) {
+                let half = (track.width_nm + 1) / 2;
+                for end in [track.start, track.end] {
+                    for point in extents(end, half) {
+                        include(point);
+                    }
+                }
+            }
+            for arc in board.arc_tracks().iter().filter(|arc| ids.contains(&arc.id)) {
+                extend_arc_track_points(arc, &mut include);
+            }
+            for via in board.vias().iter().filter(|via| ids.contains(&via.id)) {
+                for point in extents(via.at, (via.diameter_nm + 1) / 2) {
+                    include(point);
+                }
+            }
+            for zone in board.zones().iter().filter(|zone| ids.contains(&zone.id)) {
+                for &point in &zone.points {
+                    include(point);
+                }
+            }
+            for drawing in board.drawings_for_ids(&ids) {
+                let half = (drawing.stroke_nm.unwrap_or(0) + 1) / 2;
+                for point in drawing_extent(drawing) {
+                    for corner in extents(point, half) {
+                        include(corner);
+                    }
+                }
+            }
+        }
+        bounds
     }
 
     /// Zoom in (positive steps) or out (negative steps) about the middle of the usable canvas,
@@ -352,6 +449,18 @@ impl Camera {
         self.center_requested = None;
         self.fit_requested = None;
         self.zoom_at(self.zoom * ZOOM_STEP.powi(steps), self.uncovered_center());
+    }
+
+    /// Apply a navigation bar step or Fit. Zoom to selection depends on the caller's selection,
+    /// so it leaves the camera alone here.
+    pub(crate) fn navigate_bar(&mut self, command: pcbcraft_chrome::canvas_navigation::Command) {
+        use pcbcraft_chrome::canvas_navigation::Command;
+        match command {
+            Command::ZoomIn => self.zoom_step(1),
+            Command::ZoomOut => self.zoom_step(-1),
+            Command::Fit => self.request_fit(),
+            Command::ZoomToSelection => {}
+        }
     }
 
     /// Canvas-relative bounds of the selected symbols, wire paths, named-net anchors, no-connect
@@ -477,7 +586,7 @@ impl Camera {
         self.fit_requested = Some(FitRequest::Explicit);
     }
 
-    /// Fit a freshly opened board when its canvas is shown, even after switching or splitting.
+    /// Fit a freshly opened document when its canvas is shown, even after switching or splitting.
     pub(super) fn request_initial_fit(&mut self) {
         self.request_fit();
         self.fit_requested = Some(FitRequest::Initial);
@@ -489,6 +598,22 @@ impl Camera {
         self.cancel_zoom();
         self.fit_requested = None;
         self.center_requested = Some(CenterRequest::NextLayout(point));
+    }
+
+    /// Frame canvas-relative bounds, projected at the current zoom, once the canvas has settled
+    /// its panel geometry, like a deferred Browser center. The bounds are kept in model space, so
+    /// a newly opened document or a resized pane frames them against its own new geometry.
+    /// Explicit navigation before then cancels the request. Returns false, requesting nothing,
+    /// for empty bounds.
+    pub(crate) fn request_frame(&mut self, bounds: Rect) -> bool {
+        if !bounds.is_finite() {
+            return false;
+        }
+        let corners = [bounds.min, bounds.max].map(|corner| self.unsnapped(corner, Rect::ZERO));
+        self.cancel_zoom();
+        self.fit_requested = None;
+        self.center_requested = Some(CenterRequest::Frame(corners));
+        true
     }
 
     /// Set the rectangle available to Fit and centering, relative to the full canvas. Opening
@@ -504,6 +629,15 @@ impl Camera {
                 CenterRequest::NextLayout(point) => point,
                 CenterRequest::GeometryChange(point) if !stable => point,
                 CenterRequest::GeometryChange(_) => return false,
+                CenterRequest::Frame(corners) => {
+                    // A canvas without usable area cannot frame yet; keep the request for the
+                    // first paint that has one, without requesting more frames.
+                    let [min, max] = corners.map(|corner| self.screen(corner, Rect::ZERO));
+                    if !self.frame_bounds(Rect::from_two_pos(min, max)) || !stable {
+                        self.center_requested = Some(request);
+                    }
+                    return !stable;
+                }
             };
             self.center_on(point);
             if !stable {
@@ -530,7 +664,6 @@ impl Camera {
     }
 
     /// The current zoom factor, where 1 shows one 50 mil drawing unit at its default size.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn zoom(&self) -> f32 {
         self.zoom
     }
@@ -636,7 +769,10 @@ impl Camera {
             let bounds = project
                 .footprints()
                 .flat_map(board_extent)
-                .chain(project.drawings().into_iter().flat_map(|drawing| drawing.points))
+                .chain(project.drawings().into_iter().flat_map(|drawing| {
+                    let half = if drawing.text.is_some() { (drawing.stroke_nm.unwrap_or(0) + 1) / 2 } else { 0 };
+                    drawing_extent(drawing).flat_map(move |point| extents(point, half))
+                }))
                 .chain(project.zones().iter().flat_map(|zone| zone.points.iter().copied()))
                 .chain(copper)
                 .chain(arcs.flatten())
@@ -722,6 +858,16 @@ impl Camera {
             .map_or(self.zoom, |motion| motion.target);
         let target = (base * delta.clamp(-2.0, 2.0).exp()).clamp(MIN_ZOOM, MAX_ZOOM);
         self.wheel_zoom = (target != self.zoom).then_some(WheelZoom { from: self.zoom, target, elapsed: 0.0, anchor, navigation });
+    }
+
+    /// Pan a split peer while another canvas retains the primary drag response.
+    /// Cancels pending fit and centering requests so explicit panning supersedes them.
+    pub(super) fn pan_by(&mut self, delta: Vec2) {
+        self.cancel_zoom();
+        self.center_requested = None;
+        self.fit_requested = None;
+        let limit = Vec2::splat((MAX_CENTER_NM + MAX_PIN_OFFSET_NM) as f32 / GRID_NM as f32 * self.unit_step());
+        self.offset = (self.offset + delta).clamp(-limit, limit);
     }
 
     /// Advance a finite, eased transition in logarithmic scale. Return whether another frame
@@ -841,7 +987,9 @@ impl Camera {
                 .expand(theme::SCHEMATIC_FIT_MARGIN);
             bounds = bounds.union(symbol_bounds);
         }
-        for point in project.wires().iter().flat_map(|wire| project.wire_path(wire)) {
+        let buses = project.buses().iter().flat_map(|bus| bus.points.iter().copied());
+        let entries = project.bus_entries().iter().flat_map(|entry| [entry.at, entry.wire_end()]);
+        for point in project.wires().iter().flat_map(|wire| project.wire_path(wire)).chain(buses).chain(entries) {
             bounds = bounds.union(Rect::from_pos((self.screen(point, rect) - rect.center()).to_pos2()).expand(theme::SCHEMATIC_FIT_MARGIN));
         }
         for point in project.net_labels().iter().map(|l| l.at).chain(project.hierarchical_labels().iter().map(|l| l.at)).chain(
@@ -904,6 +1052,159 @@ fn wheel(events: &[Event], viewport_height: f32, navigation: Navigation) -> Whee
     out
 }
 
+/// Frame text by its glyph strokes and full circles by their analytic centerline extrema.
+/// Callers add stroke padding when fitting these bounds to the viewport.
+fn drawing_extent(drawing: pcbcraft_engine::board::drawing::Drawing) -> impl Iterator<Item = Point> {
+    let paths = drawing.text_paths();
+    let circle = pcbcraft_engine::board::circular_guide::drawing_geometry(&drawing);
+    let mut points = if drawing.text.is_none() { drawing.points } else { Vec::new() };
+    if let Some((c, r)) = circle {
+        points.extend(
+            [(r, 0.), (0., r), (-r, 0.), (0., -r)]
+                .map(|(x, y)| Point { x_nm: (c.x_nm as f64 + x).round() as i64, y_nm: (c.y_nm as f64 + y).round() as i64 }),
+        );
+    }
+    points.into_iter().chain(paths.into_iter().flatten())
+}
+
+/// Emit framing points for one footprint reference (`None` for the whole footprint, `Some(rest)`
+/// for a pad number or 1-based mechanical opening). Falls back to the whole footprint when a
+/// referenced pad or opening index does not exist on `footprint`.
+fn extend_footprint_target_points(footprint: &pcbcraft_engine::board::view::FootprintView<'_>, suffix: Option<&str>, push: &mut impl FnMut(Point)) {
+    let Some(rest) = suffix else {
+        extend_footprint_points(footprint, push);
+        return;
+    };
+    if let Some(slot_str) = rest.strip_prefix("slot:").or_else(|| rest.strip_prefix("np_slot:")) {
+        if let Some(slot) = slot_str.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|index| footprint.mechanical_slots.get(index)) {
+            for point in slot.extents() {
+                push(point);
+            }
+        } else {
+            extend_footprint_points(footprint, push);
+        }
+        return;
+    }
+    if let Some(hole_str) = rest.strip_prefix("hole:") {
+        if let Some(hole) = hole_str.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|index| footprint.non_plated_holes.get(index)) {
+            for point in extents(hole.center, (hole.diameter_nm + 1) / 2) {
+                push(point);
+            }
+        } else {
+            extend_footprint_points(footprint, push);
+        }
+        return;
+    }
+    if let Some(npth_str) = rest.strip_prefix("npth:") {
+        let parsed = match npth_str.split_once(':') {
+            Some((index_str, diameter_str)) => {
+                index_str.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).zip(diameter_str.parse::<i64>().ok().filter(|&d| d > 0).map(Some))
+            }
+            None => npth_str.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).map(|index| (index, None)),
+        };
+        if let Some((index, diameter_override)) = parsed
+            && let Some(hole) = footprint.non_plated_holes.get(index)
+        {
+            let diameter = diameter_override.map_or(hole.diameter_nm, |override_nm| override_nm.max(hole.diameter_nm));
+            for point in extents(hole.center, (diameter + 1) / 2) {
+                push(point);
+            }
+        } else {
+            extend_footprint_points(footprint, push);
+        }
+        return;
+    }
+    let mut matched = false;
+    for pad in footprint.pads.iter().filter(|pad| pad.number == rest) {
+        matched = true;
+        extend_pad_points(pad, push);
+    }
+    if !matched {
+        extend_footprint_points(footprint, push);
+    }
+}
+
+/// Emit physical framing points for one resolved pad: effective copper lands across layers
+/// (omitting a fully overridden default), plated slot caps, finished drill opening, or
+/// `pad.center` when none exists.
+fn extend_pad_points(pad: &pcbcraft_engine::board::view::PadView, push: &mut impl FnMut(Point)) {
+    let mut any = false;
+    let mut add = |point| {
+        any = true;
+        push(point);
+    };
+    for land in pad.copper_lands() {
+        for point in land.bounds_points() {
+            add(point);
+        }
+    }
+    if let Some(slot) = pad.plated_slot {
+        for point in slot.extents() {
+            add(point);
+        }
+    }
+    if let Some(drill_nm) = pad.drill_nm.filter(|&diameter| diameter > 0) {
+        for point in extents(pad.center, (drill_nm + 1) / 2) {
+            add(point);
+        }
+    }
+    if !any {
+        push(pad.center);
+    }
+}
+
+/// Emit whole-footprint copper, graphic and mechanical-opening extent points.
+fn extend_footprint_points(footprint: &pcbcraft_engine::board::view::FootprintView<'_>, push: &mut impl FnMut(Point)) {
+    for pad in &footprint.pads {
+        push(pad.center);
+        extend_pad_points(pad, push);
+    }
+    for graphic in &footprint.graphics {
+        let half = (graphic.stroke_nm.unwrap_or(0) + 1) / 2;
+        for &point in &graphic.points {
+            for corner in extents(point, half) {
+                push(corner);
+            }
+        }
+    }
+    for graphic in &footprint.user_graphics {
+        let half = (graphic.stroke_nm.max(0) + 1) / 2;
+        for &point in &graphic.points {
+            for corner in extents(point, half) {
+                push(corner);
+            }
+        }
+    }
+    for hole in &footprint.non_plated_holes {
+        for corner in extents(hole.center, (hole.diameter_nm + 1) / 2) {
+            push(corner);
+        }
+    }
+    for slot in &footprint.mechanical_slots {
+        for corner in slot.extents() {
+            push(corner);
+        }
+    }
+}
+
+/// Emit copper extent corners for one arc track. `ArcGeometry::bounds` already expands the
+/// centerline box by `half_width + 1 nm`; if geometry derivation fails, fall back to endpoints
+/// expanded by `(arc.width_nm + 1) / 2`.
+fn extend_arc_track_points(arc: &pcbcraft_engine::board::arc::ArcTrack, push: &mut impl FnMut(Point)) {
+    if let Ok(geometry) = pcbcraft_engine::board::arc::geometry::ArcGeometry::from_track(arc) {
+        let [left, top, right, bottom] = geometry.bounds();
+        push(Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 });
+        push(Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 });
+    } else {
+        let half = (arc.width_nm + 1) / 2;
+        for end in [arc.start, arc.end] {
+            for corner in extents(end, half) {
+                push(corner);
+            }
+        }
+    }
+}
+
 /// Fit/reveal includes real copper, mechanical openings and technical extents.
 fn board_extent(footprint: pcbcraft_engine::board::view::FootprintView<'_>) -> impl Iterator<Item = Point> {
     footprint
@@ -912,13 +1213,14 @@ fn board_extent(footprint: pcbcraft_engine::board::view::FootprintView<'_>) -> i
         .flat_map(|pad| {
             let default = pad.default_copper_land();
             let overrides = pad.stack.into_iter().flat_map(|stack| stack.copper).filter_map(|(_, land)| land);
-            std::iter::once(pad.center).chain(default.into_iter().chain(overrides).flat_map(|land| land.corners))
+            std::iter::once(pad.center).chain(default.into_iter().chain(overrides).flat_map(|land| land.bounds_points()))
         })
         .chain(footprint.graphics.into_iter().flat_map(|g| {
             let half = (g.stroke_nm.unwrap_or(0) + 1) / 2;
             g.points.into_iter().flat_map(move |p| extents(p, half))
         }))
         .chain(footprint.non_plated_holes.into_iter().flat_map(|hole| extents(hole.center, (hole.diameter_nm + 1) / 2)))
+        .chain(footprint.mechanical_slots.into_iter().flat_map(|slot| slot.extents()))
 }
 
 /// Opposite corners of a square enclosing a round opening or stroke cap.
@@ -1274,6 +1576,88 @@ mod tests {
         let before = camera.screen(target, canvas);
         assert!(!camera.set_uncovered(canvas, settled));
         assert_eq!(camera.screen(target, canvas), before);
+    }
+
+    /// A Browser frame request keeps its model-space extent, so it frames against the panel
+    /// geometry that settles after the request rather than the geometry it was made with, and
+    /// explicit navigation before then cancels it. Empty bounds request nothing.
+    #[test]
+    fn browser_frame_uses_settled_geometry_and_expires_after_navigation() {
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(700., 800.));
+        let old = canvas.shrink2(vec2(20., 20.));
+        let settled = canvas.shrink2(vec2(220., 100.)).translate(vec2(120., 0.));
+        let corners = [Point { x_nm: 10_000_000, y_nm: -5_000_000 }, Point { x_nm: 20_000_000, y_nm: 5_000_000 }];
+        let projected = |camera: &Camera, rect| Rect::from_two_pos(camera.screen(corners[0], rect), camera.screen(corners[1], rect));
+        let mut camera = Camera::default();
+        camera.set_uncovered(canvas, old);
+        assert!(camera.request_frame(projected(&camera, Rect::ZERO)));
+        assert!(camera.set_uncovered(canvas, settled));
+        assert!(!camera.set_uncovered(canvas, settled));
+        let framed = projected(&camera, canvas);
+        assert!(settled.contains_rect(framed), "{framed:?} inside {settled:?}");
+        assert!(framed.width() > settled.width() / 2.0 || framed.height() > settled.height() / 2.0);
+
+        let mut camera = Camera::default();
+        camera.set_uncovered(canvas, settled);
+        assert!(camera.request_frame(projected(&camera, Rect::ZERO)));
+        let empty = Rect::from_center_size(settled.center(), Vec2::ZERO);
+        camera.set_uncovered(canvas, empty);
+        assert!(!camera.set_uncovered(canvas, empty));
+        assert!(camera.navigation_pending(), "a zero-area canvas keeps the request");
+        camera.zoom_step(1);
+        let (zoom, offset) = (camera.zoom, camera.offset);
+        assert!(!camera.set_uncovered(canvas, settled));
+        assert_eq!((camera.zoom, camera.offset), (zoom, offset));
+        assert!(!camera.request_frame(Rect::NOTHING));
+    }
+
+    #[test]
+    fn board_fit_includes_the_full_silkscreen_text_stroke() {
+        use pcbcraft_engine::{ADD_DRAWING, INITIALIZE_BOARD_SETUP, Session, board::setup::LayerPurpose};
+        use serde_json::json;
+
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let layer = session
+            .project()
+            .unwrap()
+            .boards()
+            .next()
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|layer| layer.purpose == LayerPurpose::Silkscreen)
+            .unwrap()
+            .id;
+        let stroke_nm = 3_500_000;
+        for x_nm in [0, 55_000_000] {
+            session
+                .apply(
+                    ADD_DRAWING,
+                    &json!({
+                        "layer":layer,"points":[{"x_nm":x_nm,"y_nm":0}],"closed":false,"stroke_nm":stroke_nm,
+                        "text":{"content":"H","height_nm":7_000_000,"width_nm":7_000_000,
+                            "rotation_mdeg":0,"horizontal":"start","vertical":"top","mirrored":false},
+                        "expected_revision":session.revision()
+                    }),
+                )
+                .unwrap();
+        }
+        let board = session.project().unwrap().boards().next().unwrap();
+        let xs: Vec<_> = board.drawings().iter().flat_map(|drawing| drawing.text_paths().into_iter().flatten().map(|p| p.x_nm)).collect();
+        let ink_width = (xs.iter().max().unwrap() - xs.iter().min().unwrap() + stroke_nm) as f32;
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
+        let mut camera = Camera::default();
+        camera.request_fit();
+        let mut output = egui::Context::default().run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            let response = ui.allocate_rect(rect, egui::Sense::hover());
+            camera.navigate_board(&response, rect, board, false, Navigation::default());
+        });
+        output.textures_delta.clear();
+        let margin = theme::SCHEMATIC_FIT_MARGIN * 2.;
+        let expected = (rect.width() - margin) / (ink_width * theme::SCHEMATIC_GRID_SPACING / GRID_NM as f32 + margin);
+        assert!((camera.zoom - expected).abs() < 0.0001, "zoom {} should frame the complete ink at {expected}", camera.zoom);
     }
 
     /// Fit brings a free text note that lies beyond the paper fully into view, lettering included.

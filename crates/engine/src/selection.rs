@@ -277,6 +277,8 @@ impl Selection {
     /// the existing stretching behavior. Zero displacement never detaches or allocates IDs.
     /// Validation, attachment checks and optional healing finish before a candidate is returned;
     /// a candidate whose unselected wires would follow their pins over another net's label is refused.
+    /// A followed wire keeps the fixed labels and power pins it passed through, and a connected
+    /// grab that would pull a selected label off a wire left behind is refused.
     /// This disposable geometric candidate retains source identity records; publication through
     /// the shared session command reconciles net identities and numbers as one transaction.
     pub fn transformed(&self, project: &Project, delta: Point, disconnect: bool, revision: u64, auto_heal: bool) -> Result<Project, CommandError> {
@@ -286,9 +288,37 @@ impl Selection {
             return Ok(project.clone());
         }
         let base = if disconnect { project.detached_selection(self, revision)? } else { project.clone() };
-        let next = self.moved(&base, delta)?.healed(&base, revision, auto_heal)?;
+        let moved = self.moved(&base, delta)?.kept_anchor_routes(&base)?;
+        if !disconnect {
+            self.check_selected_label_contacts(&base, &moved)?;
+        }
+        let next = moved.healed(&base, revision, auto_heal)?;
         next.check_followed_wires(project, &self.wires)?;
         Ok(next)
+    }
+
+    /// Refuse a connected grab that would pull a selected label off a wire it sat on partway
+    /// along, when that wire stays behind. Only the wire's end legs follow a grab, so the
+    /// label would silently leave the net; selecting the wire too, or a disconnecting move,
+    /// is the deliberate way to do that. A label that ends the wire stretches with it.
+    fn check_selected_label_contacts(&self, before: &Project, after: &Project) -> Result<(), CommandError> {
+        for label in before.net_labels().iter().filter(|label| label.style.contact() && self.net_labels.contains(&label.object_id())) {
+            let Some(at) = after.endpoint_position(WireEndpoint::NetLabel(label.id)) else { continue };
+            for (old, new) in before.wires().iter().zip(after.wires()) {
+                if self.wires.contains(&old.id())
+                    || old.endpoints().contains(&WireEndpoint::NetLabel(label.id))
+                    || !crate::wire::path_contains_point(&before.wire_path(old), label.at)
+                    || crate::wire::path_contains_point(&after.wire_path(new), at)
+                {
+                    continue;
+                }
+                return Err(CommandError::InvalidParams(format!(
+                    "Grabbing would pull label {} off an unselected wire and disconnect it. Select the wire too.",
+                    label.name
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Free points and shared junctions owned by the selected wire routes.

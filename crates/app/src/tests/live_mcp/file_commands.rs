@@ -187,3 +187,34 @@ fn abandoned_open_workers_are_bounded() {
     let _sixth = app.files.stall("open", Some("/stalled"), 0);
     assert!(app.files.abandon(None).unwrap_err().contains("Too many"), "the Close Project wait obeys the limit too");
 }
+
+/// A finished KiCad import report blocks every other live command. `file.close_import_report`
+/// closes it through the window catalog, which needs no UI input and so no window focus, and
+/// leaves the imported project, revision and history as they were.
+#[test]
+fn live_import_report_closes_without_ui_input() {
+    let (_dir, root) = project_directory();
+    let path = root.join("Divider.kicad_sch");
+    std::fs::write(&path, include_str!("../../../../kicad/tests/fixtures/divider.kicad_sch")).unwrap();
+    let mut h = harness();
+    let (port, token) = connect(&mut h);
+    let connection = (port, token.as_str());
+    window(&mut h, connection, "file.import_kicad", json!({"path": path}));
+    finish_file(&mut h);
+    assert!(matches!(h.state().dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Imported(_))), "{:?}", h.state().dialog);
+
+    let inspected = payload(tool(&mut h, connection, "inspect_editor", json!({})));
+    assert_eq!(inspected["dialog"]["close_command"], "file.close_import_report", "{}", inspected["dialog"]);
+    let refused = tool(&mut h, connection, "execute", json!({"command": "project.rename", "params": {"name": "X"}}));
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(refused.to_string().contains("file.close_import_report"), "{refused}");
+
+    let before = document(&h);
+    window(&mut h, connection, "file.close_import_report", json!({}));
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+    assert_eq!(document(&h), before);
+
+    let again = tool(&mut h, connection, "execute", json!({"command": "file.close_import_report", "params": {}}));
+    assert_eq!(again["isError"], true, "{again}");
+    assert!(again.to_string().contains("No KiCad import report is open"), "{again}");
+}

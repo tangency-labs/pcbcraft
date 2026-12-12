@@ -71,6 +71,7 @@ pub(super) fn import(
                 ZoneConnection::Thermal => Connection::Thermal,
             },
             remove_unconnected_islands: record.remove_unconnected_islands,
+            min_unconnected_island_area_nm2: record.min_unconnected_island_area_nm2,
             ..defaults
         };
         let outline = if holes.is_empty() { zones::validate_outline(&points) } else { zones::material(&points, &holes).map(|_| ()) };
@@ -123,7 +124,7 @@ pub(super) fn import(
         for (index, layer) in layers.into_iter().enumerate() {
             let id = if index == 0 { first } else { crate::fresh_id()? };
             references.insert(id, (record, layer_names[&layer]));
-            imported.push(Zone { id, layer, net, points: points.clone(), holes: holes.clone(), options: options.clone() });
+            imported.push(Zone { id, layers: vec![layer], net, points: points.clone(), holes: holes.clone(), options: options.clone() });
         }
         for note in &record.omissions {
             report.note(&format!("{}: {note}", record.label));
@@ -139,6 +140,68 @@ pub(super) fn import(
         compare_fill(project, &references, imported_records == source_count, report);
     }
     Ok(())
+}
+
+/// Replace the board's pour keepouts with the supported areas from a nonempty source.
+/// Return the number of fully represented source records for the cached-fill comparison.
+/// An area stored with omitted restrictions contributes zero. A missing board setup or
+/// a failure validating the resulting collection returns an error.
+pub(super) fn import_pour_keepouts(
+    project: &mut Project,
+    source: &[pcbcraft_kicad::board::PourKeepout],
+    copper: &[String],
+    report: &mut Report,
+) -> Result<usize, CommandError> {
+    use crate::board::zones::{MAX_POUR_KEEPOUTS, PourKeepout};
+
+    if source.is_empty() {
+        return Ok(0);
+    }
+    let setup = project.board.setup.as_ref().ok_or_else(|| CommandError::InvalidParams("imported board has no setup".into()))?;
+    let layers: BTreeMap<_, _> = copper.iter().zip(setup.copper_stack()).map(|(name, layer)| (name.as_str(), layer.layer)).collect();
+    let mut imported = Vec::new();
+    let mut total = 0;
+    let mut complete = 0;
+    for area in source {
+        let reject = |report: &mut Report, reason: &str| report.note(&format!("{}: {reason}; copper pour keepout left out", area.label));
+        let mut mapped = Vec::new();
+        for layer in &area.layers {
+            if layer == "*.Cu" {
+                mapped.extend(layers.values().copied());
+            } else if let Some(&id) = layers.get(layer.as_str()) {
+                mapped.push(id);
+            } else {
+                mapped.clear();
+                break;
+            }
+        }
+        mapped.sort_unstable();
+        if mapped.is_empty() || mapped.windows(2).any(|pair| pair[0] == pair[1]) {
+            reject(report, "keepout has unknown, non-copper or duplicate layers");
+            continue;
+        }
+        let points = area.points.iter().map(|&point| local(point, false)).collect::<Vec<_>>();
+        let holes = area.holes.iter().map(|ring| ring.iter().map(|&point| local(point, false)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let count = points.len() + holes.iter().map(Vec::len).sum::<usize>();
+        if imported.len() >= MAX_POUR_KEEPOUTS || total + count > zones::MAX_TOTAL_POINTS || area.label.len() > 512 {
+            reject(report, "native keepout capacity reached");
+            continue;
+        }
+        if let Err(reason) = zones::material(&points, &holes) {
+            reject(report, &reason);
+            continue;
+        }
+        if area.unsupported_rules.is_empty() {
+            complete += 1;
+        } else {
+            report.note(&format!("{}: additional keepout restrictions left out ({})", area.label, area.unsupported_rules.join(", ")));
+        }
+        total += count;
+        imported.push(PourKeepout { name: area.label.clone(), layers: mapped, points, holes });
+    }
+    Arc::make_mut(&mut project.board).pour_keepouts = imported;
+    zones::validate_pour_keepouts(project).map_err(CommandError::InvalidParams)?;
+    Ok(complete)
 }
 
 /// Compare only when every source zone/layer is represented and has usable cached copper.
