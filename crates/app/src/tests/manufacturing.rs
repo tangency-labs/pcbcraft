@@ -362,7 +362,7 @@ fn an_assembly_drawing_refusal_shows_the_engine_reason_in_the_status_bar() {
     assert!(shown.top() > 900. - 48., "reason drawn at {shown:?}, not in the bottom status bar");
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct PreferencesStorage(std::collections::BTreeMap<String, String>);
 
 impl eframe::Storage for PreferencesStorage {
@@ -379,10 +379,9 @@ impl eframe::Storage for PreferencesStorage {
 }
 
 /// Start a fresh board workspace through the real `PcbApp::new` constructor backed by `storage`.
-fn board_with_storage<'a>(storage: &PreferencesStorage) -> Harness<'a, PcbApp> {
-    let initial = storage.clone();
-    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |cc| {
-        cc.storage = Some(&initial);
+fn board_with_storage<'a>(storage: &'a PreferencesStorage) -> Harness<'a, PcbApp> {
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400.0, 900.0)).build_eframe(|cc| {
+        cc.storage = Some(storage);
         let mut app = PcbApp::new(cc);
         app.home = false;
         app.properties_open = false;
@@ -450,8 +449,8 @@ fn board_with_storage<'a>(storage: &PreferencesStorage) -> Harness<'a, PcbApp> {
 /// `eframe::Storage`, and never appears in project files or output recipes.
 #[test]
 fn output_setup_opens_manufacturing_after_export_by_default_and_persists_per_user() {
-    let mut storage = PreferencesStorage::default();
-    let mut h = board_with_storage(&storage);
+    let fresh_storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&fresh_storage);
     let ctx = h.ctx.clone();
 
     let board = h.state().views.active.id();
@@ -568,12 +567,13 @@ fn output_setup_opens_manufacturing_after_export_by_default_and_persists_per_use
     }
 
     // Persist preferences to eframe::Storage and restart the app: OFF survives restart and opens no pane.
-    eframe::App::save(h.state_mut(), &mut storage);
-    let saved_prefs = storage.0.get(crate::PREFERENCES_KEY).expect("preferences saved to app storage");
+    let mut saved_off = PreferencesStorage::default();
+    eframe::App::save(h.state_mut(), &mut saved_off);
+    let saved_prefs = saved_off.0.get(crate::PREFERENCES_KEY).expect("preferences saved to app storage");
     assert!(saved_prefs.contains("\"open_manufacturing_after_export\":false"), "{saved_prefs}");
     drop(h);
 
-    let mut restarted = board_with_storage(&storage);
+    let mut restarted = board_with_storage(&saved_off);
     let restarted_board = restarted.state().views.active.id();
     assert!(!restarted.state().preferences().open_manufacturing_after_export);
     click_tab(&mut restarted, "Manufacture");
@@ -598,10 +598,11 @@ fn output_setup_opens_manufacturing_after_export_by_default_and_persists_per_use
     click(&mut restarted, "Generate ZIP");
     restarted.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
     restarted.run();
-    eframe::App::save(restarted.state_mut(), &mut storage);
+    let mut saved_on = PreferencesStorage::default();
+    eframe::App::save(restarted.state_mut(), &mut saved_on);
     drop(restarted);
 
-    let mut restarted_on = board_with_storage(&storage);
+    let mut restarted_on = board_with_storage(&saved_on);
     assert!(restarted_on.state().preferences().open_manufacturing_after_export);
     click_tab(&mut restarted_on, "Manufacture");
     click_ribbon(&mut restarted_on, "Configure fabrication outputs", "Fabrication", "Output Setup");
