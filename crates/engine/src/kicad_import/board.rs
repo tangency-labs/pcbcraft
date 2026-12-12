@@ -52,7 +52,8 @@ pub fn import_with_settings(imported: Imported, text: &str, settings: Option<&se
 }
 
 /// Import native file identities supplied by the storage caller's explicit source context.
-/// Unresolved model paths are preserved as provenance.
+/// Unresolved model paths are preserved as provenance. Project text variables are
+/// supplied during schematic conversion. This stage applies the board defaults.
 pub fn import_with_model_files(
     imported: Imported,
     text: &str,
@@ -220,7 +221,7 @@ fn convert(
     scratch.apply(board::identity::CREATE_BOARD, &serde_json::json!({"setup":setup,"expected_revision":scratch.revision()}))?;
     let mut project = if let Some(settings) = settings {
         imported.project = scratch.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
-        super::project_settings::apply(&mut imported, settings)?;
+        super::project_settings::apply_board_defaults(&mut imported, settings)?;
         (*imported.project).clone()
     } else {
         scratch.open_project()?.clone()

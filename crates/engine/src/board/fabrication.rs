@@ -796,7 +796,7 @@ fn board_graphics(gerber: &mut Gerber, view: BoardView<'_>, purpose: LayerPurpos
     }) {
         if drawing.text.is_some() {
             if let Some(width) = drawing.stroke_nm {
-                for path in drawing.text_paths() {
+                for path in view.drawing_text_paths(&drawing) {
                     gerber.stroke(&path, width, Some(ApertureFunction::Material));
                 }
             }

@@ -81,15 +81,15 @@ impl VertexMenu {
         {
             return None;
         }
-        use pcbcraft_chrome::menu::MenuItem;
+        use pcbcraft_chrome::{menu::MenuItem, workspace::ToolIcon};
         if let Some(vertex) = self.action.vertex() {
-            if MenuItem::new("Chamfer corner…").show(ui) {
+            if MenuItem::new("Chamfer corner…").tool_icon(ToolIcon::Chamfer).show(ui) {
                 return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: Some(vec![vertex]) });
             }
-            if MenuItem::new("Chamfer all corners…").show(ui) {
+            if MenuItem::new("Chamfer all corners…").tool_icon(ToolIcon::Chamfer).show(ui) {
                 return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: None });
             }
-        } else if MenuItem::new("Chamfer corners…").show(ui) {
+        } else if MenuItem::new("Chamfer corners…").tool_icon(ToolIcon::Chamfer).show(ui) {
             return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: None });
         }
         None
@@ -248,11 +248,12 @@ fn path(drawing: &Drawing) -> Path<'_> {
     Path { points: &drawing.points, closed: drawing.closed, stroke_nm: drawing.stroke_nm }
 }
 
-fn hit(pointer: Pos2, camera: &Camera, rect: Rect, drawing: &Drawing) -> bool {
+/// Pick resolved physical text ink or the authored non-text edge in this board context.
+fn hit(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, drawing: &Drawing) -> bool {
     let canvas = Canvas { camera, rect };
     if drawing.text.is_some() {
-        return drawing
-            .text_paths()
+        return view
+            .drawing_text_paths(drawing)
             .iter()
             .any(|points| canvas.hit_edge(pointer, Path { points, closed: points.len() == 1, stroke_nm: drawing.stroke_nm }));
     }
@@ -261,17 +262,19 @@ fn hit(pointer: Pos2, camera: &Camera, rect: Rect, drawing: &Drawing) -> bool {
 
 /// Prefer selected handles, then another edge. A selected closed path can be moved by its
 /// interior when no edge is hit. Open-path edge drags continue to translate the whole path.
+/// Prefer selected handles, then visible drawing ink, using the same resolved text as paint.
 fn drag_target<'a>(
     pointer: Pos2,
     camera: &Camera,
     rect: Rect,
+    view: BoardView<'_>,
     selected: Option<&'a Drawing>,
     drawings: &'a [Drawing],
 ) -> Option<(&'a Drawing, Option<Handle>)> {
     let canvas = Canvas { camera, rect };
     let handle = |drawing: &'a Drawing| {
         if drawing.text.is_some() {
-            return hit(pointer, camera, rect, drawing).then_some((drawing, None));
+            return hit(pointer, camera, rect, view, drawing).then_some((drawing, None));
         }
         let handle = canvas.handle(pointer, path(drawing))?;
         Some((drawing, drawing.arcs.is_empty().then_some(handle)))
@@ -326,7 +329,7 @@ pub(super) fn edge_choices(
         .geometry(view, hidden)
         .into_iter()
         .rev()
-        .filter(move |drawing| !hidden.contains(&drawing.layer.to_string()) && hit(pointer, camera, rect, drawing))
+        .filter(move |drawing| !hidden.contains(&drawing.layer.to_string()) && hit(pointer, camera, rect, view, drawing))
         .map(|drawing| drawing.id)
 }
 
@@ -444,7 +447,9 @@ pub(super) fn interact(
         && ui.input(|input| input.pointer.primary_pressed())
         && (state.tool.is_some()
             || selectable
-                && ui.input(|input| input.pointer.press_origin()).is_some_and(|at| drag_target(at, camera, rect, selected, &drawings).is_some()))
+                && ui
+                    .input(|input| input.pointer.press_origin())
+                    .is_some_and(|at| drag_target(at, camera, rect, view, selected, &drawings).is_some()))
     {
         state.press = Some(source);
     }
@@ -541,7 +546,7 @@ pub(super) fn interact(
         };
         if let Some(origin) = origin
             && let Some((drawing, handle)) =
-                if move_requested { selected.map(|drawing| (drawing, None)) } else { drag_target(origin, camera, rect, selected, &drawings) }
+                if move_requested { selected.map(|drawing| (drawing, None)) } else { drag_target(origin, camera, rect, view, selected, &drawings) }
         {
             state.select(Some(drawing.id.to_string()));
             state.edit = Some(Edit {
@@ -587,7 +592,7 @@ pub(super) fn interact(
         }
     } else if response.clicked() {
         let selected =
-            pointer.and_then(|pointer| drawings.iter().rev().find(|drawing| hit(pointer, camera, rect, drawing))).map(|drawing| drawing.id);
+            pointer.and_then(|pointer| drawings.iter().rev().find(|drawing| hit(pointer, camera, rect, view, drawing))).map(|drawing| drawing.id);
         if extend {
             if let Some(id) = selected {
                 let mut selection = state.selection();
@@ -641,7 +646,7 @@ pub(super) fn paint(
         if let Some(width) = drawing.stroke_nm.filter(|_| drawing.text.is_some()) {
             let width = width as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
             let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
-            for path in drawing.text_paths() {
+            for path in view.drawing_text_paths(&drawing) {
                 let mut screen = path.into_iter().map(|point| camera.screen(point, rect));
                 if let Some(mut previous) = screen.next() {
                     let mut segments = screen.peekable();

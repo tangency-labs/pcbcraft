@@ -483,6 +483,8 @@ pub struct RowMenuItem<'a> {
     pub separated: bool,
     /// Whether the item can be picked; a disabled item is shown dimmed and does nothing.
     pub enabled: bool,
+    /// Mark an item that removes work, such as Delete pin, with the shared menu's danger ink.
+    pub danger: bool,
 }
 
 /// What an [`edit_table`] reports after a frame.
@@ -604,7 +606,8 @@ pub fn row_context_menu(ui: &Ui, row: &egui::Response, handle: &str, key: &str, 
                     crate::menu::separator(ui);
                 }
                 let handle = format!("{scope}:{}", item.key);
-                if crate::MenuItem::new(item.label).shortcut(item.shortcut).enabled(item.enabled).named(&handle).show(ui) {
+                let row = crate::MenuItem::new(item.label).shortcut(item.shortcut).enabled(item.enabled).named(&handle);
+                if if item.danger { row.danger() } else { row }.show(ui) {
                     picked = Some(index);
                 }
             }
