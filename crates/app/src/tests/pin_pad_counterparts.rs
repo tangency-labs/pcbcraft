@@ -155,3 +155,54 @@ fn unavailable_counterparts_show_their_state_in_the_status_bar() {
     h.get_by_label("Pad R1.4 counterpart: unconnected pad");
     assert!(h.query_by_label_contains("Pin R2.1").is_none());
 }
+
+/// Open one more pane of `workspace` beside `from`.
+fn open_pane(h: &mut Harness<'_, PcbApp>, from: ViewId, workspace: Workspace) -> ViewId {
+    let app = h.state_mut();
+    let id = app.views.open_beside(from).unwrap();
+    app.views.switch_workspace(id, workspace, &app.session);
+    h.run();
+    id
+}
+
+/// An unavailable counterpart paints nothing, even in another pane of the source's own kind:
+/// the resolver keeps the source land (unconnected pad) or the source pin's own appearance
+/// (unassigned symbol) in its result, and neither may stand in as a counterpart.
+#[test]
+fn unavailable_counterparts_paint_nothing_in_a_second_pane_of_the_same_kind() {
+    let (mut h, sch, pcb) = fixture();
+    let board_peer = open_pane(&mut h, pcb, Workspace::Board);
+    let sheet_peer = open_pane(&mut h, sch, Workspace::Schematic);
+    let land = pad(&h, "4");
+    h.state_mut().select_inspection(pcb, vec![land], "replace").unwrap();
+    h.run();
+    assert!(lit_pads(&h, board_peer).is_empty(), "the unconnected land is not its own counterpart");
+    let (unassigned, unassigned_at) = terminal(&h, "R2", "1");
+    h.state_mut().select_inspection(sch, vec![unassigned], "replace").unwrap();
+    h.run();
+    assert!(!amber_ring(&h, sheet_peer, unassigned_at), "the unassigned pin is not its own counterpart");
+    let (pin_1, pin_1_at) = terminal(&h, "R1", "1");
+    h.state_mut().select_inspection(sch, vec![pin_1], "replace").unwrap();
+    h.run();
+    assert_eq!(lit_pads(&h, board_peer), ["1", "3"], "a resolved mapping still paints in every board pane");
+    assert!(amber_ring(&h, sheet_peer, pin_1_at), "and rings its pin in every sheet pane");
+}
+
+/// The receiving pane's Pins/Pads selection filters govern picking only: with them off, the
+/// exact counterparts still paint.
+#[test]
+fn counterparts_paint_while_the_receiving_selection_filters_are_off() {
+    let (mut h, sch, pcb) = fixture();
+    let (pin_1, pin_1_at) = terminal(&h, "R1", "1");
+    h.state_mut().select_inspection(sch, vec![pin_1], "replace").unwrap();
+    h.state_mut().set_selection_filters(pcb, &json!({"pads":false})).unwrap();
+    h.run();
+    assert_eq!(lit_pads(&h, pcb), ["1", "3"], "the board pane has its Pads filter off");
+    h.state_mut().select_inspection(sch, vec![], "replace").unwrap();
+    let land = pad(&h, "3");
+    h.state_mut().set_selection_filters(pcb, &json!({"pads":true})).unwrap();
+    h.state_mut().select_inspection(pcb, vec![land], "replace").unwrap();
+    h.state_mut().set_selection_filters(sch, &json!({"pins":false})).unwrap();
+    h.run();
+    assert!(amber_ring(&h, sch, pin_1_at), "the sheet pane has its Pins filter off");
+}

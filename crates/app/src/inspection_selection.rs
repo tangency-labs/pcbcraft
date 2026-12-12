@@ -54,26 +54,43 @@ pub(super) fn valid(view: &EditorView, session: &Session, source: Source) -> boo
 /// Whether the view displays the target: its sheet and terminal, or its board and a visible
 /// copper layer of the land. Selection filters only govern picking, so they are not checked.
 pub(super) fn shown(view: &EditorView, session: &Session, source: Source) -> bool {
+    !shown_among(view, session, [source]).is_empty()
+}
+
+/// The targets of `shown`, in order. Each footprint is projected once however many of its
+/// lands are asked for, so a one-to-many mapping costs one projection per footprint.
+pub(super) fn shown_among(view: &EditorView, session: &Session, sources: impl IntoIterator<Item = Source>) -> Vec<Source> {
     if view.auxiliary() {
-        return false;
+        return Vec::new();
     }
-    match source {
-        Source::Terminal(target) => {
-            view.workspace == Workspace::Schematic
-                && view.target() == Some(DocumentTarget::Sheet(target.sheet))
-                && session
-                    .project()
-                    .and_then(|project| project.for_sheet(target.sheet))
-                    .is_some_and(|sheet| sheet.terminal_position(target.terminal).is_some())
-        }
-        Source::Pad(target) => {
-            view.workspace == Workspace::Board
-                && view.target() == Some(DocumentTarget::Board(target.board))
-                && session.project().and_then(|project| project.board_view(target.board)).is_some_and(|board| {
-                    pad(board, target.pad).is_some_and(|pad| crate::board_canvas::pad_visible(&pad, board, &view.board.hidden_layers))
-                })
-        }
-    }
+    let mut footprints = std::collections::BTreeMap::new();
+    sources
+        .into_iter()
+        .filter(|source| match *source {
+            Source::Terminal(target) => {
+                view.workspace == Workspace::Schematic
+                    && view.target() == Some(DocumentTarget::Sheet(target.sheet))
+                    && session
+                        .project()
+                        .and_then(|project| project.for_sheet(target.sheet))
+                        .is_some_and(|sheet| sheet.terminal_position(target.terminal).is_some())
+            }
+            Source::Pad(target) => {
+                view.workspace == Workspace::Board
+                    && view.target() == Some(DocumentTarget::Board(target.board))
+                    && session.project().and_then(|project| project.board_view(target.board)).is_some_and(|board| {
+                        let address = target.pad.inspect();
+                        let (Some(id), Some(number)) = (address["footprint"].as_str(), address["pad"].as_str()) else { return false };
+                        footprints
+                            .entry(id.to_owned())
+                            .or_insert_with(|| board.footprint(id))
+                            .as_ref()
+                            .and_then(|footprint| footprint.pads.iter().find(|pad| pad.number == number))
+                            .is_some_and(|pad| crate::board_canvas::pad_visible(pad, board, &view.board.hidden_layers))
+                    })
+            }
+        })
+        .collect()
 }
 
 /// Iterate visible pad hits in paint order. Test the projected footprint bounds first, with

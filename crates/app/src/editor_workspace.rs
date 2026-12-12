@@ -11,7 +11,7 @@ use pcbcraft_chrome::{editor, grid, shell, workspace};
 use pcbcraft_engine::{
     Session, SheetTarget,
     board::{
-        correspondence::Source,
+        correspondence::{Source, Status},
         view::{BoardTarget, BoardView},
     },
     schematic::Point,
@@ -925,15 +925,13 @@ impl EditorViews {
     /// used, so an unavailable mapping paints nothing and no owner or other pad stands in.
     pub(super) fn inspection_counterparts(&self, id: ViewId, session: &Session) -> Vec<Source> {
         let (Some((source, _)), Some(view)) = (self.probe_source(id, session), self.view(id)) else { return Vec::new() };
-        source
-            .inspection
-            .iter()
-            .flat_map(|target| {
-                let found = session.resolve_counterparts(*target, session.revision());
-                found.terminals.into_iter().map(Source::Terminal).chain(found.pads.into_iter().map(Source::Pad))
-            })
-            .filter(|target| crate::inspection_selection::shown(view, session, *target))
-            .collect()
+        let found = source.inspection.iter().flat_map(|target| {
+            let found = session.resolve_counterparts(*target, session.revision());
+            // An unavailable mapping keeps its source side in the result: it is not a counterpart.
+            let resolved = found.status == Status::Resolved;
+            found.terminals.into_iter().map(Source::Terminal).chain(found.pads.into_iter().map(Source::Pad)).filter(move |_| resolved)
+        });
+        crate::inspection_selection::shown_among(view, session, found)
     }
 
     /// Resolve an ordinary edit selection and whether it may reveal across sheets.
