@@ -306,13 +306,13 @@ fn matching_groups_and_zone_minimum_width_select_their_board_formats() {
         decode_documents(&header(&both, "pcbcraft-board/75", "pcbcraft-board/71"))
             .err()
             .unwrap()
-            .contains("minimum width requires board format 69, 75, 80 or 82–87")
+            .contains("minimum width requires board format 69, 75, 80 or 82–88")
     );
     assert!(
         decode_documents(&header(&both, "pcbcraft-board/75", "pcbcraft-board/69"))
             .err()
             .unwrap()
-            .contains("matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86 or 87")
+            .contains("matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89 or 90")
     );
     assert!(
         decode_documents(&header(&grouped, "pcbcraft-board/71", "pcbcraft-board/75"))
@@ -491,7 +491,7 @@ fn zone_minimum_width_with_solder_mask_entries_writes_format_75() {
     let mut earlier = saved.clone();
     let path = test_board_path(&saved);
     earlier.insert(path, board_text(&saved).replacen("pcbcraft-board/75", "pcbcraft-board/72", 1).into_bytes());
-    assert!(decode_documents(&earlier).err().unwrap().contains("minimum width requires board format 69, 75, 80 or 82–87"));
+    assert!(decode_documents(&earlier).err().unwrap().contains("minimum width requires board format 69, 75, 80 or 82–88"));
 
     apply(&mut session, SET_ZONE, json!({"zone":zone,"options":solid}));
     assert_eq!(save(&session), masked_only);
@@ -556,8 +556,8 @@ fn zone_minimum_width_on_a_multi_layer_zone_saves_as_format_75() {
         documents.insert(path.clone(), text.into_bytes());
         decode_documents(&documents).err().unwrap()
     };
-    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/69").contains("layers list requires board format 70, 75 or 79–87"));
-    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/70").contains("minimum width requires board format 69, 75, 80 or 82–87"));
+    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/69").contains("layers list requires board format 70, 75 or 79–90"));
+    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/70").contains("minimum width requires board format 69, 75, 80 or 82–88"));
     assert!(
         header(&single, "pcbcraft-board/69", "pcbcraft-board/75")
             .contains("format 75 requires matching_groups, a solder mask entry or a zone on several copper layers")
@@ -578,7 +578,7 @@ fn zone_minimum_width_on_a_multi_layer_zone_saves_as_format_75() {
     assert_eq!(board["zones"][0]["options"]["min_width_nm"], 150_000);
     assert_eq!(board["matching_groups"].as_array().unwrap().len(), 1);
     assert_eq!(encode_documents(decode_documents(&grouped).unwrap()).unwrap(), grouped);
-    assert!(header(&grouped, "pcbcraft-board/75", "pcbcraft-board/79").contains("minimum width requires board format 69, 75, 80 or 82–87"));
+    assert!(header(&grouped, "pcbcraft-board/75", "pcbcraft-board/79").contains("minimum width requires board format 69, 75, 80 or 82–88"));
     apply(&mut session, SET_ZONE, json!({"zone":zone,"options":solid}));
     assert_eq!(format(&save(&session)), "pcbcraft-board/79");
 }
@@ -602,7 +602,10 @@ fn reader_refuses_groups_under_older_headers_and_malformed_records() {
     let grouped = save(&session);
     for header in ["pcbcraft-board/43", "pcbcraft-board/59", "pcbcraft-board/68", "pcbcraft-board/69", "pcbcraft-board/70"] {
         let error = decode_documents(&with_header(&grouped, "pcbcraft-board/71", header)).err().unwrap();
-        assert!(error.contains("matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86 or 87"), "{header}: {error}");
+        assert!(
+            error.contains("matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89 or 90"),
+            "{header}: {error}"
+        );
     }
     let edit = |find: &str, replace: &str| {
         let mut documents = grouped.clone();
@@ -1095,7 +1098,7 @@ fn groups_plus_exact_lineage_round_trip_on_one_header() {
     board["format"] = json!("pcbcraft-board/71");
     refused.insert(path.clone(), serde_json::to_vec(&board).unwrap());
     assert!(
-        decode_documents(&refused).unwrap_err().contains("reference_intent requires board format 83, 84, 85, 86 or 87"),
+        decode_documents(&refused).unwrap_err().contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89 or 90"),
         "format 71 accepts no reference records"
     );
 }
@@ -1182,4 +1185,40 @@ fn groups_with_island_area_limits_keep_formats_73_81_and_82() {
     assert_eq!(format(&removed), "pcbcraft-board/81");
     assert!(board_text(&removed).contains("\"matching_groups\""));
     assert!(round_trips(&removed));
+}
+
+/// A pair member or a pair skew limit alone saves the board as format 90, which older builds
+/// report as newer. Other headers refuse both, format 90 requires one, and a group without
+/// either returns to its earlier format and bytes.
+#[test]
+fn pair_matching_saves_under_its_own_board_format() {
+    let relabel = |documents: &Documents, from: &str, to: &str| {
+        let text = board_text(documents);
+        assert!(text.contains(&format!("\"format\": \"{from}\"")), "{text}");
+        let mut changed = documents.clone();
+        changed.insert(test_board_path(documents), text.replacen(from, to, 1).into_bytes());
+        decode_documents(&changed).unwrap_err()
+    };
+    let (mut session, nets, _) = board_with_nets(4);
+    let pair = make_pair(&mut session, nets[0], nets[1]);
+    let mut args = group(&session, &nets[2..]);
+    let id = session.execute(CREATE, &args).unwrap()["matching_group"]["id"].clone();
+    let plain = save(&session);
+    assert!(relabel(&plain, "pcbcraft-board/71", "pcbcraft-board/90").contains("that format requires one"));
+
+    args["group"] = id;
+    for (field, value) in [("members", json!([pair_member(pair), member(nets[2]), member(nets[3])])), ("max_pair_skew_nm", json!(150_000))] {
+        let mut changed = args.clone();
+        changed[field] = value;
+        changed["expected_revision"] = json!(session.revision());
+        session.execute(UPDATE, &changed).unwrap();
+        let saved = save(&session);
+        assert!(
+            relabel(&saved, "pcbcraft-board/90", "pcbcraft-board/89").contains("pair skew limits require board format pcbcraft-board/90"),
+            "{field}"
+        );
+        args["expected_revision"] = json!(session.revision());
+        session.execute(UPDATE, &args).unwrap();
+        assert_eq!(save(&session), plain, "{field}");
+    }
 }

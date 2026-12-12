@@ -68,6 +68,8 @@ pub struct CheckJob {
     /// Footprint drills captured with the footprint batches, only when a hole rule is set.
     holes: Vec<super::holes::Hole>,
     hole_check: Option<super::holes::HoleCheck>,
+    /// The solder mask sliver pass over the silkscreen check's openings.
+    mask_check: Option<super::mask::SliverCheck>,
     report: Option<Report>,
     zone_worker: Option<super::super::fill::FillJob>,
     zone_problems: Option<Vec<super::super::fill::Problem>>,
@@ -127,6 +129,7 @@ impl Session {
             completed_violations: None,
             holes: Vec::new(),
             hole_check: None,
+            mask_check: None,
             report: None,
             zone_worker: fill.worker,
             zone_problems: None,
@@ -160,7 +163,7 @@ impl CheckJob {
     /// its report, without keeping the job or its scratch geometry. Returns `None` until
     /// every checker phase has finished.
     pub fn completed_source(&self) -> Option<CompletedCheck> {
-        (self.phase == 12)
+        (self.phase == 13)
             .then_some(self.completed_violations)
             .flatten()
             .map(|violation_count| CompletedCheck { source: self.source.clone(), violation_count })
@@ -178,6 +181,7 @@ impl CheckJob {
             "Board outline",
             "Courtyards",
             "Silkscreen",
+            "Solder mask",
             "Hole spacing",
             "Finishing report",
             "Complete",
@@ -198,10 +202,15 @@ impl CheckJob {
             5 => count.saturating_mul(count.saturating_sub(1)) / 2,
             7 => count,
             8 => self.courtyards.len().saturating_mul(self.courtyards.len().saturating_sub(1)) / 2,
-            10 => self.hole_check.as_ref().map_or(1, super::holes::HoleCheck::len),
+            10 => self.mask_check.as_ref().map_or(1, super::mask::SliverCheck::len),
+            11 => self.hole_check.as_ref().map_or(1, super::holes::HoleCheck::len),
             _ => 1,
         };
-        let completed = if self.phase == 10 { self.hole_check.as_ref().map_or(0, super::holes::HoleCheck::done) } else { self.work };
+        let completed = match self.phase {
+            10 => self.mask_check.as_ref().map_or(0, super::mask::SliverCheck::done),
+            11 => self.hole_check.as_ref().map_or(0, super::holes::HoleCheck::done),
+            _ => self.work,
+        };
         CheckProgress { stage: stage[self.phase as usize], completed: completed.min(total), total }
     }
     /// Advance at most `budget` pair/outline units, yielding at every stage boundary.
@@ -210,7 +219,7 @@ impl CheckJob {
     /// Zone diagnostics consume material from this check's captured slot, or the isolated
     /// worker on web. A zero budget does no work; take only a complete report, once.
     pub fn step(&mut self, budget: usize) -> bool {
-        if self.phase == 12 {
+        if self.phase == 13 {
             return true;
         }
         if budget == 0 {
@@ -247,7 +256,7 @@ impl CheckJob {
                         let report = view.unsupported_geometry(&self.source.effective, self.found.page.clone(), message);
                         self.completed_violations = Some(report.total);
                         self.report = Some(report);
-                        self.phase = 12;
+                        self.phase = 13;
                         return true;
                     }
                 }
@@ -420,9 +429,19 @@ impl CheckJob {
                 {
                     return false;
                 }
-                self.silk_check = None;
+                if let Some(silk) = self.silk_check.take() {
+                    self.mask_check = Some(super::mask::SliverCheck::new(view, silk.into_openings(), &self.source.effective.solder_mask));
+                }
             }
             10 => {
+                if let Some(check) = &mut self.mask_check
+                    && !check.step(budget, &mut self.found)
+                {
+                    return false;
+                }
+                self.mask_check = None;
+            }
+            11 => {
                 if let Some(g) = &self.geometry {
                     let holes = std::mem::take(&mut self.holes);
                     let check =
@@ -433,7 +452,7 @@ impl CheckJob {
                 }
                 self.hole_check = None;
             }
-            11 => {
+            12 => {
                 let report = std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take());
                 self.completed_violations = Some(report.total);
                 self.report = Some(report);
@@ -442,7 +461,7 @@ impl CheckJob {
         }
         self.phase += 1;
         self.work = 0;
-        self.phase == 12
+        self.phase == 13
     }
     /// Consume a complete report once; pending and canceled work never masquerades as a pass.
     pub fn take_report(&mut self) -> Option<Report> {

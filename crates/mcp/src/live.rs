@@ -726,6 +726,9 @@ fn call_editor_with_commit_limit(
                 if pcbcraft_engine::is_document_preview(id, &params["params"]) && check_reply_size(&result).is_err() {
                     let what = match id {
                         pcbcraft_engine::SET_SYMBOL_FIELDS => "symbol-field",
+                        pcbcraft_engine::sheet_graphics::ADD | pcbcraft_engine::sheet_graphics::SET | pcbcraft_engine::sheet_graphics::DELETE => {
+                            "sheet-drawing"
+                        }
                         _ if id.starts_with("schematic.") && id.contains("bus") => "bus",
                         _ => "net-label",
                     };

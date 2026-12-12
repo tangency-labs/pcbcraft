@@ -18,6 +18,7 @@ mod autosave;
 #[cfg(not(target_arch = "wasm32"))]
 mod app_bar_utilities;
 mod board_colors;
+mod board_dimensions;
 mod board_drawing;
 mod board_fill;
 pub(crate) use board_fill::board as fill_harness;
@@ -77,6 +78,7 @@ mod ribbon;
 mod save_changes;
 mod selection_filters;
 mod selection_move;
+mod sheet_graphics;
 mod sheet_parameters;
 mod sheet_split;
 mod sheet_text;
