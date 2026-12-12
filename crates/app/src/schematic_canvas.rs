@@ -324,7 +324,9 @@ pub(crate) enum SymbolAction {
 /// selection on empty canvas. Shift/Ctrl combine those hits with the previous selection. A secondary click selects the symbol under it and opens its menu; a row
 /// picked there returns `Click::Edit`. A secondary click on a wire selects it and opens Slice, Break, Delete Segment and Delete Wire for the leg under the click, returning `Click::WireEdit`
 /// bound to `revision`. `selected_leg` limits blue ink and Delete to one leg; `whole_wire_drag`
-/// opts out of handles and reshaping for explicit whole-route movement. G over a wire starts
+/// opts out of handles and reshaping for explicit whole-route movement. In Wire mode the canvas
+/// hides selected wire ink and net highlights while preserving selection for subsequent commands.
+/// G over a wire starts
 /// a reshape completed by the next click. Other `selected` items use the accent colour. Both mouse buttons can start a box;
 /// direction chooses containment or crossing, and Shift/Ctrl add or toggle hits. A box commits on
 /// release even over a floating panel; Escape, focus loss or disabled input cancel it. Group moves
@@ -522,8 +524,10 @@ pub(crate) fn show(
     let screen = |point| camera.screen(point, rect);
     let unit_step = camera.unit_step();
     painter.extend(backdrop(&painter, project, camera, rect, rect, Rect::EVERYTHING, display));
-    let mut whole_wires = selected.wires.clone();
-    if let Some(leg) = selected_leg {
+    // Keep wire selection for subsequent commands, but give the active draft the wire accent.
+    let selected_leg_ink = selected_leg.filter(|_| !wiring);
+    let mut whole_wires = if wiring { Default::default() } else { selected.wires.clone() };
+    if let Some(leg) = selected_leg_ink {
         whole_wires.remove(&leg.wire);
     }
     // A transformed snapshot already contains the preview's pin positions and orientation.
@@ -541,7 +545,7 @@ pub(crate) fn show(
     {
         wires::paint_attachment(&painter, rect, project, camera, target);
     }
-    if let Some(leg) = selected_leg {
+    if let Some(leg) = selected_leg_ink {
         let offset = match (&tool, reshape_target) {
             (Some(Tool::Reshape { drag, .. }), Some(Anchor::Free(to))) if group_preview.is_some() => {
                 Point { x_nm: to.x_nm - drag.grabbed.x_nm, y_nm: to.y_nm - drag.grabbed.y_nm }

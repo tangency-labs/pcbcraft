@@ -196,7 +196,7 @@ impl Setup {
     }
 
     /// Run either the configured analysis or one matching directive authored on the sheet.
-    fn from_schematic<'a>(&self, project: &Project, sources: &'a [NamedSource]) -> Result<(Directive, Option<&'a str>), String> {
+    fn resolve_directive<'a>(&self, project: &Project, sources: &'a [NamedSource]) -> Result<(Directive, Option<&'a str>), String> {
         if !self.sheet_directives {
             let source = self.sweep_source(sources);
             return Ok((self.directive(source), source.map(|source| source.id.as_str())));
@@ -354,9 +354,9 @@ fn source_fields(ui: &mut Ui, source: &mut VoltageSource, kind: SourceKind, show
         };
     }
     let dc = field(ui, "DC", &mut source.dc).on_hover_text("Source value for DC operating point. For AC response, set AC magnitude.");
-    automation::publish(ui, &dc, &format!("{scope}:source-dc"));
+    automation::publish(ui, &dc, format!("{scope}:source-dc"));
     let ac = field(ui, "AC magnitude", &mut source.ac);
-    automation::publish(ui, &ac, &format!("{scope}:source-ac"));
+    automation::publish(ui, &ac, format!("{scope}:source-ac"));
     let phase = numeric(ui, "AC phase (°)", &mut source.phase_deg, 1.0);
     automation::publish(ui, &phase, format!("{scope}:source-ac-phase"));
     let options = match source.wave {
@@ -480,8 +480,9 @@ fn numeric(ui: &mut Ui, label: &str, value: &mut f64, speed: f64) -> egui::Respo
     scaled_numeric(ui, label, value, 1.0, speed)
 }
 
+/// Edit a finite scaled number using its visible property label as the accessible name.
 fn scaled_numeric(ui: &mut Ui, label: &str, value: &mut f64, scale: f64, speed: f64) -> egui::Response {
-    pcbcraft_chrome::properties::field(ui, label, |ui| {
+    pcbcraft_chrome::properties::labelled_field(ui, label, |ui| {
         let mut displayed = *value * scale;
         let response =
             ui.add_sized([ui.available_width(), Tokens::get().control_height], egui::DragValue::new(&mut displayed).speed(speed).max_decimals(9));
@@ -1021,11 +1022,8 @@ impl Flow {
                         Scale::Decade => "Points / decade",
                         Scale::Octave => "Points / octave",
                     };
-                    pcbcraft_chrome::properties::field(ui, points, |ui| {
-                        ui.add_sized(
-                            [ui.available_width(), Tokens::get().control_height],
-                            egui::DragValue::new(&mut setup.ac_points).range(1..=4096),
-                        );
+                    pcbcraft_chrome::properties::labelled_field(ui, points, |ui| {
+                        ui.add_sized([ui.available_width(), Tokens::get().control_height], egui::DragValue::new(&mut setup.ac_points).range(1..=4096))
                     });
                 }
                 Mode::Transient => {
@@ -1036,7 +1034,7 @@ impl Flow {
                 }
             }
         }
-        let directive = self.setup.from_schematic(project, sources).and_then(|(directive, id)| {
+        let directive = self.setup.resolve_directive(project, sources).and_then(|(directive, id)| {
             let source = id.and_then(|id| sources.iter().find(|source| source.id == id));
             if self.setup.mode == Mode::DcSweep && source.is_none() {
                 return Err("Choose a source for the DC sweep.".into());
@@ -1267,12 +1265,13 @@ impl Replay {
         self.run.data.axis.partition_point(|value| *value <= self.cursor).saturating_sub(1)
     }
 
+    /// Change playback or select a solved sample without changing the analysis results.
     fn controls(&mut self, ui: &mut Ui, mode: Mode) {
         if mode == Mode::Transient {
             let mut milliseconds = self.cursor * 1e3;
             let start = self.run.data.axis.first().copied().unwrap_or_default();
             let stop = self.run.data.axis.last().copied().unwrap_or_default();
-            let slider = pcbcraft_chrome::properties::field(ui, "Time (ms)", |ui| {
+            let slider = pcbcraft_chrome::properties::labelled_field(ui, "Time (ms)", |ui| {
                 ui.add_sized(
                     [ui.available_width(), Tokens::get().control_height],
                     egui::DragValue::new(&mut milliseconds).range(start * 1e3..=stop * 1e3).speed(0.01).fixed_decimals(3),
@@ -1285,6 +1284,7 @@ impl Replay {
                     ui.add(egui::Slider::new(&mut milliseconds, start * 1e3..=stop * 1e3).clamping(egui::SliderClamping::Edits).show_value(false))
                 })
                 .inner;
+            slider.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), milliseconds, "Playback time (ms)"));
             automation::publish(ui, &slider, "circuit-flow:time");
 
             if slider_changed || slider.changed() {
@@ -1334,6 +1334,7 @@ impl Replay {
                     ui.add(egui::Slider::new(&mut sample, 0..=self.run.data.axis.len() - 1).show_value(false))
                 })
                 .inner;
+            slider.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), sample as f64, "Analysis sample"));
             automation::publish(ui, &slider, "circuit-flow:sample");
             if slider.changed() {
                 self.cursor = self.run.data.axis[sample];
@@ -1410,14 +1411,13 @@ impl Replay {
             .iter()
             .map(|probe| {
                 let name = probe.reading.name(&self.run, Some(project));
-                let text = match probe.reading.value(&self.run, Some(project), sample) {
+                match probe.reading.value(&self.run, Some(project), sample) {
                     Ok(value) if mode == Mode::Ac => {
                         format!("{name}  {:.3} {}  ∠{:+.1}°", value.norm() * probe.reading.scale(), probe.reading.unit(), value.arg().to_degrees())
                     }
                     Ok(value) => format!("{name}  {:+.3} {}", value.re * probe.reading.scale(), probe.reading.unit()),
                     Err(error) => error,
-                };
-                text
+                }
             })
             .collect();
         Overlay { revision, wires, labels, ac_voltage_scale }
