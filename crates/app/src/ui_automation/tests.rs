@@ -352,7 +352,7 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("local_mcp", |h| h.state_mut().dialog = crate::Dialog::LocalMcp { error: None, copied: false }),
     ("preferences", |h| {
         let app = h.state_mut();
-        app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences.clone()));
+        app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences.clone(), &app.keymap));
     }),
     ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
     ("report_issue", |h| h.state_mut().open_report()),
@@ -3753,7 +3753,7 @@ fn named_fabrication_menu_keeps_saved_recipe_identities_distinct() {
 fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     pcbcraft_chrome::theme::install_themes();
     let mut h = ready();
-    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone(), &h.state().keymap));
     h.run();
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:theme"})).unwrap();
     let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|entry| entry["name"].as_str()).collect();
@@ -3789,7 +3789,7 @@ fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     assert_eq!(pcbcraft_chrome::Tokens::get(), plain);
 
     // A dark-based built-in theme, kept with Apply.
-    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone(), &h.state().keymap));
     h.run();
     click_handle(&mut h, &dark_card);
     click_handle(&mut h, "preferences:apply");
@@ -3848,7 +3848,7 @@ fn canvas_schemes_repaint_the_board_from_mcp_and_their_cards() {
         }
         panic!("{name} never came into view");
     };
-    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone(), &h.state().keymap));
     h.run();
     reveal(&mut h, "preferences:canvas_scheme:dark");
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:canvas_scheme"})).unwrap();
@@ -3874,7 +3874,7 @@ fn canvas_schemes_repaint_the_board_from_mcp_and_their_cards() {
     assert_eq!(h.state().preferences.canvas_scheme_id(), "realistic");
     assert!(shows(&h, &realistic, &dark));
 
-    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone(), &h.state().keymap));
     h.run();
     reveal(&mut h, "preferences:canvas_scheme:follow");
     click_handle(&mut h, "preferences:canvas_scheme:follow");

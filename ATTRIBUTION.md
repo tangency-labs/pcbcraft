@@ -2,21 +2,24 @@
 
 PCBCraft's own code is MIT OR Apache-2.0. This file lists what came from elsewhere. Add to it in the same PR whenever you bring something in: source, revision, license, and what changed.
 
-## Centralized keyboard shortcut registry
+## Centralized keyboard shortcut registry and editor UI
 
-The non-UI keymap core in `crates/app/src/keymap.rs` (sparse override model,
-`MAX_KEYS` cap, canonical chord parsing and formatting, Windows AltGr
-normalization, workspace-scoped conflict rules, reserved-key guards, binding
-mutations, and sparse JSON persistence) is ported from
-[SolidCraft](https://github.com/tangency-labs/solidcraft)
-(`crates/ui-egui/src/keymap.rs`) at commit
+The keymap core and interactive Preferences → Shortcuts editor in
+`crates/app/src/keymap.rs` (sparse override model, `MAX_KEYS` cap, canonical
+chord parsing and formatting, Windows AltGr normalization, workspace-scoped
+conflict rules, reserved-key guards, binding mutations, sparse JSON persistence,
+`Recorder` click-to-record state machine, and grouped `keymap::page` UI) and
+its Preferences snapshot/footer lifecycle in `crates/app/src/preferences.rs`
+are ported from [SolidCraft](https://github.com/tangency-labs/solidcraft)
+(`crates/ui-egui/src/keymap.rs` and `crates/ui-egui/src/prefs.rs`) at commit
 `7cfef2ea6af42414ab48dc1e182523439ec364c3` (Copyright (c) 2026 SolidCraft
 contributors, MIT OR Apache-2.0), using the already-pinned `solidcraft-ui-kit`
-`chord_label` formatter (`de3c68956eebed3aa0ac0ba26e91492fa6adaea8`). PCBCraft
-adapts the scopes to `Everywhere`, `Schematic`, `Board`, and `LibraryEditor`,
-supplies its own shortcut catalog and `pcbcraft.shortcuts` storage key, omits
-SolidCraft's CAD keyboard profiles, profile import/export, and interactive
-recorder UI, and copies no `LICENSE-BRAND` artwork or SVGs.
+exports (`de3c68956eebed3aa0ac0ba26e91492fa6adaea8`) through
+`crates/chrome/src/shortcuts.rs`. PCBCraft adapts the scopes to `Everywhere`,
+`Schematic`, `Board`, and `LibraryEditor`, supplies its own shortcut catalog
+and `pcbcraft.shortcuts` storage key, omits SolidCraft's CAD keyboard profiles,
+profile import/export, and CAD-only options, and copies no `LICENSE-BRAND`
+artwork or SVGs.
 
 ## Blacksmith sponsorship banner
 

@@ -710,7 +710,7 @@ fn delayed_selection_reveals_are_discarded_when_their_context_changes() {
                 app.session.apply(MOVE_SYMBOL, &json!({"symbol":"symbol-2","x_nm":2_540_000,"y_nm":0,"expected_revision":revision})).unwrap();
             }
             1 => app.session.open_snapshot(app.session.snapshot().unwrap()),
-            2 => app.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(app.preferences.clone())),
+            2 => app.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(app.preferences.clone(), &app.keymap)),
             3 => app.preferences.selection_follow = preferences::SelectionFollow::Off,
             4 => app.select(Selection::default()),
             5 => {

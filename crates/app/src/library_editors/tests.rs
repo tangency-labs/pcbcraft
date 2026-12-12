@@ -3148,7 +3148,22 @@ fn library_quick_actions_show_the_keys_their_dispatch_uses() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn save_undo_and_redo_keys_keep_library_and_project_documents_apart() {
+    library_and_project_history_keys_stay_apart(false);
+}
+
+/// With Save, Undo and Redo remapped, the new keys in a definition editor act on the library
+/// document only and leave the open project unchanged, the same new keys in the project act on
+/// the project only, and the old default keys no longer act in either.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn remapped_save_undo_and_redo_keys_keep_library_and_project_documents_apart() {
+    library_and_project_history_keys_stay_apart(true);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn library_and_project_history_keys_stay_apart(remap: bool) {
     type ProjectState = (u64, Option<Arc<pcbcraft_engine::Project>>, bool, bool, bool);
+    type Chord = (egui::Modifiers, egui::Key);
     fn project(h: &Harness<'_, PcbApp>) -> ProjectState {
         let app = h.state();
         (
@@ -3165,10 +3180,18 @@ fn save_undo_and_redo_keys_keep_library_and_project_documents_apart() {
     fn symbols(h: &Harness<'_, PcbApp>) -> usize {
         h.state().session.project().map_or(0, |project| project.symbols().len())
     }
-    fn press(h: &mut Harness<'_, PcbApp>, modifiers: egui::Modifiers, key: egui::Key) {
+    fn press(h: &mut Harness<'_, PcbApp>, (modifiers, key): Chord) {
         h.key_press_modifiers(modifiers, key);
         h.run();
     }
+
+    let ctrl = egui::Modifiers::COMMAND;
+    let defaults: [Chord; 4] = [(ctrl, egui::Key::S), (ctrl, egui::Key::Z), (ctrl, egui::Key::Y), (ctrl | egui::Modifiers::SHIFT, egui::Key::Z)];
+    let (save, undo, redo): (Chord, Chord, Chord) = if remap {
+        ((egui::Modifiers::NONE, egui::Key::F6), (egui::Modifiers::NONE, egui::Key::F7), (egui::Modifiers::NONE, egui::Key::F8))
+    } else {
+        (defaults[0], defaults[1], defaults[2])
+    };
 
     let mut h = crate::tests::harness();
     h.state_mut().files.use_stand_in();
@@ -3179,6 +3202,17 @@ fn save_undo_and_redo_keys_keep_library_and_project_documents_apart() {
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert_eq!(symbols(&h), 1);
+    if remap {
+        let keymap = h.state_mut().keymap_mut();
+        keymap.bind(crate::keymap::FILE_SAVE, "F6", false).unwrap();
+        keymap.bind(crate::keymap::EDIT_UNDO, "F7", false).unwrap();
+        keymap.bind(crate::keymap::EDIT_REDO, "F8", false).unwrap();
+        h.run();
+        let keymap = &h.state().keymap;
+        assert_eq!(keymap.keys(crate::keymap::FILE_SAVE), vec!["F6"]);
+        assert_eq!(keymap.keys(crate::keymap::EDIT_UNDO), vec!["F7"]);
+        assert_eq!(keymap.keys(crate::keymap::EDIT_REDO), vec!["F8"], "the remap replaces both default Redo keys");
+    }
 
     choose_workspace(&mut h, "Footprint Editor");
     let id = h.state().library_editors.active.unwrap();
@@ -3191,18 +3225,37 @@ fn save_undo_and_redo_keys_keep_library_and_project_documents_apart() {
     let project_before = project(&h);
     assert!(project_before.2 && project_before.3, "the project has undo and redo steps");
 
-    press(&mut h, egui::Modifiers::COMMAND, egui::Key::Z);
+    let library = |h: &Harness<'_, PcbApp>| {
+        let doc = &h.state().library_editors.documents[&id];
+        (doc.session.revision(), doc.session.snapshot(), doc.session.can_undo(), doc.session.can_redo())
+    };
+    let same_library =
+        |a: &(u64, Arc<_>, bool, bool), b: &(u64, Arc<_>, bool, bool)| a.0 == b.0 && Arc::ptr_eq(&a.1, &b.1) && a.2 == b.2 && a.3 == b.3;
+
+    if remap {
+        // The old default keys no longer act in the definition editor.
+        let library_before = library(&h);
+        for chord in defaults {
+            press(&mut h, chord);
+            assert!(same_library(&library(&h), &library_before), "old {chord:?} leaves the library document alone after the remap");
+            assert!(matches!(h.state().dialog, Dialog::None), "old {chord:?} opens no dialog after the remap");
+            assert!(same_project(&project(&h), &project_before), "old {chord:?} in the library editor leaves the project alone");
+            assert!(!h.state().files.busy());
+        }
+    }
+
+    press(&mut h, undo);
     let doc = &h.state().library_editors.documents[&id];
     assert_eq!(doc.session.snapshot().native().unwrap(), original.native().unwrap(), "Undo reverts the library edit");
     assert!(doc.session.can_redo());
     assert!(same_project(&project(&h), &project_before), "library Undo leaves the project alone");
 
-    press(&mut h, egui::Modifiers::COMMAND, egui::Key::Y);
+    press(&mut h, redo);
     let doc = &h.state().library_editors.documents[&id];
     assert_eq!(doc.session.snapshot().native().unwrap(), edited.native().unwrap(), "Redo reapplies the library edit");
     assert!(same_project(&project(&h), &project_before), "library Redo leaves the project alone");
 
-    press(&mut h, egui::Modifiers::COMMAND, egui::Key::S);
+    press(&mut h, save);
     assert!(matches!(h.state().dialog, Dialog::LibraryPublish(_)), "library Save publishes the library item");
     assert!(same_project(&project(&h), &project_before), "library Save neither saves nor changes the project");
     assert!(!h.state().files.busy());
@@ -3211,27 +3264,31 @@ fn save_undo_and_redo_keys_keep_library_and_project_documents_apart() {
 
     // The reverse: the same keys in the project leave the library document alone.
     choose_workspace(&mut h, "Schematic");
-    let library = |h: &Harness<'_, PcbApp>| {
-        let doc = &h.state().library_editors.documents[&id];
-        (doc.session.revision(), doc.session.snapshot(), doc.session.can_undo(), doc.session.can_redo())
-    };
     let library_before = library(&h);
-    let unchanged = |h: &Harness<'_, PcbApp>| {
-        let now = library(h);
-        now.0 == library_before.0 && Arc::ptr_eq(&now.1, &library_before.1) && now.2 == library_before.2 && now.3 == library_before.3
-    };
+    let unchanged = |h: &Harness<'_, PcbApp>| same_library(&library(h), &library_before);
+
+    if remap {
+        // The old default keys no longer act in the project either.
+        let project_now = project(&h);
+        for chord in defaults {
+            press(&mut h, chord);
+            assert!(same_project(&project(&h), &project_now), "old {chord:?} leaves the project alone after the remap");
+            assert!(!h.state().files.busy(), "old {chord:?} starts no project save after the remap");
+            assert!(unchanged(&h), "old {chord:?} in the project leaves the library document alone");
+        }
+    }
     let revision = h.state().session.revision();
 
-    press(&mut h, egui::Modifiers::COMMAND, egui::Key::Z);
+    press(&mut h, undo);
     assert_eq!(symbols(&h), 0, "project Undo removes the first resistor");
     assert_ne!(h.state().session.revision(), revision);
     assert!(unchanged(&h), "project Undo leaves the library document alone");
 
-    press(&mut h, egui::Modifiers::COMMAND, egui::Key::Y);
+    press(&mut h, redo);
     assert_eq!(symbols(&h), 1, "project Redo restores the first resistor");
     assert!(unchanged(&h), "project Redo leaves the library document alone");
 
-    press(&mut h, egui::Modifiers::COMMAND, egui::Key::S);
+    press(&mut h, save);
     assert!(h.state().files.stand_in_waiting(), "project Save starts a project save");
     assert!(!matches!(h.state().dialog, Dialog::LibraryPublish(_)), "project Save does not publish the library item");
     assert!(unchanged(&h), "project Save leaves the library document alone");

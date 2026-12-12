@@ -2,6 +2,8 @@
 //! file on the desktop, local storage in the browser. Changes apply as they are made; Cancel
 //! puts back what was there when the window opened or at the last Apply.
 
+use std::collections::BTreeMap;
+
 use egui::Ui;
 use pcbcraft_chrome::canvas_scheme::{self, CanvasScheme};
 use pcbcraft_chrome::{
@@ -661,6 +663,8 @@ pub(crate) struct PreferencesWindow {
     state: WindowState,
     /// What Cancel restores: the settings when the window opened, or at the last Apply.
     kept: Preferences,
+    /// What Cancel restores for keyboard shortcuts: `keymap.custom` on open or at the last Apply.
+    kept_keymap: BTreeMap<String, Vec<String>>,
     /// Saving values are inert until Apply or OK; a close can replace this dialog.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) saving: Option<(u8, u8)>,
@@ -715,7 +719,7 @@ const AI: usize = 7;
 #[cfg(not(target_arch = "wasm32"))]
 const UPDATES: usize = 8;
 
-/// The settings a page draws, and the keymap shown on the read-only Shortcuts page.
+/// The settings a page draws, and the mutable keymap edited on the Shortcuts page.
 pub(crate) struct PageData<'a> {
     pub preferences: &'a mut Preferences,
     /// Set when the theme picker's Import button asks the app to open its file picker.
@@ -727,7 +731,8 @@ pub(crate) struct PageData<'a> {
     /// The ID of a scheme Save as kept, whose colours Cancel then restores to the saved ones.
     saved_scheme: Option<String>,
     libraries: &'a mut crate::placement_filters::Editor,
-    pub keymap: &'a crate::keymap::Keymap,
+    pub keymap: &'a mut crate::keymap::Keymap,
+    shortcuts_shown: bool,
     pending_scale: &'a mut Option<u16>,
     #[cfg(not(target_arch = "wasm32"))]
     saving: &'a mut Option<(u8, u8)>,
@@ -739,11 +744,12 @@ pub(crate) struct PageData<'a> {
 }
 
 impl PreferencesWindow {
-    /// Open on Appearance, remembering the current settings for Cancel.
-    pub(crate) fn new(preferences: Preferences) -> Self {
+    /// Open on Appearance, remembering the current settings and shortcuts for Cancel.
+    pub(crate) fn new(preferences: Preferences, keymap: &crate::keymap::Keymap) -> Self {
         Self {
             state: WindowState::default(),
             kept: preferences,
+            kept_keymap: keymap.custom.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             saving: None,
             pending_scale: None,
@@ -758,6 +764,11 @@ impl PreferencesWindow {
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
         }
+    }
+
+    /// Snapshot of shortcut overrides to persist until Apply or OK confirms new edits.
+    pub(crate) fn kept_keymap(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.kept_keymap
     }
 
     /// This opening of the window: unique among the windows opened in this process.
@@ -784,40 +795,40 @@ impl PreferencesWindow {
     }
 
     /// Open placement discovery settings while retaining the originating catalog's browsing state.
-    pub(crate) fn at_libraries(preferences: Preferences) -> Self {
-        Self { state: WindowState { page: LIBRARIES, query: String::new() }, return_to_catalog: true, ..Self::new(preferences) }
+    pub(crate) fn at_libraries(preferences: Preferences, keymap: &crate::keymap::Keymap) -> Self {
+        Self { state: WindowState { page: LIBRARIES, query: String::new() }, return_to_catalog: true, ..Self::new(preferences, keymap) }
     }
     /// Open on Views from the View ribbon, with the same Apply and Cancel behavior.
-    pub(crate) fn at_views(preferences: Preferences) -> Self {
-        Self { state: WindowState { page: VIEWS, query: String::new() }, ..Self::new(preferences) }
+    pub(crate) fn at_views(preferences: Preferences, keymap: &crate::keymap::Keymap) -> Self {
+        Self { state: WindowState { page: VIEWS, query: String::new() }, ..Self::new(preferences, keymap) }
     }
 
     /// Open on the Shortcuts page, for Help › Keyboard Shortcuts.
-    pub(crate) fn at_shortcuts(preferences: Preferences) -> Self {
-        Self { state: WindowState { page: SHORTCUTS, query: String::new() }, ..Self::new(preferences) }
+    pub(crate) fn at_shortcuts(preferences: Preferences, keymap: &crate::keymap::Keymap) -> Self {
+        Self { state: WindowState { page: SHORTCUTS, query: String::new() }, ..Self::new(preferences, keymap) }
     }
 
     /// Open on the AI page, for the Assistant's own Settings button.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn at_ai(preferences: Preferences) -> Self {
-        Self { state: WindowState { page: AI, query: String::new() }, ..Self::new(preferences) }
+    pub(crate) fn at_ai(preferences: Preferences, keymap: &crate::keymap::Keymap) -> Self {
+        Self { state: WindowState { page: AI, query: String::new() }, ..Self::new(preferences, keymap) }
     }
 
-    /// Draw the window. OK keeps the changes; Cancel, Esc and × restore the kept settings;
-    /// Apply keeps them and stays open; Restore page defaults resets the open page only.
-    /// `keymap` drives the read-only Shortcuts page. The AI page saves its
-    /// own settings as they change, so Cancel doesn't undo them, and asking to add an agent
-    /// returns [`Outcome::AddAgent`] with this window left as it was.
+    /// Draw the window. OK keeps the changes; Cancel, Esc and × restore the kept settings and
+    /// shortcuts; Apply keeps them and stays open; Restore page defaults resets the open page only.
+    /// `keymap` drives the interactive Shortcuts page. The AI page saves its own settings as they
+    /// change, so Cancel doesn't undo them, and asking to add an agent returns
+    /// [`Outcome::AddAgent`] with this window left as it was.
     pub(crate) fn show(
         &mut self,
         ctx: &egui::Context,
         preferences: &mut Preferences,
-        keymap: &crate::keymap::Keymap,
+        keymap: &mut crate::keymap::Keymap,
         library_preferences: &mut crate::placement_filters::Settings,
         catalog: &pcbcraft_engine::library::sources::Catalog,
         #[cfg(not(target_arch = "wasm32"))] assistant: &mut crate::assistant::Assistant,
     ) -> Outcome {
-        let libraries = self.libraries.get_or_insert_with(|| crate::placement_filters::Editor::new(library_preferences.clone(), catalog));
+        self.libraries.get_or_insert_with(|| crate::placement_filters::Editor::new(library_preferences.clone(), catalog));
         #[cfg_attr(target_arch = "wasm32", expect(unused_mut))]
         let mut pages: Vec<Page<PageData<'_>>> = vec![
             Page { icon: MenuIcon::Appearance, label: "Appearance", draw: appearance },
@@ -835,95 +846,154 @@ impl PreferencesWindow {
         if crate::desktop_update::PACKAGED {
             pages.push(Page { icon: MenuIcon::Download, label: "Updates", draw: updates });
         }
+        let previous_page = self.state.page;
+        let was_searching = settings::searching(&self.state.query);
+        let footer = self.footer_state(preferences, keymap);
+        let (action, outcome) = {
+            let libraries = self.libraries.get_or_insert_with(|| crate::placement_filters::Editor::new(library_preferences.clone(), catalog));
+            let mut data = PageData {
+                preferences,
+                import_theme: false,
+                scheme_file: None,
+                scheme_name: &mut self.scheme_name,
+                scheme_error: &mut self.scheme_error,
+                saved_scheme: None,
+                libraries,
+                keymap,
+                shortcuts_shown: false,
+                pending_scale: &mut self.pending_scale,
+                #[cfg(not(target_arch = "wasm32"))]
+                saving: &mut self.saving,
+                #[cfg(not(target_arch = "wasm32"))]
+                assistant,
+                #[cfg(not(target_arch = "wasm32"))]
+                request: None,
+            };
+            let action = settings::paged_window(ctx, "preferences_window", "Preferences", &mut self.state, &pages, &mut data, footer);
+            self.import_theme |= data.import_theme;
+            self.scheme_file = data.scheme_file.or(self.scheme_file);
+            if let Some(id) = data.saved_scheme.take() {
+                rebase_scheme(&mut self.kept, data.preferences, &id);
+            }
+            let is_searching = settings::searching(&self.state.query);
+            if action != settings::Action::None
+                || self.state.page != previous_page
+                || (was_searching && !is_searching)
+                || (!is_searching && self.state.page != SHORTCUTS)
+                || !data.shortcuts_shown
+            {
+                if data.keymap.capturing() {
+                    ctx.request_repaint();
+                }
+                data.keymap.stop_capture();
+            }
+            if was_searching && !is_searching && self.state.page == SHORTCUTS {
+                data.keymap.clear_filter();
+            }
+            // Discard an interrupted drag even when search or a page switch hid the slider.
+            if action != settings::Action::None || !ctx.input(|input| input.focused && input.pointer.primary_down()) {
+                *data.pending_scale = None;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(crate::assistant::SettingsRequest::Add(form)) = data.request.take()
+                && action == settings::Action::None
+            {
+                data.keymap.stop_capture();
+                return Outcome::AddAgent(form);
+            }
+            let mut validation_failed = false;
+            if matches!(action, settings::Action::Apply | settings::Action::Ok) {
+                match data.libraries.value() {
+                    Ok(value) => {
+                        *library_preferences = value.clone();
+                        data.libraries.applied(value);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some((snapshots, project)) = data.saving.take() {
+                            data.preferences.autosave_minutes = snapshots;
+                            data.preferences.save_to_project_minutes = project;
+                        }
+                    }
+                    Err(error) => {
+                        data.libraries.error = Some(error);
+                        validation_failed = true;
+                    }
+                }
+            }
+            let outcome = if validation_failed {
+                Outcome::Open
+            } else {
+                match action {
+                    settings::Action::None => Outcome::Open,
+                    settings::Action::Ok => Outcome::Closed,
+                    settings::Action::Apply => {
+                        self.kept = data.preferences.clone();
+                        self.kept_keymap = data.keymap.custom.clone();
+                        Outcome::Open
+                    }
+                    settings::Action::Cancel => {
+                        data.keymap.custom = self.kept_keymap.clone();
+                        cancel(&self.kept, data.preferences);
+                        Outcome::Closed
+                    }
+                    settings::Action::Defaults => {
+                        if self.state.page == SHORTCUTS {
+                            data.keymap.reset_all();
+                        } else if self.state.page == LIBRARIES {
+                            data.libraries.defaults();
+                        } else {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if self.state.page == SAVING {
+                                let mut defaults = data.preferences.clone();
+                                restore_page_defaults(&mut defaults, SAVING);
+                                *data.saving = Some((defaults.autosave_minutes, defaults.save_to_project_minutes));
+                            } else {
+                                restore_page_defaults(data.preferences, self.state.page);
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            restore_page_defaults(data.preferences, self.state.page);
+                        }
+                        Outcome::Open
+                    }
+                }
+            };
+            (action, outcome)
+        };
+        if matches!(outcome, Outcome::Open) {
+            let after = self.footer_state(preferences, keymap);
+            // Repaint immediately when the page body or Apply/Defaults mutated footer state
+            // after `settings::paged_window` drew this frame's footer.
+            if matches!(action, settings::Action::Apply | settings::Action::Defaults) || footer_changed(footer, after) {
+                ctx.request_repaint();
+            }
+        }
+        outcome
+    }
+
+    /// Compute the Preferences footer button and key-capture state from the current window/page data.
+    fn footer_state(&self, preferences: &Preferences, keymap: &crate::keymap::Keymap) -> Footer {
         #[cfg(not(target_arch = "wasm32"))]
         let native_page_defaults = matches!(self.state.page, SAVING | UPDATES);
         #[cfg(target_arch = "wasm32")]
         let native_page_defaults = false;
+        let shortcuts_defaults = self.state.page == SHORTCUTS && !keymap.custom.is_empty();
         // Search results span pages, so there is no single page whose defaults to restore.
-        let defaults_enabled = (matches!(self.state.page, APPEARANCE | NAVIGATION | VIEWS | SCHEMATIC | LIBRARIES) || native_page_defaults)
-            && !settings::searching(&self.state.query);
+        let page_has_defaults = matches!(self.state.page, APPEARANCE | NAVIGATION | VIEWS | SCHEMATIC | LIBRARIES) || native_page_defaults;
+        let defaults_enabled = (page_has_defaults || shortcuts_defaults) && !settings::searching(&self.state.query);
         #[cfg(not(target_arch = "wasm32"))]
         let saving_dirty = self.saving.is_some_and(|draft| draft != (preferences.autosave_minutes, preferences.save_to_project_minutes));
         #[cfg(target_arch = "wasm32")]
         let saving_dirty = false;
-        let footer = Footer { apply_enabled: *preferences != self.kept || libraries.dirty() || saving_dirty, defaults_enabled };
-        let mut data = PageData {
-            preferences,
-            import_theme: false,
-            scheme_file: None,
-            scheme_name: &mut self.scheme_name,
-            scheme_error: &mut self.scheme_error,
-            saved_scheme: None,
-            libraries,
-            keymap,
-            pending_scale: &mut self.pending_scale,
-            #[cfg(not(target_arch = "wasm32"))]
-            saving: &mut self.saving,
-            #[cfg(not(target_arch = "wasm32"))]
-            assistant,
-            #[cfg(not(target_arch = "wasm32"))]
-            request: None,
-        };
-        let action = settings::paged_window(ctx, "preferences_window", "Preferences", &mut self.state, &pages, &mut data, footer);
-        self.import_theme |= data.import_theme;
-        self.scheme_file = data.scheme_file.or(self.scheme_file);
-        if let Some(id) = data.saved_scheme.take() {
-            rebase_scheme(&mut self.kept, data.preferences, &id);
-        }
-        // Discard an interrupted drag even when search or a page switch hid the slider.
-        if action != settings::Action::None || !ctx.input(|input| input.focused && input.pointer.primary_down()) {
-            *data.pending_scale = None;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(crate::assistant::SettingsRequest::Add(form)) = data.request.take()
-            && action == settings::Action::None
-        {
-            return Outcome::AddAgent(form);
-        }
-        if matches!(action, settings::Action::Apply | settings::Action::Ok) {
-            match data.libraries.value() {
-                Ok(value) => {
-                    *library_preferences = value.clone();
-                    data.libraries.applied(value);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if let Some((snapshots, project)) = data.saving.take() {
-                        data.preferences.autosave_minutes = snapshots;
-                        data.preferences.save_to_project_minutes = project;
-                    }
-                }
-                Err(error) => {
-                    data.libraries.error = Some(error);
-                    return Outcome::Open;
-                }
-            }
-        }
-        match action {
-            settings::Action::None => Outcome::Open,
-            settings::Action::Ok => Outcome::Closed,
-            settings::Action::Apply => {
-                self.kept = data.preferences.clone();
-                Outcome::Open
-            }
-            settings::Action::Cancel => {
-                cancel(&self.kept, data.preferences);
-                Outcome::Closed
-            }
-            settings::Action::Defaults => {
-                if self.state.page == LIBRARIES {
-                    data.libraries.defaults();
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                if self.state.page == SAVING {
-                    let mut defaults = data.preferences.clone();
-                    restore_page_defaults(&mut defaults, SAVING);
-                    *data.saving = Some((defaults.autosave_minutes, defaults.save_to_project_minutes));
-                    return Outcome::Open;
-                }
-                restore_page_defaults(data.preferences, self.state.page);
-                Outcome::Open
-            }
+        let libraries_dirty = self.libraries.as_ref().is_some_and(crate::placement_filters::Editor::dirty);
+        Footer {
+            apply_enabled: *preferences != self.kept || keymap.custom != self.kept_keymap || libraries_dirty || saving_dirty,
+            defaults_enabled,
+            keys_captured: keymap.capturing(),
         }
     }
+}
+
+fn footer_changed(before: Footer, after: Footer) -> bool {
+    (before.apply_enabled, before.defaults_enabled, before.keys_captured) != (after.apply_enabled, after.defaults_enabled, after.keys_captured)
 }
 
 /// Put back `kept`, as Cancel does. Explicit live preference changes survive, and so do theme
@@ -1414,8 +1484,7 @@ fn ai_page(ui: &mut Ui, data: &mut PageData<'_>) {
     data.request = data.assistant.settings_page(ui);
 }
 
-/// Mouse-wheel and pointer gesture hints derived from the current navigation preferences,
-/// shown in the View section of Preferences → Shortcuts.
+/// Mouse-wheel and pointer gesture hints derived from the current navigation preferences.
 pub(crate) fn navigation_shortcut_rows(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static str, String)> {
     let mut rows = Vec::new();
     let wheel_pans = navigation.scroll == ScrollAction::Pan;
@@ -1485,34 +1554,29 @@ pub(crate) fn supplementary_shortcut_rows(
     }
 }
 
-/// The keys PCBCraft answers to, driven directly from [`crate::keymap::Keymap`]. Read-only in
-/// Part 1; interactive rebinding lands in Part 2.
+/// Interactive keyboard shortcuts editor driven by [`crate::keymap::Keymap::page`], followed by
+/// the read-only modal, gesture, and navigation keys that are not part of the keymap.
 fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
-    settings::heading(ui, "Shortcuts", "The keys PCBCraft answers to. They can't be changed yet.");
+    let searching = settings::is_searching(ui);
+    if !settings::is_probing(ui) {
+        data.shortcuts_shown = true;
+    }
+    let query = settings::search_query(ui);
+    if !searching {
+        settings::heading(ui, "Shortcuts", "Click a shortcut to rebind it. Esc cancels recording.");
+    }
+    data.keymap.page(ui, searching, &query);
+    // Fixed keys follow the local filter too; global search filters them through the rows.
+    let filter = if searching { String::new() } else { data.keymap.local_filter() };
     for &section in crate::keymap::SECTIONS {
-        let entries: Vec<_> = crate::keymap::entries_in_section(section).collect();
-        let extra = supplementary_shortcut_rows(ui.ctx(), data.preferences.navigation, data.keymap, section);
-        if entries.is_empty() && extra.is_empty() {
+        let mut extra = supplementary_shortcut_rows(ui.ctx(), data.preferences.navigation, data.keymap, section);
+        if !filter.is_empty() && !section.to_lowercase().contains(&filter) {
+            extra.retain(|(action, keys)| action.to_lowercase().contains(&filter) || keys.to_lowercase().contains(&filter));
+        }
+        if extra.is_empty() {
             continue;
         }
-        settings::section(ui, section, |ui| {
-            for spec in &entries {
-                let chords = data.keymap.display_all_for(spec.id);
-                let mut keywords: Vec<&str> = Vec::with_capacity(chords.len() + 1);
-                keywords.push(spec.id);
-                for chord in &chords {
-                    keywords.push(chord.as_str());
-                }
-                settings::row_with_keywords(ui, spec.label, &keywords, |ui| {
-                    if chords.is_empty() {
-                        settings::key_chip(ui, "Unassigned");
-                    } else {
-                        for chord in &chords {
-                            settings::key_chip(ui, chord);
-                        }
-                    }
-                });
-            }
+        settings::section(ui, &format!("{section} (fixed keys)"), |ui| {
             for (action, keys) in &extra {
                 settings::row_with_keywords(ui, action, &[keys.as_str()], |ui| {
                     settings::key_chip(ui, keys);
@@ -1891,7 +1955,7 @@ mod tests {
         let dark_bench = r##"{"format":"solidcraft-theme/1","name":"Bench","base":"dark","colors":{"panel":"#202020"}}"##;
         let mut preferences = Preferences::default();
         preferences.import_theme(BENCH).unwrap();
-        let window = PreferencesWindow::new(preferences.clone());
+        let window = PreferencesWindow::new(preferences.clone(), &crate::keymap::Keymap::default());
         preferences.select_theme("dark").unwrap();
         let before = preferences.clone();
         assert!(preferences.keep_theme_besides(dark_bench, window.kept_theme()).is_err());
@@ -1917,7 +1981,7 @@ mod tests {
         let mut preferences = Preferences::default();
         let plain = apply(&preferences);
         assert_eq!(plain, pcbcraft_chrome::Tokens::dark());
-        let mut window = PreferencesWindow::new(preferences.clone());
+        let mut window = PreferencesWindow::new(preferences.clone(), &crate::keymap::Keymap::default());
         preferences.select_theme("nord").unwrap();
         let nord = apply(&preferences);
         assert_ne!(nord.panel, plain.panel, "the chrome follows the theme");
@@ -2171,7 +2235,7 @@ mod tests {
     fn cancel_and_page_defaults_restore_the_canvas_scheme() {
         let mut preferences = Preferences::default();
         preferences.save_canvas_scheme("Bench", true).unwrap();
-        let window = PreferencesWindow::new(preferences.clone());
+        let window = PreferencesWindow::new(preferences.clone(), &crate::keymap::Keymap::default());
         preferences.set_canvas_scheme_colors(&[("background".into(), egui::Color32::WHITE)]).unwrap();
         preferences.import_canvas_scheme(MINE).unwrap();
         cancel(&window.kept, &mut preferences);
@@ -2179,7 +2243,7 @@ mod tests {
         assert_eq!(preferences.resolved_canvas_scheme(true).background, canvas_scheme::classic().background, "the edit went back");
         assert!(preferences.custom_canvas_schemes.iter().any(|s| s.id == "mine"), "the import stays");
 
-        let window = PreferencesWindow::new(preferences.clone());
+        let window = PreferencesWindow::new(preferences.clone(), &crate::keymap::Keymap::default());
         preferences.remove_canvas_scheme("bench").unwrap();
         cancel(&window.kept, &mut preferences);
         assert_eq!(preferences.canvas_scheme_id(), canvas_scheme::FOLLOW);
@@ -2194,7 +2258,7 @@ mod tests {
     #[test]
     fn cancel_keeps_new_and_late_schemes_but_undoes_their_edits() {
         let mut preferences = Preferences::default();
-        let mut window = PreferencesWindow::new(preferences.clone());
+        let mut window = PreferencesWindow::new(preferences.clone(), &crate::keymap::Keymap::default());
         let id = preferences.save_canvas_scheme("Bench", true).unwrap();
         window.keep_scheme_for_cancel(&preferences, &id);
         preferences.set_canvas_scheme_colors(&[("background".into(), egui::Color32::WHITE)]).unwrap();
@@ -2204,7 +2268,7 @@ mod tests {
         assert_eq!(preferences.resolved_canvas_scheme(true).background, canvas_scheme::classic().background, "its edit went back");
 
         preferences.keep_canvas_scheme_file(MINE).unwrap();
-        let mut window = PreferencesWindow::new(preferences.clone());
+        let mut window = PreferencesWindow::new(preferences.clone(), &crate::keymap::Keymap::default());
         let replaced = MINE.replace("#fafaf0", "#000000");
         assert!(preferences.keep_canvas_scheme_file_besides(&replaced, Some("mine")).is_err(), "the confirmed scheme is protected");
         let id = preferences.keep_canvas_scheme_file_besides(&replaced, window.kept_canvas_scheme()).unwrap();
@@ -2228,7 +2292,7 @@ mod tests {
     fn cancel_keeps_a_scheme_the_command_saves_but_undoes_later_edits() {
         let ctx = egui::Context::default();
         let mut app = crate::PcbApp::default();
-        app.dialog = crate::Dialog::Preferences(PreferencesWindow::new(app.preferences.clone()));
+        app.dialog = crate::Dialog::Preferences(PreferencesWindow::new(app.preferences.clone(), &app.keymap));
         let save = serde_json::json!({"canvas_scheme_save": "Bench", "canvas_scheme_colors": {"background": "#112233"}});
         app.run_window_command(&ctx, "app.set_preferences", &save).unwrap();
         let edit = serde_json::json!({"canvas_scheme_colors": {"background": "#ffffff"}});
@@ -2246,7 +2310,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = crate::PcbApp::default();
         app.preferences.import_canvas_scheme(MINE).unwrap();
-        app.dialog = crate::Dialog::Preferences(PreferencesWindow::new(app.preferences.clone()));
+        app.dialog = crate::Dialog::Preferences(PreferencesWindow::new(app.preferences.clone(), &app.keymap));
         let replace = serde_json::json!({"canvas_scheme_import": MINE.replace("#fafaf0", "#000000")});
         app.run_window_command(&ctx, "app.set_preferences", &replace).unwrap();
         cancel_open_window(&mut app);
