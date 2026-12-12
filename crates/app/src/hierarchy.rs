@@ -699,24 +699,22 @@ pub(super) fn input(
             |ui| {
                 let edit_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT);
                 let move_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE);
+                use pcbcraft_chrome::{menu::MenuIcon, workspace::ToolIcon};
                 let rows = match kind {
                     Kind::Sheet => vec![
-                        ("Enter Sheet", "", Action::Enter),
-                        ("Rename Sheet…", edit_key.as_str(), Action::Edit),
-                        ("Move", move_key.as_str(), Action::Move),
-                        ("Remove Sheet Symbol", "Del", Action::Delete),
+                        (MenuItem::new("Enter Sheet").tool_icon(ToolIcon::Subsheet), Action::Enter),
+                        (MenuItem::new("Rename Sheet…").icon(MenuIcon::Rename).shortcut(&edit_key), Action::Edit),
+                        (MenuItem::new("Move").tool_icon(ToolIcon::Move).shortcut(&move_key), Action::Move),
+                        (MenuItem::new("Remove Sheet Symbol").tool_icon(ToolIcon::Delete).shortcut("Del").danger(), Action::Delete),
                     ],
                     Kind::Label => vec![
-                        ("Properties…", edit_key.as_str(), Action::Edit),
-                        ("Move", move_key.as_str(), Action::Move),
-                        ("Delete Hierarchical Label", "Del", Action::Delete),
+                        (MenuItem::new("Properties…").tool_icon(ToolIcon::Settings).shortcut(&edit_key), Action::Edit),
+                        (MenuItem::new("Move").tool_icon(ToolIcon::Move).shortcut(&move_key), Action::Move),
+                        (MenuItem::new("Delete Hierarchical Label").tool_icon(ToolIcon::Delete).shortcut("Del").danger(), Action::Delete),
                     ],
-                    Kind::SheetPin => vec![("Move", move_key.as_str(), Action::Move)],
+                    Kind::SheetPin => vec![(MenuItem::new("Move").tool_icon(ToolIcon::Move).shortcut(&move_key), Action::Move)],
                 };
-                if let Some(action) = rows
-                    .into_iter()
-                    .find_map(|(name, key, action)| MenuItem::new(name).shortcut(key).show(ui).then_some(Click::HierarchyAction(kind, id, action)))
-                {
+                if let Some(action) = rows.into_iter().find_map(|(row, action)| row.show(ui).then_some(Click::HierarchyAction(kind, id, action))) {
                     return Some(action);
                 }
                 if kind == Kind::SheetPin {
@@ -733,7 +731,11 @@ pub(super) fn input(
                 ]
                 .into_iter()
                 .find_map(|(label, key, action)| {
-                    MenuItem::new(label).shortcut(key).show(ui).then(|| Click::HierarchyClipboard(kind, id, action, ui.ctx().clone()))
+                    MenuItem::new(label)
+                        .tool_icon(ToolIcon::Sheet)
+                        .shortcut(key)
+                        .show(ui)
+                        .then(|| Click::HierarchyClipboard(kind, id, action, ui.ctx().clone()))
                 })
             },
         )
