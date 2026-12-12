@@ -104,10 +104,7 @@ fn earlier_headers_with_solder_mask_entries_open_and_save_as_format_72() {
     // Format 88 is the outline-tied plane header above the slanted-edge header 87, so the
     // newer-release probe uses 89, above the reader ceiling at 88.
     let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/89");
-    assert_eq!(
-        decode_documents(&newer_header).unwrap_err(),
-        newer(&path, "pcbcraft-board/89", super::super::documents::TIED_PLANE_BOARD_FORMAT)
-    );
+    assert_eq!(decode_documents(&newer_header).unwrap_err(), newer(&path, "pcbcraft-board/89", super::super::documents::TIED_PLANE_BOARD_FORMAT));
 }
 
 /// Mask entries combine with via protection under format 72 and round-trip both. A board saved

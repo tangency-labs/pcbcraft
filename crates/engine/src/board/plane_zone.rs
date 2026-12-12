@@ -139,11 +139,7 @@ impl PlaneZonePlan {
         let plan = Self { layer, net, points, options, pullback_nm, tied_to_outline, existing_zone: None };
         let on_layer = view.zones().iter().filter(|zone| zone.layers.contains(&layer));
         let coincident = on_layer.clone().filter(|zone| plan.same_envelope(zone));
-        let exact = coincident
-            .clone()
-            .filter(|zone| zone.options == plan.options && zone.outline_tie == expected_tie)
-            .map(|zone| zone.id)
-            .min();
+        let exact = coincident.clone().filter(|zone| zone.options == plan.options && zone.outline_tie == expected_tie).map(|zone| zone.id).min();
         if exact.is_none()
             && let Some(zone) = coincident.min_by_key(|zone| zone.id)
         {
@@ -229,9 +225,8 @@ pub(crate) fn sync_tied_zones(previous: &Project, next: &mut Project) -> Result<
     if before_view.authored_outline() == after_view.authored_outline() && before_view.footprint_outline().eq(after_view.footprint_outline()) {
         return Ok(());
     }
-    let exterior = after_view
-        .closed_stock_exterior()
-        .map_err(|error| CommandError::InvalidParams(format!("Cannot update outline-tied plane zone: {error}")))?;
+    let exterior =
+        after_view.closed_stock_exterior().map_err(|error| CommandError::InvalidParams(format!("Cannot update outline-tied plane zone: {error}")))?;
     let mut updated = Vec::new();
     for zone in &next.board.zones {
         if let Some(tie) = zone.outline_tie {
@@ -356,10 +351,7 @@ fn point_segment_dist_sq(p: Point, a: Point, b: Point) -> f64 {
 
 /// Squared distance between two non-intersecting closed segments in nm².
 fn disjoint_segment_dist_sq(a: Point, b: Point, c: Point, d: Point) -> f64 {
-    point_segment_dist_sq(a, c, d)
-        .min(point_segment_dist_sq(b, c, d))
-        .min(point_segment_dist_sq(c, a, b))
-        .min(point_segment_dist_sq(d, a, b))
+    point_segment_dist_sq(a, c, d).min(point_segment_dist_sq(b, c, d)).min(point_segment_dist_sq(c, a, b)).min(point_segment_dist_sq(d, a, b))
 }
 
 /// Direct straight-edge miter inset for a positively oriented simple polygon. Returns `Some`

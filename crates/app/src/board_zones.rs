@@ -132,10 +132,7 @@ pub(super) fn properties(
     let mut outline_tie_edit: Option<Value> = None;
     if let Some(tie) = zone.outline_tie {
         properties::section(ui, "Board Outline tie");
-        ui.label(format!(
-            "Follows Board Outline ({} pullback)",
-            pcbcraft_chrome::units::edit_label(tie.pullback_nm, unit)
-        ));
+        ui.label(format!("Follows Board Outline ({} pullback)", pcbcraft_chrome::units::edit_label(tie.pullback_nm, unit)));
         ui.label("Outline pullback");
         let (next_pullback, _) = crate::board_panels::properties::pullback_length(
             ui,

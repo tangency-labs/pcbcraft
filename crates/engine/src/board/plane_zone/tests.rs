@@ -693,11 +693,7 @@ fn tied_plane_with_pullback_tracks_outline_edits_in_same_undo_step_until_broken(
     let err = refuses(&mut s, SET_ZONE, &json!({"board":board,"expected_revision":rev,"zone":zone_id,"points":custom_points}));
     assert!(err.to_string().contains("Break the outline tie"));
     let rev = s.revision();
-    let err = refuses(
-        &mut s,
-        MOVE_ITEMS,
-        &json!({"board":board,"expected_revision":rev,"items":{"zones":[zone_id]},"dx_nm":1_000_000,"dy_nm":0}),
-    );
+    let err = refuses(&mut s, MOVE_ITEMS, &json!({"board":board,"expected_revision":rev,"items":{"zones":[zone_id]},"dx_nm":1_000_000,"dy_nm":0}));
     assert!(err.to_string().contains("Break the outline tie"));
 
     // 1. Moving the right outline edge by +2 mm via pcb.set_drawing moves the tied plane edge
@@ -727,11 +723,8 @@ fn tied_plane_with_pullback_tracks_outline_edits_in_same_undo_step_until_broken(
 
     // 2. Moving the Board Outline via pcb.move_items updates the tied plane in the same undo step.
     let rev = s.revision();
-    s.apply(
-        MOVE_ITEMS,
-        &json!({"board":board,"expected_revision":rev,"items":{"drawings":[outline_id]},"dx_nm":1_000_000,"dy_nm":2_000_000}),
-    )
-    .unwrap();
+    s.apply(MOVE_ITEMS, &json!({"board":board,"expected_revision":rev,"items":{"drawings":[outline_id]},"dx_nm":1_000_000,"dy_nm":2_000_000}))
+        .unwrap();
     assert_eq!(s.revision(), rev + 1);
     let shifted_plane: Vec<Point> = moved_plane.iter().map(|p| Point { x_nm: p.x_nm + 1_000_000, y_nm: p.y_nm + 2_000_000 }).collect();
     assert_eq!(view(&s).zones()[0].points, shifted_plane);
@@ -798,11 +791,7 @@ fn tied_plane_with_pullback_tracks_outline_edits_in_same_undo_step_until_broken(
     // 6. Pasting a second separate Board Outline exterior refuses atomically.
     let copied = s.execute(COPY, &json!({"board":board,"expected_revision":s.revision(),"items":{"drawings":[outline_id]}})).unwrap();
     let rev = s.revision();
-    let err = refuses(
-        &mut s,
-        PASTE,
-        &json!({"board":board,"expected_revision":rev,"text":copied["clipboard"],"x_nm":60_000_000,"y_nm":0}),
-    );
+    let err = refuses(&mut s, PASTE, &json!({"board":board,"expected_revision":rev,"text":copied["clipboard"],"x_nm":60_000_000,"y_nm":0}));
     assert!(err.to_string().contains("multiple separate exteriors"), "{err}");
 
     // 7. Updating pullback via pcb.set_zone regenerates the tied plane in one undo step.
@@ -897,14 +886,7 @@ fn pullback_inset_handles_concave_collapsed_edge_and_refusals() {
     let (mut s, layer, _, _) = fixture();
     let board = view(&s).target.board;
     // L-shaped concave Board Outline (20 x 20 mm with 10 x 10 mm notch).
-    let l_shape = [
-        [0, 0],
-        [20_000_000, 0],
-        [20_000_000, 10_000_000],
-        [10_000_000, 10_000_000],
-        [10_000_000, 20_000_000],
-        [0, 20_000_000],
-    ];
+    let l_shape = [[0, 0], [20_000_000, 0], [20_000_000, 10_000_000], [10_000_000, 10_000_000], [10_000_000, 20_000_000], [0, 20_000_000]];
     drawing(&mut s, &l_shape, true);
     let outline_id = view(&s).drawings()[0].id;
 
@@ -934,16 +916,9 @@ fn pullback_inset_handles_concave_collapsed_edge_and_refusals() {
 
     // A short 0.5 mm chamfer on a 20x20 mm square collapses under 1 mm pullback -> planar fallback
     // cleanly produces a valid 4-corner inset rectangle without failing.
-    let tiny_chamfer = [
-        [500_000, 0],
-        [20_000_000, 0],
-        [20_000_000, 20_000_000],
-        [0, 20_000_000],
-        [0, 500_000],
-    ]
-    .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
-    s.apply(SET_DRAWING, &json!({"board":board,"expected_revision":s.revision(),"drawing":outline_id,"points":tiny_chamfer,"closed":true}))
-        .unwrap();
+    let tiny_chamfer =
+        [[500_000, 0], [20_000_000, 0], [20_000_000, 20_000_000], [0, 20_000_000], [0, 500_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(SET_DRAWING, &json!({"board":board,"expected_revision":s.revision(),"drawing":outline_id,"points":tiny_chamfer,"closed":true})).unwrap();
     let zone = &view(&s).zones()[0];
     assert!(zone.points.len() >= 4);
     assert!(zones::validate_outline(&zone.points).is_ok());

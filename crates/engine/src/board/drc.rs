@@ -718,16 +718,11 @@ impl BoardView<'_> {
             .polygons
             .iter()
             .map(|polygon| pcbcraft_geometry::substrate::OutlinePath {
-                points: polygon
-                    .edges
-                    .iter()
-                    .map(|edge| pcbcraft_geometry::substrate::BoardPoint([edge.start().x_nm, edge.start().y_nm]))
-                    .collect(),
+                points: polygon.edges.iter().map(|edge| pcbcraft_geometry::substrate::BoardPoint([edge.start().x_nm, edge.start().y_nm])).collect(),
                 closed: true,
             })
             .collect();
-        let exteriors = pcbcraft_geometry::substrate::outline_exteriors(&paths)
-            .map_err(|error| format!("Invalid Board Outline: {error}"))?;
+        let exteriors = pcbcraft_geometry::substrate::outline_exteriors(&paths).map_err(|error| format!("Invalid Board Outline: {error}"))?;
         match exteriors.as_slice() {
             [] => Err("Draw a closed Board Outline before generating a full-board zone.".into()),
             [sole] => Ok(sole.iter().map(|&pcbcraft_geometry::substrate::BoardPoint([x_nm, y_nm])| Point { x_nm, y_nm }).collect()),

@@ -1632,7 +1632,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_exact_lineage = board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage());
     if !curved_vocabulary && (board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT) != has_exact_lineage {
         return Err(
-            "board.json: exact reference review requires board format 84, 85, 86, 87 or 88; format 84 requires at least one exact review".into(),
+            "board.json: exact reference review requires board format 84, 85, 86, 87 or 88; format 84 requires at least one exact review".into()
         );
     }
     // Formats 69 and 75 require a zone minimum width; formats 80, 82, 83, 84, 85, 86 and 87 also
@@ -2602,7 +2602,8 @@ fn decode_zone(
         && (!supports_island_area || limit == 0)
     {
         return Err(
-            "board.json: min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87 or 88 and must be omitted when 0".into()
+            "board.json: min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87 or 88 and must be omitted when 0"
+                .into(),
         );
     }
     if policy.options.min_width_nm.is_some_and(|width| !supports_min_width || width == 0) {

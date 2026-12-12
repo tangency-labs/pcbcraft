@@ -985,8 +985,7 @@ fn named_tied_plane_generation_and_properties_break_tie() {
 
     // Moving the right outline edge by +2 mm moves the tied plane edge by +2 mm in one undo step.
     let outline_id = board.drawings()[0].id;
-    let expanded = [(0, 0), (23_000_000, 0), (23_000_000, 12_000_000), (0, 12_000_000)]
-        .map(|(x_nm, y_nm)| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    let expanded = [(0, 0), (23_000_000, 0), (23_000_000, 12_000_000), (0, 12_000_000)].map(|(x_nm, y_nm)| json!({"x_nm":x_nm,"y_nm":y_nm}));
     let rev = h.state().session.revision();
     rpc(&mut h, SET_DRAWING, json!({"board":f.board,"expected_revision":rev,"drawing":outline_id,"points":expanded,"closed":true})).unwrap();
     h.run();
@@ -1008,8 +1007,7 @@ fn named_tied_plane_generation_and_properties_break_tie() {
     assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().zones()[0].outline_tie, None);
 
     // Subsequent outline edit leaves the untied plane unchanged.
-    let wider = [(0, 0), (25_000_000, 0), (25_000_000, 12_000_000), (0, 12_000_000)]
-        .map(|(x_nm, y_nm)| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    let wider = [(0, 0), (25_000_000, 0), (25_000_000, 12_000_000), (0, 12_000_000)].map(|(x_nm, y_nm)| json!({"x_nm":x_nm,"y_nm":y_nm}));
     let rev = h.state().session.revision();
     rpc(&mut h, SET_DRAWING, json!({"board":f.board,"expected_revision":rev,"drawing":outline_id,"points":wider,"closed":true})).unwrap();
     h.run();

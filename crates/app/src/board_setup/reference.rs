@@ -630,12 +630,9 @@ impl Generation {
 fn show_review(ui: &mut Ui, review: &PlaneZoneReview, unit: units::Unit) {
     let plan = &review.plan;
     properties::section(ui, "Zone preview");
-    let bounds = plan
-        .points
-        .iter()
-        .fold([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |[min_x, min_y, max_x, max_y], p| {
-            [min_x.min(p.x_nm), min_y.min(p.y_nm), max_x.max(p.x_nm), max_y.max(p.y_nm)]
-        });
+    let bounds = plan.points.iter().fold([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |[min_x, min_y, max_x, max_y], p| {
+        [min_x.min(p.x_nm), min_y.min(p.y_nm), max_x.max(p.x_nm), max_y.max(p.y_nm)]
+    });
     let length = |nm| units::label(nm, unit);
     ui.label(format!("Envelope: X {} to {}, Y {} to {}", length(bounds[0]), length(bounds[2]), length(bounds[1]), length(bounds[3])))
         .on_hover_text(format!("Exact envelope: X {} to {} nm, Y {} to {} nm", bounds[0], bounds[2], bounds[1], bounds[3]));

@@ -865,9 +865,7 @@ impl Session {
                 let next_tie = requested_tie.unwrap_or(existing.outline_tie);
                 let tied_points = if let Some(tie) = next_tie {
                     if requested_tie.is_some() && (parsed_points.is_some() || parsed_holes.is_some()) {
-                        return Err(CommandError::InvalidParams(
-                            "Cannot supply custom points or holes while setting a Board Outline tie.".into(),
-                        ));
+                        return Err(CommandError::InvalidParams("Cannot supply custom points or holes while setting a Board Outline tie.".into()));
                     }
                     if parsed_points.as_ref().is_some_and(|pts| pts != &existing.points)
                         || parsed_holes.as_ref().is_some_and(|holes| holes != &existing.holes)
