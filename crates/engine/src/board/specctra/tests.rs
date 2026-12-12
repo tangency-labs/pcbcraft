@@ -155,7 +155,8 @@ fn coordinates_flip_y_and_round_to_tenths_of_a_micrometre() {
     let mut s = two_resistors();
     let footprint = view(&s).footprints().nth(1).unwrap().id;
     apply(&mut s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":footprint,"x_nm":12_345_650,"y_nm":5_000_000,"rotation":90,"side":"front"}));
-    let placed = view(&s).footprints().nth(1).unwrap();
+    let before = s.snapshot().unwrap();
+    let placed = before.boards().next().unwrap().footprints().nth(1).unwrap();
     let pad = placed.pads.iter().find(|pad| pad.number == "1").unwrap();
     let (dx, dy) = (pad.center.x_nm - placed.position.x_nm, pad.center.y_nm - placed.position.y_nm);
     assert_eq!(dx, 0, "a quarter turn puts the pads on the vertical axis");
