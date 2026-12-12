@@ -30,6 +30,22 @@ fn fixture() -> (Session, Value) {
     (session, content)
 }
 
+/// Select a closed outline and front mask on a fresh board with zero DRC violations.
+fn clean_fixture() -> (Session, Value) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+    outline(&mut session);
+    let board = view(&session);
+    let layers = board.layers();
+    let outline_id = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let mask_id = layers.iter().find(|layer| layer.purpose == LayerPurpose::Mask && layer.side == Some(Side::Front)).unwrap().id;
+    let content = json!({"board":board.target.board,"name":"Clean","units":"mm","file_stem":"clean",
+        "gerber_layers":[outline_id,mask_id],"drill":false,
+        "origin":{"kind":"board_zero"}});
+    (session, content)
+}
+
 /// Store the recipe through the shared command, not by mutating the captured project.
 fn set_recipe(session: &mut Session, content: &Value) {
     session.apply(SET_OUTPUT_RECIPE, &json!({"recipe":RECIPE,"expected_revision":session.revision(),"content":content})).unwrap();
@@ -41,11 +57,78 @@ fn completed_check(session: &Session, params: &Value) -> CompletedCheck {
     assert!(job.completed_source().is_none());
     for _ in 0..256 {
         if job.step(128) {
-            let _ = job.take_report().unwrap();
-            return job.completed_source().unwrap();
+            let before_take = job.completed_source().unwrap();
+            let report = job.take_report().unwrap();
+            let after_take = job.completed_source().unwrap();
+            assert_eq!(before_take.violation_count(), report.total);
+            assert_eq!(after_take.violation_count(), report.total);
+            return after_take;
         }
     }
     panic!("fixture DRC did not complete");
+}
+
+/// A clean DRC records `Clean`, stays isolated in an already captured run across later edits,
+/// and turns `Stale` on any post-capture edit while a fresh check restores `Clean`.
+#[test]
+fn captured_fabrication_run_records_clean_drc_and_turns_stale_after_edit() {
+    let (mut session, content) = clean_fixture();
+    set_recipe(&mut session, &content);
+    let revision = session.revision();
+    let completed = completed_check(&session, &json!({"board":content["board"]}));
+    assert_eq!(completed.violation_count(), 0);
+    assert!(completed.is_current(&session));
+
+    let fixed_clock = || UNIX_EPOCH + Duration::from_millis(951_827_696_999);
+    let capture = |s: &Session, drc: Option<&CompletedCheck>| s.capture_fabrication_run_with_clock(RECIPE, s.revision(), drc, fixed_clock).unwrap();
+    let captured = capture(&session, Some(&completed));
+    assert_eq!(captured.drc(), DrcFreshness::Clean { checked_revision: revision, uses_rule_overrides: false });
+    let reference = capture(&session, Some(&completed)).generate().unwrap();
+    assert_eq!(captured.snapshot_id(), reference.record.snapshot_id);
+    assert_eq!(captured.snapshot_sha256(), reference.record.snapshot_sha256);
+    assert_eq!(reference.record.drc, DrcFreshness::Clean { checked_revision: revision, uses_rule_overrides: false });
+    let serialized = serde_json::to_value(&reference.record).unwrap();
+    assert_eq!(serialized["drc"], json!({"status":"clean","checked_revision":revision,"uses_rule_overrides":false}));
+    assert_eq!(serialized["snapshot_id"], json!(reference.record.snapshot_id));
+    assert_eq!(serialized["snapshot_sha256"], json!(reference.record.snapshot_sha256));
+    assert_eq!(serialized["source_revision"], json!(reference.record.source_revision));
+    assert_eq!(serialized["selected_outputs"], json!(true));
+    assert_eq!(serialized["files"].as_array().unwrap().len(), 2);
+
+    // Edit the front mask layer inside the board outline after capture.
+    session
+        .apply(
+            ADD_DRAWING,
+            &json!({"layer":content["gerber_layers"][1],"closed":false,"stroke_nm":100_000,"points":[
+                {"x_nm":5_000_000,"y_nm":5_000_000},{"x_nm":15_000_000,"y_nm":5_000_000}],"expected_revision":revision}),
+        )
+        .unwrap();
+    assert!(!completed.is_current(&session));
+
+    // Pre-edit capture stays completely isolated from the post-capture edit.
+    let frozen = captured.generate().unwrap();
+    assert_eq!(frozen, reference);
+
+    // New capture with the pre-edit check records `Stale` with its original violation count.
+    let post_edit = capture(&session, Some(&completed)).generate().unwrap();
+    assert_ne!(post_edit.files, reference.files);
+    assert_ne!(post_edit.record.snapshot_id, reference.record.snapshot_id);
+    assert_ne!(post_edit.record.snapshot_sha256, reference.record.snapshot_sha256);
+    assert_eq!(post_edit.record.drc, DrcFreshness::Stale { checked_revision: revision, violation_count: 0, uses_rule_overrides: false });
+    assert_eq!(json!(post_edit.record.drc), json!({"status":"stale","checked_revision":revision,"violation_count":0,"uses_rule_overrides":false}));
+
+    // A fresh DRC on the edited board restores `Clean` at the new revision.
+    let edited_revision = session.revision();
+    let refreshed = completed_check(&session, &json!({"board":content["board"]}));
+    assert_eq!(refreshed.violation_count(), 0);
+    assert!(refreshed.is_current(&session));
+    let clean_again = capture(&session, Some(&refreshed)).generate().unwrap();
+    assert_eq!(clean_again.record.drc, DrcFreshness::Clean { checked_revision: edited_revision, uses_rule_overrides: false });
+
+    // Undoing the edit invalidates both prior checks and never revives the pre-edit check.
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let after_undo = capture(&session, Some(&completed)).generate().unwrap();
+    assert_eq!(after_undo.record.drc, DrcFreshness::Stale { checked_revision: revision, violation_count: 0, uses_rule_overrides: false });
 }
 
 /// Generation after a live edit uses the pre-edit geometry, recipe and check status. A new
@@ -59,6 +142,8 @@ fn captured_fabrication_run_uses_pre_edit_bytes_and_records_drc_revision() {
     session.open_snapshot(decode_documents(&saved).unwrap());
     let revision = session.revision();
     let completed = completed_check(&session, &json!({"board":content["board"]}));
+    let violations = completed.violation_count();
+    assert!(violations > 0, "routed_fixture has unrouted airwires so DRC fails");
     let fixed_clock = || UNIX_EPOCH + Duration::from_millis(951_827_696_999);
     let capture = |s: &Session| s.capture_fabrication_run_with_clock(RECIPE, revision, Some(&completed), fixed_clock).unwrap();
     let reference = capture(&session).generate().unwrap();
@@ -67,7 +152,13 @@ fn captured_fabrication_run_uses_pre_edit_bytes_and_records_drc_revision() {
     assert_eq!(captured.captured_at_utc(), "2000-02-29T12:34:56Z");
     assert_eq!(captured.project_guid(), view(&session).target.project);
     assert_eq!(captured.source_revision(), &reference.record.snapshot_sha256[..24]);
-    assert_eq!(reference.record.drc, DrcFreshness::Current { checked_revision: revision, uses_rule_overrides: false });
+    assert_eq!(captured.snapshot_id(), reference.record.snapshot_id);
+    assert_eq!(captured.snapshot_sha256(), reference.record.snapshot_sha256);
+    assert_eq!(reference.record.drc, DrcFreshness::Failed { checked_revision: revision, violation_count: violations, uses_rule_overrides: false });
+    assert_eq!(
+        json!(reference.record.drc),
+        json!({"status":"failed","checked_revision":revision,"violation_count":violations,"uses_rule_overrides":false})
+    );
     assert_eq!(reference.record.revision, revision);
     assert_eq!(reference.record.target, view(&session).target);
     assert_eq!(reference.record.origin.source, Source::Recipe { recipe: RECIPE });
@@ -106,7 +197,7 @@ fn captured_fabrication_run_uses_pre_edit_bytes_and_records_drc_revision() {
     assert_ne!(rerun.record.snapshot_sha256, reference.record.snapshot_sha256);
     assert_eq!(rerun.record.recipe_sha256, reference.record.recipe_sha256);
     assert_eq!(rerun.record.revision, edited_revision);
-    assert_eq!(rerun.record.drc, DrcFreshness::Stale { checked_revision: revision, uses_rule_overrides: false });
+    assert_eq!(rerun.record.drc, DrcFreshness::Stale { checked_revision: revision, violation_count: violations, uses_rule_overrides: false });
     let frozen = captured.generate().unwrap();
     assert_eq!(frozen.files, reference.files);
     assert_eq!(frozen.record().captured_at_utc, "2000-02-29T12:34:56Z");
@@ -168,14 +259,9 @@ fn captured_fabrication_run_identifies_content_across_openings() {
     let project_id = format!("%TF.ProjectId,{project_name},{},{}*%\n", first.project_guid(), first.source_revision());
     let captured_date = "%TF.CreationDate,1970-01-01T00:00:01Z*%\n";
     let reopened_date = "%TF.CreationDate,1970-01-01T00:05:01Z*%\n";
-    let ordinary_recipe = view(&authored)
-        .fabrication_selection(
-            Selection(Some(&authored.project().unwrap().output_recipes()[0].content)),
-            OriginSource::Recipe { recipe: RECIPE },
-            "",
-            None,
-        )
-        .unwrap();
+    let ordinary_fill = view(&authored).capture_zone_fill();
+    let ordinary_recipe =
+        view(&authored).fabrication_selection(Selection::recipe(&authored.project().unwrap().output_recipes()[0], "", &ordinary_fill)).unwrap();
     let capture_header = format!("{captured_date}{project_id}");
     assert_eq!(before.files().len(), layers.len() + 1);
     assert_eq!(before.files().len(), reopened_run.files().len());
@@ -231,14 +317,9 @@ fn captured_drill_only_recipe_accepts_a_native_uuid_without_gerber_support() {
     let drill = capture(&reopened);
     assert_eq!(drill.project_guid(), id);
     let generated = drill.generate().unwrap();
-    let expected = view(&reopened)
-        .fabrication_selection(
-            Selection(Some(&reopened.project().unwrap().output_recipes()[0].content)),
-            OriginSource::Recipe { recipe: RECIPE },
-            "",
-            None,
-        )
-        .unwrap();
+    let expected_fill = view(&reopened).capture_zone_fill();
+    let expected =
+        view(&reopened).fabrication_selection(Selection::recipe(&reopened.project().unwrap().output_recipes()[0], "", &expected_fill)).unwrap();
     assert_eq!(generated.files(), expected.files.as_slice());
     assert_eq!(generated.files().len(), 1);
     assert!(generated.files()[0].name.ends_with("-PTH.drl"));
@@ -266,6 +347,10 @@ fn captured_fabrication_run_rejects_unsupported_clock_dates() {
     assert_eq!(capture_time::format_utc(UNIX_EPOCH).as_deref(), Some("1970-01-01T00:00:00Z"));
     let century = UNIX_EPOCH + Duration::from_secs(4_107_542_400);
     assert_eq!(capture_time::format_utc(century).as_deref(), Some("2100-03-01T00:00:00Z"));
+    let max_supported = UNIX_EPOCH + Duration::from_secs(253_402_300_799);
+    assert_eq!(capture_time::format_utc(max_supported).as_deref(), Some("9999-12-31T23:59:59Z"));
+    let unsupported = UNIX_EPOCH + Duration::from_secs(253_402_300_800);
+    assert_eq!(capture_time::format_utc(unsupported), None);
 }
 
 /// Matching revision numbers from distinct openings do not make a check current; overrides
@@ -282,10 +367,22 @@ fn captured_fabrication_run_does_not_confuse_openings_or_override_rules() {
     let rev = s.revision();
     assert_eq!(rev, other.revision());
     let completed = completed_check(&s, &json!({"clearance_nm":300_000}));
+    let violations = completed.violation_count();
+    assert!(violations > 0);
     let generate = |s: &Session, completed: Option<&CompletedCheck>| s.capture_fabrication_run(RECIPE, rev, completed).unwrap().generate().unwrap();
-    assert_eq!(generate(&s, Some(&completed)).record.drc, DrcFreshness::Current { checked_revision: rev, uses_rule_overrides: true });
-    assert_eq!(generate(&other, Some(&completed)).record.drc, DrcFreshness::Stale { checked_revision: rev, uses_rule_overrides: true });
+    assert_eq!(
+        generate(&s, Some(&completed)).record.drc,
+        DrcFreshness::Failed { checked_revision: rev, violation_count: violations, uses_rule_overrides: true }
+    );
+    assert_eq!(
+        generate(&other, Some(&completed)).record.drc,
+        DrcFreshness::Stale { checked_revision: rev, violation_count: violations, uses_rule_overrides: true }
+    );
     assert_eq!(json!(generate(&s, None).record.drc), json!({"status":"not_recorded"}));
+    // A completed check belonging to another physical board is never attributed to this board.
+    let (other_board, other_content) = clean_fixture();
+    let foreign = completed_check(&other_board, &json!({"board":other_content["board"]}));
+    assert_eq!(generate(&s, Some(&foreign)).record.drc, DrcFreshness::NotRecorded);
 }
 
 /// Missing or ambiguous inputs produce no files, and unsupported settings stay authorable
@@ -320,7 +417,8 @@ fn captured_fabrication_run_refuses_missing_or_unsupported_inputs() {
         assert_eq!(revision, s.revision());
     }
 
-    // Selecting one of two same-side mask layers plots only that layer's artwork.
+    // Selecting one of two same-side mask layers plots only that layer's artwork
+    // and matches Output Setup on Gerber body and manifest metadata.
     let point = |x_nm: i64, y_nm: i64| json!({"x_nm":x_nm,"y_nm":y_nm});
     let mask_a = [point(1_000_000, 1_000_000), point(2_000_000, 1_000_000)];
     let mask_b = [point(3_000_000, 3_000_000), point(4_000_000, 3_000_000)];
@@ -329,11 +427,24 @@ fn captured_fabrication_run_refuses_missing_or_unsupported_inputs() {
     let mut one_mask = content.clone();
     one_mask["gerber_layers"] = json!([masks[0]]);
     set_recipe(&mut s, &one_mask);
-    let single = s.capture_fabrication_run(RECIPE, s.revision(), None).unwrap().generate().unwrap();
-    assert_eq!(single.files.len(), 1);
+    let captured_single = s.capture_fabrication_run(RECIPE, s.revision(), None).unwrap();
+    let single = captured_single.generate().unwrap();
+    assert_eq!(single.files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["proto-Mask_Top.gbr"]);
     assert!(single.files[0].contents.contains("X999900Y-1000200D02*"));
     assert!(!single.files[0].contents.contains("X2999900Y-3000200D02*"));
     assert!(single.outline.is_none());
+    let single_header = format!(
+        "%TF.CreationDate,{}*%\n%TF.ProjectId,{},{},{}*%\n",
+        captured_single.captured_at_utc(),
+        s.project().unwrap().name,
+        captured_single.project_guid(),
+        captured_single.source_revision()
+    );
+    let setup_report = s.execute(super::super::EXPORT_FABRICATION, &json!({"board":one_mask["board"],"configuration":one_mask})).unwrap();
+    assert!(single.files[0].contents.contains(single_header.as_str()));
+    assert_eq!(single.files[0].contents.replace(single_header.as_str(), ""), setup_report["fabrication"]["files"][0]["contents"].as_str().unwrap());
+    assert_eq!(single.record.manifest.generator_version, setup_report["fabrication"]["manifest"]["generator_version"].as_str().unwrap());
+    assert_eq!(single.record.manifest.selected_outputs, setup_report["fabrication"]["manifest"]["selected_outputs"].as_bool().unwrap());
 
     let mut drill = content;
     drill["gerber_layers"] = json!(masks);
@@ -341,6 +452,8 @@ fn captured_fabrication_run_refuses_missing_or_unsupported_inputs() {
     set_recipe(&mut s, &drill);
     let both = s.capture_fabrication_run(RECIPE, s.revision(), None).unwrap().generate().unwrap();
     assert_eq!(both.files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["proto-Mask_Top.gbr", "proto-PTH.drl"]);
+    assert!(both.files[0].contents.contains("X999900Y-1000200D02*"));
+    assert!(both.files[0].contents.contains("X2999900Y-3000200D02*"));
     drill["gerber_layers"] = json!([]);
     set_recipe(&mut s, &drill);
     let drill_only = s.capture_fabrication_run(RECIPE, s.revision(), None).unwrap().generate().unwrap();
@@ -376,10 +489,12 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
 
     let revision = s.revision();
     let completed = completed_check(&s, &json!({"board":content["board"]}));
+    let violations = completed.violation_count();
+    assert!(violations > 0);
     let fixed_clock = || UNIX_EPOCH + Duration::from_secs(951_827_696);
     let captured = s.capture_fabrication_run_with_clock(RECIPE, revision, Some(&completed), fixed_clock).unwrap();
     let reference = captured.generate().unwrap();
-    assert_eq!(reference.record.drc, DrcFreshness::Current { checked_revision: revision, uses_rule_overrides: false });
+    assert_eq!(reference.record.drc, DrcFreshness::Failed { checked_revision: revision, violation_count: violations, uses_rule_overrides: false });
     assert_eq!(reference.files.len(), 1);
     assert!(reference.files[0].contents.contains("G36*"));
     assert!(reference.files[0].contents.contains("%TF.CreationDate,2000-02-29T12:34:56Z*%"));
@@ -390,9 +505,11 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
         captured.source_revision()
     )));
 
-    // Unfilling suppresses the session's shared fill cache, yet the earlier capture still
-    // produces byte-identical copper pours and record while a fresh copper capture is refused.
+    // Unfilling suppresses the session's shared fill cache without changing authored revision,
+    // yet the earlier capture still produces byte-identical copper pours and record while a
+    // fresh copper capture is refused.
     assert_eq!(s.execute(UNFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "unfilled");
+    assert_eq!(s.revision(), revision);
     assert_eq!(captured.generate().unwrap(), reference);
     let unfilled = s.capture_fabrication_run_with_clock(RECIPE, revision, Some(&completed), fixed_clock).unwrap();
     assert!(unfilled.generate().unwrap_err().contains("Copper pours are removed"));
@@ -400,10 +517,11 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
     // Repouring restores live fills without leaking into the earlier unfilled capture, and
     // invalidates the pre-unfill DRC authority even at the same authored revision.
     assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    assert_eq!(s.revision(), revision);
     assert!(unfilled.generate().unwrap_err().contains("Copper pours are removed"));
     assert_eq!(captured.generate().unwrap(), reference);
     let repoured = s.capture_fabrication_run_with_clock(RECIPE, revision, Some(&completed), fixed_clock).unwrap().generate().unwrap();
-    assert_eq!(repoured.record.drc, DrcFreshness::Stale { checked_revision: revision, uses_rule_overrides: false });
+    assert_eq!(repoured.record.drc, DrcFreshness::Stale { checked_revision: revision, violation_count: violations, uses_rule_overrides: false });
 
     // A live board edit + repour replaces the shared fill cache's board pointer and slot, yet
     // the pre-edit capture still generates byte-identical pours, headers and record.
@@ -412,7 +530,7 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
     assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
     assert_eq!(captured.generate().unwrap(), reference);
     let post_edit = s.capture_fabrication_run_with_clock(RECIPE, s.revision(), Some(&completed), fixed_clock).unwrap().generate().unwrap();
-    assert_eq!(post_edit.record.drc, DrcFreshness::Stale { checked_revision: revision, uses_rule_overrides: false });
+    assert_eq!(post_edit.record.drc, DrcFreshness::Stale { checked_revision: revision, violation_count: violations, uses_rule_overrides: false });
     assert_ne!(post_edit.record.source_revision, reference.record.source_revision);
 
     // A fresh non-copper capture after unfill succeeds and records the pre-unfill check as stale.
@@ -421,5 +539,89 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
     content["gerber_layers"] = json!([outline_layer]);
     set_recipe(&mut s, &content);
     let outline_only = s.capture_fabrication_run_with_clock(RECIPE, s.revision(), Some(&completed), fixed_clock).unwrap().generate().unwrap();
-    assert_eq!(outline_only.record.drc, DrcFreshness::Stale { checked_revision: revision, uses_rule_overrides: false });
+    assert_eq!(outline_only.files.len(), 1);
+    assert_eq!(outline_only.record.drc, DrcFreshness::Stale { checked_revision: revision, violation_count: violations, uses_rule_overrides: false });
+}
+
+/// A captured recipe with `assembly_layers` appends Gerber X3 component layers in the recipe
+/// frame, stamps capture provenance onto each Gerber file, verifies the package once through
+/// Manufacturing's reader to match Output Setup, and refuses invalid assembly packages without
+/// changing session state.
+#[test]
+fn captured_fabrication_run_matches_output_setup_for_assembly_layers() {
+    let (mut s, mut content) = fixture();
+    content["assembly_layers"] = json!(true);
+    set_recipe(&mut s, &content);
+    let fixed_clock = || UNIX_EPOCH + Duration::from_secs(951_827_696);
+    let captured = s.capture_fabrication_run_with_clock(RECIPE, s.revision(), None, fixed_clock).unwrap();
+    let before = super::super::archive_builds();
+    let generated = captured.generate().unwrap();
+    assert_eq!(super::super::archive_builds() - before, 1, "assembly_layers run reviews the package once");
+    assert_eq!(generated.record.origin.source, Source::Recipe { recipe: RECIPE });
+    assert_eq!(generated.files.last().unwrap().name, "proto-Assembly_Top.gbr");
+    let capture_header = format!(
+        "%TF.CreationDate,{}*%\n%TF.ProjectId,{},{},{}*%\n",
+        captured.captured_at_utc(),
+        s.project().unwrap().name,
+        captured.project_guid(),
+        captured.source_revision()
+    );
+    let setup_report = s.execute(super::super::EXPORT_FABRICATION, &json!({"board":content["board"],"configuration":content})).unwrap();
+    let setup_files = setup_report["fabrication"]["files"].as_array().unwrap();
+    assert_eq!(generated.files.len(), setup_files.len());
+    for (recipe_file, setup_file) in generated.files.iter().zip(setup_files) {
+        assert_eq!(recipe_file.name, setup_file["name"].as_str().unwrap());
+        if recipe_file.name.ends_with(".gbr") {
+            assert!(recipe_file.contents.contains(capture_header.as_str()));
+            assert_eq!(recipe_file.contents.replace(capture_header.as_str(), ""), setup_file["contents"].as_str().unwrap());
+        } else {
+            assert_eq!(recipe_file.contents, setup_file["contents"].as_str().unwrap());
+        }
+    }
+    assert_eq!(generated.record.manifest.generator_version, setup_report["fabrication"]["manifest"]["generator_version"].as_str().unwrap());
+    assert_eq!(generated.record.manifest.selected_outputs, setup_report["fabrication"]["manifest"]["selected_outputs"].as_bool().unwrap());
+    let setup_manifest_names: Vec<_> =
+        setup_report["fabrication"]["manifest"]["files"].as_array().unwrap().iter().map(|file| file["name"].as_str().unwrap()).collect();
+    assert_eq!(generated.record.manifest.files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), setup_manifest_names);
+
+    // Disabling assembly layers later neither alters the earlier capture nor runs archive review.
+    content["assembly_layers"] = json!(false);
+    set_recipe(&mut s, &content);
+    let without_assembly = s.capture_fabrication_run_with_clock(RECIPE, s.revision(), None, fixed_clock).unwrap();
+    let before_plain = super::super::archive_builds();
+    let plain = without_assembly.generate().unwrap();
+    assert_eq!(super::super::archive_builds() - before_plain, 0);
+    assert!(plain.files.iter().all(|file| !file.name.contains("Assembly")));
+    assert_eq!(captured.generate().unwrap(), generated);
+
+    // A placed component without a resolved footprint definition is refused when assembly layers
+    // are selected, while the same captured recipe without assembly layers still generates.
+    let mut legacy = Session::default();
+    legacy.apply("project.new", &json!({"create_board":true})).unwrap();
+    legacy.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":legacy.revision()})).unwrap();
+    outline(&mut legacy);
+    legacy.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":legacy.revision()})).unwrap();
+    let symbol = legacy.project().unwrap().symbols.last().unwrap().id();
+    let reference = legacy.project().unwrap().components().next().unwrap().reference().to_owned();
+    legacy
+        .apply(
+            crate::PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"x_nm":5_000_000,"y_nm":5_000_000,"definition":crate::board::FOOTPRINT_DEFINITION,
+                "pin_1_pad":1,"expected_revision":legacy.revision()}),
+        )
+        .unwrap();
+    let board = view(&legacy);
+    let outline_id = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let mut legacy_recipe = json!({"board":board.target.board,"name":"Assembly","units":"mm","file_stem":"kit",
+        "gerber_layers":[outline_id],"drill":false,"assembly_layers":true});
+    set_recipe(&mut legacy, &legacy_recipe);
+    let (revision, snapshot) = (legacy.revision(), legacy.snapshot().unwrap());
+    let error = legacy.capture_fabrication_run(RECIPE, revision, None).unwrap().generate().unwrap_err();
+    assert!(error.contains(&reference) && error.contains("footprint definition"), "{error}");
+    assert_eq!(legacy.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &legacy.snapshot().unwrap()));
+    legacy_recipe["assembly_layers"] = json!(false);
+    set_recipe(&mut legacy, &legacy_recipe);
+    let bare = legacy.capture_fabrication_run(RECIPE, legacy.revision(), None).unwrap().generate().unwrap();
+    assert_eq!(bare.files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["kit-Outline.gbr"]);
 }
