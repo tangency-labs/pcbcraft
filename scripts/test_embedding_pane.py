@@ -21,6 +21,10 @@ class PaneTests(unittest.TestCase):
             package.mkdir(parents=True)
             (package / 'host.rs').write_text('    pub fn is_connected(&self) -> bool {')
             (package / 'channel.rs').write_text('        let reader = ours.try_clone()?;')
+            (package / 'app.rs').write_text('    let mut options = eframe::NativeOptions::default();')
+            examples = package.parent / 'examples'
+            examples.mkdir()
+            (examples / 'mock-cad.rs').write_text('    if let Err(e) = craft_embed::app::run(app, partner) {')
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / 'original'
             source.mkdir()
@@ -35,6 +39,8 @@ class PaneTests(unittest.TestCase):
             self.assertIn('child_pid', (output / 'crates/craft-embed/src/host.rs').read_text())
             record = json.loads((output / 'preparation.json').read_text())
             self.assertIn('pane-host/src/main.rs', record['adapted_files_sha256'])
+            self.assertIn('pane-host/src/bin/pcbcraft-embed-guest.rs', record['adapted_files_sha256'])
+            self.assertIn('PCBCRAFT_EMBED_GUEST', (output / 'crates/craft-embed/examples/mock-cad.rs').read_text())
             cache = output / 'target'
             cache.mkdir()
             (cache / 'generated.rs').write_text('build output, not retained source')

@@ -468,6 +468,8 @@ type FrameState = (u64, Preferences, std::mem::Discriminant<Dialog>, bool, Vec<(
 #[derive(Debug, Default)]
 pub struct PcbApp {
     #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+    embedded_example: bool,
+    #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
     hosted_panes: hosted_panes::Host,
     #[cfg(not(target_arch = "wasm32"))]
     automation: ui_automation::Automation,
@@ -774,6 +776,27 @@ impl PcbApp {
     /// Configure window controls in place, avoiding a whole-app move during desktop startup.
     pub fn set_integrated_titlebar(&mut self, enabled: bool) {
         self.integrated_titlebar = enabled;
+    }
+
+    /// Start the windowless experiment with an unsaved copy of the bundled Sensor node.
+    /// The experiment uses egui painting and session defaults, with no desktop settings or
+    /// recovery store. The host can discard the entire temporary session when it closes.
+    #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+    pub fn embedded_example(ctx: &egui::Context) -> Result<Self, String> {
+        pcbcraft_chrome::install(ctx);
+        let mut app = Self { embedded_example: true, home: true, ..Self::default() };
+        let example = example_projects::find("sensor-node").ok_or("The Sensor node example is missing")?;
+        app.files.open_example(example, app.session.revision(), ctx)?;
+        Ok(app)
+    }
+
+    /// Whether this editor can create companion native windows.
+    fn supports_native_windows(&self) -> bool {
+        #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+        if self.embedded_example {
+            return false;
+        }
+        !IN_BROWSER
     }
 
     /// Open `path` through the ordinary project-file worker when this window first draws,
@@ -1161,7 +1184,7 @@ impl PcbApp {
                 self.open_command_search(ui.ctx());
             }
         }
-        if !IN_BROWSER {
+        if self.supports_native_windows() {
             let quit_shortcut = self.keymap.display_or_empty(keymap::FILE_QUIT);
             if MenuItem::new("Quit").named("file:quit").icon(MenuIcon::Close).shortcut(&quit_shortcut).show(ui) {
                 self.request_project_close(ui.ctx());
@@ -1610,7 +1633,12 @@ impl PcbApp {
             tabs,
             &mut tab,
             workspace::RibbonLayout {
-                workspaces: workspace::Workspaces { entries: &entries, search: search.as_deref(), ..WORKSPACES },
+                workspaces: workspace::Workspaces {
+                    entries: &entries,
+                    native_windows: self.supports_native_windows(),
+                    search: search.as_deref(),
+                    ..WORKSPACES
+                },
                 quick: &quick,
                 pinned_fields: if board { if self.views.active.board.tracks.via_tool { 4 } else { 3 } } else { 0 },
                 controls_label: "Layer & sizes",
@@ -1789,7 +1817,7 @@ impl PcbApp {
                 menu_check: None,
             },
         ];
-        if !IN_BROWSER {
+        if self.supports_native_windows() {
             editors.push(RibbonTool {
                 icon: ToolIcon::EditorWindow,
                 label: if self.views.host != self.views.main { "Dock" } else { "Detach" },
@@ -3192,7 +3220,7 @@ impl PcbApp {
             if self.keymap.consume(ctx, keymap::FILE_NEW) {
                 self.new_project(ctx);
             }
-            if self.keymap.consume(ctx, keymap::FILE_QUIT) {
+            if self.supports_native_windows() && self.keymap.consume(ctx, keymap::FILE_QUIT) {
                 self.request_project_close(ctx);
             }
         }
@@ -3749,6 +3777,10 @@ impl PcbApp {
     /// Check once per app, then repaint every editor window when the shared result changes.
     #[cfg(not(target_arch = "wasm32"))]
     fn update_tick(&mut self, ctx: &egui::Context) {
+        #[cfg(feature = "experimental-host-pane")]
+        if self.embedded_example {
+            return;
+        }
         if self.updater.tick(ctx, self.preferences.check_updates_automatically) {
             self.repaint_editors(ctx);
         }
@@ -3825,9 +3857,13 @@ impl PcbApp {
             self.editor_host_frame(ui, self.integrated_titlebar);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.root_window_title(&ctx);
+        if self.supports_native_windows() {
+            self.root_window_title(&ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        self.detached_editor(&ctx);
+        if self.supports_native_windows() {
+            self.detached_editor(&ctx);
+        }
         self.finish_editor_drag(&ctx);
         self.finish_view_actions(&ctx);
         self.poll_copper_preparations(&ctx);
@@ -3863,6 +3899,11 @@ impl PcbApp {
         {
             let now =
                 if _native_framework { self.autosave.now() } else { std::time::Duration::from_secs_f64(ctx.input(|input| input.time).max(0.0)) };
+            #[cfg(feature = "experimental-host-pane")]
+            if !self.embedded_example {
+                self.autosave_tick(&ctx, now);
+            }
+            #[cfg(not(feature = "experimental-host-pane"))]
             self.autosave_tick(&ctx, now);
         }
         if self.frame_changed(&before) {

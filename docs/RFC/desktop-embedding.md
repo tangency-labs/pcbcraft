@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Status | Draft, open for comment; isolated upstream probe, opt-in pane adapter and cross-process MockCAE experiment available; no real app guest or normal application dependency adoption |
+| Status | Draft, open for comment. Prototype directions are MockCAE in PCBcraft and PCBcraft in MockCAD. |
 | Started | 2026-12-11 |
 | Owner | @travle1 |
 | Tracking | [#1264](https://github.com/tangency-labs/pcbcraft/issues/1264) |
@@ -105,13 +105,12 @@ remain implementation decisions. Transport/GPU resources stay in qualified
 commands stay in the engine. A runner must not receive unrestricted engine
 internals merely to initialize presentation.
 
-The guest runner needs an explicit set of capabilities: egui context, compatible
-renderer state, settings storage, input delivery, platform outputs, wake/timer
-scheduling and shutdown notification. `PcbApp::new` currently accepts an eframe
-creation context, while normal drawing takes an eframe frame. There is no
-demonstrated windowless construction path here. Evaluate the upstream runner
-against those requirements before choosing a small extraction; a dummy native
-window or an invented eframe context is not a qualified solution.
+The [windowless example](../testing/cross-process-pane.md#run-pcbcraft-as-the-guest)
+uses the pinned runner's egui context and PCBcraft's existing frame entry point.
+The example uses session defaults and a fresh bundled project. A writable
+integration needs compatible renderer state, settings storage, platform
+outputs, wake and timer scheduling, and a close negotiation that can protect
+unsaved changes.
 
 ## 4. Host behavior
 

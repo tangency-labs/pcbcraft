@@ -50,15 +50,15 @@ impl PcbApp {
         if !matches!(self.dialog, Dialog::None) || self.files.busy() || self.project_action_pending() {
             return Err("Finish the current project operation before switching workspaces.".into());
         }
+        if placement == Placement::Window && !self.supports_native_windows() {
+            return Err("Native windows are unavailable in this editor.".into());
+        }
         match key {
             "library" => self.place_library_workspace(ctx, placement)?,
             "manufacturing" => self.place_manufacturing(ctx, placement)?,
             #[cfg(not(target_arch = "wasm32"))]
             "render" => self.place_render(ctx, placement)?,
             "symbol_editor" | "footprint_editor" => {
-                if placement == Placement::Window && crate::IN_BROWSER {
-                    return Err("Native windows are unavailable in the browser.".into());
-                }
                 let kind = if key == "symbol_editor" { Kind::Symbol } else { Kind::Footprint };
                 let preferred = self.preferred_library_source();
                 self.library_editors.enter(kind)?;

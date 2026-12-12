@@ -1925,7 +1925,7 @@ impl PcbApp {
                     let held_elsewhere = !active
                         && self.views.active.board.movement.held_source().is_some_and(|source| self.views.active.accepts(source, &self.session));
                     let detached = self.views.host != self.views.main;
-                    let (clicked, action) = editor::pane_header(ui, &path, &scope, active, !crate::IN_BROWSER, detached, !held_elsewhere);
+                    let (clicked, action) = editor::pane_header(ui, &path, &scope, active, self.supports_native_windows(), detached, !held_elsewhere);
                     if clicked {
                         self.activate_editor(ui.ctx(), id);
                     }

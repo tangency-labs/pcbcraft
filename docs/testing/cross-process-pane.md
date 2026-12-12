@@ -51,6 +51,31 @@ surface rect through live inspection and send input in window-local coordinates.
 The example's explicit `PCBCRAFT_HOST_PANE_CONNECTION` option enables the usual
 private live connection file; never include its credentials in evidence.
 
+## Run PCBcraft as the guest
+
+Prepare a fresh workspace with the same command above. Then build the guest
+and launch MockCAD with the same target directory:
+
+```sh
+CARGO_TARGET_DIR=/path/to/shared-target python3 scripts/embedding-pane.py build-guest \
+  --output /path/to/guest-experiment
+CARGO_TARGET_DIR=/path/to/shared-target python3 scripts/embedding-pane.py run-guest \
+  --output /path/to/guest-experiment
+```
+
+MockCAD opens the real PCBcraft editor beside its mock mechanical view.
+PCBcraft starts with a fresh in-memory Sensor node project. Its workspace
+picker, ribbon and editor use that session, including Undo. Close the guest
+from MockCAD to discard the session. Reopening starts a fresh example.
+
+Use the bundled example for this experiment. Guest close has no save
+negotiation, companion windows are disabled, and the guest runs without
+desktop settings, recovery or a native 3D renderer. The upstream test host
+also retains the draft GPU texture hand-back behavior. File dialogs,
+clipboard, hidden-pane work and platform output still need qualification.
+The host for this run is MockCAD. Integration into SolidCraft's application
+shell and transfer of any board or mechanical geometry are separate work.
+
 ## Lifetime and failure boundaries
 
 The provider owns the upstream host, process and synchronous methods. It uses
@@ -62,8 +87,9 @@ not wait for the GPU; wgpu retains submitted resources through ordinary renderer
 lifetime handling. The launcher owns the process group and removes remaining
 descendants after normal exit, failure, timeout or interruption.
 
-The original isolated probe is preserved. The experiment adds only a diagnostic
-child PID accessor and the write timeout to its extracted upstream runtime.
+The original isolated probe is preserved. The prepared workspace adds a
+diagnostic child PID accessor, the write timeout and a configurable PCBcraft
+partner for MockCAD.
 Foreground controls, Home and native host ownership remain PCBcraft input policy;
 providers do not gain electronics commands, project authority or plugin grants.
 
