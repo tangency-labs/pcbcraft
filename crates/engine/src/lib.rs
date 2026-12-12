@@ -3660,7 +3660,7 @@ const CATALOG: &[Command] = &[
     },
     Command {
         id: board::impedance::CALCULATE_IMPEDANCE,
-        title: "Calculate Trace Impedance",
+        title: "Calculate Track Impedance",
         summary: "Evaluate stackup impedance inputs without editing. Returns explicit status, provenance and unverified disclaimer.",
         params: &[
             BOARD,
