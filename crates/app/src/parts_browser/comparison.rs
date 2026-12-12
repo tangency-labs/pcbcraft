@@ -1,10 +1,13 @@
-//! Two picked catalog candidates side by side through the engine comparison behind
-//! `library.compare_parts`; nothing here compares values itself, and nothing edits the project.
+//! Two picked candidates side by side through the engine comparison behind
+//! `library.compare_parts`, shared by the Parts Catalog and the Parts Library; nothing here
+//! compares values itself, and nothing edits the project.
 use super::*;
+use pcbcraft_chrome::library_workspace::RowMenuItem;
 use pcbcraft_engine::{
     library::{
+        filter::Filter,
         parts::{Requirement, Value as Fact},
-        sources::{Catalog, Key as Item, Kind, compare_parts},
+        sources::{Catalog, Item as Record, Key as Item, Kind, compare_parts},
     },
     part_instances::Selection,
 };
@@ -24,6 +27,97 @@ fn candidate(part: &Selection) -> (Item, String) {
             let address = part.resolved.definition.reference();
             let item = Item { library: address.library, kind: Kind::Part, id: address.id, revision: address.revision };
             (item, part.resolved.definition.name.clone())
+        }
+    }
+}
+
+/// A loaded library record as a candidate: an orderable record by its manufacturer and MPN,
+/// any other record by its name.
+pub(crate) fn record_candidate(record: &Record) -> (Item, String) {
+    let name = record.manufacturer_part().map_or_else(|| record.name.clone(), |part| format!("{} · {}", part.manufacturer, part.mpn));
+    (record.key.clone(), name)
+}
+
+/// A catalog row's generic part as a candidate, or `None` for a symbol-only row.
+fn entry_candidate(entry: &Entry) -> Option<(Item, String)> {
+    let definition = &entry.1.as_ref()?.definition;
+    let address = definition.reference();
+    Some((Item { library: address.library, kind: Kind::Part, id: address.id, revision: address.revision }, definition.name.clone()))
+}
+
+/// Up to two picked candidates with their shown names, and whether the Comparison tab is the
+/// one shown; the pair stays while the results are shown, until Close comparison.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Comparison {
+    pub(crate) picks: Vec<(Item, String)>,
+    pub(crate) shown: bool,
+}
+
+impl Comparison {
+    /// Whether `item` can still be picked: fewer than two are picked and it is not one of them.
+    fn can_add(&self, item: &Item) -> bool {
+        self.picks.len() < 2 && !self.picks.iter().any(|(picked, _)| picked == item)
+    }
+
+    /// Pick `candidate` when it can be picked; the second pick shows the Comparison tab.
+    pub(crate) fn add(&mut self, candidate: (Item, String)) {
+        if self.can_add(&candidate.0) {
+            self.picks.push(candidate);
+            self.shown = self.picks.len() == 2;
+        }
+    }
+
+    /// The part row context menu: Add to comparison, enabled while `item` can be picked.
+    pub(crate) fn menu(&self, item: &Item) -> [RowMenuItem<'static>; 1] {
+        [RowMenuItem { key: "compare", label: "Add to comparison", shortcut: "", separated: false, enabled: self.can_add(item) }]
+    }
+
+    /// With two picks, the Results and Comparison tabs (live MCP targets `{scope}:results` and
+    /// `{scope}:comparison`). Returns whether the comparison is the tab shown.
+    pub(crate) fn tabs(&mut self, ui: &mut Ui, scope: &str) -> bool {
+        if self.picks.len() == 2 {
+            properties::named_tabs(ui, &mut self.shown, &[(false, "results", "Results"), (true, "comparison", "Comparison")], scope);
+        }
+        self.picks.len() == 2 && self.shown
+    }
+
+    /// Show the two picks side by side, judged against the typed requirements and
+    /// required-present fields `requirements` gives for the shared category (null when the
+    /// categories differ), or the engine's reason when they cannot be compared (a part without a
+    /// category, a source no longer loaded). Close comparison (live MCP target `{scope}:close`)
+    /// clears the pair; `scope` also names the table.
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut Ui,
+        catalog: &Catalog,
+        scope: &str,
+        requirements: impl Fn(&Value) -> (BTreeMap<String, Requirement>, BTreeSet<String>),
+    ) {
+        let close = pcbcraft_chrome::controls::button(ui, "Close comparison");
+        pcbcraft_chrome::automation::publish(ui, &close, format!("{scope}:close"));
+        spend_enter(ui, &close);
+        let items: Vec<Item> = self.picks.iter().map(|(item, _)| item.clone()).collect();
+        let reply = compare_parts(catalog, &items, &BTreeMap::new(), &BTreeSet::new()).and_then(|plain| {
+            let (requirements, present) = requirements(&plain["category"]);
+            if present.is_empty() { Ok(plain) } else { compare_parts(catalog, &items, &requirements, &present) }
+        });
+        match reply {
+            Err(error) => {
+                ui.label(pcbcraft_chrome::shell::error(error));
+            }
+            Ok(reply) => {
+                let rows = rows(&reply);
+                let [first, second] = [0, 1].map(|index| self.picks.get(index).map_or("", |(_, name)| name.as_str()));
+                let headers = [("Specification", 2.), (first, 2.), (second, 2.), ("Requirement", 1.5), ("Match", 1.)];
+                chrome::part_table(ui, scope, &headers, &rows, None, |ui, table, row| {
+                    let cells: Vec<&str> = row.iter().map(String::as_str).collect();
+                    let accessible = cells.iter().copied().filter(|cell| !cell.is_empty()).collect::<Vec<_>>().join(" · ");
+                    chrome::table_row(ui, table, &cells, &accessible, false);
+                });
+            }
+        }
+        if close.clicked() {
+            *self = Self::default();
         }
     }
 }
@@ -59,7 +153,8 @@ fn finding_word(finding: &Value) -> String {
 
 /// Table rows of a comparison reply: one per category field (name, both values, requirement,
 /// match), then the packages and, when requirements apply, each candidate's suitability. A
-/// presence-only requirement reads "Present", as in the placement filter.
+/// presence-only requirement reads "Present", as in the placement filter. A field only one
+/// candidate's category defines shows "—" on the other side and no match.
 fn rows(reply: &Value) -> Vec<[String; 5]> {
     let mut rows: Vec<[String; 5]> = reply["fields"]
         .as_array()
@@ -72,18 +167,15 @@ fn rows(reply: &Value) -> Vec<[String; 5]> {
                 Err(_) if !row["results"].is_null() => "Present".to_owned(),
                 Err(_) => String::new(),
             };
+            let defined = [0, 1].map(|index| row["defined"][index] != false);
             let same = match row["same"].as_bool() {
                 Some(true) => "Same",
                 Some(false) => "Different",
-                None => "Unknown",
+                None if defined == [true, true] => "Unknown",
+                None => "",
             };
-            [
-                row["name"].as_str().unwrap_or_default().to_owned(),
-                value_text(&row["values"][0], &row["results"][0]),
-                value_text(&row["values"][1], &row["results"][1]),
-                requirement,
-                same.to_owned(),
-            ]
+            let value = |index: usize| if defined[index] { value_text(&row["values"][index], &row["results"][index]) } else { "—".to_owned() };
+            [row["name"].as_str().unwrap_or_default().to_owned(), value(0), value(1), requirement, same.to_owned()]
         })
         .collect();
     let candidates = &reply["candidates"];
@@ -100,71 +192,57 @@ fn rows(reply: &Value) -> Vec<[String; 5]> {
     rows
 }
 
+/// The placement filter's typed requirements and required-present fields when it is on and
+/// scoped to the compared `category`; every filter parameter requires its value to be present.
+/// Another category, or none shared, contributes none.
+fn filter_requirements(filter: &Filter, category: &Value) -> (BTreeMap<String, Requirement>, BTreeSet<String>) {
+    match &filter.category {
+        Some(scope) if filter.enabled && serde_json::json!(scope.reference()) == *category => {
+            let parameters = &filter.parameters;
+            (
+                parameters.iter().filter_map(|parameter| Some((parameter.field.clone(), parameter.requirement.clone()?))).collect(),
+                parameters.iter().map(|parameter| parameter.field.clone()).collect(),
+            )
+        }
+        _ => Default::default(),
+    }
+}
+
 impl PartsBrowser {
     /// "Add to comparison" pins the selected part, or its chosen orderable option, as a
-    /// candidate; the second pick shows the comparison in place of the parts list.
+    /// candidate; the second pick opens the Comparison tab beside the parts list.
     pub(super) fn compare_control(&mut self, ui: &mut Ui) {
         let Some(part) = &self.part else {
             return;
         };
         let candidate = candidate(part);
-        let enabled = self.compare.len() < 2 && !self.compare.iter().any(|(item, _)| *item == candidate.0);
+        let enabled = self.compare.can_add(&candidate.0);
         let response = pcbcraft_chrome::controls::enabled_button(ui, enabled, "Add to comparison");
         pcbcraft_chrome::automation::publish(ui, &response, "catalog:compare:add");
         spend_enter(ui, &response);
-        if response.clicked() && enabled {
-            self.compare.push(candidate);
+        if response.clicked() {
+            self.compare.add(candidate);
         }
-        if let [(_, first)] = self.compare.as_slice() {
+        if let [(_, first)] = self.compare.picks.as_slice() {
             ui.label(pcbcraft_chrome::shell::dim(format!("Compare with {first}")));
         }
     }
 
-    /// The active placement filter's typed requirements and required-present fields when it is
-    /// scoped to the compared `category`; every filter parameter requires its value to be
-    /// present. Another or no category contributes none.
-    fn requirements(&self, category: &Value) -> (BTreeMap<String, Requirement>, BTreeSet<String>) {
-        match &self.filter.category {
-            Some(scope) if self.filter.enabled && serde_json::json!(scope.reference()) == *category => {
-                let parameters = &self.filter.parameters;
-                (
-                    parameters.iter().filter_map(|parameter| Some((parameter.field.clone(), parameter.requirement.clone()?))).collect(),
-                    parameters.iter().map(|parameter| parameter.field.clone()).collect(),
-                )
-            }
-            _ => Default::default(),
+    /// The context menu of a catalog row with a generic part offers Add to comparison for that
+    /// part (live MCP target `catalog:{row handle}:menu:compare`); symbol-only rows have none.
+    pub(super) fn row_menu(&mut self, ui: &Ui, entry: &Entry, response: &egui::Response) {
+        let Some(candidate) = entry_candidate(entry) else {
+            return;
+        };
+        let menu = self.compare.menu(&candidate.0);
+        if pcbcraft_chrome::library_workspace::row_context_menu(ui, response, "catalog", &entry.key().automation_handle(), &menu).is_some() {
+            self.compare.add(candidate);
         }
     }
 
-    /// Show the two pinned candidates side by side, judged against the placement filter's
-    /// requirements, or the engine's reason when they cannot be compared (another category, a
-    /// source no longer loaded). Close comparison returns to the parts list.
+    /// The Comparison tab of the catalog, judged against the placement filter.
     pub(super) fn comparison(&mut self, ui: &mut Ui, catalog: &Catalog) {
-        let close = pcbcraft_chrome::controls::button(ui, "Close comparison");
-        pcbcraft_chrome::automation::publish(ui, &close, "catalog:compare:close");
-        spend_enter(ui, &close);
-        let items: Vec<Item> = self.compare.iter().map(|(item, _)| item.clone()).collect();
-        let reply = compare_parts(catalog, &items, &BTreeMap::new(), &BTreeSet::new()).and_then(|plain| {
-            let (requirements, present) = self.requirements(&plain["category"]);
-            if present.is_empty() { Ok(plain) } else { compare_parts(catalog, &items, &requirements, &present) }
-        });
-        match reply {
-            Err(error) => {
-                ui.label(pcbcraft_chrome::shell::error(error));
-            }
-            Ok(reply) => {
-                let rows = rows(&reply);
-                let [first, second] = [0, 1].map(|index| self.compare.get(index).map_or("", |(_, name)| name.as_str()));
-                let headers = [("Specification", 2.), (first, 2.), (second, 2.), ("Requirement", 1.5), ("Match", 1.)];
-                chrome::part_table(ui, "catalog_compare", &headers, &rows, None, |ui, table, row| {
-                    let cells: Vec<&str> = row.iter().map(String::as_str).collect();
-                    let accessible = cells.iter().copied().filter(|cell| !cell.is_empty()).collect::<Vec<_>>().join(" · ");
-                    chrome::table_row(ui, table, &cells, &accessible, false);
-                });
-            }
-        }
-        if close.clicked() {
-            self.compare.clear();
-        }
+        let filter = &self.filter;
+        self.compare.show(ui, catalog, "catalog:compare", |category| filter_requirements(filter, category));
     }
 }

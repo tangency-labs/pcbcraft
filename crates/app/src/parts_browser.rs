@@ -84,7 +84,7 @@ impl Key {
     }
 }
 
-mod comparison;
+pub(crate) mod comparison;
 mod native_parts;
 mod results;
 use native_parts::Entry;
@@ -158,9 +158,9 @@ pub(crate) struct PartsBrowser {
     symbol_camera: crate::library_preview::Camera,
     footprint_camera: crate::library_preview::Camera,
     preview_footprint: Option<pcbcraft_engine::library::parts::Reference>,
-    /// Up to two candidates picked with Add to comparison, with their shown names; two show the
-    /// comparison in place of the parts list until Close comparison.
-    compare: Vec<(library::sources::Key, String)>,
+    /// Up to two candidates picked with Add to comparison, from the details or a row's context
+    /// menu; two open the Comparison tab beside the parts list until Close comparison.
+    compare: comparison::Comparison,
 }
 impl Default for PartsBrowser {
     /// Catalogs open explicitly and start with readable list rows and a separate large preview.
@@ -193,7 +193,7 @@ impl Default for PartsBrowser {
             symbol_camera: Default::default(),
             footprint_camera: Default::default(),
             preview_footprint: None,
-            compare: Vec::new(),
+            compare: Default::default(),
         }
     }
 }
@@ -490,16 +490,16 @@ impl PartsBrowser {
                         pcbcraft_chrome::library_sources::heading(ui, "Libraries", collections(sources).len());
                         pcbcraft_chrome::library_sources::list(ui, "catalog_libraries", |ui| self.library_rows(ui, &catalog_results, sources));
                     }
-                    chrome::Region::Results if self.compare.len() == 2 => {
-                        pcbcraft_chrome::library_sources::heading(ui, "Comparison", 2);
-                        self.comparison(ui, libraries);
-                    }
                     chrome::Region::Results => {
-                        pcbcraft_chrome::library_sources::heading(ui, "Parts", entries.len());
-                        if narrow {
-                            self.category_selector(ui, &catalog_results, &categories);
+                        if self.compare.tabs(ui, "catalog:compare:tab") {
+                            self.comparison(ui, libraries);
+                        } else {
+                            pcbcraft_chrome::library_sources::heading(ui, "Parts", entries.len());
+                            if narrow {
+                                self.category_selector(ui, &catalog_results, &categories);
+                            }
+                            choices = self.results(ui, entries, &catalog_results.duplicates, owner, false);
                         }
-                        choices = self.results(ui, entries, &catalog_results.duplicates, owner, false);
                     }
                     chrome::Region::Preview => self.preview(ui, entries, sources, libraries),
                 });
@@ -686,6 +686,7 @@ impl PartsBrowser {
     /// Publish the exact typed identity from either presentation before applying ordinary input.
     fn row_action(&mut self, ui: &Ui, entry: &Entry, response: egui::Response, owner: ViewInput, choices: &mut Choices) {
         pcbcraft_chrome::automation::publish(ui, &response, entry.key().automation_handle());
+        self.row_menu(ui, entry, &response);
         let name = if self.selected == Some(entry.key()) { &self.value } else { entry.default_value() };
         if let Some(placement) = self.capture_placement(entry, name) {
             response.dnd_set_drag_payload(crate::schematic_canvas::PartDrag { placement, source: owner });
@@ -915,7 +916,7 @@ fn matches_sources(query: &str, catalog: &library::sources::Catalog) -> Vec<Arc<
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Offer unplaced units of pinned project parts on whichever sheet owns this chooser.
 fn existing_units(ui: &mut Ui, project: Option<&pcbcraft_engine::Project>) -> Option<Pick> {

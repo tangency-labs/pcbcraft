@@ -16,6 +16,7 @@ const LIBRARY: &str = "compare-test";
 const LICENSE: &str = "MIT OR Apache-2.0";
 const CAPACITANCE: &str = "fixture:capacitance";
 const VOLTAGE: &str = "fixture:voltage-rating";
+const ESR: &str = "fixture:esr";
 const COMPARE: &str = "library.compare_parts";
 
 /// A synthetic capacitor category with one capacitance and one voltage-rating field.
@@ -35,6 +36,42 @@ fn category() -> Category {
     }
 }
 
+/// A second synthetic category sharing the capacitor's capacitance and voltage-rating fields,
+/// plus its own ESR field.
+fn electrolytic() -> Category {
+    let quantity = |name: &str, quantity, unit: &str| Field { name: name.into(), value_type: FieldType::Quantity { quantity, unit: unit.into() } };
+    Category {
+        id: "electrolytic".into(),
+        name: "Synthetic electrolytic".into(),
+        fields: BTreeMap::from([
+            (CAPACITANCE.into(), quantity("Capacitance", Quantity::Capacitance, "F")),
+            (ESR.into(), quantity("ESR", Quantity::Resistance, "Ohm")),
+            (VOLTAGE.into(), quantity("Voltage rating", Quantity::Voltage, "V")),
+        ]),
+        ..category()
+    }
+}
+
+/// A generic part draft `id` of `category` with one two-pad package.
+fn generic(id: &str, category: &Category, primary: &str) -> Draft {
+    let mut generic = Draft::new_part(Reference { library: "basic-components".into(), id: "capacitor".into(), revision: 3 }).unwrap();
+    let Draft::Part(part) = &mut generic else { panic!("expected generic draft") };
+    part.id = id.into();
+    part.name = category.name.clone();
+    part.category = Some(CategoryBinding { definition: category.reference(), primary_value: Some(primary.into()) });
+    part.packages.insert(
+        "test".into(),
+        Package {
+            model: None,
+            name: "Synthetic test package".into(),
+            footprint: Reference { library: "basic-components".into(), id: "capacitor-0603".into(), revision: 4 },
+            mapping: BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
+            unconnected_pads: Vec::new(),
+        },
+    );
+    generic
+}
+
 /// Load production-encoded documents through the ordinary source command.
 fn load(session: &mut Session, documents: &Documents) {
     let listed = session.execute(sources::LOAD, &json!({"source":LIBRARY,"documents":documents})).unwrap();
@@ -50,31 +87,20 @@ fn publish(session: &mut Session, documents: &mut Documents, draft: &Draft) {
 }
 
 /// A session with one generic capacitor and three orderables typed from user input text:
-/// `cap-50v` (0.1 µF, 50 V), `cap-16v` (100 nF, 16000 mV) and `cap-unrated` (100 nF, no rating).
+/// `cap-50v` (0.1 µF, 50 V), `cap-16v` (100 nF, 16000 mV) and `cap-unrated` (100 nF, no rating),
+/// and one electrolytic orderable of another category, `elec-50v` (100 µF, 0.5 Ω, 50 V).
 fn session() -> Session {
     let mut session = Session::default();
     let category = category();
+    let electrolytic = electrolytic();
     let mut documents = Documents::from([
         ("library.json".into(), new_library(LIBRARY, "Synthetic comparison test", LICENSE).unwrap()),
         ("categories/capacitor.json".into(), category.encode().unwrap()),
+        ("categories/electrolytic.json".into(), electrolytic.encode().unwrap()),
     ]);
     load(&mut session, &documents);
-    let mut generic = Draft::new_part(Reference { library: "basic-components".into(), id: "capacitor".into(), revision: 3 }).unwrap();
-    let Draft::Part(part) = &mut generic else { panic!("expected generic draft") };
-    part.id = "capacitor".into();
-    part.name = "Synthetic capacitor".into();
-    part.category = Some(CategoryBinding { definition: category.reference(), primary_value: Some(CAPACITANCE.into()) });
-    part.packages.insert(
-        "test".into(),
-        Package {
-            model: None,
-            name: "Synthetic test package".into(),
-            footprint: Reference { library: "basic-components".into(), id: "capacitor-0603".into(), revision: 4 },
-            mapping: BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
-            unconnected_pads: Vec::new(),
-        },
-    );
-    publish(&mut session, &mut documents, &generic);
+    publish(&mut session, &mut documents, &generic("capacitor", &category, CAPACITANCE));
+    publish(&mut session, &mut documents, &generic("electrolytic", &electrolytic, VOLTAGE));
     let part = Reference { library: LIBRARY.into(), id: "capacitor".into(), revision: 1 };
     for (id, capacitance, voltage) in [("cap-50v", "0.1 µF", Some("50 V")), ("cap-16v", "100 nF", Some("16000 mV")), ("cap-unrated", "100 nF", None)]
     {
@@ -89,6 +115,15 @@ fn session() -> Session {
         }
         publish(&mut session, &mut documents, &orderable);
     }
+    let mut orderable = Draft::new_orderable(session.libraries(), Reference { id: "electrolytic".into(), ..part }).unwrap();
+    let Draft::Orderable(record) = &mut orderable else { panic!("expected manufacturer draft") };
+    record.id = "elec-50v".into();
+    record.manufacturer = "Synthetic test manufacturer".into();
+    record.mpn = "ELEC-50V".into();
+    for (field, text) in [(CAPACITANCE, "100 µF"), (ESR, "0.5 Ohm"), (VOLTAGE, "50 V")] {
+        record.specifications.insert(field.into(), electrolytic.fields[field].parse_input(text).unwrap());
+    }
+    publish(&mut session, &mut documents, &orderable);
     session
 }
 
@@ -115,9 +150,9 @@ fn equivalent_values_agree_and_an_insufficient_rating_fails() {
     assert_eq!(
         reply["fields"],
         json!([
-            {"field":CAPACITANCE,"name":"Capacitance","values":[farads,farads],"same":true,
+            {"field":CAPACITANCE,"name":"Capacitance","defined":[true,true],"values":[farads,farads],"same":true,
              "requirement":{"operator":"exact","value":farads},"results":["pass","pass"]},
-            {"field":VOLTAGE,"name":"Voltage rating",
+            {"field":VOLTAGE,"name":"Voltage rating","defined":[true,true],
              "values":[{"type":"quantity","value":"50","unit":"V"},{"type":"quantity","value":"16","unit":"V"}],"same":false,
              "requirement":{"operator":"at_least","value":{"type":"quantity","value":"25","unit":"V"}},"results":["pass","fail"]},
         ])
@@ -131,7 +166,8 @@ fn equivalent_values_agree_and_an_insufficient_rating_fails() {
         json!([{"id":"test","name":"Synthetic test package","footprint":{"library":"basic-components","id":"capacitor-0603","revision":4}}])
     );
     assert_eq!(reply["candidates"].as_array().unwrap().iter().map(|c| c["suitability"].clone()).collect::<Vec<_>>(), [json!("pass"), json!("fail")]);
-    assert_eq!(reply["category"], json!({"library":LIBRARY,"id":"capacitor","revision":1}));
+    let capacitor = json!({"library":LIBRARY,"id":"capacitor","revision":1});
+    assert_eq!((&reply["category"], &reply["categories"]), (&capacitor, &json!([capacitor, capacitor])));
 }
 
 /// A missing rating stays unknown: it never satisfies a requirement and never equals a value.
@@ -154,7 +190,38 @@ fn a_missing_rating_stays_unknown() {
     assert_eq!((&reply["fields"][0]["requirement"], &reply["fields"][0]["results"]), (&Value::Null, &Value::Null));
 }
 
-/// Different categories, foreign fields and wrong units are refused instead of guessed.
+/// Parts of different categories compare: a field both categories define is shown side by side
+/// and marked, and a field only one category defines is shown on that candidate's side only.
+#[test]
+fn different_categories_show_shared_fields_side_by_side() {
+    let mut session = session();
+    let at_least = json!({VOLTAGE:{"operator":"at_least","value":category().fields[VOLTAGE].parse_input("25 V").unwrap()}});
+    let reply = session.execute(COMPARE, &json!({"candidates":[orderable("cap-16v"),orderable("elec-50v")],"requirements":at_least})).unwrap();
+    let farads = json!({"type":"quantity","value":"0.0000001","unit":"F"});
+    let volts = |value: &str| json!({"type":"quantity","value":value,"unit":"V"});
+    assert_eq!(reply["category"], Value::Null, "no single category is shared");
+    assert_eq!(reply["categories"], json!([{"library":LIBRARY,"id":"capacitor","revision":1},{"library":LIBRARY,"id":"electrolytic","revision":1}]));
+    let rows: Vec<_> = reply["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["field"].clone(), row["defined"].clone(), row["values"].clone(), row["same"].clone()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (json!(CAPACITANCE), json!([true, true]), json!([farads, {"type":"quantity","value":"0.0001","unit":"F"}]), json!(false)),
+            (json!(VOLTAGE), json!([true, true]), json!([volts("16"), volts("50")]), json!(false)),
+            (json!(ESR), json!([false, true]), json!([null, {"type":"quantity","value":"0.5","unit":"Ohm"}]), Value::Null),
+        ]
+    );
+    assert_eq!(reply["fields"][1]["results"], json!(["fail", "pass"]));
+    let reply = session.execute(COMPARE, &json!({"candidates":[orderable("cap-50v"),orderable("elec-50v")]})).unwrap();
+    assert_eq!(reply["fields"][1]["same"], true);
+}
+
+/// Foreign fields and wrong units are refused instead of guessed; parts from another library
+/// and category compare with each candidate's own fields.
 #[test]
 fn incomparable_candidates_and_requirements_are_refused() {
     let mut session = session();
@@ -171,8 +238,11 @@ fn incomparable_candidates_and_requirements_are_refused() {
     .collect();
     session.execute(sources::LOAD, &json!({"source":"demo","documents":documents})).unwrap();
     let resistor = json!({"kind":"manufacturer_part","library":"parts-demo","id":"test-resistor-100m","revision":1});
-    let error = session.execute(COMPARE, &json!({"candidates":[orderable("cap-50v"),resistor]})).unwrap_err();
-    assert!(error.to_string().contains("share one category"), "{error}");
+    let reply = session.execute(COMPARE, &json!({"candidates":[orderable("cap-50v"),resistor]})).unwrap();
+    let defined: Vec<_> = reply["fields"].as_array().unwrap().iter().map(|row| (row["field"].as_str().unwrap(), row["defined"].clone())).collect();
+    assert_eq!(defined[..2], [(CAPACITANCE, json!([true, false])), (VOLTAGE, json!([true, false]))]);
+    assert_eq!(defined[2], ("parts-demo:technology", json!([false, true])));
+    assert_eq!(reply["fields"][2]["values"], json!([null, {"type":"choice","value":"thick-film"}]));
     let pair = json!([orderable("cap-50v"), orderable("cap-16v")]);
     let foreign = json!({"pcbcraft:resistance":{"operator":"exact","value":{"type":"quantity","value":"1","unit":"Ohm"}}});
     let error = session.execute(COMPARE, &json!({"candidates":pair,"requirements":foreign})).unwrap_err();

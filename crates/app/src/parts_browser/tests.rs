@@ -2022,7 +2022,7 @@ fn filters_menu_and_live_mcp_narrow_by_package_and_manufacturer_names() {
 /// Load a synthetic capacitor library made through the shared publication command: one generic
 /// part and three orderables typed from user text, `CAP-50V` (0.1 µF, 50 V), `CAP-16V` (100 nF,
 /// 16000 mV) and `CAP-UNRATED` (100 nF, no rating). Returns the capacitor category.
-fn load_capacitors(session: &mut pcbcraft_engine::Session) -> library::parts::Category {
+pub(crate) fn load_capacitors(session: &mut pcbcraft_engine::Session) -> library::parts::Category {
     use library::{
         parts::{CATEGORY_FORMAT, Category, CategoryBinding, Field, FieldType, Package, Quantity, Reference},
         sources::{Documents, LOAD, PREPARE_PART_PUBLICATION},
@@ -2148,27 +2148,6 @@ fn catalog_compares_two_picked_candidates_against_the_placement_filter() {
     assert_eq!(h.state().session.inspect(), before, "comparing leaves the project unchanged");
 }
 
-/// Generic parts of different categories cannot be compared: the catalog shows the engine's
-/// reason in place of a table and Close comparison still returns to the parts list.
-#[test]
-fn catalog_comparison_of_different_categories_shows_the_reason() {
-    let mut h = editor(1600.);
-    load_capacitors(&mut h.state_mut().session);
-    h.state_mut().session.execute(library::sources::LOAD, &json!({"source":"native-parts","documents":native_documents()})).unwrap();
-    h.run();
-    for part in ["Generic resistor", "Synthetic capacitor"] {
-        h.get_by_label(part).scroll_to_me();
-        h.run();
-        click(&mut h, part);
-        h.get_by_label("Add to comparison").scroll_to_me();
-        h.run();
-        click(&mut h, "Add to comparison");
-    }
-    h.get_by_label("Candidates must share one category.");
-    click(&mut h, "Close comparison");
-    h.get_by_label("Parts");
-}
-
 /// Enter on a focused comparison button acts on that button only: it never also confirms the
 /// catalog, so the catalog stays open and no placement tool is armed.
 #[test]
@@ -2189,7 +2168,7 @@ fn enter_on_a_comparison_button_does_not_place_the_part() {
     h.run();
     h.key_press(Key::Enter);
     h.run();
-    assert_eq!(h.state().parts.compare.len(), 1, "Enter pressed the focused Add to comparison button");
+    assert_eq!(h.state().parts.compare.picks.len(), 1, "Enter pressed the focused Add to comparison button");
     assert!(h.state().parts.open, "Enter on Add to comparison closed the catalog");
     assert!(h.state().views.active.schematic.tool.is_none(), "Enter on Add to comparison armed placement");
     add_to_comparison(&mut h, "Synthetic manufacturer · CAP-16V");
@@ -2198,7 +2177,7 @@ fn enter_on_a_comparison_button_does_not_place_the_part() {
     h.run();
     h.key_press(Key::Enter);
     h.run();
-    assert!(h.state().parts.compare.is_empty(), "Enter pressed the focused Close comparison button");
+    assert!(h.state().parts.compare.picks.is_empty(), "Enter pressed the focused Close comparison button");
     assert!(h.state().parts.open, "Enter on Close comparison closed the catalog");
     assert!(h.state().views.active.schematic.tool.is_none(), "Enter on Close comparison armed placement");
 }
@@ -2234,4 +2213,48 @@ fn catalog_comparison_keeps_a_present_filter_on_a_missing_value() {
     h.get_by_label("Capacitance · 100 nF (meets) · 100 nF (meets) · 100 nF · Same");
     h.get_by_label("Voltage rating · 50 V (meets) · Unknown · Present · Unknown");
     h.get_by_label("Suitability · Meets · Unknown");
+}
+
+/// Right-click the catalog row `label` and pick Add to comparison from its context menu: the
+/// menu row that opens over the clicked row, not the button under the selected part's details.
+fn add_row_to_comparison(h: &mut egui_kittest::Harness<'static, PcbApp>, label: &str) {
+    h.get_by_label(label).scroll_to_me();
+    h.run();
+    let row = h.get_by_label(label).rect();
+    h.get_by_label(label).click_secondary();
+    h.run();
+    let item = h.query_all_by_label("Add to comparison").map(|node| node.rect()).find(|item| row.x_range().contains(item.left()));
+    let item = item.expect("the row menu offers Add to comparison").center();
+    h.hover_at(item);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: item, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run();
+    }
+}
+
+/// Add to comparison on two catalog rows' context menus compares parts of different libraries
+/// and categories: after the second pick the Comparison tab shows each category's specs on its
+/// own side and the missing values as Unknown. The Results tab shows the parts again with the
+/// pair kept, and the project is not changed.
+#[test]
+fn catalog_row_menu_compares_parts_of_different_categories_in_a_tab() {
+    let mut h = editor(1600.);
+    load_capacitors(&mut h.state_mut().session);
+    h.state_mut().session.execute(library::sources::LOAD, &json!({"source":"native-parts","documents":native_documents()})).unwrap();
+    h.run();
+    let before = h.state().session.inspect();
+    add_row_to_comparison(&mut h, "Generic resistor");
+    assert!(h.query_by_label("Close comparison").is_none(), "one pick does not open the comparison");
+    add_row_to_comparison(&mut h, "Synthetic capacitor");
+    h.get_by_label("Resistance · Unknown · —");
+    h.get_by_label("Capacitance · — · Unknown");
+    h.get_by_label("Package · 0603 · Synthetic package");
+    click(&mut h, "Results");
+    h.get_by_label("Parts");
+    h.get_by_label("Generic resistor");
+    assert_eq!(h.state().parts.compare.picks.len(), 2, "the Results tab keeps the pair");
+    click(&mut h, "Comparison");
+    h.get_by_label("Resistance · Unknown · —");
+    assert_eq!(h.state().session.inspect(), before, "comparing leaves the project unchanged");
 }

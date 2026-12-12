@@ -66,7 +66,7 @@ pub const REVIEW_PACKAGE_MAP: &str = "library.review_package_map";
 pub const READ_SYMBOL: &str = "library.read_symbol";
 /// Normalize typed quantity input into the canonical base-unit representation.
 pub const PARSE_QUANTITY: &str = "library.parse_quantity";
-/// Compare two loaded candidates of one category: values, packages and typed requirement findings.
+/// Compare two loaded candidates of one category or of different ones: values, packages and typed requirement findings.
 pub const COMPARE_PARTS: &str = "library.compare_parts";
 /// Prepare validated native revision documents; only a host can confirm a durable publication.
 pub const PREPARE_PART_PUBLICATION: &str = "library.prepare_part_publication";
@@ -328,7 +328,7 @@ pub(crate) const COMMANDS: [Command; 21] = [
     Command {
         id: COMPARE_PARTS,
         title: "Compare native candidates",
-        summary: "Show two loaded parts or manufacturer parts of one category side by side: canonical values, packages and typed requirement findings. Missing values stay unknown. No project edit.",
+        summary: "Show two loaded parts or manufacturer parts side by side, of one category or of different ones: canonical values, packages and typed requirement findings. Each category's own fields show on its side. Missing values stay unknown. No project edit.",
         params: &[
             Param {
                 name: "candidates",
