@@ -346,6 +346,7 @@ cannot change what was recorded when an earlier run was captured. Diagnostic
 rule overrides are identified separately. This scope does not record ERC,
 accepted findings or release authorization. Publication and its on-disk record
 format are separate work.
+
 ### Archive projects and export publication
 
 For a folder project, default board exports beneath `join(board_root, "outputs")`

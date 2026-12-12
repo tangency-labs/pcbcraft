@@ -259,13 +259,9 @@ fn captured_fabrication_run_identifies_content_across_openings() {
     let project_id = format!("%TF.ProjectId,{project_name},{},{}*%\n", first.project_guid(), first.source_revision());
     let captured_date = "%TF.CreationDate,1970-01-01T00:00:01Z*%\n";
     let reopened_date = "%TF.CreationDate,1970-01-01T00:05:01Z*%\n";
+    let ordinary_fill = view(&authored).capture_zone_fill();
     let ordinary_recipe = view(&authored)
-        .fabrication_selection(
-            Selection(Some(&authored.project().unwrap().output_recipes()[0].content)),
-            OriginSource::Recipe { recipe: RECIPE },
-            "",
-            None,
-        )
+        .fabrication_selection(Selection::recipe(&authored.project().unwrap().output_recipes()[0], "", &ordinary_fill))
         .unwrap();
     let capture_header = format!("{captured_date}{project_id}");
     assert_eq!(before.files().len(), layers.len() + 1);
@@ -322,13 +318,9 @@ fn captured_drill_only_recipe_accepts_a_native_uuid_without_gerber_support() {
     let drill = capture(&reopened);
     assert_eq!(drill.project_guid(), id);
     let generated = drill.generate().unwrap();
+    let expected_fill = view(&reopened).capture_zone_fill();
     let expected = view(&reopened)
-        .fabrication_selection(
-            Selection(Some(&reopened.project().unwrap().output_recipes()[0].content)),
-            OriginSource::Recipe { recipe: RECIPE },
-            "",
-            None,
-        )
+        .fabrication_selection(Selection::recipe(&reopened.project().unwrap().output_recipes()[0], "", &expected_fill))
         .unwrap();
     assert_eq!(generated.files(), expected.files.as_slice());
     assert_eq!(generated.files().len(), 1);
@@ -427,7 +419,8 @@ fn captured_fabrication_run_refuses_missing_or_unsupported_inputs() {
         assert_eq!(revision, s.revision());
     }
 
-    // Selecting one of two same-side mask layers plots only that layer's artwork.
+    // Selecting one of two same-side mask layers plots only that layer's artwork
+    // and matches Output Setup on Gerber body and manifest metadata.
     let point = |x_nm: i64, y_nm: i64| json!({"x_nm":x_nm,"y_nm":y_nm});
     let mask_a = [point(1_000_000, 1_000_000), point(2_000_000, 1_000_000)];
     let mask_b = [point(3_000_000, 3_000_000), point(4_000_000, 3_000_000)];
@@ -436,11 +429,24 @@ fn captured_fabrication_run_refuses_missing_or_unsupported_inputs() {
     let mut one_mask = content.clone();
     one_mask["gerber_layers"] = json!([masks[0]]);
     set_recipe(&mut s, &one_mask);
-    let single = s.capture_fabrication_run(RECIPE, s.revision(), None).unwrap().generate().unwrap();
-    assert_eq!(single.files.len(), 1);
+    let captured_single = s.capture_fabrication_run(RECIPE, s.revision(), None).unwrap();
+    let single = captured_single.generate().unwrap();
+    assert_eq!(single.files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["proto-Mask_Top.gbr"]);
     assert!(single.files[0].contents.contains("X999900Y-1000200D02*"));
     assert!(!single.files[0].contents.contains("X2999900Y-3000200D02*"));
     assert!(single.outline.is_none());
+    let single_header = format!(
+        "%TF.CreationDate,{}*%\n%TF.ProjectId,{},{},{}*%\n",
+        captured_single.captured_at_utc(),
+        s.project().unwrap().name,
+        captured_single.project_guid(),
+        captured_single.source_revision()
+    );
+    let setup_report = s.execute(super::super::EXPORT_FABRICATION, &json!({"board":one_mask["board"],"configuration":one_mask})).unwrap();
+    assert!(single.files[0].contents.contains(single_header.as_str()));
+    assert_eq!(single.files[0].contents.replace(single_header.as_str(), ""), setup_report["fabrication"]["files"][0]["contents"].as_str().unwrap());
+    assert_eq!(single.record.manifest.generator_version, setup_report["fabrication"]["manifest"]["generator_version"].as_str().unwrap());
+    assert_eq!(single.record.manifest.selected_outputs, setup_report["fabrication"]["manifest"]["selected_outputs"].as_bool().unwrap());
 
     let mut drill = content;
     drill["gerber_layers"] = json!(masks);
@@ -448,6 +454,8 @@ fn captured_fabrication_run_refuses_missing_or_unsupported_inputs() {
     set_recipe(&mut s, &drill);
     let both = s.capture_fabrication_run(RECIPE, s.revision(), None).unwrap().generate().unwrap();
     assert_eq!(both.files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["proto-Mask_Top.gbr", "proto-PTH.drl"]);
+    assert!(both.files[0].contents.contains("X999900Y-1000200D02*"));
+    assert!(both.files[0].contents.contains("X2999900Y-3000200D02*"));
     drill["gerber_layers"] = json!([]);
     set_recipe(&mut s, &drill);
     let drill_only = s.capture_fabrication_run(RECIPE, s.revision(), None).unwrap().generate().unwrap();
@@ -499,9 +507,11 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
         captured.source_revision()
     )));
 
-    // Unfilling suppresses the session's shared fill cache, yet the earlier capture still
-    // produces byte-identical copper pours and record while a fresh copper capture is refused.
+    // Unfilling suppresses the session's shared fill cache without changing authored revision,
+    // yet the earlier capture still produces byte-identical copper pours and record while a
+    // fresh copper capture is refused.
     assert_eq!(s.execute(UNFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "unfilled");
+    assert_eq!(s.revision(), revision);
     assert_eq!(captured.generate().unwrap(), reference);
     let unfilled = s.capture_fabrication_run_with_clock(RECIPE, revision, Some(&completed), fixed_clock).unwrap();
     assert!(unfilled.generate().unwrap_err().contains("Copper pours are removed"));
@@ -509,6 +519,7 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
     // Repouring restores live fills without leaking into the earlier unfilled capture, and
     // invalidates the pre-unfill DRC authority even at the same authored revision.
     assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    assert_eq!(s.revision(), revision);
     assert!(unfilled.generate().unwrap_err().contains("Copper pours are removed"));
     assert_eq!(captured.generate().unwrap(), reference);
     let repoured = s.capture_fabrication_run_with_clock(RECIPE, revision, Some(&completed), fixed_clock).unwrap().generate().unwrap();
@@ -530,5 +541,89 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
     content["gerber_layers"] = json!([outline_layer]);
     set_recipe(&mut s, &content);
     let outline_only = s.capture_fabrication_run_with_clock(RECIPE, s.revision(), Some(&completed), fixed_clock).unwrap().generate().unwrap();
+    assert_eq!(outline_only.files.len(), 1);
     assert_eq!(outline_only.record.drc, DrcFreshness::Stale { checked_revision: revision, violation_count: violations, uses_rule_overrides: false });
+}
+
+/// A captured recipe with `assembly_layers` appends Gerber X3 component layers in the recipe
+/// frame, stamps capture provenance onto each Gerber file, verifies the package once through
+/// Manufacturing's reader to match Output Setup, and refuses invalid assembly packages without
+/// changing session state.
+#[test]
+fn captured_fabrication_run_matches_output_setup_for_assembly_layers() {
+    let (mut s, mut content) = fixture();
+    content["assembly_layers"] = json!(true);
+    set_recipe(&mut s, &content);
+    let fixed_clock = || UNIX_EPOCH + Duration::from_secs(951_827_696);
+    let captured = s.capture_fabrication_run_with_clock(RECIPE, s.revision(), None, fixed_clock).unwrap();
+    let before = super::super::archive_builds();
+    let generated = captured.generate().unwrap();
+    assert_eq!(super::super::archive_builds() - before, 1, "assembly_layers run reviews the package once");
+    assert_eq!(generated.record.origin.source, Source::Recipe { recipe: RECIPE });
+    assert_eq!(generated.files.last().unwrap().name, "proto-Assembly_Top.gbr");
+    let capture_header = format!(
+        "%TF.CreationDate,{}*%\n%TF.ProjectId,{},{},{}*%\n",
+        captured.captured_at_utc(),
+        s.project().unwrap().name,
+        captured.project_guid(),
+        captured.source_revision()
+    );
+    let setup_report = s.execute(super::super::EXPORT_FABRICATION, &json!({"board":content["board"],"configuration":content})).unwrap();
+    let setup_files = setup_report["fabrication"]["files"].as_array().unwrap();
+    assert_eq!(generated.files.len(), setup_files.len());
+    for (recipe_file, setup_file) in generated.files.iter().zip(setup_files) {
+        assert_eq!(recipe_file.name, setup_file["name"].as_str().unwrap());
+        if recipe_file.name.ends_with(".gbr") {
+            assert!(recipe_file.contents.contains(capture_header.as_str()));
+            assert_eq!(recipe_file.contents.replace(capture_header.as_str(), ""), setup_file["contents"].as_str().unwrap());
+        } else {
+            assert_eq!(recipe_file.contents, setup_file["contents"].as_str().unwrap());
+        }
+    }
+    assert_eq!(generated.record.manifest.generator_version, setup_report["fabrication"]["manifest"]["generator_version"].as_str().unwrap());
+    assert_eq!(generated.record.manifest.selected_outputs, setup_report["fabrication"]["manifest"]["selected_outputs"].as_bool().unwrap());
+    let setup_manifest_names: Vec<_> =
+        setup_report["fabrication"]["manifest"]["files"].as_array().unwrap().iter().map(|file| file["name"].as_str().unwrap()).collect();
+    assert_eq!(generated.record.manifest.files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), setup_manifest_names);
+
+    // Disabling assembly layers later neither alters the earlier capture nor runs archive review.
+    content["assembly_layers"] = json!(false);
+    set_recipe(&mut s, &content);
+    let without_assembly = s.capture_fabrication_run_with_clock(RECIPE, s.revision(), None, fixed_clock).unwrap();
+    let before_plain = super::super::archive_builds();
+    let plain = without_assembly.generate().unwrap();
+    assert_eq!(super::super::archive_builds() - before_plain, 0);
+    assert!(plain.files.iter().all(|file| !file.name.contains("Assembly")));
+    assert_eq!(captured.generate().unwrap(), generated);
+
+    // A placed component without a resolved footprint definition is refused when assembly layers
+    // are selected, while the same captured recipe without assembly layers still generates.
+    let mut legacy = Session::default();
+    legacy.apply("project.new", &json!({"create_board":true})).unwrap();
+    legacy.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":legacy.revision()})).unwrap();
+    outline(&mut legacy);
+    legacy.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":legacy.revision()})).unwrap();
+    let symbol = legacy.project().unwrap().symbols.last().unwrap().id();
+    let reference = legacy.project().unwrap().components().next().unwrap().reference().to_owned();
+    legacy
+        .apply(
+            crate::PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"x_nm":5_000_000,"y_nm":5_000_000,"definition":crate::board::FOOTPRINT_DEFINITION,
+                "pin_1_pad":1,"expected_revision":legacy.revision()}),
+        )
+        .unwrap();
+    let board = view(&legacy);
+    let outline_id = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let mut legacy_recipe = json!({"board":board.target.board,"name":"Assembly","units":"mm","file_stem":"kit",
+        "gerber_layers":[outline_id],"drill":false,"assembly_layers":true});
+    set_recipe(&mut legacy, &legacy_recipe);
+    let (revision, snapshot) = (legacy.revision(), legacy.snapshot().unwrap());
+    let error = legacy.capture_fabrication_run(RECIPE, revision, None).unwrap().generate().unwrap_err();
+    assert!(error.contains(&reference) && error.contains("footprint definition"), "{error}");
+    assert_eq!(legacy.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &legacy.snapshot().unwrap()));
+    legacy_recipe["assembly_layers"] = json!(false);
+    set_recipe(&mut legacy, &legacy_recipe);
+    let bare = legacy.capture_fabrication_run(RECIPE, legacy.revision(), None).unwrap().generate().unwrap();
+    assert_eq!(bare.files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["kit-Outline.gbr"]);
 }

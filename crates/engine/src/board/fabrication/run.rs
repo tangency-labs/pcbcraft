@@ -1,6 +1,6 @@
 //! Read-only output recipe capture and generation, independent of any destination.
 
-use super::{Archive, DrillChart, Manifest, OriginSource, OutlineView, Output, Selection};
+use super::{Archive, DrillChart, Manifest, OutlineView, Output, Selection};
 use crate::{
     CommandError, Project, Session,
     board::{drc::CompletedCheck, fill::CapturedZoneFill, origin::Resolved, output_recipe::Units, rules, view::BoardTarget},
@@ -260,14 +260,8 @@ impl CapturedRun {
         } else {
             super::file_attributes::snapshot_header(&self.project.name, self.project_guid(), self.captured_at_utc(), self.source_revision())?
         };
-        let fabrication =
-            view.fabrication_selection(Selection(Some(&recipe.content)), OriginSource::Recipe { recipe: recipe.id }, &header, Some(&self.zone_fill))?;
-        let archive = if recipe.content.assembly_layers {
-            let bytes = super::zip_selection(&fabrication.files, true)?;
-            Some(Archive::reviewed(bytes).map_err(|error| format!("Manufacturing cannot open this package, so no files were generated: {error}"))?)
-        } else {
-            None
-        };
+        let fabrication = view.fabrication_selection(Selection::recipe(recipe, &header, &self.zone_fill))?;
+        let archive = if recipe.content.assembly_layers { Some(super::review_assembly_archive(&fabrication.files, true)?) } else { None };
         let recipe_bytes = serde_json::to_vec(recipe).map_err(|error| error.to_string())?;
         let record = RunRecord {
             target: self.target,
