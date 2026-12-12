@@ -5,7 +5,7 @@ use crate::{
     PcbApp, ViewInput, Workspace,
     schematic_canvas::{Camera, Click, Tool, surface_underlay},
 };
-use egui::{Key, Modifiers, Pos2, Rect, Response, Stroke, Ui};
+use egui::{Key, Modifiers, Painter, Pos2, Rect, Response, Stroke, Ui};
 use pcbcraft_chrome::{Tokens, theme};
 use pcbcraft_engine::{
     Project,
@@ -146,7 +146,7 @@ fn extend_capped(points: &mut Vec<Point>, at: Point) -> bool {
 /// no part disappears where it crosses the page edge.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint(
-    ui: &Ui,
+    painter: &Painter,
     rect: Rect,
     camera: &Camera,
     project: &Project,
@@ -159,7 +159,6 @@ pub(crate) fn paint(
     if project.buses().is_empty() && project.bus_entries().is_empty() && !drawing {
         return;
     }
-    let painter = ui.painter_at(rect);
     let tokens = Tokens::drawing();
     let screen = |point: Point| camera.screen(point, rect);
     let heavy = theme::SCHEMATIC_SYMBOL_STROKE * 3.0;

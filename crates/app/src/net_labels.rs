@@ -3,7 +3,7 @@ use crate::{
     Dialog, PcbApp, ViewInput,
     schematic_canvas::{Camera, Click, Tool},
 };
-use egui::{Key, Modifiers, Pos2, Rect, Response, Ui};
+use egui::{Key, Modifiers, Painter, Pos2, Rect, Response, Ui};
 use pcbcraft_chrome::{MenuItem, Tokens, net_label as chrome, shell};
 use pcbcraft_engine::{
     Project, SheetTarget,
@@ -206,7 +206,7 @@ pub(super) fn hovered(project: &Project, camera: &Camera, ctx: &egui::Context, a
 /// outlines follow the owning view's input/filter state and do not change electrical selection.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
-    ui: &Ui,
+    painter: &Painter,
     rect: Rect,
     camera: &Camera,
     project: &Project,
@@ -216,7 +216,6 @@ pub(super) fn paint(
     net: Option<&std::collections::BTreeSet<pcbcraft_engine::schematic::WireEndpoint>>,
     editing: Option<&crate::inline_text::Target>,
 ) {
-    let painter = ui.painter_at(rect);
     let attached = attached(project);
     let moving = match tool {
         Some(Tool::NetLabel { label, .. }) => Some(label),
@@ -230,7 +229,7 @@ pub(super) fn paint(
             appearance = visual_text(&hidden_label, camera.unit_step());
         }
         chrome::paint_with_text(
-            &painter,
+            painter,
             camera.screen(label.at, rect),
             &project.resolved_net_name(&label.name),
             visual(label),
@@ -251,7 +250,7 @@ pub(super) fn paint(
         && let Some(Placement { at, rotation }) = placement
     {
         chrome::paint_with_text(
-            &painter,
+            painter,
             camera.screen(at, rect),
             &project.resolved_net_name(&label.name),
             visual(label),
