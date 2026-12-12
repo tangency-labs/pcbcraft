@@ -157,6 +157,20 @@ const NET_ROTATION: Param =
 /// it takes its folder or archive name when first saved (see [`Session::adopt_saved_name`]).
 pub const UNTITLED: &str = "Untitled";
 
+/// Whether `value` lists bounded per-model storage choices: exact model references, each with
+/// link, embed or null.
+fn valid_model_choices(value: &Value) -> bool {
+    value.as_array().is_some_and(|choices| {
+        (1..=part_instances::model_storage::MAX_MODEL_CHOICES).contains(&choices.len())
+            && choices.iter().all(|choice| {
+                choice.as_object().is_some_and(|fields| fields.len() == 2 && fields.contains_key("mode"))
+                    && serde_json::from_value::<library::parts::Reference>(choice["model"].clone())
+                        .is_ok_and(|reference| reference.validate().is_ok())
+                    && (choice["mode"].is_null() || matches!(choice["mode"].as_str(), Some("link" | "embed")))
+            })
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 enum ParamKind {
     ReferenceSides,
@@ -191,6 +205,7 @@ enum ParamKind {
     ReferencePolicy,
     CreateBoard,
     PartMetadata,
+    SimulationSource,
     /// Bulk component edit rows, one per `component-N`.
     PartFieldEdits,
     OptionalNativeId,
@@ -200,6 +215,8 @@ enum ParamKind {
     CompareRequirements,
     /// Exactly two part or manufacturer-part item keys to compare.
     CompareCandidates,
+    /// Distinct category field IDs a compared value must be present for.
+    CompareFields,
     UnconnectedPads,
     FieldLayouts,
     ReferenceText,
@@ -401,6 +418,10 @@ enum ParamKind {
     BomFormat,
     /// Fitted choices by component ID: true, false, or null to follow Base again.
     VariantPopulation,
+    /// A 3D model storage mode: link or embed.
+    ModelStorageMode,
+    /// Per-model storage choices, each an exact model record and link, embed or null.
+    ModelStorageChoices,
     ClassRules,
     ClassSet,
     ClassId,
@@ -478,6 +499,8 @@ enum ParamKind {
     LandPatternInput,
     /// Non-negative nanometer tolerance limit for land pattern deviation checks.
     LandPatternTolerance,
+    /// Identity and body length of a footprint generated from a land pattern.
+    LandPatternFootprint,
     /// `"all"` or distinct unit IDs of a new part, placed together.
     PartUnits,
     /// Units per row when several units are placed together.
@@ -540,6 +563,7 @@ impl ParamKind {
             Self::ReferencePolicy => json!({"type":"string","enum":["renumber","preserve"]}),
             Self::CreateBoard => json!({"type":"boolean"}),
             Self::PartMetadata => schematic::fields::metadata_schema(),
+            Self::SimulationSource => schematic::source::schema(),
             Self::PartFieldEdits => part_instances::fields::edits_schema(),
             Self::UnconnectedPads => {
                 json!({"type":"array","maxItems":board::definition::MAX_PADS,"uniqueItems":true,"items":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}})
@@ -550,6 +574,7 @@ impl ParamKind {
             }
             Self::PartRequirements => crate::library::parts::requirements_schema(),
             Self::CompareRequirements => crate::library::parts::unit_requirements_schema(),
+            Self::CompareFields => json!({"type":"array","maxItems":64,"uniqueItems":true,"items":{"type":"string"}}),
             Self::CompareCandidates => {
                 json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"object","additionalProperties":false,"required":["kind","library","id","revision"],"properties":{"kind":{"enum":["part","manufacturer_part"]},"library":Self::LibrarySource.schema(),"id":Self::LibrarySource.schema(),"revision":Self::DefinitionRevision.schema()}}})
             }
@@ -590,6 +615,7 @@ impl ParamKind {
             Self::PinTableMapping => authoring::pin_table::mapping_schema(),
             Self::LandPatternInput => board::land_pattern::deviation::input_schema(),
             Self::LandPatternTolerance => json!({"type":"integer","minimum":0,"maximum":i64::MAX}),
+            Self::LandPatternFootprint => board::land_pattern::generate::request_schema(),
             Self::PartUnits => {
                 json!({"oneOf":[{"type":"string","enum":["all"]},{"type":"array","minItems":1,"maxItems":part_instances::units::MAX_PLACED_UNITS,"uniqueItems":true,"items":Self::LibrarySource.schema()}]})
             }
@@ -730,6 +756,12 @@ impl ParamKind {
             Self::VariantId => non_nil_uuid_schema(),
             Self::VariantSelection => json!({"oneOf":[{"type":"null"},non_nil_uuid_schema()]}),
             Self::BomFormat => json!({"type":"string","enum":board::assembly::bom::FORMATS}),
+            Self::ModelStorageMode => json!({"type":"string","enum":["link","embed"]}),
+            Self::ModelStorageChoices => json!({"type":"array","minItems":1,"maxItems":part_instances::model_storage::MAX_MODEL_CHOICES,
+                "items":{"type":"object","additionalProperties":false,"required":["model","mode"],"properties":{
+                    "model":{"type":"object","additionalProperties":false,"required":["library","id","revision"],
+                        "properties":{"library":Self::LibrarySource.schema(),"id":Self::LibrarySource.schema(),"revision":Self::DefinitionRevision.schema()}},
+                    "mode":{"enum":["link","embed",null]}}}}),
             Self::VariantPopulation => json!({"type":"object","minProperties":1,
                 "propertyNames":{"pattern":"^component-[1-9][0-9]*$"},"additionalProperties":{"type":["boolean","null"]}}),
             Self::OutputRecipeContent => board::output_recipe::schema(),
@@ -1045,11 +1077,24 @@ impl ParamKind {
                 Ok(())
             }
             Self::CompareCandidates => Err("must be exactly two part or manufacturer_part keys"),
+            Self::CompareFields
+                if serde_json::from_value::<Vec<String>>(value.clone()).is_ok_and(|ids| {
+                    ids.len() <= 64
+                        && ids.iter().all(|id| library::parts::field_id(id))
+                        && ids.iter().collect::<std::collections::BTreeSet<_>>().len() == ids.len()
+                }) =>
+            {
+                Ok(())
+            }
+            Self::CompareFields => Err("must be at most 64 distinct category field IDs"),
             Self::PartMetadata => serde_json::from_value::<schematic::fields::Metadata>(value.clone())
                 .ok()
                 .filter(|m| m.validate().is_ok())
                 .map(|_| ())
                 .ok_or("must contain valid component fields and attributes"),
+            Self::SimulationSource => serde_json::from_value::<Option<schematic::source::SourceSettings>>(value.clone())
+                .map(|_| ())
+                .map_err(|_| "must contain valid independent source settings or null"),
             Self::PartFieldEdits => part_instances::fields::validate_edits(value),
             Self::ReferenceText => serde_json::from_value::<Option<board::reference::Text>>(value.clone())
                 .ok()
@@ -1111,6 +1156,8 @@ impl ParamKind {
             Self::LandPatternInput => Err("must contain valid IPC-7351 land pattern inputs"),
             Self::LandPatternTolerance if board::assembly_profile::integer(value).is_some_and(|n| n >= 0) => Ok(()),
             Self::LandPatternTolerance => Err("must be a non-negative integer nanometer tolerance"),
+            Self::LandPatternFootprint if board::land_pattern::generate::validate_request_value(value).is_ok() => Ok(()),
+            Self::LandPatternFootprint => Err("must contain a footprint id, name and optional body_length, reference_prefix and default_value"),
             Self::PartUnits if part_instances::units::valid_units(value) => Ok(()),
             Self::PartUnits => Err("must be \"all\" or 1 to 32 distinct unit IDs"),
             Self::UnitColumns if value.as_u64().is_some_and(|n| (1..=part_instances::units::MAX_PLACED_UNITS).contains(&n)) => Ok(()),
@@ -1432,6 +1479,10 @@ impl ParamKind {
                 Ok(())
             }
             Self::VariantPopulation => Err("must map one or more component IDs to true, false or null"),
+            Self::ModelStorageMode if matches!(value.as_str(), Some("link" | "embed")) => Ok(()),
+            Self::ModelStorageMode => Err("must be link or embed"),
+            Self::ModelStorageChoices if valid_model_choices(value) => Ok(()),
+            Self::ModelStorageChoices => Err("must list one or more exact model records, each with mode link, embed or null"),
             Self::OutputRecipeContent if board::output_recipe::valid_content(value) => Ok(()),
             Self::OutputRecipeContent => Err("must be valid output recipe content or null"),
             Self::AssemblyProfileId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
@@ -1966,7 +2017,8 @@ pub const DELETE_SYMBOL: &str = "schematic.delete_symbol";
 pub const SET_SYMBOL_FIELDS: &str = "schematic.set_symbol_fields";
 /// `schematic.set_symbol_fields` parameters that edit the symbol; a request must name at least
 /// one of them, and each omitted one keeps its current state.
-const SYMBOL_FIELD_EDITS: [&str; 8] = ["reference", "value", "designator_locked", "metadata", "field_layout", "rotation", "x_nm", "y_nm"];
+const SYMBOL_FIELD_EDITS: [&str; 9] =
+    ["reference", "value", "designator_locked", "metadata", "field_layout", "rotation", "x_nm", "y_nm", "simulation_source"];
 /// Assign a pinned generic footprint and record its physical pad mapping.
 pub const PLACE_FOOTPRINT: &str = "pcb.place_footprint";
 pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS};
@@ -3126,6 +3178,12 @@ const CATALOG: &[Command] = &[
             },
             Param {
                 required: false,
+                name: "simulation_source",
+                summary: "Set independent simulation source parameters; null restores defaults",
+                kind: ParamKind::SimulationSource,
+            },
+            Param {
+                required: false,
                 name: "field_layout",
                 summary: "Replace this unit's field appearance; omission preserves it",
                 kind: ParamKind::FieldLayouts,
@@ -3637,6 +3695,7 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[18],
     library::sources::COMMANDS[19],
     library::sources::COMMANDS[20],
+    library::sources::COMMANDS[21],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -4977,6 +5036,26 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: part_instances::model_storage::SET_MODEL_STORAGE,
+        title: "Set 3D Model Storage",
+        summary: "Choose how the project keeps the geometry of its pinned 3D model records, in one undo step. Link (the default) saves only the record; the bytes come from an installed library. Embed also saves the exact bytes once per hash, so the project opens offline with them. Set the project default, a mode for single models (null follows the default), or both. Every model left in Embed must allow redistribution and have bytes matching its record in the project or an installed library folder; otherwise the edit is refused and names each such model, so keep one linked by choosing link for it in the same edit. Records, bindings and alignment never change.",
+        params: &[
+            Param { required: true, ..EXPECTED_REVISION },
+            Param {
+                name: "default",
+                required: false,
+                summary: "Project default for pinned models: link or embed",
+                kind: ParamKind::ModelStorageMode,
+            },
+            Param {
+                name: "models",
+                required: false,
+                summary: "Per-model choices: an exact pinned model record (library, id, revision) and link, embed or null to follow the default",
+                kind: ParamKind::ModelStorageChoices,
+            },
+        ],
+    },
+    Command {
         id: INSPECT_VARIANTS,
         title: "Inspect Assembly Variants",
         summary: "List the project's assembly variants. Edits nothing. Each has its ID, name, each choice with the part's current reference (null when the part was deleted) and the stale component IDs that refuse the variant's export.",
@@ -5740,6 +5819,8 @@ pub struct Project {
     named_graph: Arc<OnceLock<Connectivity>>,
     /// Exact binary payloads addressed by their project asset paths.
     asset_payloads: Arc<persistence::assets::Payloads>,
+    /// Link or Embed for pinned 3D model records: the project default and per-model choices.
+    model_storage: Arc<part_instances::model_storage::ModelStorage>,
     /// Disposable technical graphics, keyed to immutable board and component allocations.
     board_graphics: Arc<std::sync::Mutex<board::view::GraphicsCache>>,
     /// One disposable fill slot, keyed by immutable board/electrical/rule input allocations.
@@ -6222,6 +6303,12 @@ pub struct Session {
     /// Wire lineage of the latest committed `schematic.draw_wire`, taken by its reply within
     /// the same command; never part of a document or history snapshot.
     wire_lineage: Option<wire::Lineage>,
+    /// Why the latest prepared edit could not embed each model it newly pins in Embed, taken
+    /// when an edit publishes; never part of a document or history snapshot.
+    model_refusals: std::sync::Mutex<Vec<(library::parts::Reference, String)>>,
+    /// The revision an edit published and its warnings for models it newly pins in Embed
+    /// without their bytes; never part of a document or history snapshot.
+    model_notices: (u64, Vec<Value>),
 }
 
 impl Default for Session {
@@ -6250,6 +6337,8 @@ impl Default for Session {
             relocated_net_anchors: BTreeMap::new(),
             observer: None,
             wire_lineage: None,
+            model_refusals: std::sync::Mutex::new(Vec::new()),
+            model_notices: (0, Vec::new()),
         }
     }
 }
@@ -6319,6 +6408,12 @@ impl Session {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Warnings from the edit that published the current revision: one for each model it newly
+    /// pins in Embed whose bytes it could not embed, with the reason. Empty after any later change.
+    pub fn model_notices(&self) -> &[Value] {
+        if self.model_notices.0 == self.revision { &self.model_notices.1 } else { &[] }
     }
 
     /// Unload the current project, retiring its history and revision-bound work while retaining
@@ -6462,6 +6557,7 @@ impl Session {
             | library::sources::PREVIEW_PIN_REMAP
             | library::sources::PREVIEW_PIN_TABLE
             | library::sources::CHECK_LAND_PATTERN_DEVIATION
+            | library::sources::GENERATE_LAND_PATTERN_FOOTPRINT
             | library::check::CHECK
             | library::sources::lifecycle::LOOKUP => true,
             "project.new" => true,
@@ -6591,6 +6687,7 @@ impl Session {
             | SET_VARIANT_POPULATION
             | DELETE_VARIANT
             | INSPECT_VARIANTS
+            | part_instances::model_storage::SET_MODEL_STORAGE
             | BOM
             | EXPORT_BOM
             | PREVIEW_ASSEMBLY_PROFILE
@@ -6783,6 +6880,7 @@ impl Session {
                 "schematic": if p.sheets.len()==1 {p.inspect_schematic()} else {Value::Null},
             });
             if !p.net_classes.definitions.is_empty() { inspected["net_classes"] = json!(p.net_classes()); }
+            if !p.model_storage.is_default() { inspected["model_storage"] = p.model_storage.inspect(); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
             let duplicates = p.duplicate_references();
@@ -7969,6 +8067,7 @@ impl Session {
                     board: Arc::new(Board::for_new_project(params["create_board"].as_bool().unwrap_or(false))?),
                     named_graph: Arc::default(),
                     asset_payloads: Arc::default(),
+                    model_storage: Arc::default(),
                     board_graphics: Arc::default(),
                     board_fill: Arc::default(),
                     via_contacts: Arc::default(),
@@ -8222,6 +8321,7 @@ impl Session {
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
             SET_OUTPUT_RECIPE => self.set_output_recipe(params)?,
             CREATE_VARIANT | RENAME_VARIANT | SET_VARIANT_POPULATION | DELETE_VARIANT => self.edit_variant(id, params)?,
+            part_instances::model_storage::SET_MODEL_STORAGE => self.set_model_storage(params)?,
             INSPECT_VARIANTS => {
                 self.inspect_variants()?;
             }
@@ -8438,6 +8538,7 @@ impl Session {
                 designator_locked: false,
                 value: params["value"].as_str().unwrap_or(definition.default_value()).to_owned(),
                 metadata: defaults.metadata,
+                simulation_source: None,
                 part: None,
                 no_connects: BTreeMap::new(),
             }
@@ -8616,7 +8717,7 @@ impl Session {
     /// Validation/contact failures reject the entire edit; unchanged edits are no-ops.
     fn set_symbol_fields(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
-        if !SYMBOL_FIELD_EDITS.iter().any(|name| params.get(*name).is_some_and(|value| !value.is_null())) {
+        if !SYMBOL_FIELD_EDITS.iter().any(|name| params.get(*name).is_some_and(|value| !value.is_null() || *name == "simulation_source")) {
             return Err(CommandError::InvalidParams(format!(
                 "`{SET_SYMBOL_FIELDS}` needs at least one of {}",
                 SYMBOL_FIELD_EDITS.map(|name| format!("`{name}`")).join(", ")
@@ -8667,6 +8768,15 @@ impl Session {
         {
             return Err(CommandError::InvalidParams("Remove the component's board footprint before excluding it from the board.".into()));
         }
+        let simulation_source = if let Some(value) = params.get("simulation_source") {
+            if !component.definition.simulation.as_ref().is_some_and(|binding| binding.model.is_source()) {
+                return Err(CommandError::InvalidParams("The symbol does not declare an independent simulation source.".into()));
+            }
+            serde_json::from_value::<Option<schematic::source::SourceSettings>>(value.clone())
+                .map_err(|error| CommandError::InvalidParams(error.to_string()))?
+        } else {
+            component.simulation_source
+        };
         let field_layout = params
             .get("field_layout")
             .map(|v| serde_json::from_value::<schematic::fields::Layouts>(v.clone()))
@@ -8679,6 +8789,7 @@ impl Session {
             && component.designator_locked == designator_locked
             && component.part == part_selection
             && component.metadata == metadata
+            && component.simulation_source == simulation_source
             && project.symbols[index].field_layout == field_layout
             && project.symbols[index].rotation == rotation
             && position == original_position
@@ -8691,6 +8802,7 @@ impl Session {
         component.designator_locked = designator_locked;
         component.part = part_selection;
         component.metadata = metadata;
+        component.simulation_source = simulation_source;
         let mut next = if position != original_position {
             project.transformed_symbol(
                 &project.symbols[index].id(),
@@ -9255,6 +9367,7 @@ impl Session {
             allow_unchanged_arcs,
             reconcile,
         )?;
+        self.embed_new_model_pins(&mut project);
         let previous = self.project.as_deref().filter(|p| p.same_document(&project));
         let outer = self.relation_stage == RelationStage::Outer;
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
@@ -9462,6 +9575,13 @@ impl Session {
             self.setup_preview = setup_preview;
             return Err(error);
         }
+        let refused = std::mem::take(&mut *self.model_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let previous = match self.undo.last() {
+            Some(HistoryEntry::Project(previous)) => previous.as_deref(),
+            _ => None,
+        };
+        let notices = part_instances::model_storage::notices(previous, self.project.as_deref(), &refused);
+        self.model_notices = (self.revision, notices);
         if self.undo.len() > MAX_HISTORY {
             self.undo.remove(0);
         }
@@ -9613,6 +9733,8 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
             authoring::remap::decode(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::LandPatternInput) {
             board::land_pattern::deviation::validate_input_value(value).map(|_| ())
+        } else if matches!(param.kind, ParamKind::LandPatternFootprint) {
+            board::land_pattern::generate::validate_request_value(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::AnnotationOptions) {
             annotation::options::parse(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::PartMetadata) {

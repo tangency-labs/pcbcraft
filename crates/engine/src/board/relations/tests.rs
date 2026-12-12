@@ -2004,6 +2004,11 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let options = props["options"]["properties"].as_object_mut().unwrap();
                 assert_eq!(options.remove("reset_duplicates"), Some(json!({"type":"boolean","default":false})), "{name}");
             }
+            // Independent Simulation source settings are optional (#1265). Compare every
+            // pre-existing field and the original required list below.
+            crate::SET_SYMBOL_FIELDS => {
+                assert_eq!(props.remove("simulation_source"), Some(crate::schematic::source::schema()));
+            }
             // Optional percent text for the standard tolerance requirement (#889).
             crate::part_instances::SET_FIELDS => {
                 let row = props["edits"]["items"]["properties"].as_object_mut().unwrap();

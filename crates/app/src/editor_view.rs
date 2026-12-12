@@ -681,6 +681,8 @@ pub(super) struct EditorView {
     pub(super) manufacturing: Option<crate::manufacturing::State>,
     /// Project-scoped read-only 3D inspection.
     pub(super) render: Option<crate::render_workspace::State>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) simulation: Option<crate::circuit_flow::Flow>,
     pub(super) camera: Camera,
     parked_camera: Camera,
     pub(super) schematic: SchematicState,
@@ -704,6 +706,18 @@ impl EditorView {
     /// Service and definition panes own no project edit authority.
     pub(super) fn auxiliary(&self) -> bool {
         self.definition.is_some() || self.library.is_some() || self.manufacturing.is_some() || self.render.is_some()
+    }
+
+    /// Native schematic views can host Simulation. Auxiliary panes and browser views cannot.
+    pub(super) fn is_simulation(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.simulation.as_ref().is_some_and(|flow| flow.active) && !self.auxiliary()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
     /// Whether this view has anything Zoom to selection can frame: selected board objects in a
@@ -842,9 +856,19 @@ impl EditorView {
         Some(projection)
     }
 
+    /// Resolve source labels using the same setup as this view's simulation controls.
+    pub(super) fn source_labels(&self, project: &pcbcraft_engine::Project) -> crate::schematic_canvas::fields::SourceLabels {
+        #[cfg(not(target_arch = "wasm32"))]
+        return crate::circuit_flow::source_labels(project, self.simulation.as_ref());
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = project;
+            Default::default()
+        }
+    }
+
     /// Read a project view's sheet from the current authoritative revision; definition panes return None.
-    /// A cached immutable
-    /// projection avoids rebuilding geometry caches on every frame; stale caches never authorize input.
+    /// A cached immutable projection avoids rebuilding geometry caches on each frame.
     pub(super) fn snapshot(&self, session: &Session) -> Option<std::sync::Arc<pcbcraft_engine::Project>> {
         if self.auxiliary() {
             return None;
@@ -972,6 +996,8 @@ impl EditorView {
             library: None,
             manufacturing: None,
             render: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            simulation: None,
             camera,
             parked_camera,
             schematic: SchematicState::default(),
@@ -1037,6 +1063,10 @@ impl EditorView {
     /// Switch only this view and restore that workspace's navigation. Old input remains invalid
     /// even when switching back without any document edit.
     pub(super) fn switch(&mut self, workspace: Workspace, session: &Session) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.simulation.as_mut().is_some_and(crate::circuit_flow::Flow::deactivate) {
+            self.release_input();
+        }
         let library = self.library.take().is_some();
         let manufacturing = self.manufacturing.take().is_some();
         let render = self.render.take().is_some();
@@ -1103,6 +1133,11 @@ impl EditorView {
         if self.auxiliary() {
             return None;
         }
+        self.project_control_input(session)
+    }
+
+    /// Validate the project binding for view controls. Callers decide whether to accept auxiliary panes.
+    fn project_control_input(&self, session: &Session) -> Option<ViewInput> {
         let binding = self.binding.filter(|binding| Some(*binding) == Binding::current(session, self.workspace, self.board.target, self.sheet))?;
         Some(ViewInput { view: self.id, target: Some(binding.target), definition: None, input_epoch: self.input_epoch, revision: session.revision() })
     }
@@ -1140,7 +1175,7 @@ impl EditorView {
         if let Some(document) = self.definition {
             return Some(ViewInput { view: self.id, target: None, definition: Some(document), input_epoch: self.input_epoch, revision: 0 });
         }
-        self.input(session).or_else(|| {
+        self.project_control_input(session).or_else(|| {
             self.unavailable.as_ref().map(|state| ViewInput {
                 view: self.id,
                 target: Some(state.target),
@@ -1242,6 +1277,10 @@ impl EditorView {
             self.inspection_layers = self.board.hidden_layers.clone();
         }
         if self.snapshot_root.as_ref().zip(root.as_ref()).is_some_and(|(old, new)| !old.same_document(new)) {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.simulation = None;
+            }
             self.sheet = None;
             // Another document's nets never match, and a stale "show only" would hide every airwire.
             self.board.ratsnest_nets = RatsnestNets::default();
