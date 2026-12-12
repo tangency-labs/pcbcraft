@@ -15,11 +15,16 @@ use crate::canvas_camera::Camera;
 
 use super::{Flow, Overlay, Reading};
 
+/// Resolve a persisted pin identity in the currently visible schematic.
 pub(super) trait PinView {
+    /// Hit-test a terminal using schematic selection rules. Return no pin when the pointer
+    /// misses or the visible sheet does not contain the terminal's symbol.
     fn at(project: &Project, camera: &Camera, rect: Rect, pointer: Pos2, selected: &Selection) -> Option<Self>
     where
         Self: Sized;
+    /// Resolve the component terminal for analysis, if this symbol and pin exist on the visible sheet.
     fn logical(&self, project: &Project) -> Option<TerminalRef>;
+    /// Return the pin's screen position if the visible sheet can resolve its schematic position.
     fn position(&self, project: &Project, camera: &Camera, rect: Rect) -> Option<Pos2>;
 }
 

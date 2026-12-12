@@ -198,6 +198,10 @@ impl Session {
     /// Commit one sheet's settings without revalidating unchanged circuit or board topology.
     /// The same history and revision own the change as for other project edits.
     pub fn set_simulation_setup(&mut self, revision: u64, target: SheetTarget, setup: Configuration) -> Result<(), CommandError> {
+        const EDIT: &str = "simulation.set_setup";
+        if !self.scope().admits(EDIT) {
+            return Err(CommandError::OutOfScope { command: EDIT });
+        }
         if self.revision() != revision {
             return Err(CommandError::StaleRevision { current: self.revision() });
         }
@@ -218,6 +222,7 @@ impl Session {
             setups.remove(&target.sheet);
         }
         self.publish_prepared_change(next, 0);
+        self.report_committed(EDIT, &serde_json::json!({ "sheet": target.sheet }));
         Ok(())
     }
 }

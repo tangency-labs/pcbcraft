@@ -73,6 +73,38 @@ mod tests {
         }
     }
 
+    /// Settings require an edit session, and recovery only sees effective changes.
+    #[test]
+    fn simulation_setup_changes_are_authorized_and_observed() {
+        use crate::{CommandError, SessionScope, persistence, simulation_setup::Configuration};
+
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let snapshot = session.snapshot().unwrap();
+        let sheet = snapshot.sheet_target();
+        let configuration = Configuration { playback_speed: 2.0, ..Configuration::default() };
+
+        let mut read_only = Session::with_scope(SessionScope::ReadOnly);
+        read_only.open_snapshot(snapshot);
+        let revision = read_only.revision();
+        let error = read_only.set_simulation_setup(revision, sheet, configuration.clone()).unwrap_err();
+        assert!(matches!(error, CommandError::OutOfScope { .. }));
+        assert_eq!(read_only.revision(), revision);
+        assert!(read_only.project().unwrap().simulation_setup().is_none());
+
+        let log = Arc::new(Log::default());
+        session.observe_edits(Some(log.clone()));
+        let same = session.revision();
+        let invalid = Configuration { playback_speed: 0.0, ..Configuration::default() };
+        assert!(session.set_simulation_setup(same, sheet, invalid).is_err());
+        session.set_simulation_setup(same, sheet, configuration.clone()).unwrap();
+        let committed = session.revision();
+        session.set_simulation_setup(committed, sheet, configuration).unwrap();
+        assert_eq!(log.1.lock().unwrap().as_slice(), &[json!({"sheet":sheet.sheet})]);
+        assert!(log.0.lock().unwrap().iter().any(|(command, revision)| command == "simulation.set_setup" && *revision == committed));
+        assert!(persistence::encode(session.snapshot().unwrap()).unwrap_err().contains("Simulation setups"));
+    }
+
     /// Committed edits, undo and opens are reported in order with the revision they produced;
     /// refused commands, no-ops and queries are not, and detaching stops the reports.
     #[test]

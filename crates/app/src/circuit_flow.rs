@@ -267,8 +267,8 @@ fn source_label(kind: SourceKind, source: VoltageSource) -> String {
     }
 }
 
-/// Edit a source's DC, AC, and transient parameters in the units for its model.
-fn source_fields(ui: &mut Ui, source: &mut VoltageSource, kind: SourceKind, show_wave: bool, scope: &str) {
+/// Edit a source's DC, AC, and transient parameters. Return whether a numeric field is being dragged.
+fn source_fields(ui: &mut Ui, source: &mut VoltageSource, kind: SourceKind, show_wave: bool, scope: &str) -> bool {
     #[derive(Clone, Copy, PartialEq)]
     enum Shape {
         Constant,
@@ -317,6 +317,7 @@ fn source_fields(ui: &mut Ui, source: &mut VoltageSource, kind: SourceKind, show
     automation::publish(ui, &ac, format!("{scope}:source-ac"));
     let phase = numeric(ui, "AC phase (°)", &mut source.phase_deg, 1.0);
     automation::publish(ui, &phase, format!("{scope}:source-ac-phase"));
+    let mut dragging = dc.dragged() || ac.dragged() || phase.dragged();
     let options = match source.wave {
         Wave::Pulse { .. } => Some("Pulse settings"),
         Wave::Sine { .. } => Some("Sine settings"),
@@ -334,6 +335,7 @@ fn source_fields(ui: &mut Ui, source: &mut VoltageSource, kind: SourceKind, show
                 Wave::Pulse { low, high, delay, rise, fall, width, period } => {
                     for (key, label, value) in [("low", "Low", low), ("high", "High", high)] {
                         let response = field(ui, label, value);
+                        dragging |= response.dragged();
                         automation::publish(ui, &response, format!("{scope}:pulse:{key}"));
                     }
                     for (key, label, value, factor, step) in [
@@ -344,12 +346,14 @@ fn source_fields(ui: &mut Ui, source: &mut VoltageSource, kind: SourceKind, show
                         ("period", "Period (ms)", period, 1e3, 0.01),
                     ] {
                         let response = scaled_numeric(ui, label, value, factor, step);
+                        dragging |= response.dragged();
                         automation::publish(ui, &response, format!("{scope}:pulse:{key}"));
                     }
                 }
                 Wave::Sine { offset, amplitude, hz, delay, damping, phase_deg } => {
                     for (key, label, value) in [("offset", "Offset", offset), ("amplitude", "Amplitude", amplitude)] {
                         let response = field(ui, label, value);
+                        dragging |= response.dragged();
                         automation::publish(ui, &response, format!("{scope}:sine:{key}"));
                     }
                     for (key, label, value, factor, step) in [
@@ -359,6 +363,7 @@ fn source_fields(ui: &mut Ui, source: &mut VoltageSource, kind: SourceKind, show
                         ("phase", "Phase (°)", phase_deg, 1.0, 1.0),
                     ] {
                         let response = scaled_numeric(ui, label, value, factor, step);
+                        dragging |= response.dragged();
                         automation::publish(ui, &response, format!("{scope}:sine:{key}"));
                     }
                 }
@@ -366,6 +371,7 @@ fn source_fields(ui: &mut Ui, source: &mut VoltageSource, kind: SourceKind, show
             },
         );
     }
+    dragging
 }
 
 /// Parse an optional SPICE source clause into the same typed parameters as the GUI fields.
@@ -458,6 +464,8 @@ pub(super) struct Flow {
     file_notice: Option<String>,
     setup: Setup,
     stored_setup: Option<(SheetTarget, Option<Configuration>)>,
+    rejected_setup: Option<(Configuration, String)>,
+    numeric_dragging: bool,
     playback_speed: f64,
     job: Option<Job>,
     overlay: Option<Overlay>,
@@ -486,6 +494,8 @@ impl Default for Flow {
             file_notice: None,
             setup: Setup::default(),
             stored_setup: None,
+            rejected_setup: None,
+            numeric_dragging: false,
             playback_speed: 1.0,
             job: None,
             overlay: None,
@@ -682,6 +692,7 @@ impl PcbApp {
             Ok(()) => {
                 let saved = (configuration != Configuration::default()).then_some(configuration);
                 flow.stored_setup = Some((project.sheet_target(), saved));
+                flow.rejected_setup = None;
                 // Probe and playback edits change the project revision without changing the solve.
                 if let Some(job) = &mut flow.job
                     && job.matches(project, revision, &flow.setup)
@@ -692,10 +703,10 @@ impl PcbApp {
                     }
                 }
             }
-            Err(error) => {
-                flow.stored_setup = None;
-                self.message = Some(error.to_string());
+            Err(error @ pcbcraft_engine::CommandError::InvalidParams(_)) => {
+                flow.rejected_setup = Some((configuration, error.to_string()));
             }
+            Err(error) => self.message = Some(error.to_string()),
         }
     }
 
@@ -752,22 +763,32 @@ impl Flow {
         self.probes = probes;
         self.playback_speed = playback_speed;
         self.stored_setup = Some((sheet, saved.cloned()));
+        self.rejected_setup = None;
+        self.numeric_dragging = false;
         self.cancel_probe_placement();
         self.probe_drag = None;
         self.plot_probe = 0;
     }
 
-    /// Commit a probe drag at release so one gesture owns one history entry.
+    /// Return a settled edit once a numeric or probe drag ends. Leave rejected drafts editable.
     fn edited_configuration(&self, project: &Project) -> Option<Configuration> {
         let (sheet, previous) = self.stored_setup.as_ref()?;
-        if self.probe_drag.is_some() || *sheet != project.sheet_target() || previous.as_ref() != project.simulation_setup() {
+        if self.numeric_dragging || self.probe_drag.is_some() || *sheet != project.sheet_target() || previous.as_ref() != project.simulation_setup() {
             return None;
         }
         let unchanged = previous.as_ref().map_or_else(
             || self.setup == Setup::default() && self.probes.is_empty() && self.playback_speed == 1.0,
             |saved| self.setup == saved.setup && self.probes == saved.probes && self.playback_speed == saved.playback_speed,
         );
-        (!unchanged).then(|| Configuration { setup: self.setup.clone(), probes: self.probes.clone(), playback_speed: self.playback_speed })
+        let rejected = self
+            .rejected_setup
+            .as_ref()
+            .is_some_and(|(draft, _)| self.setup == draft.setup && self.probes == draft.probes && self.playback_speed == draft.playback_speed);
+        (!unchanged && !rejected).then(|| Configuration {
+            setup: self.setup.clone(),
+            probes: self.probes.clone(),
+            playback_speed: self.playback_speed,
+        })
     }
 
     /// Keep one analysis in flight per view. After it finishes the controls coalesce
@@ -824,6 +845,7 @@ impl Flow {
 
     /// Adopt file and solver results before painting and starting work for changed settings.
     fn controls(&mut self, ui: &mut Ui, area: Rect, project: Arc<Project>, view: ViewId, revision: u64) -> Rect {
+        self.numeric_dragging = false;
         self.poll_setup_file(&project);
         let sources: Vec<_> = model::named_sources(&project).into_iter().filter(|source| source.enabled).collect();
         self.poll_job();
@@ -857,6 +879,13 @@ impl Flow {
                         panel_section(ui, "Analysis", |ui| self.setup_controls(ui, &project, &sources));
                         if sources.is_empty() || sources.iter().any(|source| !source.can_edit_on_schematic) {
                             panel_section(ui, "Sources", |ui| self.sources_panel(ui, &sources));
+                        }
+                        if let Some((draft, error)) = &self.rejected_setup
+                            && self.setup == draft.setup
+                            && self.probes == draft.probes
+                            && self.playback_speed == draft.playback_speed
+                        {
+                            ui.label(error);
                         }
                         panel_section(ui, "Results", |ui| match self.job.as_mut() {
                             Some(Job { state: State::Ready(replay), setup, .. }) if current && self.setup == *setup => {
@@ -1009,9 +1038,9 @@ impl Flow {
                 Mode::DcSweep => {
                     choose_source(ui, "Sweep source", "circuit-flow:sweep-source", sources, &mut setup.sweep_source);
                     let unit = setup.sweep_source(sources).map_or("V", |source| source_unit(source.kind));
-                    numeric(ui, &format!("Start ({unit})"), &mut setup.dc_start, 0.1);
-                    numeric(ui, &format!("Stop ({unit})"), &mut setup.dc_stop, 0.1);
-                    numeric(ui, &format!("Step ({unit})"), &mut setup.dc_step, 0.01);
+                    self.numeric_dragging |= numeric(ui, &format!("Start ({unit})"), &mut setup.dc_start, 0.1).dragged();
+                    self.numeric_dragging |= numeric(ui, &format!("Stop ({unit})"), &mut setup.dc_stop, 0.1).dragged();
+                    self.numeric_dragging |= numeric(ui, &format!("Step ({unit})"), &mut setup.dc_step, 0.01).dragged();
                 }
                 Mode::Ac => {
                     pcbcraft_chrome::properties::field(ui, "Spacing", |ui| {
@@ -1022,22 +1051,23 @@ impl Flow {
                             &[(Scale::Decade, "Decade"), (Scale::Octave, "Octave"), (Scale::Linear, "Linear")],
                         );
                     });
-                    numeric(ui, "Start (Hz)", &mut setup.ac_start, 1.0);
-                    numeric(ui, "Stop (Hz)", &mut setup.ac_stop, 100.0);
+                    self.numeric_dragging |= numeric(ui, "Start (Hz)", &mut setup.ac_start, 1.0).dragged();
+                    self.numeric_dragging |= numeric(ui, "Stop (Hz)", &mut setup.ac_stop, 100.0).dragged();
                     let points = match setup.ac_scale {
                         Scale::Linear => "Points",
                         Scale::Decade => "Points / decade",
                         Scale::Octave => "Points / octave",
                     };
-                    pcbcraft_chrome::properties::labelled_field(ui, points, |ui| {
+                    self.numeric_dragging |= pcbcraft_chrome::properties::labelled_field(ui, points, |ui| {
                         ui.add_sized([ui.available_width(), Tokens::get().control_height], egui::DragValue::new(&mut setup.ac_points).range(1..=4096))
-                    });
+                    })
+                    .dragged();
                 }
                 Mode::Transient => {
-                    numeric(ui, "Start (ms)", &mut setup.start_ms, 0.1);
-                    numeric(ui, "Stop (ms)", &mut setup.stop_ms, 0.1);
-                    numeric(ui, "Output step (µs)", &mut setup.print_us, 0.25);
-                    numeric(ui, "Max step (µs)", &mut setup.step_us, 0.25);
+                    self.numeric_dragging |= numeric(ui, "Start (ms)", &mut setup.start_ms, 0.1).dragged();
+                    self.numeric_dragging |= numeric(ui, "Stop (ms)", &mut setup.stop_ms, 0.1).dragged();
+                    self.numeric_dragging |= numeric(ui, "Output step (µs)", &mut setup.print_us, 0.25).dragged();
+                    self.numeric_dragging |= numeric(ui, "Max step (µs)", &mut setup.step_us, 0.25).dragged();
                 }
             }
         }
@@ -1127,7 +1157,7 @@ impl Flow {
     fn source_controls(&mut self, ui: &mut Ui, selected: &NamedSource) {
         let fallback = self.setup.source_fallback(selected);
         let mut source = fallback;
-        source_fields(ui, &mut source, selected.kind, self.setup.mode == Mode::Transient, "circuit-flow");
+        self.numeric_dragging |= source_fields(ui, &mut source, selected.kind, self.setup.mode == Mode::Transient, "circuit-flow");
         source_spice_fields(ui, &mut source, selected.kind, &mut self.spice_source, &mut self.spice_notice, "circuit-flow");
         if source != fallback {
             self.setup.sources.insert(selected.id.clone(), source);
@@ -1541,6 +1571,60 @@ mod marker_tests {
             assert!(restored.job.is_none());
             assert!(restored.edited_configuration(&reopened).is_none());
         }
+    }
+
+    /// Rejected pulse edits stay visible until a related field is corrected.
+    #[test]
+    fn rejected_simulation_source_draft_can_be_corrected() {
+        let mut app = PcbApp::default();
+        app.session.apply("project.new", &json!({})).unwrap();
+        let project = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let mut flow = Flow { active: true, ..Flow::default() };
+        flow.restore_project_setup(&project);
+        let source = VoltageSource {
+            wave: Wave::Pulse { low: 0.0, high: 5.0, delay: 0.0, rise: 1e-9, fall: 1e-9, width: 0.02, period: 0.01 },
+            ..VoltageSource::default()
+        };
+        flow.setup.sources.insert("legacy-source".into(), source);
+        app.views.active.simulation = Some(flow);
+        app.commit_simulation_setup(&project);
+        assert_eq!(app.session.revision(), revision);
+        let flow = app.views.active.simulation.as_mut().unwrap();
+        flow.restore_project_setup(&project);
+        assert!(flow.rejected_setup.is_some());
+        let Wave::Pulse { width, period, .. } = &mut flow.setup.sources.get_mut("legacy-source").unwrap().wave else {
+            panic!("rejected draft was lost");
+        };
+        assert_eq!(*width, 0.02);
+        *period = 0.03;
+        app.commit_simulation_setup(&project);
+        assert_eq!(app.session.revision(), revision + 1);
+        assert!(app.views.active.simulation.as_ref().unwrap().rejected_setup.is_none());
+    }
+
+    /// Intermediate settings from one numeric drag never enter project history.
+    #[test]
+    fn simulation_numeric_drag_publishes_once_at_release() {
+        let mut app = PcbApp::default();
+        app.session.apply("project.new", &json!({})).unwrap();
+        let project = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let mut flow = Flow { active: true, ..Flow::default() };
+        flow.restore_project_setup(&project);
+        flow.numeric_dragging = true;
+        app.views.active.simulation = Some(flow);
+        for stop in [5.0, 6.0, 7.0] {
+            app.views.active.simulation.as_mut().unwrap().setup.stop_ms = stop;
+            app.commit_simulation_setup(&project);
+            assert_eq!(app.session.revision(), revision);
+        }
+        app.views.active.simulation.as_mut().unwrap().numeric_dragging = false;
+        app.commit_simulation_setup(&project);
+        assert_eq!(app.session.revision(), revision + 1);
+        assert_eq!(app.session.project().unwrap().simulation_setup().unwrap().setup.stop_ms, 7.0);
+        app.session.apply("edit.undo", &json!({})).unwrap();
+        assert!(app.session.project().unwrap().simulation_setup().is_none());
     }
 
     /// Converted transient settings must be finite before any setup field changes.

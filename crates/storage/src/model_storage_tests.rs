@@ -69,4 +69,15 @@ fn embedded_model_bytes_come_from_the_library_folder_and_reopen_offline() {
     let reopened = load(&folder).unwrap();
     assert_eq!(reopened, documents);
     assert_eq!(decode_documents(&reopened).unwrap().asset_payload(&asset), Some(BODY));
+    assert_eq!(pcbcraft_engine::persistence::document_format(&reopened["project.json"]).as_deref(), Some("pcbcraft-project/72"));
+
+    let setup = pcbcraft_engine::simulation_setup::Configuration { playback_speed: 2.0, ..Default::default() };
+    let target = session.project().unwrap().sheet_target();
+    session.set_simulation_setup(session.revision(), target, setup.clone()).unwrap();
+    let combined = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(pcbcraft_engine::persistence::document_format(&combined["project.json"]).as_deref(), Some("pcbcraft-project/74"));
+    save(&folder, Some(&reopened), &combined, &mut |_| Ok(())).unwrap();
+    let combined = decode_documents(&load(&folder).unwrap()).unwrap();
+    assert_eq!(combined.asset_payload(&asset), Some(BODY));
+    assert_eq!(combined.simulation_setup(), Some(&setup));
 }

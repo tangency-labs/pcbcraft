@@ -350,7 +350,7 @@ pinned model records, as one undo step through the same command in the editor
 and over MCP. **Link** (the default) saves only the record. **Embed** also saves
 the exact bytes once per hash as `assets/<sha256>.step`, so the project reopens
 offline with them. The project default and a mode for single models are saved in
-`project.json` under `pcbcraft-project/72` or `pcbcraft-project/73`:
+`project.json` under `pcbcraft-project/72`–`/74`:
 
 ```json
 "model_storage": {"default":"embed","models":[{"library":"parts-demo","id":"resistor-tall","revision":1,"mode":"link"}]},
@@ -361,8 +361,8 @@ offline with them. The project default and a mode for single models are saved in
   Entries are sorted by exact identity (library, id, revision), each listed once,
   at most 4,096. A project whose setting is all Link omits the field. It uses
   `pcbcraft-project/68`–`/71` unless a scalar electrical name contains the
-  reserved `${` prefix, which selects project/73. Project/72 requires the field.
-  Project/73 accepts it when present, and both formats require it for embedded
+  reserved `${` prefix, which selects project/73, or has a saved Simulation setup, which selects project/74. Project/72 requires the field.
+  Projects in format /73 or /74 accept it when present. All three formats require it for embedded
   `assets/<sha256>.step` files.
 - **What Embed copies.** A pinned record is embedded when its mode is Embed, its
   record says `redistribution: allowed`, and its bytes match the record's size and
@@ -2546,11 +2546,11 @@ constant, pulse or sine waveform. Its settings follow the component as it is
 moved, renamed or copied. The project also supports the optional assembly
 variants and pinned 3D models from format 70.
 
-Project format `pcbcraft-project/73` requires a root `simulation.json` document
+Project format `pcbcraft-project/74` requires a root `simulation.json` document
 with format `pcbcraft-project-simulation/1`. Its `sheets` object maps existing
 sheet UUIDs to their authored analysis settings, playback speed and probe
 placements. Each setup is limited to 64 KiB and omitted when all settings and
 probes are at their defaults. Solver samples and transient UI state are discarded
-on reopen. Project format 73 retains the source settings and other records
-supported by format 71. Projects with no sheet setup use the earlier applicable
+on reopen. Project format 74 retains the source settings and accepts optional
+model storage settings and assets from format 72. Projects with no sheet setup use the earlier applicable
 format. Standalone `.pcsim` files remain supported for setup import and export.

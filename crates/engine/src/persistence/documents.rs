@@ -69,7 +69,7 @@ pub fn document_limit(path: &str) -> usize {
     if super::assets::is_model_asset_path(path) { super::assets::MAX_MODEL_ASSET_BYTES } else { MAX_DOCUMENT_BYTES }
 }
 /// Adds the required authored Simulation setup document to the native project.
-pub(super) const SIMULATION_SETUP_PROJECT_FORMAT: &str = "pcbcraft-project/73";
+pub(super) const SIMULATION_SETUP_PROJECT_FORMAT: &str = "pcbcraft-project/74";
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
 const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
@@ -356,7 +356,7 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
 }
 
 /// Whether a native project entry point owns the top-level `variants` folder:
-/// `pcbcraft-project/69` always does, and versions 70–73 do when they carry a non-null
+/// `pcbcraft-project/69` always does, and the later model-capable formats do when they carry a non-null
 /// `assembly_variants` field.
 pub fn project_owns_variants(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -933,8 +933,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (false, None) => Default::default(),
         (required, _) => check_project_field(&project.format, "model_storage", required, !required).map(|_| Default::default())?,
     };
-    if !storage_format && !setup_format && let Some(path) = documents.keys().find(|path| super::assets::is_model_asset_path(path)) {
-        return Err(format!("{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}."));
+    if !storage_format
+        && !setup_format
+        && let Some(path) = documents.keys().find(|path| super::assets::is_model_asset_path(path))
+    {
+        return Err(format!("{path}: embedded model assets require {STORAGE_PROJECT_FORMAT} or {SIMULATION_SETUP_PROJECT_FORMAT}."));
     }
     let variant_format = project.format == VARIANT_PROJECT_FORMAT;
     let variant_ids = match (variant_format, model_format, project.assembly_variants.take()) {
