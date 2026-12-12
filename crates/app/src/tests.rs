@@ -18,6 +18,7 @@ mod autosave;
 #[cfg(not(target_arch = "wasm32"))]
 mod app_bar_utilities;
 mod board_colors;
+mod board_dimension;
 mod board_dimensions;
 mod board_drawing;
 mod board_fill;
