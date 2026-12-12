@@ -31,7 +31,7 @@ PCBCraft piece that would serve each step.
 | `plugin.inspect`: bounded read through the caller's file scope, manifest and content approval hash, no instantiation (step 2) | A new `plugin.inspect` command under the caller's existing scope; nothing in PCBCraft does this today |
 | `plugin.run` with that exact hash; the hashed bytes are the bytes compiled (step 3) | A new `plugin.run`; the hash check stays in `craft-plugin` |
 | A fresh Wasmtime engine and store per call: fuel, epoch interruption, no WASI (step 4; [`native.rs` L1317][native-store]) | Runtime code unchanged; PCBCraft supplies only the host |
-| `commands.run` → `PluginHost::run_command` → `Session::execute` on a scratch session (step 5) | `Session::execute` (`crates/engine/src/lib.rs:6412`): the scope check first (`authorize_command`, `crates/engine/src/session_scope.rs:52`), then a stale `expected_revision` (`refuse_stale`, `lib.rs:8302`) |
+| `commands.run` → `PluginHost::run_command` → `Session::execute` on a scratch session (step 5) | Host allowlist check first, then `Session::execute` (`crates/engine/src/lib.rs:6412`): scope (`authorize_command`, `crates/engine/src/session_scope.rs:52`), then stale `expected_revision` (`refuse_stale`, `lib.rs:8302`) |
 | The scratch session the run edits | The disposable candidate of `preview_edit` (`lib.rs:8026-8027`): a `Session` built from the committed `Arc<Project>` and revision, published nowhere |
 | Results accepted as one Undo step (step 6) | The session history: `HistoryEntry` (`lib.rs:5705`), `publish_change_checked` (`lib.rs:8798`), `edit.undo`/`edit.redo` (`lib.rs:5161-5162`; `step`, `lib.rs:8846`), at most `MAX_HISTORY` = 1000 entries (`lib.rs:87`) |
 | Desktop: the whole run on a worker, adopted exactly once; a changed design or Stop prevents adoption (step 7) | The live editor control channel (`crates/craft-control`; the `Editor` trait, `crates/mcp/src/live.rs:495`), whose document commands already share the editor's Undo history (`live.rs:1-2`) |
@@ -49,15 +49,23 @@ crate over `pcbcraft-engine` and `craft-plugin`, so the engine has no feature (q
 
 **What it owns.**
 
-- **Catalog.** `command_catalog` (trait L440) returns the existing command contracts, the ones
-  `engine.commands` describes, as `CommandSchema` ([L317-L341][schema]). `effect` is `read`
-  when `is_read_command` admits the id (`session_scope.rs:75`) and `edit` otherwise.
-  The window namespaces (`backend.rs:33`: `view.`, `window.`, `arrangement.`, `app.`, `file.`,
-  `ui.`) and `plugin.*` stay out of the first catalog; if added later, they carry permission
-  groups, as SolidCraft's `file`, `doc`, `app` and `plugin` groups do ([`plugin-runtime.md` L119-L135][runtime-surface]).
-  So do `library.load_source` and `library.remove_source` (`library/sources.rs:1556-1563`): they
-  change the session's library catalog without moving the project revision (`lib.rs:6500-6506`,
-  `sources.rs:1447-1449`), so a run could not adopt them as a history entry (section 5, rule 6).
+- **Catalog.** The first proof uses an explicit allowlist of reviewed read commands and ordinary
+  edits scoped to the open project, enforced identically for discovery (`command_catalog`, trait
+  L440, returning their existing `CommandSchema` contracts, [L317-L341][schema]) and execution
+  (`run_command` refuses any unlisted id before `Session::execute`). An editable `SessionScope`
+  admits every engine command (`session_scope.rs:33-35`), including `project.new`, so the host
+  never relies on `SessionScope` or namespace exclusions alone. `effect` is `read` when
+  `is_read_command` admits the id (`session_scope.rs:75`) and `edit` otherwise. Left out of the
+  first allowlist: project-replacing commands (`replaces_project`: `project.new`,
+  `project.import_kicad_schematic`, `lib.rs:5168-5170`), session history (`edit.undo`, `edit.redo`,
+  `lib.rs:5161-5162`), `headless_only` commands (`lib.rs:5176-5178`), `library.load_source` and
+  `library.remove_source` (`library/sources.rs:1556-1563`: they change the library catalog
+  without moving the project revision, `lib.rs:6500-6506`, `sources.rs:1447-1449`, so a run
+  could not adopt them as a history entry, section 5, rule 6), the window namespaces
+  (`backend.rs:33`: `view.`, `window.`, `arrangement.`, `app.`, `file.`, `ui.`), and `plugin.*`.
+  The allowlist expands only as commands are verified to fit the transaction; any host commands
+  added later carry permission groups, as SolidCraft's `file`, `doc`, `app` and `plugin` groups
+  do ([`plugin-runtime.md` L119-L135][runtime-surface]).
 - **Scratch session.** `begin_transaction` (L442) builds the scratch from the committed
   `Arc<Project>` and revision, as `preview_edit` does, with the caller's `SessionScope` and the
   caller's library catalog, custom sources included: it shares the caller's `Arc<Catalog>`
@@ -74,16 +82,20 @@ crate over `pcbcraft-engine` and `craft-plugin`, so the engine has no feature (q
   with the same options (`crates/app/src/annotation_review.rs:78-116,165-174`); only its selection
   scope is one sheet's (`annotation_review.rs:151-164`): a guest's cross-sheet `part_instances` is not (question 9).
 - **Adoption.** `commit_transaction` (L443) publishes the scratch's final snapshot as one history
-  entry (`publish_change_checked`) only if, since `begin_transaction`, the live `Arc<Project>` is
-  still the base by `Arc::ptr_eq` (a save swaps in the saved name and layout without moving the
-  revision, `adopt_saved_metadata`, `lib.rs:5924-5983`; publishing over it would drop them), the
-  revision and `generation()` are unchanged, and `cache_identity()` (`library/sources.rs:1110-1116`)
-  is the same `Arc` by `Arc::ptr_eq` (as the app's `parts_browser/results.rs:38`; `==` on `Arc<()>`
-  is always true). Every live catalog change (source load, refresh, library publish, removal, failed
-  refresh, bundled library off) moves the generation (`sources.rs:1085`, `1172`, `1208`, `1216`), not
-  the revision. Any mismatch fails `stale_revision` and changes nothing. Neither
-  `publish_change_checked` nor the scratch (`lib.rs:5825`) tells an edit observer, so the host then
-  calls `report_committed` (`lib.rs:7063`) once as `plugin.run` with the package hash, and recovery
+  entry (`publish_change_checked`) only if two conditions hold. First, the candidate must keep the
+  base snapshot's project identity (`Project::same_document`, `lib.rs:5647-5649`; a replacement
+  such as `project.new` allocates a fresh UUID, `lib.rs:7436-7439`): a mismatch is refused and
+  leaves the open project and history unchanged. Second, since `begin_transaction`, the live
+  `Arc<Project>` must still be the base by `Arc::ptr_eq` (a save swaps in the saved name and
+  layout without moving the revision, `adopt_saved_metadata`, `lib.rs:5924-5983`; publishing over
+  it would drop them), the revision and `generation()` must be unchanged, and `cache_identity()`
+  (`library/sources.rs:1110-1116`) must be the same `Arc` by `Arc::ptr_eq` (as the app's
+  `parts_browser/results.rs:38`; `==` on `Arc<()>` is always true). Every live catalog change
+  (source load, refresh, library publish, removal, failed refresh, bundled library off) moves the
+  generation (`sources.rs:1085`, `1172`, `1208`, `1216`), not the revision. Any live mismatch
+  fails `stale_revision` and changes nothing. Neither `publish_change_checked` nor the scratch
+  (`lib.rs:5825`) tells an edit observer, so the host then calls `report_committed`
+  (`lib.rs:7063`) once as `plugin.run` with the package hash, and recovery
   (`crates/app/src/autosave.rs:62-66`) journals the adopted documents.
 - **Rollback.** `rollback_transaction` (L453) drops the scratch.
 - **Cancellation.** `is_cancelled` (L512) reads a flag that Stop in the editor, or the MCP
@@ -107,12 +119,14 @@ Not yet: `files` (no folder grants, so `read-file` and `write-file` are always r
 
 No network: the runtime refuses `fetch`, `wasi:sockets` and `wasi:http` imports ([`native.rs` L1054-L1062][native-net];
 RFC 0002 Decision 3). No file or process access is ever inherited from the caller: the first
-catalog holds only engine commands, and the engine crate does no file I/O (it has no `std::fs`
-use outside tests); a later `file` group would get its own grants, never the caller's scope.
+allowlist holds only open-project engine commands, and the engine crate does no file I/O (it has no
+`std::fs` use outside tests); a later `file` group would get its own grants, never the caller's scope.
 
 ## 5. Transaction rules
 
-1. One successful edit run = one validated transaction = one Undo step and one Redo step.
+1. One successful edit run = one validated transaction on the same open project
+   (`Project::same_document`, section 3) = one Undo step and one Redo step; a candidate with a
+   different project identity is refused and leaves the open project and history unchanged.
 2. A refused call poisons the run, even if the guest catches the error and returns success
    (the runtime's `failed` slot, [`native.rs` L336-L343][native-fail]).
 3. A guest error, trap, cancel, exhausted fuel, memory, host calls or deadline, or invalid result
@@ -123,7 +137,7 @@ use outside tests); a later `file` group would get its own grants, never the cal
    (`crates/storage/src/layout.rs:55-56`, `lib.rs:5934-5935`), so the run is still adopted.
 5. Runs execute off the UI thread; only the adoption touches the live session.
 6. Reads never add history: a run whose scratch revision did not move commits nothing; review
-   tokens and ERC reports die with the scratch, and library source loads are not in the catalog.
+   tokens and ERC reports die with the scratch, and library source loads stay outside the allowlist.
 
 ## 6. Discovery gap
 
@@ -133,8 +147,8 @@ command's schema or whether the session admits it.
 
 **Proposal.** An additive interface in the shared WIT, for example `catalog` with
 `list(filter, cursor, limit)` and `describe(ids)`, bounded in count and bytes, filtered to the
-commands the manifest lists and the session admits, and carrying a catalog revision so a guest
-can cache. PCBCraft would serve it from what MCP already has, batched `describe_commands`
+host allowlist, the commands the manifest lists and the session admits, and carrying a catalog
+revision so a guest can cache. PCBCraft would serve it from what MCP already has, batched `describe_commands`
 (#1094; `crates/mcp/src/tools.rs:279`, at most 64 ids, L23) and `catalog_revision` (#1140;
 `crates/engine/src/command_api.rs:104`), and, once it lands, from the paged compact catalog that
 the still-open #1114 proposes; until then `list` pages over the filtered catalog in the adapter.
@@ -176,9 +190,12 @@ Each is a focused pull request after this note is reviewed.
 1. **Dependency:** the two crates at the agreed revision, the `plugins` feature, ATTRIBUTION.md,
    `cargo deny` clean, the web build unchanged.
 2. **Adapter and transaction,** tested from Rust with no guest: two edits make one Undo/Redo step,
-   a refused command poisons, an edit or a snapshot-replacing save meanwhile gives `stale_revision`,
-   a save that keeps the snapshot `Arc` still adopts, cancel changes nothing, a read-only scope
-   refuses edits, reads add no history, recovery hears an adoption once.
+   discovery and execution enforce the same allowlist, a refused command poisons, attempting a
+   project replacement (such as `project.new` through the host, or adopting a candidate with a
+   different `Project.id`) is refused and leaves the open project and history unchanged, an edit
+   or a snapshot-replacing save meanwhile gives `stale_revision`, a save that keeps the snapshot
+   `Arc` still adopts, cancel changes nothing, a read-only scope refuses edits, reads add no
+   history, recovery hears an adoption once.
 3. **Proof tool:** `plugin.inspect` and `plugin.run` over MCP, the CLI and the live editor, with
    original fixture components (one read, one two-edit run; exhaustion, trap, forbidden call,
    stale hash, cancel). SolidCraft's fixtures are a model, not copied.
@@ -215,8 +232,9 @@ Each with our proposed default.
    `user-storage` wait for a real use.*
 3. **Revision.** One SolidCraft revision for the `de3c68956eeb` group (the app's
    `solidcore-record` pin included) and the plugin crates, or a second revision? *Default: one revision, bumped in the dependency PR.*
-4. **Adoption.** One history entry of the existing `HistoryEntry::Project` kind, refused when the
-   project snapshot, revision or library catalog moved? *Default: yes.*
+4. **Adoption.** One history entry of the existing `HistoryEntry::Project` kind, requiring the
+   candidate to keep the base project identity (`same_document`) and refusing when the live
+   snapshot, revision or library catalog moved? *Default: yes.*
 5. **Discovery.** Is an additive `catalog` interface wanted in the shared WIT, and where is it
    reviewed? *Default: yes, reviewed in SolidCraft.*
 6. **Packages.** In the first version, `plugin.run` takes an explicit package path and hash, with
