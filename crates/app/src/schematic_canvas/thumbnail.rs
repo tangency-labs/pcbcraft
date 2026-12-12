@@ -10,9 +10,7 @@ const MAX_POINTS: usize = 100_000;
 #[derive(Debug)]
 struct Symbol {
     placement: SymbolPlacement,
-    reference: String,
-    value: String,
-    metadata: pcbcraft_engine::schematic::fields::Metadata,
+    fields: Vec<pcbcraft_engine::schematic::fields::Drawn>,
 }
 
 /// Disposable geometry from a saved snapshot, with no session, selection, camera or undo state.
@@ -56,17 +54,15 @@ impl Thumbnail {
             }
             bounds = bounds
                 .union(grid_bounds(symbol.unit_definition(), symbol.turns(), symbol.is_mirrored()).translate(grid_pos(symbol.position).to_vec2()));
-            let metadata = project.component(symbol)?.metadata.clone();
-            points += metadata.fields.values().map(|f| f.value.len()).sum::<usize>();
+            let component = project.component(symbol)?;
+            let reference = symbol.display_reference(component.reference());
+            let fields =
+                pcbcraft_engine::schematic::fields::drawn_resolved(project, symbol, &reference, &component.display_value(), &component.metadata);
+            points += fields.iter().map(|field| field.text.len()).sum::<usize>();
             if points > MAX_POINTS {
                 return None;
             }
-            symbols.push(Symbol {
-                placement: symbol.clone(),
-                reference: project.reference(symbol),
-                value: project.display_value(symbol).into_owned(),
-                metadata,
-            });
+            symbols.push(Symbol { placement: symbol.clone(), fields });
         }
         let mut wires = Vec::new();
         for wire in project.wires() {
@@ -91,7 +87,9 @@ impl Thumbnail {
                 return None;
             }
             bounds = bounds.union(Rect::from_pos(grid_pos(label.at)));
-            net_labels.push((label.clone(), attached.contains(&label.id)));
+            let mut resolved = label.clone();
+            resolved.name = project.resolved_net_name(&label.name).into_owned();
+            net_labels.push((resolved, attached.contains(&label.id)));
         }
         let blocks = project
             .sheet_symbols()
@@ -110,7 +108,7 @@ impl Thumbnail {
             .map(|label| {
                 let at = grid_pos(label.at);
                 bounds = bounds.union(Rect::from_pos(at));
-                (at, label.name.clone(), label.direction, label.orientation())
+                (at, project.resolved_net_name(&label.name).into_owned(), label.direction, label.orientation())
             })
             .collect();
         let paper = project.page().zip(project.frame()).map(|(page, frame)| {
@@ -269,14 +267,7 @@ impl Thumbnail {
                     appearance.canvas
                 },
             );
-            fields::paint_labels(
-                &painter,
-                placement,
-                fields::Content { reference: &symbol.reference, value: &symbol.value, metadata: &symbol.metadata },
-                screen(grid_pos(placement.position)),
-                step,
-                t.text,
-            );
+            fields::paint_drawn(&painter, placement, symbol.fields.clone(), screen(grid_pos(placement.position)), step, t.text);
         }
         for route in emphasized {
             painter.add(egui::Shape::line(

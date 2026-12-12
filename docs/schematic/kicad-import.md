@@ -210,8 +210,10 @@ setting. When board editing is enabled, select a label in PCB Layout to edit
 its content in Properties or drag it to move it. The circular-track restriction
 above also applies to label selection and editing. Layout and Gerber export
 both draw the PCBcraft Technical stroke font. The import report identifies
-omitted text boxes, custom fonts, stylized or hidden text, variable expressions,
-overbar, superscript and subscript markup, and text on other artwork layers.
+omitted text boxes, custom fonts, stylized or hidden text, and text on other artwork layers.
+Overbar (`~{RESET}`), superscript (`V^{2}`) and subscript (`V_{out}`) formatting
+are preserved as editable expressions and rendered in supported text surfaces.
+See [document text expressions](text-expressions.md) for variable lookup and limits.
 Standard footprint reference text on the mounting-side silkscreen imports as
 an editable printed reference. It follows the footprint and appears in Layout,
 3D, and Gerber export. It uses the PCBcraft Technical font and retains the
@@ -426,7 +428,7 @@ the entry.
 ## What is left out, and reported
 
 Sheet circles, arcs and curves, which native sheets don't hold yet; images
-and tables; text markup and variables, kept as written; custom-field text positions,
+and tables; unsupported text variables, kept visibly as written; custom-field text positions,
 which use the native defaults; alternate (De Morgan) body
 styles that place, name, type and hide their pins like the normal one, and any further
 styles; the alternate (De Morgan) body of a symbol that declares

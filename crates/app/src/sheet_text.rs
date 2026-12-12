@@ -164,7 +164,7 @@ fn at<'a>(
     point: Pos2,
     filters: crate::selection_filters::Filters,
 ) -> Option<&'a Text> {
-    project.texts().iter().rev().filter(|_| filters.text).find(|text| bounds(ctx, camera, rect, text).contains(point))
+    project.texts().iter().rev().filter(|_| filters.text).find(|text| bounds(ctx, camera, rect, &text.resolved(project)).contains(point))
 }
 
 /// Whether the pointer is over an enabled note; shortcut routing leaves its keys to the canvas.
@@ -189,7 +189,8 @@ pub(super) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, too
     let tokens = Tokens::drawing();
     let scale = camera.unit_step() / GRID_NM as f32;
     let draw = |text: &Text, ink| {
-        let lettering = lettering(ui.ctx(), text);
+        let projected = text.resolved(project);
+        let lettering = lettering(ui.ctx(), &projected);
         let width = (lettering.stroke_nm as f32 * scale).max(pcbcraft_chrome::authoring::MIN_DRAWING_STROKE);
         stroke_paths(&painter, &lettering.paths, |p| camera.screen(p, rect), width, ink);
     };
