@@ -179,10 +179,8 @@ impl SliverCheck {
             return;
         };
         let probe = [at.x_nm as f64, at.y_nm as f64, at.x_nm as f64, at.y_nm as f64];
-        let covered = self.trees[self.face]
-            .candidates(probe, 0.)
-            .into_iter()
-            .any(|other| other != a && other != b && shapes[other].contour.boundary_margin_nm(at) >= 0.);
+        let covered =
+            self.trees[self.face].candidates(probe, 0.).into_iter().any(|other| other != a && other != b && shapes[other].contour.covers_point(at));
         if !covered {
             self.slivers.insert(key, Sliver { gap, at, openings: [a, b] });
         }

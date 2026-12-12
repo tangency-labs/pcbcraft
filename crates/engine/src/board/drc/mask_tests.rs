@@ -314,6 +314,38 @@ fn strips_beside_analytic_openings_are_probed_between_the_measured_boundaries() 
     }
 }
 
+/// A mask arc covers the strip it sweeps over, however far its ends are, and covers nothing at
+/// its centre.
+#[test]
+fn an_arc_opening_over_the_strip_covers_it() {
+    use crate::board::arc::{ArcTrack, Direction};
+    let s = two_layers();
+    let at = |x_nm, y_nm| Point { x_nm, y_nm };
+    let sweep = |y_nm: i64| {
+        Contour::circular(&ArcTrack {
+            id: Uuid::from_u128(1),
+            layer: Uuid::from_u128(2),
+            center: at(10_325_000, y_nm),
+            start: at(9_325_000, y_nm),
+            end: at(11_325_000, y_nm),
+            width_nm: 200_000,
+            direction: Direction::Clockwise,
+        })
+        .unwrap()
+    };
+    let front = |arc: Option<Contour>| {
+        let mut front = vec![disk(1, 10 * MM, 10 * MM, 300_000.), disk(2, 10_650_000, 10 * MM, 300_000.)];
+        front.extend(arc.map(|arc| opening(3, arc)));
+        finish(sliver_check(&s, front, 100_000), 1)
+    };
+    let between = |found: &[Violation]| found.iter().any(|finding| finding.items == ["opening-1", "opening-2"]);
+    assert!(between(&front(None)), "the strip is reported without the arc");
+    // One of the two half circles runs through the strip and the other passes 2 mm away.
+    let covered = [9 * MM, 11 * MM].map(|y_nm| !between(&front(Some(sweep(y_nm)))));
+    assert_eq!(covered.iter().filter(|covered| **covered).count(), 1, "{covered:?}");
+    assert!(between(&front(Some(sweep(10 * MM)))), "the arc's centre is not covered");
+}
+
 /// Reporting spends the same budget as measuring: one unit never pushes more than one
 /// finding, only one object's results are held at a time, and every budget gives the same
 /// findings.

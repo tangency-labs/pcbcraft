@@ -340,6 +340,15 @@ impl Contour {
         if self.contains_core(point) { self.radius + distance } else { self.radius - distance }
     }
 
+    /// Whether the material covers `point`, its boundary included. Unlike
+    /// [`Self::boundary_margin_nm`], this measures a circular sweep along its whole arc.
+    pub(super) fn covers_point(&self, point: Point) -> bool {
+        match self.arc_geometry() {
+            Some(arc) => arc.touches_point_radius(point, 0.),
+            None => self.boundary_margin_nm(point) >= 0.,
+        }
+    }
+
     /// Check a rectangular anchor, including re-entrant edges that can cut between its corners.
     pub(crate) fn encloses_centered_rectangle(&self, x: i64, y: i64) -> bool {
         if let Some(regions) = self.resolved_regions() {
