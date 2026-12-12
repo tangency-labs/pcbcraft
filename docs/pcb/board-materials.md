@@ -42,9 +42,10 @@ Saving a material only stages it in the form. Apply commits the entire board dra
 and Cancel discards it.
 No electrical value, supplier property or manufacturing qualification is inferred.
 The [read-only impedance command](../capabilities/pcb.md) can resolve inputs from pinned
-reports but does not yet calculate a number; the stackup can already record the
-[solder mask](#solder-mask-entries) such a calculation needs. Manufacturing-profile/rule
-editors remain follow-up work.
+reports but does not yet calculate a number. Manufacturing-profile/rule editors remain
+follow-up work;
+the stackup can already record the [solder mask](#solder-mask-entries) such a
+calculation needs.
 The standalone [fabrication profile document and codec](../formats/fabrication-profiles.md)
 are available. Attaching, adopting and pinning profiles on a board remain planned. See
 [project settings and fabrication profiles](../design/pcb-representation.md#project-settings-and-fabrication-profiles)
