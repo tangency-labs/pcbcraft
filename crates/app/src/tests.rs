@@ -69,6 +69,7 @@ mod net_labels;
 mod no_connect;
 mod optional_board;
 mod panel_docking;
+mod pin_pad_counterparts;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
 mod redo_shortcut;

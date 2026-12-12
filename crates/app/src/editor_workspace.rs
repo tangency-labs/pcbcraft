@@ -10,7 +10,10 @@ use egui::{Rect, Ui};
 use pcbcraft_chrome::{editor, grid, shell, workspace};
 use pcbcraft_engine::{
     Session, SheetTarget,
-    board::view::{BoardTarget, BoardView},
+    board::{
+        correspondence::{Source, Status},
+        view::{BoardTarget, BoardView},
+    },
     schematic::Point,
     selection::Selection,
 };
@@ -906,6 +909,29 @@ impl EditorViews {
             return None;
         }
         Some((source, workspace))
+    }
+
+    /// Make a changed inspection the latest selection source, as an edit selection change does,
+    /// so the other views paint its exact counterparts. Nothing is revealed or focused.
+    pub(super) fn inspection_changed(&mut self, id: ViewId) {
+        let Some(workspace) = self.view(id).map(|view| view.workspace) else { return };
+        self.selection_source = Some((id, workspace));
+        self.report_probe = None;
+        self.pending_reveal.clear();
+    }
+
+    /// Exact pin/pad counterparts of the latest source's inspection that view `id` shows: its
+    /// sheet's terminals or its board's visible lands. Only identities the resolver returns are
+    /// used, so an unavailable mapping paints nothing and no owner or other pad stands in.
+    pub(super) fn inspection_counterparts(&self, id: ViewId, session: &Session) -> Vec<Source> {
+        let (Some((source, _)), Some(view)) = (self.probe_source(id, session), self.view(id)) else { return Vec::new() };
+        let found = source.inspection.iter().flat_map(|target| {
+            let found = session.resolve_counterparts(*target, session.revision());
+            // An unavailable mapping keeps its source side in the result: it is not a counterpart.
+            let resolved = found.status == Status::Resolved;
+            found.terminals.into_iter().map(Source::Terminal).chain(found.pads.into_iter().map(Source::Pad)).filter(move |_| resolved)
+        });
+        crate::inspection_selection::shown_among(view, session, found)
     }
 
     /// Resolve an ordinary edit selection and whether it may reveal across sheets.
@@ -2058,6 +2084,7 @@ impl PcbApp {
                         && !self.parts.is_modal()
                         && !egui::Popup::is_any_open(ui.ctx());
                     let highlight = self.views.schematic_paint_highlight(id, &self.session);
+                    let counterparts = self.views.inspection_counterparts(id, &self.session);
                     let net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.schematic.clone());
                     let label = format!("Schematic canvas {}", id.0 + 1);
                     let navigation = self.group_pan_navigation();
@@ -2092,6 +2119,7 @@ impl PcbApp {
                                     &highlight,
                                     net.as_deref(),
                                     &view.inspection,
+                                    &counterparts,
                                     view.filters,
                                     false,
                                     navigation_enabled,

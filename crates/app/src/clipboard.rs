@@ -511,6 +511,7 @@ impl PcbApp {
             &Default::default(),
             None,
             &[],
+            &[],
             self.views.active.filters,
             false,
             true,
