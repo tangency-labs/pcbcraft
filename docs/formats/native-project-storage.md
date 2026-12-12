@@ -376,7 +376,8 @@ offline with them. The project default and a mode for single models are saved in
   in the same edit. When that model cannot be embedded, the edit is not refused,
   because a model never blocks electrical editing: it saves an explicit `link`
   choice for the model instead, which `project.set_model_storage` can change later.
-  So a model an edit pins is never saved as Embed without its bytes.
+  When the project already keeps 4096 model choices, the model keeps its Embed
+  setting without bytes instead, as after an open.
 - **Opening.** A model asset is used only when an embedded record verifies it.
   An asset that is empty, whose bytes differ from its name, or that no embedded
   record uses, never blocks the open and is left out of the next save. Its model

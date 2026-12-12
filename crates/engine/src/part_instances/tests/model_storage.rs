@@ -489,3 +489,26 @@ fn a_restricted_model_sharing_embedded_bytes_is_linked_by_choice() {
         json!({"default":"embed","models":[{"library":"parts-demo","id":"resistor-copy","revision":1,"mode":"link"}]})
     );
 }
+
+/// A placement is never refused for its model, even when the project already keeps the most
+/// model choices: a new model that cannot be embedded then keeps its Embed setting without
+/// bytes, as after an open, and the stored choices stay within the limit.
+#[test]
+fn a_placement_at_the_choice_limit_is_not_refused_for_its_model() {
+    let models: &[(&str, &[u8], &str)] = &[("resistor-body", BODY, "allowed"), ("resistor-copy", BODY, "not_allowed")];
+    let mut session = unplaced(models, library(&[BODY]), Arc::default());
+    place(&mut session, models, 0);
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+    let mut native = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut project: Json = serde_json::from_slice(&native["project.json"]).unwrap();
+    let stale: Vec<Json> = (0..crate::part_instances::model_storage::MAX_MODEL_CHOICES)
+        .map(|index| json!({"library":"stale","id":format!("m{index:04}"),"revision":1,"mode":"link"}))
+        .collect();
+    project["model_storage"]["models"] = json!(stale);
+    native.insert("project.json".into(), project.to_string().into_bytes());
+    session.open_snapshot(decode_documents(&native).unwrap());
+    place(&mut session, models, 1);
+    let storage = &session.inspect()["project"]["model_storage"];
+    assert_eq!(storage["models"].as_array().unwrap().len(), crate::part_instances::model_storage::MAX_MODEL_CHOICES);
+    assert!(storage["models"].as_array().unwrap().iter().all(|choice| choice["library"] == "stale"));
+}

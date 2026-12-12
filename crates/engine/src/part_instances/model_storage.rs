@@ -246,7 +246,8 @@ fn model_bytes(catalog: &Catalog, known: &[&assets::Payloads], record: &ModelRec
 /// Keep the setting true when an edit of `previous` pins a new model. Each model the edit newly
 /// pins whose mode is Embed gets its exact bytes from `catalog` in the same edit; one that cannot
 /// be embedded (its record forbids it, no library holds its bytes, or the total is reached) gets
-/// an explicit Link choice, so a saved Embed always travels with its bytes. Models pinned before
+/// an explicit Link choice, so a saved Embed travels with its bytes unless the project already
+/// keeps [`MAX_MODEL_CHOICES`] choices; then it stays Embed without bytes. Models pinned before
 /// keep their choices. Bytes no pinned Embed model uses are dropped first, so they never count
 /// against the total. Opening another project, edits that leave the parts unchanged and
 /// all-Link projects cost nothing.
@@ -275,15 +276,14 @@ pub(crate) fn embed_new_pins(previous: Option<&Project>, project: &mut Project, 
                 || model_bytes(catalog, &[&payloads], &record)
                     .and_then(|bytes| assets::insert_model(&mut payloads, &record.geometry.sha256, bytes))
                     .is_ok());
-        if !embedded {
+        // At the choice limit the model stays Embed without bytes, as after an open: a model never
+        // refuses an electrical edit.
+        if !embedded && (storage.models.contains_key(&reference) || storage.models.len() < MAX_MODEL_CHOICES) {
             storage.models.insert(reference, ModelMode::Link);
         }
     }
     let default = storage.default;
     storage.models.retain(|_, mode| *mode != default);
-    if storage.models.len() > MAX_MODEL_CHOICES {
-        return Err(CommandError::CapExceeded(format!("A project keeps at most {MAX_MODEL_CHOICES} model choices.")));
-    }
     if storage != *project.model_storage {
         project.model_storage = Arc::new(storage);
     }
