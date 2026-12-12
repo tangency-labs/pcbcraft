@@ -74,9 +74,9 @@ const TYPE_AHEAD_SECONDS: f64 = 1.0;
 /// The row context menu, in the order of [`RowAction::ALL`]. Item `key`s are the live MCP target
 /// suffixes `library_pin_list:pin-{key}:menu:{key}`.
 const ROW_MENU: [RowMenuItem<'static>; 3] = [
-    RowMenuItem { key: "insert_above", label: "Insert pin above", shortcut: "Ctrl+Shift+=", separated: false },
-    RowMenuItem { key: "insert_below", label: "Insert pin below", shortcut: "Ctrl+=", separated: false },
-    RowMenuItem { key: "delete", label: "Delete pin", shortcut: "Ctrl+-", separated: true },
+    RowMenuItem { key: "insert_above", label: "Insert pin above", shortcut: "Ctrl+Shift+=", separated: false, enabled: true },
+    RowMenuItem { key: "insert_below", label: "Insert pin below", shortcut: "Ctrl+=", separated: false, enabled: true },
+    RowMenuItem { key: "delete", label: "Delete pin", shortcut: "Ctrl+-", separated: true, enabled: true },
 ];
 
 /// A key that moves or ends the edit of the current cell.

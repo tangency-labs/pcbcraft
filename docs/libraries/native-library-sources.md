@@ -28,6 +28,11 @@ orderable records; Orderable parts shows the same records as a flat table.
 Select an item to inspect its native drawing or summary, license, available
 revisions and exact dependencies in Preview. File errors and quarantined
 conflicts stay with their source. Browsing does not change project state.
+Right-click a generic or orderable part row and choose **Add to comparison** to
+pick it; the pick stays while you change library or type. After the second pick
+a **Comparison** tab opens beside **Results**, with the same table as the
+[Parts Catalog comparison](#personal-discovery-preferences). **Results** shows the items
+again and keeps the pair; **Close comparison** clears it.
 Compact panes expose Browser, Items and Preview through a shared choice strip.
 Library supports the normal split, open-beside, detach, dock and window paths,
 including beside a Symbol Editor. Like definition editor panes, Library panes
@@ -840,11 +845,16 @@ diagnostics rather than silently choosing another revision.
 | --- | --- |
 | `library.resolve_part` | `library`, `definition`, `definition_revision`. Returns the exact part, symbol, category and package footprints after semantic validation. |
 | `library.parse_quantity` | `quantity`, `value`. Normalizes compatible unit-aware input into exact canonical base-unit JSON. |
-| `library.compare_parts` | `candidates` (exactly two `part` or `manufacturer_part` keys of one category), optional typed `requirements` and optional `present` (field IDs that must have a value). Returns each candidate's part, manufacturer, MPN and packages, then one row per category field with both values, `same`, the requirement and a `pass`, `fail` or `unknown` result per candidate. |
+| `library.compare_parts` | `candidates` (exactly two `part` or `manufacturer_part` keys, each with a category), optional typed `requirements` and optional `present` (field IDs that must have a value). Returns the shared `category` (or `null`), each candidate's `categories` entry, each candidate's part, manufacturer, MPN and packages, then one row per field of either category with `defined`, both values, `same`, the requirement and a `pass`, `fail` or `unknown` result per candidate. |
 
 All three are read-only shared engine operations and need no open project.
-A comparison covers loaded sources only, and both candidates need one shared
-category. Values are canonical, so 0.1 µF and 100 nF compare as the same value.
+A comparison covers loaded sources only, and each candidate needs a category.
+The candidates may come from different libraries and categories. Rows list the
+first candidate's category fields, then the second's other fields. `defined`
+says which candidates' categories define the field; the other side has no value.
+A shared field ID always has one meaning across loaded categories, so its
+values compare; `same` is `null` when a value is missing.
+Values are canonical, so 0.1 µF and 100 nF compare as the same value.
 A missing value is `null`. When that field has a requirement, its result is
 `unknown` and it never satisfies the requirement; a field without a requirement
 has `results: null` and does not affect `suitability`. A field named in `present`
@@ -1092,18 +1102,21 @@ cannot bypass them. When manufacturer and MPN are required, Place stays disabled
 until an eligible orderable option is chosen.
 
 **Add to comparison**, under the details of the selected native part, picks that
-part, or its chosen manufacturer part, as a candidate. After two picks, the large
-catalog shows **Comparison** in place of the parts list: one row per category
+part, or its chosen manufacturer part, as a candidate. The same item in a part
+row's right-click menu picks that row's generic part. After two picks, the large
+catalog opens a **Comparison** tab beside **Results**: one row per category
 field with both values, the requirement and whether the values are the same,
-then each candidate's packages. This is the same comparison as
+then each candidate's packages. **Results** shows the parts list again and keeps
+the pair. This is the same comparison as
 `library.compare_parts` (see [Part definitions and categories](#part-definitions-and-categories)),
 so 0.1 µF and 100 nF are the same value and a missing value reads **Unknown**.
 When **Use placement filters** is on and its category is the candidates'
 category, its parameter filters are the requirements: each value shows
 whether it meets or fails them, and a **Suitability** row sums each candidate up.
-A **Present** filter requires only a value. A missing value never meets a requirement. Two candidates of different
-categories show the reason instead of a table. **Close comparison** returns to the
-parts list. Enter on a focused comparison button presses only that button; it
+A **Present** filter requires only a value. A missing value never meets a requirement.
+Candidates of different categories show their shared fields side by side; a
+field only one category has shows **—** on the other side and no match.
+**Close comparison** clears the pair and returns to the parts list. Enter on a focused comparison button presses only that button; it
 does not also place the selected part. Comparing never changes the project.
 
 A **Categories** list above **Libraries** shows **All categories**, every loaded
