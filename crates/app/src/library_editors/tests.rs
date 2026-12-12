@@ -2991,7 +2991,7 @@ fn apply_local_footprint_notice_uses_live_reference_after_rename() {
 
     let doc_rev = app.library_editors.documents[&doc_id].session.revision();
     app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":doc_id,"expected_revision":doc_rev})).unwrap();
-    assert_eq!(app.message.as_deref(), Some("Applied project-local footprint variant to R42."));
+    assert_eq!(app.message.as_deref(), Some("Applied Project-only footprint variant to R42."));
     let assignments = app.session.project().unwrap().footprint_assignments();
     let applied = assignments.iter().find(|a| a["component"] == component).unwrap();
     assert!(applied["library"].as_str().unwrap().starts_with("project-"));

@@ -506,8 +506,8 @@ pub(crate) const COMMANDS: [Command; 23] = [
     },
     Command {
         id: PREVIEW_LOCAL_FOOTPRINT,
-        title: "Preview project-local footprint variant",
-        summary: "Preview a project-local footprint variant for one part. Validates a forked footprint draft without editing the project or any external library.",
+        title: "Preview Project-only footprint variant",
+        summary: "Preview a Project-only footprint variant for one part. Validates a forked footprint draft without editing the project or any external library.",
         params: &[
             Param { name: "part_instance", summary: "Target part instance ID", required: true, kind: ParamKind::Text },
             Param { name: "item", summary: "Captured native footprint authoring envelope", required: true, kind: ParamKind::AuthoringItem },
@@ -521,8 +521,8 @@ pub(crate) const COMMANDS: [Command; 23] = [
     },
     Command {
         id: APPLY_LOCAL_FOOTPRINT,
-        title: "Apply project-local footprint variant",
-        summary: "Apply a project-local footprint variant to one part. Pins a local footprint (and derived local part when applicable) in one undoable edit.",
+        title: "Apply Project-only footprint variant",
+        summary: "Apply a Project-only footprint variant to one part. Pins a local footprint (and derived local part when applicable) in one undoable edit.",
         params: &[
             Param { name: "part_instance", summary: "Target part instance ID", required: true, kind: ParamKind::Text },
             Param { name: "item", summary: "Captured native footprint authoring envelope", required: true, kind: ParamKind::AuthoringItem },

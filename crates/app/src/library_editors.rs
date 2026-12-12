@@ -933,7 +933,7 @@ impl PcbApp {
         self.views.sync(&self.session);
         self.sync_library_focus();
         self.sync_library_bindings();
-        self.message = Some(format!("Applied project-local footprint variant to {reference}."));
+        self.message = Some(format!("Applied Project-only footprint variant to {reference}."));
         self.repaint_editors(ctx);
         Ok(())
     }
@@ -1310,7 +1310,7 @@ impl PcbApp {
                         tools.push((
                             ToolIcon::Shared("save"),
                             "Apply to part instance",
-                            "Apply this project-local footprint variant to its part instance and return to the layout",
+                            "Apply this Project-only footprint variant to its part instance and return to the layout",
                             can_apply_local,
                         ));
                     }

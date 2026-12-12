@@ -28,7 +28,7 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     let item_bytes = serde_json::to_vec(item_value).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
     let item = crate::authoring::Item::decode(&item_bytes).map_err(CommandError::InvalidParams)?;
     if item.kind != crate::authoring::Kind::Footprint {
-        return Err(CommandError::InvalidParams("Project-local variants apply only to footprint items.".into()));
+        return Err(CommandError::InvalidParams("Project-only variants apply only to footprint items.".into()));
     }
     let native = item.export_native().map_err(CommandError::InvalidParams)?;
     let mut derived: FootprintDefinition = serde_json::from_value(native).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
@@ -74,7 +74,7 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     let new_pads: BTreeSet<&str> = derived.pads.iter().map(|pad| pad.number.as_str()).collect();
     if old_pads != new_pads {
         return Err(CommandError::InvalidParams(
-            "Project-local footprint variants must preserve exact pad identities; add, remove or renumber pads through an explicit part/mapping edit."
+            "Project-only footprint variants must preserve exact pad identities; add, remove or renumber pads through an explicit part/mapping edit."
                 .into(),
         ));
     }
@@ -93,7 +93,7 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     let (derived_selection, origin_part, local_part, package) = if let Some(selection) = &instance.part {
         if selection.manufacturer.is_some() {
             return Err(CommandError::InvalidParams(
-                "Clear the orderable manufacturer part selection before applying a project-local footprint variant.".into(),
+                "Clear the orderable manufacturer part selection before applying a Project-only footprint variant.".into(),
             ));
         }
         let package_id =

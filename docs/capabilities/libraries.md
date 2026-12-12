@@ -110,7 +110,7 @@ Layout **Edit copy** on a placed footprint remembers the targeted part instance.
 Footprint Editor **Apply to part instance** and live `app.library_apply_local_footprint`
 apply the variant and return to the layout. The engine commands
 `library.preview_local_footprint` and `library.apply_local_footprint` preview and
-apply respectively. Apply pins a project-local footprint (and a derived generic
+apply respectively. Apply pins a Project-only footprint (and a derived generic
 part for native parts after clearing any MPN selection) in one undoable edit
 without changing external libraries or sibling instances.
 

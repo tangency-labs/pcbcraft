@@ -331,7 +331,7 @@ a relation, including another one. Apply then returns `unavailable` with
 instead of relations. Nothing changes; resolve the short before you apply again.
 The desktop worker runs the same check before it checks save limits.
 
-## Project-local footprint variants
+## Project-only footprint variants
 
 To customize one part instance's physical footprint without changing any external
 library or sibling instances, select the footprint on the board layout and choose
@@ -345,7 +345,7 @@ Applying a variant pins a fresh immutable footprint under `project-<project-uuid
 at revision `1` with origin provenance recorded in `source.reference`, updates the
 targeted part instance in one project undo step, and returns to the layout. For
 native part instances, an orderable manufacturer part selection must be cleared
-first; applying then derives a project-local generic part revision that preserves
+first; applying then derives a Project-only generic part revision that preserves
 the symbol, category, fixed parameters, terminal mappings and unrelated packages
 while pointing the selected package to the local footprint. Both records appear
 under **Project-only** in the Library browser, survive offline folder and archive
