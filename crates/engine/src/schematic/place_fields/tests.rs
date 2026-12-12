@@ -281,16 +281,14 @@ fn text_under_a_wide_stroke_is_moved() {
     assert_eq!(covering(&s), Vec::<String>::new());
 }
 
-/// Lettering in a symbol's drawing is avoided on the side of its anchor where the canvas draws
-/// it, in every pose.
-#[test]
-fn symbol_lettering_counts_where_its_pose_draws_it() {
+/// A ground symbol at the origin whose drawing is only `lettering`.
+fn lettered(lettering: Value) -> Session {
     let mut s = session();
     let (_, mut docs) = crate::library::bundled_documents().find(|(id, _)| *id == "power").unwrap();
     let mut manifest: Value = serde_json::from_str(&docs["library.json"]).unwrap();
     manifest["id"] = json!("lettered");
     let mut definition: Value = serde_json::from_str(&docs["symbols/gnd.json"]).unwrap();
-    definition["units"][0]["drawing"] = json!([{"type":"text","at_nm":[0,0],"text":"LETTERS","align":"start"}]);
+    definition["units"][0]["drawing"] = json!([lettering]);
     docs.retain(|path, _| path == "library.json");
     docs.insert("library.json".into(), manifest.to_string());
     docs.insert("symbols/gnd.json".into(), definition.to_string());
@@ -302,6 +300,14 @@ fn symbol_lettering_counts_where_its_pose_draws_it() {
         PLACE_SYMBOL,
         json!({"library":"lettered","definition":"gnd","definition_revision":definition.revision(),"definition_digest":digest,"x_nm":0,"y_nm":0}),
     );
+    s
+}
+
+/// Lettering in a symbol's drawing is avoided on the side of its anchor where the canvas draws
+/// it, in every pose.
+#[test]
+fn symbol_lettering_counts_where_its_pose_draws_it() {
+    let mut s = lettered(json!({"type":"text","at_nm":[0,0],"text":"LETTERS","align":"start"}));
     let id = s.project().unwrap().symbols()[0].id();
     let width = text_width("LETTERS", GRID_NM);
     for mirrored in [false, true] {
@@ -321,5 +327,72 @@ fn symbol_lettering_counts_where_its_pose_draws_it() {
             let scene = Scene::new(project);
             assert!(scene.obstacles.iter().any(|obstacle| obstacle.kind == Kind::Symbol && obstacle.extent == lettering), "{rotation} {mirrored}");
         }
+    }
+}
+
+/// A native full stop sits near the baseline, below its anchor, and stays there after a half turn
+/// because the canvas keeps lettering upright.
+#[test]
+fn native_lettering_stays_upright_in_the_scene() {
+    let dot = json!({"type":"text","at":{"x_nm":0,"y_nm":0},"text":".","height_nm":GRID_NM,"rotation":0,"align":"middle"});
+    let mut s = lettered(json!({"type":"graphic","graphic":{"geometry":dot,"stroke_nm":120_000,"fill":"none"}}));
+    let id = s.project().unwrap().symbols()[0].id();
+    for rotation in [0, 180] {
+        run(&mut s, "schematic.move_symbol", json!({"symbol":id,"x_nm":0,"y_nm":0,"rotation":rotation}));
+        let scene = Scene::new(s.project().unwrap());
+        assert!(scene.obstacles.iter().any(|o| o.kind == Kind::Symbol && o.extent.min.y_nm > GRID_NM / 4), "{rotation}");
+        assert!(!scene.obstacles.iter().any(|o| o.kind == Kind::Symbol && o.extent.max.y_nm < -GRID_NM / 4), "{rotation}");
+    }
+}
+
+/// Pin leads count with their drawn width, and a bus entry is avoided along its diagonal.
+#[test]
+fn pin_leads_and_bus_entries_are_obstacles() {
+    let mut s = session();
+    symbol(&mut s, "diode", 0, 0, "1N4148");
+    run(&mut s, "schematic.place_bus_entry", json!({"x_nm":20 * GRID_NM,"y_nm":0,"direction":"down_right"}));
+    let project = s.project().unwrap();
+    let scene = Scene::new(project);
+    let leads: Vec<_> = scene.obstacles.iter().filter(|o| o.kind == Kind::Pin).filter_map(|o| o.leg).collect();
+    assert!(!leads.is_empty() && leads.iter().all(|leg| leg.half_nm == 60_000));
+    let entry = &project.bus_entries()[0];
+    let (a, b) = (entry.at, entry.wire_end());
+    let middle = Point { x_nm: a.x_nm.midpoint(b.x_nm), y_nm: a.y_nm.midpoint(b.y_nm) };
+    let around = |at: Point| Extent {
+        min: Point { x_nm: at.x_nm - 100_000, y_nm: at.y_nm - 100_000 },
+        max: Point { x_nm: at.x_nm + 100_000, y_nm: at.y_nm + 100_000 },
+    };
+    let hit = scene.covered("", "", &around(middle));
+    assert_eq!(hit.iter().map(|&i| &*scene.obstacles[i].id).collect::<Vec<_>>(), [entry.object_id()]);
+    // Beside the diagonal, inside its box.
+    assert!(scene.covered("", "", &around(Point { x_nm: b.x_nm - 150_000, y_nm: a.y_nm + 150_000 })).is_empty());
+}
+
+/// A sheet symbol's title counts only as wide as the canvas shows it.
+#[test]
+fn long_sheet_titles_count_up_to_the_box() {
+    let mut s = session();
+    run(&mut s, crate::hierarchy::CREATE_CHILD, json!({"name":"A very long name for one small sheet box","x_nm":0,"y_nm":0}));
+    let project = s.project().unwrap();
+    let block = &project.sheet_symbols()[0];
+    let right = block.at.x_nm + project.sheet_symbol_size(block).x_nm;
+    let scene = Scene::new(project);
+    let title = scene.obstacles.iter().find(|o| o.kind == Kind::SheetSymbol && o.extent.max.y_nm < block.at.y_nm).expect("the title");
+    assert_eq!((title.extent.min.x_nm, title.extent.max.x_nm), (block.at.x_nm, right));
+    assert_eq!(title.extent.max.y_nm, block.at.y_nm - TITLE_GAP_NM);
+}
+
+/// The gaps of a dashed line are clear, its dashes and the discs of a dotted line are not.
+#[test]
+fn gaps_in_patterned_lines_are_clear() {
+    let around = |x: i64| Extent { min: Point { x_nm: x - 500_000, y_nm: -500_000 }, max: Point { x_nm: x + 500_000, y_nm: 500_000 } };
+    // 2 mm wide: dashes of 8 mm with 5 mm gaps, or dots every 4 mm, all with round ends.
+    for (style, inked, clear) in [("dashed", 4 * MM, 10 * MM + 500_000), ("dotted", 8 * MM, 10 * MM)] {
+        let mut s = session();
+        let points = [json!({"x_nm":0,"y_nm":0}), json!({"x_nm":60 * MM,"y_nm":0})];
+        run(&mut s, "schematic.place_graphic", json!({"shape":{"kind":"line","points":points},"stroke_width_nm":2 * MM,"style":style}));
+        let scene = Scene::new(s.project().unwrap());
+        assert_eq!(scene.covered("", "", &around(inked)).len(), 1, "{style}");
+        assert!(scene.covered("", "", &around(clear)).is_empty(), "{style}");
     }
 }

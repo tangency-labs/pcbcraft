@@ -1808,7 +1808,7 @@ fn paint_symbol(
             Shape::Graphic(graphic) => {
                 let pcbcraft_engine::library_graphics::Geometry::Text { at, .. } = &graphic.geometry else { return false };
                 if step >= theme::SCHEMATIC_MIN_GRID_SPACING {
-                    let text = crate::definition_graphics::symbol_text(graphic, turns, mirrored);
+                    let text = graphic.in_pose(turns, mirrored);
                     crate::definition_graphics::paint_lettering(painter, &fills, *at, project, color, background, |painter, ink| {
                         crate::definition_graphics::paint(
                             painter,

@@ -17,7 +17,11 @@ use super::{
     overlaps::{Extent, symbol_extent},
     place, unplace,
 };
-use crate::{CommandError, Project, Session, library_graphics::Geometry};
+use crate::{
+    CommandError, Project, Session,
+    library_graphics::{Geometry, Graphic},
+    sheet_graphics::SheetGraphic,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -30,6 +34,8 @@ pub const PLACE_FIELDS: &str = "schematic.place_fields";
 
 /// Gap between a body and the text beside it, as automatic placement leaves.
 const GAP_NM: i64 = GRID_NM * 2 / 5;
+/// Gap between a sheet symbol's box and its title, as the canvas draws it.
+const TITLE_GAP_NM: i64 = GRID_NM * 3 / 10;
 /// Distance between successive rows of candidate spots.
 const ROW_NM: i64 = GRID_NM * 3 / 2;
 /// Rows tried outward from each side of the body.
@@ -134,25 +140,35 @@ impl Leg {
 }
 
 /// One thing drawn on the sheet that text must not cover.
-struct Obstacle {
+struct Obstacle<'a> {
     kind: Kind,
     /// The object's stable ID; a field or pin gives its symbol.
     id: Arc<str>,
     extent: Extent,
     /// For a wire, bus or drawing, the leg whose ink counts instead of the whole box.
     leg: Option<Leg>,
+    /// The dashed or dotted drawing `leg` belongs to, whose gaps are clear.
+    pattern: Option<&'a SheetGraphic>,
     /// The field ID, for field text.
     field: Option<Arc<str>>,
     /// Cleared once the field this was has moved.
     live: bool,
 }
 
-impl Obstacle {
+impl Obstacle<'_> {
     /// Whether text filling `area` covers this. Touching edges do not count.
     fn covered_by(&self, area: &Extent) -> bool {
-        match self.leg {
-            Some(leg) => leg.meets(area),
-            None => area.overlaps(&self.extent),
+        match (self.leg, self.pattern) {
+            (None, _) => area.overlaps(&self.extent),
+            (Some(leg), None) => leg.meets(area),
+            // Only the dashes near the text are worked out, and only where the whole line meets it.
+            (Some(leg), Some(drawing)) => {
+                leg.meets(area)
+                    && drawing
+                        .strokes_within([area.min, area.max])
+                        .iter()
+                        .any(|piece| piece.windows(2).any(|ends| Leg { ends: [ends[0], ends[1]], ..leg }.meets(area)))
+            }
         }
     }
 }
@@ -182,8 +198,8 @@ fn crosses(area: &Extent, a: Point, b: Point) -> bool {
 /// The sheet's obstacles, bucketed by cell so each candidate spot is tested only against what is
 /// near it.
 #[derive(Default)]
-struct Scene {
-    obstacles: Vec<Obstacle>,
+struct Scene<'a> {
+    obstacles: Vec<Obstacle<'a>>,
     cells: BTreeMap<(i64, i64), Vec<usize>>,
     large: Vec<usize>,
 }
@@ -197,7 +213,7 @@ fn cells(extent: &Extent) -> Option<impl Iterator<Item = (i64, i64)> + use<>> {
         .then(|| (left..=right).flat_map(move |x| (top..=bottom).map(move |y| (x, y))))
 }
 
-impl Scene {
+impl<'a> Scene<'a> {
     /// Register one drawn object as a live obstacle. It is listed in every cell its box covers,
     /// or once in `large` when the box spans more than [`MAX_CELLS`], so a search of a cell must
     /// also test `large`. `leg` and `field` are as in [`Obstacle`].
@@ -207,7 +223,7 @@ impl Scene {
             Some(cells) => cells.for_each(|cell| self.cells.entry(cell).or_default().push(index)),
             None => self.large.push(index),
         }
-        self.obstacles.push(Obstacle { kind, id: id.clone(), extent, leg, field: field.map(Into::into), live: true });
+        self.obstacles.push(Obstacle { kind, id: id.clone(), extent, leg, pattern: None, field: field.map(Into::into), live: true });
     }
 
     /// Add each straight leg of a path drawn `width_nm` wide.
@@ -225,7 +241,7 @@ impl Scene {
     }
 
     /// Everything drawn on the addressed sheet, with every field where it is drawn now.
-    fn new(sheet: &Project) -> Self {
+    fn new(sheet: &'a Project) -> Self {
         let mut scene = Self::default();
         for symbol in sheet.symbols() {
             let id: Arc<str> = symbol.id().into();
@@ -236,6 +252,12 @@ impl Scene {
                 let (x, y) = place(point.x_nm, point.y_nm, symbol.turns(), symbol.is_mirrored());
                 Point { x_nm: symbol.position.x_nm.saturating_add(x), y_nm: symbol.position.y_nm.saturating_add(y) }
             };
+            let lettering = |graphic: &Graphic| {
+                let upright = graphic.in_pose(symbol.turns(), symbol.is_mirrored());
+                let at = symbol.position;
+                let moved = |point: Point| Point { x_nm: at.x_nm.saturating_add(point.x_nm), y_nm: at.y_nm.saturating_add(point.y_nm) };
+                upright.paths().into_iter().flatten().map(moved).collect::<Vec<_>>()
+            };
             let unit = symbol.unit_definition();
             for shape in &unit.drawing {
                 match shape {
@@ -245,7 +267,7 @@ impl Scene {
                         scene.add(Kind::Symbol, &id, text_box(posed(*at), text, GRID_NM, 0, align, VerticalAlign::Center), None, None);
                     }
                     Shape::Graphic(graphic) if matches!(graphic.geometry, Geometry::Text { .. }) => {
-                        if let Some(extent) = bound(graphic.paths().into_iter().flatten().map(posed)) {
+                        if let Some(extent) = bound(lettering(graphic)) {
                             scene.add(Kind::Symbol, &id, extent, None, None);
                         }
                     }
@@ -255,13 +277,15 @@ impl Scene {
             // The generated pin ink follows the body's own strokes.
             for shape in sheet.symbol_graphics(symbol).into_iter().skip(unit.drawing.len()) {
                 let Shape::Graphic(graphic) = shape else { continue };
-                let paths = graphic.paths().into_iter().map(|path| path.into_iter().map(posed).collect::<Vec<_>>());
                 if matches!(graphic.geometry, Geometry::Text { .. }) {
-                    if let Some(extent) = bound(paths.flatten()) {
+                    if let Some(extent) = bound(lettering(&graphic)) {
                         scene.add(Kind::Pin, &id, extent, None, None);
                     }
                 } else {
-                    paths.for_each(|path| scene.add_path(Kind::Pin, &id, &path, 0));
+                    for path in graphic.paths() {
+                        let path: Vec<_> = path.into_iter().map(posed).collect();
+                        scene.add_path(Kind::Pin, &id, &path, graphic.stroke_nm);
+                    }
                 }
             }
             for field in drawn(sheet, symbol) {
@@ -273,21 +297,20 @@ impl Scene {
             let far = Point { x_nm: block.at.x_nm.saturating_add(size.x_nm), y_nm: block.at.y_nm.saturating_add(size.y_nm) };
             let id: Arc<str> = format!("sheet-symbol-{}", block.id).into();
             scene.add(Kind::SheetSymbol, &id, Extent { min: block.at, max: far }, None, None);
-            // The child's name sits above the box.
-            let name = Point { x_nm: block.at.x_nm, y_nm: block.at.y_nm.saturating_sub(GRID_NM) };
-            scene.add(
-                Kind::SheetSymbol,
-                &id,
-                text_box(name, sheet.child_name(block), GRID_NM, 0, TextAlign::Start, VerticalAlign::Center),
-                None,
-                None,
-            );
+            // The child's name sits above the box and is shortened to its width.
+            let name = Point { x_nm: block.at.x_nm, y_nm: block.at.y_nm.saturating_sub(TITLE_GAP_NM) };
+            let mut title = text_box(name, sheet.child_name(block), GRID_NM, 0, TextAlign::Start, VerticalAlign::Bottom);
+            title.max.x_nm = title.max.x_nm.min(far.x_nm);
+            scene.add(Kind::SheetSymbol, &id, title, None, None);
         }
         for wire in sheet.wires() {
             scene.add_path(Kind::Wire, &wire.id(), &sheet.wire_path(wire), 0);
         }
         for bus in sheet.buses() {
             scene.add_path(Kind::Bus, &bus.object_id(), &bus.points, 0);
+        }
+        for entry in sheet.bus_entries() {
+            scene.add_path(Kind::Bus, &entry.object_id(), &[entry.at, entry.wire_end()], 0);
         }
         for label in sheet.net_labels() {
             let mut shown = label.clone();
@@ -316,11 +339,15 @@ impl Scene {
         // Only the outline counts, so text inside a drawn frame is clear.
         for drawing in sheet.graphics() {
             let graphic = drawing.graphic();
+            let first = scene.obstacles.len();
             for mut path in graphic.paths() {
                 if graphic.closed() && path.first() != path.last() {
                     path.extend(path.first().copied());
                 }
                 scene.add_path(Kind::Drawing, &drawing.object_id(), &path, drawing.stroke_width_nm);
+            }
+            if drawing.pattern_period_nm().is_some() {
+                scene.obstacles[first..].iter_mut().for_each(|obstacle| obstacle.pattern = Some(drawing));
             }
         }
         scene
