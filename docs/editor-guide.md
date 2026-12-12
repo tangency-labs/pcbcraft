@@ -197,7 +197,7 @@ Filters only change which cards show, never the theme in use, and they are not
 saved.
 
 A theme changes the interface: panels, text, accents, fields, the Home page and
-dialogs. The stackup material colours keep PCBCraft's own, picked by the
+dialogs. It also sets the schematic canvas, paper and drawing colours. The stackup material colours keep PCBCraft's own, picked by the
 theme's light or dark base. PCB canvas colours have their own section on
 the same page, described under [PCB colour scheme](#pcb-colour-scheme).
 Agents choose a theme with `app.set_preferences` `theme_file` (an ID from
@@ -223,7 +223,7 @@ Under **Appearance → Schematic canvas**, **Paper background** defaults to
 surround is that colour too and there is no paper shadow; under a shared Craft
 theme the surround is the theme's backdrop and the page casts a shadow, unless
 a custom **Canvas color** is set: that colour then fills the surround too and
-the page has no shadow. **Shaded** uses
+the page has no shadow. A line under the setting says which of the two applies. **Shaded** uses
 the theme's paper fill; **Custom** enables the **Sheet color** picker. **Canvas
 color** changes the schematic editing surface. Both colours follow the active
 theme until overridden, with separate light/dark choices. **Use theme** clears
