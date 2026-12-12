@@ -133,6 +133,7 @@ fn label(kind: Kind) -> &'static str {
         Kind::SilkscreenClearance => "Silkscreen clearance",
         Kind::SilkscreenUnavailable => "Silkscreen check unavailable",
         Kind::RuleArea => "Rule area",
+        Kind::TestPointCoverage => "Test point coverage",
     }
 }
 

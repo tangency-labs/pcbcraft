@@ -256,6 +256,9 @@ pub enum Kind {
     /// A mask opening could not be resolved or measured.
     SilkscreenUnavailable,
     RuleArea,
+    /// A net has fewer usable test points than a request-local requirement asks for; the
+    /// message gives both counts and the reason.
+    TestPointCoverage,
 }
 
 /// Intended membership named by a short or unconnected finding. `net` is snapshot-local
@@ -298,6 +301,9 @@ pub struct Report {
     /// Drill-spacing minimums used by this check; omitted when neither is set.
     #[serde(skip_serializing_if = "super::rules::HoleSpacing::is_empty")]
     pub hole_spacing: super::rules::HoleSpacing,
+    /// The request-local test-point requirement this check applied; omitted without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_points: Option<test_points::Requirement>,
     /// Per-property built-in, saved board-rule or request-local provenance.
     pub sources: BTreeMap<String, super::rules::Source>,
     /// Snapshot-local copper addresses refer to deduplicated class/origin/conflict reports.
@@ -399,6 +405,7 @@ impl Findings {
         Report {
             rules: effective.values,
             hole_spacing: effective.hole_spacing,
+            test_points: effective.test_points,
             sources: effective.sources,
             class_rules,
             violations: listed.into_iter().map(|(_, violation)| violation).collect(),
@@ -779,6 +786,7 @@ impl BoardView<'_> {
 
         let members = fill.as_ref().map_or(&geometry.members, |fill| &fill.members);
         self.check_shorts(&geometry.lands, members, items, &mut found);
+        self.check_test_points(&geometry.lands, members, effective.test_points.as_ref(), &mut found);
 
         // Physical island short diagnostics remain independent of the strict clearance rule.
         for decision in geometry.clearance_pairs(rules.clearance_nm, class_rules.as_ref()) {
@@ -1740,12 +1748,21 @@ impl Session {
             overrides = json!({});
         }
         if let Some(fields) = overrides.as_object_mut() {
-            for name in ["board", "offset", "after", "limit", "fingerprint"] {
+            for name in ["board", "offset", "after", "limit", "fingerprint", "test_points"] {
                 fields.remove(name);
             }
         }
         let page = Page::from_params(params)?;
-        Ok((view, view.resolve_rules(&overrides)?, page))
+        let mut effective = view.resolve_rules(&overrides)?;
+        if let Some(value) = params.get("test_points") {
+            let requirement = test_points::Requirement::parse(value)?;
+            requirement.check_names(view)?;
+            effective.test_points = Some(requirement);
+            // Recorded like a rule override so a captured fabrication run shows that this
+            // check's findings depend on a request-local parameter.
+            effective.sources.insert("test_points".into(), super::rules::Source::Request);
+        }
+        Ok((view, effective, page))
     }
 }
 
@@ -1761,10 +1778,14 @@ pub(crate) mod short_tests;
 #[cfg(test)]
 mod hole_tests;
 
+#[cfg(test)]
+mod test_point_tests;
+
 mod courtyard;
 mod holes;
 pub(crate) mod placement;
 mod silkscreen;
+pub mod test_points;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
 fn edge_order(outside: bool, a: &(Uuid, f64, bool), b: &(Uuid, f64, bool)) -> std::cmp::Ordering {
     let crossing_priority = if outside { std::cmp::Ordering::Equal } else { b.2.cmp(&a.2) };

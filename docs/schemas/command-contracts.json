@@ -9683,6 +9683,35 @@
             "maximum": 9000,
             "minimum": 0,
             "type": "integer"
+          },
+          "test_points": {
+            "additionalProperties": false,
+            "properties": {
+              "default": {
+                "maximum": 1000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "nets": {
+                "additionalProperties": {
+                  "maximum": 1000,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              "purpose": {
+                "enum": [
+                  "assembly",
+                  "fabrication"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "purpose"
+            ],
+            "type": "object"
           }
         },
         "required": [],

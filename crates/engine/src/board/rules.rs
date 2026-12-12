@@ -250,6 +250,9 @@ pub struct Effective {
     /// One explicit source for each typed property, keyed by its stable schema field name. An
     /// unset hole-spacing rule has no source.
     pub sources: BTreeMap<String, Source>,
+    /// A design check's request-local test-point requirement; never saved, omitted when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_points: Option<super::drc::test_points::Requirement>,
 }
 
 impl<'a> BoardView<'a> {
@@ -264,7 +267,7 @@ impl<'a> BoardView<'a> {
         let hole_spacing = self.authored_rules().and_then(|s| s.hole_spacing).unwrap_or_default();
         let set_holes = HOLE_FIELDS.iter().filter(|name| hole_spacing.get(name).is_some());
         let sources = LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).chain(set_holes).map(|name| ((*name).into(), source.clone())).collect();
-        Effective { values, hole_spacing, sources }
+        Effective { values, hole_spacing, sources, test_points: None }
     }
 
     /// Diagnostic overrides replace built-ins on legacy boards; authored hard limits may only
