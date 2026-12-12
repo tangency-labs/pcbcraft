@@ -275,3 +275,25 @@ fn esc_after_a_refused_second_pick_clears_the_refusal_with_the_pick() {
     h.run();
     assert!(!h.state().views.active.board.dimension.tool);
 }
+
+/// Esc that dismisses a shown Add as reference offer also clears its refusal, so the status bar
+/// shows the tool hint again; the tool stays armed until the next Esc.
+#[test]
+fn esc_that_dismisses_the_reference_offer_clears_its_refusal() {
+    let mut h = routable();
+    click_ribbon(&mut h, "Add a dimension between two features", "Place", "Dimension");
+    click_ribbon(&mut h, "Add dimensions as driving", "Place", "Driving");
+    let fp = footprints(&h)[0].clone();
+    let edge = pad_edge(&mut h, &fp);
+    let second = pads(&h)[1];
+    pick(&mut h, edge);
+    pick(&mut h, second);
+    assert!(h.query_by_label("Add as reference").is_some());
+
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert!(h.query_by_label("Add as reference").is_none());
+    assert!(h.query_by_label(HINT).is_some());
+    assert!(h.state().views.active.board.dimension.tool);
+}

@@ -1025,10 +1025,12 @@ impl PcbApp {
         }
     }
 
-    /// Esc for the Dimension tool. Dropping the first pick also clears the status message, which
-    /// can only be about that pick (a refusal that says the pick is still active, say).
+    /// Esc for the Dimension tool. Dropping the first pick or a shown Add as reference offer also
+    /// clears the status message, which can only be about that pick or offer. An unrelated message
+    /// stays when the offer is already hidden.
     pub(super) fn dimension_escape(&mut self) -> bool {
-        let picked = self.views.active.board.dimension.first_name().is_some();
+        let dimension = &self.views.active.board.dimension;
+        let picked = dimension.first_name().is_some() || self.message.as_deref().is_some_and(|message| dimension.offered(message));
         let used = self.views.active.board.dimension.escape(self.message.as_deref());
         if picked {
             self.message = None;
