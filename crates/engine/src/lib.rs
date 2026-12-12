@@ -8600,7 +8600,9 @@ impl Session {
     /// Set component-owned fields through a placed unit. Reference and value are each optional:
     /// an omitted one keeps its current text and is not revalidated, so a value-only edit needs
     /// no current reference. A request naming none of [`SYMBOL_FIELD_EDITS`] is `InvalidParams`
-    /// and changes nothing. A supplied reference must be unique across components; supplied
+    /// and changes nothing. A changed reference must be unique across components (and fails
+    /// validation if another component already shows it), while supplying the component's existing
+    /// reference unchanged is accepted even when that reference is currently duplicated; supplied
     /// fields are bounded single-line text. Optional orientation and center axes
     /// change in the same transaction; omitted placement fields retain their values. Center changes
     /// share Move Symbol's exact contacts and optional healing, preserving attached wires.

@@ -629,3 +629,68 @@ fn device_named_targets_follow_how_windows_reads_them() {
         assert_eq!(target.file_name(), Some(std::ffi::OsStr::new(name)));
     }
 }
+
+/// A completed open captures the opened project's duplicate-reference groups on `file.last`,
+/// so repairing the open project or closing it via `release_project` leaves the completed open
+/// result intact while `project.duplicate_references` reflects live state.
+#[test]
+fn completed_open_retains_captured_duplicate_references_across_repair_and_close() {
+    let mut base = Session::default();
+    base.apply("project.new", &json!({})).unwrap();
+    let sheet = base.project().unwrap().sheet_target().id();
+    for (x_nm, reference) in [(0, "R5"), (STEP * 10, "R6")] {
+        let rev = base.revision();
+        base.apply(
+            pcbcraft_engine::PLACE_SYMBOL,
+            &json!({"sheet": sheet, "definition": "resistor", "x_nm": x_nm, "y_nm": 0, "expected_revision": rev}),
+        )
+        .unwrap();
+        let symbol = base.project().unwrap().symbols().last().unwrap().id();
+        let rev = base.revision();
+        base.apply(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"sheet": sheet, "symbol": symbol, "reference": reference, "expected_revision": rev}))
+            .unwrap();
+    }
+    let mut docs = pcbcraft_engine::persistence::encode_documents(base.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[pcbcraft_engine::persistence::ENTRY_POINT]).unwrap();
+    entry["components"][1]["reference"] = json!("R5");
+    docs.insert(pcbcraft_engine::persistence::ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    let loaded = pcbcraft_engine::persistence::decode_documents(&docs).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("duplicate.pc");
+    save_new(loaded, None, SaveFormat::Archive, path.clone()).unwrap();
+
+    let mut session = Session::default();
+    let mut files = ProjectFiles::default();
+    let (send, receiver) = mpsc::channel();
+    files.job = Some(Job { receiver, revision: session.revision(), operation: "open", destination: Some(path.display().to_string()) });
+    send.send(load(&path).map(Outcome::Opened)).unwrap();
+    assert!(matches!(files.poll(&mut session, &egui::Context::default()), Some(Update::Opened)));
+
+    let opened = files.inspect(&session);
+    let expected = session.inspect()["project"]["duplicate_references"].clone();
+    assert_eq!(expected.as_array().map(Vec::len), Some(1));
+    assert_eq!(expected[0]["reference"], "R5");
+    assert_eq!(opened["last"]["id"], 1);
+    assert_eq!(opened["last"]["operation"], "open");
+    assert_eq!(opened["last"]["status"], "succeeded");
+    assert_eq!(opened["last"]["duplicate_references"], expected);
+
+    // Repairing duplicates clears live project.duplicate_references without mutating file.last.
+    let preview = session
+        .execute(pcbcraft_engine::annotation::PREVIEW, &json!({"expected_revision": session.revision(), "options": {"reset_duplicates": true}}))
+        .unwrap();
+    session.apply(pcbcraft_engine::annotation::APPLY, &json!({"token": preview["token"]})).unwrap();
+    assert!(session.inspect()["project"].get("duplicate_references").is_none());
+    let after_repair = files.inspect(&session);
+    assert_eq!(after_repair["last"]["id"], 1);
+    assert_eq!(after_repair["last"]["duplicate_references"], expected);
+
+    // Closing the project via release_project retains the completed open's path and duplicates.
+    files.release_project();
+    session = Session::default();
+    let after_close = files.inspect(&session);
+    assert_eq!(after_close["last"]["id"], 1);
+    assert_eq!(after_close["last"]["path"], opened["last"]["path"]);
+    assert_eq!(after_close["last"]["duplicate_references"], expected);
+}

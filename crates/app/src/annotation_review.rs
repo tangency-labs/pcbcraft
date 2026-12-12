@@ -39,6 +39,9 @@ pub(super) struct DuplicateNotice {
 }
 
 impl DuplicateNotice {
+    /// Return the cached duplicate-reference notice for the open project, recomputing it when
+    /// the project ID or session revision changes and clearing the cache when no project is open.
+    /// Returns `None` when no project is open or the project has no duplicate references.
     fn text(&mut self, session: &pcbcraft_engine::Session) -> Option<&str> {
         let Some(project) = session.project() else {
             self.cached = None;
@@ -191,6 +194,11 @@ impl PcbApp {
         self.begin_annotation_mode(view, true)
     }
 
+    /// Open the Annotate dialog from `view` for the whole project, with `reset_duplicates`
+    /// pre-selected when requested. Refuses while on Home, while a file or project operation is
+    /// pending, while another dialog is open, or when no project is open; otherwise captures the
+    /// current sheet and selected part instances for scope choices, runs an initial read-only
+    /// preview, and sets `self.dialog` to `Dialog::Annotate`.
     fn begin_annotation_mode(&mut self, view: ViewId, reset_duplicates: bool) -> Result<(), String> {
         if self.home || self.files.busy() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
             return Err("Finish the current dialog or project operation before annotating.".into());

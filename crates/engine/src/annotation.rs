@@ -186,11 +186,15 @@ fn targets<'a>(project: &'a Project, scope: &Scope, options: &Options) -> Vec<Ta
 }
 
 /// Reserve all visible names that won't be edited. With `reset_duplicates`, each duplicate group
-/// keeps one reference (the locked part, or otherwise the first part in annotation order) and
-/// renames only the remaining parts in the group; groups with two or more locked parts report
-/// `duplicate_locked_reference` and stay unchanged. Without `reset_duplicates`, duplicate
-/// originals involving the scope produce a diagnostic and remain unchanged. Proposals only change
-/// display names.
+/// intersecting the scope treats locked claimants and out-of-scope claimants as fixed: groups with
+/// two or more locked claimants report `duplicate_locked_reference` and stay unchanged; groups
+/// with two or more fixed claimants (for example one locked plus one out-of-scope, or two
+/// out-of-scope claimants) report `duplicate_reference` and stay unchanged; when exactly one
+/// claimant is fixed (locked or out-of-scope), that claimant keeps the reference rather than the
+/// first claimant in annotation order; otherwise the first claimant in annotation order keeps it,
+/// and only the remaining claimants in the group are renamed. Without `reset_duplicates`,
+/// duplicate originals involving the scope produce a diagnostic and remain unchanged. Proposals
+/// only change display names.
 fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance>, options: &Options) -> Preview<'a> {
     let mut occupied: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for part in parts {

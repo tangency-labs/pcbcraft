@@ -64,7 +64,8 @@ impl ProjectFiles {
             "Stopped waiting for the open. The current project is unchanged."
         };
         self.completed += 1;
-        self.last = Some(Finished { operation, status: "abandoned", path: destination, error: Some(notice.to_owned()) });
+        self.last =
+            Some(Finished { operation, status: "abandoned", path: destination, error: Some(notice.to_owned()), duplicate_references: Vec::new() });
         Ok(notice.to_owned())
     }
 
