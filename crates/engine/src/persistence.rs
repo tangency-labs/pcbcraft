@@ -18,6 +18,7 @@ use crate::{
 mod archive;
 pub(crate) mod assets;
 pub use archive::ArchiveEncoder;
+pub use assets::{MAX_MODEL_ASSET_BYTES, MAX_MODEL_ASSETS_BYTES, is_model_asset_path};
 mod documents;
 #[cfg(test)]
 pub(crate) use documents::{
@@ -31,10 +32,10 @@ pub mod layout;
 mod part_group_storage;
 pub use documents::{
     CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,
-    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT, SIMULATION_PROJECT_FORMAT,
-    VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents, document_format, encode_documents, has_current_write_formats,
-    is_document_path, migrate_board_layout, project_board_path, project_instances_path, project_layout_root, project_owns_variants,
-    project_registered_board_id,
+    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MAX_STORED_BYTES, MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT,
+    SIMULATION_PROJECT_FORMAT, STORAGE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents, document_format,
+    document_limit, encode_documents, has_current_write_formats, is_document_path, migrate_board_layout, project_board_path, project_instances_path,
+    project_layout_root, project_owns_variants, project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -75,7 +76,7 @@ mod split_tests;
 pub const UNSUPPORTED_PROJECT_LAYOUT: &str = "Unsupported project layout. Open a split project folder, its project.json or project.pc entry point, or a packed project ZIP. Legacy standalone JSON and container-v1 projects remain unsupported.";
 
 /// Maximum number of bytes in a supported project ZIP.
-pub const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
 
 /// JSON document or ZIP package encoding, detected independently of the filename.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1169,6 +1170,7 @@ fn validate_with_hierarchy(
         board: Arc::new(layout),
         named_graph: Arc::default(),
         asset_payloads: Arc::default(),
+        model_storage: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
         via_contacts: Arc::default(),
