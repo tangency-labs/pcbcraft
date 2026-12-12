@@ -730,6 +730,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::COMPLETE_PACKAGES
                 | pcbcraft_engine::part_instances::SET_FIELDS
                 | pcbcraft_engine::JOIN_WIRES
+                | pcbcraft_engine::schematic::place_fields::PLACE_FIELDS
                 | pcbcraft_engine::no_connect::CHECK
                 | pcbcraft_engine::pin_functions::SET
                 | pcbcraft_engine::CHECK_DESIGN

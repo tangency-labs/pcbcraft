@@ -47,6 +47,7 @@ before treating an older plan as implemented behavior.
 | Intentional unused connections | [No-connect markers](schematic/no-connect-markers.md) · [ERC pin-type conflict table](schematic/erc-pin-conflict-table.md) |
 | Redraw selected wires around obstacles | [Wire cleanup](schematic/wire-cleanup.md) |
 | Line up or space out symbols with their wiring | [Align and distribute symbols](schematic/align-distribute.md) |
+| Move reference and value text clear of parts and wires | [Place symbol fields](schematic/place-fields.md) |
 | Free text on sheets | [Text notes](schematic/sheet-text.md) |
 | Schematic-to-board review and airwires | [Single-board updates](pcb/single-board-update.md) · [Accepted board connections](pcb/board-ratsnest.md) |
 | Inspect individual pins and pads | [Per-view inspection selection](schematic/pin-pad-selection.md) |

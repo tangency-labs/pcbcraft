@@ -224,6 +224,10 @@ landings and connectivity changes; a move that joins, splits or renames a net ne
 `allow_connectivity_change: true`. See
 [align and distribute symbols](schematic/align-distribute.md).
 
+`schematic.place_fields` moves reference and value text that covers something to the first
+clear spot around its symbol, for the given `symbols` or the whole sheet, and lists text it
+cannot clear. `dry_run: true` previews it. See [place symbol fields](schematic/place-fields.md).
+
 `schematic.preview_wire_cleanup` and `schematic.clean_up_wires` redraw selected wires
 between their endpoints; see [wire cleanup](schematic/wire-cleanup.md). Cleanup never
 leaves the selection's weighted cost of crossings, bends and length higher than drawn,

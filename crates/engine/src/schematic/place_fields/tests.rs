@@ -1,0 +1,171 @@
+use super::*;
+use crate::{PLACE_SYMBOL, SET_SYMBOL_FIELDS, persistence::encode_documents};
+
+const MM: i64 = 1_000_000;
+
+/// Run one edit at the current revision.
+fn run(s: &mut Session, command: &str, mut params: Value) -> Value {
+    params["expected_revision"] = json!(s.revision());
+    s.execute(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"))
+}
+
+fn session() -> Session {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({})).unwrap();
+    s
+}
+
+/// Place a symbol and give it a value.
+fn symbol(s: &mut Session, definition: &str, x_nm: i64, rotation: u16, value: &str) -> String {
+    run(s, PLACE_SYMBOL, json!({"definition":definition,"x_nm":x_nm,"y_nm":0,"rotation":rotation}));
+    let id = s.project().unwrap().symbols().last().unwrap().id();
+    run(s, SET_SYMBOL_FIELDS, json!({"symbol":id,"value":value}));
+    id
+}
+
+/// Four upright capacitors 5.08 mm apart, whose values reach into the next capacitor.
+fn capacitor_row() -> (Session, Vec<String>) {
+    let mut s = session();
+    let ids = (0..4).map(|i| symbol(&mut s, "capacitor", i * 4 * GRID_NM, 90, "100nF")).collect();
+    (s, ids)
+}
+
+fn report(s: &mut Session, extra: Value) -> Value {
+    run(s, PLACE_FIELDS, extra)["field_placement"].clone()
+}
+
+/// The drawn reference and value texts that still cover something.
+fn covering(s: &Session) -> Vec<String> {
+    let project = s.project().unwrap();
+    let scene = Scene::new(project);
+    let mut found = Vec::new();
+    for symbol in project.symbols() {
+        for field in drawn(project, symbol) {
+            if !scene.covered(&symbol.id(), &field.id, &field_box(symbol.position, &field)).is_empty() {
+                found.push(format!("{} {}", symbol.id(), field.id));
+            }
+        }
+    }
+    found
+}
+
+/// The reported case: crowded capacitors end with every field clear, in one undo step that
+/// keeps bodies and wiring, and the dry run reports the same moves without editing.
+#[test]
+fn crowded_capacitors_get_clear_fields_in_one_undo_step() {
+    let (mut s, _) = capacitor_row();
+    assert!(!covering(&s).is_empty(), "the row starts with covered neighbours");
+    let before = s.snapshot().unwrap();
+    let bytes = encode_documents(before.clone()).unwrap();
+    let revision = s.revision();
+
+    let preview = run(&mut s, PLACE_FIELDS, json!({"dry_run":true}));
+    assert_eq!((preview["dry_run"].clone(), s.revision()), (json!(true), revision));
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    let applied = report(&mut s, json!({}));
+    assert_eq!(applied, preview["field_placement"]);
+    assert_eq!((applied["checked_count"].clone(), applied["blocked_count"].clone()), (json!(8), json!(0)));
+    assert!(applied["moved_count"].as_u64().unwrap() > 0);
+    assert_eq!(covering(&s), Vec::<String>::new());
+    let after = s.snapshot().unwrap();
+    assert!(before.same_connectivity(&after));
+    assert!(before.symbols().iter().zip(after.symbols()).all(|(a, b)| (a.position, a.pins()) == (b.position, b.pins())));
+
+    let settled = s.revision();
+    assert_eq!(report(&mut s, json!({}))["moved_count"], 0);
+    assert_eq!(s.revision(), settled, "nothing left to move adds no undo step");
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+}
+
+/// The result depends on the symbols, not on the order they are listed in.
+#[test]
+fn request_order_does_not_matter() {
+    let (mut s, mut ids) = capacitor_row();
+    let forward = report(&mut s, json!({"symbols":ids,"dry_run":true}));
+    ids.reverse();
+    assert_eq!(report(&mut s, json!({"symbols":ids,"dry_run":true})), forward);
+}
+
+/// Text someone placed stays unless asked for; it is counted as kept.
+#[test]
+fn saved_offsets_are_kept_unless_included() {
+    let mut s = session();
+    let id = symbol(&mut s, "resistor", 0, 0, "10k");
+    let layout = Layout { offset: Some(Point { x_nm: 0, y_nm: 0 }), ..Layout::default() };
+    run(&mut s, SET_SYMBOL_FIELDS, json!({"symbol":id,"field_layout":{"value":layout}}));
+    let kept = report(&mut s, json!({}));
+    assert_eq!((kept["kept_count"].clone(), kept["moved_count"].clone()), (json!(1), json!(0)));
+    let moved = report(&mut s, json!({"include_moved":true}));
+    assert_eq!((moved["kept_count"].clone(), moved["moved"][0]["field"].clone()), (json!(0), json!("value")));
+    assert_eq!(moved["moved"][0]["covers"][0], json!({"kind":"symbol","id":id}));
+    assert_eq!(covering(&s), Vec::<String>::new());
+}
+
+/// Text with no clear spot stays where it is and names what it covers.
+#[test]
+fn blocked_text_stays_and_is_reported() {
+    let mut s = session();
+    let id = symbol(&mut s, "resistor", 0, 0, "10k");
+    let wall = vec!["x".repeat(60); 12].join("\n");
+    // The second note fills the gaps between the first one's lines.
+    for y_nm in [-60 * MM, -52 * MM] {
+        run(&mut s, "schematic.place_text", json!({"text":wall,"x_nm":-100 * MM,"y_nm":y_nm,"height_nm":10 * MM}));
+    }
+    let before = s.snapshot().unwrap();
+    let blocked = report(&mut s, json!({}));
+    assert_eq!((blocked["moved_count"].clone(), blocked["blocked_count"].clone()), (json!(0), json!(2)), "{blocked}");
+    assert_eq!(blocked["blocked"][0]["symbol"], json!(id));
+    assert_eq!(blocked["blocked"][0]["covers"][0]["kind"], "text");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// In every pose the saved offset draws the text at the reported sheet position.
+#[test]
+fn reported_positions_match_the_drawn_text_in_every_pose() {
+    for mirrored in [false, true] {
+        for rotation in [0, 90, 180, 270] {
+            let mut s = session();
+            let id = symbol(&mut s, "resistor", 10 * GRID_NM, rotation, "10k");
+            if mirrored {
+                run(&mut s, "schematic.mirror_symbol", json!({"symbol":id,"axis":"horizontal"}));
+            }
+            let layout = Layout { offset: Some(Point { x_nm: 0, y_nm: 0 }), ..Layout::default() };
+            run(&mut s, SET_SYMBOL_FIELDS, json!({"symbol":id,"field_layout":{"reference":layout,"value":layout}}));
+            let moved = report(&mut s, json!({"include_moved":true}));
+            assert_eq!(moved["moved_count"], 2, "{rotation} {mirrored}: {moved}");
+            let project = s.project().unwrap();
+            let symbol = &project.symbols()[0];
+            for (field, entry) in drawn(project, symbol).iter().zip(moved["moved"].as_array().unwrap()) {
+                let at = Point { x_nm: symbol.position.x_nm + field.offset.x_nm, y_nm: symbol.position.y_nm + field.offset.y_nm };
+                assert_eq!((json!(field.id), json!(at)), (entry["field"].clone(), entry["to"].clone()), "{rotation} {mirrored}");
+            }
+            assert_eq!(covering(&s), Vec::<String>::new(), "{rotation} {mirrored}");
+        }
+    }
+}
+
+/// Unknown and repeated symbols refuse the whole request.
+#[test]
+fn unknown_and_repeated_symbols_are_refused() {
+    let (mut s, ids) = capacitor_row();
+    let before = s.snapshot().unwrap();
+    for symbols in [json!(["symbol-9999"]), json!([ids[0], ids[0]])] {
+        assert!(s.execute(PLACE_FIELDS, &json!({"symbols":symbols,"expected_revision":s.revision()})).is_err());
+    }
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// A leg counts only when it passes through the inside of the text; a slanted one whose box
+/// overlaps the text can still miss it.
+#[test]
+fn legs_count_only_through_the_inside() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let area = Extent { min: p(0, 0), max: p(10, 4) };
+    assert!(crosses(&area, p(-5, 2), p(15, 2)));
+    assert!(crosses(&area, p(5, 2), p(5, 20)));
+    assert!(!crosses(&area, p(-5, 4), p(15, 4)), "along an edge");
+    assert!(crosses(&area, p(-2, -2), p(6, 6)));
+    assert!(!crosses(&area, p(8, -4), p(16, 4)), "past a corner");
+}

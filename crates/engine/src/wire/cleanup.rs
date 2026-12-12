@@ -223,6 +223,11 @@ fn label_box(label: &Label) -> Option<Obstacle> {
     }
 }
 
+/// The `[min, max]` box of [`label_box`], for other planners that keep text clear of labels.
+pub(crate) fn label_extent(label: &Label) -> Option<[Point; 2]> {
+    label_box(label).map(|area| [area.low, area.high])
+}
+
 /// The box a symbol occupies, from its body extent and pin ends. An axis without extent, as
 /// for a body of one straight stroke, is widened by one grid each way: a box without area
 /// would block nothing. `None` without any point.
