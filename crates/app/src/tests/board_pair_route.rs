@@ -133,8 +133,11 @@ fn hover_until_previewed(h: &mut Harness<'_, PcbApp>, point: Point) {
     panic!("no pair preview: {:?}", h.state().views.active.board.tracks.preparation_status());
 }
 
+/// A track's layer, width, start and end.
+type Row = (String, i64, (i64, i64), (i64, i64));
+
 /// The board's copper tracks without their IDs, sorted, for comparing two routes.
-fn geometry(tracks: &[Track]) -> Vec<(String, i64, (i64, i64), (i64, i64))> {
+fn geometry(tracks: &[Track]) -> Vec<Row> {
     let mut rows: Vec<_> = tracks
         .iter()
         .map(|track| (track.layer.to_string(), track.width_nm, (track.start.x_nm, track.start.y_nm), (track.end.x_nm, track.end.y_nm)))
