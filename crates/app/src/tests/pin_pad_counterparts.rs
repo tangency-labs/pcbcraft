@@ -484,3 +484,26 @@ fn an_unavailable_inspection_does_not_follow_a_kept_selection() {
     assert_eq!(placement(&h, pcb), parked, "R1's symbol is not followed to its footprint");
     assert_eq!(h.state().views.view(sch).unwrap().schematic.selection.symbols.len(), 1);
 }
+
+/// A queued Follow from an inspection is dropped when the inspection is pruned before the
+/// other pane paints: hiding every layer of pad 3 does not frame R1's kept footprint instead.
+#[test]
+fn a_pruned_inspection_does_not_follow_a_kept_selection() {
+    let (mut h, sch, pcb) = fixture();
+    let ctx = h.ctx.clone();
+    keep_board_selection(&mut h, sch, pcb);
+    let parked = placement(&h, sch);
+    let land = pad(&h, "3");
+    h.state_mut().select_inspection(pcb, vec![land], "add").unwrap();
+    let layers: Vec<String> = {
+        let project = h.state().session.project().unwrap();
+        let target = h.state().views.view(pcb).unwrap().board.target.unwrap();
+        project.board_view(target).unwrap().layers().iter().map(|record| record.id.to_string()).collect()
+    };
+    for layer in layers {
+        h.state_mut().run_window_command(&ctx, "view.set_layer", &json!({"view":pcb.0,"layer":layer,"visible":false})).unwrap();
+    }
+    h.run();
+    assert!(h.state().views.view(pcb).unwrap().inspection.is_empty(), "hiding the pad's layers prunes the inspection");
+    assert_eq!(placement(&h, sch), parked, "R1's kept footprint is not followed to its symbol");
+}

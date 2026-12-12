@@ -111,6 +111,9 @@ struct PendingReveal {
     target: ViewInput,
     policy: SelectionFollow,
     net: bool,
+    /// The source had an inspection when the reveal was queued. The reveal ends with it, so a
+    /// pruned inspection never hands its queued camera move to a kept edit selection.
+    inspection: bool,
 }
 
 impl Default for EditorViews {
@@ -780,7 +783,8 @@ impl EditorViews {
                 })
                 && let Some(target) = view.input(session)
             {
-                self.pending_reveal.insert(id, PendingReveal { source, target, policy, net });
+                let inspection = self.view(source.view()).is_some_and(|view| !view.inspection.is_empty());
+                self.pending_reveal.insert(id, PendingReveal { source, target, policy, net, inspection });
             }
         }
     }
@@ -1032,7 +1036,8 @@ impl EditorViews {
     }
 
     /// Consume a reveal once, after the target host supplies geometry. Stale inputs, changed
-    /// policies and closed hosts discard it, and each target uses its own coordinate system.
+    /// policies, closed hosts and a pruned source inspection discard it, and each target uses
+    /// its own coordinate system.
     fn reveal_for(&mut self, id: ViewId, session: &Session, policy: SelectionFollow, appearance: &crate::board_appearance::Appearance) -> bool {
         let Some(pending) = self.pending_reveal.remove(&id) else {
             return false;
@@ -1041,6 +1046,7 @@ impl EditorViews {
             || self.owner(id).is_none()
             || self.owner(pending.source.view()).is_none()
             || !self.view(pending.source.view()).is_some_and(|view| view.accepts(pending.source, session))
+            || pending.inspection && self.view(pending.source.view()).is_some_and(|view| view.inspection.is_empty())
             || !self.view(id).is_some_and(|view| view.accepts(pending.target, session))
         {
             return false;
@@ -1223,7 +1229,7 @@ impl EditorViews {
             && let Some(source) = self.view(source).and_then(|view| view.input(session))
             && let Some(target) = self.view(shown).and_then(|view| view.input(session))
         {
-            self.pending_reveal.insert(shown, PendingReveal { source, target, policy, net: false });
+            self.pending_reveal.insert(shown, PendingReveal { source, target, policy, net: false, inspection: inspecting });
         }
         true
     }
