@@ -1224,7 +1224,7 @@ fn pair_matching_saves_under_its_own_board_format() {
         session.execute(UPDATE, &changed).unwrap();
         let saved = save(&session);
         assert!(
-            relabel(&saved, "pcbcraft-board/90", "pcbcraft-board/89").contains("pair skew limits require board format pcbcraft-board/90"),
+            relabel(&saved, "pcbcraft-board/90", "pcbcraft-board/87").contains("pair skew limits require board format pcbcraft-board/90"),
             "{field}"
         );
         args["expected_revision"] = json!(session.revision());

@@ -429,7 +429,7 @@ fn path_members_save_under_their_own_board_format() {
     let grouped = bytes(&session);
     let header = "\"format\": \"pcbcraft-board/89\"";
     assert!(String::from_utf8_lossy(&grouped[&board(&grouped)]).contains(header));
-    assert!(relabel(&grouped, "pcbcraft-board/88").contains("path members require board format pcbcraft-board/89"));
+    assert!(relabel(&grouped, "pcbcraft-board/87").contains("path members require board format pcbcraft-board/89"));
     assert!(relabel(&plain, "pcbcraft-board/89").contains("pcbcraft-board/89 requires one"));
 
     let values = json!(crate::board::rules::Values::default());
