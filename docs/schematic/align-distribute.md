@@ -8,8 +8,9 @@ snap grid spacing (also while snapping is turned off), and through MCP the
 
 ## In the editor
 
-Select two or more symbols, open the **Modify** menu on the Capture tab and
-choose one of:
+Select two or more symbols, then open the **Modify** menu on the Capture tab, or
+right-click one of the selected symbols and open **Align** in the canvas context
+menu. Both offer the same choices, with the same rules:
 
 | Choice | What it does |
 | --- | --- |
@@ -23,8 +24,14 @@ Only the selected symbols decide the arrangement. Wires, net labels and power
 symbols attached to them can still follow them as described below, even when
 they are selected too; selected items that are not attached stay where they
 are. A choice that would change connectivity is refused and the reason appears
-in the status bar. The menu rows are live MCP targets named
-`toolbar:Modify:menu:<choice>`.
+in the status bar. Distribute rows stay disabled until three symbols are
+selected. The context menu offers **Align** only when at least two symbols are
+selected.
+
+The Modify menu rows are live MCP targets named `toolbar:Modify:menu:<choice>`.
+In the canvas context menu, `canvas_menu:<view>:schematic:Align` opens the
+submenu, whose rows are `canvas_menu:<view>:schematic:Align:<choice>`. Both use
+the view's grid and the same commands.
 
 ## How the wiring follows
 

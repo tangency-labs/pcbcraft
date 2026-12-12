@@ -165,6 +165,8 @@ fn layer_choice(ui: &mut egui::Ui, view: BoardView<'_>, zone: &Zone, handle: &st
 
 /// Edit ordinary zone options without issuing a command. Explicit forms keep hidden text and
 /// use the returned pending/invalid status to prevent review of settings not yet committed by the fields.
+/// Turning on Remove unconnected islands clears `min_unconnected_island_area_nm2` and hides its
+/// field, since every unconnected island is then removed.
 pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &str, unit: pcbcraft_chrome::units::Unit, source: (u64, bool)) -> bool {
     use crate::board_panels::properties::{discard_zone_length, zone_length};
     ui.label("Priority");
@@ -233,12 +235,47 @@ pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &st
     }
     let remove = controls::checkbox(ui, &mut options.remove_unconnected_islands, "Remove unconnected islands");
     automation::publish(ui, &remove, format!("{handle}:remove_unconnected_islands"));
+    if options.remove_unconnected_islands {
+        // Every unconnected island is removed, so the area limit has nothing left to decide.
+        options.min_unconnected_island_area_nm2 = 0;
+    } else {
+        ui.label("Unconnected island area limit (mm²)");
+        let (limit, waiting) = scalar(
+            ui,
+            ("Unconnected island area limit", &format!("{handle}:unconnected_island_area_limit")),
+            options.min_unconnected_island_area_nm2,
+            (12, pcbcraft_engine::board::zones::MAX_ISLAND_AREA_NM2, "Enter an area from 0 to 1000000 mm² in whole square nanometres."),
+            source,
+        );
+        if let Some(limit) = limit {
+            options.min_unconnected_island_area_nm2 = limit;
+        }
+        pending |= waiting;
+    }
     pending |= minimum_width(ui, handle, &mut options.min_width_nm, unit, source);
     // Valid but probably unintended settings, such as a width that removes every spoke.
     for warning in options.warnings() {
         controls::warning(ui, &format!("{handle}:minimum_width_warning"), warning.message());
     }
     pending || waiting
+}
+
+/// Clear transient input when the generator first opens or chooses a different layer.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn discard_options_input(ui: &egui::Ui, handle: &str) {
+    use crate::board_panels::properties::discard_zone_length;
+    for (label, suffix) in [("Priority", "priority"), ("Minimum island area", "minimum_island_area")] {
+        ui.data_mut(|data| data.remove::<Scalar>(ui.scope_id().with((label, format!("{handle}:{suffix}").as_str()))));
+    }
+    for (label, suffix) in [
+        ("Clearance", "clearance"),
+        ("Thermal gap", "thermal_gap"),
+        ("Spoke width", "spoke_width"),
+        ("Unconnected island area limit", "unconnected_island_area_limit"),
+        ("Minimum width", "minimum_width"),
+    ] {
+        discard_zone_length(ui, (label, &format!("{handle}:{suffix}")));
+    }
 }
 
 /// The optional fill minimum width: a checkbox enables it with a 0.1 mm starting value, and

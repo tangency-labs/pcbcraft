@@ -930,7 +930,13 @@ fn interrupted(input: &RawInput, scale: f32, checks: Checks) -> Option<&'static 
 }
 
 /// Events produced by a person cancel a queued synthetic gesture instead of mixing owners.
+/// Input-method state changes are not a person's input: the window system reports the IME
+/// opening or closing (an empty preedit) whenever a text field gains or loses focus, including
+/// focus that automation itself moved, so only composed text, a commit or a deletion counts.
 fn physical_input(event: &Event) -> bool {
+    if let Event::Ime(ime) = event {
+        return person_composed(ime);
+    }
     matches!(
         event,
         Event::PointerMoved(_)
@@ -941,12 +947,22 @@ fn physical_input(event: &Event) -> bool {
             | Event::ModifiersChanged(_)
             | Event::Text(_)
             | Event::Paste(_)
-            | Event::Ime(_)
             | Event::MouseWheel { .. }
             | Event::Touch { .. }
             | Event::Zoom(_)
             | Event::Rotate(_)
     )
+}
+
+/// Whether an IME event carries text a person composed. An empty preedit only reports that
+/// the IME opened or closed, as do the legacy enabled and disabled notices.
+#[allow(deprecated)]
+fn person_composed(ime: &egui::ImeEvent) -> bool {
+    match ime {
+        egui::ImeEvent::Preedit { text, .. } => !text.is_empty(),
+        egui::ImeEvent::Commit(_) | egui::ImeEvent::DeleteSurrounding { .. } => true,
+        egui::ImeEvent::Enabled | egui::ImeEvent::Disabled => false,
+    }
 }
 
 impl Action {
