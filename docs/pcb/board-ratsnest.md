@@ -100,7 +100,8 @@ A through via connects, on every layer, to the tracks, vias and pad lands its ro
 pad overlaps. Prim's algorithm selects the shortest Euclidean pair of pads connecting
 each remaining unjoined island to the growing tree (using exact overflow-free squared
 distance and deterministic `(from, to)` tie-breaking), so K unjoined islands produce
-K−1 shortest airwires and zero once fully routed.
+K−1 shortest airwires and zero once fully routed. For P placed pads on a net this costs
+O(P²) distance comparisons and O(P) working memory.
 
 The ratsnest is recomputed after every committed edit (placement, routing, unrouting,
 accepted updates and Undo/Redo), and updated live while routing a track or dragging a
