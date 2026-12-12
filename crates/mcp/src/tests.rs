@@ -5823,3 +5823,58 @@ fn workflow_guide_names_catalog_commands_that_its_bounded_describe_calls_fetch()
     fetched.sort_unstable();
     assert_eq!(fetched, unique, "the calls fetch exactly the commands the guide names, each once");
 }
+
+/// A placement whose new model cannot be embedded succeeds, and the reply names the model and the
+/// reason in its warnings, with inspection off as well as on.
+#[test]
+fn execute_warns_about_a_model_it_could_not_embed() {
+    use pcbcraft_engine::library::{
+        parts::{BOUND_PART_FORMAT, Reference},
+        sources::{LOAD, part_digest},
+    };
+    let mut part: Value = serde_json::from_str(include_str!("../../../examples/native-parts/parts/resistor.json")).unwrap();
+    part["format"] = json!(BOUND_PART_FORMAT);
+    part["packages"]["0603"]["model"] = json!({"kind":"library","definition":{"library":"parts-demo","id":"resistor-body","revision":1},
+        "alignment":{"rotation_mdeg":{"x":0,"y":0,"z":90000}}});
+    let record = json!({"format":"pcbcraft-model/1","library":"parts-demo","id":"resistor-body","revision":1,"name":"resistor-body",
+        "license":"CC0-1.0","source":{"kind":"original","reference":"pcbcraft","locator":"tests"},"redistribution":"not_allowed",
+        "geometry":{"kind":"step","sha256":"ab".repeat(32),"size_bytes":10}});
+    let record: pcbcraft_engine::library::parts::ModelRecord = serde_json::from_value(record).unwrap();
+    let documents = json!({
+        "library.json":include_str!("../../../examples/native-parts/library.json"),
+        "symbols/resistor.json":include_str!("../../../examples/native-parts/symbols/resistor.json"),
+        "footprints/resistor-0603.json":include_str!("../../../examples/native-parts/footprints/resistor-0603.json"),
+        "categories/resistor.json":include_str!("../../../examples/native-parts/categories/resistor.json"),
+        "manufacturer-parts/test-resistor.json":include_str!("../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json"),
+        "parts/resistor.json":part.to_string(),
+        "models/resistor-body.json":record.encode().unwrap(),
+    });
+    let mut probe = Session::default();
+    probe.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+    let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let digest = part_digest(probe.libraries().resolve_part(&reference).unwrap());
+    for inspect in [false, true] {
+        let mut s = Server::new(Box::new(Headless::default()));
+        let mut run = |command: &str, mut params: Value| {
+            if command != "project.new" && command != LOAD {
+                params["expected_revision"] = body(&call(&mut s, "inspect_project", json!({})))["revision"].clone();
+            }
+            let reply = call(&mut s, "execute", json!({"command":command,"params":params,"inspect":inspect}));
+            assert_ne!(reply["isError"], true, "{reply}");
+            reply
+        };
+        run("project.new", json!({"create_board":true}));
+        run(LOAD, json!({"source":"demo","documents":documents}));
+        run("project.set_model_storage", json!({"default":"embed"}));
+        let placed = run(
+            pcbcraft_engine::part_instances::PLACE_PART,
+            json!({"library":"parts-demo","definition":"resistor","definition_revision":1,
+            "definition_digest":digest,"x_nm":0,"y_nm":0}),
+        );
+        let warnings = placed["structuredContent"]["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {placed}"));
+        assert_eq!(warnings.len(), 1, "{placed}");
+        assert_eq!(warnings[0]["code"], "model_not_embedded");
+        assert_eq!(warnings[0]["model"], json!({"library":"parts-demo","id":"resistor-body","revision":1}));
+        assert_eq!(warnings[0]["reason"], "redistribution: not_allowed");
+    }
+}

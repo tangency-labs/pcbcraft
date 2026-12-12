@@ -157,6 +157,20 @@ const NET_ROTATION: Param =
 /// it takes its folder or archive name when first saved (see [`Session::adopt_saved_name`]).
 pub const UNTITLED: &str = "Untitled";
 
+/// Whether `value` lists bounded per-model storage choices: exact model references, each with
+/// link, embed or null.
+fn valid_model_choices(value: &Value) -> bool {
+    value.as_array().is_some_and(|choices| {
+        (1..=part_instances::model_storage::MAX_MODEL_CHOICES).contains(&choices.len())
+            && choices.iter().all(|choice| {
+                choice.as_object().is_some_and(|fields| fields.len() == 2 && fields.contains_key("mode"))
+                    && serde_json::from_value::<library::parts::Reference>(choice["model"].clone())
+                        .is_ok_and(|reference| reference.validate().is_ok())
+                    && (choice["mode"].is_null() || matches!(choice["mode"].as_str(), Some("link" | "embed")))
+            })
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 enum ParamKind {
     ReferenceSides,
@@ -404,6 +418,10 @@ enum ParamKind {
     BomFormat,
     /// Fitted choices by component ID: true, false, or null to follow Base again.
     VariantPopulation,
+    /// A 3D model storage mode: link or embed.
+    ModelStorageMode,
+    /// Per-model storage choices, each an exact model record and link, embed or null.
+    ModelStorageChoices,
     ClassRules,
     ClassSet,
     ClassId,
@@ -735,6 +753,12 @@ impl ParamKind {
             Self::VariantId => non_nil_uuid_schema(),
             Self::VariantSelection => json!({"oneOf":[{"type":"null"},non_nil_uuid_schema()]}),
             Self::BomFormat => json!({"type":"string","enum":board::assembly::bom::FORMATS}),
+            Self::ModelStorageMode => json!({"type":"string","enum":["link","embed"]}),
+            Self::ModelStorageChoices => json!({"type":"array","minItems":1,"maxItems":part_instances::model_storage::MAX_MODEL_CHOICES,
+                "items":{"type":"object","additionalProperties":false,"required":["model","mode"],"properties":{
+                    "model":{"type":"object","additionalProperties":false,"required":["library","id","revision"],
+                        "properties":{"library":Self::LibrarySource.schema(),"id":Self::LibrarySource.schema(),"revision":Self::DefinitionRevision.schema()}},
+                    "mode":{"enum":["link","embed",null]}}}}),
             Self::VariantPopulation => json!({"type":"object","minProperties":1,
                 "propertyNames":{"pattern":"^component-[1-9][0-9]*$"},"additionalProperties":{"type":["boolean","null"]}}),
             Self::OutputRecipeContent => board::output_recipe::schema(),
@@ -1450,6 +1474,10 @@ impl ParamKind {
                 Ok(())
             }
             Self::VariantPopulation => Err("must map one or more component IDs to true, false or null"),
+            Self::ModelStorageMode if matches!(value.as_str(), Some("link" | "embed")) => Ok(()),
+            Self::ModelStorageMode => Err("must be link or embed"),
+            Self::ModelStorageChoices if valid_model_choices(value) => Ok(()),
+            Self::ModelStorageChoices => Err("must list one or more exact model records, each with mode link, embed or null"),
             Self::OutputRecipeContent if board::output_recipe::valid_content(value) => Ok(()),
             Self::OutputRecipeContent => Err("must be valid output recipe content or null"),
             Self::AssemblyProfileId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
@@ -5002,6 +5030,26 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: part_instances::model_storage::SET_MODEL_STORAGE,
+        title: "Set 3D Model Storage",
+        summary: "Choose how the project keeps the geometry of its pinned 3D model records, in one undo step. Link (the default) saves only the record; the bytes come from an installed library. Embed also saves the exact bytes once per hash, so the project opens offline with them. Set the project default, a mode for single models (null follows the default), or both. Every model left in Embed must allow redistribution and have bytes matching its record in the project or an installed library folder; otherwise the edit is refused and names each such model, so keep one linked by choosing link for it in the same edit. Records, bindings and alignment never change.",
+        params: &[
+            Param { required: true, ..EXPECTED_REVISION },
+            Param {
+                name: "default",
+                required: false,
+                summary: "Project default for pinned models: link or embed",
+                kind: ParamKind::ModelStorageMode,
+            },
+            Param {
+                name: "models",
+                required: false,
+                summary: "Per-model choices: an exact pinned model record (library, id, revision) and link, embed or null to follow the default",
+                kind: ParamKind::ModelStorageChoices,
+            },
+        ],
+    },
+    Command {
         id: INSPECT_VARIANTS,
         title: "Inspect Assembly Variants",
         summary: "List the project's assembly variants. Edits nothing. Each has its ID, name, each choice with the part's current reference (null when the part was deleted) and the stale component IDs that refuse the variant's export.",
@@ -5765,6 +5813,8 @@ pub struct Project {
     named_graph: Arc<OnceLock<Connectivity>>,
     /// Exact binary payloads addressed by their project asset paths.
     asset_payloads: Arc<persistence::assets::Payloads>,
+    /// Link or Embed for pinned 3D model records: the project default and per-model choices.
+    model_storage: Arc<part_instances::model_storage::ModelStorage>,
     /// Disposable technical graphics, keyed to immutable board and component allocations.
     board_graphics: Arc<std::sync::Mutex<board::view::GraphicsCache>>,
     /// One disposable fill slot, keyed by immutable board/electrical/rule input allocations.
@@ -6233,6 +6283,12 @@ pub struct Session {
     /// Wire lineage of the latest committed `schematic.draw_wire`, taken by its reply within
     /// the same command; never part of a document or history snapshot.
     wire_lineage: Option<wire::Lineage>,
+    /// Why the latest prepared edit could not embed each model it newly pins in Embed, taken
+    /// when an edit publishes; never part of a document or history snapshot.
+    model_refusals: std::sync::Mutex<Vec<(library::parts::Reference, String)>>,
+    /// The revision an edit published and its warnings for models it newly pins in Embed
+    /// without their bytes; never part of a document or history snapshot.
+    model_notices: (u64, Vec<Value>),
 }
 
 impl Default for Session {
@@ -6261,6 +6317,8 @@ impl Default for Session {
             relocated_net_anchors: BTreeMap::new(),
             observer: None,
             wire_lineage: None,
+            model_refusals: std::sync::Mutex::new(Vec::new()),
+            model_notices: (0, Vec::new()),
         }
     }
 }
@@ -6330,6 +6388,12 @@ impl Session {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Warnings from the edit that published the current revision: one for each model it newly
+    /// pins in Embed whose bytes it could not embed, with the reason. Empty after any later change.
+    pub fn model_notices(&self) -> &[Value] {
+        if self.model_notices.0 == self.revision { &self.model_notices.1 } else { &[] }
     }
 
     /// Unload the current project, retiring its history and revision-bound work while retaining
@@ -6602,6 +6666,7 @@ impl Session {
             | SET_VARIANT_POPULATION
             | DELETE_VARIANT
             | INSPECT_VARIANTS
+            | part_instances::model_storage::SET_MODEL_STORAGE
             | BOM
             | EXPORT_BOM
             | PREVIEW_ASSEMBLY_PROFILE
@@ -6794,6 +6859,7 @@ impl Session {
                 "schematic": if p.sheets.len()==1 {p.inspect_schematic()} else {Value::Null},
             });
             if !p.net_classes.definitions.is_empty() { inspected["net_classes"] = json!(p.net_classes()); }
+            if !p.model_storage.is_default() { inspected["model_storage"] = p.model_storage.inspect(); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
             if !p.net_registry.records.is_empty() {
@@ -7978,6 +8044,7 @@ impl Session {
                     board: Arc::new(Board::for_new_project(params["create_board"].as_bool().unwrap_or(false))?),
                     named_graph: Arc::default(),
                     asset_payloads: Arc::default(),
+                    model_storage: Arc::default(),
                     board_graphics: Arc::default(),
                     board_fill: Arc::default(),
                     via_contacts: Arc::default(),
@@ -8231,6 +8298,7 @@ impl Session {
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
             SET_OUTPUT_RECIPE => self.set_output_recipe(params)?,
             CREATE_VARIANT | RENAME_VARIANT | SET_VARIANT_POPULATION | DELETE_VARIANT => self.edit_variant(id, params)?,
+            part_instances::model_storage::SET_MODEL_STORAGE => self.set_model_storage(params)?,
             INSPECT_VARIANTS => {
                 self.inspect_variants()?;
             }
@@ -9272,6 +9340,7 @@ impl Session {
             allow_unchanged_arcs,
             reconcile,
         )?;
+        self.embed_new_model_pins(&mut project);
         let previous = self.project.as_deref().filter(|p| p.same_document(&project));
         let outer = self.relation_stage == RelationStage::Outer;
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
@@ -9479,6 +9548,13 @@ impl Session {
             self.setup_preview = setup_preview;
             return Err(error);
         }
+        let refused = std::mem::take(&mut *self.model_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let previous = match self.undo.last() {
+            Some(HistoryEntry::Project(previous)) => previous.as_deref(),
+            _ => None,
+        };
+        let notices = part_instances::model_storage::notices(previous, self.project.as_deref(), &refused);
+        self.model_notices = (self.revision, notices);
         if self.undo.len() > MAX_HISTORY {
             self.undo.remove(0);
         }
