@@ -211,8 +211,26 @@ pub fn reference_offset(symbol: &SymbolPlacement, bounds: impl FnOnce() -> [Poin
 fn anchor(symbol: &SymbolPlacement, index: usize, layout: &Layout, bounds: impl FnOnce() -> [Point; 2]) -> (Point, TextAlign, VerticalAlign) {
     match layout.offset {
         Some(offset) => (oriented_offset(symbol, offset), layout.align, VerticalAlign::Center),
-        None => automatic(symbol.turns() % 2 == 1, index, bounds()),
+        None => automatic(side_fields(symbol), index, bounds()),
     }
+}
+
+/// Independent sources can have a vertical pin axis in their unrotated definition.
+/// Resolve that axis from the bound terminals, including the placement's orientation.
+pub fn side_fields(symbol: &SymbolPlacement) -> bool {
+    let fallback = symbol.turns() % 2 == 1;
+    let Some(binding) = &symbol.definition.simulation else { return fallback };
+    if !binding.model.is_source() {
+        return fallback;
+    }
+    let pins = symbol.unit_definition().pins();
+    let [positive, negative] = binding.terminals.as_slice() else { return fallback };
+    let [Some(first), Some(second)] = [positive, negative].map(|terminal| pins.iter().find(|pin| &pin.number == terminal)) else {
+        return fallback;
+    };
+    let delta = Point { x_nm: second.offset.x_nm - first.offset.x_nm, y_nm: second.offset.y_nm - first.offset.y_nm };
+    let delta = oriented_offset(symbol, delta);
+    delta.y_nm.abs() > delta.x_nm.abs()
 }
 
 /// Automatic anchor and justification of the field at drawing `index`, beside the oriented

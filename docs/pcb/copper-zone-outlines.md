@@ -90,8 +90,12 @@ Board → Pour copper** explicitly recalculates it. Circular tracks participate
 as curved copper on their own layer. The status bar shows active
 work or a calculation failure, while zone Properties shows whether current fill
 is ready. Pending or failed fill contributes no copper; a previous revision's
-material is never displayed as current. A closed Board Outline is required. **Layout → Board → Remove pours** removes
-the actual derived copper while retaining zone outlines, so affected airwires
+material is never displayed as current. A closed Board Outline is required. If
+any closed Board Outline contains an arc, including a curved cut-out, fill and
+DRC's zone-fill check report fill as unavailable instead of using arc chords.
+Curved artwork on other layers does not block fill.
+**Layout → Board → Remove pours** removes the actual derived copper while
+retaining zone outlines, so affected airwires
 return. It stays unfilled across edits and DRC until **Pour copper** is used again.
 B pours; Ctrl+B (Command+B on macOS) removes pours. These actions apply to all
 zones on the addressed board, each on every copper layer it is assigned to.
@@ -176,8 +180,9 @@ their analytic cuts. A neighborhood includes every interacting pad and the
 foreign copper that can affect its spokes. The fill still checks the resulting
 plane's islands and connectivity before publishing it for the new board.
 During the preview, the existing pour still describes the board before the edit.
-A non-plated hole gets clearance on every copper layer. Circular tracks participate in zone clearance and connectivity on their copper layer.
-Active teardrops still make fill unavailable.
+A non-plated hole gets clearance on every copper layer. Circular tracks
+participate in zone clearance and connectivity on their copper layer. Active
+teardrops and curved closed Board Outlines still make fill unavailable.
 
 Fill uses the layer's copper envelopes to select nearby clearance shapes. It
 checks each thermal spoke against the local cutouts it can reach. After clipping
@@ -378,11 +383,13 @@ is a polygon in board coordinates. Pass an empty array to clear existing holes.
 
 ## Storage and limits
 
-Current board files use [format 59](../formats/native-project-storage.md#current-board-records),
-or format 70 when a zone has several copper layers (79 when the board also has
-length-matching groups or a solder mask entry). A zone minimum width uses format
-69, or format 75 when the board also has a multi-layer zone, length-matching
-groups or a solder mask entry. A one-layer zone stores
+Current board files use [formats 59–73, 75, 76 and 79–82](../formats/native-project-storage.md#current-board-records)
+(59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes, 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local nets, 67 with windowed paste openings, 68 with via protection, 69 with a zone minimum width, 70 with a zone on several copper layers, 71 with length-matching groups, 72 with solder mask entries, 73 with an unconnected-island area limit, 75 with a zone minimum width together with a zone on several copper layers, length-matching groups or a solder mask entry, 76 with drawing arcs, 79 with a zone on several copper layers together with length-matching groups or a solder mask entry, 80 with a driving placement dimension, 81 with an unconnected-island area limit and a zone on several copper layers, or 82 with that limit and a zone minimum width or driving placement dimension).
+A board with drawing arcs uses 76, which accepts every other record; otherwise,
+when a board has several of these features, the format that accepts all of
+them applies (82 first, then 81, 73, 80, then 75 before 79, then 72, 71, 70, 69 and the lower numbers). For
+example, a board with via protection and drawing arcs uses 76, because 68
+rejects drawing arcs. A one-layer zone stores
 `layer`; a zone on several layers stores `layers` instead, so projects whose
 zones each have one layer save with unchanged bytes. Releases that predate
 format 70 refuse such a board as newer.
@@ -391,7 +398,10 @@ including whether to remove unconnected islands. Older boards load with that
 option off. A board with an unconnected-island area limit on any zone saves as
 format 73, or format 81 when the board also has a zone on several copper layers.
 A board with an unconnected-island area limit and either a zone minimum width
-or a driving placement dimension saves as format 82. Each field is omitted when
+or a driving placement dimension saves as format 82. A board with drawing arcs
+keeps format 85, which accepts the limit too. A board with
+[via stitch groups](stitch-groups.md) saves as format 86, which carries each of
+these zone records. Each field is omitted when
 its option is off, so other boards keep their format and bytes.
 Removing the final zone omits the array. Historical format 20 requires a
 nonempty `zones` array. Folder and archive codecs, recovery, and Undo/Redo

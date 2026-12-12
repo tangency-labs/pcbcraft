@@ -282,7 +282,7 @@ impl PcbApp {
                                     property(ui, "Layer", &layer_name);
                                     property(ui, "Chain", if drawing.closed { "Closed" } else { "Open" });
                                     property(ui, "Vertices", &drawing.points.len().to_string());
-                                    if drawing.closed {
+                                    if drawing.closed && drawing.arcs.is_empty() {
                                         // The dimension rows come last, so disabling here leaves the read-only rows above as they are.
                                         if !can_open {
                                             ui.disable();

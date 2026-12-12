@@ -108,6 +108,7 @@ pub(super) fn import<'a>(
                         net_assignment: None,
                         protection: None,
                         test_points: Default::default(),
+                        stitch_group: None,
                     };
                     via.validate().map_err(|why| bad(&why))?;
                     vias.push(via);

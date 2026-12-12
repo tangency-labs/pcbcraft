@@ -1,6 +1,7 @@
 //! Board-local reference geometry queries. Capturing a job never starts or waits for a pour.
 use super::{
     fill::{Fill, FillObservation, ProblemKind, coverage},
+    reference_intent::{ReferenceBinding, ReferenceBindingState},
     track::Track,
     view::{BoardTarget, BoardView},
     work::{Progress, Source},
@@ -20,41 +21,7 @@ pub mod nets;
 mod tests;
 
 pub use super::fill::coverage::{Coverage, Finding, FindingKind, MatchingComponent, Method, State};
-
-/// One chosen reference: a copper layer and the net whose copper is expected on it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReferenceTarget {
-    pub layer: Uuid,
-    pub net: Uuid,
-}
-
-/// The physical side of the signal layer a reference sits on. Above is toward front; below is
-/// toward back. The direction imposes no adjacency or copper-role requirement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Side {
-    Above,
-    Below,
-}
-
-impl Side {
-    /// The reference must be strictly on this side of the signal, not on the same layer.
-    fn includes(self, signal_position: usize, reference_position: usize) -> bool {
-        match self {
-            Self::Above => reference_position < signal_position,
-            Self::Below => reference_position > signal_position,
-        }
-    }
-
-    /// Stable direction spelling used by authoring and inspection.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Above => "above",
-            Self::Below => "below",
-        }
-    }
-}
+pub use super::reference_intent::{ReferenceSide as Side, ReferenceTarget};
 
 /// Check geometric evidence for a straight track against explicit layer and net references.
 pub const CHECK: &str = "pcb.check_reference_copper";
@@ -90,6 +57,9 @@ pub struct Report {
     pub board: BoardTarget,
     pub track: Uuid,
     pub signal_layer: Uuid,
+    /// Absent for a manual comparison, which never creates or uses a saved reference binding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Uuid>,
     pub fill_generation: Option<u64>,
     pub references: Vec<ResultRow>,
 }
@@ -157,14 +127,28 @@ pub(crate) fn references_schema() -> Value {
     json!({"type":"object","additionalProperties":false,"anyOf":[{"required":["above"]},{"required":["below"]}],"properties":{"above":target,"below":target}})
 }
 
-/// Capture the manual comparison. It is explicit and never reads saved mappings or net lineage.
-fn selection(params: &Value, view: BoardView<'_>, signal_layer: Uuid) -> Result<Sides, CommandError> {
-    let references = params
-        .get("references")
-        .ok_or_else(|| CommandError::InvalidParams("Provide `references` with at least one of `above` or `below`.".into()))?;
-    let sides: Sides = serde_json::from_value(references.clone()).map_err(|error| CommandError::InvalidParams(format!("`references`: {error}")))?;
-    sides.validate_manual(view, signal_layer)?;
-    Ok(sides)
+/// Capture one and only one selection source; approval to inspect an old profile is not approval
+/// to reuse its historical net UUID in a new manual comparison.
+fn selection(params: &Value, view: BoardView<'_>, signal_layer: Uuid) -> Result<(Option<Uuid>, Sides), CommandError> {
+    match (params.get("profile"), params.get("references")) {
+        (Some(_), None) => {
+            let profile = uuid(params, "profile")?;
+            let mapping = view
+                .reference_intent()
+                .profile(profile)
+                .ok_or_else(|| CommandError::NotFound("Unknown board-local reference profile.".into()))?
+                .signal(signal_layer)
+                .ok_or_else(|| CommandError::Unavailable("The selected profile does not define references for the track's layer.".into()))?;
+            Ok((Some(profile), Sides { above: mapping.above, below: mapping.below }))
+        }
+        (None, Some(references)) => {
+            let sides: Sides =
+                serde_json::from_value(references.clone()).map_err(|error| CommandError::InvalidParams(format!("`references`: {error}")))?;
+            sides.validate_manual(view, signal_layer)?;
+            Ok((None, sides))
+        }
+        _ => Err(CommandError::InvalidParams("Provide exactly one of `profile` or `references`.".into())),
+    }
 }
 
 /// What the authored snapshot can establish before inspecting any derived slot.
@@ -174,9 +158,23 @@ enum LayerBasis {
     Unresolved(String),
 }
 
-/// Resolve what the authored snapshot can establish for this reference layer.
-fn layer_basis(view: BoardView<'_>, reference: ReferenceTarget) -> LayerBasis {
-    physical_layer_basis(view, reference.layer)
+/// Resolve saved identity before interpreting physical coverage on this layer.
+fn layer_basis(view: BoardView<'_>, profile: Option<Uuid>, signal_layer: Uuid, side: Side, reference: ReferenceTarget) -> LayerBasis {
+    if let Some(reason) = saved_binding_blocker(view, profile, signal_layer, side) {
+        LayerBasis::Unresolved(reason)
+    } else {
+        physical_layer_basis(view, reference.layer)
+    }
+}
+
+/// A saved UUID is not a current target while its specific binding requires review.
+/// Manual targets have already been validated when captured.
+fn saved_binding_blocker(view: BoardView<'_>, profile: Option<Uuid>, signal_layer: Uuid, side: Side) -> Option<String> {
+    let state = view.reference_binding_state(ReferenceBinding::ProfileSide { profile: profile?, signal_layer, side });
+    (state != Some(ReferenceBindingState::Ready)).then(|| {
+        let state = state.map_or("missing", |state| state.as_str());
+        format!("The saved reference binding is {state}; review its identity in Board Setup.")
+    })
 }
 
 /// A retired or ambiguous authored zone is not an empty layer, even if the fill worker
@@ -230,6 +228,7 @@ fn capture_from_fill(view: BoardView<'_>, layer: Uuid, observation: &FillObserva
 pub struct Job {
     source: Source,
     track: Track,
+    profile: Option<Uuid>,
     pending: std::vec::IntoIter<(Side, ReferenceTarget, Basis)>,
     rows: Vec<ResultRow>,
     total: usize,
@@ -261,12 +260,12 @@ impl Session {
             .and_then(|index| tracks.get(index))
             .cloned()
             .ok_or_else(|| CommandError::NotFound("Choose an existing straight track on the addressed board.".into()))?;
-        let sides = selection(params, view, track.layer)?;
+        let (profile, sides) = selection(params, view, track.layer)?;
         let mut fill = None;
         let pending: Vec<_> = sides
             .iter()
             .map(|(side, reference)| {
-                let basis = match layer_basis(view, reference) {
+                let basis = match layer_basis(view, profile, track.layer, side, reference) {
                     LayerBasis::NoAuthoredZones => Basis::NoAuthoredZones,
                     LayerBasis::Unresolved(reason) => Basis::Observation(Evidence::Unavailable { reason }),
                     LayerBasis::NeedsFill => {
@@ -300,6 +299,7 @@ impl Session {
                 effective,
             },
             track,
+            profile,
             pending: pending.into_iter(),
             rows: Vec::with_capacity(total),
             total,
@@ -367,6 +367,7 @@ impl Job {
                 board: self.source.target(),
                 track: self.track.id,
                 signal_layer: self.track.layer,
+                profile: self.profile,
                 fill_generation: self.fill_generation,
                 references: std::mem::take(&mut self.rows),
             }

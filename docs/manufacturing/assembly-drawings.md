@@ -6,6 +6,16 @@ vector PDF without editing the project. `execute` returns `file` with the sugges
 `sides`, the board sides drawn in page order (`front`, `back`). The caller writes the
 file. The command also runs in a `--read-only` session.
 
+## In the editor
+
+Open **Output Setup** from PCB Layout's **Manufacture → Fabrication** group or from
+**Manufacturing → Review → Package**. Under **Assembly drawing**, choose an optional
+**Notes layer** from the board's User layers, then click **Generate assembly drawing**.
+The editor draws the same PDF as `pcb.export_assembly_drawing` and saves it where the
+fabrication ZIP goes, starting in the project folder; the browser build downloads it.
+The notes choice is not saved in the output recipe. A refusal keeps Output Setup open
+and shows the reason in the status bar.
+
 ## Pages
 
 The PDF has one A4 landscape page per side with placed parts, top first. A side
@@ -35,6 +45,5 @@ Outline, when no part is placed, or when `notes_layer` is not a User layer of th
 
 ## Not yet available
 
-The Manufacture workspace has no entry for this output yet. Board text cannot be
-placed on User layers, so notes print as drawn paths, not searchable text.
+Board text cannot be placed on User layers, so notes print as drawn paths, not searchable text.
 Do-not-populate parts and assembly variants are not marked on the drawing.

@@ -173,6 +173,24 @@ fn self_intersection_collapse_and_fold_are_refused() {
     }
 }
 
+/// An outline with an arc edge is refused whole, since moving vertices would break the arc.
+#[test]
+fn outlines_with_arc_edges_are_refused() {
+    let mut s = configured_session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let params = json!({"layer": outline, "points": [pt(0, 0), pt(40, 0), pt(40, 30), pt(0, 30)], "closed": true,
+        "arcs": [{"edge": 1, "center": pt(40, 15), "direction": "clockwise"}], "expected_revision": s.revision()});
+    s.apply(ADD_DRAWING, &params).unwrap();
+    let curved = s.project().unwrap().boards().next().unwrap().drawings()[0].id;
+    let (revision, original) = (s.revision(), bytes(&s));
+    for params in [json!({"dimension": "width", "value_nm": 50 * MM}), json!({"dimension": "edge_length", "edge": 0, "value_nm": 50 * MM})] {
+        let error = set(&mut s, curved, params).unwrap_err().to_string();
+        assert!(error.contains("arc edges"), "{error}");
+        assert_eq!(s.revision(), revision);
+        assert_eq!(bytes(&s), original);
+    }
+}
+
 /// Shrinking an outer outline is refused when its new edge would cross a cut-out, and also when
 /// the cut-out would end up outside the board without any crossing. Clear resizes still apply.
 #[test]

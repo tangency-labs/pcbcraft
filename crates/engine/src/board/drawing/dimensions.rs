@@ -289,6 +289,11 @@ pub(crate) fn plan_outline_dimension(
     if drawing.text.is_some() {
         return Err(CommandError::InvalidParams(format!("Text drawing {drawing_id} has no outline dimensions.")));
     }
+    if !drawing.arcs.is_empty() {
+        return Err(CommandError::InvalidParams(format!(
+            "Outline drawing {drawing_id} has arc edges; outline dimensions support only straight edges."
+        )));
+    }
     if !drawing.closed || drawing.points.len() < 3 {
         return Err(CommandError::InvalidParams(format!(
             "Outline drawing {drawing_id} is not a closed chain; close the outline before setting its dimensions."

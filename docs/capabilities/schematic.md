@@ -47,7 +47,7 @@
 - M moves a selected whole wire or mixed group while disconnecting contacts to unselected objects
   and preserving internal connections/no-connect markers.
 - G and group dragging retain external connections.
-- Modify menu Align and Distribute line up or space selected symbols on the grid in one undo step,
+- Modify menu and canvas context menu Align and Distribute line up or space selected symbols on the grid in one undo step,
   moving ground stubs with their symbols, sliding T-junctions along rails and refusing connectivity
   changes unless MCP allows them. See [align and distribute symbols](../schematic/align-distribute.md).
 - Drawing-bound overlap warnings with compact amber counts, reference tooltips and a right-click
@@ -62,6 +62,9 @@
   cut relocation, stable cached previews and pan/zoom.
 - A read-only list of nets that cross sheets, with pages and how each arrives (Net Inspector
   **Across sheets**, `nets.sheet_overview`).
+- A read-only, paged list of one sheet's items, optionally only those in a rectangle and of chosen
+  kinds, each as project inspection reports it (`schematic.inspect_sheet`; see
+  [sheet inspection](../automation/board-commands.md#sheet-inspection)).
 
 ### Remaining scope
 
@@ -151,23 +154,27 @@
 - Sheet-set scope, duplicate repair, repeated block occurrences, ranges and board-position annotation
   remain in [#45](https://github.com/tangency-labs/pcbcraft/issues/45).
 
-## Sheet split
+## Sheet split and merge
 
 ### Available
 
-- [Read-only `schematic.preview_split_sheet`](../schematic/hierarchical-sheets.md#preview-a-split-to-a-new-sheet)
-  and [`schematic.split_sheet`](../schematic/hierarchical-sheets.md#move-a-selection-to-a-new-sheet) in the
-  engine and live/headless MCP, and a Move to New Sheet… form from the schematic context menu and
-  Sheets ribbon menu.
+- [Read-only `schematic.preview_split_sheet`](../schematic/hierarchical-sheets.md#preview-a-split-to-a-new-sheet),
+  [`schematic.split_sheet`](../schematic/hierarchical-sheets.md#move-a-selection-to-a-new-sheet),
+  [read-only `schematic.preview_merge_sheet`](../schematic/hierarchical-sheets.md#preview-a-merge-into-the-parent-sheet)
+  and [`schematic.merge_sheet`](../schematic/hierarchical-sheets.md#merge-a-child-sheet-into-its-parent) in the
+  engine and live/headless MCP, plus a Move to New Sheet… form from the schematic context menu and
+  Sheets ribbon menu and a Merge into Parent Sheet… form in the Sheets ribbon menu.
 - Moved symbols, wires and part instances keep their IDs.
-- Boundary nets become hierarchical labels and sheet pins with previewed names and directions;
-  global or power nets need no port.
-- One undo step, refused if the netlist would change.
+- Boundary nets become or fold back through hierarchical labels and sheet pins with previewed
+  names, directions, offsets and conflict checks; global or power nets need no port.
+- One undo step, refused if the netlist would change, on sheet-local name or designator conflicts,
+  when a moved note would show a `@sheet` value (typed or nested) differently on the parent sheet,
+  or when the child sheet has buses or bus entries, which the merge does not move.
 
 ### Remaining scope
 
-- Merging sheets back, choosing port names or directions in the form, and splits that need assembly
-  variants.
+- Choosing port names or directions in the split form, multi-use sheet instances, and splits that
+  need assembly variants.
 
 ## Implementation notes
 
@@ -187,10 +194,14 @@ findings, including unmarked dangling wire ends. Marker edits preserve the actua
 netlist and physical DRC findings. Marked targets block new wires and endpoint
 attachments through both GUI and MCP until the mark is removed; automatic wire
 hover/start is suppressed throughout their magnetic target area. The on-demand ERC report
-(**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a shared rule registry whose
-only rule so far is this no-connect check; the symmetric default [pin-type conflict table](../schematic/erc-pin-conflict-table.md)
-is defined as engine data, while per-net type-conflict/power-driver evaluation, project storage, GUI grid editing and incremental scheduling remain
-with #47/#245/#243.
+(**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs the no-connect check, the
+[bus name and entry check](../schematic/net-labels.md#bus-wires-and-entries) and an
+[unmatched hierarchical label check](../schematic/hierarchical-sheets.md) for labels on sheets
+without a parent placement. The symmetric default
+[pin-type conflict table](../schematic/erc-pin-conflict-table.md) is engine data only.
+Independent parent sheet-pin mismatch checks, per-net type-conflict and power-driver evaluation,
+boundary direction checks, duplicate child sheet-name checks, project storage, GUI grid editing
+and incremental scheduling remain follow-up work (#47/#245/#243).
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)
 cover schematic browsing, Rules, PCB inspection and fitted pad/via/track overlays.
