@@ -115,11 +115,7 @@ pub fn summarize_fill(view: BoardView<'_>, fill: &Fill) -> Result<Vec<ZoneMetric
             filled_area_nm2 += island.region.area().map_err(|e| e.to_string())?.value_nm2.max(0.0);
         }
         let ref_area = reference_area_nm2(&board, board_bounds, board_area, authored)?;
-        let coverage_percent = if ref_area > 0.0 && ref_area.is_finite() {
-            ((filled_area_nm2 / ref_area) * 100.0).clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
+        let coverage_percent = if ref_area > 0.0 && ref_area.is_finite() { ((filled_area_nm2 / ref_area) * 100.0).clamp(0.0, 100.0) } else { 0.0 };
         let stitching_vias = count_stitching_vias(view, zone_fill)?;
         metrics.push(ZoneMetrics {
             id: zone_fill.id,

@@ -11,11 +11,7 @@ use pcbcraft_engine::board::{
     setup::LayerPurpose,
     view::{BoardTarget, BoardView},
 };
-use std::{
-    cmp::Reverse,
-    collections::BTreeMap,
-    sync::Arc,
-};
+use std::{cmp::Reverse, collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 
 /// Identifies one poured zone instance on a specific copper layer.
@@ -169,43 +165,24 @@ impl State {
                     Some(Err(message)) => (FillState::Unavailable(message.clone()), BTreeMap::new()),
                     Some(Ok(fill)) => match summarize_fill(view, fill) {
                         Ok(list) => {
-                            let map = list
-                                .into_iter()
-                                .map(|item| (PourKey { zone: item.id, layer: item.layer }, item))
-                                .collect();
+                            let map = list.into_iter().map(|item| (PourKey { zone: item.id, layer: item.layer }, item)).collect();
                             (FillState::Ready, map)
                         }
                         Err(message) => (FillState::Unavailable(message), BTreeMap::new()),
                     },
                 }
             };
-            self.cache = Some(Cache {
-                target: view.target,
-                revision,
-                fill_enabled,
-                fill: ready_fill,
-                fill_state,
-                net_names,
-                metrics,
-            });
+            self.cache = Some(Cache { target: view.target, revision, fill_enabled, fill: ready_fill, fill_state, net_names, metrics });
         }
 
         let cache = match self.cache.as_ref() {
             Some(cache) => cache,
             None => return FillState::Pending,
         };
-        let copper_layers: Vec<_> = view
-            .layers()
-            .into_iter()
-            .filter(|layer| layer.purpose == LayerPurpose::Copper)
-            .collect();
+        let copper_layers: Vec<_> = view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
         let mut rows: Vec<(usize, PourRow)> = Vec::new();
         for zone in view.zones() {
-            let net = cache
-                .net_names
-                .get(&zone.net)
-                .cloned()
-                .unwrap_or_else(|| board_appearance::unnamed_net(zone.net));
+            let net = cache.net_names.get(&zone.net).cloned().unwrap_or_else(|| board_appearance::unnamed_net(zone.net));
             for (stack_index, layer) in copper_layers.iter().enumerate() {
                 if !zone.on_layer(layer.id) {
                     continue;
@@ -257,12 +234,7 @@ impl State {
             return Rect::NOTHING;
         }
         let fill_state = self.refresh(view, revision, appearance);
-        if enabled
-            && !self.collapsed
-            && !self.rows.is_empty()
-            && !ui.ctx().egui_wants_keyboard_input()
-            && !egui::Popup::is_any_open(ui.ctx())
-        {
+        if enabled && !self.collapsed && !self.rows.is_empty() && !ui.ctx().egui_wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) {
             if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
                 self.step(true);
             } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
@@ -367,11 +339,7 @@ impl crate::PcbApp {
         let Some(board) = self.views.active.board.target.and_then(|target| project.board_view(target)) else {
             return Rect::NOTHING;
         };
-        self.views
-            .active
-            .board
-            .pour_inspector
-            .show(ui, area, view_id, board, revision, &self.board_appearance, enabled)
+        self.views.active.board.pour_inspector.show(ui, area, view_id, board, revision, &self.board_appearance, enabled)
     }
 }
 
@@ -454,10 +422,8 @@ mod tests {
         for view in app.views.all_mut() {
             view.filters_open = false;
         }
-        let mut h = Harness::builder()
-            .with_max_steps(64)
-            .with_size(egui::vec2(1400.0, 900.0))
-            .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        let mut h =
+            Harness::builder().with_max_steps(64).with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
         h.run();
         let edit = |h: &mut Harness<'_, PcbApp>, cmd: &str, mut params: serde_json::Value| {
             params["expected_revision"] = json!(h.state().session.revision());
@@ -478,11 +444,7 @@ mod tests {
             symbols.push(symbol);
         }
         for terminal in ["1", "2"] {
-            edit(
-                &mut h,
-                CONNECT_PINS,
-                json!({"from":{"symbol":symbols[0],"terminal":terminal},"to":{"symbol":symbols[1],"terminal":terminal}}),
-            );
+            edit(&mut h, CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":terminal},"to":{"symbol":symbols[1],"terminal":terminal}}));
         }
         edit(&mut h, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
         edit(&mut h, INITIALIZE_BASELINE, json!({}));
@@ -600,18 +562,10 @@ mod tests {
         }
 
         // Verify accessible row labels expose the exact formatted column values.
-        let label_a = format!(
-            "Pour {} on {} priority 10 pieces 3 coverage {} stitching vias 2",
-            rows[0].net,
-            rows[0].layer,
-            chrome::format_coverage(cov_a)
-        );
-        let label_b = format!(
-            "Pour {} on {} priority 5 pieces 1 coverage {} stitching vias 1",
-            rows[1].net,
-            rows[1].layer,
-            chrome::format_coverage(cov_b)
-        );
+        let label_a =
+            format!("Pour {} on {} priority 10 pieces 3 coverage {} stitching vias 2", rows[0].net, rows[0].layer, chrome::format_coverage(cov_a));
+        let label_b =
+            format!("Pour {} on {} priority 5 pieces 1 coverage {} stitching vias 1", rows[1].net, rows[1].layer, chrome::format_coverage(cov_b));
         assert_eq!(h.get_by_label(&label_a).accesskit_node().toggled(), Some(Toggled::False));
         assert_eq!(h.get_by_label(&label_b).accesskit_node().toggled(), Some(Toggled::False));
 

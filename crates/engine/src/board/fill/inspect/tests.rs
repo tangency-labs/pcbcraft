@@ -61,7 +61,10 @@ fn default_output_is_the_unchanged_status_report() {
     let result = ready["zone_fill"]["result"].as_object().unwrap();
     assert_eq!(result.keys().collect::<Vec<_>>(), ["problems", "state", "zones"]);
     let zone = result["zones"][0].as_object().unwrap();
-    assert_eq!(zone.keys().collect::<Vec<_>>(), ["coverage_percent", "dropped", "id", "islands", "layer", "net", "priority", "removed", "stitching_vias"]);
+    assert_eq!(
+        zone.keys().collect::<Vec<_>>(),
+        ["coverage_percent", "dropped", "id", "islands", "layer", "net", "priority", "removed", "stitching_vias"]
+    );
 }
 
 /// Every returned piece is the fill model's own boundary: lines by start vertex and arcs kept
@@ -234,16 +237,16 @@ fn inspect_zone_fill_reports_coverage_and_stitching_vias_for_two_pours_and_three
     let target_b = json!({"kind":"derived","anchor":nets[1]["anchor"]});
 
     // Pour 1 (20 mm x 16 mm = 320 mm^2, priority 10) on Top, split into 3 pieces by one track path.
-    let pour_a = [[2_000_000, 2_000_000], [22_000_000, 2_000_000], [22_000_000, 18_000_000], [2_000_000, 18_000_000]]
-        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let pour_a =
+        [[2_000_000, 2_000_000], [22_000_000, 2_000_000], [22_000_000, 18_000_000], [2_000_000, 18_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
     let options_a = Options { connection: Connection::Solid, priority: 10, clearance_nm: Some(200_000), ..Options::default() };
     s.apply(ADD_ZONE, &json!({"layer":top,"target":target_a,"points":pour_a,"options":options_a,"expected_revision":s.revision()})).unwrap();
     let zone_a = view(&s).zones().last().unwrap().id;
 
     // Single U-shaped track (0.4 mm wide + 0.2 mm clearance each side = 0.8 mm cut per leg)
     // crossing Pour 1 vertically at x=8 mm and x=16 mm -> 3 pieces, cut area = 2 * 0.8 * 16 = 25.6 mm^2.
-    let split_track = [[8_000_000, 1_000_000], [8_000_000, 19_000_000], [16_000_000, 19_000_000], [16_000_000, 1_000_000]]
-        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let split_track =
+        [[8_000_000, 1_000_000], [8_000_000, 19_000_000], [16_000_000, 19_000_000], [16_000_000, 1_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
     s.apply(ADD_TRACKS, &json!({"layer":top,"points":split_track,"width_nm":400_000,"expected_revision":s.revision()})).unwrap();
 
     // Two stitching vias on net A inside Pour 1 (pieces 1 and 2) + one net A via outside Pour 1.
