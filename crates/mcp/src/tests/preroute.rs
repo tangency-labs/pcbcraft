@@ -1,10 +1,33 @@
 //! MCP parity tests for read-only `pcb.preroute_check` (headless and live editor).
 
 use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, Session, SessionScope, board::preroute::PREROUTE_CHECK};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::{OpenEditor, body, call, call_editor};
-use crate::{Headless, Server};
+use super::{body, call};
+use crate::{
+    Headless, Server,
+    live::{Editor, call_editor},
+};
+
+struct OpenEditor(Session);
+
+impl Editor for OpenEditor {
+    fn session(&mut self) -> &mut Session {
+        &mut self.0
+    }
+    fn refusal(&self, _command: &str) -> Option<String> {
+        None
+    }
+    fn window_commands(&self) -> Vec<Value> {
+        vec![]
+    }
+    fn inspect(&self) -> Value {
+        json!({})
+    }
+    fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), crate::Failure> {
+        Err("not a window command".into())
+    }
+}
 
 /// Headless read-only MCP and live editor MCP expose identical `pcb.preroute_check` reports
 /// without modifying revision or undo history.
