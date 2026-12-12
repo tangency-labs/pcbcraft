@@ -76,7 +76,8 @@ An edit can keep them, but cannot add a net that is not current.
 A path member is checked against the board only when an edit adds it: both
 pads must be placed and on a net, and one chain of two-pad series parts must
 join their nets, chosen as `pcb.measure_signal_path` chooses it without
-`through`. Unrouted copper is allowed. A path whose footprint is later removed,
+`through`. The edit does not read copper, so unrouted or invalid copper is left to
+the report. A path whose footprint is later removed,
 or whose chain later becomes ambiguous, stays in the group and is reported as
 unmeasured.
 
@@ -146,7 +147,7 @@ A refused edit changes nothing. Validation refusals use the code
 | `unknown_pair` | A pair member the edit adds is not a differential pair in the board's registry. |
 | `pair_needs_review` | A pair member the edit adds is marked `needs_review`. |
 | `pair_net_in_group` | The group lists a pair and one of that pair's own nets. |
-| `no_series_chain` | A path member the edit adds has no single chain of two-pad series parts between its pads: none, or a tie. The message carries the measurement's reasons. |
+| `no_series_chain` | A path member the edit adds has no single chain of two-pad series parts between its pads: none, or a tie. The message carries the reasons. |
 | `reference_not_member` | The reference is not one of the members. |
 | `reference_required` | `relative_to_reference` without a reference. |
 | `non_positive_tolerance` | `length_nm` is zero or negative. |

@@ -664,6 +664,32 @@ fn pair_skew_limit_fails_a_skewed_pair() {
     }
 }
 
+/// Adding paths chooses their series chains without reading copper, whatever the number of paths;
+/// the report is what prepares it, and it finds the same chains.
+#[test]
+fn adding_path_members_reads_no_copper() {
+    use crate::board::power::voltage_drop::graph::PREPARED;
+    let (mut session, ends, _) = two_paths(0);
+    let prepared = PREPARED.get();
+    let mut params = json!({"expected_revision":session.revision(),"name":"RGMII TX","members":[path(&ends[0]),path(&ends[1])],
+        "tolerance":{"kind":"absolute","length_nm":1_000_000}});
+    let group = session.execute(CREATE, &params).unwrap()["matching_group"]["id"].clone();
+    params["group"] = group.clone();
+    params["expected_revision"] = json!(session.revision());
+    params["members"] = json!([path(&ends[0]), path(&(ends[1].1.clone(), ends[1].0.clone()))]);
+    session.execute(crate::board::matching_groups::UPDATE, &params).unwrap();
+    params["expected_revision"] = json!(session.revision());
+    params["members"][1] = json!({"kind":"path","from":ends[0].0,"to":ends[1].1});
+    let error = session.execute(crate::board::matching_groups::UPDATE, &params).unwrap_err();
+    assert_eq!(error.details()["reason"], "no_series_chain");
+    assert!(error.to_string().contains("no chain of two-pad series parts joins net"), "{error}");
+    assert_eq!(PREPARED.get(), prepared, "an edit must not prepare board copper");
+
+    let report = session.execute(REPORT, &json!({"group":group})).unwrap();
+    assert_eq!(PREPARED.get(), prepared + 1);
+    assert_eq!(report["matching_group_report"]["groups"][0]["status"], "pass");
+}
+
 /// Removing a footprint a path ends at keeps the group and its member. The report names the path
 /// as unavailable, and the board still saves and reopens.
 #[test]

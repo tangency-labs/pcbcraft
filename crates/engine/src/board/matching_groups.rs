@@ -9,6 +9,7 @@
 use crate::{
     CommandError, Project, Session,
     board::{
+        route_length::signal_path::PlacedFootprints,
         view::BoardTarget,
         work::{Progress, Source},
     },
@@ -416,17 +417,20 @@ fn is_current(net: Uuid, registry: &Registry) -> bool {
     registry.canonical_record(net).is_some_and(|record| matches!(record.state, State::Active {}))
 }
 
-/// A member the edit adds must be measurable now: a net must be current, a pair must exist in
-/// the board's registry with active intent, and a path's pads must be placed on the board, each
-/// on a net, with one choosable chain of two-pad series parts between them (unrouted copper is
-/// allowed). Members the group already had may have retired, lost a pad or lost their pair
-/// since, and keep their stored identity.
+/// Check the members an edit adds: a net must be current, a pair must exist in the board's
+/// registry with active intent, and a path's pads must be placed on the board, each on a net,
+/// with one choosable chain of two-pad series parts between them, as `pcb.measure_signal_path`
+/// chooses it. Copper is not read, so routing errors are left to the report. Members the group
+/// already had may have retired, lost a pad or lost their pair since, and keep their stored
+/// identity.
 ///
-/// A path whose chain is missing or tied is refused as `no_series_chain`, with the
-/// measurement's reasons in the message.
+/// A path whose chain is missing or tied is refused as `no_series_chain`, with the selection's
+/// reasons in the message.
 fn check_added_members(group: &MatchingGroup, previous: Option<&MatchingGroup>, project: &Project, target: BoardTarget) -> Result<(), CommandError> {
     let registry = &project.net_registry;
     let added = group.members.iter().filter(|member| previous.is_none_or(|previous| !previous.members.contains(member)));
+    // Read once, on the first added path, however many paths the edit adds.
+    let mut footprints = None;
     for member in added {
         match *member {
             Member::Net { net } => {
@@ -434,12 +438,21 @@ fn check_added_members(group: &MatchingGroup, previous: Option<&MatchingGroup>, 
                     return Err(Refusal::InactiveNet.into());
                 }
             }
-            Member::Path { from, to } => check_path(project, target, from, to)?,
             Member::Pair { pair } => {
                 let stored = find_pair(registry, pair).ok_or(Refusal::UnknownPair)?;
                 if !matches!(stored.state, PairState::Active {}) {
                     return Err(Refusal::PairNeedsReview.into());
                 }
+            }
+            Member::Path { from, to } => {
+                let footprints = match &footprints {
+                    Some(footprints) => footprints,
+                    None => {
+                        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+                        footprints.insert(PlacedFootprints::new(view))
+                    }
+                };
+                check_path(footprints, from, to)?;
             }
         }
     }
@@ -459,30 +472,22 @@ fn check_pair_nets(group: &MatchingGroup, registry: &Registry) -> Result<(), Ref
     if overlaps { Err(Refusal::PairNetInGroup) } else { Ok(()) }
 }
 
-/// Check one added path member against the board; see [`check_added_members`].
-fn check_path(project: &Project, target: BoardTarget, from: PadRef, to: PadRef) -> Result<(), CommandError> {
-    let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-    for pad in [from, to] {
-        let footprint = format!("footprint-{}", pad.footprint);
-        let placed = view
-            .footprints()
-            .find(|placed| placed.id == footprint)
-            .and_then(|placed| placed.pads.into_iter().find(|candidate| candidate.number == pad.pad.as_str()))
-            .ok_or(Refusal::UnknownPad)?;
-        if placed.net_membership.is_none() {
+/// Check one added path member; see [`check_added_members`].
+fn check_path(footprints: &PlacedFootprints<'_>, from: PadRef, to: PadRef) -> Result<(), CommandError> {
+    let (from, to) = (from.geometry_name(), to.geometry_name());
+    for pad in [&from, &to] {
+        if !footprints.has_net(pad).ok_or(Refusal::UnknownPad)? {
             return Err(Refusal::PadWithoutNet.into());
         }
     }
-    let report = crate::board::route_length::signal_path_report(project, view, &from.geometry_name(), &to.geometry_name())?;
-    let chosen = report["segments"].as_array().is_some_and(|segments| !segments.is_empty());
-    if !chosen {
-        let reasons: Vec<&str> = report["reasons"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        return Err(CommandError::InvalidValue {
-            reason: "no_series_chain",
-            message: format!("A path member needs one chain of two-pad series parts between its pads: {}", reasons.join("; ")),
-        });
+    let reasons = footprints.chain_refusal(&from, &to)?;
+    if reasons.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    Err(CommandError::InvalidValue {
+        reason: "no_series_chain",
+        message: format!("A path member needs one chain of two-pad series parts between its pads: {}", reasons.join("; ")),
+    })
 }
 
 /// Validate a board's saved groups: each group's rules, canonical member order, and unique
