@@ -1631,7 +1631,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let has_exact_lineage = board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage());
     if !curved_vocabulary && (board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT) != has_exact_lineage {
-        return Err("board.json: exact reference review requires board format 84, 85, 86, 87 or 88; format 84 requires at least one exact review".into());
+        return Err(
+            "board.json: exact reference review requires board format 84, 85, 86, 87 or 88; format 84 requires at least one exact review".into(),
+        );
     }
     // Formats 69 and 75 require a zone minimum width; formats 80, 82, 83, 84, 85, 86 and 87 also
     // accept one, and every other format refuses one.

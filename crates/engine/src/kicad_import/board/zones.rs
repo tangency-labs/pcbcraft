@@ -124,7 +124,15 @@ pub(super) fn import(
         for (index, layer) in layers.into_iter().enumerate() {
             let id = if index == 0 { first } else { crate::fresh_id()? };
             references.insert(id, (record, layer_names[&layer]));
-            imported.push(Zone { id, layers: vec![layer], net, points: points.clone(), holes: holes.clone(), options: options.clone(), outline_tie: None });
+            imported.push(Zone {
+                id,
+                layers: vec![layer],
+                net,
+                points: points.clone(),
+                holes: holes.clone(),
+                options: options.clone(),
+                outline_tie: None,
+            });
         }
         for note in &record.omissions {
             report.note(&format!("{}: {note}", record.label));

@@ -690,17 +690,15 @@ fn tied_plane_with_pullback_tracks_outline_edits_in_same_undo_step_until_broken(
     // Direct outline/hole edits and independent moves are refused while tied.
     let custom_points = STOCK.map(|[x_nm, y_nm]| Point { x_nm, y_nm });
     let rev = s.revision();
-    assert!(refuses(&mut s, SET_ZONE, &json!({"board":board,"expected_revision":rev,"zone":zone_id,"points":custom_points}))
-        .to_string()
-        .contains("Break the outline tie"));
+    let err = refuses(&mut s, SET_ZONE, &json!({"board":board,"expected_revision":rev,"zone":zone_id,"points":custom_points}));
+    assert!(err.to_string().contains("Break the outline tie"));
     let rev = s.revision();
-    assert!(refuses(
+    let err = refuses(
         &mut s,
         MOVE_ITEMS,
-        &json!({"board":board,"expected_revision":rev,"items":{"zones":[zone_id]},"dx_nm":1_000_000,"dy_nm":0})
-    )
-    .to_string()
-    .contains("Break the outline tie"));
+        &json!({"board":board,"expected_revision":rev,"items":{"zones":[zone_id]},"dx_nm":1_000_000,"dy_nm":0}),
+    );
+    assert!(err.to_string().contains("Break the outline tie"));
 
     // 1. Moving the right outline edge by +2 mm via pcb.set_drawing moves the tied plane edge
     // by exact +2 mm in the same undo step.
@@ -738,21 +736,28 @@ fn tied_plane_with_pullback_tracks_outline_edits_in_same_undo_step_until_broken(
     let shifted_plane: Vec<Point> = moved_plane.iter().map(|p| Point { x_nm: p.x_nm + 1_000_000, y_nm: p.y_nm + 2_000_000 }).collect();
     assert_eq!(view(&s).zones()[0].points, shifted_plane);
     // Moving outline + tied zone together also succeeds cleanly.
-    s.apply(
-        MOVE_ITEMS,
-        &json!({"board":board,"expected_revision":s.revision(),"items":{"drawings":[outline_id],"zones":[zone_id]},"dx_nm":-1_000_000,"dy_nm":-2_000_000}),
-    )
-    .unwrap();
+    let move_both = json!({
+        "board": board,
+        "expected_revision": s.revision(),
+        "items": {"drawings": [outline_id], "zones": [zone_id]},
+        "dx_nm": -1_000_000,
+        "dy_nm": -2_000_000,
+    });
+    s.apply(MOVE_ITEMS, &move_both).unwrap();
     assert_eq!(view(&s).zones()[0].points, moved_plane);
 
     // 3. Chamfering Board Outline corners updates the tied plane in the same undo step; dry_run is read-only.
     let before_chamfer = s.snapshot().unwrap();
-    let chamfer_preview = s
-        .execute(
-            EDIT_OUTLINE_CORNERS,
-            &json!({"board":board,"expected_revision":s.revision(),"drawing":outline_id,"style":"chamfer","size_nm":2_000_000,"corners":[0],"dry_run":true}),
-        )
-        .unwrap();
+    let chamfer_dry = json!({
+        "board": board,
+        "expected_revision": s.revision(),
+        "drawing": outline_id,
+        "style": "chamfer",
+        "size_nm": 2_000_000,
+        "corners": [0],
+        "dry_run": true,
+    });
+    let chamfer_preview = s.execute(EDIT_OUTLINE_CORNERS, &chamfer_dry).unwrap();
     assert_eq!(chamfer_preview["outline_corners"]["changed"], true);
     assert!(Arc::ptr_eq(&before_chamfer, &s.snapshot().unwrap()));
     let rev = s.revision();
@@ -773,45 +778,32 @@ fn tied_plane_with_pullback_tracks_outline_edits_in_same_undo_step_until_broken(
     let outline_layer = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
     let open_pts: Vec<_> = CUTOUT[..3].iter().map(|&[x_nm, y_nm]| Point { x_nm, y_nm }).collect();
     let rev = s.revision();
-    assert!(refuses(&mut s, ADD_DRAWING, &json!({"board":board,"expected_revision":rev,"layer":outline_layer,"points":open_pts,"closed":false}))
-        .to_string()
-        .contains("open paths"));
+    let err = refuses(&mut s, ADD_DRAWING, &json!({"board":board,"expected_revision":rev,"layer":outline_layer,"points":open_pts,"closed":false}));
+    assert!(err.to_string().contains("open paths"));
 
     // 5. Deleting the Board Outline alone refuses while the tied zone exists; deleting both together succeeds.
     let rev = s.revision();
-    assert!(refuses(&mut s, DELETE_DRAWING, &json!({"board":board,"expected_revision":rev,"drawing":outline_id}))
-        .to_string()
-        .contains("closed Board Outline"));
+    let err = refuses(&mut s, DELETE_DRAWING, &json!({"board":board,"expected_revision":rev,"drawing":outline_id}));
+    assert!(err.to_string().contains("closed Board Outline"));
     let rev = s.revision();
-    assert!(refuses(
-        &mut s,
-        DELETE,
-        &json!({"board":board,"expected_revision":rev,"items":{"drawings":[outline_id]}})
-    )
-    .to_string()
-    .contains("closed Board Outline"));
+    let err = refuses(&mut s, DELETE, &json!({"board":board,"expected_revision":rev,"items":{"drawings":[outline_id]}}));
+    assert!(err.to_string().contains("closed Board Outline"));
     let before_del = encode_documents(s.snapshot().unwrap()).unwrap();
-    s.apply(
-        DELETE,
-        &json!({"board":board,"expected_revision":s.revision(),"items":BoardSelection{drawings:[outline_id].into(),zones:[zone_id].into(),..Default::default()}}),
-    )
-    .unwrap();
+    let both = BoardSelection { drawings: [outline_id].into(), zones: [zone_id].into(), ..Default::default() };
+    s.apply(DELETE, &json!({"board":board,"expected_revision":s.revision(),"items":both})).unwrap();
     assert!(view(&s).zones().is_empty());
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_del);
 
     // 6. Pasting a second separate Board Outline exterior refuses atomically.
-    let copied = s
-        .execute(COPY, &json!({"board":board,"expected_revision":s.revision(),"items":{"drawings":[outline_id]}}))
-        .unwrap();
+    let copied = s.execute(COPY, &json!({"board":board,"expected_revision":s.revision(),"items":{"drawings":[outline_id]}})).unwrap();
     let rev = s.revision();
-    assert!(refuses(
+    let err = refuses(
         &mut s,
         PASTE,
-        &json!({"board":board,"expected_revision":rev,"text":copied["clipboard"]["text"],"x_nm":60_000_000,"y_nm":0})
-    )
-    .to_string()
-    .contains("multiple separate exteriors"));
+        &json!({"board":board,"expected_revision":rev,"text":copied["clipboard"]["text"],"x_nm":60_000_000,"y_nm":0}),
+    );
+    assert!(err.to_string().contains("multiple separate exteriors"));
 
     // 7. Updating pullback via pcb.set_zone regenerates the tied plane in one undo step.
     s.apply(SET_ZONE, &json!({"board":board,"expected_revision":s.revision(),"zone":zone_id,"outline_tie":{"pullback_nm":1_000_000}})).unwrap();
@@ -886,8 +878,8 @@ fn tied_plane_persists_in_board_format_88_and_reverts_when_broken() {
     assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, &baseline_format).contains("outline_tie requires board format pcbcraft-board/88"));
     assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/87").contains("relation witnesses on slanted edges"));
     assert!(relabel(&untied_docs, &baseline_format, TIED_PLANE_BOARD_FORMAT).contains("format 88 requires a zone tied to the Board Outline"));
-    assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/89")
-        .contains("saved by a newer PCBCraft in format pcbcraft-board/89; this version reads formats up to pcbcraft-board/88"));
+    let newer = relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/89");
+    assert!(newer.contains("saved by a newer PCBCraft in format pcbcraft-board/89; this version reads formats up to pcbcraft-board/88"));
 
     // Breaking the tie reverts the board format away from 88.
     s.apply(SET_ZONE, &json!({"board":board,"expected_revision":s.revision(),"zone":zone_id,"outline_tie":null})).unwrap();
