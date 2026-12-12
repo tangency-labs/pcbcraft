@@ -666,7 +666,7 @@ impl Session {
         }
         let bends = if path.len() < 2 { None } else { Some(interior(&path)?) };
         let mut project = project.clone();
-        Arc::make_mut(&mut project.sheet_mut().wires).push(Wire { ordinal: self.next_object_id()?, endpoints, bends });
+        Arc::make_mut(&mut project.sheet_mut().wires).push(Wire { ordinal: self.next_object_id()?, endpoints, bends, locked: false });
         project.sheet_mut().connectivity = Arc::default();
         self.change(project)
     }
