@@ -384,7 +384,9 @@ fn document_variables_resolve_in_sheet_and_component_context() {
     assert_eq!(project.resolve_symbol_text(symbol, "${REFERENCE}").text, reference);
     assert_eq!(project.resolve_text(Some(target), &format!("${{{reference}:REFERENCE}}")).text, reference);
     assert_eq!(project.resolve_symbol_text(symbol, "${UNKNOWN}").text, "${UNKNOWN}");
-    assert_eq!(project.resolve_symbol_text(symbol, "${bad${REFERENCE}}").text, "${bad${REFERENCE}}");
+    for raw in ["${bad${REFERENCE}}", "${bad${REFERENCE}${REFERENCE}}"] {
+        assert_eq!(project.resolve_symbol_text(symbol, raw).text, raw);
+    }
     edit(&mut s, SET, json!({"scope":"project","name":"Loop","value":"${Loop}"})).unwrap();
     assert_eq!(s.project().unwrap().resolve_text(Some(target), "${Loop}").text, "${Loop}");
     let docs = encode_documents(s.snapshot().unwrap()).unwrap();

@@ -266,7 +266,18 @@ pub fn pieces(text: &str) -> Vec<Piece<'_>> {
                 plain_from = i;
             } else if text[at..].starts_with("${") {
                 // A malformed variable stays atomic, including any nested-looking token.
-                i = text[at..].find('}').map_or(text.len(), |end| at + end + 1);
+                let mut depth = 1;
+                i = text[at + 2..]
+                    .char_indices()
+                    .find_map(|(offset, ch)| {
+                        match ch {
+                            '{' => depth += 1,
+                            '}' => depth -= 1,
+                            _ => {}
+                        }
+                        (depth == 0).then_some(at + 2 + offset + ch.len_utf8())
+                    })
+                    .unwrap_or(text.len());
             } else {
                 i = at + 1;
             }
