@@ -325,6 +325,9 @@ fn assembly_drawing_obeys_silkscreen_text_readability_on_both_sides() {
         text_runs(&objects, page).into_iter().find(|(text, _)| text == reference).unwrap().1
     };
 
+    // Today's assembly drawing, before the setting is ever touched.
+    let baseline_pdf = view(&s).assembly_drawing(None).unwrap().bytes;
+
     // Baseline Off: text follows each part's rotation (mirrored on the bottom page).
     let off_expected: &[(&str, bool, f64, f64)] = &[
         ("R1", false, 1., 0.),
@@ -388,4 +391,6 @@ fn assembly_drawing_obeys_silkscreen_text_readability_on_both_sides() {
         let m = matrix_of(&s, reference, bottom);
         assert!((m[0] - cos).abs() < 1e-5 && (m[1] - sin).abs() < 1e-5, "Restored Off {reference}: expected ({cos}, {sin}), got {m:?}");
     }
+    // With the setting off again the whole PDF is byte-identical to today's output.
+    assert_eq!(view(&s).assembly_drawing(None).unwrap().bytes, baseline_pdf, "assembly drawing must return to today's bytes with the setting off");
 }

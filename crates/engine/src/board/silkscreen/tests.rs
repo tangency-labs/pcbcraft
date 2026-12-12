@@ -251,7 +251,8 @@ fn text_readability_flips_view_and_gerber_without_changing_part_rotation() {
     )
     .unwrap();
 
-    // Place 5 front parts (0, 90, 180, 270, 135) and 4 back parts (0, 90, 180, 270).
+    // Place 5 front parts (0, 90, 180, 270, 135) and 4 back parts (0, 90, 180, 270), plus two
+    // parts whose designator carries its own stored text rotation (180 on the front, 90 on the back).
     let cases: &[(u16, bool, i64, i64)] = &[
         (0, false, 0, 0),
         (90, false, 15_000_000, 0),
@@ -262,9 +263,12 @@ fn text_readability_flips_view_and_gerber_without_changing_part_rotation() {
         (90, true, 15_000_000, 20_000_000),
         (180, true, 30_000_000, 20_000_000),
         (270, true, 45_000_000, 20_000_000),
+        (0, false, 60_000_000, 20_000_000),
+        (0, true, 70_000_000, 30_000_000),
     ];
+    let text_rotations: &[u16] = &[0, 0, 0, 0, 0, 0, 0, 0, 0, 180, 90];
     let mut ids = Vec::new();
-    for &(rotation, bottom, x_nm, y_nm) in cases {
+    for (&(rotation, bottom, x_nm, y_nm), &text_rotation) in cases.iter().zip(text_rotations) {
         let side = if bottom { "back" } else { "front" };
         s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x_nm,"y_nm":y_nm,"expected_revision":s.revision()})).unwrap();
         let symbol = s.project().unwrap().symbols().last().unwrap().id();
@@ -293,10 +297,36 @@ fn text_readability_flips_view_and_gerber_without_changing_part_rotation() {
             }),
         )
         .unwrap();
+        if text_rotation != 0 {
+            s.apply(
+                crate::SET_FOOTPRINT_REFERENCE_TEXT,
+                &json!({
+                    "footprint": format!("footprint-{fp_id}"),
+                    "appearance": {"rotation": text_rotation},
+                    "expected_revision": s.revision()
+                }),
+            )
+            .unwrap();
+        }
         ids.push(fp_id);
+    }
+    let stored_text_rotation = |s: &Session, id: u64| -> Option<u16> {
+        let fp = s.project().unwrap().board.footprints().iter().find(|f| f.id == id).unwrap();
+        fp.reference_text.as_ref().and_then(|text| text.rotation)
+    };
+    for (&id, &text_rotation) in ids.iter().zip(text_rotations) {
+        assert_eq!(stored_text_rotation(&s, id), (text_rotation != 0).then_some(text_rotation));
     }
 
     let baseline_docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let fabrication_files = |s: &Session| -> Vec<(String, String)> {
+        let project = s.project().unwrap();
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        view.fabrication().unwrap().files.iter().map(|f| (f.name.clone(), f.contents.clone())).collect()
+    };
+    let baseline_fabrication = fabrication_files(&s);
+    assert!(baseline_fabrication.iter().any(|(name, _)| name.ends_with("Silkscreen_Top.gbr")));
+    assert!(baseline_fabrication.iter().any(|(name, _)| name.ends_with("Silkscreen_Bottom.gbr")));
     let ref_points = |s: &Session, id: u64| -> Vec<Vec<Point>> {
         let project = s.project().unwrap();
         let view = project.board_view(project.board_target().unwrap()).unwrap();
@@ -332,34 +362,37 @@ fn text_readability_flips_view_and_gerber_without_changing_part_rotation() {
         let settings = Settings { text_readability: mode, ..Settings::default() };
         s.apply(SET_SILKSCREEN, &json!({"settings": settings, "expected_revision": s.revision()})).unwrap();
 
-        // Stored footprint rotations and sides must never mutate.
-        for (&id, &(rotation, bottom, _, _)) in ids.iter().zip(cases) {
+        // Stored footprint rotations, sides and designator text rotations must never mutate.
+        for ((&id, &(rotation, bottom, _, _)), &text_rotation) in ids.iter().zip(cases).zip(text_rotations) {
             let fp = s.project().unwrap().board.footprints().iter().find(|f| f.id == id).unwrap();
             assert_eq!(fp.rotation, rotation, "stored rotation must remain {rotation}");
             assert_eq!(fp.bottom, bottom, "stored side must remain {bottom}");
+            assert_eq!(stored_text_rotation(&s, id), (text_rotation != 0).then_some(text_rotation), "stored text rotation must remain");
         }
 
         // Check every footprint's resolved reference graphics: ink envelope preserved, exact 180°
         // in-place flip when required, and readable direction on both front and back sides.
-        for ((&id, &(rotation, bottom, _, _)), base) in ids.iter().zip(cases).zip(&off_paths) {
+        for (((&id, &(rotation, bottom, _, _)), base), &text_rotation) in ids.iter().zip(cases).zip(&off_paths).zip(text_rotations) {
             let paths = ref_points(&s, id);
             let (left, top, right, bottom_y) = bounds(base);
             let (l2, t2, r2, b2) = bounds(&paths);
-            if rotation % 90 == 0 {
+            // Text and part turns add up (their parity does not depend on the side).
+            let turn = (rotation + text_rotation) % 360;
+            if turn % 90 == 0 {
                 assert_eq!((l2, t2, r2, b2), (left, top, right, bottom_y), "flipping must preserve ink bounds at rot={rotation} bottom={bottom}");
             } else {
                 assert!(((r2 - l2) - (right - left)).abs() <= 2, "oblique ink width changed at rot={rotation}");
                 assert!(((b2 - t2) - (bottom_y - top)).abs() <= 2, "oblique ink height changed at rot={rotation}");
             }
-            let should_flip = mode.flips_footprint_text(rotation, bottom, 0);
+            let should_flip = mode.flips_footprint_text(rotation, bottom, text_rotation);
             if should_flip {
-                assert_ne!(paths, *base, "expected flip for {mode:?} at rot={rotation} bottom={bottom}");
-                let (sx, sy) = if rotation % 90 == 0 {
+                assert_ne!(paths, *base, "expected flip for {mode:?} at rot={rotation} text={text_rotation} bottom={bottom}");
+                let (sx, sy) = if turn % 90 == 0 {
                     (left + right, top + bottom_y)
                 } else {
                     (paths[0][0].x_nm + base[0][0].x_nm, paths[0][0].y_nm + base[0][0].y_nm)
                 };
-                let tol = if rotation % 90 == 0 { 0 } else { 2 };
+                let tol = if turn % 90 == 0 { 0 } else { 2 };
                 for (got_path, base_path) in paths.iter().zip(base) {
                     assert_eq!(got_path.len(), base_path.len());
                     for (g, b) in got_path.iter().zip(base_path) {
@@ -371,7 +404,7 @@ fn text_readability_flips_view_and_gerber_without_changing_part_rotation() {
                 assert_eq!(paths, *base, "expected no flip for {mode:?} at rot={rotation} bottom={bottom}");
             }
             let (dx, dy) = reading_vec(&paths, bottom);
-            if rotation % 180 == 90 {
+            if turn % 180 == 90 {
                 match mode {
                     TextReadability::BottomOrRight => {
                         assert!(dy > 100_000.0, "BottomOrRight expected vertical-up at rot={rotation} bottom={bottom}, got ({dx:.1}, {dy:.1})");
@@ -428,6 +461,9 @@ fn text_readability_flips_view_and_gerber_without_changing_part_rotation() {
     for (&id, base) in ids.iter().zip(&off_paths) {
         assert_eq!(ref_points(&s, id), *base);
     }
+    // With the setting off again, every fabrication file (Gerber silkscreen included) is
+    // byte-identical to the output from before the setting was ever turned on.
+    assert_eq!(fabrication_files(&s), baseline_fabrication, "fabrication output must return to today's bytes with the setting off");
     let off_docs = encode_documents(s.snapshot().unwrap()).unwrap();
     let board_path = crate::persistence::test_board_path(&baseline_docs);
     let base_board: serde_json::Value = serde_json::from_slice(&baseline_docs[&board_path]).unwrap();
