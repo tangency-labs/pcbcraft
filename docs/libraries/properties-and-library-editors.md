@@ -246,6 +246,9 @@ shape. Over MCP, the `app.library_edit` action `resize_rectangle` with
 `shape_only: true` resizes only the shape, and `replace` still swaps one
 primitive alone.
 Courtyard outlines keep their own vertex handles.
+Where a selected path's vertices crowd together on screen, their handles shrink and
+then disappear so the line stays visible. Zoom in to show them again. Outlines on
+the PCB canvas do the same.
 Ctrl/Cmd+A/C/V/D select all, copy, paste and duplicate in the focused canvas.
 Schema validation checks geometry, unique numbers and valid drills/annuli; it does
 not perform manufacturing DRC. Drafts can temporarily have no terminals or pads
