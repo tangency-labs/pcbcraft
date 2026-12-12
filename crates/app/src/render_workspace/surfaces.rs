@@ -124,7 +124,7 @@ pub(super) fn visit(
                     && selected.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side))
             }) {
                 if let Some(width) = drawing.stroke_nm.filter(|_| drawing.text.is_some()) {
-                    for path in drawing.text_paths() {
+                    for path in board.drawing_text_paths(drawing) {
                         for stroke in strokes(&path, false, width)? {
                             let ink = clip_ink(stroke, &stock, &drills, max_drill).map_err(|error| explain(error, "clip board text"))?;
                             visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, chord_nm, &mut emit)

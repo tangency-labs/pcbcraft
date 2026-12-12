@@ -90,9 +90,13 @@ fn invalid(message: impl ToString) -> CommandError {
 }
 
 /// Allocate only inside a disposable candidate. The session reserves the high water on commit.
+/// Every ID up to the maximum can be handed out; `cursor` then passes it and the next call fails.
 pub(crate) fn allocate(cursor: &mut u64) -> Result<u64, CommandError> {
     let id = *cursor;
-    *cursor = cursor.checked_add(1).filter(|next| *next <= crate::MAX_OBJECT_ID).ok_or_else(|| invalid("clipboard exhausts object IDs"))?;
+    if id > crate::MAX_OBJECT_ID {
+        return Err(invalid("clipboard exhausts object IDs"));
+    }
+    *cursor = id + 1;
     Ok(id)
 }
 
@@ -141,7 +145,12 @@ impl Fragment {
         if items.is_empty() || &found != items {
             return Err(invalid("copy needs existing selected objects"));
         }
-        let mut sheet = crate::sheets::SchematicSheet::empty(project.sheet_target().id(), "Clipboard".into());
+        let source_sheet = &project.sheets[project.sheet_index];
+        let mut sheet = crate::sheets::SchematicSheet::empty(source_sheet.sheet_id, source_sheet.sheet_name.clone());
+        if !source_sheet.parameters.is_empty() {
+            sheet.page = source_sheet.page;
+            sheet.parameters = source_sheet.parameters.clone();
+        }
         sheet.occurrence_id = project.sheet_occurrence(project.sheet_target()).map(|record| record.id);
         sheet.symbols = Arc::new(project.symbols().iter().filter(|s| items.symbols.contains(&s.id())).cloned().collect());
         sheet.net_labels = Arc::new(project.net_labels().iter().filter(|l| items.net_labels.contains(&l.object_id())).cloned().collect());
@@ -199,6 +208,7 @@ impl Fragment {
         fragment.part_groups = Arc::default();
         fragment.part_group_memberships = Arc::default();
         fragment.pin_functions = Arc::default();
+        fragment.simulation_setups = Arc::default();
         fragment.sheets = Arc::new(sheets);
         fragment.sheet_index = 0;
         Arc::make_mut(&mut fragment.components).retain(|id, _| components.contains(id));
@@ -636,6 +646,44 @@ impl Fragment {
     }
 }
 
+/// Turn every end of an unselected wire that `removed` matches into a free endpoint at the same
+/// place, so the route outlives the object it touched. Wire ends that shared one removed pin or
+/// anchor share one new free endpoint and stay connected to each other. `cursor` advances past
+/// every allocated ID; the caller records the high water. Wires in `selected` are skipped because
+/// the caller removes them. Fails without a usable result when IDs run out or an endpoint has no
+/// position in `project`; callers then discard `next`.
+pub(crate) fn detach_wire_ends(
+    project: &Project,
+    next: &mut Project,
+    selected: &BTreeSet<String>,
+    cursor: &mut u64,
+    removed: impl Fn(&WireEndpoint) -> bool,
+) -> Result<(), CommandError> {
+    let mut detached = BTreeMap::new();
+    for wire in Arc::make_mut(&mut next.sheet_mut().wires) {
+        if selected.contains(&wire.id()) {
+            continue;
+        }
+        for endpoint in &mut wire.endpoints {
+            if removed(endpoint) {
+                let original = *endpoint;
+                let id = if let Some(id) = detached.get(&original) {
+                    *id
+                } else {
+                    let id = allocate(cursor)?;
+                    detached.insert(original, id);
+                    id
+                };
+                *endpoint = WireEndpoint::Junction(id);
+            }
+        }
+    }
+    for (endpoint, id) in detached {
+        Arc::make_mut(&mut next.sheet_mut().junctions).insert(id, project.endpoint_position(endpoint).ok_or_else(|| invalid("missing endpoint"))?);
+    }
+    Ok(())
+}
+
 impl Session {
     /// Export a revision-bound selection through the same command used by GUI and MCP.
     pub(crate) fn copy_schematic(&self, params: &Value, cut: bool) -> Result<String, CommandError> {
@@ -665,34 +713,11 @@ impl Session {
         let removed_symbols: BTreeSet<_> = project.symbols().iter().filter(|s| items.symbols.contains(&s.id())).map(|s| s.ordinal).collect();
         let mut next = project.clone();
         let mut cursor = self.next_object_id()?;
-        let mut detached = BTreeMap::new();
-        for wire in Arc::make_mut(&mut next.sheet_mut().wires) {
-            if items.wires.contains(&wire.id()) {
-                continue;
-            }
-            for endpoint in &mut wire.endpoints {
-                let remove = match *endpoint {
-                    WireEndpoint::Terminal(pin) => removed_symbols.contains(&pin.symbol),
-                    WireEndpoint::NetLabel(id) => items.net_labels.contains(&format!("net-label-{id}")),
-                    _ => false,
-                };
-                if remove {
-                    let original = *endpoint;
-                    let id = if let Some(id) = detached.get(&original) {
-                        *id
-                    } else {
-                        let id = allocate(&mut cursor)?;
-                        detached.insert(original, id);
-                        id
-                    };
-                    *endpoint = WireEndpoint::Junction(id);
-                }
-            }
-        }
-        for (endpoint, id) in detached {
-            Arc::make_mut(&mut next.sheet_mut().junctions)
-                .insert(id, project.endpoint_position(endpoint).ok_or_else(|| invalid("missing endpoint"))?);
-        }
+        detach_wire_ends(project, &mut next, &items.wires, &mut cursor, |endpoint| match *endpoint {
+            WireEndpoint::Terminal(pin) => removed_symbols.contains(&pin.symbol),
+            WireEndpoint::NetLabel(id) => items.net_labels.contains(&format!("net-label-{id}")),
+            _ => false,
+        })?;
         Arc::make_mut(&mut next.sheet_mut().wires).retain(|w| !items.wires.contains(&w.id()));
         Arc::make_mut(&mut next.sheet_mut().symbols).retain(|s| !items.symbols.contains(&s.id()));
         Arc::make_mut(&mut next.sheet_mut().net_labels).retain(|l| !items.net_labels.contains(&l.object_id()));

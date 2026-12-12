@@ -32,7 +32,7 @@ mod outline_view;
 mod pours;
 mod run;
 mod via_schedule;
-pub(super) use pours::check_island as check_pour_island;
+pub(super) use pours::{check_island as check_pour_island, min_width_advice};
 
 pub use self::drill_chart::{DrillChart, DrillChartRow};
 use self::object_attributes::{Object, RoutedNets};
@@ -796,7 +796,7 @@ fn board_graphics(gerber: &mut Gerber, view: BoardView<'_>, purpose: LayerPurpos
     }) {
         if drawing.text.is_some() {
             if let Some(width) = drawing.stroke_nm {
-                for path in drawing.text_paths() {
+                for path in view.drawing_text_paths(&drawing) {
                     gerber.stroke(&path, width, Some(ApertureFunction::Material));
                 }
             }

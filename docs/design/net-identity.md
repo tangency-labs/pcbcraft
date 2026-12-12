@@ -109,6 +109,13 @@ as new branches. Preserve a relationship only when its type-specific continuity
 check proves that its intended endpoints and partner still agree; otherwise
 retain it as pending review. The numeric/UUID survivor alone is never evidence.
 
+A net's name is not part of its identity record. Authored names come from its
+labels, hierarchical labels and power symbols, so deleting the last of them
+leaves the continuation with its generated name. Removing a label anchor is an
+ordinary anchor loss: the unique continuation keeps the ID under the rule above.
+Edits that leave a named net unnamed report it as `net_names_lost`; see
+[removing the last label](../schematic/net-labels.md#removing-the-last-label).
+
 ## Ordinary edits and disconnected terminals
 
 Moving geometry, renaming without changing connectivity, and a one-to-one

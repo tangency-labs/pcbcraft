@@ -58,6 +58,9 @@ pub const SIMULATION_PROJECT_FORMAT: &str = "pcbcraft-project/71";
 /// keyed by exact model identity, and the embedded model assets `assets/<sha256>.step`. Written
 /// only while the setting is not all-Link, so other projects keep project/68 to /71.
 pub const STORAGE_PROJECT_FORMAT: &str = "pcbcraft-project/72";
+/// Current optional records plus variable substitution in scalar electrical names. Earlier
+/// readers must refuse this envelope instead of silently treating those names as literals.
+const VARIABLE_NET_PROJECT_FORMAT: &str = "pcbcraft-project/73";
 /// All files of a project together: the JSON document set plus its embedded model assets.
 pub const MAX_STORED_BYTES: usize = MAX_DOCUMENTS_BYTES + super::assets::MAX_MODEL_ASSETS_BYTES;
 
@@ -65,6 +68,11 @@ pub const MAX_STORED_BYTES: usize = MAX_DOCUMENTS_BYTES + super::assets::MAX_MOD
 pub fn document_limit(path: &str) -> usize {
     if super::assets::is_model_asset_path(path) { super::assets::MAX_MODEL_ASSET_BYTES } else { MAX_DOCUMENT_BYTES }
 }
+/// Adds the required authored Simulation setup document to the native project.
+pub(super) const SIMULATION_SETUP_PROJECT_FORMAT: &str = "pcbcraft-project/74";
+/// Project-relative file owned by an entry point with authored Simulation settings.
+pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
+const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
 const PRE_INTENT_PROJECT_FORMAT: &str = "pcbcraft-project/63";
 const PRE_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/61";
 const PRE_APPEARANCE_PROJECT_FORMAT: &str = "pcbcraft-project/62";
@@ -288,6 +296,12 @@ pub(crate) const STITCH_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/86";
 /// boards whose dimensions use axis edges keep their earlier format. This format requires such a
 /// witness.
 pub(crate) const SLANTED_RELATION_BOARD_FORMAT: &str = "pcbcraft-board/87";
+/// Format 87 vocabulary with every record optional (slanted relation witnesses, via stitch groups
+/// and drawing arcs included) plus the `solder_mask` object in `rules`. Written whenever the board
+/// rules set a solder mask minimum, and required by one, so a release that reads formats up to 87
+/// reports the board as newer instead of refusing an unknown rules field. Clearing the rule returns
+/// the board to the format its other records need.
+pub(crate) const MASK_RULE_BOARD_FORMAT: &str = "pcbcraft-board/88";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -332,6 +346,7 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
     // A model asset that no embedded record adopted is left out, so its documents need a rewrite.
     documents.keys().all(|path| !super::assets::is_model_asset_path(path) || snapshot.asset_payload(path).is_some())
         && has_format(ENTRY_POINT, project_write_format(snapshot))
+        && (snapshot.simulation_setups.is_empty() || has_format(SIMULATION_SETUP_PATH, SIMULATION_SETUP_FORMAT))
         && snapshot.board_document_path().is_none_or(|path| has_format(&path, snapshot.board_write_format()))
         && snapshot.instances_document_path().is_none_or(|path| has_format(&path, CURRENT_INSTANCES_FORMAT))
         && snapshot.sheets.iter().all(|sheet| {
@@ -347,7 +362,7 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
 }
 
 /// Whether a native project entry point owns the top-level `variants` folder:
-/// `pcbcraft-project/69` always does, and versions 70, 71 and 72 do when they carry a non-null
+/// `pcbcraft-project/69` always does, and the later model-capable formats do when they carry a non-null
 /// `assembly_variants` field.
 pub fn project_owns_variants(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -358,9 +373,20 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
     }
     serde_json::from_slice::<Header>(entry).ok().is_some_and(|header| {
         header.format == VARIANT_PROJECT_FORMAT
-            || (matches!(header.format.as_str(), MODEL_PROJECT_FORMAT | SIMULATION_PROJECT_FORMAT | STORAGE_PROJECT_FORMAT)
-                && header.assembly_variants.is_some())
+            || (matches!(
+                header.format.as_str(),
+                MODEL_PROJECT_FORMAT
+                    | SIMULATION_PROJECT_FORMAT
+                    | STORAGE_PROJECT_FORMAT
+                    | VARIABLE_NET_PROJECT_FORMAT
+                    | SIMULATION_SETUP_PROJECT_FORMAT
+            ) && header.assembly_variants.is_some())
     })
+}
+
+/// Whether this entry point claims the Simulation setup member of its folder or archive.
+pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
+    document_format(entry).as_deref() == Some(SIMULATION_SETUP_PROJECT_FORMAT)
 }
 
 /// Whether any placed part in the project pins a 3D model record.
@@ -368,10 +394,20 @@ fn has_pinned_models(project: &Project) -> bool {
     project.components.values().any(|component| component.part.as_ref().is_some_and(|part| !part.resolved.models.is_empty()))
 }
 
-/// Select the oldest current envelope that represents all authored data: project/72 while the
-/// model storage setting is not all-Link, else project/71 with simulation source settings.
-fn project_write_format_for(has_variants: bool, has_pinned_models: bool, has_source_settings: bool, has_model_storage: bool) -> &'static str {
-    if has_model_storage {
+/// Select the oldest current envelope that represents all authored data.
+fn project_write_format_for(
+    has_variants: bool,
+    has_pinned_models: bool,
+    has_source_settings: bool,
+    has_model_storage: bool,
+    has_variable_names: bool,
+    has_simulation_setup: bool,
+) -> &'static str {
+    if has_simulation_setup {
+        SIMULATION_SETUP_PROJECT_FORMAT
+    } else if has_variable_names {
+        VARIABLE_NET_PROJECT_FORMAT
+    } else if has_model_storage {
         STORAGE_PROJECT_FORMAT
     } else if has_source_settings {
         SIMULATION_PROJECT_FORMAT
@@ -384,6 +420,16 @@ fn project_write_format_for(has_variants: bool, has_pinned_models: bool, has_sou
     }
 }
 
+/// Detect reserved variable syntax in scalar names. Ordinary strings keep their previous
+/// envelope; the incremental writer gathers this same fact one component/label row at a time.
+fn has_variable_net_names(project: &Project) -> bool {
+    project.components.values().any(|part| part.definition.power_terminal().is_some() && part.value().contains("${"))
+        || project.sheets.iter().any(|sheet| {
+            sheet.net_labels.iter().any(|label| label.style.contact() && label.name.contains("${"))
+                || sheet.labels.iter().any(|label| label.name.contains("${"))
+        })
+}
+
 /// Select the entry-point writer generation for a snapshot.
 fn project_write_format(project: &Project) -> &'static str {
     project_write_format_for(
@@ -391,6 +437,8 @@ fn project_write_format(project: &Project) -> &'static str {
         has_pinned_models(project),
         project.components.values().any(|part| part.simulation_source.is_some()),
         !project.model_storage.is_default(),
+        has_variable_net_names(project),
+        !project.simulation_setups.is_empty(),
     )
 }
 
@@ -489,6 +537,52 @@ struct ProjectDocument {
     components: Vec<ComponentRecord<'static>>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimulationSetupDocument {
+    format: String,
+    #[serde(deserialize_with = "unique_simulation_sheets")]
+    sheets: crate::simulation_setup::Configurations,
+}
+
+/// Read a bounded sheet map and reject duplicate UUIDs even when their JSON spellings differ.
+fn unique_simulation_sheets<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<crate::simulation_setup::Configurations, D::Error> {
+    struct SheetConfigurations;
+
+    impl<'de> serde::de::Visitor<'de> for SheetConfigurations {
+        type Value = crate::simulation_setup::Configurations;
+
+        /// Describe the JSON shape used by the Simulation document.
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of distinct Simulation sheet UUIDs")
+        }
+
+        /// Test each parsed key before reading the corresponding configuration.
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut configurations = Self::Value::new();
+            while let Some(sheet) = map.next_key::<Uuid>()? {
+                if configurations.contains_key(&sheet) {
+                    return Err(serde::de::Error::custom(format_args!("duplicate Simulation sheet UUID {sheet}")));
+                }
+                if configurations.len() >= crate::sheets::MAX_SHEETS {
+                    return Err(serde::de::Error::custom("too many Simulation sheet configurations"));
+                }
+                configurations.insert(sheet, map.next_value()?);
+            }
+            Ok(configurations)
+        }
+    }
+
+    deserializer.deserialize_map(SheetConfigurations)
+}
+
+impl Versioned for SimulationSetupDocument {
+    const NEWEST: &'static str = SIMULATION_SETUP_FORMAT;
+    fn format(&self) -> &str {
+        &self.format
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InstancesDocument {
@@ -534,7 +628,10 @@ impl ProjectDocument {
             | VARIANT_PROJECT_FORMAT
             | MODEL_PROJECT_FORMAT
             | SIMULATION_PROJECT_FORMAT
-            | STORAGE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | STORAGE_PROJECT_FORMAT
+            | VARIABLE_NET_PROJECT_FORMAT
+            | SIMULATION_SETUP_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -764,7 +861,7 @@ struct BoardDocument {
 
 /// Accept only paths owned by this format. Pinned item identities must match their files on decode.
 pub fn is_document_path(path: &str) -> bool {
-    if matches!(path, ENTRY_POINT | "board.json" | LIFECYCLE_PATH)
+    if matches!(path, ENTRY_POINT | "board.json" | LIFECYCLE_PATH | SIMULATION_SETUP_PATH)
         || layout::is_board_path(path)
         || layout::is_instances_path(path)
         || layout::is_variant_path(path)
@@ -830,8 +927,8 @@ pub fn is_document_path(path: &str) -> bool {
 /// a front or back solder mask entry; formats 59 through 68 and 71 also accept the entries, as
 /// saved before format 72 existed.
 /// Board formats 83 and 84 require nonempty reference intent and validate it against the board's
-/// copper stack and net registry. Only format 84 requires an exact lineage review; formats 84, 85,
-/// 86 and 87 permit one, and formats 85, 86 and 87 accept reference intent optionally.
+/// copper stack and net registry. Only format 84 requires an exact lineage review; formats 84 to
+/// 88 permit one, and formats 85 to 88 accept reference intent optionally.
 /// Board format 80 accepts every format 75 and 79 record (zone minimum widths, multi-layer
 /// zones, matching groups and solder mask entries each optional), and requires a driving
 /// relation. Board format 82 accepts every format 80 record with driving relations optional,
@@ -839,19 +936,34 @@ pub fn is_document_path(path: &str) -> bool {
 /// zone minimum width or a driving relation. Board format 85 accepts every format 84 record with
 /// each optional and requires a circular-arc drawing edge. Board format 86 accepts every format
 /// 85 record with each optional, drawing arcs included, and requires a via stitch group, which only
-/// formats 86 and 87 accept; a board whose vias carry one is also refused unless it has a board
+/// formats 86 to 88 accept; a board whose vias carry one is also refused unless it has a board
 /// setup. Board format 87 accepts every format 86 record, each optional, and requires a relation
-/// witness on a slanted edge; other headers refuse such witnesses. Other headers refuse driving
-/// relations.
+/// witness on a slanted edge. Board format 88 accepts every format 87 record, each optional, and
+/// requires a solder mask rule; other headers refuse the rule. Only formats 87 and 88 accept
+/// slanted witnesses. Other headers refuse driving relations.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
     // Project/70 is the current vocabulary with pinned 3D model records and optional assembly
     // variants; project/69 requires a nonempty variant registry and forbids pinned model records.
-    // Project/71 adds instance-owned simulation source settings. Project/72 is project/71 with a
-    // required model storage setting and embedded model assets.
-    let storage_format = project.format == STORAGE_PROJECT_FORMAT;
-    let simulation_format = storage_format || project.format == SIMULATION_PROJECT_FORMAT;
+    // Project/73 adds variable electrical names. Project/74 adds sheet Simulation setups.
+    let variable_format = project.format == VARIABLE_NET_PROJECT_FORMAT;
+    let setup_format = project.format == SIMULATION_SETUP_PROJECT_FORMAT;
+    let storage_format = project.format == STORAGE_PROJECT_FORMAT || ((variable_format || setup_format) && project.model_storage.is_some());
+    let simulation_format = variable_format || setup_format || storage_format || project.format == SIMULATION_PROJECT_FORMAT;
+    let simulation_setups = match (setup_format, documents.contains_key(SIMULATION_SETUP_PATH)) {
+        (true, true) => {
+            let doc: SimulationSetupDocument = parse_versioned(documents, SIMULATION_SETUP_PATH)?;
+            let bytes = std::str::from_utf8(&documents[SIMULATION_SETUP_PATH]).map_err(|error| format!("{SIMULATION_SETUP_PATH}: {error}"))?;
+            super::reject_duplicate_json_keys(bytes).map_err(|error| format!("{SIMULATION_SETUP_PATH}: {error}"))?;
+            if doc.format != SIMULATION_SETUP_FORMAT || doc.sheets.is_empty() {
+                return Err(format!("{SIMULATION_SETUP_PATH}: invalid simulation setup document."));
+            }
+            doc.sheets
+        }
+        (true, false) | (false, true) => return Err(format!("{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT} require each other.")),
+        (false, false) => Default::default(),
+    };
     if !simulation_format && project.components.iter().any(|part| part.simulation_source.is_some()) {
         return Err(format!("{ENTRY_POINT}: simulation source settings require {SIMULATION_PROJECT_FORMAT}."));
     }
@@ -864,7 +976,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (required, _) => check_project_field(&project.format, "model_storage", required, !required).map(|_| Default::default())?,
     };
     if !storage_format && let Some(path) = documents.keys().find(|path| super::assets::is_model_asset_path(path)) {
-        return Err(format!("{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}."));
+        return Err(format!(
+            "{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}, {VARIABLE_NET_PROJECT_FORMAT} or {SIMULATION_SETUP_PROJECT_FORMAT} with model storage."
+        ));
     }
     let variant_format = project.format == VARIANT_PROJECT_FORMAT;
     let variant_ids = match (variant_format, model_format, project.assembly_variants.take()) {
@@ -886,7 +1000,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (false, false, None) => Vec::new(),
         _ => {
             return Err(format!(
-                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT}, {MODEL_PROJECT_FORMAT} or {STORAGE_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
+                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT}, {MODEL_PROJECT_FORMAT}, {STORAGE_PROJECT_FORMAT} or {SIMULATION_SETUP_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
             ));
         }
     };
@@ -1153,6 +1267,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut sheet_ids = BTreeSet::from([project.id]);
     let mut sheet_names = BTreeSet::new();
     let mut used = BTreeSet::from([ENTRY_POINT.to_owned()]);
+    if setup_format {
+        used.insert(SIMULATION_SETUP_PATH.to_owned());
+    }
     if !lifecycle.is_empty() {
         used.insert(LIFECYCLE_PATH.to_owned());
     }
@@ -1535,6 +1652,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         assembly_profiles: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
+        simulation_setups: Arc::default(),
         assembly_variants: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),
@@ -1646,24 +1764,29 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // zones, solder mask entries, matching groups, driving relations, island area limits,
     // reference intent and exact reviews, each optional) and requires via stitch groups. Format
     // 87 accepts every format 86 record, stitch groups included, each optional, and requires a
-    // slanted relation witness, checked once the relations are decoded below.
+    // slanted relation witness, checked once the relations are decoded below. Format 88 accepts
+    // every format 87 record, each optional, and requires a solder mask rule.
     let curved_drawings = board.format == CURVED_DRAWING_BOARD_FORMAT;
     let stitch_group_format = board.format == STITCH_GROUP_BOARD_FORMAT;
     let slanted_format = board.format == SLANTED_RELATION_BOARD_FORMAT;
-    // Formats 85, 86 and 87 carry the whole current vocabulary, each record optional.
-    let curved_vocabulary = curved_drawings || stitch_group_format || slanted_format;
+    let mask_rule_format = board.format == MASK_RULE_BOARD_FORMAT;
+    // Formats 85 to 88 carry the whole current vocabulary, each record optional.
+    let curved_vocabulary = curved_drawings || stitch_group_format || slanted_format || mask_rule_format;
     let reference_format = board.format == REFERENCE_INTENT_BOARD_FORMAT || board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
     let has_drawing_arcs = board.graphics.as_ref().is_some_and(|data| data.items.iter().any(|item| !item.arcs.is_empty()));
     if (curved_drawings && !has_drawing_arcs) || (has_drawing_arcs && !curved_vocabulary) {
         return Err(format!(
-            "board.json: curved drawings require {CURVED_DRAWING_BOARD_FORMAT}, {STITCH_GROUP_BOARD_FORMAT} or {SLANTED_RELATION_BOARD_FORMAT}, and {CURVED_DRAWING_BOARD_FORMAT} requires at least one drawing arc"
+            "board.json: curved drawings require {CURVED_DRAWING_BOARD_FORMAT}, {STITCH_GROUP_BOARD_FORMAT}, {SLANTED_RELATION_BOARD_FORMAT} or {MASK_RULE_BOARD_FORMAT}, and {CURVED_DRAWING_BOARD_FORMAT} requires at least one drawing arc"
         ));
     }
     let has_stitch_groups = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.stitch_group.is_some()));
-    if (stitch_group_format && !has_stitch_groups) || (has_stitch_groups && !stitch_group_format && !slanted_format) {
+    if (stitch_group_format && !has_stitch_groups) || (has_stitch_groups && !stitch_group_format && !slanted_format && !mask_rule_format) {
         return Err(format!(
-            "board.json: via stitch groups require board format {SLANTED_RELATION_BOARD_FORMAT} or {STITCH_GROUP_BOARD_FORMAT}, which requires a via stitch group."
+            "board.json: via stitch groups require board format {MASK_RULE_BOARD_FORMAT}, {SLANTED_RELATION_BOARD_FORMAT} or {STITCH_GROUP_BOARD_FORMAT}, which requires a via stitch group."
         ));
+    }
+    if mask_rule_format != board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule) {
+        return Err(format!("board.json: solder mask rules require board format {MASK_RULE_BOARD_FORMAT}, and that format requires one."));
     }
     if board.setup.is_none() && has_stitch_groups {
         return Err("board.json: via stitch groups require a board setup.".into());
@@ -1679,7 +1802,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // unconnected-island area limit; format 81 accepts the format 79 records and requires both a
     // multi-layer zone and that limit. Format 82 accepts every format 80 record with driving
     // relations optional, and requires an island area limit together with a zone minimum width
-    // or a driving relation. Formats 85, 86 and 87 accept every format 75, 80 and 82 record
+    // or a driving relation. Formats 85 to 88 accept every format 75, 80 and 82 record
     // without requiring any of them. Format 70 and older refuse matching groups.
     let driving_format = board.format == DRIVING_RELATION_BOARD_FORMAT;
     let combined_island_area_format = board.format == COMBINED_ISLAND_AREA_BOARD_FORMAT;
@@ -1692,7 +1815,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let solder_mask_format = board.format == SOLDER_MASK_BOARD_FORMAT;
     let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
     // Format 71 exists for matching groups and requires them; the solder-mask format 72, the
-    // reference formats 83 and 84 and formats 85, 86 and 87 carry the group vocabulary with the
+    // reference formats 83 and 84 and formats 85 to 88 carry the group vocabulary with the
     // groups optional.
     if (matching_group_format && board.matching_groups.is_none())
         || (!matching_group_format
@@ -1705,23 +1828,23 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             && board.matching_groups.is_some())
     {
         return Err(
-            "board.json: matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86 or 87, and format 71 requires matching_groups"
+            "board.json: matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87 or 88, and format 71 requires matching_groups"
                 .into(),
         );
     }
-    // Formats 83 and 84 require reference intent. Formats 85, 86 and 87 carry those records
+    // Formats 83 and 84 require reference intent. Formats 85 to 88 carry those records
     // optionally, with the exact lineage itself identifying the stronger review.
     if (reference_format && board.reference_intent.is_none())
         || (!reference_format && !curved_vocabulary && board.reference_intent.is_some())
         || board.reference_intent.as_ref().is_some_and(|intent| intent.is_empty())
     {
         return Err(
-            "board.json: reference_intent requires board format 83, 84, 85, 86 or 87 and must be nonempty; formats 83 and 84 require it".into()
+            "board.json: reference_intent requires board format 83, 84, 85, 86, 87 or 88 and must be nonempty; formats 83 and 84 require it".into()
         );
     }
     if let Some(marker) = board.pad_override_format {
         if !reference_format && !curved_vocabulary {
-            return Err("board.json: pad_override_format is a board format 83, 84, 85, 86 or 87 record".into());
+            return Err("board.json: pad_override_format is a board format 83, 84, 85, 86, 87 or 88 record".into());
         }
         if !marker {
             return Err("board.json: pad_override_format must be true when present".into());
@@ -1729,20 +1852,22 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let has_exact_lineage = board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage());
     if !curved_vocabulary && (board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT) != has_exact_lineage {
-        return Err("board.json: exact reference review requires board format 84, 85, 86 or 87; format 84 requires at least one exact review".into());
+        return Err(
+            "board.json: exact reference review requires board format 84, 85, 86, 87 or 88; format 84 requires at least one exact review".into()
+        );
     }
-    // Formats 69 and 75 require a zone minimum width; formats 80, 82, 83, 84, 85, 86 and 87 also
+    // Formats 69 and 75 require a zone minimum width; formats 80 and 82 to 88 also
     // accept one, and every other format refuses one.
     let zone_min_width_format = board.format == ZONE_MIN_WIDTH_BOARD_FORMAT || min_width_format;
     let supports_zone_min_width = zone_min_width_format || curved_vocabulary || driving_format || combined_island_area_format || reference_format;
-    // Formats 70, 79 and 81 require a zone on several copper layers; formats 75, 80, 82, 83, 84,
-    // 85, 86 and 87 also accept one.
+    // Formats 70, 79 and 81 require a zone on several copper layers; formats 75, 80 and 82 to
+    // 88 also accept one.
     let multi_layer_zone_format =
         matching_multi_layer_format || matches!(board.format.as_str(), MULTI_LAYER_ZONE_BOARD_FORMAT | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT);
     let supports_multi_layer_zones =
         multi_layer_zone_format || min_width_format || curved_vocabulary || driving_format || combined_island_area_format || reference_format;
-    // Formats 73, 81 and 82 require a zone's unconnected-island area limit; formats 83, 84, 85,
-    // 86 and 87 also accept one, and every other format refuses one.
+    // Formats 73, 81 and 82 require a zone's unconnected-island area limit; formats 83 to 88
+    // also accept one, and every other format refuses one.
     let supports_island_area = island_area_format || curved_vocabulary || reference_format;
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
     let supports_via_protection = supports_zone_min_width
@@ -1801,24 +1926,24 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let current = supports_test_points || board.format == UNMARKED_BOARD_FORMAT;
     let grouped = board.format == GROUP_BOARD_FORMAT;
     if (!supports_test_points && board.test_points.is_some()) || board.test_points.as_ref().is_some_and(Vec::is_empty) {
-        return Err("board.json: test-point marks require format 43, 59–73, 75 or 79–87 and a nonempty array.".into());
+        return Err("board.json: test-point marks require format 43, 59–73, 75 or 79–88 and a nonempty array.".into());
     }
     let with_teardrops = board.format == TEARDROP_BOARD_FORMAT;
     if (!current && !grouped && with_teardrops != board.teardrops.is_some()) || board.teardrops.as_ref().is_some_and(Vec::is_empty) {
-        return Err("board.json: teardrops require board format 37, 41, 42, 43, 59–73, 75 or 79–87 and a nonempty array".into());
+        return Err("board.json: teardrops require board format 37, 41, 42, 43, 59–73, 75 or 79–88 and a nonempty array".into());
     }
     let arc_and_footprint_lock_format = board.format == ARC_LOCKED_FOOTPRINT_BOARD_FORMAT;
     let curved = board.format == ARC_BOARD_FORMAT || arc_and_footprint_lock_format;
     if (!current && !grouped && curved != board.arcs.is_some()) || board.arcs.as_ref().is_some_and(Vec::is_empty) {
         return Err(
-            "board.json: circular copper arcs require format 26, 35, 41, 42, 43, 59–73, 75 or 79–87 and a nonempty array; format 26 requires arcs, as does format 35."
+            "board.json: circular copper arcs require format 26, 35, 41, 42, 43, 59–73, 75 or 79–88 and a nonempty array; format 26 requires arcs, as does format 35."
                 .into(),
         );
     }
     let footprint_locks = board.format == LOCKED_FOOTPRINT_BOARD_FORMAT || arc_and_footprint_lock_format;
     if !current && !grouped && !with_teardrops && footprint_locks != board.footprints.iter().any(|footprint| footprint.locked) {
         return Err(
-            "board.json: active footprint locks require board format 34, 35, 37, 41, 42, 43, 59–73, 75 or 79–87; each of formats 34 and 35 requires an authored footprint lock."
+            "board.json: active footprint locks require board format 34, 35, 37, 41, 42, 43, 59–73, 75 or 79–88; each of formats 34 and 35 requires an authored footprint lock."
                 .into(),
         );
     }
@@ -1828,7 +1953,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_assigned_vias = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.net_assignment.is_some()));
     if (assigned_vias && !has_assigned_vias) || (!extended_board_format && !reported && !assigned_vias && has_assigned_vias) {
         return Err(
-            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–87; format 24 requires an assignment."
+            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–88; format 24 requires an assignment."
                 .into(),
         );
     }
@@ -1838,7 +1963,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!extended_board_format && !reported && !assigned_vias && !profiled && !stacked && board.assembly_profiles.is_some())
     {
         return Err(
-            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–87. Format 22 requires at least one profile."
+            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–88. Format 22 requires at least one profile."
                 .into(),
         );
     }
@@ -1851,7 +1976,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!extended_board_format && !reported && !assigned_vias && !originated && !profiled && !stacked && board.placement_origin.is_some())
     {
         return Err(
-            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–87, and format 21 requires a placement origin."
+            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–88, and format 21 requires a placement origin."
                 .into(),
         );
     }
@@ -1864,7 +1989,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || board.zones.as_ref().is_some_and(|zones| zones.is_empty())
     {
         return Err(
-            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–87 and a nonempty array; format 20 requires zones."
+            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–88 and a nonempty array; format 20 requires zones."
                 .into(),
         );
     }
@@ -2110,7 +2235,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         let value: serde_json::Value = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
         if let Some(groups) = value["stackup"].get("layer_groups") {
             if !current {
-                return Err("board.json: the layer_groups field requires board format 41, 42, 43, 59–73, 75 or 79–87.".into());
+                return Err("board.json: the layer_groups field requires board format 41, 42, 43, 59–73, 75 or 79–88.".into());
             }
             if groups.as_array().is_some_and(Vec::is_empty) {
                 return Err("board.json: layer_groups must be omitted when empty.".into());
@@ -2119,7 +2244,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            SLANTED_RELATION_BOARD_FORMAT
+            MASK_RULE_BOARD_FORMAT
+            | SLANTED_RELATION_BOARD_FORMAT
             | EXACT_REFERENCE_REVIEW_BOARD_FORMAT
             | REFERENCE_INTENT_BOARD_FORMAT
             | CURVED_DRAWING_BOARD_FORMAT
@@ -2150,7 +2276,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            SLANTED_RELATION_BOARD_FORMAT
+            MASK_RULE_BOARD_FORMAT
+            | SLANTED_RELATION_BOARD_FORMAT
             | EXACT_REFERENCE_REVIEW_BOARD_FORMAT
             | REFERENCE_INTENT_BOARD_FORMAT
             | CURVED_DRAWING_BOARD_FORMAT
@@ -2272,29 +2399,32 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if (driving_format && !has_driving) || (has_driving && !driving_format && !combined_island_area_format && !curved_vocabulary && !reference_format)
     {
         return Err(
-            "board.json: driving relations require board format 80, 82, 83, 84, 85, 86 or 87, and format 80 requires a driving relation".into()
+            "board.json: driving relations require board format 80, 82, 83, 84, 85, 86, 87 or 88, and format 80 requires a driving relation".into()
         );
     }
-    if slanted_format != relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted) {
-        return Err(format!("board.json: relation witnesses on slanted edges require {SLANTED_RELATION_BOARD_FORMAT}, and that format requires one"));
+    let has_slanted = relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted);
+    if (slanted_format && !has_slanted) || (has_slanted && !slanted_format && !mask_rule_format) {
+        return Err(format!(
+            "board.json: relation witnesses on slanted edges require {SLANTED_RELATION_BOARD_FORMAT} or {MASK_RULE_BOARD_FORMAT}, and {SLANTED_RELATION_BOARD_FORMAT} requires one"
+        ));
     }
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
         return Err(
-            "board.json: named layer groups require board format 41, 42, 43, 59–73, 75 or 79–87; format 41 requires at least one group.".into()
+            "board.json: named layer groups require board format 41, 42, 43, 59–73, 75 or 79–88; format 41 requires at least one group.".into()
         );
     }
     let material_reports = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_report_format);
     if (reported && !material_reports) || (!extended_board_format && !reported && material_reports) {
         return Err(
-            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–87; format 25 requires at least one of them."
+            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–88; format 25 requires at least one of them."
                 .into(),
         );
     }
     let stack_fields = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_stack_format);
     if (stacked && !stack_fields) || (!extended_board_format && !reported && !assigned_vias && !stacked && stack_fields) {
         return Err(
-            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–87; format 23 requires at least one of them."
+            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–88; format 23 requires at least one of them."
                 .into(),
         );
     }
@@ -2439,6 +2569,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     project_data.asset_payloads = Arc::new(payloads);
     project_data.model_storage = Arc::new(model_storage);
     project_data.lifecycle = Arc::new(lifecycle);
+    project_data.simulation_setups = Arc::new(simulation_setups);
     project_data.layout = storage_layout;
     project_data.prefer_compact_part_groups = compact_part_groups;
     let wires_by_id: BTreeMap<u64, &Wire> = if layouts.iter().any(|(_, _, _, _, generated, _)| !generated.is_empty()) {
@@ -2490,6 +2621,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         })
         .collect::<Result<Vec<_>, String>>()?;
     project_data.sheets = Arc::new(sheets);
+    project_data.validate_simulation_setups().map_err(|error| format!("{SIMULATION_SETUP_PATH}: {error}"))?;
     for (id, records) in pin_functions {
         let part = project_data.components.get(&id).ok_or("Missing alternate pin function owner.")?;
         let choices = crate::pin_functions::read_choices(records, part)?;
@@ -2639,9 +2771,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
 /// `min_unconnected_island_area_nm2` is accepted only when `supports_island_area` (format 73, 81,
-/// 82, 83, 84, 85, 86 or 87) and a minimum width only when `supports_min_width` (format 69, 75, 80,
-/// 82, 83, 84, 85, 86 or 87); each is omitted, never stored as 0, when disabled. A `layers` list needs
-/// board format 70, 75 or 79–87 (`supports_multi_layer`); the shared record refuses it with fewer
+/// 82, 83, 84, 85, 86, 87 or 88) and a minimum width only when `supports_min_width` (format 69, 75, 80,
+/// 82, 83, 84, 85, 86, 87 or 88); each is omitted, never stored as 0, when disabled. A `layers` list needs
+/// board format 70, 75 or 79–88 (`supports_multi_layer`); the shared record refuses it with fewer
 /// than two layers, so a one-layer zone has the single `layer` encoding only.
 fn decode_zone(
     raw: &serde_json::value::RawValue,
@@ -2673,22 +2805,23 @@ fn decode_zone(
         return Err("board.json: zone holes require board format 63 and must be omitted when empty".into());
     }
     if policy.layers.is_some() && !supports_multi_layer {
-        return Err("board.json: a zone layers list requires board format 70, 75 or 79–87".into());
+        return Err("board.json: a zone layers list requires board format 70, 75 or 79–88".into());
     }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
-            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT}–73, 75 and 79–87 zone options and forbidden in earlier formats"
+            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT}–73, 75 and 79–88 zone options and forbidden in earlier formats"
         ));
     }
     if let Some(limit) = policy.options.min_unconnected_island_area_nm2
         && (!supports_island_area || limit == 0)
     {
         return Err(
-            "board.json: min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86 or 87 and must be omitted when 0".into()
+            "board.json: min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87 or 88 and must be omitted when 0"
+                .into(),
         );
     }
     if policy.options.min_width_nm.is_some_and(|width| !supports_min_width || width == 0) {
-        return Err("board.json: a zone minimum width requires board format 69, 75, 80 or 82–87 and must be omitted when 0".into());
+        return Err("board.json: a zone minimum width requires board format 69, 75, 80 or 82–88 and must be omitted when 0".into());
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
 }
@@ -2783,7 +2916,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = STORAGE_PROJECT_FORMAT;
+    const NEWEST: &'static str = SIMULATION_SETUP_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2805,7 +2938,7 @@ impl Versioned for SheetDocument {
 
 impl Versioned for BoardDocument {
     // The highest board format number this reader knows; the newer-format refusal compares numbers.
-    const NEWEST: &'static str = SLANTED_RELATION_BOARD_FORMAT;
+    const NEWEST: &'static str = MASK_RULE_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2986,6 +3119,7 @@ struct ProjectHeaderFacts {
     missing_numbers: bool,
     has_pinned_models: bool,
     has_source_settings: bool,
+    has_variable_names: bool,
     marker_count: usize,
 }
 
@@ -3179,6 +3313,7 @@ impl DocumentsEncoder {
                         self.header.part_validation.row(p, part)?;
                         self.header.has_pinned_models |= part.part.as_ref().is_some_and(|selection| !selection.resolved.models.is_empty());
                         self.header.has_source_settings |= part.simulation_source.is_some();
+                        self.header.has_variable_names |= part.definition.power_terminal().is_some() && part.value().contains("${");
                         if !crate::no_connect::valid_terminal_markers(part) {
                             return Err("No-connect intent exceeds its terminal or project limits.".into());
                         }
@@ -3217,6 +3352,31 @@ impl DocumentsEncoder {
                         }
                     } else {
                         self.sheet_cursor = 0;
+                        self.cursor = 0;
+                        self.phase = VARIABLE_NET_NAMES;
+                    }
+                }
+                VARIABLE_NET_NAMES => {
+                    // Inspect one scalar label per record budget; never rescan prior rows.
+                    if self.header.has_variable_names {
+                        self.sheet_cursor = 0;
+                        self.cursor = 0;
+                        self.phase = 36;
+                    } else if let Some(sheet) = self.project.sheets.get(self.sheet_cursor) {
+                        let index = self.cursor as usize;
+                        if let Some(label) = sheet.net_labels.get(index) {
+                            self.header.has_variable_names |= label.style.contact() && label.name.contains("${");
+                            self.cursor += 1;
+                        } else if let Some(label) = sheet.labels.get(index - sheet.net_labels.len()) {
+                            self.header.has_variable_names |= label.name.contains("${");
+                            self.cursor += 1;
+                        } else {
+                            self.sheet_cursor += 1;
+                            self.cursor = 0;
+                        }
+                    } else {
+                        self.sheet_cursor = 0;
+                        self.cursor = 0;
                         self.phase = 36;
                     }
                 }
@@ -3302,11 +3462,24 @@ impl DocumentsEncoder {
                     for variant in p.assembly_variants() {
                         self.documents.insert(variant_path(variant.id), variant.encode()?);
                     }
+                    if !p.simulation_setups.is_empty() {
+                        p.validate_simulation_setups()?;
+                        self.documents.insert(
+                            SIMULATION_SETUP_PATH.into(),
+                            serde_json::to_vec_pretty(&SimulationSetupDocument {
+                                format: SIMULATION_SETUP_FORMAT.into(),
+                                sheets: p.simulation_setups.as_ref().clone(),
+                            })
+                            .map_err(|error| error.to_string())?,
+                        );
+                    }
                     let format = project_write_format_for(
                         !p.assembly_variants().is_empty(),
                         self.header.has_pinned_models,
                         self.header.has_source_settings,
                         !p.model_storage.is_default(),
+                        self.header.has_variable_names,
+                        !p.simulation_setups.is_empty(),
                     );
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
@@ -4137,6 +4310,7 @@ impl DocumentsEncoder {
     }
 }
 
+const VARIABLE_NET_NAMES: u8 = 48;
 const SHEET_TEXTS: u8 = 41;
 const SHEET_GRAPHICS: u8 = 45;
 const ASSET_PAYLOADS: u8 = 42;
@@ -4642,7 +4816,7 @@ impl BoardHeaderSteps {
 
 /// Emit optional board fields after accepted history and before matching groups.
 /// The pad-override marker preserves the format-60 flag when a newer feature (reference intent,
-/// a drawing arc or a via stitch group) takes precedence and there are no remaining pad
+/// a drawing arc, a via stitch group, a slanted dimension or a solder mask rule) takes precedence and there are no remaining pad
 /// overrides to recover it from.
 fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &BoardChecks) -> Result<(), String> {
     let board = &project.board;
@@ -4650,7 +4824,8 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &Board
         && (!board.reference_intent.is_empty()
             || checks.drawing_format.has_curved
             || checks.has_stitch_groups
-            || board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted))
+            || board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted)
+            || board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule))
         && !checks.placement_format.has_pad_overrides
     {
         bytes.write_all(b"  \"pad_override_format\": true,\n").map_err(|e| e.to_string())?;
@@ -4786,9 +4961,10 @@ impl BoardDrawingFormat {
     }
 }
 
-/// Select the native writer's generation from the board's features. A relation witness on a
-/// slanted edge needs format 87, which carries every other record optionally, via stitch groups and
-/// drawing arcs included. Otherwise a via stitch group needs format 86, which carries every record
+/// Select the native writer's generation from the board's features. A solder mask rule needs format
+/// 88, which carries every other record optionally. Otherwise a relation witness on a slanted edge
+/// needs format 87, which carries every record below optionally, via stitch groups and drawing arcs
+/// included. Otherwise a via stitch group needs format 86, which carries every record
 /// below optionally, drawing arcs included. Without either, drawing arcs need format 85, which
 /// carries all other current records, including reference intent. Without those, exact review
 /// lineage uses 84 and reference intent uses 83. Otherwise:
@@ -4828,7 +5004,9 @@ fn board_write_format(
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
     let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted) {
+    if board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule) {
+        MASK_RULE_BOARD_FORMAT
+    } else if board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted) {
         SLANTED_RELATION_BOARD_FORMAT
     } else if has_stitch_groups {
         STITCH_GROUP_BOARD_FORMAT

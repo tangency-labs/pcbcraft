@@ -25,6 +25,7 @@ pub mod hierarchy;
 mod notes;
 pub mod project_settings;
 mod symbols;
+mod text_variables;
 mod wiring;
 
 #[cfg(test)]
@@ -320,13 +321,22 @@ fn at(p: Point) -> Value {
 /// can't be read or imported exactly; nothing outside the returned value changes either way.
 /// New IDs are seeded by `name` and `text`, so the same input gives the same project.
 pub fn import(text: &str, name: &str) -> Result<Imported, CommandError> {
+    import_with_settings(text, name, None)
+}
+
+/// Import a flat schematic with optional project settings. Electrical variables must be
+/// verifiable from explicitly declared project variables; unsupported contexts are refused.
+pub fn import_with_settings(text: &str, name: &str, settings: Option<&Value>) -> Result<Imported, CommandError> {
     if text.len() > MAX_TEXT_BYTES {
         return Err(CommandError::CapExceeded(format!("A KiCad schematic may be at most {} MiB.", MAX_TEXT_BYTES >> 20)));
     }
     let _ids = crate::id_entropy::SeededScope::new(&[b"kicad-schematic", name.as_bytes(), text.as_bytes()]);
     let schematic =
         pcbcraft_kicad::read_schematic(text).map_err(|e| CommandError::InvalidParams(format!("The KiCad schematic can't be read: {e}")))?;
-    import_sheet(schematic, name, None, &[], &mut PlacementState::default()).map(|(imported, _)| imported).map_err(Blocked::into_error)
+    text_variables::validate_source(&schematic, settings, true)?;
+    let (mut imported, _) = import_sheet(schematic, name, None, &[], &mut PlacementState::default()).map_err(Blocked::into_error)?;
+    text_variables::finish(&mut imported, settings)?;
+    Ok(imported)
 }
 
 type SheetNets = BTreeSet<BTreeSet<hierarchy::Contact>>;

@@ -121,11 +121,29 @@ pub fn drawing_vertices(p: &Painter, points: impl IntoIterator<Item = Pos2>) {
     vertex_handles(p, points, canvas_scheme::active().selection);
 }
 
-/// Draw the shared handles for an editable canvas path in `color`; canvases outside the PCB
-/// scheme, such as the symbol editor, pass their own.
+/// Draw the shared handles for an editable canvas path: white squares bordered in `color`, so
+/// they stand out on light and dark canvases and on ink of the same colour. Canvases outside the
+/// PCB scheme, such as the symbol editor, pass their own colour.
 pub fn vertex_handles(p: &Painter, points: impl IntoIterator<Item = Pos2>, color: Color32) {
     for point in points {
-        p.rect_filled(Rect::from_center_size(point, vec2(7., 7.)), 0, color);
+        p.rect(Rect::from_center_size(point, vec2(9., 9.)), 0, Color32::WHITE, Stroke::new(1.5, color), egui::StrokeKind::Inside);
+    }
+}
+
+/// Paint a translucent halo along a selected path, 4 points past each side of ink `width` points
+/// wide. Paint it before the ink. Paths with fewer than two points are skipped.
+pub fn selection_halo(p: &Painter, points: Vec<Pos2>, closed: bool, width: f32, color: Color32) {
+    if points.len() < 2 {
+        return;
+    }
+    let stroke = Stroke::new(width + 8., color.gamma_multiply(0.35));
+    p.add(if closed { egui::Shape::closed_line(points, stroke) } else { egui::Shape::line(points, stroke) });
+}
+
+/// Tint the inside of a selected shape. `points` must outline a convex polygon.
+pub fn selection_tint(p: &Painter, points: Vec<Pos2>, color: Color32) {
+    if points.len() >= 3 {
+        p.add(egui::Shape::convex_polygon(points, color.gamma_multiply(0.12), Stroke::NONE));
     }
 }
 
@@ -230,6 +248,48 @@ pub fn measurement(p: &Painter, a: Pos2, b: Pos2, label: &str) {
     let at = a + (b - a) / 2. + normal * 14.;
     let rect = Rect::from_center_size(at, galley.size() + vec2(t.space_8, t.space_4));
     p.rect_filled(rect, t.radius_sm, t.panel);
+    p.galley(rect.center() - galley.size() / 2., galley, t.text);
+}
+
+/// Draw a driving dimension between `a` and `b`, set off by `offset` screen pixels: thin
+/// extension lines from the measured points, a dimension line with arrowheads, and `label` in a
+/// chip at its middle. Callers choose the offset direction so the dimension sits outside the shape.
+pub fn dimension(p: &Painter, a: Pos2, b: Pos2, offset: Vec2, label: &str) {
+    let ink = canvas_scheme::active().selection;
+    let stroke = Stroke::new(1., ink);
+    let (from, to) = (a + offset, b + offset);
+    let gap = offset.normalized() * 3.;
+    if offset.length() > 4. {
+        let faint = Stroke::new(1., ink.gamma_multiply(0.6));
+        p.line_segment([a + gap, from + gap], faint);
+        p.line_segment([b + gap, to + gap], faint);
+    }
+    p.line_segment([from, to], stroke);
+    let direction = (to - from).normalized();
+    if direction.is_finite() && (to - from).length() > 16. {
+        let normal = vec2(-direction.y, direction.x);
+        for (tip, back) in [(from, direction), (to, -direction)] {
+            let base = tip + back * 7.;
+            p.add(Shape::convex_polygon(vec![tip, base + normal * 3., base - normal * 3.], ink, Stroke::NONE));
+        }
+    }
+    dimension_label(p, from + (to - from) / 2., label);
+}
+
+/// The screen size of the chip [`dimension_label`] draws for `label`, so callers can place
+/// labels clear of each other before painting.
+pub fn dimension_label_size(p: &Painter, label: &str) -> Vec2 {
+    let t = Tokens::plain();
+    p.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), t.text).size() + vec2(t.space_8, t.space_4)
+}
+
+/// Draw a dimension value in a small chip centred on `at`, as [`dimension`] and edge-length
+/// labels do. The chip is [`dimension_label_size`] big.
+pub fn dimension_label(p: &Painter, at: Pos2, label: &str) {
+    let t = Tokens::plain();
+    let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), t.text);
+    let rect = Rect::from_center_size(at, galley.size() + vec2(t.space_8, t.space_4));
+    p.rect(rect, t.radius_sm, t.panel, Stroke::new(1., canvas_scheme::active().selection.gamma_multiply(0.6)), egui::StrokeKind::Inside);
     p.galley(rect.center() - galley.size() / 2., galley, t.text);
 }
 
