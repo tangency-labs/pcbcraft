@@ -600,8 +600,10 @@ fn shared_symbol_contacts_keep_the_branch_connected_and_match_committed_connecti
     let pins = s.project().unwrap().symbols()[0].terminals();
     let pin = |number: &str| *pins.iter().find(|t| t.number() == number).unwrap();
     let (pin1, pin2, pin3) = (pin("1"), pin("2"), pin("3"));
-    assert_eq!(s.project().unwrap().terminal_position(pin1), s.project().unwrap().terminal_position(pin2));
-    assert_ne!(s.project().unwrap().terminal_position(pin1), s.project().unwrap().terminal_position(pin3));
+    let shared_at = s.project().unwrap().terminal_position(pin1).unwrap();
+    let pin3_at = s.project().unwrap().terminal_position(pin3).unwrap();
+    assert_eq!(s.project().unwrap().terminal_position(pin2), Some(shared_at));
+    assert_ne!(shared_at, pin3_at);
 
     // Build a T-junction at (4, 0) with two branches to the symbol's shared contact: J–pin1 and J–pin2.
     run(&mut s, DRAW_WIRE, json!({"from":p(0,0),"to":p(8,0),"bends":[]}));
@@ -609,7 +611,12 @@ fn shared_symbol_contacts_keep_the_branch_connected_and_match_committed_connecti
     run(
         &mut s,
         DRAW_WIRE,
-        json!({"from":{"wire":trunk,"at":p(4,0)},"to":WireEndpoint::Terminal(pin1).inspect(),"bends":[p(4,10)],"auto_heal":false}),
+        json!({
+            "from":{"wire":trunk,"at":p(4,0)},
+            "to":WireEndpoint::Terminal(pin1).inspect(),
+            "bends":[Point { x_nm: p(4, 0).x_nm, y_nm: shared_at.y_nm }],
+            "auto_heal":false,
+        }),
     );
     let junction = s.project().unwrap().junctions().find(|(id, _)| s.project().unwrap().junction_degree(*id) == 3).unwrap().0;
     run(
@@ -618,7 +625,7 @@ fn shared_symbol_contacts_keep_the_branch_connected_and_match_committed_connecti
         json!({
             "from":{"junction":format!("junction-{junction}")},
             "to":WireEndpoint::Terminal(pin2).inspect(),
-            "bends":[p(4,-4),p(10,-4)],
+            "bends":[p(4,-4), Point { x_nm: shared_at.x_nm, y_nm: p(4, -4).y_nm }],
             "auto_heal":false,
         }),
     );
@@ -672,13 +679,24 @@ fn shared_symbol_contacts_keep_the_branch_connected_and_match_committed_connecti
     let pins2 = s2.project().unwrap().symbols()[0].terminals();
     let p2 = |number: &str| *pins2.iter().find(|t| t.number() == number).unwrap();
     let (s2_pin1, s2_pin2, s2_pin3) = (p2("1"), p2("2"), p2("3"));
+    let s2_shared = s2.project().unwrap().terminal_position(s2_pin1).unwrap();
+    let s2_other = s2.project().unwrap().terminal_position(s2_pin3).unwrap();
 
-    run(&mut s2, DRAW_WIRE, json!({"from":p(15,0),"to":WireEndpoint::Terminal(s2_pin1).inspect(),"bends":[p(10,0)],"auto_heal":false}));
+    run(
+        &mut s2,
+        DRAW_WIRE,
+        json!({"from":p(15,0),"to":WireEndpoint::Terminal(s2_pin1).inspect(),"bends":[Point { x_nm: s2_shared.x_nm, y_nm: 0 }],"auto_heal":false}),
+    );
     let j2 = s2.project().unwrap().junctions().find(|(_, at)| *at == p(15, 0)).unwrap().0;
     run(
         &mut s2,
         DRAW_WIRE,
-        json!({"from":{"junction":format!("junction-{j2}")},"to":WireEndpoint::Terminal(s2_pin3).inspect(),"bends":[p(20,0)],"auto_heal":false}),
+        json!({
+            "from":{"junction":format!("junction-{j2}")},
+            "to":WireEndpoint::Terminal(s2_pin3).inspect(),
+            "bends":[Point { x_nm: s2_other.x_nm, y_nm: 0 }],
+            "auto_heal":false,
+        }),
     );
     let project2 = s2.project().unwrap();
     let nets2 = project2.connectivity().nets.len();
@@ -707,8 +725,15 @@ fn shared_symbol_contacts_keep_the_branch_connected_and_match_committed_connecti
 fn unrelated_coincident_symbol_pins_stay_separate_in_preview_and_committed_result() {
     let mut s = Session::default();
     s.apply("project.new", &json!({"name":"CoincidentSymbols"})).unwrap();
-    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(15,10).x_nm,"y_nm":p(15,10).y_nm}));
-    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(5,10).x_nm,"y_nm":p(5,10).y_nm}));
+    let c1 = p(15, 10);
+    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":c1.x_nm,"y_nm":c1.y_nm}));
+    let loaded = with_shared_contact_symbol(s.snapshot().unwrap());
+    let r1_pins = loaded.symbols()[0].terminals();
+    let r1_pin1_at = loaded.terminal_position(*r1_pins.iter().find(|t| t.number() == "1").unwrap()).unwrap();
+    let r1_pin3_at = loaded.terminal_position(*r1_pins.iter().find(|t| t.number() == "3").unwrap()).unwrap();
+    // Place R2 so its pin 3 sits at the exact same sheet coordinate as R1's shared pins 1 & 2.
+    let c2 = Point { x_nm: r1_pin1_at.x_nm - (r1_pin3_at.x_nm - c1.x_nm), y_nm: c1.y_nm };
+    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":c2.x_nm,"y_nm":c2.y_nm}));
     let loaded = with_shared_contact_symbol(s.snapshot().unwrap());
     s.open_snapshot(loaded);
 
@@ -718,25 +743,33 @@ fn unrelated_coincident_symbol_pins_stay_separate_in_preview_and_committed_resul
     let r1_pin1 = r1.terminals().into_iter().find(|t| t.number() == "1").unwrap();
     let r1_pin2 = r1.terminals().into_iter().find(|t| t.number() == "2").unwrap();
     let r2_pin3 = r2.terminals().into_iter().find(|t| t.number() == "3").unwrap();
-    // R1's shared contact (pins 1 & 2) and R2's pin 3 occupy the exact same sheet point (10, 10),
+    let shared = project.terminal_position(r1_pin1).unwrap();
+    // R1's shared contact (pins 1 & 2) and R2's pin 3 occupy the exact same sheet point,
     // but belong to different symbols and have no contact marker or wire between them.
-    assert_eq!(project.terminal_position(r1_pin1), Some(p(10, 10)));
-    assert_eq!(project.terminal_position(r1_pin2), Some(p(10, 10)));
-    assert_eq!(project.terminal_position(r2_pin3), Some(p(10, 10)));
+    assert_eq!(project.terminal_position(r1_pin2), Some(shared));
+    assert_eq!(project.terminal_position(r2_pin3), Some(shared));
 
+    let j_at = Point { x_nm: shared.x_nm, y_nm: 0 };
+    let right_x = shared.x_nm + p(4, 0).x_nm;
+    let left_x = shared.x_nm - p(4, 0).x_nm;
     run(
         &mut s,
         DRAW_WIRE,
-        json!({"from":p(10,0),"to":WireEndpoint::Terminal(r1_pin1).inspect(),"bends":[p(14,0),p(14,10)],"auto_heal":false}),
+        json!({
+            "from":j_at,
+            "to":WireEndpoint::Terminal(r1_pin1).inspect(),
+            "bends":[Point { x_nm: right_x, y_nm: 0 }, Point { x_nm: right_x, y_nm: shared.y_nm }],
+            "auto_heal":false,
+        }),
     );
-    let junction = s.project().unwrap().junctions().find(|(_, at)| *at == p(10, 0)).unwrap().0;
+    let junction = s.project().unwrap().junctions().find(|(_, at)| *at == j_at).unwrap().0;
     run(
         &mut s,
         DRAW_WIRE,
         json!({
             "from":{"junction":format!("junction-{junction}")},
             "to":WireEndpoint::Terminal(r2_pin3).inspect(),
-            "bends":[p(6,0),p(6,10)],
+            "bends":[Point { x_nm: left_x, y_nm: 0 }, Point { x_nm: left_x, y_nm: shared.y_nm }],
             "auto_heal":false,
         }),
     );

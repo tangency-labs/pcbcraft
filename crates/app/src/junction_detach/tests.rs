@@ -540,16 +540,18 @@ fn a_shared_symbol_contact_warns_the_branch_stays_connected() {
     let pins = app.session.project().unwrap().symbols()[0].terminals();
     let pin1 = *pins.iter().find(|t| t.number() == "1").unwrap();
     let pin2 = *pins.iter().find(|t| t.number() == "2").unwrap();
+    let shared_at = app.session.project().unwrap().terminal_position(pin1).unwrap();
     draw(&mut app, json!({"from":grid(-4, 0),"to":grid(6, 0),"bends":[]}));
     let trunk = app.session.project().unwrap().wires()[0].id();
-    draw(&mut app, json!({"from":{"wire":trunk,"at":grid(1, 0)},"to":WireEndpoint::Terminal(pin1).inspect(),"bends":[],"auto_heal":false}));
+    let b1 = if shared_at.x_nm == grid(1, 0).x_nm { vec![] } else { vec![Point { x_nm: grid(1, 0).x_nm, y_nm: shared_at.y_nm }] };
+    draw(&mut app, json!({"from":{"wire":trunk,"at":grid(1, 0)},"to":WireEndpoint::Terminal(pin1).inspect(),"bends":b1,"auto_heal":false}));
     let junction = app.session.project().unwrap().junctions().find(|(_, at)| *at == grid(1, 0)).unwrap().0;
     draw(
         &mut app,
         json!({
             "from":{"junction":format!("junction-{junction}")},
             "to":WireEndpoint::Terminal(pin2).inspect(),
-            "bends":[grid(1, -4), grid(10, -4), grid(10, 6)],
+            "bends":[grid(1, -4), grid(10, -4), Point { x_nm: grid(10, 0).x_nm, y_nm: shared_at.y_nm }],
             "auto_heal":false,
         }),
     );
