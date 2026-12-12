@@ -169,7 +169,12 @@ card to use it; the window changes at once, **Cancel** goes back to the theme yo
 had and **Apply** or **OK** keeps it. A theme colours the interface, the
 workspace behind the panels, and the schematic and symbol editor drawings:
 their background, wires, symbols and highlights take the theme's colours,
-adjusted so they stay readable. The PCB canvas and footprint editor use the
+adjusted so they stay readable. Under a shared Craft theme the schematic paper,
+the symbol editor and the Parts Library symbol preview draw on the theme's
+opaque sheet paper with its sheet ink: white paper in a light theme and dark
+paper in a dark one. The schematic paper and the library preview cast a soft
+shadow over the theme's backdrop, which is moved lighter or darker when it is
+too close to the paper for the page edge to show. The PCB canvas and footprint editor use the
 canvas colour schemes described below. **System** follows your desktop or browser
 with Dark and Light. **Import theme file…** reads a `solidcraft-theme/1` JSON file
 (at most 256 KiB) and uses it; a file that does not read is refused with the
@@ -192,8 +197,8 @@ Filters only change which cards show, never the theme in use, and they are not
 saved.
 
 A theme changes the interface: panels, text, accents, fields, the Home page and
-dialogs. The schematic and stackup material colours keep PCBCraft's own, picked
-by the theme's light or dark base. PCB canvas colours have their own section on
+dialogs. It also sets the schematic canvas, paper and drawing colours. The stackup material colours keep PCBCraft's own, picked by the
+theme's light or dark base. PCB canvas colours have their own section on
 the same page, described under [PCB colour scheme](#pcb-colour-scheme).
 Agents choose a theme with `app.set_preferences` `theme_file` (an ID from
 `inspect_editor` `preferences.themes`), import one with `theme_import`, or click
@@ -214,8 +219,11 @@ for a clean surround. A new schematic starts with its whole sheet fitted into
 the editor viewport.
 
 Under **Appearance → Schematic canvas**, **Paper background** defaults to
-**Uniform**, with the same canvas colour on both sides of the page outline and
-no paper shadow. **Shaded** uses
+**Uniform**: the page is the canvas colour. With **Dark** and **Light** the
+surround is that colour too and there is no paper shadow; under a shared Craft
+theme the surround is the theme's backdrop and the page casts a shadow, unless
+a custom **Canvas color** is set: that colour then fills the surround too and
+the page has no shadow. A line under the setting says which of the two applies. **Shaded** uses
 the theme's paper fill; **Custom** enables the **Sheet color** picker. **Canvas
 color** changes the schematic editing surface. Both colours follow the active
 theme until overridden, with separate light/dark choices. **Use theme** clears
@@ -607,6 +615,15 @@ before/after review; see [wire cleanup](schematic/wire-cleanup.md).
 A note has no electrical meaning. Click its lettering to select it and edit it
 in Properties; **E**, **M**, **R** and **Delete** work on a hovered or selected
 note. See [text notes](schematic/sheet-text.md).
+
+## Lines and rectangles
+
+**Capture → Line** adds a point per click; a double click, **Enter** or **Esc**
+finishes the line. **Capture → Rectangle** draws from two opposite corners.
+Drawings have no electrical meaning and sit beneath the circuit, which keeps
+picking priority over them. Drag a drawing's line to move it or a handle of the
+selected drawing to reshape it, and edit points, width and dashed or dotted
+style in Properties. See [lines and rectangles](schematic/sheet-graphics.md).
 
 ## Symbol properties and selection
 
