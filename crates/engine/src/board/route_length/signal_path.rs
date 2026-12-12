@@ -20,7 +20,10 @@ use super::{conventions, path_report, stackup_layers, unmeasured};
 use crate::{
     CommandError, Project, Session,
     board::{
-        power::{pad_name, voltage_drop::graph},
+        power::{
+            pad_name,
+            voltage_drop::graph::{self, ZoneCopper},
+        },
         view::{BoardView, NetCounterpart, NetCounterparts},
     },
     nets::State,
@@ -575,7 +578,7 @@ pub(crate) fn signal_path(
             unmeasured("unsupported", vec!["a board update is pending for this net; review it before measuring".into()])
         } else {
             let copper = copper.map_err(Clone::clone)?;
-            let mut topology = graph::topology_in(copper, *net, persistent, false)?;
+            let mut topology = graph::topology_in(copper, *net, persistent, ZoneCopper::TouchedFillOrOutline)?;
             let layers = layers.get_or_insert_with(|| stackup_layers(view, &topology));
             match path_report(&mut topology, start, end, layers) {
                 // Both pads are placed on this net, so a missing node is a pad with no copper.
