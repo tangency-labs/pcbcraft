@@ -4535,6 +4535,9 @@ fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
     }
 
     // 3) External circular pad on the same layer at the same relative offset cancels the split.
+    //    The scenario is mirrored in X (exact, so the rounded cut mirrors too): the netted fixture
+    //    pads sit on the -X side of their footprints, and the unmirrored old track would cross
+    //    the sibling pad, which changes the island and moves the cut away from the test pad.
     {
         let mut s = tests::routed_fixture();
         let front = tests::copper_layers(&s)[0];
@@ -4553,14 +4556,16 @@ fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
         s.apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": pad_num, "properties": props, "expected_revision": s.revision()}))
             .unwrap();
 
-        let dx = pad_center.x_nm - near_pt.x_nm;
+        let dx = pad_center.x_nm + near_pt.x_nm;
         let dy = pad_center.y_nm - near_pt.y_nm;
-        let shift = |p: Point| at(p.x_nm + dx, p.y_nm + dy);
+        let shift = |p: Point| at(dx - p.x_nm, p.y_nm + dy);
+        assert_eq!(shift(near_pt), pad_center);
         add(&mut s, front, w, &[shift(orig_start), shift(orig_end)]);
         let old_id = all_tracks(&s)[0];
         let shifted_route: Vec<Point> = rounded_route.iter().copied().map(shift).collect();
         let copper_before = tests::view(&s).copper().unwrap();
-        assert_ne!(copper_before.tracks[&old_id], copper_before.pads[&(fp_id.clone(), pad_num.clone())]);
+        let old_island = copper_before.tracks[&old_id];
+        assert!(copper_before.pads.values().all(|&island| island != old_island), "the old track must touch no pad before the reroute");
 
         let report = reroute(&mut s, front, w, &shifted_route, false);
         // Whatever the planner decided, no surviving copper may touch the external pad.
@@ -4580,15 +4585,7 @@ fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
         for id in survivors {
             assert_ne!(copper_after.tracks[&id], copper_after.pads[&key], "surviving copper {id} must not touch the external pad: {report}");
         }
-        let pad_after = tests::view(&s)
-            .footprints()
-            .find(|fp| fp.id == fp_id)
-            .and_then(|fp| fp.pads.into_iter().find(|p| p.number == pad_num))
-            .map(|p| (p.center, p.size_nm, p.shape, p.copper_layers));
-        assert_eq!(
-            report["changed"], false,
-            "external pad contact must cancel split (pad before {pad_center:?}, after {pad_after:?}, front {front}): {report}"
-        );
+        assert_eq!(report["changed"], false, "external pad contact must cancel split: {report}");
         assert!(all_tracks(&s).contains(&old_id));
     }
 
