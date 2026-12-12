@@ -688,7 +688,7 @@ impl Tree<'_> {
             let menu = format!("{handle}:menu");
             self.open_menu(ui, &menu, &action);
             if let Some(zoomed) = &zoomed
-                && MenuItem::new("Zoom to Selection").named(&format!("{menu}:zoom_to_selection")).show(ui)
+                && MenuItem::new("Zoom to Selection").tool_icon(ToolIcon::ZoomSelection).named(&format!("{menu}:zoom_to_selection")).show(ui)
             {
                 self.picked = Some(zoomed.clone());
             }
@@ -731,12 +731,13 @@ impl Tree<'_> {
                     self.reset = Some(node);
                 }
                 if matches!(node, Node::Sheet(_) | Node::Board(_))
-                    && MenuItem::new("Update PCB from schematic…").named(&format!("{menu}:update_pcb")).show(ui)
+                    && MenuItem::new("Update PCB from schematic…").tool_icon(ToolIcon::Sync).named(&format!("{menu}:update_pcb")).show(ui)
                 {
                     self.picked = Some(Action::UpdatePcb);
                 }
                 if matches!(node, Node::Sheets | Node::Sheet(_))
                     && MenuItem::new("New Sheet…")
+                        .tool_icon(ToolIcon::Sheet)
                         .named(&format!("{menu}:new_sheet"))
                         .enabled(self.sheet_count < pcbcraft_engine::sheets::MAX_SHEETS)
                         .show(ui)
