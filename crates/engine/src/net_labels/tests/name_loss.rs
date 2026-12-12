@@ -107,10 +107,9 @@ fn moving_the_last_label_off_its_wire_reports_the_lost_name() {
     assert_eq!(reply["net_names_lost"][0]["net"], "VIN", "{reply}");
 }
 
-/// Deleting the only power symbol of a wired net reports the rail's name, through the same
-/// symbol deletion the editor uses.
-#[test]
-fn deleting_the_last_power_symbol_reports_the_rail() {
+/// Two resistors joined by a wire, with the only GND symbol on the first pin. Returns the
+/// session, the sheet, both pins and the power symbol's ID.
+fn wired_gnd() -> (Session, SheetTarget, Terminal, Terminal, String) {
     let mut s = session();
     let sheet = s.project().unwrap().sheet_target();
     let a = resistor(&mut s, sheet, 0);
@@ -123,9 +122,47 @@ fn deleting_the_last_power_symbol_reports_the_rail() {
         PLACE_SYMBOL,
         json!({"library":"power","definition":"gnd","definition_revision":gnd.revision(),"definition_digest":library::sources::symbol_digest(&gnd).unwrap(),"x_nm":at.x_nm,"y_nm":at.y_nm}),
     );
-    let symbol = s.project().unwrap().for_sheet(sheet).unwrap().symbols().last().unwrap().terminals()[0].inspect()["symbol"].clone();
+    let symbol = s.project().unwrap().for_sheet(sheet).unwrap().symbols().last().unwrap().id();
     let graph = s.project().unwrap().electrical_connectivity();
     assert_eq!(graph.net_name(graph.net_index_for(a).unwrap()), "GND");
+    (s, sheet, a, b, symbol)
+}
+
+/// Deleting the only power symbol of a wired net reports the rail's name, through the same
+/// symbol deletion the editor uses.
+#[test]
+fn deleting_the_last_power_symbol_reports_the_rail() {
+    let (mut s, _, _, _, symbol) = wired_gnd();
     let reply = execute(&mut s, DELETE_SYMBOL, json!({"symbol":symbol}));
     assert_eq!(reply["net_names_lost"][0]["net"], "GND", "{reply}");
+}
+
+/// A power symbol moved off its wire still names its own pin, which does not name the pins it
+/// left. A label on the wire does, and then nothing is reported.
+#[test]
+fn moving_the_last_power_symbol_off_its_wire_reports_the_rail() {
+    let moves = |s: &Session, symbol: &str| {
+        let items = crate::selection::Selection::one_symbol(symbol.into());
+        let at = s.project().unwrap().symbols().iter().find(|s| s.id() == symbol).unwrap().position;
+        [
+            (crate::MOVE_ITEMS, json!({"items":items,"dx_nm":0,"dy_nm":40 * G,"disconnect":true})),
+            (crate::MOVE_SYMBOL, json!({"symbol":symbol,"x_nm":at.x_nm,"y_nm":at.y_nm + 40 * G,"disconnect":true})),
+        ]
+    };
+    for index in 0..2 {
+        let (mut s, _, a, b, symbol) = wired_gnd();
+        let (command, params) = moves(&s, &symbol)[index].clone();
+        let reply = execute(&mut s, command, params);
+        assert_eq!(reply["net_names_lost"][0]["net"], "GND", "{command}: {reply}");
+        let graph = s.project().unwrap().electrical_connectivity();
+        let row = graph.net_index_for(a).unwrap();
+        assert_eq!(graph.net_index_for(b), Some(row));
+        assert_eq!(reply["net_names_lost"][0]["new_net"], graph.net_name(row));
+
+        let (mut s, sheet, _, b, symbol) = wired_gnd();
+        label(&mut s, sheet, b, "GND", "global");
+        let (command, params) = moves(&s, &symbol)[index].clone();
+        let reply = execute(&mut s, command, params);
+        assert!(reply.get("net_names_lost").is_none(), "{command}: {reply}");
+    }
 }

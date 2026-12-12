@@ -1289,7 +1289,9 @@ impl Document {
                 None => path_preview.is_some(),
             };
             if vertices && let Some(path) = DefinitionPath::of(primitive) {
-                board::vertex_handles(&painter, path.outline().points.iter().map(|point| self.camera.screen(*point, area)), handle_color(item.kind));
+                let outline = path.outline();
+                let points: Vec<_> = outline.points.iter().map(|point| self.camera.screen(*point, area)).collect();
+                board::path_handles(&painter, &points, outline.closed, handle_color(item.kind));
             }
         }
         if let Some(snap) = path_alignment {
@@ -2071,6 +2073,30 @@ mod tests {
                 .iter()
                 .any(|item| matches!(&item.shape, egui::Shape::Text(text) if text.galley.job.text == "IN" && text.fallback_color == t.canvas_ink))
         );
+    }
+
+    /// The tint and halo of a selected unfilled rectangle are painted before a pad inside it, even
+    /// when the pad comes first in the drawing order, so the pad keeps its own colour.
+    #[test]
+    fn the_selection_tint_stays_below_pads() {
+        let pad = Item::new(Kind::Footprint).unwrap().objects[&1].clone();
+        assert!(matches!(pad, Primitive::Pad { .. }));
+        let reach = 20_000_000;
+        let around = Primitive::Rectangle { min: Point { x_nm: -reach, y_nm: -reach }, max: Point { x_nm: reach, y_nm: reach } };
+        let camera = crate::canvas_camera::Camera::default();
+        let area = Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(400., 300.));
+        let ctx = egui::Context::default();
+        let paint = |shown: &[(Option<u64>, &Primitive, bool)]| -> Vec<egui::Shape> {
+            let mut output = ctx.run_ui(Default::default(), |ui| paint_shown_primitives(ui.painter(), shown, &camera, area, true));
+            output.textures_delta.clear();
+            output.shapes.into_iter().map(|clipped| clipped.shape).collect()
+        };
+        let alone = paint(&[(Some(1), &pad, false)]);
+        let shapes = paint(&[(Some(1), &pad, false), (Some(2), &around, true)]);
+        let fill = handle_color(Kind::Footprint).gamma_multiply(0.12);
+        let tint = shapes.iter().position(|shape| matches!(shape, egui::Shape::Path(path) if path.closed && path.fill == fill)).expect("tint");
+        let first = shapes.iter().position(|shape| *shape == alone[0]).expect("pad");
+        assert!(tint < first, "tint at {tint}, pad at {first}");
     }
 
     /// An omitted mounting land leaves the finished drill inside the editor's physical bounds.
