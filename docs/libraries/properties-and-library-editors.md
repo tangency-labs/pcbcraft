@@ -146,8 +146,19 @@ names, numbers and other lettering use the surface colour where a Solid fill
 is visible (white in PDF). Rectangles clip the lettering at their edges, and
 circles and filled polygons choose the lettering colour at its anchor. Footprint
 artwork carries fabrication, silkscreen or courtyard purpose and physical stroke
-width; footprint fills are not supported. Text retains editable content, size,
-alignment and rotation rather than becoming anonymous line segments.
+width. A selected closed silkscreen rectangle, circle or polyline shows **Fill**
+in Properties, with **None** and **Solid**; Solid fills it, for example as a
+pin-1 mark, and the outline may be any shape that does not cross itself. Other
+purposes and open shapes show no Fill. A filled shape may have a zero stroke;
+choosing **None** for one shows a warning until its **Stroke** is above 0 mm,
+because nothing of it would be drawn, and **Apply** refuses it until then. A fill
+sent to another purpose or an open shape is refused with the reason. Live MCP targets the choice as
+`definition_properties:{view}:{unit}:{object}:field:artwork.graphic.fill`, with
+its options at `…:none` and `…:solid`, followed by the form's `…:apply`. A
+filled footprint exports in
+[`pcbcraft-footprint/23`](footprint-schema.md#filled-silkscreen-artwork). Text
+retains editable content, size, alignment and rotation rather than becoming
+anonymous line segments.
 
 Footprint **Definition** properties can enable a generated silkscreen reference
 and set its default X/Y offset. The editor shows the whole `REF` at that position
@@ -179,7 +190,8 @@ value it replaced. **Reset assembly label** returns
 every setting to its default. The canvas previews `REF` at the resolved
 position, rotation and size on the fabrication layer. The settings are an
 optional record: changing them leaves the authoring format unchanged, and
-exports write [`pcbcraft-footprint/22`](footprint-schema.md#assembly-label).
+exports write [`pcbcraft-footprint/22`](footprint-schema.md#assembly-label), or
+`pcbcraft-footprint/23` with filled silkscreen artwork.
 Live MCP sets them with the `app.library_edit` `metadata` action's optional
 `assembly_label` member. Omitting it keeps the current settings, while `null`
 or `{}` resets them to the defaults. An object sets the settings with the members
@@ -247,7 +259,8 @@ plated slots, `pcbcraft-library-item/9` with per-layer pad stacks,
 `pcbcraft-library-item/10` with format-14 extended footprint records, and
 `pcbcraft-library-item/11` with windowed paste openings. A
 footprint draft with a courtyard height or the courtyard requirement uses
-`pcbcraft-library-item/13` until both are removed. The envelope records definition identity,
+`pcbcraft-library-item/13` until both are removed, and one with filled silkscreen
+artwork uses `pcbcraft-library-item/16` while the fill remains. The envelope records definition identity,
 revision, provenance (including a forked footprint’s original source record and
 a version-9 symbol’s [`source`](symbol-schema.md#source-provenance), kept in
 `pcbcraft-library-item/12`)
@@ -285,7 +298,8 @@ Export Native Definition writes a new standalone file. Exports and new
 published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols, or
 the wider format the draft has moved to or was opened in, and
 [`pcbcraft-footprint/22`](footprint-schema.md) for footprints, including after
-optional records are removed. Older published and project-pinned revisions
+optional records are removed, or [`pcbcraft-footprint/23`](footprint-schema.md#filled-silkscreen-artwork)
+for a footprint with filled silkscreen artwork. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before
 saving or exporting. Native source registration/search is available through

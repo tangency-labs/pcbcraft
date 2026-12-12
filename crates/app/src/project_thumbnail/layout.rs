@@ -190,11 +190,12 @@ impl Thumbnail {
                     GraphicPurpose::Fabrication => board::GraphicStyle::Fabrication,
                     GraphicPurpose::Courtyard => continue,
                 };
+                // Like a filled board drawing, filled silkscreen artwork may have no outline stroke.
                 thumb.push(Path {
                     points: graphic.points.into_iter().map(mm).collect(),
                     closed: graphic.closed,
-                    width: graphic.stroke_nm.map(length_mm),
-                    fill: None,
+                    width: graphic.stroke_nm.map(length_mm).filter(|width| *width > 0.0),
+                    fill: (!graphic.triangles.is_empty()).then_some(graphic.triangles),
                     ink: Ink::Technical(style, graphic.side == Side::Front),
                 })?;
             }
