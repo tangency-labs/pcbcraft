@@ -18,7 +18,7 @@ use pcbcraft_simulation::{
     spice::{Directive, Scale},
 };
 
-use super::Setup;
+use super::{Setup, SetupAnalysis};
 
 /// Signed contributions of solved terminal currents to a wire's current.
 type CurrentWeights = Vec<(Arc<TerminalRef>, f64)>;

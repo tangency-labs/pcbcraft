@@ -28,6 +28,11 @@ the current in the drawn branch can be determined from the solved terminals.
 With **Exclude from simulation** set on a component, its model is omitted
 while its schematic wires still define their nets.
 
+**Save Project** stores the analysis settings, playback speed and probes for each
+sheet in the project folder or `.pc` archive. Reopen the project and enter
+Simulation to restore them and rerun the analysis. **Open setup** and **Save setup**
+can still import and export a separate `.pcsim` file.
+
 Expression probes accept `V(net)`, `V(positive, negative)`, and `I(reference)`.
 Use `I(reference, pin)` to specify a terminal explicitly, including when the
 reference or pin contains a period. A target can be double-quoted to include

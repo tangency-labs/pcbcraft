@@ -3,26 +3,34 @@ use std::collections::BTreeMap;
 
 use egui::{Align2, Color32, Pos2, Rect, Stroke, Ui};
 use pcbcraft_chrome::{Tokens, automation};
-use pcbcraft_engine::{Project, netlist::TerminalRef, schematic::Point, selection::Selection};
+use pcbcraft_engine::{
+    Project,
+    netlist::TerminalRef,
+    schematic::Point,
+    selection::Selection,
+    simulation_setup::{Anchor, Pin, Probe, VoltagePoint, WirePoint},
+};
 
 use crate::canvas_camera::Camera;
 
 use super::{Flow, Overlay, Reading};
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct Pin {
-    symbol: String,
-    number: String,
+pub(super) trait PinView {
+    fn at(project: &Project, camera: &Camera, rect: Rect, pointer: Pos2, selected: &Selection) -> Option<Self>
+    where
+        Self: Sized;
+    fn logical(&self, project: &Project) -> Option<TerminalRef>;
+    fn position(&self, project: &Project, camera: &Camera, rect: Rect) -> Option<Pos2>;
 }
 
-impl Pin {
+impl PinView for Pin {
     fn at(project: &Project, camera: &Camera, rect: Rect, pointer: Pos2, selected: &Selection) -> Option<Self> {
         let terminal = crate::no_connect::pin_at(project, camera, rect, pointer, selected)?;
         Some(Self { symbol: project.terminal_symbol(terminal)?.id(), number: terminal.number().into() })
     }
 
     /// Resolve the stable pin on the visible schematic sheet.
-    pub fn logical(&self, project: &Project) -> Option<TerminalRef> {
+    fn logical(&self, project: &Project) -> Option<TerminalRef> {
         let symbol = project.symbol(&self.symbol)?;
         symbol.terminals().iter().find(|terminal| terminal.number() == self.number)?;
         Some(TerminalRef { part: symbol.component_id(), terminal: self.number.clone() })
@@ -34,21 +42,14 @@ impl Pin {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct WirePoint {
-    pub id: String,
-    at: Point,
+pub(super) trait VoltagePointView {
+    fn caption(&self, project: &Project) -> String;
+    fn anchor(&self) -> Anchor;
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) enum VoltagePoint {
-    Pin(Pin),
-    Wire(WirePoint),
-}
-
-impl VoltagePoint {
+impl VoltagePointView for VoltagePoint {
     /// Name the pin or wire that a waveform reads.
-    pub(super) fn caption(&self, project: &Project) -> String {
+    fn caption(&self, project: &Project) -> String {
         match self {
             Self::Pin(pin) => project
                 .symbol(&pin.symbol)
@@ -66,16 +67,11 @@ impl VoltagePoint {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) enum Anchor {
-    Wire(String),
-    Symbol(String),
-    Pin(Pin),
-    WirePoint(WirePoint),
-    Point(Point),
+trait AnchorView {
+    fn position(&self, project: &Project, camera: &Camera, rect: Rect) -> Option<Pos2>;
 }
 
-impl Anchor {
+impl AnchorView for Anchor {
     fn position(&self, project: &Project, camera: &Camera, rect: Rect) -> Option<Pos2> {
         match self {
             Self::Symbol(id) => project.symbol(id).map(|symbol| camera.screen(symbol.position, rect)),
@@ -97,17 +93,13 @@ impl Anchor {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct Probe {
-    pub anchor: Anchor,
-    pub reading: Reading,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label_at: Option<Point>,
+pub(super) trait ProbeView {
+    fn on_sheet(&self, project: &Project) -> bool;
 }
 
-impl Probe {
+impl ProbeView for Probe {
     /// Verify that legacy setup targets still exist in the current sheet projection.
-    pub(super) fn on_sheet(&self, project: &Project) -> bool {
+    fn on_sheet(&self, project: &Project) -> bool {
         let wire = |id: &str| project.wires().iter().any(|wire| wire.id() == id);
         let point = |target: &VoltagePoint| match target {
             VoltagePoint::Pin(pin) => pin.logical(project).is_some(),
