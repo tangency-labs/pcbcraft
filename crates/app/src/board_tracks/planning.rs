@@ -704,7 +704,7 @@ mod tests {
         let mut state = State { width_nm: 350_000, ..Default::default() };
         let widths = [300_000, 200_000, 300_000];
         assert_eq!(state.planning.preview(&draft, state.width_nm), (points.clone(), Some(widths.to_vec())));
-        let command = add(&mut state, draft.clone()).unwrap();
+        let command = add(&mut state, draft.clone(), false, false).unwrap();
         assert_eq!(command.params["points"], json!(points));
         assert_eq!(command.params["segment_widths_nm"], json!(widths));
         assert_eq!(command.params["expected_revision"], json!(draft.source.revision));
