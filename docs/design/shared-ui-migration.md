@@ -1,14 +1,17 @@
 # Shared Craft UI migration
 
-The current pin is SolidCraft revision `de3c68956eebed3aa0ac0ba26e91492fa6adaea8`
-(workspace version 0.50.0). The UI kit, look, theme, registry, text, renderer,
-window patches and kernel crates move together.
+The current pin is [SolidCraft v0.62.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.62.0),
+revision `dd93d97dabb9425838c3523bcd2a2a827ea37c09`. The UI kit, look, theme,
+registry, text, viewport/renderer, egui/winit patches and direct kernel crates
+use the same release. Local eframe and egui-winit patches remain explicit
+exceptions, with their source and behavior recorded in `vendor/*/PATCH.md`.
+The geometry worker's compatibility fingerprint also names this release.
 
-This revision includes the [tree badge fix](https://github.com/tangency-labs/solidcraft/pull/22363)
-and the [fractional-scale table fix](https://github.com/tangency-labs/solidcraft/pull/22383)
-used by the Parts Library. The empty-state note also follows the snapped table header width. Part document tabs leave the new view-collapse handle
-empty and continue to show plain document tabs. The notes below
-record the earlier pins.
+This replaces the split `de3c6895` UI and `f8c2d0d9` geometry pins. It includes
+the tree badge and fractional-scale table fixes previously used by the Parts
+Library. The sections below retain the history and host boundaries of the
+initial migration; they do not assert that every later toolkit capability has
+been adopted by PCBcraft.
 
 ## Initial migration
 
@@ -103,8 +106,10 @@ PCBcraft's theme facade synchronizes the shared dark/light state while retaining
 its existing schematic and material tokens. It also installs the look's
 built-in theme files (`solidcraft_look::themes::install`) before preferences are
 read, and Preferences › Appearance composes the kit's theme browser parts
-(`theme_toolbar`, `theme_import_button`, `theme_browser`, `theme_card`) in
-`crates/chrome/src/theme_picker.rs`. A chosen theme file is resolved by
+(`theme_toolbar`, `theme_import_button`, `theme_segments`, `theme_empty`,
+`theme_browser`, `theme_card`) in `crates/chrome/src/theme_picker.rs`, with
+the Light/Dark, Standard/High contrast and Imported filters and their counts
+above the cards. A chosen theme file is resolved by
 `solidcraft_ui_kit::theme_files` and set as the shared toolkit's custom palette
 (`solidcraft_theme::set_custom`), and PCBcraft's chrome tokens take its
 interface colours (`Tokens::themed`), including the workspace backdrop behind
@@ -127,13 +132,18 @@ colours follow the interface theme (`Tokens::with_themed_drawing`): the canvas
 is the viewport colour, the optional shaded paper the field colour, and wires,
 no-connects, highlights, symbol ink and body take the theme colours with those
 roles, mixed until they read at 3:1 on the canvas and paper. Icons take the
-theme's icon palette. Stackup material colours stay PCBcraft's own for the
+theme's icon palette. Generic ribbon commands (Select, Line, Delete, Fit, Grid,
+Settings, Measure, Align and similar) draw the pinned look's shared masters
+through the toolkit's icon renderer (`ribbon_icons::shared_master`), so their
+faces and accents follow the palette as SolidCraft's commands do. EDA commands
+keep PCBcraft's SVG masters, recoloured by role, or native glyphs drawn in the
+palette's line and accent roles; disabled commands fade all three the same way. Stackup material colours stay PCBcraft's own for the
 theme's dark or light base. Imported
 files go through `theme_files::parse` and `theme_files::add` and are saved in
 their `solidcraft-theme/1` form in preferences. Per-tab surfaces keyed by
 SolidCraft tab names are left out, as the toolkit allows. Not adopted yet: the
-Day/Night slots for System, theme options and overlays in the picker, theme
-filters, export, accent colours and colour-vision modes. Control adapters migrate
+Day/Night slots for System, theme options and overlays in the picker,
+export, accent colours and colour-vision modes. Control adapters migrate
 inside that facade rather than putting toolkit-specific state in document
 models. Accessibility role/identity APIs and scroll fixtures follow egui 0.37;
 previously unnamed controls receive explicit accessible names.
@@ -455,21 +465,48 @@ At sizes above the largest raster bucket, the same mesh continues scaling.
 
 ## Source and licence record
 
-The shared UI kit, look and theme retain the SolidCraft Brand and Interface
-Licence. The local migration was explicitly authorized by Travis Lowe on
+At v0.62.0, the shared UI kit and theme code are MIT OR Apache-2.0.
+The look bundles separately licensed interface artwork under
+`LicenseRef-SolidCraft-Brand` and fonts under OFL-1.1, alongside its MIT/Apache
+code. The local migration was explicitly authorized by @travle1 on
 November 10, 2026, identifying PCBcraft as an official Tangency Labs subproject
 and directing inclusion of these crates. The request for an upstream written
-record remains [SolidCraft #14690](https://github.com/tangency-labs/solidcraft/issues/14690).
-This branch records that distinction rather than describing the shared material
-as MIT/Apache-licensed PCBcraft code.
+record remains [SolidCraft #14690](https://github.com/tangency-labs/solidcraft/issues/14690);
+that unanswered request is not itself a grant.
 
-`deny.toml` limits the custom licence exceptions to the three named 0.40.0-rc.3
-packages and fingerprints their licence text. The look's fonts retain OFL-1.1.
-Git sources are limited to the SolidCraft repository and require explicit
-revisions. The retained licence texts are available in About; exact provenance
-and hashes are in [ATTRIBUTION.md](../../ATTRIBUTION.md).
+`deny.toml` limits the custom artwork licence exception to `solidcraft-look`
+0.62.0. The previous Brand and Interface licence remains retained for historical
+material, and the release's root Brand Licence is retained separately. Both
+appear in About with the font notices. Git sources remain limited to the
+SolidCraft repository with explicit revisions. Exact provenance and the
+separate licences are recorded in [ATTRIBUTION.md](../../ATTRIBUTION.md).
 
 ## Validation
+
+### v0.62.0 follow-up
+
+The release update passed 143 chrome, 100 geometry, 19 STEP fixture, 2,465 app
+and eight keymap tests, plus the board STEP diagnostic and hardware rendering
+oracle. Strict workspace/all-target Clippy, browser compilation and the optional
+WebAssembly kernel check passed. File and overflow captures in both themes
+match the v0.61 control specimens byte-for-byte. The earlier consolidation
+results remain versioned below; the
+[v0.62 evidence](../../tools/performance/baselines/solidcraft-062/README.md)
+records the fresh checks and their limits.
+
+### v0.61.0 consolidation
+
+The release consolidation passed 100 geometry, 19 STEP fixture, 143 chrome,
+3,680 engine and 2,465 app tests on Linux. Existing 3D-view goldens required no
+rewrite. Both normal and performance-harness all-target Clippy passed, as did
+the browser build and geometry's optional WebAssembly kernel build. Standard
+`egui_kittest/wgpu` rendered File and overflow menus in both themes. The hardware
+ray-tracing oracle and isolated software-X11 native window lifecycle check also
+passed. Windows and macOS still need hosted verification; these short checks
+do not resolve the recorded Wayland endurance issue. See the
+[raw evidence and replay limits](../../tools/performance/baselines/solidcraft-061/README.md).
+
+### Earlier migration checks
 
 The smooth-navigation follow-up passed 1,297 workspace tests with eight ignored,
 formatting, Clippy with warnings denied, WebAssembly compilation, Trunk packaging

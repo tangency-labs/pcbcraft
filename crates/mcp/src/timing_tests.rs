@@ -240,6 +240,32 @@ fn headless_inspect_project_board_view_answers_the_same_timed_and_untimed() {
     }
 }
 
+/// `project.inspect` reads `effective_fields` the same way with timing on and off: the option adds
+/// the drawn fields in both modes, and a non-boolean value is refused as invalid parameters in both.
+#[test]
+fn headless_inspect_project_effective_fields_answer_the_same_timed_and_untimed() {
+    let mut headless = Headless::with_scope(SessionScope::Edit, Some(placed_footprint_project()));
+    for params in [
+        json!({}),
+        json!({"effective_fields":false}),
+        json!({"effective_fields":true}),
+        json!({"effective_fields":"yes"}),
+        json!({"effective_fields":null}),
+    ] {
+        let untimed = headless.call_untimed("project.inspect", params.clone()).map_err(|error| error.code().to_owned());
+        headless.set_timing_enabled(true);
+        let timed = headless.call("project.inspect", params.clone()).map_err(|error| error.code().to_owned());
+        assert!(headless.take_timing().is_some(), "{params}");
+        headless.set_timing_enabled(false);
+        assert_eq!(timed, untimed, "project.inspect answered differently when timed for {params}");
+        match params.get("effective_fields") {
+            Some(Value::Bool(true)) => assert!(timed.unwrap()["project"]["schematic"]["symbols"][0]["effective_fields"].is_array()),
+            Some(Value::Bool(false)) | None => assert!(timed.unwrap()["project"]["schematic"]["symbols"][0].get("effective_fields").is_none()),
+            Some(_) => assert_eq!(timed, Err("invalid_params".to_owned()), "{params}"),
+        }
+    }
+}
+
 /// Each call of a batch gets its own record with the same identity fields.
 #[test]
 fn batch_records_carry_version_run_id_and_start_times() {
@@ -745,4 +771,25 @@ fn every_listed_tool_answers_the_same_timed_and_untimed() {
         assert_eq!(record.tool.as_deref(), tool["name"].as_str());
         assert!(record.ok, "{record:?}");
     }
+}
+
+/// The resource list and the schematic-to-PCB guide answer the same timed and untimed.
+#[test]
+fn headless_workflow_guide_resource_answers_the_same_timed_and_untimed() {
+    let project = sample_project();
+    let transcript = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"resources/list"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"pcbcraft://guides/schematic-to-pcb"}}),
+    ];
+    let untimed = run_session(Arc::clone(&project), &transcript, None);
+    let (sink, captured) = TimingSink::memory();
+    let timed = run_session(project, &transcript, Some(sink));
+    assert_eq!(timed, untimed, "resource requests must answer byte-identically");
+
+    let replies: Vec<Value> = std::str::from_utf8(&untimed).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(replies[0]["result"]["resources"].as_array().unwrap().iter().any(|r| r["uri"] == "pcbcraft://guides/schematic-to-pcb"), "{}", replies[0]);
+    assert_eq!(replies[1]["result"]["contents"][0]["mimeType"], "text/markdown", "{}", replies[1]);
+    let records = captured.lock().unwrap().clone();
+    assert_eq!(records.len(), transcript.len());
+    assert!(records.iter().all(|record| record.ok), "{records:?}");
 }

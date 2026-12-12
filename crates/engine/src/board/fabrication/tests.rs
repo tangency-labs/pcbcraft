@@ -381,7 +381,7 @@ fn gerber_x3_pins_and_closed_outlines_use_the_placed_package_geometry() {
                 (GraphicPurpose::Fabrication, Geometry::Polyline { points: vec![p(0, 0), p(8, 8), p(0, 8), p(7, 0)], closed: true }),
                 (GraphicPurpose::Silkscreen, rectangle),
             ] {
-                let artwork = Artwork { purpose, graphic: Graphic { geometry, stroke_nm: 150_000, fill: Fill::None } };
+                let artwork = Artwork::new(purpose, Graphic { geometry, stroke_nm: 150_000, fill: Fill::None });
                 editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
             }
         },
@@ -561,7 +561,7 @@ fn round_trip_fixture() -> Result<Session, Box<dyn std::error::Error>> {
         None,
         |editor| {
             let graphic = Graphic { geometry: Geometry::Circle { center: p(-10, 20), radius_nm: 900_019 }, stroke_nm: 150_000, fill: Fill::None };
-            let artwork = Artwork { purpose: GraphicPurpose::Courtyard, graphic };
+            let artwork = Artwork::new(GraphicPurpose::Courtyard, graphic);
             assert!(editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).is_ok());
         },
     );
@@ -3819,7 +3819,7 @@ fn configured_fabrication_appends_registered_x3_assembly_layers() {
                 (GraphicPurpose::Fabrication, Geometry::Rectangle { min: p(-600_000, -400_000), max: p(600_000, 400_000) }),
                 (GraphicPurpose::Courtyard, Geometry::Circle { center: p(0, 0), radius_nm: 1_000_000 }),
             ] {
-                let artwork = Artwork { purpose, graphic: Graphic { geometry, stroke_nm: 150_000, fill: Fill::None } };
+                let artwork = Artwork::new(purpose, Graphic { geometry, stroke_nm: 150_000, fill: Fill::None });
                 editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
             }
         },
@@ -4040,10 +4040,10 @@ fn configured_assembly_layers_refuse_a_package_beyond_the_review_budget() {
             for index in 0..250_i64 {
                 // Centers stay inside the 100 mm artwork bound of a footprint.
                 let center = p((index % 17 - 8) * 9_000_000, (index / 17 - 7) * 9_000_000);
-                let artwork = Artwork {
-                    purpose: GraphicPurpose::Courtyard,
-                    graphic: Graphic { geometry: Geometry::Circle { center, radius_nm: 11_000_000 }, stroke_nm: 150_000, fill: Fill::None },
-                };
+                let artwork = Artwork::new(
+                    GraphicPurpose::Courtyard,
+                    Graphic { geometry: Geometry::Circle { center, radius_nm: 11_000_000 }, stroke_nm: 150_000, fill: Fill::None },
+                );
                 editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
             }
         },
@@ -4334,4 +4334,43 @@ fn recipe_drill_setting_covers_the_non_plated_drill_file() {
     assert_eq!(report["drill_chart"], json!({"rows": []}));
     assert!(report["outline"].is_null());
     assert!(!report["files"].as_array().unwrap().is_empty(), "the selected copper layer is still written");
+}
+
+/// Recipe selection must keep the current drill pair together, in the recipe's output frame.
+#[test]
+fn captured_recipe_selects_both_drill_kinds_in_its_output_frame() {
+    let mut session = drill_fixture(&[crate::board::definition::CircularNpth {
+        center: Point { x_nm: 3_000_000, y_nm: 5_000_000 },
+        diameter_nm: 3_200_000,
+        machining: Vec::new(),
+    }]);
+    let board = view(&session);
+    let outline = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let recipe = Uuid::from_u128(0x123);
+    let mut content = json!({"board":board.target.board,"name":"Drill test","units":"mm","file_stem":"captured",
+        "gerber_layers":[outline],"drill":true,"origin":{"kind":"board_zero"}});
+    let run = |session: &mut Session, content: &serde_json::Value| {
+        session
+            .apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe":recipe,"expected_revision":session.revision(),"content":content}))
+            .unwrap();
+        session.capture_fabrication_run(recipe, session.revision(), None).unwrap().generate().unwrap()
+    };
+    let with_drill = run(&mut session, &content);
+    assert_eq!(with_drill.record().origin.source, OriginSource::Recipe { recipe });
+    assert_eq!(
+        with_drill.files().iter().map(|file| file.name.as_str()).collect::<Vec<_>>(),
+        ["captured-Outline.gbr", "captured-PTH.drl", "captured-NPTH.drl"]
+    );
+    let frame_id = same_coordinates_id(with_drill.record().origin);
+    for file in with_drill.files() {
+        assert!(file.contents.contains(&format!("TF.SameCoordinates,{frame_id}")));
+    }
+    content["drill"] = json!(false);
+    let without_drill = run(&mut session, &content);
+    assert_eq!(without_drill.files().iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["captured-Outline.gbr"]);
+    assert!(without_drill.files()[0].contents.contains(&format!("TF.SameCoordinates,{frame_id}")));
+    assert_eq!(
+        without_drill.files()[0].contents.split_once("%FSLAX46Y46*%").unwrap().1,
+        with_drill.files()[0].contents.split_once("%FSLAX46Y46*%").unwrap().1
+    );
 }

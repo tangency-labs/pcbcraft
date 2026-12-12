@@ -447,14 +447,15 @@ pub fn error(text: impl Into<String>) -> RichText {
 }
 
 /// Show one status-bar message: `error` in the error colour if present, otherwise `notice`
-/// dimmed, otherwise nothing. The text is cut to the remaining width; hovering shows all of it.
+/// dimmed, otherwise nothing. The text is cut to the remaining width; hovering shows all of it,
+/// also while the bar sits in a disabled frame.
 pub fn status_message(ui: &mut Ui, error: Option<&str>, notice: Option<&str>) {
     let (text, rich) = match (error, notice) {
         (Some(text), _) => (text, self::error(text)),
         (None, Some(text)) => (text, dim(text)),
         (None, None) => return,
     };
-    ui.add(egui::Label::new(rich).truncate()).on_hover_text(text);
+    ui.add(egui::Label::new(rich).truncate()).on_hover_text(text).on_disabled_hover_text(text);
 }
 
 #[cfg(test)]

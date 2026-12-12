@@ -1,4 +1,5 @@
-//! Exercise read-only CLI startup on both native storage layouts.
+//! Exercise read-only CLI startup on both native storage layouts, headless 3D snapshots and
+//! headless MCP `pcb.render_snapshot`.
 
 use std::{
     collections::BTreeMap,
@@ -13,6 +14,30 @@ fn fingerprint(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Build a 20 × 10 mm two-layer board project with nominal thickness for snapshot CLI/MCP tests.
+fn synthetic_board_project() -> Result<std::sync::Arc<pcbcraft_engine::Project>, Box<dyn std::error::Error>> {
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, board::drawing::ADD_DRAWING, board::setup::LayerPurpose};
+    use serde_json::json;
+
+    let mut editor = pcbcraft_engine::Session::default();
+    editor.apply("project.new", &json!({"create_board": true}))?;
+    editor.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": editor.revision()}))?;
+    let project = editor.project().ok_or("missing synthetic project")?;
+    let board = project.board_target().and_then(|target| project.board_view(target)).ok_or("missing synthetic board")?;
+    let layer = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).ok_or("missing outline layer")?.id;
+    editor.apply(
+        ADD_DRAWING,
+        &json!({
+            "layer": layer, "closed": true, "stroke_nm": 250_000, "expected_revision": editor.revision(),
+            "points": [
+                {"x_nm": 0, "y_nm": 0}, {"x_nm": 20_000_000, "y_nm": 0},
+                {"x_nm": 20_000_000, "y_nm": 10_000_000}, {"x_nm": 0, "y_nm": 10_000_000}
+            ],
+        }),
+    )?;
+    Ok(editor.snapshot().ok_or("missing synthetic project")?)
 }
 
 /// A real stdio request can inspect a saved project but a valid rename receives `out_of_scope`.
@@ -58,17 +83,253 @@ fn read_only_cli_leaves_the_archive_unchanged() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+/// Headless MCP exposes `pcb.render_snapshot` (including in `--read-only` mode) returning MCP
+/// image content identical to the shared software rasterizer, while `ui.screenshot` remains
+/// refused headlessly and the project archive stays byte-identical.
+#[test]
+fn headless_mcp_render_snapshot_returns_matching_png_without_mutating_archive() -> Result<(), Box<dyn std::error::Error>> {
+    use pcbcraft_app::board_snapshot::{StandardView, render_board};
+    use pcbcraft_engine::persistence;
+
+    let dir = tempfile::tempdir()?;
+    let project = synthetic_board_project()?;
+    let board = project.board_target().and_then(|target| project.board_view(target)).ok_or("missing synthetic board")?;
+    let expected = render_board(board, StandardView::Iso, [64, 48])?;
+    let expected_b64 = expected.image.to_png_base64()?;
+    let archive = dir.path().join("board.pc");
+    let archive_bytes = persistence::encode_packed(project)?;
+    fs::write(&archive, &archive_bytes)?;
+
+    let requests = dir.path().join("snapshot.jsonl");
+    fs::write(
+        &requests,
+        concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_commands\",\"arguments\":{\"filter\":\"render_snapshot\",\"allowed_only\":true}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"command\":\"pcb.render_snapshot\",\"params\":{\"view\":\"iso\",\"width\":64,\"height\":48}}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"command\":\"ui.screenshot\",\"params\":{\"window\":0}}}}\n",
+        ),
+    )?;
+    let reply = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"))
+        .current_dir(dir.path())
+        .args(["mcp", "--read-only", "--project"])
+        .arg(&archive)
+        .stdin(File::open(requests)?)
+        .output()?;
+    assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+    let stdout = String::from_utf8(reply.stdout)?;
+    let [_, listed, rendered, ui_refused] = stdout.lines().collect::<Vec<_>>()[..] else {
+        return Err(format!("unexpected MCP replies: {stdout}").into());
+    };
+    let listed: serde_json::Value = serde_json::from_str(listed)?;
+    let commands = listed["result"]["structuredContent"]["commands"].as_array().ok_or("missing commands list")?;
+    assert!(commands.iter().any(|entry| entry["id"] == "pcb.render_snapshot" && entry.get("allowed").is_none()), "{listed}");
+
+    let rendered: serde_json::Value = serde_json::from_str(rendered)?;
+    assert_ne!(rendered["result"]["isError"], true, "{rendered}");
+    let content = rendered["result"]["content"].as_array().ok_or("missing content array")?;
+    assert_eq!(content[0]["type"], "image");
+    assert_eq!(content[0]["mimeType"], "image/png");
+    assert_eq!(content[0]["data"].as_str(), Some(expected_b64.as_str()));
+    let meta = &rendered["result"]["structuredContent"];
+    assert_eq!(
+        (&meta["view"], &meta["width"], &meta["height"], &meta["nominal_thickness"]),
+        (&serde_json::json!("isometric"), &serde_json::json!(64), &serde_json::json!(48), &serde_json::json!(true))
+    );
+    assert_eq!(meta["copper_pours"], expected.pours.name());
+
+    let ui_refused: serde_json::Value = serde_json::from_str(ui_refused)?;
+    assert_eq!(ui_refused["result"]["isError"], true);
+    assert_eq!(ui_refused["result"]["structuredContent"]["error"]["code"], "needs_live_editor");
+    assert_eq!(fs::read(&archive)?, archive_bytes);
+    Ok(())
+}
+
+/// Snapshot creates a new PNG with exact rendered pixels across views while leaving both native
+/// storage layouts byte-identical.
+#[test]
+fn snapshot_cli_creates_a_new_png_without_replacing_project_files() -> Result<(), Box<dyn std::error::Error>> {
+    use pcbcraft_app::board_snapshot::{BACKGROUND, Image, StandardView, render_board};
+    use pcbcraft_engine::persistence;
+
+    let dir = tempfile::tempdir()?;
+    let project = synthetic_board_project()?;
+    let board = project.board_target().and_then(|target| project.board_view(target)).ok_or("missing synthetic board")?;
+    let expected_top = render_board(board, StandardView::Top, [64, 48])?.image;
+    let expected_iso = render_board(board, StandardView::Iso, [64, 48])?.image;
+    let expected_front = render_board(board, StandardView::Front, [64, 48])?.image;
+    assert_ne!(expected_top, expected_iso);
+    assert_ne!(expected_iso, expected_front);
+    assert_ne!(expected_top, expected_front);
+
+    let archive = dir.path().join("project.pc");
+    let archive_bytes = persistence::encode_packed(project.clone())?;
+    fs::write(&archive, &archive_bytes)?;
+    let folder = dir.path().join("split");
+    for (name, bytes) in persistence::encode_documents(project)? {
+        let path = folder.join(name);
+        fs::create_dir_all(path.parent().ok_or("missing document directory")?)?;
+        fs::write(path, bytes)?;
+    }
+    let split_before = inventory(&folder)?;
+    // Between selection and PNG creation, replacing the selected directory with an unrelated
+    // empty directory must not grant permission to write there. Windows pins the name instead.
+    let selected = dir.path().join("exports");
+    let moved = dir.path().join("moved-exports");
+    fs::create_dir(&selected)?;
+    let (_, source) = pcbcraft_storage::preview_with_folder_root(&folder)?;
+    let source = source.ok_or("split preview did not retain its folder")?;
+    #[cfg(unix)]
+    {
+        let renamed = dir.path().join("renamed-project");
+        fs::rename(&folder, &renamed)?;
+        fs::create_dir(&folder)?;
+        assert!(pcbcraft_storage::ExternalOutput::bind(&renamed.join("sheets/frame.png"), &source).is_err());
+        assert_eq!(inventory(&renamed)?, split_before);
+        fs::remove_dir(&folder)?;
+        fs::rename(&renamed, &folder)?;
+    }
+    #[cfg(windows)]
+    assert!(fs::rename(&folder, dir.path().join("renamed-project")).is_err());
+    let bound = pcbcraft_storage::ExternalOutput::bind(&selected.join("frame.png"), &source)?;
+    #[cfg(unix)]
+    {
+        fs::rename(&selected, &moved)?;
+        fs::create_dir(&selected)?;
+        assert!(bound.write_new(b"png").is_err());
+        assert!(fs::read_dir(&moved)?.next().is_none());
+        assert!(fs::read_dir(&selected)?.next().is_none());
+    }
+    #[cfg(windows)]
+    {
+        assert!(fs::rename(&selected, &moved).is_err());
+        bound.write_new(b"png")?;
+        assert!(selected.join("frame.png").is_file());
+    }
+    assert_eq!(inventory(&folder)?, split_before);
+    let run_view = |source: &Path, view: &str, destination: &Path, size: &str| {
+        Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).arg("snapshot").arg(source).arg(view).arg(destination).args(["--size", size]).output()
+    };
+    let run = |source: &Path, destination: &Path| run_view(source, "top", destination, "64x48");
+    for input in [&archive, &folder] {
+        for spelling in ["not-a-file.png/", "not-a-file.png/."] {
+            let reply = run(input, &dir.path().join(spelling))?;
+            assert!(!reply.status.success());
+            assert!(String::from_utf8_lossy(&reply.stderr).contains("ordinary filename"));
+            assert!(!dir.path().join("not-a-file.png").try_exists()?);
+        }
+    }
+    let png_matches = |source: &Path, view: &str, output: &Path, expected: &Image| -> Result<Image, Box<dyn std::error::Error>> {
+        let reply = run_view(source, view, output, "64x48")?;
+        assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+        let bytes = fs::read(output)?;
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = Image::from_png(&bytes)?;
+        assert_eq!(&decoded, expected);
+        assert!(decoded.rgba().as_chunks::<4>().0.iter().any(|px| *px != BACKGROUND), "no solid pixels rendered for {view}");
+        Ok(decoded)
+    };
+    let top = png_matches(&archive, "top", &dir.path().join("packed.png"), &expected_top)?;
+    let _iso = png_matches(&archive, "iso", &dir.path().join("packed-iso.png"), &expected_iso)?;
+    let _front = png_matches(&archive, "front", &dir.path().join("packed-front.png"), &expected_front)?;
+    let reply = run(&archive, &archive)?;
+    assert!(!reply.status.success());
+    assert!(String::from_utf8_lossy(&reply.stderr).contains("snapshot output already exists"));
+    assert_eq!(fs::read(&archive)?, archive_bytes);
+
+    let sheets = folder.join("sheets");
+    assert!(sheets.is_dir());
+    let blocked = [folder.join(persistence::ENTRY_POINT), sheets.join("new.png"), sheets.join("..").join("relative.png")];
+    #[cfg(unix)]
+    let blocked = {
+        let alias = dir.path().join("sheets-alias");
+        std::os::unix::fs::symlink(&sheets, &alias)?;
+        blocked.into_iter().chain([alias.join("new.png")]).collect::<Vec<_>>()
+    };
+    for (index, source) in [folder.clone(), folder.join(persistence::ENTRY_POINT), folder.join("project.pc")].iter().enumerate() {
+        #[cfg(windows)]
+        {
+            let invalid = dir.path().join("snapshot.png:metadata");
+            let reply = run(source, &invalid)?;
+            assert!(!reply.status.success());
+            assert!(String::from_utf8_lossy(&reply.stderr).contains("snapshot output must have an ordinary filename"));
+        }
+        for destination in &blocked {
+            let reply = run(source, destination)?;
+            assert!(!reply.status.success(), "unexpected output to {}", destination.display());
+            assert!(String::from_utf8_lossy(&reply.stderr).contains("snapshot output must be outside the input project folder"));
+        }
+        assert_eq!(inventory(&folder)?, split_before);
+        pcbcraft_storage::preview(source)?;
+        let split = png_matches(source, "top", &dir.path().join(format!("split-{index}.png")), &expected_top)?;
+        assert_eq!(split, top, "split and packed storage give the same top pixels");
+        assert_eq!(inventory(&folder)?, split_before);
+    }
+    Ok(())
+}
+
+/// The CLI accepts the smallest sizes (`1 × 1` and subpixel `1 × 2`) through the shared software
+/// rasterizer, and refuses a zero or 4097 side without creating the output.
+#[test]
+fn snapshot_cli_enforces_size_bounds_and_renders_1x1() -> Result<(), Box<dyn std::error::Error>> {
+    use pcbcraft_app::board_snapshot::{BACKGROUND, Image, StandardView, render_board};
+    use pcbcraft_engine::persistence;
+
+    let dir = tempfile::tempdir()?;
+    let project = synthetic_board_project()?;
+    let archive = dir.path().join("project.pc");
+    fs::write(&archive, persistence::encode_packed(project.clone())?)?;
+    let board = project.board_target().and_then(|target| project.board_view(target)).ok_or("missing synthetic board")?;
+    // 1x1 and subpixel 1x2 must succeed, match the shared renderer, and render board material.
+    for (label, size) in [("1x1", [1, 1]), ("1x2", [1, 2])] {
+        let expected = render_board(board, StandardView::Top, size)?.image;
+        let tiny_out = dir.path().join(format!("tiny-{label}.png"));
+        let reply = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"))
+            .arg("snapshot")
+            .arg(&archive)
+            .arg("top")
+            .arg(&tiny_out)
+            .args(["--size", label])
+            .output()?;
+        assert!(reply.status.success(), "{label}: {}", String::from_utf8_lossy(&reply.stderr));
+        let decoded = Image::from_png(&fs::read(&tiny_out)?)?;
+        assert_eq!([decoded.width(), decoded.height()], size);
+        assert_eq!(decoded, expected);
+        assert!(decoded.rgba().as_chunks::<4>().0.iter().any(|px| *px != BACKGROUND), "{label}: expected visible board pixel");
+    }
+
+    // Out-of-range dimensions must fail without creating output files.
+    for bad in ["0x10", "10x0", "4097x10", "10x4097"] {
+        let out = dir.path().join(format!("bad-{bad}.png"));
+        let reply =
+            Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).arg("snapshot").arg(&archive).arg("top").arg(&out).args(["--size", bad]).output()?;
+        assert!(!reply.status.success(), "expected failure for --size {bad}");
+        assert!(
+            String::from_utf8_lossy(&reply.stderr).contains("between 1 and 4096"),
+            "unexpected stderr for {bad}: {}",
+            String::from_utf8_lossy(&reply.stderr)
+        );
+        assert!(!out.exists(), "refused size {bad} created an output file");
+    }
+    Ok(())
+}
+
+/// Key entries by their full path within the tree, so renaming the root does not change the inventory.
 /// Include empty directories, every file name, and the bytes of every file (including locks).
 fn inventory(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
     let mut entries = BTreeMap::new();
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            entries.insert(path.clone(), None);
-            entries.extend(inventory(&path)?);
-        } else {
-            entries.insert(path.clone(), Some(fs::read(path)?));
+    let mut directories = vec![PathBuf::new()];
+    while let Some(parent) = directories.pop() {
+        for entry in fs::read_dir(root.join(&parent))? {
+            let entry = entry?;
+            let relative = parent.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                directories.push(relative.clone());
+                entries.insert(relative, None);
+            } else {
+                entries.insert(relative, Some(fs::read(entry.path())?));
+            }
         }
     }
     Ok(entries)

@@ -145,6 +145,7 @@ fn revision_history_limit_preserves_source_availability_on_refresh() {
 #[test]
 fn newer_source_command_invalidates_an_inflight_folder_result() {
     let mut session = Session::default();
+    let default_sources = session.libraries().inspect().as_array().unwrap().len();
     let mut manager = Sources::default();
     let (send, receive) = mpsc::channel();
     manager.statuses.insert("loading".into(), "Loading…".into());
@@ -161,7 +162,7 @@ fn newer_source_command_invalidates_an_inflight_folder_result() {
     send.send(Ok(Some((Arc::new(NativeSource::load(&documents()).unwrap()), None, false)))).unwrap();
     manager.poll(&mut session, &egui::Context::default());
     assert!(manager.statuses["loading"].contains("changed during loading"));
-    assert_eq!(session.libraries().inspect().as_array().unwrap().len(), 3);
+    assert_eq!(session.libraries().inspect().as_array().unwrap().len(), default_sources + 1);
     assert_eq!(session.libraries().search("Workshop", None)[0].0, "mcp");
 }
 

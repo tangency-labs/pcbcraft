@@ -264,10 +264,10 @@ mod tests {
     #[test]
     fn only_rectangles_and_circles_outside_the_courtyard_have_handles() {
         let artwork = |purpose| Primitive::Artwork {
-            artwork: foot::Artwork {
+            artwork: foot::Artwork::new(
                 purpose,
-                graphic: Graphic { geometry: Geometry::Circle { center: p(0, 0), radius_nm: 5 }, stroke_nm: 1, fill: Fill::None },
-            },
+                Graphic { geometry: Geometry::Circle { center: p(0, 0), radius_nm: 5 }, stroke_nm: 1, fill: Fill::None },
+            ),
         };
         let silkscreen = resized(&artwork(foot::GraphicPurpose::Silkscreen), Handle::Radius(0), p(8, 0)).unwrap();
         let Primitive::Artwork { artwork: resized_artwork } = silkscreen else { panic!("artwork expected") };
