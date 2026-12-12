@@ -28858,6 +28858,9 @@
             ],
             "type": "string"
           },
+          "dry_run": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -28942,10 +28945,6 @@
                 "uniqueItems": true
               }
             },
-            "required": [
-              "symbols",
-              "wires"
-            ],
             "type": "object"
           },
           "sheet": {
@@ -28971,6 +28970,9 @@
               "vertical"
             ],
             "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
           },
           "expected_revision": {
             "minimum": 0,
@@ -29003,6 +29005,9 @@
           },
           "disconnect": {
             "default": false,
+            "type": "boolean"
+          },
+          "dry_run": {
             "type": "boolean"
           },
           "dx_nm": {
@@ -29099,10 +29104,6 @@
                 "uniqueItems": true
               }
             },
-            "required": [
-              "symbols",
-              "wires"
-            ],
             "type": "object"
           },
           "sheet": {
@@ -29255,6 +29256,9 @@
           },
           "disconnect": {
             "default": false,
+            "type": "boolean"
+          },
+          "dry_run": {
             "type": "boolean"
           },
           "expected_revision": {
@@ -30585,6 +30589,9 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
