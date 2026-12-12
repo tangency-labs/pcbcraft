@@ -17,6 +17,8 @@ fn mounting_land(pad: &foot::RectPad) -> Option<pcbcraft_engine::board::view::Pa
 }
 
 mod paths;
+#[cfg(test)]
+mod resize_pin_tests;
 mod shape_handles;
 use paths::DefinitionPath;
 
@@ -96,11 +98,16 @@ pub(super) enum Tool {
         revision: u64,
     },
 }
-/// Grid colour for a definition kind: the PCB grid colour on a footprint's board canvas and the
-/// schematic grid colour on a symbol's canvas, matching the workspaces that use them.
+/// Grid colour for a definition kind: the canvas scheme's grid on a footprint's board canvas and
+/// the schematic grid colour on a symbol's canvas, matching the workspaces that use them.
 pub(crate) fn grid_ink(kind: Kind) -> egui::Color32 {
-    let t = Tokens::get();
-    if kind == Kind::Footprint { t.board_grid } else { t.canvas_grid }
+    if kind == Kind::Footprint { pcbcraft_chrome::canvas_scheme::active().grid } else { Tokens::drawing().canvas_grid }
+}
+
+/// Vertex and resize handle colour for a definition kind: the canvas scheme's selection colour
+/// on a footprint, the drawing accent on a symbol, which the PCB scheme never recolours.
+pub(super) fn handle_color(kind: Kind) -> egui::Color32 {
+    if kind == Kind::Footprint { pcbcraft_chrome::canvas_scheme::active().selection } else { Tokens::drawing().accent }
 }
 
 /// Use the existing drawing-tool glyphs in Browser rows, without deriving identity from labels.
@@ -735,7 +742,7 @@ impl Document {
             return Ok(if item.kind == Kind::Symbol {
                 Primitive::Graphic { graphic }
             } else {
-                Primitive::Artwork { artwork: foot::Artwork { purpose: self.drawing_purpose, graphic } }
+                Primitive::Artwork { artwork: foot::Artwork { purpose: self.drawing_purpose, graphic, height_min_nm: None, height_max_nm: None } }
             });
         }
         primitive(item, kind, start, end)
@@ -759,10 +766,39 @@ impl Document {
         Some((paths, trimmed))
     }
 
+    /// Preview every footprint's assembly label with a sample designator, at its default or custom
+    /// position, rotation and size, with the stroke width it uses.
+    fn assembly_label_preview(&mut self, item: &Item) -> Option<(std::sync::Arc<[Vec<Point>]>, i64)> {
+        if item.kind != Kind::Footprint {
+            return None;
+        }
+        let revision = self.session.revision();
+        if let Some((cached, paths, stroke)) = &self.assembly_label_preview
+            && *cached == revision
+        {
+            return Some((paths.clone(), *stroke));
+        }
+        let definition = item.draft_footprint().ok()?;
+        let stroke = definition.assembly_label().size.stroke_width_nm;
+        let paths: std::sync::Arc<[_]> = definition.assembly_label_paths("REF").into();
+        self.assembly_label_preview = Some((revision, paths.clone(), stroke));
+        Some((paths, stroke))
+    }
+
     /// Navigate and edit the focused pane through revision-checked transactions. Directional
     /// boxes, modifier selection, clipboard placement and repeated drawing share stable IDs.
     /// The grid is painted with `grid`'s opacity and style in the colour of [`grid_ink`].
-    pub(super) fn canvas(&mut self, ui: &mut Ui, area: Rect, covered: [Rect; 2], navigation: Navigation, grid: (u8, grid::Style), active: bool) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn canvas(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        covered: [Rect; 2],
+        navigation: Navigation,
+        grid: (u8, grid::Style),
+        active: bool,
+        keymap: &crate::keymap::Keymap,
+    ) {
         let item = self.session.snapshot();
         let reference = self.reference_preview(&item).map(|(paths, _)| paths);
         let revision = self.session.revision();
@@ -771,7 +807,8 @@ impl Document {
                 pcbcraft_engine::board::user_artwork::paths(&item.layer_artwork, &item.fields, None, |_| true).map(|(_, path)| path).collect();
             self.user_artwork_paths = Some((revision, paths));
         }
-        let t = Tokens::get();
+        let assembly_label = self.assembly_label_preview(&item);
+        let t = Tokens::drawing();
         // The bar counts as a card: pointer input and Fit stay clear of it. A drawing has no Zoom
         // to selection, so the bar steps the zoom and fits.
         let cards = [&covered[..], &self.host_cards].concat();
@@ -800,7 +837,7 @@ impl Document {
             .objects
             .values()
             .flat_map(points)
-            .chain(reference.iter().flat_map(|paths| paths.iter().flatten().copied()))
+            .chain(reference.iter().chain(assembly_label.iter().map(|(paths, _)| paths)).flat_map(|paths| paths.iter().flatten().copied()))
             .chain(labels)
             .chain(self.user_artwork_paths.iter().flat_map(|(_, paths)| paths).flat_map(|path| path.points.iter().copied()));
         let extents = extents.chain(item.outline_cutouts.iter().chain(&item.outline_segments).flatten().copied());
@@ -814,7 +851,7 @@ impl Document {
         let extents = extents.chain(self.reference_images.extents(&item));
         self.camera.navigate_definition(&response, area, extents, over, navigation);
         let painter = ui.ctx().layer_painter(egui::LayerId::background()).with_clip_rect(area);
-        painter.rect_filled(area, 0, if item.kind == Kind::Symbol { t.canvas } else { t.board_canvas });
+        painter.rect_filled(area, 0, if item.kind == Kind::Symbol { t.canvas } else { pcbcraft_chrome::canvas_scheme::active().background });
         self.reference_images.paint(&item, &painter, &self.camera, area);
         let origin = self.camera.screen(Point { x_nm: 0, y_nm: 0 }, area);
         if let Some(color) = grid::color(grid_ink(item.kind), grid.0) {
@@ -884,7 +921,8 @@ impl Document {
         // Keyboard commands follow the same rule as the tool reset above: a batch from an
         // unfocused viewport carries no key intent the canvas may act on, so no handler —
         // including the destructive M/E/Delete/Enter keys and Escape — may read key_pressed.
-        let keyboard_active = active && ui.is_enabled() && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.focused);
+        let browser_focus = workspace::browser_has_keyboard_focus(ui.ctx());
+        let keyboard_active = active && ui.is_enabled() && (!ui.ctx().egui_wants_keyboard_input() || browser_focus) && ui.input(|i| i.focused);
         let escape_pressed = keyboard_active && ui.input(|i| i.key_pressed(egui::Key::Escape));
         // Cancel before pointer release can commit a drag. Keyboard actions below still
         // see the tool that was active before Escape until they reach that key event.
@@ -900,9 +938,14 @@ impl Document {
         // below returns the tool to Select, but this frame still paints the pre-commit snapshot.
         let mut replaced = std::collections::BTreeSet::new();
         let mut resizing = None;
+        // Pins a rectangle resize moves along with a side, painted in their own slots.
+        let mut moved_pins = BTreeMap::new();
         if let Some(point) = pointer.filter(|_| over && !path_cancelled) {
             let canvas = PathCanvas { camera: &self.camera, rect: area };
             let bypass = ui.input(|input| input.modifiers.alt);
+            // Alt as the release event carried it, so a modifier change later in the same batch
+            // cannot turn a shape-only resize into one that moves pins.
+            let resize_alone = ui.input(release_modifiers).alt;
             let at = if let Tool::Polyline { points, .. } = &self.tool {
                 let closure = if points.len() >= 3 { canvas.nearby_vertex(point, points.first().copied()) } else { None };
                 let snap = canvas.snap(point, points.last().copied(), closure, bypass);
@@ -944,11 +987,17 @@ impl Document {
                 }
                 // The preview runs the same engine check as the release (drawing bounds included),
                 // so a size the edit would refuse is flagged during the drag, never shown as valid.
+                // Pins attached to a moving rectangle side follow it in the preview too; Alt
+                // resizes the shape alone.
                 Tool::ResizeShape { object, handle, original, revision } => {
-                    match shape_handles::resized(original, *handle, at).and_then(|primitive| {
-                        self.session.preview(*revision, Action::Replace { object: *object, primitive: primitive.clone() }).map(|_| primitive)
-                    }) {
-                        Ok(primitive) => vec![primitive],
+                    match shape_handles::resize_edit(&item, *object, original, *handle, at, resize_alone)
+                        .and_then(|(action, changes)| self.session.preview(*revision, action).map(|_| changes))
+                    {
+                        Ok(mut changes) => {
+                            let shape = changes.remove(object);
+                            moved_pins = changes;
+                            shape.into_iter().collect()
+                        }
                         Err(_) => {
                             drag_invalid = Some(at);
                             Vec::new()
@@ -987,19 +1036,8 @@ impl Document {
                         // Extend/toggle follows the release event's own modifiers — a
                         // modifier released or arriving in the same batch cannot swap
                         // the click's meaning after the fact.
-                        let release_modifiers = ui.input(|i| {
-                            i.events
-                                .iter()
-                                .rev()
-                                .find_map(|event| match event {
-                                    egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, modifiers, .. } => {
-                                        Some(*modifiers)
-                                    }
-                                    _ => None,
-                                })
-                                .unwrap_or(i.modifiers)
-                        });
-                        let modify = release_modifiers.shift || release_modifiers.command;
+                        let released = ui.input(release_modifiers);
+                        let modify = released.shift || released.command;
                         if show_courtyard
                             && !modify
                             && let Some((_, pts, _)) = self.selected_courtyard(&item)
@@ -1065,8 +1103,10 @@ impl Document {
                         self.tool = Tool::Select;
                         result
                     }
-                    Tool::ResizeShape { object, handle, original, revision } => shape_handles::resized(&original, handle, at)
-                        .and_then(|primitive| self.execute(revision, Action::Replace { object, primitive })),
+                    Tool::ResizeShape { object, handle, original, revision } => {
+                        shape_handles::resize_edit(&item, object, &original, handle, at, resize_alone)
+                            .and_then(|(action, _)| self.execute(revision, action))
+                    }
                     Tool::VertexMenu { .. } => Ok(()),
                     Tool::MoveGroup { objects, originals, anchor, revision } => originals
                         .into_iter()
@@ -1181,116 +1221,14 @@ impl Document {
         {
             self.tool = Tool::Select;
         }
-        if keyboard_active && over {
-            if ui.input(|i| {
-                i.focused
-                    && i.events
-                        .iter()
-                        .any(|event| matches!(event, egui::Event::Key { key: egui::Key::A, pressed: true, modifiers, .. } if modifiers.command))
-            }) {
-                let _ = self.select_many(item.objects.iter().filter(|(_, p)| visible(p)).map(|(id, _)| *id).collect());
-            }
-            // Command-only C/X/V arrive as normalized clipboard events on desktop; a raw
-            // key press only appears when another modifier bypasses that translation.
-            // egui-winit emits Paste("") when the OS clipboard read is empty and
-            // PasteImage when it holds only an image — both mean "paste intent" here.
-            let copied = ui.input(|i| {
-                i.focused
-                    && i.events.iter().any(|event| match event {
-                        egui::Event::Copy => true,
-                        egui::Event::Key { key: egui::Key::C, pressed: true, modifiers, .. } => modifiers.command,
-                        _ => false,
-                    })
-            });
-            let cut = ui.input(|i| {
-                i.focused
-                    && i.events.iter().any(|event| match event {
-                        egui::Event::Cut => true,
-                        egui::Event::Key { key: egui::Key::X, pressed: true, modifiers, .. } => modifiers.command,
-                        _ => false,
-                    })
-            });
-            if copied {
-                self.copy(ui.ctx());
-            }
-            if cut {
-                self.cut(ui.ctx());
-            }
-            let keys = ui.input(|i| {
-                i.events
-                    .iter()
-                    .filter_map(|event| match event {
-                        egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
-                        egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some((egui::Key::V, egui::Modifiers::COMMAND)),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            });
-            if let Some(tool) = tool_before_escape {
-                self.tool = tool;
-            }
-            // A pointer action can finish a tool and leave its selection in place. Backspace
-            // can act on that selection after a keyboard cancellation or transition to Select.
-            let mut backspace_blocked = !selecting_at_start && matches!(self.tool, Tool::Select);
-            for (key, modifiers) in keys {
-                let selecting = matches!(self.tool, Tool::Select);
-                match key {
-                    egui::Key::Escape => {
-                        self.tool = Tool::Select;
-                        backspace_blocked = false;
-                    }
-                    egui::Key::P if !modifiers.command => self.start_tool(if item.kind == Kind::Symbol { Place::Pin } else { Place::Pad }),
-                    egui::Key::L if !modifiers.command => self.start_tool(Place::Line),
-                    egui::Key::T if !modifiers.command => self.start_tool(Place::Text),
-                    egui::Key::C if item.kind == Kind::Footprint && modifiers.is_none() => {
-                        self.start_tool(Place::Courtyard);
-                        if matches!(self.tool, Tool::Draw { kind: Place::Courtyard, .. }) {
-                            self.set_show_courtyard(true);
-                        }
-                    }
-                    egui::Key::M => self.begin_move(),
-                    egui::Key::R => self.rotate_by(if modifiers.shift { 1 } else { -1 }),
-                    egui::Key::V if modifiers.command => self.paste(ui.ctx()),
-                    egui::Key::D if modifiers.command => self.duplicate(),
-                    egui::Key::Delete if selecting => self.delete(),
-                    egui::Key::Backspace
-                        if modifiers.is_none()
-                            && let Tool::Polyline { kind: Place::PolygonPad, points, .. } = &mut self.tool =>
-                    {
-                        points.pop();
-                        self.error = None;
-                    }
-                    egui::Key::Backspace if selecting && !backspace_blocked && modifiers.is_none() => self.backspace_in_select(),
-                    _ => {}
-                }
-                if !selecting && matches!(self.tool, Tool::Select) {
-                    backspace_blocked = false;
-                }
-            }
-            if ui.input(|i| i.key_pressed(egui::Key::E)) && self.selection.len() == 1 {
-                self.details_requested = true;
-            }
-            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                match self.tool.clone() {
-                    Tool::Polyline { kind, points, revision } => match self.finish_polyline(kind, points, false, revision) {
-                        Ok(()) if kind == Place::PolygonPad => self.tool = Tool::Draw { kind, start: None, revision: self.session.revision() },
-                        Ok(()) => (),
-                        Err(error) => self.error = Some(error),
-                    },
-                    Tool::Courtyard { points, revision } => {
-                        match pcbcraft_engine::authoring::courtyard::make_courtyard_polygon(points, self.drawing_stroke_nm)
-                            .and_then(|primitive| self.execute(revision, Action::Insert { primitive }))
-                        {
-                            Ok(()) => {
-                                self.show_courtyard = true;
-                                self.tool = Tool::Select;
-                            }
-                            Err(error) => self.error = Some(error),
-                        }
-                    }
-                    _ => {}
-                }
-            }
+        if keyboard_active && (over || (browser_focus && !egui::Popup::is_any_open(ui.ctx()))) {
+            self.dispatch_canvas_keys(
+                ui,
+                &item,
+                keymap,
+                CanvasKeyContext { show_courtyard, tool_before_escape, selecting_at_start },
+                cfg!(target_os = "windows"),
+            );
         }
         // Resize previews occupy their original slot. Other previews replace hidden objects
         // and paint above committed fills, before any lettering.
@@ -1305,6 +1243,8 @@ impl Document {
                 }
                 if resized_in_place == Some(id) {
                     Some((Some(id), &preview[0], true))
+                } else if let Some(pin) = moved_pins.get(&id).filter(|_| resized_in_place.is_some()) {
+                    Some((Some(id), pin, self.selection.contains(&id)))
                 } else if preview.is_empty() || path_preview != Some(id) && !replaced.contains(&id) {
                     Some((Some(id), primitive, self.selection.contains(&id)))
                 } else {
@@ -1313,7 +1253,7 @@ impl Document {
             })
             .chain(preview.iter().filter(|_| resized_in_place.is_none()).map(|primitive| (None, primitive, true)))
             .collect();
-        paint_shown_primitives(&painter, &shown, &self.camera, area);
+        paint_shown_primitives(&painter, &shown, &self.camera, area, item.kind == Kind::Footprint);
         let scale = self.camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
         for path in self.user_artwork_paths.iter().flat_map(|(_, paths)| paths) {
             let points: Vec<_> = path.points.iter().map(|&point| self.camera.screen(point, area)).collect();
@@ -1323,7 +1263,7 @@ impl Document {
                 &path.triangles,
                 path.closed,
                 path.stroke_nm as f32 * scale,
-                Tokens::get().text_dim,
+                pcbcraft_chrome::canvas_scheme::active().user,
             );
         }
         for slot in item.mechanical_slots.iter().filter_map(|slot| slot.resolve(slot.center, 0, false)) {
@@ -1333,11 +1273,11 @@ impl Document {
         let outlines = item.outline_cutouts.iter().map(|ring| (ring, true)).chain(item.outline_segments.iter().map(|line| (line, false)));
         for (points, closed) in outlines {
             let points = points.iter().map(|&point| self.camera.screen(point, area)).collect();
-            board::drawing(&painter, points, closed, None, false, false, Tokens::get().board_ink);
+            board::drawing(&painter, points, closed, None, false, false, pcbcraft_chrome::canvas_scheme::active().outline);
         }
         for ring in item.rule_areas.iter().flat_map(|rule| rule.rings()) {
             let points = ring.iter().map(|&point| self.camera.screen(point, area)).collect();
-            board::drawing(&painter, points, true, None, false, false, Tokens::get().route_collision.gamma_multiply(0.65));
+            board::drawing(&painter, points, true, None, false, false, pcbcraft_chrome::canvas_scheme::active().collision.gamma_multiply(0.65));
         }
         if item.kind == Kind::Symbol && self.show_pin_types {
             paint_pin_type_labels(&painter, &shown, &self.camera, area);
@@ -1348,7 +1288,7 @@ impl Document {
                 None => path_preview.is_some(),
             };
             if vertices && let Some(path) = DefinitionPath::of(primitive) {
-                board::drawing_vertices(&painter, path.outline().points.iter().map(|point| self.camera.screen(*point, area)));
+                board::vertex_handles(&painter, path.outline().points.iter().map(|point| self.camera.screen(*point, area)), handle_color(item.kind));
             }
         }
         if let Some(snap) = path_alignment {
@@ -1382,7 +1322,8 @@ impl Document {
             );
         }
         if let Some(bad) = drag_invalid {
-            painter.circle_stroke(self.camera.screen(bad, area), courtyard::VERTEX_HANDLE_RADIUS + 3.0, egui::Stroke::new(2.0, t.error));
+            let error = if item.kind == Kind::Footprint { pcbcraft_chrome::canvas_scheme::active().drc_error } else { t.error };
+            painter.circle_stroke(self.camera.screen(bad, area), courtyard::VERTEX_HANDLE_RADIUS + 3.0, egui::Stroke::new(2.0, error));
         }
         if let Some(paths) = &reference {
             let width = pcbcraft_engine::board::silkscreen::Settings::default().stroke_width_nm as f32 / pcbcraft_engine::schematic::GRID_NM as f32
@@ -1403,7 +1344,14 @@ impl Document {
                 .collect();
             board::footprint(&painter, &[], &graphics, "", origin, board::copper_color(Some(true)), false, false, false, egui::Vec2::ZERO);
         }
-        // Keep both stationary and dragged resize handles above the artwork and reference.
+        if let Some((paths, stroke_width_nm)) = &assembly_label {
+            let width = *stroke_width_nm as f32 / pcbcraft_engine::schematic::GRID_NM as f32 * self.camera.unit_step();
+            let stroke = egui::Stroke::new(width, pcbcraft_chrome::board::graphic_color(pcbcraft_chrome::board::GraphicStyle::Fabrication));
+            for path in paths.iter() {
+                painter.add(egui::Shape::line(path.iter().map(|point| self.camera.screen(*point, area)).collect(), stroke));
+            }
+        }
+        // Keep both stationary and dragged resize handles above the artwork, reference and assembly label.
         let resize_handles = if resized_in_place.is_some() {
             preview.first()
         } else if self.selection.len() == 1 && matches!(self.tool, Tool::Select) {
@@ -1412,7 +1360,11 @@ impl Document {
             None
         };
         if let Some(primitive) = resize_handles {
-            board::drawing_vertices(&painter, shape_handles::handles(primitive).into_iter().map(|(_, at)| self.camera.screen(at, area)));
+            board::vertex_handles(
+                &painter,
+                shape_handles::handles(primitive).into_iter().map(|(_, at)| self.camera.screen(at, area)),
+                handle_color(item.kind),
+            );
         }
         if let Tool::Box { start, .. } = self.tool
             && let Some(point) = pointer
@@ -1429,11 +1381,184 @@ impl Document {
                     }
                 })
                 .count();
-            pcbcraft_chrome::selection::marquee(&painter, rect, crossing, count);
+            if item.kind == Kind::Footprint {
+                pcbcraft_chrome::selection::board_marquee(&painter, rect, crossing, count);
+            } else {
+                pcbcraft_chrome::selection::marquee(&painter, rect, crossing, count);
+            }
         }
-        authoring::origin(&painter, origin);
+        if item.kind == Kind::Footprint {
+            authoring::board_origin(&painter, origin);
+        } else {
+            authoring::origin(&painter, origin);
+        }
+    }
+
+    /// Dispatch focused canvas keyboard shortcuts (platform-parameterized for deterministic
+    /// Windows AltGr testing).
+    fn dispatch_canvas_keys(&mut self, ui: &Ui, item: &Item, keymap: &crate::keymap::Keymap, state: CanvasKeyContext, windows: bool) {
+        let CanvasKeyContext { show_courtyard, tool_before_escape, selecting_at_start } = state;
+        enum CanvasKey {
+            Key(crate::keymap::ChordKey),
+            Paste,
+        }
+        let visible = |p: &Primitive| show_courtyard || !pcbcraft_engine::authoring::courtyard::is_courtyard_primitive(p);
+        // Actions these editors never dispatch (#418) never block a fallback here.
+        let inactive = crate::keymap::inactive_in_definition_editors();
+        let mut select_all_ignore = inactive.clone();
+        select_all_ignore.push(crate::keymap::ASSISTANT_TOGGLE);
+        // Select All runs before the clipboard so a copy in the same frame takes the new
+        // selection; the events it matched are dropped from the per-event chain below so one
+        // press never also starts Move, Duplicate or another modifier-tolerant action.
+        let select_all_hits: Vec<bool> = ui.input(|i| {
+            if !i.focused {
+                return Vec::new();
+            }
+            crate::keymap::chord_keys_on(i, windows)
+                .into_iter()
+                .map(|ev| ev.pressed && keymap.matches_chord_key_ignoring(crate::keymap::EDIT_SELECT_ALL, ev, &select_all_ignore))
+                .collect()
+        });
+        if select_all_hits.contains(&true) {
+            let _ = self.select_many(item.objects.iter().filter(|(_, p)| visible(p)).map(|(id, _)| *id).collect());
+        }
+        // Command-only C/X/V arrive as normalized clipboard events on desktop; a raw
+        // key press only appears when another modifier bypasses that translation.
+        // egui-winit emits Paste("") when the OS clipboard read is empty and
+        // PasteImage when it holds only an image — both mean "paste intent" here.
+        // A raw C/X/V or modified Delete bound exactly to an action active here runs that
+        // action instead, before any clipboard operation can change the selection.
+        let active = crate::keymap::active_in_definition_editors();
+        let raw_clipboard = |i: &egui::InputState, clip: egui::Key| {
+            crate::keymap::chord_keys_on(i, windows)
+                .into_iter()
+                .any(|ev| ev.pressed && ev.key == clip && ev.raw.command && !keymap.any_exact(&active, ev))
+        };
+        let copied = ui.input(|i| i.focused && (i.events.iter().any(|event| matches!(event, egui::Event::Copy)) || raw_clipboard(i, egui::Key::C)));
+        let cut = ui.input(|i| i.focused && (i.events.iter().any(|event| matches!(event, egui::Event::Cut)) || raw_clipboard(i, egui::Key::X)));
+        if copied {
+            self.copy(ui.ctx());
+        }
+        if cut {
+            self.cut(ui.ctx());
+        }
+        let keys = ui.input(|i| {
+            if !i.focused {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            let normalized = crate::keymap::chord_keys_on(i, windows);
+            let mut norm_iter = normalized.into_iter().enumerate();
+            for event in &i.events {
+                match event {
+                    egui::Event::Key { .. } => {
+                        if let Some((index, ev)) = norm_iter.next()
+                            && ev.pressed
+                            && !select_all_hits.get(index).copied().unwrap_or(false)
+                        {
+                            out.push(CanvasKey::Key(ev));
+                        }
+                    }
+                    egui::Event::Paste(_) | egui::Event::PasteImage(_) => out.push(CanvasKey::Paste),
+                    _ => {}
+                }
+            }
+            out
+        });
+        if let Some(tool) = tool_before_escape {
+            self.tool = tool;
+        }
+        // A pointer action can finish a tool and leave its selection in place. Backspace
+        // can act on that selection after a keyboard cancellation or transition to Select.
+        let mut backspace_blocked = !selecting_at_start && matches!(self.tool, Tool::Select);
+        for input_key in keys {
+            let selecting = matches!(self.tool, Tool::Select);
+            match input_key {
+                CanvasKey::Paste => self.paste(ui.ctx()),
+                CanvasKey::Key(ev) if ev.key == egui::Key::V && ev.raw.command && !keymap.any_exact(&active, ev) => self.paste(ui.ctx()),
+                CanvasKey::Key(ev) => {
+                    let key = ev.key;
+                    let modifiers = ev.modifiers;
+                    if key == egui::Key::Escape {
+                        self.tool = Tool::Select;
+                        backspace_blocked = false;
+                    } else if key == egui::Key::Delete && selecting && !keymap.any_exact(&active, ev) {
+                        self.delete();
+                    } else if key == egui::Key::Backspace
+                        && modifiers.is_none()
+                        && let Tool::Polyline { kind: Place::PolygonPad, points, .. } = &mut self.tool
+                    {
+                        points.pop();
+                        self.error = None;
+                    } else if key == egui::Key::Backspace && selecting && !backspace_blocked && modifiers.is_none() {
+                        self.backspace_in_select();
+                    } else if keymap.matches_chord_key_ignoring(crate::keymap::EDIT_DUPLICATE, ev, &inactive) {
+                        self.duplicate();
+                    } else if keymap.matches_chord_key_with_mode(crate::keymap::LIBRARY_ROTATE_CW, ev, crate::keymap::MatchMode::AnyModifier) {
+                        self.rotate_by(1);
+                    } else if keymap.matches_chord_key_with_mode(crate::keymap::LIBRARY_ROTATE_CCW, ev, crate::keymap::MatchMode::AnyModifier) {
+                        self.rotate_by(-1);
+                    } else if keymap.matches_chord_key(crate::keymap::LIBRARY_PLACE_PIN_PAD, ev) {
+                        self.start_tool(if item.kind == Kind::Symbol { Place::Pin } else { Place::Pad });
+                    } else if keymap.matches_chord_key(crate::keymap::LIBRARY_PLACE_LINE, ev) {
+                        self.start_tool(Place::Line);
+                    } else if keymap.matches_chord_key(crate::keymap::LIBRARY_PLACE_TEXT, ev) {
+                        self.start_tool(Place::Text);
+                    } else if item.kind == Kind::Footprint
+                        && keymap.matches_chord_key_with_mode(crate::keymap::LIBRARY_PLACE_COURTYARD, ev, crate::keymap::MatchMode::Exact)
+                    {
+                        self.start_tool(Place::Courtyard);
+                        if matches!(self.tool, Tool::Draw { kind: Place::Courtyard, .. }) {
+                            self.set_show_courtyard(true);
+                        }
+                    } else if keymap.matches_chord_key_with_mode(crate::keymap::LIBRARY_MOVE, ev, crate::keymap::MatchMode::AnyModifier) {
+                        self.begin_move();
+                    } else if self.selection.len() == 1
+                        && keymap.matches_chord_key_with_mode(crate::keymap::LIBRARY_PROPERTIES, ev, crate::keymap::MatchMode::AnyModifier)
+                    {
+                        // One press runs at most one action: Properties only when no earlier
+                        // branch (Move included) took this event.
+                        self.details_requested = true;
+                    }
+                }
+            }
+            if !selecting && matches!(self.tool, Tool::Select) {
+                backspace_blocked = false;
+            }
+        }
+        // Only an unmodified Enter (by the event's own modifiers) commits a draft, so a modified
+        // Enter bound to another action does not also finish the polyline.
+        if ui.input(|i| {
+            i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if modifiers.is_none()))
+        }) {
+            match self.tool.clone() {
+                Tool::Polyline { kind, points, revision } => match self.finish_polyline(kind, points, false, revision) {
+                    Ok(()) if kind == Place::PolygonPad => self.tool = Tool::Draw { kind, start: None, revision: self.session.revision() },
+                    Ok(()) => (),
+                    Err(error) => self.error = Some(error),
+                },
+                Tool::Courtyard { points, revision } => {
+                    match pcbcraft_engine::authoring::courtyard::make_courtyard_polygon(points, self.drawing_stroke_nm)
+                        .and_then(|primitive| self.execute(revision, Action::Insert { primitive }))
+                    {
+                        Ok(()) => {
+                            self.show_courtyard = true;
+                            self.tool = Tool::Select;
+                        }
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
+struct CanvasKeyContext {
+    show_courtyard: bool,
+    tool_before_escape: Option<Tool>,
+    selecting_at_start: bool,
+}
+
 /// Build the usual artwork draft from the shared polyline gesture.
 fn graphic_object(points: Vec<Point>, closed: bool, kind: Kind, purpose: GraphicPurpose, stroke_nm: i64, drawing_fill: Fill) -> Primitive {
     let graphic = Graphic {
@@ -1441,7 +1566,7 @@ fn graphic_object(points: Vec<Point>, closed: bool, kind: Kind, purpose: Graphic
         stroke_nm,
         fill: if closed && kind == Kind::Symbol { drawing_fill } else { Fill::None },
     };
-    if kind == Kind::Symbol { Primitive::Graphic { graphic } } else { Primitive::Artwork { artwork: foot::Artwork { purpose, graphic } } }
+    if kind == Kind::Symbol { Primitive::Graphic { graphic } } else { Primitive::Artwork { artwork: foot::Artwork::new(purpose, graphic) } }
 }
 
 /// Allocate the lowest electrical number no unit uses through the engine's shared allocator, so
@@ -1497,9 +1622,33 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
 fn bounds(primitive: &Primitive, camera: &crate::canvas_camera::Camera, area: Rect) -> Rect {
     points(primitive).into_iter().fold(Rect::NOTHING, |rect, point| rect.union(Rect::from_pos(camera.screen(point, area))))
 }
+/// The modifiers of this frame's last primary-button release, or the current modifiers when no
+/// release arrived, so a modifier pressed or released later in the same batch cannot change what
+/// the release meant.
+fn release_modifiers(input: &egui::InputState) -> egui::Modifiers {
+    input
+        .events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, modifiers, .. } => Some(*modifiers),
+            _ => None,
+        })
+        .unwrap_or(input.modifiers)
+}
+
 /// Paint visible fills in order, then the ordinary geometry and lettering, and finally
 /// courtyard artwork. Move and placement previews participate in the same fill order.
-fn paint_shown_primitives(painter: &egui::Painter, shown: &[(Option<u64>, &Primitive, bool)], camera: &crate::canvas_camera::Camera, area: Rect) {
+/// Paint `shown` primitives in layer order: filled graphics, then outlines, then courtyards, then
+/// previews. `footprint` draws selection boxes in the canvas scheme rather than the interface
+/// palette.
+fn paint_shown_primitives(
+    painter: &egui::Painter,
+    shown: &[(Option<u64>, &Primitive, bool)],
+    camera: &crate::canvas_camera::Camera,
+    area: Rect,
+    footprint: bool,
+) {
     let fills = LetteringFills::new(shown.iter().filter_map(|(_, primitive, _)| match primitive {
         Primitive::Graphic { graphic } => Some(graphic),
         _ => None,
@@ -1513,7 +1662,7 @@ fn paint_shown_primitives(painter: &egui::Painter, shown: &[(Option<u64>, &Primi
         .chain(shown.iter().filter(|(id, primitive, _)| id.is_some() && courtyard(primitive)))
         .chain(shown.iter().filter(|(id, primitive, _)| id.is_none() && !filled(primitive)))
     {
-        paint(painter, primitive, camera, area, *selected, &fills);
+        paint(painter, primitive, camera, area, *selected, &fills, footprint);
     }
 }
 
@@ -1534,7 +1683,7 @@ fn pin_type_label_extent(ui: &Ui, primitive: &Primitive) -> Option<[Point; 2]> {
 /// numbers. Pins without a native lead have no direction to follow and are skipped, as are
 /// labels too small to read at the current zoom.
 fn paint_pin_type_labels(painter: &egui::Painter, shown: &[(Option<u64>, &Primitive, bool)], camera: &crate::canvas_camera::Camera, area: Rect) {
-    let color = Tokens::get().accent;
+    let color = Tokens::drawing().accent;
     let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
     for (_, primitive, _) in shown {
         let Primitive::Pin { at, electrical_type, appearance: Some(appearance), .. } = primitive else { continue };
@@ -1554,6 +1703,7 @@ fn paint_pin_type_labels(painter: &egui::Painter, shown: &[(Option<u64>, &Primit
 /// Render symbol ink, numbered copper/drills and technical layers with existing chrome colors.
 /// A symbol's Background fill uses the shared symbol-body colour. Lettering anchored on one of
 /// the drawing's Solid fills uses canvas-coloured ink where needed for contrast.
+/// `footprint` draws the selection box in the canvas scheme's selection colour.
 fn paint(
     painter: &egui::Painter,
     primitive: &Primitive,
@@ -1561,8 +1711,9 @@ fn paint(
     area: Rect,
     selected: bool,
     fills: &LetteringFills<'_>,
+    footprint: bool,
 ) {
-    let t = Tokens::get();
+    let t = Tokens::drawing();
     let at = |point| camera.screen(point, area);
     let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
     let stroke = authoring::ink_stroke();
@@ -1587,12 +1738,13 @@ fn paint(
     match primitive {
         Primitive::Graphic { graphic } => paint_graphic(graphic),
         Primitive::Artwork { artwork } => {
+            let scheme = pcbcraft_chrome::canvas_scheme::active();
             let ink = match artwork.purpose {
-                GraphicPurpose::Silkscreen => t.board_ink,
-                GraphicPurpose::Fabrication => t.text_dim,
-                GraphicPurpose::Courtyard => t.icon_active_2,
+                GraphicPurpose::Silkscreen => scheme.silkscreen.front,
+                GraphicPurpose::Fabrication => scheme.fabrication.front,
+                GraphicPurpose::Courtyard => scheme.courtyard.front,
             };
-            crate::definition_graphics::paint(painter, &artwork.graphic, at, scale, ink, t.board_canvas);
+            crate::definition_graphics::paint(painter, &artwork.graphic, at, scale, ink, scheme.background);
         }
         Primitive::Pin { at: point, number, name, appearance: Some(a), .. } => {
             for graphic in a.graphics(*point, number, name.as_deref()) {
@@ -1639,7 +1791,11 @@ fn paint(
             board::footprint(
                 painter,
                 &[board::PadDrawing {
-                    color: Some(if pad.copper == CopperBinding::AllCopper { Tokens::get().board_through } else { board::copper_color(Some(true)) }),
+                    color: Some(if pad.copper == CopperBinding::AllCopper {
+                        pcbcraft_chrome::canvas_scheme::active().through_hole_pad
+                    } else {
+                        board::copper_color(Some(true))
+                    }),
                     number: pad.number.clone(),
                     center: at(pad.center),
                     copper: land.as_ref().map(|land| land.corners.map(at)),
@@ -1717,7 +1873,7 @@ fn paint(
         painter.rect_stroke(
             bounds(primitive, camera, area).expand(authoring::PICK_PADDING),
             0,
-            authoring::selection_stroke(),
+            if footprint { authoring::board_selection_stroke() } else { authoring::selection_stroke() },
             egui::StrokeKind::Outside,
         );
     }
@@ -1831,7 +1987,7 @@ mod tests {
         let ctx = egui::Context::default();
         let t = Tokens::get();
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            paint_shown_primitives(ui.painter(), &[(Some(1), &solid, false), (Some(2), &body, false), (Some(3), &pin, false)], &camera, area);
+            paint_shown_primitives(ui.painter(), &[(Some(1), &solid, false), (Some(2), &body, false), (Some(3), &pin, false)], &camera, area, false);
         });
         output.textures_delta.clear();
         let labels: Vec<_> = output
@@ -1870,7 +2026,7 @@ mod tests {
         let t = Tokens::get();
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false), (None, &circle, true)], &camera, area);
+            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false), (None, &circle, true)], &camera, area, false);
         });
         output.textures_delta.clear();
         let fill =
@@ -1882,7 +2038,7 @@ mod tests {
             .unwrap();
         assert!(fill < lettering);
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false)], &camera, area);
+            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false)], &camera, area, false);
         });
         output.textures_delta.clear();
         assert!(
@@ -2186,13 +2342,15 @@ mod tests {
     }
 
     /// An out-of-bounds single or group move leaves the original drawing visible on release.
+    /// The body starts near the ±500 mm format-8 bound, since a move past ±100 mm now moves the
+    /// draft to format 8 instead of being refused (#1039).
     #[test]
     fn refused_move_release_paints_original_geometry() {
         use egui_kittest::kittest::Queryable;
         use pcbcraft_engine::library_graphics::{Fill, Geometry, Graphic};
-        let min = Point { x_nm: 93_980_000, y_nm: 0 };
-        let max = Point { x_nm: 99_060_000, y_nm: 5_080_000 };
-        let center = Point { x_nm: 96_520_000, y_nm: 2_540_000 };
+        let min = Point { x_nm: 493_980_000, y_nm: 0 };
+        let max = Point { x_nm: 499_060_000, y_nm: 5_080_000 };
+        let center = Point { x_nm: 496_520_000, y_nm: 2_540_000 };
         for group in [false, true] {
             let mut app = crate::PcbApp::default();
             app.new_library_item(Kind::Symbol);
@@ -2220,7 +2378,7 @@ mod tests {
             let area = h.get_by_label("Library canvas").rect();
             let (from, to) = {
                 let camera = &h.state().library_editors.documents[&id].camera;
-                (camera.screen(center, area), camera.screen(Point { x_nm: 101_600_000, y_nm: center.y_nm }, area))
+                (camera.screen(center, area), camera.screen(Point { x_nm: 501_600_000, y_nm: center.y_nm }, area))
             };
             assert!(area.contains(to));
             let ink = Tokens::get().canvas_ink;
@@ -2261,9 +2419,10 @@ mod tests {
         }
     }
 
-    /// A resize past the ±100 mm drawing bound is flagged during the drag instead of being
+    /// A resize past the ±500 mm drawing bound is flagged during the drag instead of being
     /// previewed as valid, and the release frame that refuses it paints the original body
-    /// with the revision unchanged (#730).
+    /// with the revision unchanged (#730). Past ±100 mm the draft moves to format 8 (#1039),
+    /// so the body starts near the format-8 bound.
     #[test]
     fn resize_past_the_drawing_bound_is_flagged_and_release_paints_the_original() {
         use egui_kittest::kittest::Queryable;
@@ -2271,7 +2430,7 @@ mod tests {
         let mut app = crate::PcbApp::default();
         app.new_library_item(Kind::Symbol);
         let id = app.library_editors.active.unwrap();
-        let (min, max) = (Point { x_nm: 95_000_000, y_nm: 0 }, Point { x_nm: 99_060_000, y_nm: 5_080_000 });
+        let (min, max) = (Point { x_nm: 495_000_000, y_nm: 0 }, Point { x_nm: 499_060_000, y_nm: 5_080_000 });
         let body = {
             let doc = app.library_editors.documents.get_mut(&id).unwrap();
             let body =
@@ -2292,7 +2451,7 @@ mod tests {
         let (from, to, bound_x) = {
             let doc = &h.state().library_editors.documents[&id];
             let screen = |point| doc.camera.screen(point, area);
-            (screen(max), screen(Point { x_nm: 101_600_000, y_nm: max.y_nm }), screen(Point { x_nm: 100_000_000, y_nm: 0 }).x)
+            (screen(max), screen(Point { x_nm: 501_600_000, y_nm: max.y_nm }), screen(Point { x_nm: 500_000_000, y_nm: 0 }).x)
         };
         assert!(area.contains(to), "the drag target {to:?} must be on the canvas {area:?}");
         let ink = Tokens::get().canvas_ink;
@@ -2396,6 +2555,31 @@ mod tests {
         let Primitive::Pin { number, .. } = &primitive else { panic!("pin expected") };
         assert_eq!(number, "514");
         doc.execute(doc.session.revision(), Action::Insert { primitive }).unwrap();
+    }
+    /// The assembly label preview stays on the canvas while a footprint draft has no pads or
+    /// holes, centred on its fabrication body.
+    #[test]
+    fn assembly_label_preview_shows_for_a_draft_without_pads() {
+        let mut editors = super::super::Editors::default();
+        let id = editors.open(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        let doc = editors.documents.get_mut(&id).unwrap();
+        doc.execute(0, Action::Delete { objects: vec![1, 2, 3] }).unwrap();
+        let body = pcbcraft_engine::board::definition::GraphicRect {
+            purpose: pcbcraft_engine::board::definition::GraphicPurpose::Fabrication,
+            center: Point { x_nm: 4_000_000, y_nm: 0 },
+            width_nm: 1_600_000,
+            height_nm: 800_000,
+            rotation: 0,
+            height_min_nm: None,
+            height_max_nm: None,
+        };
+        doc.execute(1, Action::Insert { primitive: Primitive::Outline { graphic: body } }).unwrap();
+        let item = doc.session.snapshot();
+        assert!(item.footprint().is_err());
+        let (paths, stroke) = doc.assembly_label_preview(&item).unwrap();
+        assert_eq!(stroke, pcbcraft_engine::board::definition::AssemblyLabel::DEFAULT_SIZE.stroke_width_nm);
+        let xs = || paths.iter().flatten().map(|point| point.x_nm);
+        assert!(((xs().min().unwrap() + xs().max().unwrap()) / 2 - 4_000_000).abs() <= 1, "the label is centred on the body");
     }
     /// Selecting a drawing cannot turn the Text tool into a rectangle repetition tool.
     #[test]
@@ -2510,6 +2694,7 @@ mod tests {
                 source: pcbcraft_engine::authoring::courtyard::CourtyardSource::PadsAndBody,
                 stroke_nm: pcbcraft_engine::authoring::courtyard::DEFAULT_STROKE_NM,
                 replace_existing: true,
+                discard_height_bands: false,
             },
         )
         .unwrap();
@@ -2541,6 +2726,7 @@ mod tests {
                 source: pcbcraft_engine::authoring::courtyard::CourtyardSource::PadsAndBody,
                 stroke_nm: pcbcraft_engine::authoring::courtyard::DEFAULT_STROKE_NM,
                 replace_existing: true,
+                discard_height_bands: false,
             },
         )
         .unwrap();
@@ -2756,6 +2942,7 @@ mod tests {
                     source: pcbcraft_engine::authoring::courtyard::CourtyardSource::PadsAndBody,
                     stroke_nm: pcbcraft_engine::authoring::courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -2828,5 +3015,107 @@ mod tests {
         let item = doc.session.snapshot();
         let (pts, _) = pcbcraft_engine::authoring::courtyard::courtyard_polygon(&item.objects[&cy_id]).unwrap();
         assert_eq!(pts[0], snapped_target);
+    }
+
+    /// Windows AltGr characters (normalized to Ctrl+Alt from raw events lacking Ctrl/Alt) must
+    /// never duplicate, select all, paste, move, rotate, or open properties in the library canvas,
+    /// while explicit Ctrl+Alt bindings and normal Ctrl chords continue to work.
+    #[test]
+    fn windows_altgr_does_not_duplicate_select_all_paste_or_trigger_canvas_tools() {
+        let altgr_raw = |key: egui::Key, shift: bool| egui::RawInput {
+            focused: true,
+            events: vec![
+                egui::Event::Key {
+                    key: egui::Key::AltRight,
+                    physical_key: Some(egui::Key::AltRight),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE },
+                },
+                egui::Event::Key {
+                    key: egui::Key::AltRight,
+                    physical_key: Some(egui::Key::AltRight),
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..egui::RawInput::default()
+        };
+
+        for kind in [Kind::Symbol, Kind::Footprint] {
+            let mut app = crate::PcbApp::default();
+            app.new_library_item(kind);
+            let id = app.library_editors.active.unwrap();
+            let doc = app.library_editors.documents.get_mut(&id).unwrap();
+            let item = doc.session.snapshot();
+            assert!(item.objects.len() >= 2, "{kind:?}: fixture must have multiple objects to detect select-all");
+            let first = *item.objects.keys().next().unwrap();
+            doc.selection = [first].into_iter().collect();
+            doc.selected = Some(first);
+            let ctx = egui::Context::default();
+            doc.copy(&ctx);
+            let rev0 = doc.session.revision();
+            let km = crate::keymap::Keymap::default();
+
+            let key_ctx = || CanvasKeyContext { show_courtyard: true, tool_before_escape: None, selecting_at_start: true };
+            for (key, shift) in [
+                (egui::Key::D, false),
+                (egui::Key::A, false),
+                (egui::Key::A, true),
+                (egui::Key::V, false),
+                (egui::Key::M, false),
+                (egui::Key::E, false),
+                (egui::Key::R, false),
+                (egui::Key::R, true),
+                (egui::Key::L, false),
+                (egui::Key::P, false),
+                (egui::Key::T, false),
+            ] {
+                let mut output = ctx.run_ui(altgr_raw(key, shift), |ui| {
+                    doc.dispatch_canvas_keys(ui, &item, &km, key_ctx(), true);
+                });
+                output.textures_delta.clear();
+                assert!(matches!(doc.tool, Tool::Select), "{kind:?}: AltGr+{key:?} (shift={shift}) must not start a tool or duplicate/paste");
+                assert_eq!(doc.selection.len(), 1, "{kind:?}: AltGr+{key:?} (shift={shift}) must not select all");
+                assert!(!doc.details_requested, "{kind:?}: AltGr+{key:?} (shift={shift}) must not open properties");
+                assert_eq!(doc.session.revision(), rev0, "{kind:?}: AltGr+{key:?} (shift={shift}) must not rotate or edit");
+            }
+
+            // Explicit Ctrl+Alt+D binding still fires on Windows AltGr+D.
+            let mut explicit = crate::keymap::Keymap::default();
+            explicit.bind(crate::keymap::EDIT_DUPLICATE, "Ctrl+Alt+D", false).unwrap();
+            let mut output = ctx.run_ui(altgr_raw(egui::Key::D, false), |ui| {
+                doc.dispatch_canvas_keys(ui, &item, &explicit, key_ctx(), true);
+            });
+            output.textures_delta.clear();
+            assert!(matches!(doc.tool, Tool::Paste { .. }), "{kind:?}: explicit Ctrl+Alt+D binding must match Windows AltGr+D");
+
+            // Normal Ctrl+D (without AltGr) still duplicates under the default keymap.
+            doc.tool = Tool::Select;
+            let ctrl_d = egui::RawInput {
+                focused: true,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::D,
+                    physical_key: Some(egui::Key::D),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(ctrl_d, |ui| {
+                doc.dispatch_canvas_keys(ui, &item, &km, key_ctx(), true);
+            });
+            output.textures_delta.clear();
+            assert!(matches!(doc.tool, Tool::Paste { .. }), "{kind:?}: normal Ctrl+D must still duplicate");
+        }
     }
 }

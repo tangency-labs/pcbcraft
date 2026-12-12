@@ -1,4 +1,4 @@
-use super::{CoordinateFrame, Layer, LayerRole, Mark, add, charge, coordinate, decimal, point, xy};
+use super::{CoordinateFrame, Layer, LayerRole, Mark, PadMarks, add, charge, coordinate, decimal, point, xy};
 use crate::schematic::Point;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -13,6 +13,8 @@ enum Aperture {
 #[derive(Default)]
 struct Plot {
     role: Option<LayerRole>,
+    /// The X2 copper layer number from the file function, for copper plots.
+    copper: Option<u8>,
     polarity: Option<bool>,
     format: bool,
     metric: bool,
@@ -35,10 +37,19 @@ struct Plot {
     /// The circular interpolation direction, clockwise when true, while G02 or G03 is active.
     arc: Option<bool>,
     marks: Vec<Mark>,
+    /// The component reference and pin number of the `.P` attribute in force, if any.
+    pin: Option<(String, String)>,
+    /// Marks drawn while a `.P` attribute was in force, grouped by pin in plot order.
+    pads: Vec<PadMarks>,
 }
 
 /// Parse the PCBcraft writer's line-delimited X2 subset, including rounded and polygon pad macros.
 /// Fail a layer on unsupported geometry rather than showing a partial manufacturing plot.
+///
+/// The layer's `pads` lists the mark ranges drawn while a `.P` object attribute was in force, on
+/// any layer that carries one. Pin naming is best effort: a malformed `.P` value does not fail
+/// the read but leaves the marks that follow it anonymous until the next `.P` or delete, so a
+/// successful read is complete geometry, not complete pin evidence.
 pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateFrame), String> {
     const MAX_DEFINITIONS: usize = 65_536;
     let mut plot = Plot::default();
@@ -76,7 +87,9 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
             }
             plot.macros.insert(name.into(), marks.into());
         } else {
+            let before = plot.marks.len();
             plot.record(line, budget).map_err(|error| format!("{error} ({})", line.chars().take(75).collect::<String>()))?;
+            plot.attribute_pin(before);
         }
     }
     let role = plot.role.ok_or("Gerber file function is missing")?;
@@ -85,10 +98,22 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
     if lines.next().is_some() || plot.region.is_some() || plot.pour.is_some() || !plot.ready() || plot.polarity != Some(!is_mask) {
         return Err("Incomplete or unsupported PCBcraft Gerber plot".into());
     }
-    Ok((Layer { name: String::new(), role, marks: plot.marks, tools: Vec::new() }, frame))
+    Ok((Layer { name: String::new(), role, copper: plot.copper, marks: plot.marks, tools: Vec::new(), pads: plot.pads }, frame))
 }
 
 impl Plot {
+    /// Credit the marks one record added, from index `before` on, to the `.P` pin in force.
+    /// Consecutive objects of the same pin extend one entry; marks drawn with no pin in force,
+    /// or none at all, change nothing.
+    fn attribute_pin(&mut self, before: usize) {
+        let end = self.marks.len();
+        let Some((reference, pin)) = self.pin.as_ref().filter(|_| end > before) else { return };
+        match self.pads.last_mut() {
+            Some(last) if last.marks.end == before && last.reference == *reference && last.pin == *pin => last.marks.end = end,
+            _ => self.pads.push(PadMarks { reference: reference.clone(), pin: pin.clone(), marks: before..end }),
+        }
+    }
+
     /// Geometry requires the writer's common frame, metric units and dark primitives, in
     /// linear or circular interpolation mode.
     fn calibrated(&self) -> bool {
@@ -158,12 +183,20 @@ impl Plot {
                 if self.role.replace(role(r)?).is_some() {
                     return Err("Duplicate Gerber file function".into());
                 }
+                self.copper = copper_number(r);
             }
-            r if ["%TF.GenerationSoftware,", "%TA.", "%TO.", "%TD"].iter().any(|prefix| r.starts_with(prefix))
+            r if ["%TF.GenerationSoftware,", "%TF.CreationDate,", "%TF.ProjectId,", "%TA.", "%TO.", "%TD"]
+                .iter()
+                .any(|prefix| r.starts_with(prefix))
                 && r[1..].strip_suffix("*%").is_some_and(|attribute| !attribute.contains(['*', '%'])) =>
             {
                 if r.starts_with("%TA.AperFunction,") || r == "%TD.AperFunction*%" || r == "%TD*%" {
                     self.conductor = r == "%TA.AperFunction,Conductor*%";
+                }
+                if let Some(value) = r.strip_prefix("%TO.P,").and_then(|value| value.strip_suffix("*%")) {
+                    self.pin = pin_attribute(value);
+                } else if r == "%TD.P*%" || r == "%TD*%" {
+                    self.pin = None;
                 }
             }
             r if r.starts_with("%ADD") => {
@@ -317,6 +350,45 @@ impl Aperture {
         };
         add(marks, mark, budget)
     }
+}
+
+/// Read the reference and pin fields of a `.P` attribute value, `<reference>,<pin>[,<function>]`,
+/// undoing the writer's `\uXXXX` escapes (§§3.4.3–4). A value without both fields or with a
+/// malformed escape names no pin, so its marks stay anonymous rather than refusing the plot.
+fn pin_attribute(value: &str) -> Option<(String, String)> {
+    let mut fields = value.split(',');
+    let reference = unescape(fields.next()?)?;
+    let pin = unescape(fields.next()?)?;
+    (fields.count() <= 1 && !reference.is_empty()).then_some((reference, pin))
+}
+
+/// Replace each `\uXXXX` escape with its character; any other backslash is malformed.
+fn unescape(field: &str) -> Option<String> {
+    let mut text = String::with_capacity(field.len());
+    let mut chars = field.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            text.push(c);
+            continue;
+        }
+        if chars.next()? != 'u' {
+            return None;
+        }
+        let digits: String = chars.by_ref().take(4).collect();
+        if digits.len() != 4 {
+            return None;
+        }
+        text.push(char::from_u32(u32::from_str_radix(&digits, 16).ok()?)?);
+    }
+    Some(text)
+}
+
+/// The `Ln` number of an X2 copper file function, or `None` for any other function.
+fn copper_number(record: &str) -> Option<u8> {
+    let value = record.strip_prefix("%TF.FileFunction,")?.strip_suffix("*%")?;
+    let mut fields = value.split(',');
+    (fields.next()? == "Copper").then_some(())?;
+    fields.next()?.strip_prefix('L')?.parse().ok()
 }
 
 /// Map X2 and X3 file-function tokens to fabrication roles without inferring them from filenames.
@@ -494,7 +566,7 @@ fn flatten(contour: &mut Vec<Point>, start: Point, end: Point, center: Point, cl
 /// edges bound it, so the marks stay near the edge count rather than bands times spans.
 /// Staggered holes can still keep many edges active in every band, so the sweep charges the
 /// mark budget for its active-edge visits as it goes and stops as soon as the budget runs out.
-fn trapezoids(contours: &[Vec<Point>], marks: &mut Vec<Mark>, budget: &mut usize) -> Result<(), String> {
+pub(super) fn trapezoids(contours: &[Vec<Point>], marks: &mut Vec<Mark>, budget: &mut usize) -> Result<(), String> {
     /// Active-edge visits charged as one mark, which bounds the sweep to this many visits per
     /// unit of the review budget.
     const VISITS_PER_MARK: usize = 64;

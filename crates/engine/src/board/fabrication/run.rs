@@ -1,9 +1,9 @@
 //! Read-only output recipe capture and generation, independent of any destination.
 
-use super::{Manifest, Output, Selection};
+use super::{Archive, DrillChart, Manifest, OriginSource, OutlineView, Output, Selection};
 use crate::{
     CommandError, Project, Session,
-    board::{drc::CompletedCheck, fill::CapturedZoneFill, origin::Resolved, rules, view::BoardTarget},
+    board::{drc::CompletedCheck, fill::CapturedZoneFill, origin::Resolved, output_recipe::Units, rules, view::BoardTarget},
     persistence::encode_documents,
 };
 use serde::Serialize;
@@ -20,13 +20,13 @@ pub struct CapturedRun {
     project: Arc<Project>,
     target: BoardTarget,
     recipe: Uuid,
-    zone_fill: CapturedZoneFill,
     captured_at_utc: String,
     source_revision: String,
     editor_revision: u64,
     snapshot_id: String,
     snapshot_sha256: String,
     drc: DrcFreshness,
+    zone_fill: CapturedZoneFill,
 }
 
 /// Freshness and pass/fail summary of the last supplied completed DRC relative to the
@@ -83,13 +83,12 @@ pub struct RunRecord {
     pub recipe: Uuid,
     /// SHA-256 of the compact JSON encoding of that recipe's typed ID and content.
     pub recipe_sha256: String,
-    /// The resolved frame used by all generated Gerber and drill files.
+    /// The resolved frame used by both the Gerber and drill writers.
     pub origin: Resolved,
     /// Freshness and clean/failed/stale summary of the supplied completed DRC for this capture;
     /// never a release authorization or ERC verdict.
     pub drc: DrcFreshness,
-    /// Generator version, selection flag and integrity of exactly the delivered members,
-    /// matching configured fabrication manifests.
+    /// Generator version and integrity of exactly the delivered members, as in the default ZIP.
     #[serde(flatten)]
     pub manifest: Manifest,
 }
@@ -98,7 +97,10 @@ pub struct RunRecord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeneratedRun {
     files: Vec<Output>,
+    drill_chart: DrillChart,
+    outline: Option<OutlineView>,
     record: RunRecord,
+    archive: Option<Archive>,
 }
 
 impl GeneratedRun {
@@ -107,18 +109,45 @@ impl GeneratedRun {
         &self.files
     }
 
+    /// Census of tools in the emitted drill files; empty if the recipe excludes drills.
+    pub(super) fn drill_chart(&self) -> &DrillChart {
+        &self.drill_chart
+    }
+
+    /// Closed board-outline view in the resolved output frame, when the outline layer was selected.
+    pub(super) fn outline(&self) -> Option<&OutlineView> {
+        self.outline.as_ref()
+    }
+
     /// Provenance and integrity for these members, not for an enclosing package.
     pub fn record(&self) -> &RunRecord {
         &self.record
+    }
+
+    /// Consume the generated run into its files and provenance record.
+    pub(super) fn into_parts(self) -> (Vec<Output>, RunRecord) {
+        (self.files, self.record)
+    }
+
+    /// Pack the generated files into one deterministic ZIP, reusing the reviewed archive
+    /// already built when the recipe includes assembly layers.
+    pub(super) fn into_archive(self) -> Result<Archive, String> {
+        match self.archive {
+            Some(archive) => Ok(archive),
+            None => super::zip_selection(&self.files, true).map(|bytes| Archive { bytes }),
+        }
     }
 }
 
 impl Session {
     /// Resolve a saved recipe in the expected live revision, then retain the immutable
-    /// snapshot, UTC time, content revision and completed DRC status. Capture encodes
-    /// logical documents in memory to hash the exact snapshot; it does no file I/O,
-    /// DRC or export encoding. Invalid recipes, stale revisions and unsupported
-    /// clock values are refused. Do not call this on a latency-sensitive input path.
+    /// snapshot, UTC time, content revision and completed DRC status. Capture binds the
+    /// source and encodes logical documents in memory to hash the exact snapshot; it does
+    /// no file I/O, DRC or export encoding. Stale revisions, unsaved recipe IDs,
+    /// unavailable boards and unsupported clock values are refused here; unsupported
+    /// recipe settings (such as non-millimeter units, assembly profile selections or
+    /// unresolved layers) are refused later by [`CapturedRun::generate`]. Do not call
+    /// this on a latency-sensitive input path.
     pub fn capture_fabrication_run(&self, recipe: Uuid, expected_revision: u64, drc: Option<&CompletedCheck>) -> Result<CapturedRun, CommandError> {
         self.capture_fabrication_run_with_clock(recipe, expected_revision, drc, SystemTime::now)
     }
@@ -146,8 +175,8 @@ impl Session {
             .board_target()
             .filter(|target| target.board == board)
             .ok_or_else(|| CommandError::Unavailable("The recipe's board is unavailable.".into()))?;
-        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("The recipe's board is unavailable.".into()))?;
-        let zone_fill = view.capture_zone_fill();
+        let zone_fill =
+            project.board_view(target).ok_or_else(|| CommandError::Unavailable("The recipe's board is unavailable.".into()))?.capture_zone_fill();
         let captured_at_utc = capture_time::format_utc(now())
             .ok_or_else(|| CommandError::Unavailable("The system clock is outside the supported fabrication capture date range.".into()))?;
         let snapshot_digest = snapshot_digest(project.clone())
@@ -163,13 +192,13 @@ impl Session {
             project,
             target,
             recipe,
-            zone_fill,
             captured_at_utc,
             source_revision,
             editor_revision,
             snapshot_id,
             snapshot_sha256,
             drc: DrcFreshness::at_capture(drc, self, target),
+            zone_fill,
         })
     }
 }
@@ -183,6 +212,11 @@ impl CapturedRun {
     /// The saved project identity in this frozen view, never generated by export.
     pub fn project_guid(&self) -> Uuid {
         self.target.project
+    }
+
+    /// The physical board captured for this run.
+    pub(super) fn target(&self) -> BoardTarget {
+        self.target
     }
 
     /// A short lowercase hex revision of the captured logical project content.
@@ -207,16 +241,33 @@ impl CapturedRun {
     }
 
     /// Generate files and provenance from this capture only. Refuse unresolved layers or
-    /// unsupported settings rather than silently substituting defaults. The synchronous
-    /// call encodes the selected manufacturing files; it does not read, write or lock a destination.
+    /// unsupported settings (including non-millimeter units and assembly profile
+    /// selections) rather than silently substituting defaults. The synchronous call
+    /// encodes the selected manufacturing files; it does not read, write or lock a
+    /// destination.
     pub fn generate(&self) -> Result<GeneratedRun, String> {
         let recipe =
             self.project.output_recipes().iter().find(|saved| saved.id == self.recipe).ok_or("The captured output recipe is unavailable.")?;
-        let view = self.project.board_view(self.target).ok_or("The captured board is unavailable.")?;
-        let fabrication = view.fabrication_selection(Selection::recipe(recipe, &self.zone_fill))?;
-        if recipe.content.assembly_layers {
-            let _ = super::review_assembly_archive(&fabrication.files, true)?;
+        if recipe.content.units != Units::Mm {
+            return Err("Fabrication output recipes currently support only millimeters.".into());
         }
+        if recipe.content.assembly_profile.is_some() {
+            return Err("Fabrication output recipes cannot run with an assembly profile selection yet.".into());
+        }
+        let view = self.project.board_view(self.target).ok_or("The captured board is unavailable.")?;
+        let header = if recipe.content.gerber_layers.is_empty() && !recipe.content.assembly_layers {
+            String::new()
+        } else {
+            super::file_attributes::snapshot_header(&self.project.name, self.project_guid(), self.captured_at_utc(), self.source_revision())?
+        };
+        let fabrication =
+            view.fabrication_selection(Selection(Some(&recipe.content)), OriginSource::Recipe { recipe: recipe.id }, &header, Some(&self.zone_fill))?;
+        let archive = if recipe.content.assembly_layers {
+            let bytes = super::zip_selection(&fabrication.files, true)?;
+            Some(Archive::reviewed(bytes).map_err(|error| format!("Manufacturing cannot open this package, so no files were generated: {error}"))?)
+        } else {
+            None
+        };
         let recipe_bytes = serde_json::to_vec(recipe).map_err(|error| error.to_string())?;
         let record = RunRecord {
             target: self.target,
@@ -231,7 +282,7 @@ impl CapturedRun {
             drc: self.drc,
             manifest: Manifest::from_outputs(&fabrication.files, true),
         };
-        Ok(GeneratedRun { files: fabrication.files, record })
+        Ok(GeneratedRun { files: fabrication.files, drill_chart: fabrication.drill_chart, outline: fabrication.outline, record, archive })
     }
 }
 

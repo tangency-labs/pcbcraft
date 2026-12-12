@@ -27,6 +27,8 @@ mod codec;
 mod commands;
 pub(crate) use codec::BaselineEncoding;
 pub(crate) use commands::CachedPlan;
+#[cfg(test)]
+pub(crate) use commands::MAX_PREVIEW_BYTES;
 pub use commands::{APPLY_UPDATE, BoardUpdatePreview, CANCEL_UPDATE, PREVIEW_UPDATE};
 
 /// Persisted accepted-input vocabulary; future shapes require an explicit migration.
@@ -286,6 +288,26 @@ fn origin_record<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Ne
 /// An omitted name preserves legacy input; an explicit null is never a presentation record.
 fn display_name_record<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
+}
+
+/// The accepted net of every terminal of one baseline, with owned keys so a job that projects
+/// footprints in batches can build it once and keep it between steps.
+#[derive(Debug)]
+pub(crate) struct TerminalNets {
+    baseline: Arc<Baseline>,
+    nets: BTreeMap<u64, BTreeMap<String, usize>>,
+}
+
+impl TerminalNets {
+    /// Whether this lookup was built from exactly `baseline`, not an equal-looking copy.
+    pub(crate) fn is_for(&self, baseline: &Arc<Baseline>) -> bool {
+        Arc::ptr_eq(&self.baseline, baseline)
+    }
+
+    /// The accepted net index of one component terminal.
+    pub(crate) fn get(&self, component: u64, terminal: &str) -> Option<usize> {
+        self.nets.get(&component)?.get(terminal).copied()
+    }
 }
 
 /// A proposed or accepted immutable logical input for one addressed physical board.
@@ -578,6 +600,27 @@ impl Baseline {
             .collect()
     }
 
+    /// Build the same terminal lookup as [`Self::terminal_net_index`] with owned keys, bound to
+    /// this baseline, so a resumable job can keep it across bounded steps instead of
+    /// rebuilding it for every batch.
+    pub(crate) fn terminal_nets(self: &Arc<Self>) -> TerminalNets {
+        let mut nets: BTreeMap<u64, BTreeMap<String, usize>> = BTreeMap::new();
+        for ((component, terminal), index) in self.terminal_net_index() {
+            nets.entry(component).or_default().insert(terminal.to_owned(), index);
+        }
+        TerminalNets { baseline: Arc::clone(self), nets }
+    }
+
+    /// Resolve frozen selector name by accepted-net index without synthetic fallback text.
+    /// Unnamed pad-only, legacy or fallback nets have no selector name.
+    pub(crate) fn resolved_net_name(&self, index: usize) -> Option<String> {
+        let net = self.nets.get(index)?;
+        if let Some(display) = &net.display_name {
+            return (!matches!(display.as_str(), "Unconnected" | "Unresolved net") || !net.names.is_empty()).then(|| display.clone());
+        }
+        net.names.iter().min().cloned()
+    }
+
     /// Resolve frozen presentation by accepted-net index. Older baselines use their smallest
     /// authored name or historical reference/designator, without consulting pending schematic data.
     pub(crate) fn net_name(&self, index: usize) -> Option<String> {
@@ -633,7 +676,11 @@ impl crate::Session {
 /// of equal input have equal digests without recursively including their new ID.
 pub(crate) fn capture_source(project: &Project) -> Result<SourceCapture, crate::CommandError> {
     use sha2::{Digest, Sha256};
+    #[cfg(test)]
+    super::relations::probes::hit(super::relations::probes::Op::SourceEncode);
     let documents = crate::persistence::encode_documents(Arc::new(project.clone())).map_err(crate::CommandError::InvalidParams)?;
+    #[cfg(test)]
+    super::relations::probes::hit(super::relations::probes::Op::SourceDigest);
     let mut digest = Sha256::new();
     digest.update(b"pcbcraft-board-source-bundle/1\0");
     for (path, bytes) in &documents {
@@ -772,6 +819,8 @@ fn shown_nets(baseline: &Baseline) -> Vec<ShownNet<'_>> {
 /// placements are refused without a partial candidate. A compatible revision
 /// keeps its board-local pad overrides, and an incompatible one is refused.
 pub fn apply_candidate(project: &Project, accepted: &Baseline, proposed: &Baseline) -> Result<(Project, Baseline), String> {
+    #[cfg(test)]
+    super::relations::probes::hit(super::relations::probes::Op::BuildEco);
     let target = project.boards().next().map(|board| board.target).ok_or("no physical board is available")?;
     if target.project != proposed.project || target.board != proposed.board {
         return Err("board update target is not the current board".into());

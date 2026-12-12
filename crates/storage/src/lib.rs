@@ -11,13 +11,17 @@ use std::{
 };
 
 mod bound;
+pub use bound::{ExternalOutput, PreviewFolder, output_filename};
 pub mod conversion;
 mod folder;
+pub mod in_place;
 pub mod kicad;
 pub mod layout;
 pub mod library;
 pub mod recovery;
 pub use folder::{load, load_with_upgrade, save, trash_archived_folder};
+#[cfg(test)]
+mod model_format_tests;
 mod trash;
 
 /// Return the plain `C:\…` spelling of a Windows `\\?\C:\…` path when Windows reads that spelling
@@ -134,22 +138,29 @@ pub fn open_archive_save_lock(path: &Path) -> std::io::Result<File> {
 /// Open a folder, its project.json entry point, or a packed archive.
 /// Interrupted folder saves recover under the writer lock before any documents are adopted.
 pub fn open(path: &Path) -> Result<Arc<Project>, String> {
-    open_with(path, load)
+    let (project, _) = read_project_with(path, |root| Ok((load(root)?, ())))?;
+    pcbcraft_engine::persistence::prepare_opened(project)
 }
 
 /// Read a disposable preview without creating locks, recovering interrupted saves, or writing
 /// project data. Busy, invalid or recovery-pending projects return an error for a placeholder.
 pub fn preview(path: &Path) -> Result<Arc<Project>, String> {
-    open_with(path, folder::preview)
+    let (project, _) = read_project_with(path, |root| Ok((folder::preview(root)?, ())))?;
+    pcbcraft_engine::persistence::prepare_opened(project)
 }
 
-/// Share bounded format detection and decoding while the caller selects recovery or read-only I/O.
-fn open_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>) -> Result<Arc<Project>, String> {
-    pcbcraft_engine::persistence::prepare_opened(read_project_with(path, folder)?)
+/// Preview a project and return the folder the storage reader used, if it was a split project.
+/// Packed archives do not have a folder root, even if the archive is named `project.pc`.
+pub fn preview_with_folder_root(path: &Path) -> Result<(Arc<Project>, Option<PreviewFolder>), String> {
+    let (project, folder_root) = read_project_with(path, folder::bound_preview)?;
+    Ok((pcbcraft_engine::persistence::prepare_opened(project)?, folder_root))
 }
 
-/// Keep raw document validation separate from opening upgrades and disk publication.
-fn read_project_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>) -> Result<Arc<Project>, String> {
+/// Detect the native layout and decode its bounded documents, using the caller's folder I/O policy.
+fn read_project_with<T>(
+    path: &Path,
+    folder: impl Fn(&Path) -> Result<(pcbcraft_engine::persistence::Documents, T), String>,
+) -> Result<(Arc<Project>, Option<T>), String> {
     let name = path.file_name().ok_or("Project path has no filename")?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     // Canonical so the desktop and CLI agree on one path. Errors name the spelling people chose
@@ -159,25 +170,29 @@ fn read_project_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::p
 }
 
 /// Read the project at the canonical `path` that [`read_project_with`] resolved for `name`.
-fn read_resolved(
+fn read_resolved<T>(
     path: &Path,
     name: &std::ffi::OsStr,
-    folder: fn(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>,
-) -> Result<Arc<Project>, String> {
+    folder: impl Fn(&Path) -> Result<(pcbcraft_engine::persistence::Documents, T), String>,
+) -> Result<(Arc<Project>, Option<T>), String> {
+    let split = |root: PathBuf| {
+        let (documents, binding) = folder(&root)?;
+        decode_documents(&documents).map(|project| (project, Some(binding)))
+    };
     let parent = path.parent().ok_or("Project path has no parent folder")?.to_path_buf();
     // Recent history may still point at the entry removed by a completed migration.
     if name == "project.pc"
         && matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
         && parent.join(ENTRY_POINT).try_exists().map_err(|e| e.to_string())?
     {
-        return decode_documents(&folder(&parent)?);
+        return split(parent);
     }
     if (name == ENTRY_POINT || name == "project.pc") && parent.join(".pcbcraft-save").try_exists().map_err(|e| e.to_string())? {
-        return decode_documents(&folder(&parent)?);
+        return split(parent);
     }
     let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if metadata.is_dir() {
-        return decode_documents(&folder(path)?);
+        return split(path.to_path_buf());
     }
     if !metadata.is_file() {
         return Err("Project path is not a regular file or directory.".to_owned());
@@ -185,11 +200,11 @@ fn read_resolved(
     let bytes = read_bytes(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     if Encoding::detect(&bytes) == Encoding::Json {
         if name == ENTRY_POINT || name == "project.pc" {
-            return decode_documents(&folder(&parent)?);
+            return split(parent);
         }
         return Err(pcbcraft_engine::persistence::UNSUPPORTED_PROJECT_LAYOUT.to_owned());
     }
-    decode_packed(&bytes).map(|packed| packed.project)
+    decode_packed(&bytes).map(|packed| (packed.project, None))
 }
 
 #[cfg(test)]
@@ -285,6 +300,113 @@ mod tests {
         let redone = encode_documents(session.snapshot().unwrap()).unwrap();
         save(&root, Some(&undone), &redone, &mut |_| Ok(())).unwrap();
         assert_eq!(load(&root).unwrap(), authored);
+    }
+
+    /// Native folder Save/Open of a project with no board reads its registered variant
+    /// documents from `variants/`, and deleting the last variant removes the file and folder.
+    #[test]
+    fn assembly_variant_folder_save_reopen_and_delete() {
+        use pcbcraft_engine::{CREATE_VARIANT, DELETE_VARIANT};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("variant-board");
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Variant board"})).unwrap();
+        let empty = encode_documents(session.snapshot().unwrap()).unwrap();
+        save(&root, None, &empty, &mut |_| Ok(())).unwrap();
+        let id = "00000000-0000-0000-0000-000000000084";
+        session.apply(CREATE_VARIANT, &json!({"variant":id,"name":"Lite","expected_revision":session.revision()})).unwrap();
+        let authored = encode_documents(session.snapshot().unwrap()).unwrap();
+        let error = save(&root, Some(&empty), &authored, &mut |stage| {
+            if stage == "journal" { Err("interrupted first variant save".into()) } else { Ok(()) }
+        })
+        .unwrap_err();
+        assert_eq!(error, "interrupted first variant save");
+        let reopened = open(&root.join(ENTRY_POINT)).unwrap();
+        assert_eq!(reopened.assembly_variants(), session.project().unwrap().assembly_variants());
+        assert_eq!(encode_documents(reopened).unwrap(), authored);
+
+        // A variant document the registry does not list is refused by name, on open and preview.
+        let listed = authored.keys().find(|path| path.starts_with("variants/")).unwrap();
+        let stray = listed.replace(id, "00000000-0000-0000-0000-000000000085");
+        fs::write(root.join(&stray), &authored[listed]).unwrap();
+        for error in [open(&root).unwrap_err(), preview(&root).unwrap_err()] {
+            assert!(error.contains(&stray), "{error}");
+        }
+        fs::remove_file(root.join(&stray)).unwrap();
+
+        session.apply(DELETE_VARIANT, &json!({"variant":id,"expected_revision":session.revision()})).unwrap();
+        let deleted = encode_documents(session.snapshot().unwrap()).unwrap();
+        let error = save(&root, Some(&authored), &deleted, &mut |stage| {
+            if stage == "published:project.json" { Err("interrupted last variant deletion".into()) } else { Ok(()) }
+        })
+        .unwrap_err();
+        assert_eq!(error, "interrupted last variant deletion");
+        assert!(open(&root).unwrap().assembly_variants().is_empty());
+        let variant_files: Vec<_> = authored.keys().filter(|path| path.starts_with("variants/")).collect();
+        assert_eq!(variant_files.len(), 1);
+        assert!(!root.join(variant_files[0]).exists());
+        assert!(!root.join(variant_files[0]).parent().unwrap().exists());
+    }
+
+    /// Older entry points keep the variants namespace unowned. A first variant save may
+    /// claim it only if the folder and its document paths are available.
+    #[test]
+    fn first_variant_save_preserves_unmanaged_paths() {
+        use pcbcraft_engine::CREATE_VARIANT;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("legacy-project");
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Legacy project"})).unwrap();
+        let empty = encode_documents(session.snapshot().unwrap()).unwrap();
+        save(&root, None, &empty, &mut |_| Ok(())).unwrap();
+        let id = "00000000-0000-0000-0000-000000000084";
+        session.apply(CREATE_VARIANT, &json!({"variant":id,"name":"Lite","expected_revision":session.revision()})).unwrap();
+        let authored = encode_documents(session.snapshot().unwrap()).unwrap();
+
+        let variants = root.join("variants");
+        let notes = b"Unmanaged variant notes";
+        let check_collision = |unmanaged: &Path| {
+            fs::write(unmanaged, notes).unwrap();
+            assert!(open(&root).unwrap().assembly_variants().is_empty());
+            assert!(preview(&root).is_ok());
+            let before = tree(&root);
+            let error = save(&root, Some(&empty), &authored, &mut |_| Ok(())).unwrap_err();
+            assert!(error.contains("variants"), "{error}");
+            assert_eq!(tree(&root), before);
+            assert_eq!(fs::read(unmanaged).unwrap(), notes);
+        };
+        check_collision(&variants);
+        fs::remove_file(&variants).unwrap();
+        fs::create_dir(&variants).unwrap();
+        let unregistered = variants.join(format!("{id}.json"));
+        check_collision(&unregistered);
+
+        fs::rename(unregistered, variants.join("README.md")).unwrap();
+        save(&root, Some(&empty), &authored, &mut |_| Ok(())).unwrap();
+        assert_eq!(load(&root).unwrap(), authored);
+        assert_eq!(fs::read(variants.join("README.md")).unwrap(), notes);
+    }
+
+    /// An older project whose layout root is named `variants` keeps unrelated files in it and
+    /// beside its board: only the variant documents directly in `variants/` are read.
+    #[test]
+    fn a_variants_layout_root_keeps_registry_only_reads() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("rooted");
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Rooted","create_board":true})).unwrap();
+        let project = std::sync::Arc::new(session.snapshot().unwrap().with_board_folders("variants").unwrap());
+        let documents = encode_documents(project).unwrap();
+        let board = documents.keys().find(|path| path.ends_with("board.json")).unwrap().clone();
+        assert!(board.starts_with("variants/boards/"), "{board}");
+        save(&root, None, &documents, &mut |_| Ok(())).unwrap();
+        fs::write(root.join(&board).with_file_name("README.md"), "notes").unwrap();
+        fs::write(root.join("variants/README.md"), "notes").unwrap();
+        open(&root).unwrap();
+        preview(&root).unwrap();
     }
 
     /// Capture every name and file byte so previews cannot silently create locks or recover data.

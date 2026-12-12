@@ -1,5 +1,183 @@
 use super::*;
 
+/// The reader's refusal of `text`: its error, or else each record it refused, one per line.
+fn refusal(text: &str) -> String {
+    match read_board(text) {
+        Err(error) => error.to_string(),
+        Ok(board) => board.refused.join("\n"),
+    }
+}
+
+/// Records the reader refuses don't stop it: every one is named, each by its own record, and
+/// the records after them are still read (#1029).
+#[test]
+fn refused_records_are_all_named_and_reading_goes_on() {
+    let board = read_board(
+        r#"(kicad_pcb (version 20260206)
+        (footprint "Own:Pin" (property "Reference" "J1") (layer "F.Cu") (at 0 0)
+          (pad "1" thru_hole circle (at 0 0) (size 1 1) (layers "*.Cu")))
+        (footprint "Own:Pin" (property "Reference" "J2") (layer "F.Cu") (at 5 0)
+          (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu")))
+        (via blind (at 3 4) (layers "F.Cu" "In1.Cu") (size 0.6) (drill 0.3))
+        (segment (start 1 2) (end 3 4) (width 0.2) (layer "F.Cu"))
+        (gr_text "Legend" (at 3 4) (layer "Edge.Cuts"))
+        (gr_line (start 0 0) (end 10 0) (layer "Edge.Cuts")))"#,
+    )
+    .unwrap();
+    assert_eq!(board.refused.len(), 3, "{:?}", board.refused);
+    assert!(board.refused[0].contains("footprint J1, pad \"1\"") && board.refused[0].contains("drill"), "{:?}", board.refused);
+    assert!(board.refused[1].contains("routing record 1") && board.refused[1].contains("blind"), "{:?}", board.refused);
+    assert!(board.refused[2].contains("Edge.Cuts record 1") && board.refused[2].contains("unsupported outline geometry"), "{:?}", board.refused);
+    assert_eq!(board.footprints.iter().map(|footprint| footprint.reference.as_str()).collect::<Vec<_>>(), ["J2"]);
+    assert!(matches!(board.routes[..], [Route { index: 2, .. }]), "{:?}", board.routes);
+    assert_eq!(board.edges.len(), 1);
+}
+
+/// A footprint record holding only drawings and text that can't be read is passed on as left
+/// out, with its reference when it has one, for the importer to decide; one with copper is
+/// refused (#1029).
+#[test]
+fn an_unreadable_drawings_only_footprint_is_left_out_for_the_importer() {
+    let logo = r#"(footprint "Own:Logo" (layer "F.Cu") (at 1 2) (property "Reference" "")
+          (fp_poly (pts (xy 0 0) (xy 1 0) (xy 0 1)) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS")))"#;
+    let board = read_board(&format!("(kicad_pcb (version 20260206) {logo})")).unwrap();
+    assert!(board.refused.is_empty() && board.footprints.is_empty(), "{:?}", board.refused);
+    assert_eq!(
+        board.left_out_footprints,
+        [LeftOutFootprint { record: 1, reference: None, board_only: false, reason: "footprint 1 has a missing or invalid reference".into() }]
+    );
+    // Without a position, a named one keeps its reference so the importer can find its owner.
+    let named = logo.replace("(at 1 2) (property \"Reference\" \"\")", "(property \"Reference\" \"U1\")");
+    let board = read_board(&format!("(kicad_pcb (version 20260206) {named})")).unwrap();
+    assert_eq!(board.left_out_footprints.len(), 1, "{:?}", board.refused);
+    assert_eq!(board.left_out_footprints[0].reference.as_deref(), Some("U1"));
+    let copper = logo.replace("F.SilkS", "F.Cu");
+    assert!(refusal(&format!("(kicad_pcb (version 20260206) {copper})")).contains("footprint 1 has a missing or invalid reference"));
+}
+
+/// Every bad pad of one footprint is named, not only the first, and the footprint stays out
+/// (#1029).
+#[test]
+fn every_bad_pad_of_a_footprint_is_named() {
+    let board = read_board(
+        r#"(kicad_pcb (version 20260206)
+        (footprint "Own:Pins" (property "Reference" "J1") (layer "F.Cu") (at 0 0)
+          (pad "1" thru_hole circle (at 0 0) (size 1 1) (layers "*.Cu"))
+          (pad "2" smd circle (at 2 0) (size 1 1) (layers "F.Cu"))
+          (pad "3" thru_hole circle (at 4 0) (size 1 1) (layers "*.Cu"))))"#,
+    )
+    .unwrap();
+    assert!(board.footprints.is_empty());
+    assert_eq!(board.refused.len(), 2, "{:?}", board.refused);
+    assert!(board.refused[0].contains("footprint J1, pad \"1\"") && board.refused[0].contains("drill"), "{:?}", board.refused);
+    assert!(board.refused[1].contains("footprint J1, pad \"3\"") && board.refused[1].contains("drill"), "{:?}", board.refused);
+}
+
+/// Two bad pads with the same number are named apart, each by its record (#1029).
+#[test]
+fn bad_pads_with_the_same_number_are_named_apart() {
+    let refused = refusal(
+        r#"(kicad_pcb (version 20260206)
+        (footprint "Own:Pins" (property "Reference" "J1") (layer "F.Cu") (at 0 0)
+          (pad "1" thru_hole circle (at 0 0) (size 1 1) (layers "*.Cu"))
+          (pad "1" thru_hole circle (at 2 0) (size 1 1) (layers "*.Cu"))))"#,
+    );
+    let lines: Vec<&str> = refused.lines().collect();
+    assert_eq!(lines.len(), 2, "{refused}");
+    assert!(lines[0].starts_with("footprint J1, pad \"1\" (record 1) has"), "{refused}");
+    assert!(lines[1].starts_with("footprint J1, pad \"1\" (record 2) has"), "{refused}");
+}
+
+/// Pad refusals name a long footprint reference and pad number by their first 64 characters,
+/// so many bad pads under a huge reference can't multiply it in memory (#1029).
+#[test]
+fn pad_refusals_cap_long_references_and_numbers() {
+    let (reference, number) = ("R".repeat(100_000), "9".repeat(1_000));
+    let pad = format!(r#"(pad "{number}" thru_hole circle (at 0 0) (size 1 1) (layers "*.Cu"))"#);
+    let refused = refusal(&format!(
+        r#"(kicad_pcb (version 20260206) (footprint "Own:Pins" (property "Reference" "{reference}") (layer "F.Cu") (at 0 0) {}))"#,
+        pad.repeat(200)
+    ));
+    let lines: Vec<&str> = refused.lines().collect();
+    assert_eq!(lines.len(), 200);
+    let (short_reference, short_number) = ("R".repeat(64), "9".repeat(64));
+    for line in lines {
+        assert!(line.starts_with(&format!("footprint {short_reference}, pad \"{short_number}\" (record ")), "{line}");
+        assert!(line.len() < 256, "{} bytes", line.len());
+    }
+}
+
+/// Two footprints whose references share their first 64 characters keep separate pad
+/// refusals, told apart by their footprint record (#1029).
+#[test]
+fn pad_refusals_of_footprints_with_one_long_prefix_stay_apart() {
+    let prefix = "U".repeat(64);
+    let footprint = |suffix: &str| {
+        format!(
+            r#"(footprint "Own:Pin" (property "Reference" "{prefix}{suffix}") (layer "F.Cu") (at 0 0) (pad "1" thru_hole circle (at 0 0) (size 1 1) (layers "*.Cu")))"#
+        )
+    };
+    let refused = refusal(&format!("(kicad_pcb (version 20260206) {} {})", footprint("A"), footprint("B")));
+    let lines: Vec<&str> = refused.lines().collect();
+    assert_eq!(lines.len(), 2, "{refused}");
+    assert!(lines[0].ends_with("(footprint record 1)") && lines[1].ends_with("(footprint record 2)"), "{refused}");
+}
+
+/// The footprint, pad and Edge.Cuts limits count refused records too, so a file of refused
+/// records still stops at them (#1029).
+#[test]
+fn refused_records_count_against_the_size_limits() {
+    let too_large = |records: String| matches!(read_board(&format!("(kicad_pcb (version 20260206) {records})")), Err(Error::TooLarge(_)));
+    let bad =
+        r#"(footprint "Own:Pin" (property "Reference" "J1") (layer "F.Cu") (at 0 0) (pad "1" thru_hole circle (at 0 0) (size 1 1) (layers "*.Cu")))"#;
+    assert!(!too_large(bad.repeat(MAX_FOOTPRINTS)));
+    assert!(too_large(bad.repeat(MAX_FOOTPRINTS + 1)));
+    let edge = r#"(gr_text "Legend" (at 3 4) (layer "Edge.Cuts"))"#;
+    assert!(!too_large(edge.repeat(512)));
+    assert!(too_large(edge.repeat(513)));
+    // Each footprint is blocked by its first pad; the pads read after it still count.
+    let good = r#"(pad "2" smd circle (at 0 0) (size 1 1) (layers "F.Cu"))"#;
+    let pads = MAX_PADS / 16;
+    let blocked = format!(
+        r#"(footprint "Own:Pins" (property "Reference" "J1") (layer "F.Cu") (at 0 0) (pad "1" thru_hole circle (at 0 0) (size 1 1) (layers "*.Cu")) {})"#,
+        good.repeat(pads - 1)
+    );
+    assert!(!too_large(blocked.repeat(16)));
+    assert!(too_large(blocked.repeat(17)));
+}
+
+/// A footprint keeps whether its source record held only drawings, judged before an
+/// unsupported drawing is left out: a dashed copper line still counts as copper (#1029).
+#[test]
+fn drawings_only_is_judged_from_the_source_record() {
+    let footprint = |layer: &str| {
+        let text = format!(
+            r#"(kicad_pcb (version 20260206) (footprint "Own:Logo" (property "Reference" "G1") (layer "F.Cu") (at 0 0)
+              (fp_line (start 0 0) (end 1 0) (stroke (width 0.1) (type dash)) (layer "{layer}"))))"#
+        );
+        let board = read_board(&text).unwrap();
+        assert!(board.footprints[0].artwork.is_empty(), "the dashed line is left out");
+        board.footprints[0].drawings_only
+    };
+    assert!(!footprint("F.Cu"));
+    assert!(!footprint("F.Mask"));
+    assert!(footprint("F.SilkS"));
+}
+
+/// A routing record the reader refuses is counted apart from the others, so the importer knows
+/// the board has routing even when none is left to convert (#1029).
+#[test]
+fn refused_routing_records_are_counted() {
+    let board = read_board(
+        r#"(kicad_pcb (version 20260206)
+        (segment (start 1 2) (end 3 4) (layer "F.Cu"))
+        (gr_line (start 0 0) (end 10 0) (layer "Edge.Cuts")))"#,
+    )
+    .unwrap();
+    assert!(board.routes.is_empty());
+    assert_eq!((board.refused.len(), board.refused_routes), (1, 1), "{:?}", board.refused);
+}
+
 #[test]
 fn retains_rotated_back_placement_distinct_shield_slots_and_unnumbered_lands() {
     let text = r#"(kicad_pcb (version 20260206)
@@ -93,7 +271,7 @@ fn refuses_missing_malformed_or_repeated_geometry_with_source_address() {
         ("(pad \"1\" smd circle (at 0 0) (size 1 1) (layers (unknown)))", "layers"),
     ] {
         let text = format!(r#"(kicad_pcb (version 1) (footprint "Own:Pin" (property "Reference" "J1") (layer "F.Cu") (at 0 0) {pad}))"#);
-        let error = read_board(&text).unwrap_err().to_string();
+        let error = refusal(&text);
         assert!(error.contains("footprint J1, pad \"1\"") && error.contains(expected), "{error}");
     }
     assert_eq!(read_board("(kicad_sch (version 1))"), Err(Error::WrongFormat("a KiCad board")));
@@ -158,6 +336,25 @@ fn reads_post_machining_and_reports_unrepresentable_artwork_independently() {
     }
 }
 
+/// Empty properties, as KiCad writes for an unset datasheet or description, print nothing and
+/// aren't reported as left-out artwork; a visible non-reference value on silkscreen still is.
+#[test]
+fn empty_footprint_properties_are_not_reported_as_left_out_artwork() {
+    let source = r#"(kicad_pcb (version 20260206)
+        (footprint "Own:Resistor" (layer "F.Cu") (at 1 2)
+          (property "Reference" "R1" (at 0 -1 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+          (property "Datasheet" "" (at 0 0 90) (layer "F.Fab") (hide yes) (effects (font (size 1.27 1.27) (thickness 0.15))))
+          (property "Description" " " (at 0 0 90) (layer "F.SilkS") (hide yes) (effects (font (size 1.27 1.27) (thickness 0.15))))
+          (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask")))
+        (footprint "Own:Resistor" (layer "F.Cu") (at 5 2)
+          (property "Reference" "R2" (at 0 -1 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+          (property "Value" "10k" (at 0 1 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+          (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask"))))"#;
+    let board = read_board(source).unwrap();
+    assert!(board.footprints[0].artwork.is_empty());
+    assert_eq!(board.notes.iter().collect::<Vec<_>>(), [("footprint \"R2\": artwork left out", 1)]);
+}
+
 /// Original two-layer example with a distinct back land, checked under KiCad's board upgrade.
 #[test]
 fn retains_opposite_face_padstack_and_rejects_an_unknown_override() {
@@ -178,7 +375,7 @@ fn retains_opposite_face_padstack_and_rejects_an_unknown_override() {
         })
     );
     let unknown = source.replace("(shape rect)", "(shape rect) (offset 0.1 0)");
-    assert!(read_board(&unknown).unwrap_err().to_string().contains("footprint J1, pad \"1\""));
+    assert!(refusal(&unknown).contains("footprint J1, pad \"1\""));
 }
 
 #[test]
@@ -219,7 +416,7 @@ fn refuses_invalid_routing_at_its_record() {
             r#"(kicad_pcb (version 20260206)
             (via (at 3 4) (layers "F.Cu" "B.Cu") (size 0.6) (drill 0.3) ({field})))"#
         );
-        let error = read_board(&board).unwrap_err().to_string();
+        let error = refusal(&board);
         assert!(error.contains("routing record 1") && error.contains("post-machining"), "{error}");
     }
     for (record, cause) in [
@@ -228,7 +425,7 @@ fn refuses_invalid_routing_at_its_record() {
         (r#"(via blind (at 3 4) (layers "F.Cu" "In1.Cu") (size 0.6) (drill 0.3))"#, "blind"),
         (r#"(via (at 3 4) (layers "F.Cu" "B.Cu") (size 0.6) (drill 0.3) (remove_unused_layers))"#, "per-layer"),
     ] {
-        let error = read_board(&format!("(kicad_pcb (version 20260206) {record})")).unwrap_err().to_string();
+        let error = refusal(&format!("(kicad_pcb (version 20260206) {record})"));
         assert!(error.contains("routing record 1") && error.contains(cause), "{error}");
     }
 }
@@ -258,7 +455,7 @@ fn parses_edge_cuts_by_layer() {
     let parsed = read_board(board).unwrap();
     assert!(matches!(parsed.edges[..], [Edge::Line(..), Edge::Arc(..), Edge::Polygon(..), Edge::Circle(..), Edge::Rectangle(..)]));
     let wrong_shape = board.replace("F.SilkS", "Edge.Cuts");
-    assert!(read_board(&wrong_shape).unwrap_err().to_string().contains("unsupported outline geometry"));
+    assert!(refusal(&wrong_shape).contains("unsupported outline geometry"));
     let footprint = r#"(kicad_pcb (version 20260206) (footprint "Original:Fixture"
       (layer "F.Cu") (at 2 2) (property "Reference" "J1")
       (fp_circle (center 0 0) (end 1 0) (layer "Edge.Cuts"))))"#;
@@ -303,4 +500,37 @@ fn reads_custom_pad_ring_line_and_arc_without_collapsing_them_to_points() {
     assert!(matches!(polygon, Primitive { shape: Shape::Polygon(_), stroke_nm: 0, filled: true }));
     assert!(custom.polygon_land().is_none());
     assert!(custom.circle_land().is_none());
+}
+
+/// Filled silkscreen polygons, as image-converter logos draw them, keep their fill and zero
+/// stroke and may exceed the 64-corner limit of other footprint polygons.
+#[test]
+fn reads_large_filled_footprint_silkscreen_polygons() {
+    let corners = |count: usize| (0..count).map(|i| format!("(xy {i} {})", i % 2)).collect::<Vec<_>>().join(" ");
+    let source = format!(
+        r#"(kicad_pcb (version 20260206)
+        (footprint "Logos:Logo" (layer "F.Cu") (at 1 2) (attr board_only) (property "Reference" "G1")
+          (fp_poly (pts {}) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))
+          (fp_poly (pts {}) (stroke (width 0) (type solid)) (fill solid) (layer "B.SilkS"))
+          (fp_poly (pts {}) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))
+          (fp_poly (pts {}) (stroke (width 0.1) (type solid)) (fill none) (layer "F.SilkS"))
+          (fp_poly (pts {} (xy 0 0)) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))))"#,
+        corners(911),
+        corners(2048),
+        corners(2049),
+        corners(65),
+        corners(2048)
+    );
+    let board = read_board(&source).unwrap();
+    let artwork = &board.footprints[0].artwork;
+    let sizes: Vec<_> = artwork
+        .iter()
+        .map(|item| match &item.shape {
+            ArtworkShape::Polygon(points) => (item.layer.as_str(), item.filled, item.stroke_nm, points.len()),
+            other => panic!("expected a polygon, got {other:?}"),
+        })
+        .collect();
+    // The last polygon repeats its first corner to close; only distinct corners count.
+    assert_eq!(sizes, [("F.SilkS", true, 0, 911), ("B.SilkS", true, 0, 2048), ("F.SilkS", true, 0, 2048)]);
+    assert_eq!(board.notes.iter().collect::<Vec<_>>(), [("footprint \"G1\": artwork left out", 2)]);
 }

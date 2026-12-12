@@ -88,3 +88,21 @@ fn socket_adapters_respect_expired_deadline() -> io::Result<()> {
     assert_eq!(SocketInput { socket, deadline }.read(&mut [0]).unwrap_err().kind(), io::ErrorKind::TimedOut);
     Ok(())
 }
+
+/// An oversized first request is refused before connecting, with its size and the limit in
+/// the error so a caller can split the work.
+#[test]
+fn oversized_first_request_names_its_size_and_the_limit() -> io::Result<()> {
+    let token = Token::generate()?;
+    let request = json!({"id": 1, "params": "x".repeat(AUTH_LIMIT)});
+    let size = serde_json::to_vec(&json!({"id": 1, "params": "x".repeat(AUTH_LIMIT), "token": token.secret()}))?.len();
+    let Err(error) = Connection::connect(0, &token, request, Duration::from_secs(2)) else {
+        panic!("an oversized first request must be refused");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        error.to_string(),
+        format!("first control request is {size} bytes, over the {AUTH_LIMIT}-byte limit; split the work into smaller requests")
+    );
+    Ok(())
+}

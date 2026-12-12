@@ -1,20 +1,53 @@
-//! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout.
+//! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout (including
+//! headless 3D board snapshots via `pcb.render_snapshot`); `pcbcraft-cli snapshot` writes a PNG
+//! of a named 3D view.
 
-use std::{ffi::OsString, path::Path, process::ExitCode};
-
-use pcbcraft_engine::{SessionScope, persistence::OLDEST_READABLE_PROJECT_FORMAT};
-use pcbcraft_mcp::{
-    Backend, Headless, Server,
-    live::{Remote, TOKEN_ENV},
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
 };
 
+use pcbcraft_app::board_snapshot::{
+    self, DEFAULT_SIZE as SNAPSHOT_SIZE, MAX_SIDE, Pours, StandardView, Thickness, check_size, parse_view, render_board, view_name,
+};
+use pcbcraft_engine::{
+    Project, SessionScope,
+    command_api::{self, COMMAND_API_VERSION},
+    error_codes::ErrorCode,
+    persistence::{ENTRY_POINT, Encoding, OLDEST_READABLE_PROJECT_FORMAT, prepare_opened},
+};
+use pcbcraft_mcp::{
+    Backend, Failure, Headless, Save, SaveAs, SavedProject, Server,
+    live::{Remote, TOKEN_ENV, check_reply_size},
+    timing::{TimingSink, format_summary, summarize_file},
+};
+use pcbcraft_storage::in_place::Baseline;
+use serde_json::{Value, json};
+
+const RENDER_SNAPSHOT_COMMAND: &str = "pcb.render_snapshot";
+
+mod recovery;
+
 const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FOLDER]
+       pcbcraft-cli mcp --recovery
        pcbcraft-cli mcp --connect PORT [--token-file FILE] [--wait SECONDS]
        pcbcraft-cli mcp --connection-file FILE [--wait SECONDS]
                         Serve MCP on stdin and stdout. --read-only applies only to headless sessions.
+                        An editable headless session can write a new project copy with file.save_as,
+                        and save back to its --project with file.save.
+                        --recovery enables local recovery commands in an empty session.
                         --connect reads the editor's credential from
                         --token-file, or else from PCBCRAFT_CONTROL_TOKEN.
                         --connection-file reads the port and credential from a desktop startup file.
+       pcbcraft-cli recovery list [PROJECT_UUID]
+       pcbcraft-cli recovery accept ENTRY_ID
+                        Open an unsaved recovery copy and serve MCP on stdin and stdout.
+       pcbcraft-cli recovery discard ENTRY_ID
+                        Permanently remove just the specified recovery entry.
        pcbcraft-cli convert SOURCE DESTINATION
                         Convert a previous split project to a new destination. A .pc destination
                         creates a ZIP package; other names create a new project folder.
@@ -23,6 +56,14 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         DESTINATION, a .pc package or a new folder, and list what was left out.
        pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION
                         Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.
+       pcbcraft-cli snapshot PROJECT VIEW OUTPUT.png [--size WIDTHxHEIGHT]
+                        Write a PNG of the board in a named 3D view: top, bottom, front, back,
+                        left, right, iso or isometric. The project is read without a lock and never changed.
+                        Copper pours are filled as in the 3D view; removed pours stay removed.
+                        Use a new output path outside the input project folder, if any.
+                        The default size is 800x600.
+       pcbcraft-cli timing-summary FILE
+                        Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
        pcbcraft-cli --help, -h
                         Print this usage information.
        pcbcraft-cli --version";
@@ -49,6 +90,19 @@ fn main() -> ExitCode {
         [command, flag, board, source, destination] if command == "import-kicad" && flag == "--board" => {
             import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
         }
+        [command, project, view, output, options @ ..] if command == "snapshot" => match snapshot_options(view, options) {
+            Some((view, size)) => write_snapshot(Path::new(project), view, size, Path::new(output)),
+            None => Err(format!("unrecognized snapshot view or options\n{}", usage())),
+        },
+        [command, file] if command == "timing-summary" => timing_summary(Path::new(file)),
+        [command, options @ ..] if command == "recovery" => {
+            let Some(action) = recovery_options(options) else {
+                eprintln!("{}", usage());
+                return ExitCode::from(2);
+            };
+            recovery_command(action)
+        }
+        [command, flag] if command == "mcp" && flag == "--recovery" => recovery::Workspace::new().and_then(|workspace| serve(Box::new(workspace))),
         [command, flag, target, options @ ..] if command == "mcp" && (flag == "--connect" || flag == "--connection-file") => {
             let explicit_port = flag == "--connect";
             match connect_options(options, explicit_port) {
@@ -65,7 +119,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             let project = path.map(|path| load_project(path, scope)).transpose();
-            project.and_then(|project| serve(Box::new(Headless::with_scope(scope, project))))
+            project.and_then(|project| serve(Box::new(CliHeadless::new(headless(scope, path, project)))))
         }
         [flag] if flag == "--help" || flag == "-h" => {
             println!("{}", usage());
@@ -89,6 +143,169 @@ fn main() -> ExitCode {
     }
 }
 
+/// Headless MCP backend that augments `Headless` with the read-only software 3D snapshot command
+/// (`pcb.render_snapshot`), keeping live `ui.screenshot` semantics untouched.
+struct CliHeadless {
+    inner: Headless,
+}
+
+impl CliHeadless {
+    fn new(inner: Headless) -> Self {
+        Self { inner }
+    }
+
+    fn render_snapshot_descriptor() -> Value {
+        json!({
+            "id": RENDER_SNAPSHOT_COMMAND,
+            "title": "Render 3D Board Snapshot",
+            "summary": "Render a deterministic headless 3D PNG snapshot of a board from a named view using the shared software rasterizer. Copper pours are filled as in the desktop 3D view (`copper_pours` in the result says whether they are filled, removed or unavailable). Read-only; never changes the project.",
+            "params": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["view"],
+                "properties": {
+                    "view": {
+                        "type": "string",
+                        "enum": ["top", "bottom", "front", "back", "left", "right", "iso", "isometric"],
+                        "description": "Named camera orientation matching StandardView"
+                    },
+                    "board": {
+                        "type": "string",
+                        "description": "Board UUID when the project has multiple boards; defaults to the sole board"
+                    },
+                    "width": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_SIDE,
+                        "default": SNAPSHOT_SIZE[0],
+                        "description": "Snapshot width in pixels"
+                    },
+                    "height": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_SIDE,
+                        "default": SNAPSHOT_SIZE[1],
+                        "description": "Snapshot height in pixels"
+                    }
+                }
+            }
+        })
+    }
+
+    fn execute_render_snapshot(&self, request: &Value) -> Result<Value, Failure> {
+        if let Some(version) = request.get("version").filter(|version| !version.is_null()) {
+            command_api::check_version(RENDER_SNAPSHOT_COMMAND, version, COMMAND_API_VERSION).map_err(Failure::from)?;
+        }
+        let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+        let params = match request.get("params") {
+            Some(Value::Object(map)) => map,
+            _ => return Err(invalid("`pcb.render_snapshot` requires a parameter object with `view`".into())),
+        };
+        for key in params.keys() {
+            if !matches!(key.as_str(), "view" | "board" | "width" | "height") {
+                return Err(invalid(format!("unknown parameter `{key}` for `{RENDER_SNAPSHOT_COMMAND}`")));
+            }
+        }
+        let view_str = params.get("view").and_then(Value::as_str).ok_or_else(|| invalid("missing or invalid `view`".into()))?;
+        let view = parse_view(view_str)
+            .ok_or_else(|| invalid(format!("unknown view `{view_str}`; expected top, bottom, front, back, left, right, iso or isometric")))?;
+        let parse_side = |key: &str, default: u32| -> Result<u32, Failure> {
+            match params.get(key) {
+                None | Some(Value::Null) => Ok(default),
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|side| u32::try_from(side).ok())
+                    .ok_or_else(|| invalid(format!("`{key}` must be an integer between 1 and {MAX_SIDE}"))),
+            }
+        };
+        let size = [parse_side("width", SNAPSHOT_SIZE[0])?, parse_side("height", SNAPSHOT_SIZE[1])?];
+        check_size(size).map_err(invalid)?;
+
+        let project = self.inner.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
+        let target = match params.get("board") {
+            None | Some(Value::Null) => project.resolve_board(None).map_err(Failure::from)?,
+            Some(value) => {
+                let id = value.as_str().ok_or_else(|| invalid("`board` must be a board UUID string".into()))?;
+                project.resolve_board(Some(id)).map_err(Failure::from)?
+            }
+        };
+        let board = project.board_view(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
+        let snapshot = render_board(board, view, size).map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
+        let png_base64 = snapshot.image.to_png_base64().map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
+        let mut reply = json!({
+            "view": view_name(view),
+            "board": target.board,
+            "width": snapshot.image.width(),
+            "height": snapshot.image.height(),
+            "thickness_nm": snapshot.thickness.nm(),
+            "nominal_thickness": snapshot.thickness == Thickness::NominalFallback,
+            "copper_pours": snapshot.pours.name(),
+            "mime_type": "image/png",
+            "png_base64": png_base64,
+        });
+        if let Pours::Unavailable(message) = &snapshot.pours {
+            reply["copper_pours_message"] = json!(message);
+        }
+        check_reply_size(&reply).map_err(|_| {
+            Failure::new(ErrorCode::CapExceeded, format!("The {}×{} snapshot exceeds the MCP reply limit; ask for a smaller size", size[0], size[1]))
+        })?;
+        Ok(reply)
+    }
+
+    fn append_descriptor(mut commands: Value) -> Value {
+        if let Some(list) = commands.as_array_mut() {
+            list.push(Self::render_snapshot_descriptor());
+        }
+        commands
+    }
+}
+
+impl Backend for CliHeadless {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        match method {
+            "engine.commands" => self.inner.call(method, params).map(Self::append_descriptor),
+            "engine.execute" if params["command"] == RENDER_SNAPSHOT_COMMAND => self.execute_render_snapshot(&params),
+            _ => self.inner.call(method, params),
+        }
+    }
+
+    fn has_live_editor(&self) -> bool {
+        self.inner.has_live_editor()
+    }
+
+    fn scope(&self) -> Option<SessionScope> {
+        self.inner.scope()
+    }
+
+    fn admits_command(&self, id: &str) -> bool {
+        id == RENDER_SNAPSHOT_COMMAND || self.inner.admits_command(id)
+    }
+
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+
+    fn command_catalog(&mut self) -> Result<(Value, Value), Failure> {
+        let (commands, metadata) = self.inner.command_catalog()?;
+        Ok((Self::append_descriptor(commands), metadata))
+    }
+
+    fn execute(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
+        if request["command"] == RENDER_SNAPSHOT_COMMAND {
+            return self.execute_render_snapshot(&request).map(|reply| (reply, Vec::new()));
+        }
+        self.inner.execute(request)
+    }
+
+    fn set_timing_enabled(&mut self, enabled: bool) {
+        self.inner.set_timing_enabled(enabled);
+    }
+
+    fn take_timing(&mut self) -> Option<pcbcraft_mcp::timing::PhaseDetails> {
+        self.inner.take_timing()
+    }
+}
+
 /// Import a KiCad schematic file through the shared engine command and write the result as a
 /// new project; what the import left out is printed. Nothing is written when the file is
 /// refused, too large or the destination is taken.
@@ -100,6 +317,44 @@ fn import_kicad(source: &Path, board: Option<&Path>, destination: &Path) -> Resu
         println!("  left out or changed: {note} ({count}×)");
     }
     Ok(())
+}
+
+enum RecoveryAction<'a> {
+    List(Option<&'a std::ffi::OsStr>),
+    Accept(&'a std::ffi::OsStr),
+    Discard(&'a std::ffi::OsStr),
+}
+
+/// Match recovery CLI options before opening the store so usage errors exit with code 2.
+fn recovery_options(options: &[OsString]) -> Option<RecoveryAction<'_>> {
+    match options {
+        [action] if action == "list" => Some(RecoveryAction::List(None)),
+        [action, project] if action == "list" => Some(RecoveryAction::List(Some(project))),
+        [action, id] if action == "accept" => Some(RecoveryAction::Accept(id)),
+        [action, id] if action == "discard" => Some(RecoveryAction::Discard(id)),
+        _ => None,
+    }
+}
+
+/// Use the same decisions as the desktop and opt-in MCP. Accept delegates subsequent
+/// inspection and editing to a new stdio session, with no automatic write or discard.
+fn recovery_command(action: RecoveryAction<'_>) -> Result<(), String> {
+    let mut workspace = recovery::Workspace::new()?;
+    match action {
+        RecoveryAction::List(None) => workspace.list(None).map(|entries| println!("{entries}")),
+        RecoveryAction::List(Some(project)) => {
+            workspace.list(Some(project.to_str().ok_or("Expected a project UUID.")?)).map(|entries| println!("{entries}"))
+        }
+        RecoveryAction::Accept(id) => {
+            let opened = workspace.accept(id.to_str().ok_or("Expected a recovery entry ID.")?)?;
+            if opened.partial {
+                eprintln!("Recovered the last readable state; some later changes could not be recovered.");
+            }
+            eprintln!("Recovery opened without saving; serving MCP on stdin and stdout.");
+            serve(Box::new(workspace))
+        }
+        RecoveryAction::Discard(id) => workspace.discard(id.to_str().ok_or("Expected a recovery entry ID.")?),
+    }
 }
 
 /// Read headless options in either order, refusing duplicates and all live-only options.
@@ -121,14 +376,219 @@ fn headless_options(mut options: &[OsString]) -> Option<(SessionScope, Option<&P
     Some((scope, path))
 }
 
+/// A project opened for a headless session: the snapshot it serves and, in edit scope, that
+/// same snapshot with the storage baseline that `file.save` writes back against.
+struct Opened {
+    project: Arc<Project>,
+    saved: Option<(Arc<Project>, Baseline)>,
+}
+
 /// Validate a bounded native project before serving it. Read-only startup must not recover an
 /// interrupted folder save or create a writer lock; ask the owner to open such a folder first.
-fn load_project(path: &Path, scope: SessionScope) -> Result<std::sync::Arc<pcbcraft_engine::Project>, String> {
-    let project = match scope {
-        SessionScope::ReadOnly => pcbcraft_storage::preview(path),
-        SessionScope::Edit => pcbcraft_storage::open(path),
+/// Edit scope opens through the desktop's reader and keeps the baseline for `file.save`. The
+/// writer lock is taken only while reading, and again only while a save checks the baseline
+/// and publishes; it is never held for the session, so the desktop can open and save the same
+/// project meanwhile, after which this session's `file.save` is refused.
+fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
+    let opened = match scope {
+        SessionScope::ReadOnly => pcbcraft_storage::preview(path).map(|project| Opened { project, saved: None }),
+        SessionScope::Edit => open_for_edit(path),
     };
-    project.map_err(|error| format!("could not open {}: {error}", path.display()))
+    opened.map_err(|error| format!("could not open {}: {error}", path.display()))
+}
+
+/// Open `path` (made absolute against the working folder) through the desktop's reader and
+/// serve the snapshot with the desktop's in-memory opening upgrades applied, such as paper for
+/// a sheet without any. The upgraded snapshot is what `file.save` compares against, so an
+/// upgrade alone writes nothing: a document keeps its bytes until the session edits it, and
+/// then it is written with the upgrade. The baseline's disk check still uses the bytes read.
+fn open_for_edit(path: &Path) -> Result<Opened, String> {
+    let path = std::path::absolute(path).map_err(|error| error.to_string())?;
+    let (read, baseline) = pcbcraft_storage::in_place::open(&path)?;
+    let project = prepare_opened(read)?;
+    Ok(Opened { project: Arc::clone(&project), saved: Some((project, baseline)) })
+}
+
+/// A headless session whose `file.save_as` writes new project copies through [`save_copy`] and
+/// whose `file.save` writes back to the opened project through [`save_in_place`]. Read-only
+/// sessions keep both writers only so that they refuse the commands as out of scope.
+fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) -> Headless {
+    let source_folder = source.and_then(project_folder);
+    let (project, mut saved) = match opened {
+        Some(Opened { project, saved }) => (Some(project), saved),
+        None => (None, None),
+    };
+    Headless::with_scope(scope, project).with_save(Save::new(move |project| save_in_place(&mut saved, project))).with_save_as(SaveAs::new(
+        move |project, destination, encoding| save_copy(project, &destination, encoding, source_folder.as_deref().map(Protected::SourceFolder)),
+    ))
+}
+
+/// A `file.save_as` writer for recovery edit sessions (`mcp --recovery` and `recovery accept`).
+/// Writes only a new copy outside the recovery store without altering or cleaning up any entry.
+pub(crate) fn recovery_save_as(recovery_dir: PathBuf) -> SaveAs {
+    SaveAs::new(move |project, destination, encoding| save_copy(project, &destination, encoding, Some(Protected::RecoveryFolder(&recovery_dir))))
+}
+
+/// A folder that `file.save_as` must not write into or collide with.
+enum Protected<'a> {
+    /// The canonical folder an ordinary `--project` session opened from (always exists).
+    SourceFolder(&'a Path),
+    /// The local recovery store folder, which may be relative or not exist yet.
+    RecoveryFolder(&'a Path),
+}
+
+/// Write a headless session's snapshot back to the project it opened, for `file.save`, through
+/// the desktop's in-place save in pcbcraft-storage: documents the session did not change keep
+/// their bytes, and an unchanged project writes nothing. `saved` holds the snapshot as last
+/// read or written with its baseline and advances only after a successful save, so the next
+/// save checks the disk against what this session wrote. A session without one (no
+/// `--project`) has no saved location. Every refusal is `unavailable` and leaves the files and
+/// `saved` as they were: a different project than the one opened (after `project.new`, say), a
+/// project changed on disk since it was opened or last saved, a writer lock held by another
+/// saver (not waited for), or an I/O failure. The exception is a folder save that fails after
+/// publishing its recovery journal: `saved` then keeps its snapshot with the storage retry
+/// baseline, so the next `file.save` accepts this session's own recovered write (#1046).
+fn save_in_place(saved: &mut Option<(Arc<Project>, Baseline)>, project: Arc<Project>) -> Result<SavedProject, Failure> {
+    let Some((previous, baseline)) = saved.as_mut() else {
+        return Err(Failure::new(ErrorCode::Unavailable, "This session has no saved location; use file.save_as to write a new project."));
+    };
+    if !previous.same_document(&project) {
+        return Err(Failure::new(
+            ErrorCode::Unavailable,
+            "The open project is not the one this session opened; use file.save_as to write it as a new project.",
+        ));
+    }
+    let (written, next) = match baseline.save(project, Some(&*previous), &mut |_| Ok(())) {
+        Ok(written) => written,
+        Err(error) => {
+            let path = baseline.path().display().to_string();
+            let (message, retry) = error.into_parts();
+            if let Some(retry) = retry {
+                *baseline = retry;
+            }
+            return Err(Failure::new(ErrorCode::Unavailable, format!("could not save {path}: {message}")));
+        }
+    };
+    let result = SavedProject { snapshot: Arc::clone(&written), path: next.path().to_owned(), encoding: next.encoding() };
+    *saved = Some((written, next));
+    Ok(result)
+}
+
+/// The canonical folder an opened native project lives in: the folder itself, or the parent of
+/// its entry point (`project.json`, or a legacy JSON `project.pc`). A `.pc` archive, even one
+/// named `project.pc`, or a source that cannot be resolved, has none.
+fn project_folder(source: &Path) -> Option<PathBuf> {
+    let folder = if source.is_dir() {
+        source
+    } else if source.file_name().is_some_and(|name| name == OsStr::new(ENTRY_POINT) || (name == OsStr::new("project.pc") && !is_archive(source))) {
+        source.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
+    } else {
+        return None;
+    };
+    std::fs::canonicalize(folder).ok()
+}
+
+/// Whether `path` starts with a ZIP signature, as storage judges a `.pc` container. A missing,
+/// unreadable or shorter file is not an archive, so a legacy folder entry keeps its folder.
+fn is_archive(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0; 4];
+    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut head)).is_ok() && Encoding::detect(&head) == Encoding::Zip
+}
+
+/// The closest ancestor of `path` that exists, resolved through symlinks, so a destination under
+/// folders that don't exist yet is judged by where it would be created. `None` when no ancestor
+/// exists or can be resolved.
+fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    path.ancestors().skip(1).find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok()).and_then(|ancestor| std::fs::canonicalize(ancestor).ok())
+}
+
+/// Resolve `path` by canonicalizing its closest existing prefix (itself or an ancestor) and
+/// appending any remaining normal components. A `..` after a component that does not exist (or
+/// cannot be canonicalized, such as a broken symlink or unreadable parent) returns `None`
+/// instead of folding lexically across unverified filesystem links.
+fn resolve_path(path: &Path) -> Option<PathBuf> {
+    // Windows can collapse parent components before the filesystem checks the directory.
+    // Verify each parent traversal against the caller's path before any normalization.
+    for ancestor in path.ancestors() {
+        if ancestor.components().next_back() == Some(std::path::Component::ParentDir) {
+            let parent = ancestor.parent()?;
+            let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+            if !std::fs::canonicalize(parent).ok()?.is_dir() {
+                return None;
+            }
+        }
+    }
+    let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().ok()?.join(path) };
+    let (existing, mut resolved) =
+        absolute.ancestors().find_map(|ancestor| std::fs::canonicalize(ancestor).ok().map(|canonical| (ancestor, canonical)))?;
+    let suffix = absolute.strip_prefix(existing).ok()?;
+    let mut verified_missing = false;
+    for component in suffix.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                resolved.push(part);
+                if !verified_missing {
+                    match std::fs::symlink_metadata(&resolved) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => verified_missing = true,
+                        _ => return None,
+                    }
+                }
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    Some(resolved)
+}
+
+/// Write a headless session's snapshot as a new project for `file.save_as`, through the storage
+/// creation path `import-kicad` uses. An existing destination, one inside the opened project
+/// folder (even under folders that don't exist yet), or one that overlaps a recovery session's
+/// store folder is refused with `invalid_params` and nothing is written. Resolution failure for
+/// a recovery folder or destination also refuses before writing. Any other failure, such as a
+/// missing parent folder or a destination created meanwhile, is `unavailable`; storage never
+/// replaces an existing file or folder.
+fn save_copy(project: Arc<Project>, destination: &Path, encoding: Encoding, protected: Option<Protected<'_>>) -> Result<(), Failure> {
+    let shown = destination.display();
+    let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+    match std::fs::symlink_metadata(destination) {
+        Ok(_) => {
+            return Err(invalid(format!("{shown} already exists; existing files and folders are never replaced. Choose an unused destination.")));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(Failure::new(ErrorCode::Unavailable, format!("could not check {shown}: {error}"))),
+    }
+    match protected {
+        Some(Protected::SourceFolder(folder)) => {
+            if nearest_existing_ancestor(destination).is_some_and(|ancestor| ancestor.starts_with(folder)) {
+                return Err(invalid(format!("{shown} is inside the opened project folder; choose a destination outside it.")));
+            }
+        }
+        Some(Protected::RecoveryFolder(recovery_dir)) => {
+            let Some(dir) = resolve_path(recovery_dir) else {
+                return Err(Failure::new(
+                    ErrorCode::Unavailable,
+                    format!("could not resolve the recovery folder to check {shown}; choose a valid recovery folder."),
+                ));
+            };
+            let Some(dest) = resolve_path(destination) else {
+                return Err(invalid(format!("{shown} could not be resolved against the recovery folder; choose a valid destination outside it.")));
+            };
+            if dest == dir {
+                return Err(invalid(format!("{shown} is the recovery folder; choose a destination outside it.")));
+            }
+            if dest.starts_with(&dir) {
+                return Err(invalid(format!("{shown} is inside the recovery folder; choose a destination outside it.")));
+            }
+            if dir.starts_with(&dest) {
+                return Err(invalid(format!("{shown} contains the recovery folder; choose a destination outside it.")));
+            }
+        }
+        None => {}
+    }
+    pcbcraft_storage::conversion::create(project, destination, encoding)
+        .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("could not save {shown}: {error}")))
 }
 
 /// Both live modes accept a reply timeout. Only the explicit port mode takes a
@@ -158,9 +618,73 @@ fn connect_editor(port: &std::ffi::OsStr, token_file: Option<&Path>) -> Result<R
     }
 }
 
-/// Serve the selected backend on stdio.
+/// The named view and an optional `--size WIDTHxHEIGHT`; `None` for anything else.
+fn snapshot_options(view: &std::ffi::OsStr, options: &[OsString]) -> Option<(StandardView, [u32; 2])> {
+    let view = parse_view(view.to_str()?)?;
+    match options {
+        [] => Some((view, SNAPSHOT_SIZE)),
+        [flag, size] if flag == "--size" => {
+            let (width, height) = size.to_str()?.split_once('x')?;
+            Some((view, [width.parse().ok()?, height.parse().ok()?]))
+        }
+        _ => None,
+    }
+}
+
+/// Render the project's board from a no-lock preview and create a new output file outside the
+/// input's split project folder (see [`pcbcraft_storage::ExternalOutput::write_new`] for the
+/// platform concurrency contract on Windows vs Unix).
+fn write_snapshot(project: &Path, view: StandardView, size: [u32; 2], output: &Path) -> Result<(), String> {
+    check_size(size)?;
+    if pcbcraft_storage::output_filename(output).is_none() {
+        return Err("snapshot output must have an ordinary filename".to_owned());
+    }
+    let (opened, folder_root) =
+        pcbcraft_storage::preview_with_folder_root(project).map_err(|error| format!("could not open {}: {error}", project.display()))?;
+    let destination = folder_root
+        .as_ref()
+        .map(|root| pcbcraft_storage::ExternalOutput::bind(output, root))
+        .transpose()
+        .map_err(|error| format!("could not select {}: {error}", output.display()))?;
+    let target = opened.board_target().ok_or("the project has no addressed board")?;
+    let board = opened.board_view(target).ok_or("the project has no addressed board")?;
+    let snapshot = render_board(board, view, size)?;
+    let png = snapshot.image.to_png()?;
+    match destination {
+        Some(bound) => bound.write_new(&png).map_err(|error| match error.kind() {
+            ErrorKind::AlreadyExists => format!("snapshot output already exists: {}", output.display()),
+            _ => format!("could not write {}: {error}", output.display()),
+        })?,
+        None => {
+            let mut file = fs::File::create_new(output).map_err(|error| match error.kind() {
+                ErrorKind::AlreadyExists => format!("snapshot output already exists: {}", output.display()),
+                _ => format!("could not create {}: {error}", output.display()),
+            })?;
+            file.write_all(&png).map_err(|error| format!("could not write {}: {error}", output.display()))?;
+        }
+    }
+    let nominal = if snapshot.thickness == Thickness::NominalFallback { " (thickness nominal)" } else { "" };
+    println!("{} view written to {}{nominal}", board_snapshot::view_slug(view), output.display());
+    match &snapshot.pours {
+        Pours::None | Pours::Filled => {}
+        Pours::Removed => println!("Copper pours are removed on this board; use Pour copper to show them."),
+        Pours::Unavailable(message) => println!("Copper pours are not shown: {message}"),
+    }
+    Ok(())
+}
+
+/// Read a JSONL per-phase timing file and print its per-method and per-phase summary.
+fn timing_summary(path: &Path) -> Result<(), String> {
+    let summary = summarize_file(path)?;
+    print!("{}", format_summary(&summary));
+    Ok(())
+}
+
+/// Serve the selected backend on stdio, enabling per-phase call timing when `PCBCRAFT_MCP_TIMING`
+/// names an output file.
 fn serve(backend: Box<dyn Backend>) -> Result<(), String> {
-    Server::new(backend).serve(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|error| error.to_string())
+    let timing = TimingSink::from_env()?;
+    Server::new(backend).with_optional_timing(timing).serve(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -185,6 +709,440 @@ mod tests {
         }
         assert_eq!(connect_options(&options(&["--read-only"]), true), None);
         assert_eq!(headless_options(&options(&["--connection-file", "editor.json"])), None);
+    }
+
+    /// A snapshot takes a named view and an optional size, and refuses anything else.
+    #[test]
+    fn snapshot_takes_a_named_view_and_an_optional_size() {
+        assert_eq!(snapshot_options("iso".as_ref(), &[]), Some((StandardView::Iso, SNAPSHOT_SIZE)));
+        assert_eq!(snapshot_options("isometric".as_ref(), &[]), Some((StandardView::Iso, SNAPSHOT_SIZE)));
+        assert_eq!(snapshot_options("top".as_ref(), &options(&["--size", "320x200"])), Some((StandardView::Top, [320, 200])));
+        let bad: [(&str, &[&str]); 6] =
+            [("Top", &[]), ("section", &[]), ("top", &["--size"]), ("top", &["--size", "320"]), ("top", &["--size", "ax2"]), ("top", &["-s", "2x2"])];
+        for (view, flags) in bad {
+            assert_eq!(snapshot_options(view.as_ref(), &options(flags)), None, "{view} {flags:?}");
+        }
+    }
+
+    /// Directory and stream syntax must not become ordinary output filenames on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn snapshot_filename_requires_a_single_windows_file_component() {
+        use pcbcraft_storage::output_filename;
+        assert_eq!(output_filename(Path::new(r"nested\board.png")), Some("board.png".as_ref()));
+        for name in ["C:board.png", "board.png:metadata", r"nested\board.png\", ".."] {
+            assert!(output_filename(Path::new(name)).is_none(), "{name}");
+        }
+    }
+
+    /// Copy the checked-in split two-resistor project into `root/source` and return its entry point.
+    fn source_project(root: &Path) -> PathBuf {
+        fn copy_dir(from: &Path, to: &Path) {
+            std::fs::create_dir(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_dir(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), &target).unwrap();
+                }
+            }
+        }
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/app/tests/fixtures/split/two-resistors");
+        copy_dir(&fixture, &root.join("source"));
+        root.join("source").join(ENTRY_POINT)
+    }
+
+    /// Every file under `root` with its bytes, to show that a folder was left as it was.
+    fn files(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut found = std::collections::BTreeMap::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(folder) = pending.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    found.insert(path.clone(), std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        found
+    }
+
+    /// Run `file.save_as` through the MCP `execute` tool.
+    fn save_as(session: &mut Headless, path: &Path, format: &str) -> serde_json::Value {
+        let params = serde_json::json!({"path": path.to_str().unwrap(), "format": format});
+        pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.save_as", "params": params}), None)
+    }
+
+    /// The published code of a failed tool result.
+    fn error_code(result: &serde_json::Value) -> &str {
+        assert_eq!(result["isError"], true, "{result}");
+        result["structuredContent"]["error"]["code"].as_str().unwrap()
+    }
+
+    /// An edit-scope headless session writes its edited snapshot as a new folder and a new `.pc`
+    /// archive that reopen with the edit, while the opened project stays byte-identical.
+    /// Discovery describes both file commands.
+    #[test]
+    fn headless_save_as_writes_new_folder_and_archive_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let opened = load_project(&entry, SessionScope::Edit).unwrap();
+        let original = opened.project.name.clone();
+        let before = files(&root.join("source"));
+        let mut session = headless(SessionScope::Edit, Some(entry.as_path()), Some(opened));
+
+        let listed = pcbcraft_mcp::call_tool(&mut session, "list_commands", &serde_json::json!({"filter": "file.save"}), None);
+        let listed: serde_json::Value = serde_json::from_str(listed["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(listed.as_array().unwrap().iter().any(|command| command["id"] == pcbcraft_mcp::SAVE_AS), "{listed}");
+        assert!(listed.as_array().unwrap().iter().any(|command| command["id"] == pcbcraft_mcp::SAVE), "{listed}");
+        let described = pcbcraft_mcp::call_tool(&mut session, "describe_command", &serde_json::json!({"command": "file.save_as"}), None);
+        assert_eq!(described["structuredContent"]["scope"], "edit", "{described}");
+        assert_eq!(described["structuredContent"]["command"]["id"], pcbcraft_mcp::SAVE_AS, "{described}");
+
+        rename(&mut session, "Renamed headless");
+
+        let folder = root.join("copy");
+        let written = save_as(&mut session, &folder, "folder");
+        let written: serde_json::Value = serde_json::from_str(written["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(written["path"], folder.display().to_string());
+        assert_eq!(written["format"], "folder");
+        assert!(written["revision"].is_u64(), "{written}");
+        let archive = root.join("copy-archive.pc");
+        let written = save_as(&mut session, &root.join("copy-archive"), "archive");
+        let written: serde_json::Value = serde_json::from_str(written["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(written["path"], archive.display().to_string(), "an archive name gains .pc");
+        assert_eq!(written["format"], "archive");
+
+        for path in [&folder, &archive] {
+            assert_eq!(pcbcraft_storage::open(path).unwrap().name, "Renamed headless", "{}", path.display());
+        }
+        assert_eq!(files(&root.join("source")), before, "the opened project is never written");
+        assert_eq!(pcbcraft_storage::preview(&entry).unwrap().name, original);
+    }
+
+    /// Existing destinations, destinations inside the opened folder and relative paths are refused
+    /// with `invalid_params`, and nothing is written or replaced.
+    #[test]
+    fn headless_save_as_refuses_existing_and_source_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let project = load_project(&entry, SessionScope::Edit).unwrap();
+        let mut session = headless(SessionScope::Edit, Some(entry.as_path()), Some(project));
+        let taken = root.join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("keep.txt"), "keep").unwrap();
+        std::fs::write(root.join("taken-archive.pc"), "x").unwrap();
+        let before = files(&root);
+
+        assert_eq!(error_code(&save_as(&mut session, &taken, "folder")), "invalid_params");
+        assert_eq!(error_code(&save_as(&mut session, &root.join("taken-archive"), "archive")), "invalid_params");
+        assert_eq!(error_code(&save_as(&mut session, &root.join("source").join("nested"), "folder")), "invalid_params");
+        assert_eq!(error_code(&save_as(&mut session, &root.join("source").join("missing").join("nested"), "folder")), "invalid_params");
+        assert_eq!(error_code(&save_as(&mut session, Path::new("relative-copy"), "folder")), "invalid_params");
+        assert_eq!(error_code(&save_as(&mut session, &root.join("copy"), "zip")), "invalid_params");
+        assert_eq!(files(&root), before, "refused saves write nothing");
+        assert!(!root.join("source").join("nested").exists());
+    }
+
+    /// An archive named `project.pc` is not a folder entry point, so Save As may write next to
+    /// it; a legacy JSON `project.pc` and `project.json` still protect their folder.
+    #[test]
+    fn project_folder_tells_an_archive_named_project_pc_from_a_folder_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        assert_eq!(project_folder(&entry), Some(root.join("source")));
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let archive = work.join("project.pc");
+        pcbcraft_storage::conversion::create(load_project(&entry, SessionScope::Edit).unwrap().project, &archive, Encoding::Zip).unwrap();
+        assert_eq!(project_folder(&archive), None);
+        let mut session = headless(SessionScope::Edit, Some(archive.as_path()), Some(load_project(&archive, SessionScope::Edit).unwrap()));
+        let written = save_as(&mut session, &work.join("copy"), "archive");
+        assert_ne!(written["isError"], true, "{written}");
+        assert!(work.join("copy.pc").is_file());
+        let legacy = root.join("legacy");
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join("project.pc"), "{}").unwrap();
+        assert_eq!(project_folder(&legacy.join("project.pc")), Some(legacy));
+    }
+
+    /// A read-only session lists `file.save_as` and `file.save` but refuses both as out of scope
+    /// before writing.
+    #[test]
+    fn read_only_headless_saves_are_out_of_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let project = load_project(&entry, SessionScope::ReadOnly).unwrap();
+        let mut session = headless(SessionScope::ReadOnly, Some(entry.as_path()), Some(project));
+        let before = files(&root);
+
+        let refused = save_as(&mut session, &root.join("copy"), "folder");
+        assert_eq!(error_code(&refused), "out_of_scope");
+        assert_eq!(refused["structuredContent"]["error"]["details"], serde_json::json!({"command": "file.save_as", "scope": "read_only"}));
+        let refused = save(&mut session);
+        assert_eq!(error_code(&refused), "out_of_scope");
+        assert_eq!(refused["structuredContent"]["error"]["details"], serde_json::json!({"command": "file.save", "scope": "read_only"}));
+        assert!(!root.join("copy").exists());
+        assert_eq!(files(&root), before);
+    }
+
+    /// Recovery `file.save_as` refuses destinations at, inside, or enclosing the recovery store
+    /// folder (even when the folder does not exist yet), while allowing siblings outside it.
+    #[test]
+    fn recovery_save_as_refuses_recovery_folder_overlap_and_allows_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let project = load_project(&entry, SessionScope::Edit).unwrap().project;
+
+        let store = root.join("nested").join("recovery");
+        let mut session = Headless::with_project(project).with_save_as(recovery_save_as(store.clone()));
+
+        assert_eq!(error_code(&save_as(&mut session, &store, "folder")), "invalid_params");
+        assert_eq!(error_code(&save_as(&mut session, &store.join("copy"), "folder")), "invalid_params");
+        assert_eq!(error_code(&save_as(&mut session, &store.join("sub").join("copy"), "archive")), "invalid_params");
+        assert_eq!(error_code(&save_as(&mut session, &root.join("nested"), "folder")), "invalid_params");
+        assert!(!root.join("nested").exists(), "refused saves write nothing");
+
+        let sibling = root.join("recovery-copy");
+        let written = save_as(&mut session, &sibling, "folder");
+        assert_ne!(written["isError"], true, "{written}");
+        assert!(sibling.join(ENTRY_POINT).is_file());
+    }
+
+    /// Recovery `file.save_as` refuses unresolvable paths (such as `..` after a missing component)
+    /// before creating any directory or file, while still allowing a valid destination outside an
+    /// existing recovery folder.
+    #[test]
+    fn recovery_save_as_fails_closed_on_unresolvable_paths_and_allows_other_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let project = load_project(&entry, SessionScope::Edit).unwrap().project;
+
+        let store = root.join("store");
+        let other = root.join("other");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::create_dir(&other).unwrap();
+
+        // PathBuf::join can erase the traversal on a canonical Windows verbatim path.
+        let raw_traversal = |tail: &[&str]| {
+            let separator = std::path::MAIN_SEPARATOR_STR;
+            let mut raw = dir.path().as_os_str().to_os_string();
+            raw.push(separator);
+            raw.push(["missing", ".."].iter().chain(tail).copied().collect::<Vec<_>>().join(separator));
+            let path = PathBuf::from(raw);
+            assert!(path.components().any(|component| component == std::path::Component::ParentDir));
+            path
+        };
+        let traversal_store = raw_traversal(&["store"]);
+        let mut session = Headless::with_project(Arc::clone(&project)).with_save_as(recovery_save_as(traversal_store));
+        let refused = save_as(&mut session, &store.join("copy"), "folder");
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(!store.join("copy").exists(), "refused save must write nothing inside store");
+        assert!(!root.join("missing").exists(), "refused save must not create missing parent");
+
+        let mut session = Headless::with_project(Arc::clone(&project)).with_save_as(recovery_save_as(store.clone()));
+        let traversal_dest = raw_traversal(&["other", "copy"]);
+        let refused_dest = save_as(&mut session, &traversal_dest, "folder");
+        assert_eq!(refused_dest["isError"], true, "{refused_dest}");
+        assert!(!other.join("copy").exists(), "refused save must write nothing");
+
+        let allowed = other.join("copy");
+        let written = save_as(&mut session, &allowed, "folder");
+        assert_ne!(written["isError"], true, "{written}");
+        assert!(allowed.join(ENTRY_POINT).is_file());
+    }
+
+    /// A `..` after a missing component reaching a symlink to the recovery store cannot bypass
+    /// the recovery folder check, and dangling symlinks also fail closed before writing.
+    #[cfg(unix)]
+    #[test]
+    fn recovery_save_as_refuses_missing_parent_traversal_to_symlink_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let project = load_project(&entry, SessionScope::Edit).unwrap().project;
+
+        let store = root.join("store");
+        let other = root.join("other");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&store, root.join("alias")).unwrap();
+        std::os::unix::fs::symlink(root.join("no-such-target"), root.join("dangling")).unwrap();
+
+        let alias_via_missing = root.join("missing").join("..").join("alias");
+        let mut session = Headless::with_project(Arc::clone(&project)).with_save_as(recovery_save_as(alias_via_missing));
+        let refused = save_as(&mut session, &store.join("copy"), "folder");
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(!store.join("copy").exists(), "must not write inside the real recovery folder");
+        assert!(!root.join("missing").exists(), "must not create missing directories");
+
+        let mut dangling_session = Headless::with_project(Arc::clone(&project)).with_save_as(recovery_save_as(root.join("dangling")));
+        let refused = save_as(&mut dangling_session, &other.join("copy"), "folder");
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(!other.join("copy").exists(), "dangling recovery folder must fail closed");
+
+        let mut valid_session = Headless::with_project(project).with_save_as(recovery_save_as(store));
+        let written = save_as(&mut valid_session, &other.join("copy"), "folder");
+        assert_ne!(written["isError"], true, "{written}");
+        assert!(other.join("copy").join(ENTRY_POINT).is_file());
+    }
+
+    /// Run `project.rename` through the MCP `execute` tool and require success.
+    fn rename(session: &mut Headless, name: &str) {
+        let params = serde_json::json!({"command": "project.rename", "params": {"name": name}, "inspect": false});
+        let renamed = pcbcraft_mcp::call_tool(session, "execute", &params, None);
+        assert_ne!(renamed["isError"], true, "{renamed}");
+    }
+
+    /// Run `file.save` through the MCP `execute` tool.
+    fn save(session: &mut Headless) -> serde_json::Value {
+        pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.save", "params": {}}), None)
+    }
+
+    /// A current-format copy of the two-resistor project at `root/project` (a folder) or
+    /// `root/project.pc` (an archive), written as `import-kicad` writes new projects. The shared
+    /// fixture is read without its writer lock, so tests running at once do not refuse each other.
+    fn current_project(root: &Path, encoding: Encoding) -> PathBuf {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/app/tests/fixtures/split/two-resistors");
+        let project = pcbcraft_storage::preview(&fixture).unwrap();
+        let path = root.join(if encoding == Encoding::Zip { "project.pc" } else { "project" });
+        pcbcraft_storage::conversion::create(project, &path, encoding).unwrap();
+        path
+    }
+
+    /// The bytes of a project folder's files, or of an archive.
+    fn project_bytes(path: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        if path.is_dir() { files(path) } else { std::collections::BTreeMap::from([(path.to_owned(), std::fs::read(path).unwrap())]) }
+    }
+
+    /// A current-format project whose sheet has no paper gets paper when opened; saving it
+    /// without edits leaves every file byte-identical, since that opening upgrade alone is not
+    /// an edit. (The checked-in fixture itself is an older format, which any save upgrades.)
+    #[test]
+    fn headless_save_of_an_unedited_opened_project_changes_no_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        // Write the fixture's sheet, read without the opening upgrades, in the current format.
+        let (unprepared, _) = pcbcraft_storage::in_place::open(&source_project(&root)).unwrap();
+        let path = root.join("project");
+        pcbcraft_storage::conversion::create(Arc::clone(&unprepared), &path, Encoding::Json).unwrap();
+        let (read, _) = pcbcraft_storage::in_place::open(&path).unwrap();
+        assert!(!Arc::ptr_eq(&prepare_opened(Arc::clone(&read)).unwrap(), &read), "the project should need an opening upgrade");
+        let before = files(&path);
+        let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(load_project(&path, SessionScope::Edit).unwrap()));
+        let written = save(&mut session);
+        assert_ne!(written["isError"], true, "{written}");
+        assert_eq!(files(&path), before);
+    }
+
+    /// An editable session opened with `--project` writes its edits back with `file.save`; the
+    /// reply names the normalized storage path, and a second edit saves against the advanced baseline.
+    #[test]
+    fn headless_save_writes_edits_back_to_the_opened_project() {
+        for encoding in [Encoding::Json, Encoding::Zip] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            let path = current_project(&root, encoding);
+            let (expected_path, _) = pcbcraft_storage::canonical_path(&path).unwrap();
+            let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(load_project(&path, SessionScope::Edit).unwrap()));
+
+            for name in ["Saved in place", "Saved twice"] {
+                rename(&mut session, name);
+                let written = save(&mut session);
+                let written: serde_json::Value = serde_json::from_str(written["content"][0]["text"].as_str().unwrap()).unwrap();
+                assert_eq!(written["path"], expected_path.display().to_string());
+                assert_eq!(written["format"], if encoding == Encoding::Zip { "archive" } else { "folder" });
+                assert!(written["revision"].is_u64(), "{written}");
+                assert_eq!(pcbcraft_storage::open(&path).unwrap().name, name, "{encoding:?}");
+            }
+        }
+    }
+
+    /// Saving an unedited session changes no byte of the opened folder or archive.
+    #[test]
+    fn headless_save_without_edits_writes_nothing() {
+        for encoding in [Encoding::Json, Encoding::Zip] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            let path = current_project(&root, encoding);
+            let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(load_project(&path, SessionScope::Edit).unwrap()));
+            let before = project_bytes(&path);
+
+            let written = save(&mut session);
+            assert_ne!(written["isError"], true, "{written}");
+            assert_eq!(project_bytes(&path), before, "{encoding:?}");
+        }
+    }
+
+    /// A project saved elsewhere (here through the desktop's own save core) after the session
+    /// opened it refuses `file.save` with `unavailable`, keeping the other writer's files.
+    #[test]
+    fn headless_save_refuses_a_project_changed_since_open() {
+        for encoding in [Encoding::Json, Encoding::Zip] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            let path = current_project(&root, encoding);
+            let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(load_project(&path, SessionScope::Edit).unwrap()));
+            let (desktop, baseline) = pcbcraft_storage::in_place::open(&path).unwrap();
+            baseline.save(Arc::new(desktop.renamed("Desktop edit").unwrap()), Some(&desktop), &mut |_| Ok(())).unwrap();
+            let external = project_bytes(&path);
+
+            rename(&mut session, "Headless edit");
+            let refused = save(&mut session);
+            assert_eq!(error_code(&refused), "unavailable", "{encoding:?}");
+            assert!(refused["structuredContent"]["error"]["message"].as_str().unwrap().contains("changed on disk"), "{refused}");
+            assert_eq!(project_bytes(&path), external, "{encoding:?}");
+            assert_eq!(pcbcraft_storage::open(&path).unwrap().name, "Desktop edit");
+        }
+    }
+
+    /// After `project.new` replaces the opened project, `file.save` is refused with
+    /// `unavailable` and the opened files keep their bytes; `file.save_as` remains the way out.
+    #[test]
+    fn headless_save_refuses_a_different_project_than_the_one_opened() {
+        for encoding in [Encoding::Json, Encoding::Zip] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            let path = current_project(&root, encoding);
+            let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(load_project(&path, SessionScope::Edit).unwrap()));
+            let before = project_bytes(&path);
+            let params = serde_json::json!({"command": "project.new", "params": {"name": "Other"}, "inspect": false});
+            let created = pcbcraft_mcp::call_tool(&mut session, "execute", &params, None);
+            assert_ne!(created["isError"], true, "{created}");
+
+            let refused = save(&mut session);
+            assert_eq!(error_code(&refused), "unavailable", "{encoding:?}");
+            assert!(refused["structuredContent"]["error"]["message"].as_str().unwrap().contains("file.save_as"), "{refused}");
+            assert_eq!(project_bytes(&path), before, "{encoding:?}");
+        }
+    }
+
+    /// Without `--project` the session has no saved location: `file.save` is refused before
+    /// and after a project is created, and `file.save_as` remains the way to write one.
+    #[test]
+    fn headless_save_without_a_project_file_is_refused() {
+        let mut session = headless(SessionScope::Edit, None, None);
+        assert_eq!(error_code(&save(&mut session)), "unavailable");
+        let created = pcbcraft_mcp::call_tool(
+            &mut session,
+            "execute",
+            &serde_json::json!({"command": "project.new", "params": {"name": "Scratch"}, "inspect": false}),
+            None,
+        );
+        assert_ne!(created["isError"], true, "{created}");
+        let refused = save(&mut session);
+        assert_eq!(error_code(&refused), "unavailable");
+        assert!(refused["structuredContent"]["error"]["message"].as_str().unwrap().contains("file.save_as"), "{refused}");
     }
 
     /// Connect takes a token file and a wait once each.

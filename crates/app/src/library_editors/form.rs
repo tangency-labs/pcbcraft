@@ -14,6 +14,10 @@ pub(super) struct Draft {
     value: Value,
     original: Value,
     numbers: BTreeMap<String, (String, String)>,
+    /// The assembly label defaults (body centre, no rotation, default size) when the draft was
+    /// taken, ignoring stored custom settings: a newly enabled or re-enabled custom setting
+    /// starts from its current default, never from the override it replaces.
+    assembly_label: Option<pcbcraft_engine::board::definition::ResolvedAssemblyLabel>,
 }
 impl Draft {
     /// Capture the selected primitive or definition metadata with its document authority.
@@ -27,12 +31,34 @@ impl Draft {
                 "enabled": item.reference_font.is_some(),
                 "offset": item.reference_offset.unwrap_or(pcbcraft_engine::board::DEFAULT_REFERENCE_OFFSET),
             });
+            // Every setting is optional; the metadata edit always sends the complete record.
+            value["assembly_label"] = serde_json::to_value(item.assembly_label.unwrap_or_default()).unwrap_or_else(|_| json!({}));
+            value["courtyard_required"] = json!(item.courtyard_required);
+        }
+        // Absent heights are shown as empty fields; an empty field keeps the height unset.
+        for key in ["graphic", "artwork"] {
+            if let Some(outline) = value.get_mut(key).and_then(Value::as_object_mut)
+                && outline.get("purpose").and_then(Value::as_str) == Some("courtyard")
+            {
+                outline.entry("height_min_nm").or_insert(Value::Null);
+                outline.entry("height_max_nm").or_insert(Value::Null);
+            }
         }
         if let Some(pad) = value.get_mut("pad").and_then(Value::as_object_mut) {
             pad.entry("corner_radius_nm").or_insert(json!(0));
             pad.entry("drill_nm").or_insert(Value::Null);
         }
-        Self { revision, object, kind: item.kind, original: value.clone(), value, numbers: BTreeMap::new() }
+        let assembly_label =
+            (object.is_none() && item.kind == Kind::Footprint).then(|| item.draft_footprint().ok()).flatten().map(|mut definition| {
+                definition.assembly_label = None;
+                definition.assembly_label()
+            });
+        Self { revision, object, kind: item.kind, original: value.clone(), value, numbers: BTreeMap::new(), assembly_label }
+    }
+    /// The edited JSON value, for harness tests of the property controls.
+    #[cfg(test)]
+    pub(super) fn value(&self) -> &Value {
+        &self.value
     }
     /// Invalid numeric text is also unsaved input even while the last valid scalar is unchanged.
     pub(super) fn dirty(&self) -> bool {
@@ -66,7 +92,7 @@ impl Draft {
             hidden.push("fill");
         }
         if self.kind == Kind::Footprint && self.object.is_none() {
-            hidden.extend(["reference_prefix", "default_value", "footprint_reference"]);
+            hidden.extend(["reference_prefix", "default_value", "footprint_reference", "assembly_label"]);
             let reference = &mut self.value["footprint_reference"];
             let mut enabled = reference["enabled"].as_bool().unwrap_or_default();
             let response = ui.checkbox(&mut enabled, "Generate silkscreen reference");
@@ -82,6 +108,44 @@ impl Draft {
             } else {
                 self.numbers.remove(".footprint_reference.offset.x_nm");
                 self.numbers.remove(".footprint_reference.offset.y_nm");
+            }
+            // The assembly label shows the designator. Each setting is either its default (the
+            // body centre, no rotation, the default size) or a custom value.
+            ui.label("Assembly label");
+            let defaults = self.assembly_label;
+            let label = &mut self.value["assembly_label"];
+            if !label.is_object() {
+                *label = json!({});
+            }
+            for (key, name, default) in [
+                ("position", "Custom label position", defaults.map_or(json!({"x_nm": 0, "y_nm": 0}), |d| json!(d.position))),
+                ("rotation", "Custom label rotation", defaults.map_or(json!(0), |d| json!(d.rotation))),
+                ("size", "Custom label size", json!(defaults.map_or(pcbcraft_engine::board::definition::AssemblyLabel::DEFAULT_SIZE, |d| d.size))),
+            ] {
+                let mut custom = label.get(key).is_some();
+                let response = ui.checkbox(&mut custom, name);
+                automation::publish(ui, &response, format!("{scope}:assembly_label:{key}"));
+                if response.changed()
+                    && let Some(object) = label.as_object_mut()
+                {
+                    if custom {
+                        object.insert(key.into(), default);
+                    } else {
+                        object.remove(key);
+                    }
+                }
+                let path = format!(".assembly_label.{key}");
+                if custom {
+                    fields(ui, &mut label[key], &mut self.numbers, &path, expanded, &[], scope);
+                } else {
+                    self.numbers.retain(|field, _| field != &path && !field.starts_with(&format!("{path}.")));
+                }
+            }
+            if label.as_object().is_some_and(|object| !object.is_empty())
+                && controls::named_button(ui, true, "Reset assembly label", format!("{scope}:assembly_label:reset")).clicked()
+            {
+                *label = json!({});
+                self.numbers.retain(|field, _| !field.starts_with(".assembly_label."));
             }
         }
         if pad {
@@ -235,6 +299,23 @@ impl Draft {
         response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
     }
 
+    /// Render the buffered height band fields for a selected courtyard outline. An empty
+    /// minimum means the board surface and an empty maximum means unlimited.
+    /// Returns `true` when Enter was pressed while either field had focus.
+    pub(super) fn show_courtyard_heights(&mut self, ui: &mut Ui, scope: &str) -> bool {
+        let Some(artwork) = self.value.get("artwork") else {
+            return false;
+        };
+        let initial = |key: &str| artwork.get(key).and_then(Value::as_i64).map(|nm| format!("{}", nm as f64 / 1_000_000.0)).unwrap_or_default();
+        let (min_init, max_init) = (initial("height_min_nm"), initial("height_max_nm"));
+        let min_field = self.numbers.entry(".artwork.height_min_nm".into()).or_insert_with(|| (min_init.clone(), min_init));
+        let min_resp = properties::named_text(ui, &label(".artwork.height_min_nm"), &mut min_field.1, format!("{scope}:height_min"));
+        let max_field = self.numbers.entry(".artwork.height_max_nm".into()).or_insert_with(|| (max_init.clone(), max_init));
+        let max_resp = properties::named_text(ui, &label(".artwork.height_max_nm"), &mut max_field.1, format!("{scope}:height_max"));
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        enter && (min_resp.lost_focus() || max_resp.lost_focus())
+    }
+
     /// Render the buffered layer purpose selector for a selected courtyard outline.
     pub(super) fn show_courtyard_purpose(&mut self, ui: &mut Ui, scope: &str) {
         let Some(Value::String(purpose)) = self.value.get_mut("artwork").and_then(|a| a.get_mut("purpose")) else {
@@ -354,6 +435,14 @@ fn label(path: &str) -> String {
     if let Some(axis) = path.strip_prefix("footprint_reference.offset.") {
         return if axis == "x_nm" { "Reference X offset (mm)" } else { "Reference Y offset (mm)" }.into();
     }
+    match path {
+        "assembly_label.position.x_nm" => return "Assembly label X (mm)".into(),
+        "assembly_label.position.y_nm" => return "Assembly label Y (mm)".into(),
+        "assembly_label.rotation" => return "Assembly label rotation (°)".into(),
+        "assembly_label.size.height_nm" => return "Assembly label height (mm)".into(),
+        "assembly_label.size.stroke_width_nm" => return "Assembly label stroke (mm)".into(),
+        _ => {}
+    }
     let names = path
         .split('.')
         .map(|part| match part {
@@ -372,11 +461,14 @@ fn label(path: &str) -> String {
             "plated_slot" => "Slot".into(),
             "rotation_mdeg" => "Rotation (°)".into(),
             "stroke_nm" => "Stroke (mm)".into(),
+            "height_min_nm" => "Minimum height (mm)".into(),
+            "height_max_nm" => "Maximum height (mm)".into(),
             "name_height_nm" => "Name size (mm)".into(),
             "number_height_nm" => "Number size (mm)".into(),
             "name_offset_nm" => "Name offset (mm)".into(),
             "show_name" => "Show name".into(),
             "show_number" => "Show number".into(),
+            "courtyard_required" => "Require courtyard".into(),
             "appearance" | "geometry" | "artwork" => String::new(),
             "at" | "center" | "hole" | "pad" | "graphic" | "path" | "points" => String::new(),
             "number" => "Number".into(),
@@ -477,7 +569,7 @@ fn fields(
                 properties::named_choice(ui, &label(path), egui::Id::unique(path), text, &options, &handle());
             }
         }
-        Value::Null if path.ends_with("drill_nm") => {
+        Value::Null if path.ends_with("drill_nm") || optional_height(path) => {
             let field = numbers.entry(path.into()).or_insert_with(|| (String::new(), String::new()));
             properties::named_text(ui, &label(path), &mut field.1, handle());
         }
@@ -493,7 +585,7 @@ fn fields(
 /// Resolve buffered numeric text without changing the draft after a parse failure.
 fn resolve(value: &mut Value, numbers: &BTreeMap<String, (String, String)>, path: &str) -> Result<(), String> {
     if let Some((_, text)) = numbers.get(path) {
-        if text.trim().is_empty() && path.ends_with("drill_nm") {
+        if text.trim().is_empty() && (path.ends_with("drill_nm") || optional_height(path)) {
             *value = Value::Null;
             return Ok(());
         }
@@ -521,6 +613,11 @@ fn resolve(value: &mut Value, numbers: &BTreeMap<String, (String, String)>, path
         _ => {}
     }
     Ok(())
+}
+
+/// Courtyard heights are optional lengths, left unset by an empty field.
+fn optional_height(path: &str) -> bool {
+    path.ends_with("height_min_nm") || path.ends_with("height_max_nm")
 }
 
 /// Native serialization order is stable for Git; form order instead follows how dimensions
@@ -553,8 +650,13 @@ fn priority(key: &str) -> usize {
         "copper",
         "drill_nm",
         "rotation",
+        "graphic",
+        "purpose",
+        "height_min_nm",
+        "height_max_nm",
         "reference_prefix",
         "default_value",
+        "courtyard_required",
         "license",
         "source",
     ]
@@ -700,7 +802,6 @@ mod slot_form_tests {
         assert_eq!(error, "Slot Rotation (°) must be at least 0° and less than 360°.");
     }
 }
-
 /// Remove copper data incompatible with a staged pad type while retaining valid process openings.
 fn reconcile_pad_type(pad: &mut Value, kind: &str) {
     use pcbcraft_engine::board::padstack::{CopperSelector, LayerFeature, PadStack};
@@ -776,5 +877,113 @@ mod pad_type_tests {
             assert_eq!(stack["mounting_mask"]["kind"], "omitted");
             assert_eq!(draft.get("opposite_copper").is_some(), kind == "through_hole");
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod assembly_label_form_tests {
+    use super::*;
+
+    /// A draft with fabrication geometry but no pads or holes still gives the form its
+    /// body-centre default, so a custom position starts there.
+    #[test]
+    fn definition_form_takes_the_label_default_from_a_draft_without_pads() {
+        use pcbcraft_engine::{
+            authoring::{Action, Primitive},
+            board::definition::{GraphicPurpose, GraphicRect},
+            schematic::Point,
+        };
+        let mut session = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        session.execute(session.revision(), Action::Delete { objects: vec![1, 2, 3] }).unwrap();
+        let body = GraphicRect {
+            purpose: GraphicPurpose::Fabrication,
+            center: Point { x_nm: 4_000_000, y_nm: 0 },
+            width_nm: 1_600_000,
+            height_nm: 800_000,
+            rotation: 0,
+            height_min_nm: None,
+            height_max_nm: None,
+        };
+        session.execute(session.revision(), Action::Insert { primitive: Primitive::Outline { graphic: body } }).unwrap();
+        assert!(session.snapshot().footprint().is_err());
+        let draft = Draft::new(&session.snapshot(), None, session.revision());
+        assert_eq!(draft.assembly_label.unwrap().position, Point { x_nm: 4_000_000, y_nm: 0 });
+    }
+
+    /// The definition form sets custom label position, rotation and size from typed values,
+    /// starts from the resolved defaults, and resets the label to its defaults.
+    #[test]
+    fn definition_form_sets_and_resets_the_assembly_label() {
+        let mut session = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        let mut draft = Draft::new(&session.snapshot(), None, session.revision());
+        assert_eq!(draft.value["assembly_label"], json!({}));
+        let defaults = draft.assembly_label.unwrap();
+        assert_eq!(defaults.position, session.snapshot().footprint().unwrap().body_centre());
+        assert_eq!((defaults.rotation, defaults.size), (0, pcbcraft_engine::board::definition::AssemblyLabel::DEFAULT_SIZE));
+        draft.value["assembly_label"] = json!({"position": defaults.position, "rotation": 0, "size": defaults.size});
+        draft.numbers.insert(".assembly_label.position.x_nm".into(), ("0".into(), "1.5".into()));
+        draft.numbers.insert(".assembly_label.rotation".into(), ("0".into(), "90".into()));
+        draft.numbers.insert(".assembly_label.size.height_nm".into(), ("1".into(), "0.8".into()));
+        draft.numbers.insert(".assembly_label.size.stroke_width_nm".into(), ("0.15".into(), "0.1".into()));
+        assert_eq!(label(".assembly_label.rotation"), "Assembly label rotation (°)");
+        session.execute(session.revision(), draft.action().unwrap()).unwrap();
+        let saved = session.snapshot().assembly_label.unwrap();
+        assert_eq!(saved.position.map(|position| position.x_nm), Some(1_500_000));
+        assert_eq!(saved.rotation, Some(90));
+        assert_eq!(saved.size.map(|size| (size.height_nm, size.stroke_width_nm)), Some((800_000, 100_000)));
+        assert_eq!(session.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/22");
+
+        let mut draft = Draft::new(&session.snapshot(), None, session.revision());
+        assert_eq!(draft.value["assembly_label"]["rotation"], 90);
+        let reseeded = draft.assembly_label.unwrap();
+        assert_eq!(
+            (reseeded.position, reseeded.rotation, reseeded.size),
+            (session.snapshot().footprint().unwrap().body_centre(), 0, pcbcraft_engine::board::definition::AssemblyLabel::DEFAULT_SIZE),
+            "custom settings re-enabled in this draft start from the defaults, not the stored overrides"
+        );
+        draft.value["assembly_label"] = json!({});
+        session.execute(session.revision(), draft.action().unwrap()).unwrap();
+        assert_eq!(session.snapshot().assembly_label, None, "a reset label uses the defaults");
+        assert_eq!(session.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/22");
+    }
+
+    /// Extreme pad extents whose raw bounding-box centre exceeds the ±100 mm offset limit still
+    /// seed a clamped default position so enabling Custom label position applies cleanly.
+    #[test]
+    fn definition_form_clamps_extreme_pad_body_centre_so_apply_succeeds() {
+        use pcbcraft_engine::{
+            authoring::{Action, Primitive},
+            board::definition::{CopperBinding, PadShape, RectPad},
+            schematic::Point,
+        };
+        let mut session = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        session.execute(session.revision(), Action::Delete { objects: vec![1, 2, 3] }).unwrap();
+        let pad = |number: &str, x_nm: i64, width_nm: i64| Primitive::Pad {
+            pad: RectPad {
+                number: number.into(),
+                center: Point { x_nm, y_nm: 0 },
+                width_nm,
+                height_nm: 200_000,
+                rotation: 0,
+                shape: PadShape::Rectangle,
+                corner_radius_nm: 0,
+                copper: CopperBinding::ComponentSide,
+                drill_nm: None,
+                plated_slot: None,
+                machining: Vec::new(),
+                opposite_copper: None,
+                pad_stack: None,
+                process: None,
+            },
+        };
+        session.execute(session.revision(), Action::Insert { primitive: pad("1", 99_000_000, 200_000) }).unwrap();
+        session.execute(session.revision(), Action::Insert { primitive: pad("2", 100_000_000, 10_000_000) }).unwrap();
+        let mut draft = Draft::new(&session.snapshot(), None, session.revision());
+        let defaults = draft.assembly_label.unwrap();
+        assert_eq!(defaults.position, Point { x_nm: 100_000_000, y_nm: 0 });
+        draft.value["assembly_label"] = json!({"position": defaults.position});
+        session.execute(session.revision(), draft.action().unwrap()).unwrap();
+        assert_eq!(session.snapshot().assembly_label.unwrap().position, Some(Point { x_nm: 100_000_000, y_nm: 0 }));
     }
 }

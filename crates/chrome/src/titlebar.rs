@@ -67,7 +67,8 @@ fn is_maximized(ui: &Ui) -> bool {
 }
 
 /// Add the window controls from right to left, using narrower targets in the compact bar.
-/// Maximize becomes Restore when the OS reports maximized.
+/// Maximize becomes Restore when the OS reports maximized. Glyphs and hover fills use `t`'s
+/// text and hover, so the caller passes the app bar's palette ([`Tokens::on_app_bar`]).
 pub(crate) fn window_controls(ui: &mut Ui, t: Tokens, compact: bool) {
     let maximized = is_maximized(ui);
     let maximize = if maximized { "Restore window" } else { "Maximize window" };

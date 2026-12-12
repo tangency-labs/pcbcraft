@@ -51,16 +51,30 @@ pub const MIN_DRAWING_STROKE: f32 = 0.7;
 pub fn ink_stroke() -> egui::Stroke {
     egui::Stroke::new(1.5, Tokens::get().canvas_ink)
 }
-/// Selection and origin markers use the shared secondary ink.
+/// Symbol selection and origin markers use the drawing palette's secondary ink, which reads on
+/// the themed symbol canvas; footprints use [`board_selection_stroke`].
 pub fn selection_stroke() -> egui::Stroke {
-    egui::Stroke::new(1.0, Tokens::get().text_dim)
+    egui::Stroke::new(1.0, Tokens::drawing().text_dim)
 }
 /// Place terminal labels clear of their electrical endpoint.
 pub fn pin_label_offset() -> egui::Vec2 {
     egui::vec2(6.0, -6.0)
 }
+/// The selection box of a footprint primitive: the canvas scheme's selection colour, so it reads
+/// on the scheme's background whatever the interface theme.
+pub fn board_selection_stroke() -> egui::Stroke {
+    egui::Stroke::new(1.0, crate::canvas_scheme::active().selection)
+}
 /// The fixed local origin is a screen-space cross, independent of zoom.
 pub fn origin(painter: &egui::Painter, at: egui::Pos2) {
-    painter.line_segment([at - egui::vec2(6.0, 0.0), at + egui::vec2(6.0, 0.0)], selection_stroke());
-    painter.line_segment([at - egui::vec2(0.0, 6.0), at + egui::vec2(0.0, 6.0)], selection_stroke());
+    cross(painter, at, selection_stroke());
+}
+/// [`origin`] on a footprint's canvas, in the canvas scheme's origin colour.
+pub fn board_origin(painter: &egui::Painter, at: egui::Pos2) {
+    cross(painter, at, egui::Stroke::new(1.0, crate::canvas_scheme::active().origin));
+}
+/// A 12-point screen-space cross centred on `at`.
+fn cross(painter: &egui::Painter, at: egui::Pos2, stroke: egui::Stroke) {
+    painter.line_segment([at - egui::vec2(6.0, 0.0), at + egui::vec2(6.0, 0.0)], stroke);
+    painter.line_segment([at - egui::vec2(0.0, 6.0), at + egui::vec2(0.0, 6.0)], stroke);
 }

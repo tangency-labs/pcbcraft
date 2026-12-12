@@ -132,10 +132,9 @@ by implementing another board folder.
 Authored board data, associated documents and generated results need different
 save behavior. Board settings and [output recipes](../formats/native-project-storage.md#authored-output-recipes)
 are authored design inputs. Output Setup can use a board recipe for metric
-Gerber, drill and optional Gerber X3 assembly-layer generation, and the engine
-can also [generate a captured recipe run](#captured-fabrication-recipe-runs) in
-memory without publishing or authorizing a synchronized release. Drawings, notes and
-other imported documents are associated files. CAM, drill,
+Gerber, drill and optional Gerber X3 assembly-layer generation, and the engine can also [generate a captured recipe run](#captured-fabrication-recipe-runs),
+without publishing or authorizing a synchronized release. Drawings, notes and other imported documents
+are associated files. CAM, drill,
 placement, BOM, schematic PDF and report files are export results tied to a
 particular design state and configuration. Neither normal saving nor an unrelated
 board edit should overwrite or delete associated files or old export runs.
@@ -206,7 +205,8 @@ current instance is marked **Do not populate**. A historical placement with no
 current instance still uses its accepted reference; the accepted baseline does
 not record population intent. The writer is not included in the fabrication
 archive and does not apply named variants or write manifest entries. It does not
-apply **Exclude from pick-and-place files**; there is no pick-and-place export yet.
+apply **Exclude from pick-and-place files**; the Base
+[placement file](../manufacturing/bom-and-placement.md) does.
 Bare-board fabrication is unchanged.
 
 Use a new export destination or a deliberate replace operation, with failures
@@ -287,29 +287,40 @@ illustrated layout requires a format change before it can be used.
 ### Captured fabrication recipe runs
 
 The engine captures a saved recipe by UUID at an expected editor revision. The
-capture retains the immutable project and derived copper-pour state in memory,
-including unsaved edits at that revision. It records the editor revision and one
-UTC wall-clock reading at whole-second precision when the recipe is captured,
-not when it is run. A clock outside the supported date range is refused.
-Generation uses only that capture: a later board edit, recipe edit, pour removal
-or repour cannot change the files or their record. Neither step adds an undo
-entry or marks the design dirty. This capture API does not write a destination,
-add a saved format, or alter the default fabrication ZIP or Output Setup.
+capture retains the immutable project in memory, including unsaved edits at
+that revision. It records the editor revision and one UTC wall-clock reading
+at whole-second precision when the recipe is captured, not when it is run.
+A clock outside the supported date range is refused. Generation uses only that
+capture, including the board's copper zone fill state frozen at capture time: a
+later board, recipe or pour change cannot change the files or their record.
+Neither step adds an undo entry or marks the design dirty. MCP
+`pcb.export_fabrication` runs a recipe when given its UUID in the optional
+`recipe` parameter (mutually exclusive with inline `configuration`) and returns
+the run record with the files. The editor's Manufacture → Fabrication menu and
+Output Setup (for an unmodified saved recipe) export a recipe as a ZIP archive
+through the same capture. Neither adds a saved format, and the default
+fabrication export without a recipe is unchanged.
 
-The run shares the millimeter Gerber, Excellon and optional Gerber X3
-assembly-layer selection writer with Output Setup. It writes the selected layers
-with the recipe's file stem and origin (or the board origin when omitted),
-qualifying a recipe origin with its recipe UUID. If drilling is selected, it
-writes a plated drill file and, when the board has circular non-plated holes, a
-separate non-plated drill file. When `assembly_layers` is true, it appends one
-Gerber X3 component layer per populated side in the same coordinate frame and
-verifies the package through the Manufacturing reader before returning any
-files, matching Output Setup. Copper keeps its physical stack order and layer
-number, and copper zone pours use the pour state frozen at capture. Board
-artwork on mask, paste, silkscreen and outline layers is filtered to the
-selected source layer IDs. Unavailable or unsupported layers, inches and
-assembly profile selections are refused rather than ignored. No BOM, placement
-file or new Gerber format is added.
+The run uses the millimeter Gerber and Excellon writers, validates the captured
+board setup and selected layers, and writes the selected files with the recipe's
+file stem and origin (or the board origin when omitted). Each Gerber file in a
+captured run carries its UTC capture time (`.CreationDate`) and the captured
+project name, persisted UUID and short content revision (`.ProjectId`);
+regenerating that capture keeps those fields unchanged, while default and inline
+`configuration` exports omit them. When the recipe enables drill output, the run
+writes the plated drill file and, for boards with placed circular non-plated
+holes, the separate non-plated drill file; with drill output disabled it writes
+neither and reports an empty drill chart. Copper keeps its physical stack order
+and layer number and uses the copper zone fill captured with the run. For mask, paste,
+silkscreen and outline, the writer plots authored artwork only from the selected
+layers for each manufacturing purpose and side; selecting Board Outline requires
+at least one closed loop and produces `fabrication.outline`. When the recipe
+sets `assembly_layers: true`, the run appends one Gerber X3 component layer per
+populated side in the same coordinate frame and with the same `.CreationDate`
+and `.ProjectId` headers, and reads the finished ZIP back through the
+Manufacturing reader before returning any file or archive. Unavailable or
+unsupported layers, inches and assembly profile selections are refused rather
+than ignored.
 
 The in-memory record carries the saved project UUID and board ID, capture ID and
 UTC time, editor revision, and SHA-256 of the logical native documents (lexically
@@ -320,8 +331,9 @@ full digest and the opening-local editor revision, not the wall-clock time.
 Neither hash identifies a disk ZIP or a Git commit, or promises stability across
 native encoder changes. Capture encodes and hashes the logical documents in
 memory once, before generation; keep capture off latency-sensitive input paths.
-Generation adds the typed recipe digest, origin, generator version,
-`selected_outputs` marker and each member's name, length and SHA-256.
+Generation adds the typed recipe digest, origin, generator version and each
+member's name, length and SHA-256, with `selected_outputs: true` on the manifest
+so Manufacturing checks only the included files.
 
 A supplied completed DRC matches the capture only if its board, opening,
 revision and fill authority still match at capture time. When current, the
@@ -334,7 +346,6 @@ cannot change what was recorded when an earlier run was captured. Diagnostic
 rule overrides are identified separately. This scope does not record ERC,
 accepted findings or release authorization. Publication and its on-disk record
 format are separate work.
-
 ### Archive projects and export publication
 
 For a folder project, default board exports beneath `join(board_root, "outputs")`
