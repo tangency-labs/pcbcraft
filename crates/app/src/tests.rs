@@ -1453,8 +1453,8 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
     assert_eq!(heal(&h), Some(egui::accesskit::Toggled::True));
     assert_eq!(
         h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Keep wires on delete").accesskit_node().toggled(),
-        Some(egui::accesskit::Toggled::False),
-        "the schematic page also offers the keep-wires choice, off by default"
+        Some(egui::accesskit::Toggled::True),
+        "the schematic page also offers the keep-wires choice, on by default"
     );
     h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").click();
     h.run();
@@ -1466,11 +1466,14 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
     click(&mut h, "Schematic");
     h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").click();
     h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Keep wires on delete").click();
+    h.run();
     click(&mut h, "Apply");
+    assert!(!h.state().preferences.keep_wires_on_delete);
     click(&mut h, "Restore page defaults");
-    assert!(h.state().preferences.auto_heal_wires);
+    assert!(h.state().preferences.auto_heal_wires && h.state().preferences.keep_wires_on_delete);
     click(&mut h, "Cancel");
-    assert!(!h.state().preferences.auto_heal_wires);
+    assert!(!h.state().preferences.auto_heal_wires && !h.state().preferences.keep_wires_on_delete);
     assert!(!crate::preferences::Preferences::parse(&h.state().preferences.to_text()).auto_heal_wires);
     choose(&mut h, "Modify menu", "Auto-heal wires");
     assert!(h.state().preferences.auto_heal_wires);
@@ -1490,9 +1493,9 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
-/// Keep wires on delete is a Schematic preference with a live target, off by
-/// default. With it on, Delete leaves the deleted resistor's wire in place, ending where its pin
-/// was, and one Undo restores the resistor and its connection.
+/// Keep wires on delete is a Schematic preference with a live target, on by default: Delete
+/// leaves the deleted resistor's wire in place, ending where its pin was, and one Undo restores
+/// the resistor and its connection. Turned off, Delete removes the wire too.
 #[test]
 fn keep_wires_preference_applies_to_editor_delete() {
     let mut h = harness();
@@ -1516,24 +1519,7 @@ fn keep_wires_preference_applies_to_editor_delete() {
         )
         .unwrap();
     h.run();
-    assert!(!h.state().preferences.keep_wires_on_delete);
-
-    click(&mut h, "Preferences");
-    click(&mut h, "Schematic");
-    let at = pcbcraft_chrome::automation::targets(&h.ctx)
-        .into_iter()
-        .find(|target| target.name == "prefs:keep_wires_on_delete")
-        .expect("prefs:keep_wires_on_delete published")
-        .rect
-        .center();
-    h.hover_at(at);
-    h.run_steps(1);
-    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-    h.input_mut().events.extend([button(true), button(false)]);
-    h.run_steps(3);
-    click(&mut h, "OK");
     assert!(h.state().preferences.keep_wires_on_delete);
-    assert!(crate::preferences::Preferences::parse(&h.state().preferences.to_text()).keep_wires_on_delete);
 
     let before = h.state().session.snapshot().unwrap();
     let pin = before.wire_path(&before.wires()[0])[0];
@@ -1550,6 +1536,32 @@ fn keep_wires_preference_applies_to_editor_delete() {
     click(&mut h, "Undo");
     let restored = h.state().session.snapshot().unwrap();
     assert_eq!((restored.symbols(), restored.wires()), (before.symbols(), before.wires()), "one Undo restores the symbol and its wire");
+
+    click(&mut h, "Preferences");
+    click(&mut h, "Schematic");
+    let at = pcbcraft_chrome::automation::targets(&h.ctx)
+        .into_iter()
+        .find(|target| target.name == "prefs:keep_wires_on_delete")
+        .expect("prefs:keep_wires_on_delete published")
+        .rect
+        .center();
+    h.hover_at(at);
+    h.run_steps(1);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([button(true), button(false)]);
+    h.run_steps(3);
+    click(&mut h, "OK");
+    assert!(!h.state().preferences.keep_wires_on_delete);
+    assert!(!crate::preferences::Preferences::parse(&h.state().preferences.to_text()).keep_wires_on_delete);
+
+    if h.state().views.active.schematic.selection.symbols.is_empty() {
+        click_canvas(&mut h);
+    }
+    assert_eq!(h.state().views.active.schematic.selection.symbols, std::collections::BTreeSet::from([ids[0].clone()]));
+    h.key_press(Key::Delete);
+    h.run();
+    let after = h.state().session.snapshot().unwrap();
+    assert_eq!((after.symbols().len(), after.wires().len()), (1, 0), "with the setting off the wire goes with the symbol");
 }
 
 /// Adding an agent from the AI page returns to the same Preferences window, so Cancel there

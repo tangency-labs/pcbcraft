@@ -738,14 +738,14 @@ mirror as above, wires and net labels are reflected, and wires to unselected
 parts stay on their pins. A move, rotation or mirror that would run such a
 following wire through a net label or power symbol of another net is refused
 with a message instead of joining the two nets; reroute that wire first. With a
-symbol selected, **E** opens its expanded properties and **Delete** removes it
-with its wires. To replace a symbol without redrawing its wiring, turn on
-**Preferences → Schematic → Keep wires on delete**: Delete then
-leaves each attached wire ending where its pin was, still connected at its other
-end, and wires that met on that pin stay joined. Wires you selected along with
-the symbol are still deleted, and one Undo restores the symbol and its
-connections. The setting is off by default and applies to the Delete key, the
-Modify menu and the symbol's right-click menu. Right-click a symbol for the same
+symbol selected, **E** opens its expanded properties and **Delete** removes it.
+Each attached wire stays and ends where the symbol's pin was, still connected at
+its other end, so a replacement can be placed without redrawing the wiring.
+Wires that met on that pin stay joined. Wires you selected along with the symbol
+are deleted with it, and one Undo restores the symbol and its connections. To
+delete attached wires with their symbol, turn off **Preferences → Schematic →
+Keep wires on delete**. The setting applies to the Delete key, the Modify menu
+and the symbol's right-click menu. Right-click a symbol for the same
 actions, and press **Esc** to clear the selection.
 New generic resistor and capacitor placements show neutral `R` and `C` values.
 Set their actual ratings in Properties; existing projects and pinned library

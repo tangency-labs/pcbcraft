@@ -8693,20 +8693,7 @@ impl Session {
         let ordinal = symbol.ordinal;
         let mut project = project.clone();
         if params["keep_wires"].as_bool().unwrap_or(false) {
-            let first = self.next_object_id()?;
-            let mut cursor = first;
-            let before = self.open_project()?;
-            clipboard::detach_wire_ends(
-                before,
-                &mut project,
-                &std::collections::BTreeSet::new(),
-                &mut cursor,
-                |end| matches!(end, schematic::WireEndpoint::Terminal(pin) if pin.symbol == ordinal),
-            )?;
-            // Record allocations only, so a delete that frees no wire end stores what it did before.
-            if cursor != first {
-                project.numeric_id_high_water = Some(project.allocation_high_water().max(cursor - 1));
-            }
+            self.free_wire_ends(&mut project, &std::collections::BTreeSet::new(), |symbol| symbol == ordinal)?;
         }
         Arc::make_mut(&mut project.sheet_mut().symbols).remove(index);
         Arc::make_mut(&mut project.sheet_mut().wires).retain(|wire| wire.terminals().iter().all(|terminal| terminal.symbol != ordinal));

@@ -577,6 +577,22 @@ impl Session {
         Ok(())
     }
 
+    /// End every wire outside `selected` at the former pins of the symbols `deleted` matches, in
+    /// `next`, a candidate still holding the open project's wires. Object IDs are reserved only
+    /// when such a wire exists, so other deletes work, and store what they did before, in a
+    /// project that has used up its IDs; otherwise running out fails without a usable `next`.
+    pub(crate) fn free_wire_ends(&self, next: &mut Project, selected: &BTreeSet<String>, deleted: impl Fn(u64) -> bool) -> Result<(), CommandError> {
+        let project = self.open_project()?;
+        let freed = |end: &WireEndpoint| matches!(end, WireEndpoint::Terminal(pin) if deleted(pin.symbol));
+        if !project.wires().iter().any(|wire| !selected.contains(&wire.id()) && wire.endpoints().iter().any(freed)) {
+            return Ok(());
+        }
+        let mut cursor = self.next_object_id()?;
+        crate::clipboard::detach_wire_ends(project, next, selected, &mut cursor, freed)?;
+        next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor - 1));
+        Ok(())
+    }
+
     /// Remove a validated group of components, wires and named anchors, incident wires,
     /// orphan junctions and unused live components together. With `keep_wires`, unselected
     /// wires attached to a deleted symbol stay and end at the former pin as a free endpoint;
@@ -594,19 +610,7 @@ impl Session {
         }
         let deleted: BTreeSet<_> = project.symbols().iter().filter(|s| items.symbols.contains(&s.id())).map(|s| s.ordinal).collect();
         if params["keep_wires"].as_bool().unwrap_or(false) {
-            let first = self.next_object_id()?;
-            let mut cursor = first;
-            crate::clipboard::detach_wire_ends(
-                project,
-                &mut next,
-                &items.wires,
-                &mut cursor,
-                |end| matches!(end, WireEndpoint::Terminal(pin) if deleted.contains(&pin.symbol)),
-            )?;
-            // Record allocations only, so a delete that frees no wire end stores what it did before.
-            if cursor != first {
-                next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor - 1));
-            }
+            self.free_wire_ends(&mut next, &items.wires, |symbol| deleted.contains(&symbol))?;
         }
         Arc::make_mut(&mut next.sheet_mut().symbols).retain(|s| !deleted.contains(&s.ordinal));
         Arc::make_mut(&mut next.sheet_mut().net_labels).retain(|label| !items.net_labels.contains(&label.object_id()));

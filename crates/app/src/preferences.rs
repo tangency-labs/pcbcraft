@@ -184,8 +184,8 @@ pub struct Preferences {
     /// This is a user preference, never part of a project or its undo history.
     pub auto_heal_wires: bool,
     /// Keep the wires attached to a symbol when the editor deletes that symbol: each ends at the
-    /// former pin with a free end. Off, the default, removes them as before. Wires selected for
-    /// deletion are removed either way. The editor passes this as `keep_wires`; MCP callers
+    /// former pin with a free end. On by default; off removes them with the symbol. Wires selected
+    /// for deletion are removed either way. The editor passes this as `keep_wires`; MCP callers
     /// choose it per request. Never part of a project or its undo history.
     pub keep_wires_on_delete: bool,
     /// Automatic counterpart navigation; highlighting remains enabled when this is Off.
@@ -244,7 +244,7 @@ impl Default for Preferences {
             schematic_grid_snap: true,
             board_grid_snap: true,
             auto_heal_wires: true,
-            keep_wires_on_delete: false,
+            keep_wires_on_delete: true,
             selection_follow: SelectionFollow::default(),
             units: Unit::default(),
             panel_style: PanelStyle::default(),
@@ -1617,8 +1617,10 @@ mod tests {
             assert_eq!(Preferences::parse(&preferences.to_text()), preferences);
         }
         assert_eq!(Preferences::parse("{}").panel_placement, PanelPlacement::WindowEdges);
-        // Settings saved before the keep-wires choice delete a symbol's wires, as Delete did then.
-        assert!(!Preferences::parse("{}").keep_wires_on_delete);
+        // Settings saved before the keep-wires choice get its default, and a saved Off stays Off.
+        assert!(Preferences::default().keep_wires_on_delete && Preferences::parse("{}").keep_wires_on_delete);
+        let removing = Preferences { keep_wires_on_delete: false, ..Preferences::default() };
+        assert_eq!(Preferences::parse(&removing.to_text()), removing);
         #[cfg(not(target_arch = "wasm32"))]
         assert!(Preferences::parse("{}").check_updates_automatically);
         // Settings saved before units existed show mils, as the grid did then.

@@ -97,3 +97,37 @@ fn delete_symbol_shares_keep_wires() {
     s.apply(DELETE_SYMBOL, &json!({"symbol":"symbol-2","expected_revision":s.revision()})).unwrap();
     assert!(s.project().unwrap().wires().is_empty());
 }
+
+/// IDs are reserved only to keep an attached wire. In a project that has used them all up, an
+/// unwired symbol and a selected wire can still be deleted; keeping a wire is refused unchanged.
+#[test]
+fn keep_wires_needs_ids_only_for_kept_wires() {
+    let (mut s, _) = branched();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":60 * GRID_NM,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let mut project = s.project().unwrap().clone();
+    let isolated = project.symbols().last().unwrap().id();
+    let wires: BTreeSet<String> = project.wires().iter().map(|wire| wire.id()).collect();
+    project.numeric_id_high_water = Some(crate::MAX_OBJECT_ID);
+    let project = Arc::new(project);
+    let wired = Selection::one_symbol("symbol-2".into());
+    for (command, mut params) in [
+        (DELETE_SYMBOL, json!({"symbol":isolated})),
+        (DELETE_ITEMS, json!({"items":Selection::one_symbol(isolated.clone())})),
+        (DELETE_ITEMS, json!({"items":Selection { wires, ..Selection::default() }})),
+        (DELETE_ITEMS, json!({"items":wired})),
+        (DELETE_SYMBOL, json!({"symbol":"symbol-2"})),
+    ] {
+        let keeps = params["symbol"] == "symbol-2" || params["items"] == json!(wired);
+        s.open_snapshot(project.clone());
+        let before = s.snapshot().unwrap();
+        params["keep_wires"] = json!(true);
+        params["expected_revision"] = json!(s.revision());
+        let result = s.apply(command, &params);
+        if keeps {
+            assert!(result.unwrap_err().to_string().contains("exhausted"), "{command}");
+            assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()), "{command}");
+        } else {
+            result.unwrap();
+        }
+    }
+}
