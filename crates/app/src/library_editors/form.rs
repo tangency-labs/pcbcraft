@@ -33,6 +33,16 @@ impl Draft {
             });
             // Every setting is optional; the metadata edit always sends the complete record.
             value["assembly_label"] = serde_json::to_value(item.assembly_label.unwrap_or_default()).unwrap_or_else(|_| json!({}));
+            value["courtyard_required"] = json!(item.courtyard_required);
+        }
+        // Absent heights are shown as empty fields; an empty field keeps the height unset.
+        for key in ["graphic", "artwork"] {
+            if let Some(outline) = value.get_mut(key).and_then(Value::as_object_mut)
+                && outline.get("purpose").and_then(Value::as_str) == Some("courtyard")
+            {
+                outline.entry("height_min_nm").or_insert(Value::Null);
+                outline.entry("height_max_nm").or_insert(Value::Null);
+            }
         }
         if let Some(pad) = value.get_mut("pad").and_then(Value::as_object_mut) {
             pad.entry("corner_radius_nm").or_insert(json!(0));
@@ -289,6 +299,23 @@ impl Draft {
         response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
     }
 
+    /// Render the buffered height band fields for a selected courtyard outline. An empty
+    /// minimum means the board surface and an empty maximum means unlimited.
+    /// Returns `true` when Enter was pressed while either field had focus.
+    pub(super) fn show_courtyard_heights(&mut self, ui: &mut Ui, scope: &str) -> bool {
+        let Some(artwork) = self.value.get("artwork") else {
+            return false;
+        };
+        let initial = |key: &str| artwork.get(key).and_then(Value::as_i64).map(|nm| format!("{}", nm as f64 / 1_000_000.0)).unwrap_or_default();
+        let (min_init, max_init) = (initial("height_min_nm"), initial("height_max_nm"));
+        let min_field = self.numbers.entry(".artwork.height_min_nm".into()).or_insert_with(|| (min_init.clone(), min_init));
+        let min_resp = properties::named_text(ui, &label(".artwork.height_min_nm"), &mut min_field.1, format!("{scope}:height_min"));
+        let max_field = self.numbers.entry(".artwork.height_max_nm".into()).or_insert_with(|| (max_init.clone(), max_init));
+        let max_resp = properties::named_text(ui, &label(".artwork.height_max_nm"), &mut max_field.1, format!("{scope}:height_max"));
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        enter && (min_resp.lost_focus() || max_resp.lost_focus())
+    }
+
     /// Render the buffered layer purpose selector for a selected courtyard outline.
     pub(super) fn show_courtyard_purpose(&mut self, ui: &mut Ui, scope: &str) {
         let Some(Value::String(purpose)) = self.value.get_mut("artwork").and_then(|a| a.get_mut("purpose")) else {
@@ -409,6 +436,11 @@ fn label(path: &str) -> String {
         return if axis == "x_nm" { "Reference X offset (mm)" } else { "Reference Y offset (mm)" }.into();
     }
     match path {
+        "symbol_settings.defaults.metadata.attributes.do_not_populate" => return "Do not populate".into(),
+        "symbol_settings.defaults.metadata.attributes.exclude_from_board" => return "Exclude from board".into(),
+        "symbol_settings.defaults.metadata.attributes.exclude_from_bom" => return "Exclude from bill of materials".into(),
+        "symbol_settings.defaults.metadata.attributes.exclude_from_position_files" => return "Exclude from pick-and-place files".into(),
+        "symbol_settings.defaults.metadata.attributes.exclude_from_simulation" => return "Exclude from simulation".into(),
         "assembly_label.position.x_nm" => return "Assembly label X (mm)".into(),
         "assembly_label.position.y_nm" => return "Assembly label Y (mm)".into(),
         "assembly_label.rotation" => return "Assembly label rotation (°)".into(),
@@ -434,11 +466,14 @@ fn label(path: &str) -> String {
             "plated_slot" => "Slot".into(),
             "rotation_mdeg" => "Rotation (°)".into(),
             "stroke_nm" => "Stroke (mm)".into(),
+            "height_min_nm" => "Minimum height (mm)".into(),
+            "height_max_nm" => "Maximum height (mm)".into(),
             "name_height_nm" => "Name size (mm)".into(),
             "number_height_nm" => "Number size (mm)".into(),
             "name_offset_nm" => "Name offset (mm)".into(),
             "show_name" => "Show name".into(),
             "show_number" => "Show number".into(),
+            "courtyard_required" => "Require courtyard".into(),
             "appearance" | "geometry" | "artwork" => String::new(),
             "at" | "center" | "hole" | "pad" | "graphic" | "path" | "points" => String::new(),
             "number" => "Number".into(),
@@ -539,7 +574,7 @@ fn fields(
                 properties::named_choice(ui, &label(path), egui::Id::unique(path), text, &options, &handle());
             }
         }
-        Value::Null if path.ends_with("drill_nm") => {
+        Value::Null if path.ends_with("drill_nm") || optional_height(path) => {
             let field = numbers.entry(path.into()).or_insert_with(|| (String::new(), String::new()));
             properties::named_text(ui, &label(path), &mut field.1, handle());
         }
@@ -555,7 +590,7 @@ fn fields(
 /// Resolve buffered numeric text without changing the draft after a parse failure.
 fn resolve(value: &mut Value, numbers: &BTreeMap<String, (String, String)>, path: &str) -> Result<(), String> {
     if let Some((_, text)) = numbers.get(path) {
-        if text.trim().is_empty() && path.ends_with("drill_nm") {
+        if text.trim().is_empty() && (path.ends_with("drill_nm") || optional_height(path)) {
             *value = Value::Null;
             return Ok(());
         }
@@ -583,6 +618,11 @@ fn resolve(value: &mut Value, numbers: &BTreeMap<String, (String, String)>, path
         _ => {}
     }
     Ok(())
+}
+
+/// Courtyard heights are optional lengths, left unset by an empty field.
+fn optional_height(path: &str) -> bool {
+    path.ends_with("height_min_nm") || path.ends_with("height_max_nm")
 }
 
 /// Native serialization order is stable for Git; form order instead follows how dimensions
@@ -615,8 +655,13 @@ fn priority(key: &str) -> usize {
         "copper",
         "drill_nm",
         "rotation",
+        "graphic",
+        "purpose",
+        "height_min_nm",
+        "height_max_nm",
         "reference_prefix",
         "default_value",
+        "courtyard_required",
         "license",
         "source",
     ]
@@ -862,6 +907,8 @@ mod assembly_label_form_tests {
             width_nm: 1_600_000,
             height_nm: 800_000,
             rotation: 0,
+            height_min_nm: None,
+            height_max_nm: None,
         };
         session.execute(session.revision(), Action::Insert { primitive: Primitive::Outline { graphic: body } }).unwrap();
         assert!(session.snapshot().footprint().is_err());
@@ -890,7 +937,7 @@ mod assembly_label_form_tests {
         assert_eq!(saved.position.map(|position| position.x_nm), Some(1_500_000));
         assert_eq!(saved.rotation, Some(90));
         assert_eq!(saved.size.map(|size| (size.height_nm, size.stroke_width_nm)), Some((800_000, 100_000)));
-        assert_eq!(session.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/21");
+        assert_eq!(session.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/22");
 
         let mut draft = Draft::new(&session.snapshot(), None, session.revision());
         assert_eq!(draft.value["assembly_label"]["rotation"], 90);
@@ -903,7 +950,7 @@ mod assembly_label_form_tests {
         draft.value["assembly_label"] = json!({});
         session.execute(session.revision(), draft.action().unwrap()).unwrap();
         assert_eq!(session.snapshot().assembly_label, None, "a reset label uses the defaults");
-        assert_eq!(session.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/21");
+        assert_eq!(session.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/22");
     }
 
     /// Extreme pad extents whose raw bounding-box centre exceeds the ±100 mm offset limit still

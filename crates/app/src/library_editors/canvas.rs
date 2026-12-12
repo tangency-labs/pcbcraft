@@ -742,7 +742,7 @@ impl Document {
             return Ok(if item.kind == Kind::Symbol {
                 Primitive::Graphic { graphic }
             } else {
-                Primitive::Artwork { artwork: foot::Artwork { purpose: self.drawing_purpose, graphic } }
+                Primitive::Artwork { artwork: foot::Artwork { purpose: self.drawing_purpose, graphic, height_min_nm: None, height_max_nm: None } }
             });
         }
         primitive(item, kind, start, end)
@@ -921,7 +921,8 @@ impl Document {
         // Keyboard commands follow the same rule as the tool reset above: a batch from an
         // unfocused viewport carries no key intent the canvas may act on, so no handler —
         // including the destructive M/E/Delete/Enter keys and Escape — may read key_pressed.
-        let keyboard_active = active && ui.is_enabled() && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.focused);
+        let browser_focus = workspace::browser_has_keyboard_focus(ui.ctx());
+        let keyboard_active = active && ui.is_enabled() && (!ui.ctx().egui_wants_keyboard_input() || browser_focus) && ui.input(|i| i.focused);
         let escape_pressed = keyboard_active && ui.input(|i| i.key_pressed(egui::Key::Escape));
         // Cancel before pointer release can commit a drag. Keyboard actions below still
         // see the tool that was active before Escape until they reach that key event.
@@ -1220,7 +1221,7 @@ impl Document {
         {
             self.tool = Tool::Select;
         }
-        if keyboard_active && over {
+        if keyboard_active && (over || (browser_focus && !egui::Popup::is_any_open(ui.ctx()))) {
             self.dispatch_canvas_keys(
                 ui,
                 &item,
@@ -1565,7 +1566,7 @@ fn graphic_object(points: Vec<Point>, closed: bool, kind: Kind, purpose: Graphic
         stroke_nm,
         fill: if closed && kind == Kind::Symbol { drawing_fill } else { Fill::None },
     };
-    if kind == Kind::Symbol { Primitive::Graphic { graphic } } else { Primitive::Artwork { artwork: foot::Artwork { purpose, graphic } } }
+    if kind == Kind::Symbol { Primitive::Graphic { graphic } } else { Primitive::Artwork { artwork: foot::Artwork::new(purpose, graphic) } }
 }
 
 /// Allocate the lowest electrical number no unit uses through the engine's shared allocator, so
@@ -2569,6 +2570,8 @@ mod tests {
             width_nm: 1_600_000,
             height_nm: 800_000,
             rotation: 0,
+            height_min_nm: None,
+            height_max_nm: None,
         };
         doc.execute(1, Action::Insert { primitive: Primitive::Outline { graphic: body } }).unwrap();
         let item = doc.session.snapshot();
@@ -2691,6 +2694,7 @@ mod tests {
                 source: pcbcraft_engine::authoring::courtyard::CourtyardSource::PadsAndBody,
                 stroke_nm: pcbcraft_engine::authoring::courtyard::DEFAULT_STROKE_NM,
                 replace_existing: true,
+                discard_height_bands: false,
             },
         )
         .unwrap();
@@ -2722,6 +2726,7 @@ mod tests {
                 source: pcbcraft_engine::authoring::courtyard::CourtyardSource::PadsAndBody,
                 stroke_nm: pcbcraft_engine::authoring::courtyard::DEFAULT_STROKE_NM,
                 replace_existing: true,
+                discard_height_bands: false,
             },
         )
         .unwrap();
@@ -2937,6 +2942,7 @@ mod tests {
                     source: pcbcraft_engine::authoring::courtyard::CourtyardSource::PadsAndBody,
                     stroke_nm: pcbcraft_engine::authoring::courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();

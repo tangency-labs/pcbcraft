@@ -19,16 +19,22 @@ mod archive;
 pub(crate) mod assets;
 pub use archive::ArchiveEncoder;
 mod documents;
-pub(crate) use documents::{BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, check_board_document_size, document_row_framing_bytes};
 #[cfg(test)]
-pub(crate) use documents::{historical_documents, take_board_record_writes};
+pub(crate) use documents::{
+    BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURVED_DRAWING_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, LOCAL_NETS_BOARD_FORMAT,
+    MATCHING_MULTI_LAYER_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, MULTI_LAYER_ZONE_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT,
+    POUR_KEEPOUT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT,
+    ZONE_MIN_WIDTH_BOARD_FORMAT, historical_documents, take_board_record_writes,
+};
+pub(crate) use documents::{BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, check_board_document_size, document_row_framing_bytes};
 pub mod layout;
 mod part_group_storage;
 pub use documents::{
     CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,
-    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT,
-    convert_legacy_documents, decode_documents, document_format, encode_documents, has_current_write_formats, is_document_path, migrate_board_layout,
-    project_board_path, project_instances_path, project_layout_root, project_owns_variants, project_registered_board_id,
+    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT, SIMULATION_PROJECT_FORMAT,
+    VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents, document_format, encode_documents, has_current_write_formats,
+    is_document_path, migrate_board_layout, project_board_path, project_instances_path, project_layout_root, project_owns_variants,
+    project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -223,6 +229,8 @@ struct ComponentRecord<'a> {
     value: std::borrow::Cow<'a, str>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     metadata: Option<crate::schematic::fields::Metadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    simulation_source: Option<crate::schematic::source::SourceSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     part: Option<crate::part_instances::Record>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
@@ -419,6 +427,7 @@ fn migrate_to_4(document: Document2) -> Result<Document, String> {
             reference: record.reference.into(),
             value: record.value.into(),
             metadata: None,
+            simulation_source: None,
             part: None,
             no_connects: None,
             pin_functions: None,
@@ -570,6 +579,9 @@ impl Encoder {
         if project.sheets.iter().any(|sheet| sheet.wires.iter().any(|wire| wire.locked)) {
             return Err("wire locks require the split project format".into());
         }
+        if project.components.values().any(|c| c.simulation_source.is_some()) {
+            return Err("Simulation source settings require split documents or a packed archive.".into());
+        }
         if project.components.values().any(|c| !c.metadata.is_empty())
             || project.sheets.iter().any(|s| s.symbols.iter().any(|s| !s.field_layout.is_empty() || s.mirrored))
         {
@@ -701,6 +713,7 @@ impl Encoder {
                     reference: component.reference.as_str().into(),
                     value: component.value.as_str().into(),
                     metadata: None,
+                    simulation_source: None,
                     part: None,
                     no_connects: None,
                     pin_functions: None,
@@ -833,6 +846,9 @@ pub fn decode(bytes: &[u8]) -> Result<Arc<Project>, String> {
     if document.components.iter().any(|part| part.designator_locked.is_some()) {
         return Err("Designator locks require split project format 51.".into());
     }
+    if document.components.iter().any(|c| c.simulation_source.is_some()) {
+        return Err("Simulation source settings require split documents or a packed archive.".into());
+    }
     if document.components.iter().any(|c| c.metadata.is_some()) || document.sheet.symbols.iter().any(|s| s.field_layout.is_some()) {
         return Err("component fields and text appearance require split project/sheet formats 11/4".into());
     }
@@ -949,6 +965,9 @@ fn validate_with_hierarchy(
         }
         let metadata = record.metadata.unwrap_or_default();
         metadata.validate()?;
+        if record.simulation_source.is_some() && !definition.simulation.as_ref().is_some_and(|binding| binding.model.is_source()) {
+            return Err(format!("{} has settings without a simulation source model.", record.reference));
+        }
         components.insert(
             record.id,
             PartInstance {
@@ -959,6 +978,7 @@ fn validate_with_hierarchy(
                 value: record.value.into_owned(),
                 designator_locked: false,
                 metadata,
+                simulation_source: record.simulation_source,
                 part: None,
                 no_connects: BTreeMap::new(),
             },

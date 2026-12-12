@@ -190,6 +190,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | EXPORT_ASSEMBLY
             | crate::INSPECT_VARIANTS
             | crate::buses::INSPECT
+            | crate::schematic::sheet_inspect::INSPECT_SHEET
             | crate::BOM => json!({}),
             crate::EXPORT_BOM => json!({"format":"xlsx","grouped":true}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
@@ -200,6 +201,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             parameters::RESOLVE => json!({"text":"@project.Revision"}),
             annotation::PREVIEW => json!({"expected_revision":revision}),
             sheet_split::PREVIEW => json!({"items":{"symbols":[symbol.id()],"wires":[]},"name":"Split","expected_revision":revision}),
+            sheet_split::PREVIEW_MERGE => {
+                // A read: this one-sheet fixture has no child sheet to merge, so both hosts must
+                // give the same domain refusal, never a scope refusal.
+                let params = json!({"sheet":control.project().unwrap().sheet_target().id(),"expected_revision":revision});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::InvalidParams, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             crate::wire::cleanup::PREVIEW => {
                 json!({"items":{"symbols":[],"wires":[project.wires().last().unwrap().id()]},"expected_revision":revision})
             }
@@ -235,6 +247,18 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             PREVIEW_ASSEMBLY_PROFILE => json!({"board":board,"profile":profile,"revision":1,"expected_revision":revision}),
+            board::plane_zone::PREVIEW_PLANE_ZONE => {
+                // Without a plane default, both scopes must report the model's refusal.
+                let params = json!({"board":board,"layer":layer,"expected_revision":revision});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::InvalidParams, "{id}: {expected}");
+                assert!(expected.to_string().contains("plane default"), "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
+            board::circular_guide::INSPECT_GUIDES => json!({"board":board}),
             board::class_rules::ROUTE_RULES => json!({"at":{"x_nm":0,"y_nm":0},"layer":layer}),
             board::region::INSPECT_REGION => {
                 json!({"bounds":{"min":{"x_nm":-100_000_000,"y_nm":-100_000_000},"max":{"x_nm":100_000_000,"y_nm":100_000_000}},"layer":layer})
@@ -325,8 +349,13 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             nets::intent::INSPECT => json!({"version":1,"target":{"kind":"net_class","project":project.id(),"class":class}}),
             sources::SEARCH => json!({"query":"resistor"}),
             sources::RESOLVE_PART => json!({"library":"parts-demo","definition":"resistor","definition_revision":1}),
+            sources::REVIEW_PACKAGE_MAP => json!({"library":"parts-demo","definition":"resistor","definition_revision":1}),
             sources::READ_SYMBOL => json!({"symbol":symbol.id()}),
             sources::PARSE_QUANTITY => json!({"quantity":"resistance","value":"100 mΩ"}),
+            sources::COMPARE_PARTS => {
+                let part = json!({"kind":"part","library":"parts-demo","id":"resistor","revision":1});
+                json!({"candidates":[part,part]})
+            }
             sources::PREVIEW_PIN_REMAP => json!({"item":remap_item,"pins":[{"unit":"main","object":"1","number":"7"}]}),
             sources::PREVIEW_PIN_TABLE => json!({"text":"Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n"}),
             sources::CHECK_LAND_PATTERN_DEVIATION => json!({
@@ -405,11 +434,8 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             board::reference_check::CHECK => {
                 // A read: an absent track gives the same lookup failure on both hosts, never
-                // a scope refusal. The successful zone-fill check is in reference_check's tests.
-                let absent = Uuid::from_u128(0x263);
-                let registry = project.inspect_net_registry().unwrap();
-                let net = registry["nets"].as_array().and_then(|nets| nets.first()).and_then(|net| net["id"].as_str()).unwrap_or_default();
-                let params = json!({"board":board,"track":absent,"expected_revision":revision,"references":{"below":{"layer":layer,"net":net}}});
+                // a scope refusal. The successful zone-only check is in reference_check's tests.
+                let params = json!({"board":board,"track":Uuid::from_u128(0x263),"expected_revision":revision});
                 let expected = control.execute(id, &params).unwrap_err();
                 assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
                 for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {

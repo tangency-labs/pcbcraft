@@ -45,6 +45,12 @@ const USER_ARTWORK_ITEM_FORMAT: &str = "pcbcraft-library-item/10";
 const WINDOWED_PASTE_ITEM_FORMAT: &str = "pcbcraft-library-item/11";
 /// A version-9 symbol draft, which may carry the symbol's own `source` provenance record.
 const SOURCED_SYMBOL_FORMAT: &str = "pcbcraft-library-item/12";
+/// Library item format 11 plus courtyard height bands or a courtyard requirement.
+const COURTYARD_HEIGHT_ITEM_FORMAT: &str = "pcbcraft-library-item/13";
+/// A version-10 symbol draft with optional simulation model bindings.
+const SIMULATION_SYMBOL_FORMAT: &str = "pcbcraft-library-item/14";
+/// A version-11 symbol draft with semiconductor model parameters.
+const SEMICONDUCTOR_SYMBOL_FORMAT: &str = "pcbcraft-library-item/15";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -218,6 +224,8 @@ impl Primitive {
                         mirror_y: false,
                     })?,
                     purpose: artwork.purpose,
+                    height_min_nm: artwork.height_min_nm,
+                    height_max_nm: artwork.height_max_nm,
                 },
             },
             Self::Pin { number, name, electrical_type, alternates, at: p, appearance } => Self::Pin {
@@ -273,6 +281,9 @@ pub struct Item {
     pub defaults: Option<library::Defaults>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<library::parts::CategoryBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    /// Optional model binding. Its terminal IDs and parameters are validated when publishing a symbol.
+    pub simulation: Option<library::SimulationBinding>,
     pub unit: String,
     /// Native drawing order, whose first entry remains the default independently of the active editor unit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -291,6 +302,9 @@ pub struct Item {
     /// For a symbol it is the definition's own `source` record, kept across edits and forks and
     /// written back only by the version-9 symbol format.
     pub original_source: Option<footprint::Source>,
+    /// A footprint flag the library check uses to report pads drawn without a courtyard.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "footprint::present_true")]
+    pub courtyard_required: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_layers: Vec<crate::board::user_artwork::Layer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -319,7 +333,6 @@ pub struct Item {
     pub imported_body_models: Vec<crate::board::footprint_assets::BodyModel>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reference_images: Vec<crate::board::footprint_assets::ReferenceImage>,
-
     allocation: Allocation,
     #[serde(deserialize_with = "unique_objects")]
     pub objects: BTreeMap<u64, Primitive>,
@@ -504,10 +517,17 @@ pub enum Action {
         symbol_settings: Option<SymbolSettings>,
         #[serde(default)]
         footprint_reference: Option<FootprintReferenceSettings>,
+        /// Footprints only: set or clear the flag that makes the library check require a courtyard.
+        #[serde(default)]
+        courtyard_required: Option<bool>,
         /// Omission preserves the assembly label settings; an explicit null resets them to the defaults.
         /// Boxed so this rare edit does not enlarge every action.
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_assembly_label")]
         assembly_label: Option<Box<Option<footprint::AssemblyLabel>>>,
+    },
+    /// Replace the parameters of the symbol's existing semiconductor model.
+    SetSimulationParameters {
+        parameters: BTreeMap<String, String>,
     },
     /// Replace the footprint-local layer catalog and its artwork in one undoable edit.
     SetUserArtwork {
@@ -556,6 +576,10 @@ pub enum Action {
         stroke_nm: i64,
         #[serde(default = "courtyard::default_replace_existing")]
         replace_existing: bool,
+        /// When replaced outlines carry different height bands, give the new outline none
+        /// instead of refusing; a single shared band is always kept.
+        #[serde(default)]
+        discard_height_bands: bool,
     },
     Undo,
     Redo,
@@ -613,6 +637,7 @@ impl Item {
             behavior: None,
             defaults: None,
             category: None,
+            simulation: None,
             unit: "main".into(),
             unit_order: Vec::new(),
             other_units: BTreeMap::new(),
@@ -620,6 +645,7 @@ impl Item {
             reference_offset: None,
             assembly_label: None,
             original_source: None,
+            courtyard_required: false,
             user_layers: Vec::new(),
             layer_artwork: Vec::new(),
             fields: Vec::new(),
@@ -695,6 +721,8 @@ impl Item {
                         width_nm: 1_600_000,
                         height_nm: 800_000,
                         rotation: 0,
+                        height_min_nm: None,
+                        height_max_nm: None,
                     },
                 },
             );
@@ -742,6 +770,7 @@ impl Item {
         item.behavior = definition.behavior.clone();
         item.defaults = definition.defaults.clone();
         item.category = definition.category.clone();
+        item.simulation = definition.simulation.clone();
         item.original_source = definition.source.clone();
         item.allocation.object = 0;
         for unit in &definition.units {
@@ -781,6 +810,8 @@ impl Item {
             item.format = MULTI_UNIT_FORMAT.into();
         }
         match definition.format() {
+            library::SYMBOL_FORMAT_V10 => item.format = SIMULATION_SYMBOL_FORMAT.into(),
+            library::SYMBOL_FORMAT_V11 => item.format = SEMICONDUCTOR_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V9 => item.format = SOURCED_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V8 => item.format = WIDE_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V7 => item.format = SHARED_CONTACT_FORMAT.into(),
@@ -823,6 +854,7 @@ impl Item {
         item.license = definition.license.clone();
         item.reference_font = definition.reference.clone();
         item.reference_offset = definition.reference_offset;
+        item.courtyard_required = definition.courtyard_required;
         item.assembly_label = definition.assembly_label;
         item.original_source = Some(definition.source.clone());
         item.user_layers.clone_from(&definition.user_layers);
@@ -863,10 +895,30 @@ impl Item {
         }
     }
 
+    /// Whether the draft contains at least one courtyard outline or courtyard artwork primitive.
+    pub(crate) fn has_courtyard(&self) -> bool {
+        self.objects.values().any(courtyard::is_courtyard_primitive)
+    }
+
+    /// Whether the draft records a courtyard height band or requires a courtyard; only
+    /// [`COURTYARD_HEIGHT_ITEM_FORMAT`] carries these fields.
+    fn has_courtyard_height_content(&self) -> bool {
+        self.courtyard_required
+            || self.objects.values().any(|object| match object {
+                Primitive::Artwork { artwork } => artwork.has_height(),
+                Primitive::Outline { graphic } => graphic.has_height(),
+                _ => false,
+            })
+    }
+
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     /// Choose the authoring format that can retain the complete definition, including analytic lands and pad groups.
-    /// Separate paste openings select format 11, which keeps every format 10 feature.
+    /// Courtyard height content selects format 13 (keeping every format 11 feature); separate paste openings select
+    /// format 11 (keeping every format 10 feature), so drafts without either keep their existing format and bytes.
     fn footprint_format(&self) -> &'static str {
+        if self.has_courtyard_height_content() {
+            return COURTYARD_HEIGHT_ITEM_FORMAT;
+        }
         if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.has_paste_openings())) {
             return WINDOWED_PASTE_ITEM_FORMAT;
         }
@@ -987,6 +1039,8 @@ impl Item {
             }
             let terminals: Vec<_> = terminal_order.iter().map(|id| &terminal_map[id]).collect();
             let format = match self.format.as_str() {
+                SIMULATION_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V10,
+                SEMICONDUCTOR_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V11,
                 SOURCED_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V9,
                 WIDE_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V8,
                 SHARED_CONTACT_FORMAT => library::SYMBOL_FORMAT_V7,
@@ -1006,6 +1060,9 @@ impl Item {
             }
             if let Some(source) = &self.original_source {
                 value["source"] = json!(source);
+            }
+            if let Some(binding) = &self.simulation {
+                value["simulation"] = json!(binding);
             }
             if draft {
                 library::read_saved_draft(value.clone())?;
@@ -1030,7 +1087,7 @@ impl Item {
                 }
             }
             // Upgrade any legacy opposite-face land into a per-layer pad stack before writing
-            // format 21; an invalid pad carrying both representations stays untouched for validation.
+            // format 22; an invalid pad carrying both representations stays untouched for validation.
             for pad in &mut pads {
                 pad.adopt_legacy_stack();
             }
@@ -1066,6 +1123,7 @@ impl Item {
                 reference_offset: self.reference_offset,
                 orientation: None,
                 assembly_label: self.assembly_label,
+                courtyard_required: self.courtyard_required,
             };
             if draft {
                 definition.validate_draft()?;
@@ -1080,7 +1138,15 @@ impl Item {
     pub(super) fn max_objects(&self) -> usize {
         match self.kind {
             Kind::Symbol
-                if matches!(self.format.as_str(), EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SOURCED_SYMBOL_FORMAT) =>
+                if matches!(
+                    self.format.as_str(),
+                    EXACT_SYMBOL_FORMAT
+                        | SHARED_CONTACT_FORMAT
+                        | WIDE_SYMBOL_FORMAT
+                        | SOURCED_SYMBOL_FORMAT
+                        | SIMULATION_SYMBOL_FORMAT
+                        | SEMICONDUCTOR_SYMBOL_FORMAT
+                ) =>
             {
                 MAX_EXACT_SYMBOL_OBJECTS
             }
@@ -1115,14 +1181,26 @@ impl Item {
                 | WIDE_SYMBOL_FORMAT
                 | PADSTACK_ITEM_FORMAT
                 | USER_ARTWORK_ITEM_FORMAT
-                | SOURCED_SYMBOL_FORMAT
+                | SIMULATION_SYMBOL_FORMAT
+                | SEMICONDUCTOR_SYMBOL_FORMAT
                 | WINDOWED_PASTE_ITEM_FORMAT
+                | SOURCED_SYMBOL_FORMAT
+                | COURTYARD_HEIGHT_ITEM_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
-            || (self.kind == Kind::Symbol && self.original_source.is_some() && self.format != SOURCED_SYMBOL_FORMAT)
+            || (self.kind == Kind::Symbol
+                && self.original_source.is_some()
+                && !matches!(self.format.as_str(), SOURCED_SYMBOL_FORMAT | SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT))
+            || (self.simulation.is_some()
+                && (self.kind != Kind::Symbol || !matches!(self.format.as_str(), SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT)))
             || (self.kind == Kind::Symbol
                 && matches!(
                     self.format.as_str(),
-                    NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT | USER_ARTWORK_ITEM_FORMAT | WINDOWED_PASTE_ITEM_FORMAT
+                    NPTH_FORMAT
+                        | SLOT_FORMAT
+                        | PADSTACK_ITEM_FORMAT
+                        | USER_ARTWORK_ITEM_FORMAT
+                        | WINDOWED_PASTE_ITEM_FORMAT
+                        | COURTYARD_HEIGHT_ITEM_FORMAT
                 ))
             || (self.kind != Kind::Footprint
                 && (!self.user_layers.is_empty()
@@ -1142,7 +1220,13 @@ impl Item {
             || self.assembly_label.is_some_and(|label| label.validate().is_err())
             || (!matches!(
                 self.format.as_str(),
-                PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SOURCED_SYMBOL_FORMAT
+                PIN_FUNCTION_FORMAT
+                    | EXACT_SYMBOL_FORMAT
+                    | SHARED_CONTACT_FORMAT
+                    | WIDE_SYMBOL_FORMAT
+                    | SOURCED_SYMBOL_FORMAT
+                    | SIMULATION_SYMBOL_FORMAT
+                    | SEMICONDUCTOR_SYMBOL_FORMAT
             ) && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
             || (!self.unit_order.is_empty()
@@ -1165,7 +1249,7 @@ impl Item {
             || self.reference_prefix.len() > 4
             || self.default_value.len() > 256
             || self.unit.len() > 64
-            || (self.kind == Kind::Symbol && self.reference_offset.is_some())
+            || (self.kind == Kind::Symbol && (self.reference_offset.is_some() || self.courtyard_required))
             || serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?.len() >= MAX_BYTES
         {
             return Err("Invalid or oversized native library item.".into());
@@ -1232,7 +1316,22 @@ impl Item {
         if bytes.len() > MAX_BYTES {
             return Err("Library item exceeds the 1 MiB limit.".into());
         }
+        let scope = footprint::HeightKeyScope::enter();
         let mut item: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if scope.saw_null() && (item.kind != Kind::Footprint || item.format != COURTYARD_HEIGHT_ITEM_FORMAT) {
+            return Err("Invalid or oversized native library item.".into());
+        }
+        // Prototype simulation drafts occupied /13 and /14. Their binding distinguishes
+        // them from /13 footprint drafts and the published /14 primitive symbol envelope.
+        if item.kind == Kind::Symbol
+            && let Some(binding) = &item.simulation
+        {
+            match (item.format.as_str(), binding.model.semiconductor().is_some()) {
+                (COURTYARD_HEIGHT_ITEM_FORMAT, false) => item.format = SIMULATION_SYMBOL_FORMAT.into(),
+                (SIMULATION_SYMBOL_FORMAT, true) => item.format = SEMICONDUCTOR_SYMBOL_FORMAT.into(),
+                _ => {}
+            }
+        }
         if item.unit_order.is_empty() && !item.other_units.is_empty() {
             item.unit_order = std::iter::once(item.unit.clone()).chain(item.other_units.keys().cloned()).collect();
             item.unit_order.sort();
@@ -1443,7 +1542,13 @@ impl Session {
                         }
                         if !matches!(
                             next.format.as_str(),
-                            PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SOURCED_SYMBOL_FORMAT
+                            PIN_FUNCTION_FORMAT
+                                | EXACT_SYMBOL_FORMAT
+                                | SHARED_CONTACT_FORMAT
+                                | WIDE_SYMBOL_FORMAT
+                                | SOURCED_SYMBOL_FORMAT
+                                | SIMULATION_SYMBOL_FORMAT
+                                | SEMICONDUCTOR_SYMBOL_FORMAT
                         ) {
                             next.format = MULTI_UNIT_FORMAT.into();
                         }
@@ -1531,6 +1636,15 @@ impl Session {
                             }
                         }
                     }
+                    Action::SetSimulationParameters { parameters } => {
+                        let binding = next
+                            .simulation
+                            .as_mut()
+                            .filter(|binding| binding.model.semiconductor().is_some())
+                            .ok_or("This symbol has no semiconductor model.")?;
+                        library::validate_simulation_parameters(&parameters)?;
+                        binding.parameters = parameters;
+                    }
                     Action::Metadata {
                         name,
                         license,
@@ -1539,6 +1653,7 @@ impl Session {
                         default_value,
                         symbol_settings,
                         footprint_reference,
+                        courtyard_required,
                         assembly_label,
                     } => {
                         next.name = name;
@@ -1556,7 +1671,7 @@ impl Session {
                                 next.category = category;
                             }
                             if let Some(source) = settings.source {
-                                if source.is_some() {
+                                if source.is_some() && !matches!(next.format.as_str(), SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT) {
                                     next.format = SOURCED_SYMBOL_FORMAT.into();
                                 }
                                 next.original_source = source;
@@ -1573,6 +1688,12 @@ impl Session {
                                 next.reference_font = None;
                                 next.reference_offset = None;
                             }
+                        }
+                        if let Some(required) = courtyard_required {
+                            if next.kind != Kind::Footprint {
+                                return Err("A courtyard requirement needs a footprint document.".into());
+                            }
+                            next.courtyard_required = required;
                         }
                         if let Some(label) = assembly_label.map(|label| *label) {
                             if next.kind != Kind::Footprint && label.is_some() {
@@ -1640,12 +1761,13 @@ impl Session {
                         }
                         next.mechanical_slots = mechanical_slots;
                     }
-                    Action::GenerateCourtyard { clearance_nm, source, stroke_nm, replace_existing } => {
+                    Action::GenerateCourtyard { clearance_nm, source, stroke_nm, replace_existing, discard_height_bands } => {
                         if next.kind != Kind::Footprint {
                             return Err("Courtyard generation is only available for footprint definitions.".into());
                         }
-                        let primitive = courtyard::generate(&next, clearance_nm, source, stroke_nm)?;
+                        let mut primitive = courtyard::generate(&next, clearance_nm, source, stroke_nm)?;
                         if replace_existing {
+                            courtyard::apply_replaced_height_bounds(&next, &mut primitive, discard_height_bands)?;
                             next.objects.retain(|_, existing| !courtyard::is_courtyard_primitive(existing));
                         }
                         next.objects.insert(cursor, primitive);
@@ -1692,7 +1814,13 @@ impl Session {
                 }
                 if !matches!(
                     next.format.as_str(),
-                    PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SOURCED_SYMBOL_FORMAT
+                    PIN_FUNCTION_FORMAT
+                        | EXACT_SYMBOL_FORMAT
+                        | SHARED_CONTACT_FORMAT
+                        | WIDE_SYMBOL_FORMAT
+                        | SOURCED_SYMBOL_FORMAT
+                        | SIMULATION_SYMBOL_FORMAT
+                        | SEMICONDUCTOR_SYMBOL_FORMAT
                 ) && next.has_alternate_functions()
                 {
                     next.format = PIN_FUNCTION_FORMAT.into();
@@ -1803,6 +1931,7 @@ impl Item {
 }
 
 /// Supply the stable operation identifier recorded in a change result.
+/// Return the stable command name used in authoring results and operation logs.
 fn action_name(action: &Action) -> &'static str {
     match action {
         Action::SelectUnit { .. } => "select_unit",
@@ -1820,6 +1949,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::Paste { .. } => "paste",
         Action::Array { .. } => "array",
         Action::Metadata { .. } => "metadata",
+        Action::SetSimulationParameters { .. } => "set_simulation_parameters",
         Action::SetUserArtwork { .. } => "set_user_artwork",
         Action::SetFootprintOutline { .. } => "set_footprint_outline",
         Action::SetFootprintFields { .. } => "set_footprint_fields",
@@ -2064,6 +2194,40 @@ mod tests {
         assert!(draft.native().is_err());
     }
 
+    /// Combining a pad stack with courtyard metadata uses library-item/13 and footprint/22,
+    /// while clearing the courtyard metadata restores library-item/9 and keeps footprint/22.
+    #[test]
+    fn pad_stack_with_courtyard_height_uses_current_formats_and_reverts_when_cleared() {
+        use crate::board::padstack::{LayerFeature, PadStack};
+
+        let definition = footprint::basic_components("header-1x02-254").unwrap();
+        let mut draft = Item::from_footprint(&definition).unwrap();
+        let Primitive::Pad { pad } = draft.objects.get_mut(&2).unwrap() else { panic!("expected pad") };
+        pad.pad_stack = Some(Box::new(PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() }));
+        draft.refresh_footprint_format();
+        assert_eq!(draft.format, PADSTACK_ITEM_FORMAT);
+        assert_eq!(draft.export_native().unwrap()["format"], footprint::CURRENT_FORMAT);
+
+        draft.courtyard_required = true;
+        draft.assembly_label = Some(footprint::AssemblyLabel { rotation: Some(90), ..Default::default() });
+        draft.refresh_footprint_format();
+        assert_eq!(draft.format, COURTYARD_HEIGHT_ITEM_FORMAT);
+        let exported = draft.export_native().unwrap();
+        assert_eq!(exported["format"], footprint::CURRENT_FORMAT);
+        assert_eq!(exported["courtyard_required"], true);
+        assert_eq!(exported["assembly_label"], serde_json::json!({"rotation": 90}));
+        assert_eq!(exported["pads"][1]["pad_stack"]["mounting_mask"]["kind"], "omitted");
+        let parsed = footprint::read_saved(&serde_json::to_vec(&exported).unwrap()).unwrap();
+        assert!(parsed.has_padstacks() && parsed.has_height_content() && parsed.assembly_label.is_some());
+        let reopened = Item::edit_footprint(&parsed).unwrap();
+        assert_eq!(reopened.format, COURTYARD_HEIGHT_ITEM_FORMAT);
+
+        draft.courtyard_required = false;
+        draft.refresh_footprint_format();
+        assert_eq!(draft.format, PADSTACK_ITEM_FORMAT);
+        assert_eq!(draft.export_native().unwrap()["format"], footprint::CURRENT_FORMAT);
+    }
+
     /// Opening the wrong PCBcraft file names what it is and the next step instead of the parser's
     /// missing-field text (#615); unrelated or damaged input keeps the parser detail.
     #[test]
@@ -2280,5 +2444,22 @@ mod tests {
         let mut alias = serde_json::to_value(&original).unwrap();
         alias["objects"] = json!({"01":original.objects[&1]});
         assert!(Item::decode(&serde_json::to_vec(&alias).unwrap()).is_err());
+    }
+}
+#[test]
+/// Cover the two prototype migrations and the unchanged courtyard draft assignment.
+fn simulation_draft_formats_upgrade_without_reusing_the_footprint_envelope() {
+    for (text, old, current) in [
+        (include_str!("../../../libraries/simulation/symbols/voltage-source.json"), COURTYARD_HEIGHT_ITEM_FORMAT, SIMULATION_SYMBOL_FORMAT),
+        (include_str!("../../../libraries/simulation/symbols/npn.json"), SIMULATION_SYMBOL_FORMAT, SEMICONDUCTOR_SYMBOL_FORMAT),
+    ] {
+        let symbol = library::parse_symbol(text).unwrap();
+        let draft = Item::from_symbol(&symbol).unwrap();
+        assert_eq!(draft.format, current);
+        let mut prototype = serde_json::to_value(&draft).unwrap();
+        prototype["format"] = json!(old);
+        let reopened = Item::decode(&serde_json::to_vec(&prototype).unwrap()).unwrap();
+        assert_eq!(reopened.format, current);
+        assert_eq!(reopened.native().unwrap(), draft.native().unwrap());
     }
 }

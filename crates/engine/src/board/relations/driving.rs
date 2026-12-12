@@ -128,6 +128,8 @@ pub(super) fn drive(
     let Some(axis) = row.kind.driving_axis() else {
         let message = if row.kind == Kind::Aligned {
             "Slanted distances only measure; they cannot place a part."
+        } else if row.last_resolved.into_iter().any(super::Witness::slanted) {
+            "Distances to a slanted edge only measure; they cannot place a part."
         } else {
             "Only horizontal and vertical dimensions can place a part."
         };

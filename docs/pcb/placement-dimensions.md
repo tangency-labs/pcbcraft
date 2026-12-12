@@ -5,6 +5,37 @@ the board origin or a feature of one footprint first, a feature of another
 footprint second. `pcb.add_relation` adds it as a reference, which only
 measures. `pcb.relations` lists each one with its live measure.
 
+## Slanted edges
+
+A footprint or pad turned by any whole degree offers its pad and courtyard
+edges, not only at quarter turns. Pad edges come from rectangle and rounded
+rectangle pads (a rounded pad offers the straight part of each side, and none
+when a side has no straight part). Round, oval and polygon pads offer none.
+Courtyard edges come from a courtyard drawn as one rectangle with no courtyard
+artwork. On a pad or courtyard turned off the axes, a side whose straight part is
+under a micrometre offers no edge (axis-aligned edges have no minimum), because one degree more or less would give nearly the
+same whole-nanometre ends. A point-to-edge (`point_edge`) or edge-to-edge (`gap`) dimension on a
+slanted edge measures the signed perpendicular distance, rounded to whole
+nanometres. `pcb.relations` reports it
+as `{"kind": "perpendicular", "signed_nm": N, "witnesses": [...]}`. On an edge
+along a board axis the measure stays a `projection` on `x` or `y`.
+
+- The sign is second pick minus first along the edge normal whose x + y is
+  positive (on a 45-degree tie, the one with a positive y). An edge whose
+  whole-nanometre ends put it within a few nanometres of 45 degrees counts as a
+  tie, so rounding never reverses the sign. A near-vertical edge therefore
+  measures along +x and a near-horizontal edge along +y, as the axis edges do.
+  An edge-to-edge dimension uses the normal of its first edge.
+- An edge-to-edge dimension needs parallel edges. A turn that takes one edge
+  out of parallel loses the dimension, and a new one between edges that are not
+  parallel is refused (`lost_reference`).
+- Turning a part keeps its point-to-edge dimensions, and its edge-to-edge
+  dimensions whose edges stay parallel, while the edge stays available (a turned
+  side under a micrometre offers none): they measure across the slanted edge
+  and move nothing.
+- A dimension on a slanted edge only measures. Making it driving is refused
+  (`not_driving`) with the reason.
+
 ## Driving dimensions
 
 A horizontal or vertical dimension can be driving. Its value then places the
@@ -64,7 +95,13 @@ moves, locks and DRC are unchanged.
 
 ## Storage
 
-A board with a driving dimension saves as board format `pcbcraft-board/80`, or
-`pcbcraft-board/82` when a zone also sets an unconnected-island area limit.
-Boards with reference dimensions only keep their earlier format and bytes. See
+A board where a dimension stores a slanted edge saves as `pcbcraft-board/87`,
+even when it also has a driving dimension, via stitch groups, drawing arcs,
+reference intent or exact lineage. Without a slanted edge, via stitch groups save
+as `pcbcraft-board/86`, then drawing arcs as `pcbcraft-board/85`, then
+reference intent as `pcbcraft-board/83` (or `pcbcraft-board/84` with exact
+lineage), ahead of the driving formats. Otherwise a board with a driving dimension
+saves as board format `pcbcraft-board/80`, or `pcbcraft-board/82` when a zone
+also sets an unconnected-island area limit. Boards with reference dimensions only
+and no slanted edge keep their earlier format and bytes. See
 [native project storage](../formats/native-project-storage.md#reference-only-board-relations).

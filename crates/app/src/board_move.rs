@@ -229,7 +229,7 @@ impl PcbApp {
             return false;
         }
         if let Some(board) = view.board.target.and_then(|target| project.board_view(target))
-            && let Err(error) = board.require_linear_copper()
+            && let Err(error) = board.require_no_teardrops()
         {
             view.board.movement = State::default();
             view.board.move_requested = false;

@@ -1,0 +1,126 @@
+{
+  "format": "pcbcraft-symbol/10",
+  "id": "voltage-source",
+  "revision": 2,
+  "name": "Voltage source",
+  "reference_prefix": "V",
+  "default_value": "Voltage source",
+  "defaults": {
+    "metadata": {
+      "fields": {},
+      "attributes": {
+        "do_not_populate": false,
+        "exclude_from_bom": true,
+        "exclude_from_board": true,
+        "exclude_from_simulation": false,
+        "exclude_from_position_files": true
+      }
+    },
+    "field_layout": {}
+  },
+  "terminals": [
+    {
+      "id": "1",
+      "name": "+",
+      "electrical_type": "passive"
+    },
+    {
+      "id": "2",
+      "name": "−",
+      "electrical_type": "passive"
+    }
+  ],
+  "units": [
+    {
+      "id": "main",
+      "drawing": [
+        {
+          "type": "circle",
+          "center_nm": [
+            0,
+            0
+          ],
+          "radius_nm": 3810000
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            0,
+            -7620000
+          ],
+          "to_nm": [
+            0,
+            -3810000
+          ]
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            0,
+            3810000
+          ],
+          "to_nm": [
+            0,
+            7620000
+          ]
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            -1120000,
+            -1260000
+          ],
+          "to_nm": [
+            1120000,
+            -1260000
+          ]
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            0,
+            -2380000
+          ],
+          "to_nm": [
+            0,
+            -140000
+          ]
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            -1120000,
+            1260000
+          ],
+          "to_nm": [
+            1120000,
+            1260000
+          ]
+        }
+      ],
+      "pins": [
+        {
+          "terminal": "1",
+          "at_nm": [
+            0,
+            -7620000
+          ]
+        },
+        {
+          "terminal": "2",
+          "at_nm": [
+            0,
+            7620000
+          ]
+        }
+      ]
+    }
+  ],
+  "simulation": {
+    "model": "voltage_source",
+    "terminals": [
+      "1",
+      "2"
+    ]
+  }
+}

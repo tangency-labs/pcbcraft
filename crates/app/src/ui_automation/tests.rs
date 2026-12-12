@@ -541,6 +541,25 @@ fn stale_resize_focus_disable_timeout_and_physical_input_cancel_pending_events()
     }
 }
 
+/// The window system reports the IME opening or closing as an empty preedit whenever a text
+/// field gains or loses focus. That is not a person's input and must not cancel queued UI
+/// input, while text a person commits through the IME still does.
+#[test]
+fn ime_state_changes_do_not_cancel_queued_input_but_composed_text_does() {
+    for (event, expected) in [
+        (Event::Ime(egui::ImeEvent::Preedit { text: String::new(), active_range_chars: None }), "completed"),
+        (Event::Ime(egui::ImeEvent::Commit("x".into())), "cancelled"),
+    ] {
+        let mut h = ready();
+        let from = symbol(&h);
+        command(&mut h, "ui.drag", json!({"window":0,"from":{"x":from.x,"y":from.y},"to":{"x":from.x+40.64,"y":from.y},"steps":8})).unwrap();
+        tick(&mut h);
+        tick(&mut h);
+        h.input_mut().events.push(event.clone());
+        assert_eq!(finish(&mut h)["state"], expected, "{event:?}");
+    }
+}
+
 #[test]
 fn queue_bounds_duplicate_handles_stale_layout_and_busy_commands_are_refused_atomically() {
     let mut h = ready();
@@ -2779,6 +2798,59 @@ fn named_definition_properties_edit_a_definition() {
         click_handle(&mut h, &name);
         click_handle(&mut h, &format!("definition_properties:{view}:close"));
     }
+}
+
+/// Footprint courtyard requirement and polygon courtyard height fields publish stable
+/// `definition_properties` targets and apply through named input.
+#[test]
+fn named_courtyard_requirement_and_height_fields_apply() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"footprint"})).unwrap();
+    h.run();
+    let view = h.state().views.active.id().0;
+    let doc_id = h.state().library_editors.active.unwrap();
+    let def_scope = format!("definition_properties:{view}:main:definition");
+    let req_handle = format!("{def_scope}:field:courtyard_required");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":req_handle})).unwrap();
+    assert_eq!(handles["handles"].as_array().unwrap().len(), 1, "{handles}");
+    click_handle(&mut h, &req_handle);
+    click_handle(&mut h, &format!("{def_scope}:apply"));
+
+    let inspected = h.state().library_editors.inspect();
+    let doc = inspected["documents"].as_array().unwrap().iter().find(|d| d["document"] == doc_id).unwrap();
+    assert_eq!(doc["state"]["item"]["courtyard_required"], json!(true));
+    let rev = doc["state"]["revision"].as_u64().unwrap();
+
+    h.state_mut()
+        .run_window_command(
+            &ctx,
+            "app.library_edit",
+            &json!({"document":doc_id,"expected_revision":rev,"action":{"operation":"generate_courtyard","clearance_nm":250_000}}),
+        )
+        .unwrap();
+    h.run();
+    let inspected = h.state().library_editors.inspect();
+    let doc = inspected["documents"].as_array().unwrap().iter().find(|d| d["document"] == doc_id).unwrap();
+    let cy_id = doc["selected"].as_u64().unwrap();
+    let cy_scope = format!("definition_properties:{view}:main:{cy_id}");
+    for suffix in ["height_min", "height_max"] {
+        let handle = format!("{cy_scope}:{suffix}");
+        let found = command(&mut h, "ui.handles", json!({"window":0,"prefix":handle})).unwrap();
+        assert_eq!(found["handles"].as_array().unwrap().len(), 1, "{found}");
+    }
+    for (suffix, text) in [("height_min", "0.2"), ("height_max", "0.8")] {
+        click_handle(&mut h, &format!("{cy_scope}:{suffix}"));
+        command(&mut h, "ui.text", json!({"window":0,"text":text})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+    }
+    click_handle(&mut h, &format!("{cy_scope}:apply"));
+    let inspected = h.state().library_editors.inspect();
+    let doc = inspected["documents"].as_array().unwrap().iter().find(|d| d["document"] == doc_id).unwrap();
+    let artwork = &doc["state"]["item"]["objects"][cy_id.to_string()]["artwork"];
+    assert_eq!(artwork["height_min_nm"], json!(200_000));
+    assert_eq!(artwork["height_max_nm"], json!(800_000));
 }
 
 /// Pin-table staging and publication can be reached by name without using a native file picker.

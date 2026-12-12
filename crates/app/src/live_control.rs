@@ -818,7 +818,13 @@ impl PreparedRemoteEdit {
                 let report = session.commit_copper_edit_with_via_inspection(*edit)?;
                 Ok((session.revision(), Some(report)))
             }
-            Self::Copper(edit) => session.commit_copper_edit_with_report(*edit),
+            Self::Copper(edit) => {
+                let board = edit.source().target().board;
+                let loop_removal = edit.loop_removal().map(|report| report.report(board, edit.dry_run()));
+                let (revision, report) = session.commit_copper_edit_with_report(*edit)?;
+                let report = loop_removal.map(|loop_removal| json!({"revision":revision,"loop_removal":loop_removal})).or(report);
+                Ok((revision, report))
+            }
             Self::Footprint(edit) => session.commit_footprint_revision(*edit).map(|revision| (revision, None)),
             Self::MatchingGroup(edit) => session.commit_matching_group_edit(*edit),
         }
@@ -3339,6 +3345,34 @@ mod copper_tests {
         assert!(!authority.grant_commit(Instant::now() + Duration::from_secs(10)));
     }
 
+    /// Numeric-radius authoring uses deferred live copper publication and retains its report
+    /// with inspection disabled. A preview cannot publish authored copper.
+    #[test]
+    fn deferred_radius_route_previews_and_publishes() {
+        let (mut app, ctx, body) = fixture();
+        let board = body["params"]["params"]["board"].clone();
+        let layer = body["params"]["params"]["layer"].clone();
+        let revision = app.session.revision();
+        for dry_run in [true, false] {
+            let body = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::board::radius_route::ROUTE_RADIUS,"inspect":false,
+                "params":{"board":board,"layer":layer,"expected_revision":revision,"start":{"x_nm":10_000_000,"y_nm":10_000_000},
+                    "tangent":{"x_nm":11_000_000,"y_nm":10_000_000},"toward":{"x_nm":15_000_000,"y_nm":15_000_000},
+                    "radius_nm":5_000_000,"width_nm":250_000,"dry_run":dry_run}}});
+            assert!(app.defer_copper(&body));
+            let (req, reply, _) = request(&app, body);
+            app.start_remote_copper(&ctx, req, false);
+            let done = (0..100)
+                .find_map(|_| {
+                    app.poll_remote_copper(&ctx);
+                    reply.try_recv().ok()
+                })
+                .expect("radius route reply");
+            assert_eq!(done["result"]["radius_route"]["arc"]["end"], json!({"x_nm":15_000_000,"y_nm":15_000_000}), "{done}");
+            assert_eq!(app.session.revision(), revision + u64::from(!dry_run));
+            assert_eq!(app.session.project().unwrap().boards().next().unwrap().arc_tracks().len(), usize::from(!dry_run));
+        }
+    }
+
     /// Live `pcb.tune_track_length` plans and replaces on the copper worker rather than in the
     /// frame that receives it: the preview answers as the direct command does and changes
     /// nothing, a request that expires or whose client disconnects before publication leaves
@@ -3922,6 +3956,97 @@ mod copper_tests {
         assert_eq!(*live_authority.decision.lock().unwrap(), RequestDecision::Committing);
         assert_eq!(app.session.revision(), cur_revision + 1);
         assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), 1);
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), before_bytes);
+    }
+
+    /// Deferred `pcb.add_tracks` with `remove_loops` returns its `loop_removal` diff on both
+    /// preview and apply, leaves the commit grant untouched on `dry_run`, refuses publication
+    /// when the grant is lost, and publishes one undoable step when granted.
+    #[test]
+    fn remote_loop_removal_dry_run_and_commit_grant() {
+        let (mut app, ctx, base) = fixture();
+        let layer = base["params"]["params"]["layer"].clone();
+        let mut old_route = base["params"]["params"].clone();
+        old_route["points"] = json!([
+            {"x_nm": 0, "y_nm": 0},
+            {"x_nm": 0, "y_nm": 6_000_000},
+            {"x_nm": 10_000_000, "y_nm": 6_000_000},
+            {"x_nm": 10_000_000, "y_nm": 0},
+        ]);
+        app.session.apply(pcbcraft_engine::ADD_TRACKS, &old_route).unwrap();
+        let target = app.session.project().unwrap().board_target().unwrap();
+        let old_tracks: Vec<_> = app.session.project().unwrap().board_view(target).unwrap().tracks().iter().map(|t| t.id).collect();
+        assert_eq!(old_tracks.len(), 3);
+        let before = app.session.snapshot().unwrap();
+        let before_bytes = pcbcraft_engine::persistence::encode_documents(before.clone()).unwrap();
+        let revision = app.session.revision();
+        let make_body = |expected_revision: u64, dry_run: bool| {
+            json!({"method":"engine.execute","params":{"command":pcbcraft_engine::ADD_TRACKS,"inspect":false,"params":{
+                "board":target.board,"layer":layer,"width_nm":250_000,
+                "points":[{"x_nm":0,"y_nm":0},{"x_nm":0,"y_nm":-6_000_000},{"x_nm":10_000_000,"y_nm":-6_000_000},{"x_nm":10_000_000,"y_nm":0}],
+                "remove_loops":true,"dry_run":dry_run,"expected_revision":expected_revision}}})
+        };
+
+        // Dry-run preview returns `loop_removal` without consuming the commit grant or mutating state.
+        let (req, reply, preview_authority) = request(&app, make_body(revision, true));
+        app.start_remote_copper(&ctx, req, false);
+        let preview = (0..500)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("loop-removal preview completes");
+        assert_eq!(preview["result"]["revision"], json!(revision), "{preview}");
+        assert_eq!(preview["result"]["loop_removal"]["dry_run"], json!(true));
+        assert_eq!(preview["result"]["loop_removal"]["changed"], json!(true));
+        assert_eq!(preview["result"]["loop_removal"]["removed_tracks"], json!(old_tracks));
+        assert!(
+            preview["result"].get("track_ids").is_none()
+                && preview["result"].get("via_ids").is_none()
+                && preview["result"].get("replacement_track_ids").is_none(),
+            "{preview}"
+        );
+        assert_eq!(*preview_authority.decision.lock().unwrap(), RequestDecision::Pending);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+
+        // Lost commit grant before publication cancels without mutating tracks or undo history.
+        let (req, reply, lost_authority) = request(&app, make_body(revision, false));
+        app.start_remote_copper(&ctx, req, false);
+        *lost_authority.decision.lock().unwrap() = RequestDecision::Committing;
+        let refused = (0..500)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("lost-grant loop removal returns cancellation");
+        assert_eq!(refused["code"], json!("cancelled"), "{refused}");
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), before_bytes);
+
+        // With a live grant, apply publishes one undoable step with the same `removed_tracks`.
+        let (req, reply, live_authority) = request(&app, make_body(revision, false));
+        app.start_remote_copper(&ctx, req, false);
+        let applied = (0..500)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("live-grant loop removal completes");
+        assert_eq!(applied["result"]["revision"], json!(revision + 1), "{applied}");
+        assert_eq!(applied["result"]["loop_removal"]["dry_run"], json!(false));
+        assert_eq!(applied["result"]["loop_removal"]["changed"], json!(true));
+        assert_eq!(applied["result"]["loop_removal"]["removed_tracks"], json!(old_tracks));
+        let mut created_tracks: Vec<_> = applied["result"]["track_ids"].as_array().unwrap().iter().map(|id| id.as_str().unwrap()).collect();
+        assert_eq!(created_tracks.len(), 3);
+        created_tracks.sort_unstable();
+        assert_eq!(json!(created_tracks), applied["result"]["loop_removal"]["added_tracks"]);
+        assert_eq!(applied["result"]["via_ids"], json!([]));
+        assert_eq!(applied["result"]["replacement_track_ids"], json!([]));
+        assert_eq!(*live_authority.decision.lock().unwrap(), RequestDecision::Committing);
+        assert_eq!(app.session.revision(), revision + 1);
         app.session.apply("edit.undo", &Value::Null).unwrap();
         assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), before_bytes);
     }

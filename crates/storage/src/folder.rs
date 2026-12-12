@@ -137,20 +137,42 @@ pub fn load_with_upgrade(root: &Path) -> Result<(Documents, bool), String> {
 /// Read a disposable preview without recovering data or holding a lock during I/O.
 /// Compare the raw document sets so a save that finishes between lock probes can be detected.
 pub(super) fn preview(root: &Path) -> Result<Documents, String> {
-    preview_with_reader(root, |root| read_documents(root, false))
+    preview_with_reader(root, None, |root| read_documents(root, false))
+}
+
+/// Keep the directory whose raw bytes were decoded, not a path to resolve again at export.
+/// The two inventory reads detect ordinary saves. Confirm every selected payload through the
+/// retained root before normalizing a legacy layout; an identical replacement is not authority.
+pub(super) fn bound_preview(root: &Path) -> Result<(Documents, crate::PreviewFolder), String> {
+    let binding = crate::PreviewFolder::open(root).map_err(error)?;
+    let documents = preview_with_reader(root, Some(&binding.0), |root| read_documents(root, false))?;
+    Ok((documents, binding))
 }
 
 /// Check the journal and existing lock around two bounded document reads. Refuse a changed
 /// set rather than retrying, and normalize legacy documents only after comparing raw bytes.
-fn preview_with_reader(root: &Path, mut read: impl FnMut(&Path) -> Result<Documents, String>) -> Result<Documents, String> {
+fn preview_with_reader(
+    root: &Path,
+    binding: Option<&crate::bound::Directory>,
+    mut read: impl FnMut(&Path) -> Result<Documents, String>,
+) -> Result<Documents, String> {
     regular_directory(root)?;
     let path = lock_path(root)?;
     let had_lock = probe_preview_lock(&path)?;
     require_no_journal(root)?;
-    let baseline = read(root)?;
+    let mut baseline = read(root)?;
     require_no_journal(root)?;
     let changed = "Project changed while reading its preview.";
-    if read(root)? != baseline {
+    if let Some(directory) = binding {
+        for (name, bytes) in &mut baseline {
+            let confirmed = bound_existing(directory, name)?.ok_or(changed)?;
+            if confirmed != *bytes {
+                return Err(changed.to_owned());
+            }
+            *bytes = confirmed;
+        }
+    }
+    if read(root)? != baseline || binding.is_some_and(|dir| !dir.matches_path(root).unwrap_or(false)) {
         return Err(changed.to_owned());
     }
     require_no_journal(root)?;
@@ -949,7 +971,7 @@ mod tests {
         let initial = tree(parent.path());
         let mut written = None;
         let mut reads = 0;
-        let result = preview_with_reader(&root, |path| {
+        let result = preview_with_reader(&root, None, |path| {
             reads += 1;
             if reads == 1 {
                 let old_entry = fs::read(path.join(ENTRY_POINT)).unwrap();

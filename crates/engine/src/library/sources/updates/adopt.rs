@@ -142,6 +142,7 @@ fn same_symbol_structure(old: &SymbolDefinition, next: &SymbolDefinition) -> boo
         && old.provenance == next.provenance
         && old.source == next.source
         && old.behavior == next.behavior
+        && old.simulation == next.simulation
         && old.defaults == next.defaults
         && old.category == next.category
         && old.reference_prefix == next.reference_prefix

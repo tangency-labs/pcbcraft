@@ -54,6 +54,8 @@ pub(super) struct Edit {
     original_designator_locked: bool,
     metadata: pcbcraft_engine::schematic::fields::Metadata,
     original_metadata: pcbcraft_engine::schematic::fields::Metadata,
+    #[cfg(not(target_arch = "wasm32"))]
+    simulation_source: Option<crate::circuit_flow::SourceEdit>,
     original_layout: pcbcraft_engine::schematic::fields::Layouts,
     appearance: std::collections::BTreeMap<String, fields::Appearance>,
     appearance_field: String,
@@ -97,12 +99,57 @@ impl Edit {
         self.reveal_error = true;
     }
 
+    fn has_simulation_source(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.simulation_source.is_some();
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
+    /// Keep the same transaction controls available above or below the property fields.
+    fn inline_actions(&mut self, ui: &mut Ui, current: &Self) -> bool {
+        if let Some(error) = &self.error {
+            ui.label(shell::error(error));
+        }
+        if !self.changed() {
+            return false;
+        }
+        let scope = self.scope();
+        let apply = pcbcraft_chrome::controls::named_button(ui, true, "Apply changes", format!("{scope}:apply")).clicked();
+        if pcbcraft_chrome::controls::named_button(ui, true, "Reset changes", format!("{scope}:reset")).clicked() {
+            *self = current.clone();
+        }
+        apply
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn simulation_source_changed(&self) -> bool {
+        self.simulation_source.as_ref().is_some_and(crate::circuit_flow::SourceEdit::changed)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn simulation_source_changed(&self) -> bool {
+        false
+    }
+
+    /// Present the source settings with the selected symbol's other instance properties.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn simulation_source_fields(&mut self, ui: &mut Ui) {
+        let scope = format!("{}:simulation", self.scope());
+        if let Some(source) = &mut self.simulation_source {
+            pcbcraft_chrome::controls::named_collapsing_unindented(ui, "simulation-source", "Simulation source", true, None, scope.clone(), |ui| {
+                source.show(ui, &scope)
+            });
+        }
+    }
+
     /// Keep pending changes distinguishable from a view-only inspection.
     fn changed(&self) -> bool {
         (&self.reference, &self.value, self.rotation) != (&self.original.0, &self.original.1, self.original.2)
             || self.position() != Ok(self.original_position)
             || self.designator_locked != self.original_designator_locked
             || self.metadata != self.original_metadata
+            || self.simulation_source_changed()
             || self.layouts().as_ref() != Ok(&self.original_layout)
     }
 
@@ -181,6 +228,8 @@ impl PcbApp {
             original_designator_locked: component.designator_locked(),
             metadata: component.metadata.clone(),
             original_metadata: component.metadata.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            simulation_source: crate::circuit_flow::SourceEdit::for_component(project.as_ref(), component, self.views.active.simulation.as_ref()),
             original_layout: symbol.field_layout.clone(),
             appearance: fields::appearances(&component.metadata, &symbol.field_layout, units),
             reference,
@@ -324,7 +373,20 @@ impl PcbApp {
             .is_some_and(|part| part.part.is_some());
         let state = &mut self.views.active.schematic.properties;
         let mut edit = match state.draft.take() {
-            Some(edit) if edit.source == current.source && edit.symbol == current.symbol => edit,
+            Some(edit) if edit.source == current.source && edit.symbol == current.symbol => {
+                #[cfg(not(target_arch = "wasm32"))]
+                let edit = if edit
+                    .simulation_source
+                    .as_ref()
+                    .zip(current.simulation_source.as_ref())
+                    .is_some_and(|(draft, current)| draft.needs_refresh(current))
+                {
+                    Edit { simulation_source: current.simulation_source.clone(), ..edit }
+                } else {
+                    edit
+                };
+                edit
+            }
             Some(edit) => {
                 if edit.changed() {
                     self.message = Some("Selection or revision changed; unapplied property edits were discarded.".into());
@@ -353,6 +415,12 @@ impl PcbApp {
                 if !enabled {
                     return;
                 }
+                let has_source = edit.has_simulation_source();
+                if has_source {
+                    apply |= edit.inline_actions(ui, &current);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                edit.simulation_source_fields(ui);
                 apply |= edit.fields(ui);
                 let scope = edit.scope();
                 chrome::field(ui, "Footprint", |ui| {
@@ -377,14 +445,8 @@ impl PcbApp {
                         ui.label(shell::error("Manufacturer part needs review"));
                     }
                 }
-                if let Some(error) = &edit.error {
-                    ui.label(shell::error(error));
-                }
-                if edit.changed() {
-                    apply |= pcbcraft_chrome::controls::named_button(ui, true, "Apply changes", format!("{scope}:apply")).clicked();
-                    if pcbcraft_chrome::controls::named_button(ui, true, "Reset changes", format!("{scope}:reset")).clicked() {
-                        edit = current.clone();
-                    }
+                if !has_source {
+                    apply |= edit.inline_actions(ui, &current);
                 }
                 ui.separator();
                 ui.label(shell::dim(format!("Unit {} · {} pins", edit.unit, edit.definition.unit(&edit.unit).map_or(0, |unit| unit.pins().len()))));
@@ -464,6 +526,12 @@ impl PcbApp {
         let mut params = json!({"symbol":edit.symbol,"reference":edit.reference,"value":edit.value,"rotation":edit.rotation,
             "metadata":edit.metadata,"field_layout":layouts,"designator_locked":edit.designator_locked,
             "x_nm":position.x_nm,"y_nm":position.y_nm,"auto_heal":self.preferences.auto_heal_wires,"expected_revision":edit.source.revision});
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(source) = &edit.simulation_source
+            && source.changed()
+        {
+            params["simulation_source"] = json!(source.settings()?);
+        }
         if let Some(crate::editor_view::DocumentTarget::Sheet(sheet)) = self.views.active.target() {
             params["sheet"] = json!(sheet.id());
         }
@@ -529,6 +597,8 @@ impl PcbApp {
                         }
                     });
                     apply |= position_apply;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    edit.simulation_source_fields(ui);
                 }
                 Tab::Terminals => {
                     if !can_choose {

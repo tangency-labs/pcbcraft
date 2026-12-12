@@ -669,7 +669,7 @@ fn stored_zone_layer_lists_are_canonical() {
     }
     let min_width = decode(&multi, &multi_board, &|b: &mut Value| b["format"] = json!("pcbcraft-board/69"));
     let error = min_width.unwrap_err();
-    assert!(error.contains("layers list requires board format 70, 75, 79, 80, 81 or 82"), "format 69 keeps one layer per zone: {error}");
+    assert!(error.contains("layers list requires board format 70, 75 or 79–87"), "format 69 keeps one layer per zone: {error}");
 }
 
 /// Whether a command's published top-level `required`, `oneOf` and `not` accept `params`.

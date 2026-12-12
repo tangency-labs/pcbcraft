@@ -160,10 +160,13 @@ PCB Layout to watch outline and hole changes as you edit or undo. The left
 
 [![The 3D renderer showing the LED flasher with the Browser on the left and Layers and Visibility filters below the compass.](book/images/board-3d.png)](book/images/board-3d.png)
 
-Drag to orbit, middle-drag to pan, and scroll to zoom. Use the compass to look
-along a board axis or return to the isometric view. **Fit** frames the board in
-the current orientation, above the navigation bar at the bottom of the view,
-whose **Zoom out**, **Zoom in** and **Fit** buttons act on this view only.
+Drag to orbit, middle-drag to pan, and scroll to zoom. Use the compass or the
+number keys (`1` Top, `2` Bottom, `3` Front, `4` Back, `5` Left, `6` Right, `0`
+Isometric) to look along a board axis or return to the isometric view. **Fit**
+(`F`) frames the board in the current orientation, above the navigation bar at
+the bottom of the view, whose **Zoom out**, **Zoom in** and **Fit** buttons act
+on this view only. See [3D board views and headless snapshots](pcb/board-3d-view.md)
+for CLI and headless MCP snapshot usage.
 
 **Ray tracing** toggles live GPU path tracing. Orbit, pan, zoom and Fit work
 in both modes. The raster preview follows the camera during navigation.
@@ -243,18 +246,17 @@ out-of-range or coincident centers, a new short, or exceeding the board limit of
 | Slice | Stored formats | Stored |
 | --- | --- | --- |
 | 1. Footprint moves carry copper | none | — |
-| 2. Board rules (implemented) | board/59 | Board-scoped rule records |
+| 2. Board rules (implemented) | board/59–/73, /75, /79–/86 | Board-scoped rule records |
 | 2. Net classes (implemented) | project/20 for definitions; project/21 with bindings; instances/3 for board-owned bindings | Project class definitions and assignments to persistent net IDs; consumers add no saved vocabulary |
 | 3. Clearance while routing | none | — |
-| 4. Zones | board/59; board/69 with a zone minimum width; board/70 with a zone on several copper layers; board/73 with an unconnected-island area limit; board/81 with a multi-layer zone and that limit; board/82 with that limit and a minimum width or driving dimension | Zone outlines and island-removal settings; fills are not stored |
+| 4. Zones | board/59–/73, /75, /79–/86 | Zone outlines and island-removal settings; fills are not stored |
 | 5. Push-and-shove | none | — |
-| Placed-footprint lock metadata | [board/59](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
-| Named layer groups | [board/59](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
+| Placed-footprint lock metadata | [board/59–/73, /75, /79–/86](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
+| Named layer groups | [board/59–/73, /75, /79–/86](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
+| Via stitch groups | [board/86](formats/native-project-storage.md#via-stitch-groups) | Optional stitch group UUID on each via |
 
-Board/59 is the baseline for these records: it is used even when no zone uses
-connection-based island removal, and a zone with a nonzero
-`min_unconnected_island_area_nm2` needs board/73 (board/81 when the board also has a multi-layer zone, board/82 when a zone also sets a minimum width or a placement dimension is driving). Board/43 and earlier supported boards load with the option off and
-adopt board/59 on Save. Subsequent no-op saves preserve current bytes. See the
+Current saves use board/59–/73, /75 or /79–/86 according to board features (59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes, 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local nets, 67 with windowed paste openings, 68 with via protection, 69 with a zone minimum width, 70 with a zone on several copper layers, 71 with length-matching groups, 72 with solder mask entries, 73 with a zone's nonzero `min_unconnected_island_area_nm2`, 75 with a zone minimum width together with a zone on several copper layers, length-matching groups or a solder mask entry, 79 with a multi-layer zone and length-matching groups or solder mask entries, 80 with a driving placement dimension, 81 with a multi-layer zone and an island area limit, 82 with an island area limit and a minimum width or driving dimension, 83 with reference intent, 84 with exact reference review lineage, 85 with drawing arcs, or 86 with via stitch groups), even when no zone uses connection-based island removal. Board/43 and earlier supported boards load with the option off and
+adopt the current format for their contents on Save. Subsequent no-op saves preserve current bytes. See the
 [native board format](formats/native-project-storage.md#current-board-records).
 
 Standalone vias can retain an explicit net through placement and Properties; see

@@ -31,6 +31,8 @@ pub fn is_copper_edit(command: &str) -> bool {
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
             | super::tune::TUNE_TRACK_LENGTH
+            | crate::board::radius_route::ROUTE_RADIUS
+            | crate::board::circular_guide::ROUTE_GUIDE
             | SET_TRACK_WIDTH
             | SET_VIA_SIZE
             | DELETE_TRACKS
@@ -132,6 +134,8 @@ pub struct PreparedCopperEdit {
     params: Arc<Value>,
     class_rules: Option<crate::board::class_rules::Context>,
     report: Option<Value>,
+    loop_removal: Option<LoopRemovalReport>,
+    dry_run: bool,
     via_inspection: Option<crate::board::via_nets::RoutedInspection>,
     /// Identities of tracks and vias a creating command adds when this edit is published.
     created: Option<CreatedCopper>,
@@ -145,12 +149,12 @@ impl PreparedCopperEdit {
     /// route, or `via_id`.
     /// `None` for other commands and for edits that publish nothing.
     pub fn created_report(&self) -> Option<serde_json::Map<String, Value>> {
-        self.candidate.as_ref().and(self.created.as_ref()).map(CreatedCopper::report)
+        self.is_effectful().then(|| self.created.as_ref().map(CreatedCopper::report)).flatten()
     }
 
     /// Move the created identities out before publication consumes the edit.
     pub(crate) fn take_created(&mut self) -> Option<CreatedCopper> {
-        self.candidate.as_ref().and(self.created.take())
+        self.is_effectful().then(|| self.created.take()).flatten()
     }
 
     /// Position and dragged legs of a shove that stopped short of the requested cursor.
@@ -189,11 +193,25 @@ impl PreparedCopperEdit {
     }
     /// Whether publishing this prepared edit mutates the open project.
     pub fn is_effectful(&self) -> bool {
-        self.candidate.is_some()
+        !self.dry_run && self.candidate.is_some()
+    }
+    /// Loop-removal diff produced when `pcb.add_tracks` runs with `remove_loops` or `dry_run`.
+    pub fn loop_removal(&self) -> Option<&LoopRemovalReport> {
+        self.loop_removal.as_ref()
+    }
+    /// Whether this prepared edit is a dry run that must not publish or touch history.
+    pub fn dry_run(&self) -> bool {
+        self.dry_run
+    }
+    /// Whether `Session::prepare_change_from_snapshot` already ran on the worker thread.
+    #[cfg(test)]
+    pub(super) fn is_worker_prepared(&self) -> bool {
+        self.prepared_highest.is_some()
     }
 }
 
-const PHASE_DONE: u8 = 7;
+const PHASE_LOOP_REMOVAL: u8 = 7;
+const PHASE_DONE: u8 = 8;
 
 #[cfg(test)]
 thread_local! { pub(in crate::board) static VIA_RULE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -258,6 +276,9 @@ pub struct CopperEditJob {
     work: usize,
     result: Option<Result<PreparedCopperEdit, CommandError>>,
     class_islands: Option<(Copper, Vec<Vec<usize>>)>,
+    loop_members: Option<Vec<Vec<usize>>>,
+    loop_planner: Option<loops::Planner>,
+    loop_removal: Option<LoopRemovalReport>,
     regeneration: Option<PendingRegeneration>,
     via_next: usize,
     assigned: BTreeMap<Uuid, crate::nets::NetAddress>,
@@ -275,6 +296,8 @@ pub struct CopperEditJob {
     replacement_geometry: Option<Arc<crate::board::clearance::BoardGeometry>>,
     replacement_validation: Option<replacements::Validation>,
     first_segment_width_nm: Option<i64>,
+    /// The normal prefix owns original contact/via intent in a compound circular route.
+    circular_prefix: Option<Value>,
     class_rules: Option<crate::board::class_rules::Context>,
     /// The candidate's circular arcs were validated by [`CopperEditJob::advance_arc_route`].
     arc_checked: bool,
@@ -303,8 +326,8 @@ fn check_teardrop_preparation(has_teardrops: bool, cooperative: bool) -> Result<
 impl Session {
     /// Capture a board's preparation context without projecting pads. Native jobs can check
     /// teardrops before publication; browser jobs refuse active intents up front. A board with
-    /// circular arcs is captured too: its jobs accept only `pcb.add_tracks`, validated against
-    /// the exact arc geometry, and refuse every other command before contact building.
+    /// circular arcs is captured too: supported ordinary track/via edits and radius routes use
+    /// mixed-copper validation, while operations lacking that support refuse before contact building.
     pub fn copper_preparation(&self, target: BoardTarget) -> Result<CopperPreparation, CommandError> {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
@@ -461,6 +484,9 @@ impl Session {
             work: 0,
             result: None,
             class_islands: None,
+            loop_members: None,
+            loop_planner: None,
+            loop_removal: None,
             regeneration: None,
             via_next: 0,
             assigned: BTreeMap::new(),
@@ -476,6 +502,7 @@ impl Session {
             replacement_geometry: None,
             replacement_validation: None,
             first_segment_width_nm: None,
+            circular_prefix: None,
             class_rules: None,
             arc_checked: false,
             arc_contacts: None,
@@ -521,7 +548,9 @@ impl Session {
         if !prepared.source.is_current(self) {
             return Err(CommandError::InvalidParams("prepared copper edit is stale".into()));
         }
-        if let Some(candidate) = prepared.candidate {
+        if !prepared.dry_run
+            && let Some(candidate) = prepared.candidate
+        {
             if self.relation_capture.is_none()
                 && let Some(highest) = prepared.prepared_highest
             {
@@ -571,10 +600,11 @@ impl Session {
     }
 }
 impl CopperEditJob {
-    /// Whether this job is a `REPLACE_TRACK_PATH` dry run, whose validated candidate is dropped
+    /// Whether this replacement or radius-route job is a dry run, whose validated candidate is dropped
     /// before the result so committing it changes no board, revision or history.
     fn is_replacement_dry_run(&self) -> bool {
-        self.command == REPLACE_TRACK_PATH && self.params["dry_run"].as_bool() == Some(true)
+        matches!(self.command, REPLACE_TRACK_PATH | crate::board::radius_route::ROUTE_RADIUS | crate::board::circular_guide::ROUTE_GUIDE)
+            && self.params["dry_run"].as_bool() == Some(true)
     }
 
     /// Take the finished report, wrapped in the tune's envelope when this job is a planned
@@ -728,6 +758,9 @@ impl CopperEditJob {
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return Progress { stage: "Planning track merge", completed: self.work, total: self.work.saturating_add(1) };
         }
+        if self.phase == PHASE_LOOP_REMOVAL {
+            return Progress { stage: "Removing redundant loops", completed: self.work, total: self.work.saturating_add(1) };
+        }
         if self.command == fanout::FANOUT_PADS && self.phase == 0 {
             return Progress { stage: "Planning fan-out", completed: self.work, total: self.work.saturating_add(1) };
         }
@@ -777,6 +810,7 @@ impl CopperEditJob {
                 4 => "Checking route replacements",
                 5 => "Regenerating teardrops",
                 6 => "Checking board size",
+                PHASE_LOOP_REMOVAL => "Removing redundant loops",
                 _ => "Prepared",
             },
             completed: self.work.min(total),
@@ -829,6 +863,7 @@ impl CopperEditJob {
             Err(error) => {
                 self.regeneration = None;
                 self.finalize = None;
+                self.loop_planner = None;
                 self.replacement_validation = None;
                 self.arc_contacts = None;
                 self.result = Some(Err(error));
@@ -879,6 +914,9 @@ impl CopperEditJob {
                     if let Ok(index) = view.tracks().binary_search_by_key(&id, |track| track.id) {
                         policy.track_width(Some(view.tracks()[index].width_nm))?;
                     }
+                    if let Ok(index) = view.arc_tracks().binary_search_by_key(&id, |arc| arc.id) {
+                        policy.track_width(Some(view.arc_tracks()[index].width_nm))?;
+                    }
                     if let Ok(index) = view.vias().binary_search_by_key(&id, |via| via.id) {
                         let via = &view.vias()[index];
                         policy.via_sizes(Some(via.diameter_nm), Some(via.drill_nm))?;
@@ -916,14 +954,46 @@ impl CopperEditJob {
         Ok(())
     }
 
+    /// Take the loop-removal report (or synthesize the empty/added-only report when
+    /// `remove_loops` or `dry_run` was requested without running the planner), reconciling
+    /// `removed_teardrops` against the final regenerated board so dry runs match applied edits.
+    fn take_loop_removal_report(&mut self, candidate: Option<&Project>) -> (Option<LoopRemovalReport>, bool) {
+        let (remove_loops, dry_run) = add_tracks_loop_flags(self.command, &self.params);
+        let mut loop_removal = self.loop_removal.take().or_else(|| {
+            if remove_loops || dry_run {
+                Some(match candidate {
+                    Some(project) => {
+                        let added_tracks = project.board.tracks.iter().filter(|t| self.added.contains(&t.id)).map(|t| t.id).collect();
+                        let added_vias = project.board.vias.iter().filter(|v| self.added.contains(&v.id)).map(|v| v.id).collect();
+                        LoopRemovalReport { added_tracks, added_vias, ..LoopRemovalReport::default() }
+                    }
+                    None => LoopRemovalReport::default(),
+                })
+            } else {
+                None
+            }
+        });
+        if let (Some(report), Some(project)) = (&mut loop_removal, candidate)
+            && !self.context.source.snapshot.board.teardrops.is_empty()
+        {
+            let surviving: BTreeSet<Uuid> = project.board.teardrops.iter().map(|td| td.id).collect();
+            let mut removed_teardrops: Vec<Uuid> =
+                self.context.source.snapshot.board.teardrops.iter().filter(|td| !surviving.contains(&td.id)).map(|td| td.id).collect();
+            removed_teardrops.sort_unstable();
+            report.removed_teardrops = removed_teardrops;
+        }
+        (loop_removal, dry_run)
+    }
+
     /// Finish the existing path immediately after its own checks. Compound routes reach this
     /// only after replacement validation, avoiding an extra browser batch for ordinary edits.
     /// Run shared candidate validation, relation finalization (reusing the budgeted island build
-    /// when relations exist) and document-size checking here on the worker so committing on the
-    /// editor thread only publishes the prepared snapshot. A `REPLACE_TRACK_PATH` dry run keeps
-    /// its report and drops the candidate only after those checks pass, so it publishes nothing.
+    /// when relations exist) and document-size checking here on the worker so dry runs match
+    /// apply and committing on the editor thread only publishes the prepared snapshot.
+    /// A replacement dry run drops its candidate after those checks pass.
     fn finish_prepared(&mut self) -> Result<(), CommandError> {
         let mut candidate = self.candidate.take();
+        let (loop_removal, dry_run) = self.take_loop_removal_report(candidate.as_deref());
         let mut prepared_highest = None;
         let relation_groups = self.relation_groups.take();
         if !self.capturing_review
@@ -940,7 +1010,7 @@ impl CopperEditJob {
                 self.context.source.revision(),
                 self.defer_net_reconciliation,
                 self.relation_stage,
-                (*project).clone(),
+                Arc::unwrap_or_clone(project),
                 Project::reconcile_nets,
                 |disclosure| {
                     if is_merge { disclosure.refuse_decisions(merge::WOULD_LOSE, merge::REMAP_REQUIRED) } else { disclosure.require_no_decisions() }
@@ -969,6 +1039,8 @@ impl CopperEditJob {
             params: self.params.clone(),
             class_rules: self.class_rules.take(),
             report: self.take_report(),
+            loop_removal,
+            dry_run,
             via_inspection: self.via_inspection.take(),
             created: self.created.take(),
             checked_arcs: self.arc_checked,
@@ -976,6 +1048,56 @@ impl CopperEditJob {
         self.phase = PHASE_DONE;
         self.work = 0;
         Ok(())
+    }
+    /// Initialize the resumable loop-removal planner when `pcb.add_tracks` runs with
+    /// `remove_loops: true`; returns `false` when no loop removal is requested.
+    fn start_loop_removal(&mut self) -> bool {
+        let (remove_loops, _) = add_tracks_loop_flags(self.command, &self.params);
+        if !remove_loops || self.loop_removal.is_some() {
+            return false;
+        }
+        let (Some(candidate), Some(lands)) = (self.candidate.take(), self.lands.clone()) else {
+            return false;
+        };
+        let members = self.loop_members.take().unwrap_or_default();
+        self.loop_planner = Some(loops::Planner::new(candidate, lands, members, self.added.clone()));
+        true
+    }
+    /// Advance loop removal in bounded units; dropping the job cancels unfinished work cleanly.
+    fn advance_loop_removal(&mut self, budget: usize) -> Result<bool, CommandError> {
+        let Some(planner) = &mut self.loop_planner else {
+            self.finish_prepared()?;
+            return Ok(true);
+        };
+        let prepared = planner.step(budget);
+        self.work = planner.completed();
+        let Some(prepared) = prepared else {
+            return Ok(false);
+        };
+        self.loop_planner = None;
+        let (candidate, report) = prepared?;
+        let needs_revalidation = !candidate.board.teardrops.is_empty()
+            || (report.changed() && (has_placed_net_ties(&candidate) || self.needs_relation_islands(&candidate)));
+        if needs_revalidation && let Some(lands) = &self.lands {
+            // Rebuild copper contacts and run teardrop regeneration, net-tie validation or
+            // relation island checks against the post-loop-removal board before finalizing.
+            self.relation_groups = None;
+            self.builder = Some(IslandBuilder::new(lands, &candidate.board.tracks, &candidate.board.vias));
+            self.via_next = 0;
+            self.assigned.clear();
+            self.candidate = Some(candidate);
+            self.loop_removal = Some(report);
+            self.phase = 2;
+            self.work = 0;
+            return Ok(false);
+        }
+        if report.changed() {
+            self.relation_groups = None;
+        }
+        self.candidate = Some(candidate);
+        self.loop_removal = Some(report);
+        self.finish_prepared()?;
+        Ok(true)
     }
     /// Advance one bounded stage of connected-drag planning before constructing the private edit.
     /// Dropping the job discards the search, including any partial displacements.
@@ -1002,10 +1124,35 @@ impl CopperEditJob {
         self.displacements = Some(replacements::Changes { tracks: plan.replacements, vias: plan.via_moves });
         Ok(false)
     }
+    /// Capture original pad lands incrementally for contact preservation on straight or arc boards.
+    fn capture_source_lands(&mut self, budget: usize) -> Result<bool, CommandError> {
+        let source = &self.context.source;
+        let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let mut base = match self.context.base.try_lock() {
+            Ok(base) => base,
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("copper preparation state is unavailable".into())),
+        };
+        if base.ready.is_none() {
+            let next = base.next;
+            let count = budget.min(32);
+            let projected = lands_from_footprints(view.footprints_batch(&mut base.projection, next, count));
+            base.lands.extend(projected);
+            base.next = base.next.saturating_add(count);
+            if base.next < source.snapshot.board.footprints.len() {
+                return Ok(false);
+            }
+            base.lands.iter().try_for_each(Land::validate_material).map_err(CommandError::Unavailable)?;
+            base.ready = Some(Arc::new(std::mem::take(&mut base.lands)));
+        }
+        self.lands = base.ready.clone();
+        Ok(true)
+    }
+
     /// Validate a route candidate on a board with circular copper arcs, in place of the
-    /// straight-only incremental contact phases. Only `pcb.add_tracks` (including shove
-    /// `replacements` and `via_moves`) is supported; any other command on an arc board fails
-    /// with the shared arc refusal before contact building.
+    /// straight-only incremental contact phases. Supported ordinary track/via edits and
+    /// radius/guide routes share this path, including compound displacements. Unsupported
+    /// commands fail with the shared arc refusal before contact building.
     ///
     /// Each call projects at most 32 footprints or advances the mixed pad, track, via and arc
     /// island walk by `budget` pair units and returns `Ok(false)`, so the host can repaint and
@@ -1017,10 +1164,42 @@ impl CopperEditJob {
     /// finalization, so no stage rebuilds the islands outside the budget. Replacements
     /// continue to the shared compound validation in phase 4, which treats the arcs as
     /// stationary copper and keeps the inspection for the result. The job publishes nothing on
-    /// failure, and the unchanged arcs are accepted only after these checks pass.
+    /// failure, and the candidate arcs are accepted only after these checks pass.
     fn advance_arc_route(&mut self, budget: usize, defer_short: bool) -> Result<bool, CommandError> {
-        if self.command != ADD_TRACKS {
+        if !matches!(
+            self.command,
+            ADD_TRACKS
+                | ADD_VIA
+                | ADD_VIA_ARRAY
+                | MOVE_TRACKS
+                | RESHAPE_TRACKS
+                | REPLACE_TRACK_PATH
+                | SET_TRACK_WIDTH
+                | SET_VIA_SIZE
+                | super::super::via_nets::SET_VIA_NET
+                | DELETE_TRACKS
+                | crate::board::radius_route::ROUTE_RADIUS
+                | crate::board::circular_guide::ROUTE_GUIDE
+        ) {
             return Err(CommandError::Unavailable(crate::board::arc::UNSUPPORTED.into()));
+        }
+        if self.contact_check.is_some() {
+            if !self.capture_source_lands(budget)? {
+                return Ok(false);
+            }
+            let view = self
+                .context
+                .source
+                .snapshot
+                .board_view(self.context.source.target)
+                .ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+            if let (Some(check), Some(lands)) = (self.contact_check.as_mut(), self.lands.as_deref())
+                && check.step(view, lands, budget)?
+            {
+                self.contact_check = None;
+            }
+            self.work = self.work.saturating_add(budget);
+            return Ok(false);
         }
         let candidate = self.candidate.clone().ok_or_else(|| CommandError::Unavailable("missing route candidate".into()))?;
         let source = &self.context.source;
@@ -1049,7 +1228,9 @@ impl CopperEditJob {
             });
         }
         let items = CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
-        if let Some(join) = short_from_members(&candidate, items, logical, &self.added, &BTreeSet::new(), None, pad_ties.as_ref(), &RouteIndex::new())
+        if !self.allows_copper_collisions()
+            && let Some(join) =
+                short_from_members(&candidate, items, logical, &self.added, &BTreeSet::new(), None, pad_ties.as_ref(), &RouteIndex::new())
         {
             let error = join.refuse(|a, b| format!("This copper would connect nets {a} and {b}."), &self.route);
             reject_short(defer_short, &mut self.deferred_short, error)?;
@@ -1095,8 +1276,62 @@ impl CopperEditJob {
     /// A contact-preserving `pcb.move_items` builds and checks its candidate in one phase-0 step
     /// through the synchronous command's `move_candidate`, then needs only relation contacts.
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
-        // A length tuning plans on this worker against the captured snapshot, then continues as
-        // the path replacement it plans, yielding in between.
+        // Radius authoring reuses the source query across superseded pointer requests.
+        if matches!(self.command, crate::board::radius_route::ROUTE_RADIUS | crate::board::circular_guide::ROUTE_GUIDE) && self.phase == 0 {
+            let query = match self.context.replacement_source.try_lock() {
+                Ok(mut pending) => pending.step(budget)?,
+                Err(TryLockError::WouldBlock) => return Ok(false),
+                Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Radius obstacle preparation failed.".into())),
+            };
+            let Some(query) = query else { return Ok(false) };
+            let mut working = self.context.source.clone();
+            let mut prefix_ids = None;
+            if let Some(prefix) = self.params.get("prefix") {
+                if self.command != crate::board::circular_guide::ROUTE_GUIDE {
+                    return Err(CommandError::InvalidParams("Only guided routing accepts a prefix.".into()));
+                }
+                let last = prefix["points"].as_array().and_then(|p| p.last());
+                let last_layer = prefix["layer_changes"].as_array().and_then(|c| c.last()).map(|c| &c["layer"]).unwrap_or(&prefix["layer"]);
+                let parse_layer = |value: &Value| value.as_str().and_then(|s| Uuid::parse_str(s).ok());
+                let prefix_layer = parse_layer(last_layer);
+                let arc_layer = parse_layer(&self.params["layer"]);
+                if last != Some(&self.params["from"]) || prefix_layer.is_none() || prefix_layer != arc_layer {
+                    return Err(CommandError::InvalidParams("The ordinary prefix must end at the arc pickup on its layer.".into()));
+                }
+                self.displacements =
+                    replacements::Changes::from_params(prefix)?.or(Some(replacements::Changes { tracks: Vec::new(), vias: Vec::new() }));
+                let edit = edit_candidate(&self.context.source.snapshot, ADD_TRACKS, prefix, self.displacements.as_ref())?;
+                let candidate = edit.candidate.ok_or_else(|| CommandError::InvalidParams("The route prefix adds no copper.".into()))?;
+                self.added = edit.added;
+                self.route = edit.route;
+                self.first_segment_width_nm = edit.first_segment_width_nm;
+                self.replacement_origins = Some(edit.replacements.unwrap_or_default());
+                prefix_ids = Some(self.added.iter().copied().collect::<Vec<_>>());
+                working.snapshot = Arc::new(candidate);
+                self.circular_prefix = Some(prefix.clone());
+            }
+            let (candidate, arc, mut report) = crate::board::radius_route::candidate(&working, &query, &self.params)?;
+            if let Some(ids) = prefix_ids {
+                report["guide_route"]["prefix_copper_ids"] = json!(ids);
+            }
+            self.added.insert(arc.id);
+            if let Some(tracks) = report["guide_route"]["tracks"].as_array() {
+                for track in tracks {
+                    if let Ok(id) = serde_json::from_value(track["id"].clone()) {
+                        self.added.insert(id);
+                    }
+                }
+            }
+            if self.circular_prefix.is_some() {
+                let view = candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+                crate::board::footprint_rule_area::refuse_added_copper(view, &self.added)?;
+            }
+            self.report = Some(report);
+            self.candidate = Some(Arc::new(candidate));
+            self.phase = 1;
+            return Ok(false);
+        }
+        // A length tuning plans on this worker, then continues as its path replacement.
         if self.command == super::tune::TUNE_TRACK_LENGTH {
             let plan = super::tune::plan(&self.context.source, &self.params)?;
             self.command = REPLACE_TRACK_PATH;
@@ -1170,6 +1405,7 @@ impl CopperEditJob {
             }
             0 => {
                 if self.command == ADD_TRACKS {
+                    refuse_loop_flags_with_displacements(self.command, &self.params)?;
                     self.displacements = replacements::Changes::from_params(&self.params)?;
                 }
                 let CandidateEdit { candidate, added, route, replacements, report, first_segment_width_nm, contact_check, created } =
@@ -1204,7 +1440,9 @@ impl CopperEditJob {
                     return Ok(true);
                 }
                 if self.added.is_empty()
-                    && self.candidate.as_ref().is_some_and(|candidate| candidate.board.teardrops.is_empty() && !has_placed_net_ties(candidate))
+                    && self.candidate.as_ref().is_some_and(|candidate| {
+                        candidate.board.teardrops.is_empty() && candidate.board.arcs.is_empty() && !has_placed_net_ties(candidate)
+                    })
                 {
                     // No-op and unchanged-copper results report no displacements, as on main.
                     self.displacements = None;
@@ -1232,26 +1470,9 @@ impl CopperEditJob {
                 self.lands = Some(Arc::new(projected));
             }
             1 => {
-                let source = &self.context.source;
-                let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-                let mut base = match self.context.base.try_lock() {
-                    Ok(base) => base,
-                    Err(TryLockError::WouldBlock) => return Ok(false),
-                    Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("copper preparation state is unavailable".into())),
-                };
-                if base.ready.is_none() {
-                    let next = base.next;
-                    let count = budget.min(32);
-                    let projected = lands_from_footprints(view.footprints_batch(&mut base.projection, next, count));
-                    base.lands.extend(projected);
-                    base.next = base.next.saturating_add(count);
-                    if base.next < source.snapshot.board.footprints.len() {
-                        return Ok(false);
-                    }
-                    base.lands.iter().try_for_each(Land::validate_material).map_err(CommandError::Unavailable)?;
-                    base.ready = Some(Arc::new(std::mem::take(&mut base.lands)));
+                if !self.capture_source_lands(budget)? {
+                    return Ok(false);
                 }
-                self.lands = base.ready.clone();
                 if let (Some(lands), Some(candidate)) = (&self.lands, &self.candidate) {
                     self.builder = Some(IslandBuilder::new(lands, &candidate.board.tracks, &candidate.board.vias));
                 }
@@ -1347,19 +1568,23 @@ impl CopperEditJob {
                         let error = join.refuse(|a, b| format!("this track would connect nets {a} and {b}"), &self.route);
                         reject_short(defer_short, &mut self.deferred_short, error)?;
                     }
-                    if self.check_route_vias
+                    let needs_class_islands = self.check_route_vias
                         || self.replacement_origins.is_some()
                         || !candidate.board.teardrops.is_empty()
                         || candidate.has_dimensional_net_classes()
                         || vias.iter().any(|v| v.net_assignment.is_some())
-                        || has_placed_net_ties(candidate)
-                    {
+                        || has_placed_net_ties(candidate);
+                    let needs_loop_islands = add_tracks_loop_flags(self.command, &self.params).0 && self.loop_removal.is_none();
+                    if needs_class_islands {
                         let copper = IslandBuilder::copper_from_members(lands, tracks, vias, &members);
                         let ties = direct_pad_ties(candidate, self.context.source.target);
                         builder.begin_pad_contacts();
                         builder.install_direct_pad_ties(lands, &ties);
                         self.pad_ties = Some(ties);
                         self.class_islands = Some((copper, members));
+                    } else if needs_loop_islands {
+                        builder.begin_pad_contacts();
+                        builder.install_direct_pad_ties(lands, &direct_pad_ties(candidate, self.context.source.target));
                     } else {
                         if self.inspect_vias {
                             let copper = IslandBuilder::copper_from_members(lands, tracks, vias, &members);
@@ -1467,9 +1692,11 @@ impl CopperEditJob {
                 return Ok(true);
             }
             3 => {
+                let needs_loop_removal = add_tracks_loop_flags(self.command, &self.params).0 && self.loop_removal.is_none();
                 // A via address is scoped to the project, not to a particular candidate track.
                 // Enumerate local identities once in cancellable batches before resolving policy.
                 if let Some(project) = &self.candidate
+                    && !needs_loop_removal
                     && !project.board.teardrops.is_empty()
                     && self.via_next < project.board.vias.len()
                 {
@@ -1488,7 +1715,7 @@ impl CopperEditJob {
                     return Ok(false);
                 }
                 if let Some(lands) = &self.lands
-                    && self.class_islands.is_some()
+                    && self.builder.is_some()
                     && !self.builder.as_mut().is_some_and(|builder| builder.step_pads(lands.len(), budget))
                 {
                     self.work = self.work.saturating_add(budget);
@@ -1501,9 +1728,7 @@ impl CopperEditJob {
                     .is_some_and(|candidate| relation_islands_needed(self.capturing_review, self.relation_stage, &source.snapshot, candidate));
                 let candidate = self.candidate.take();
                 let mut class_rules = None;
-                if let (Some(project), Some(lands), Some(builder), Some((copper, members))) =
-                    (&candidate, &self.lands, self.builder.take(), self.class_islands.take())
-                {
+                if let (Some(project), Some(lands), Some(builder)) = (&candidate, &self.lands, self.builder.take()) {
                     let view = project.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
                     #[cfg(test)]
                     if needs_relations {
@@ -1526,71 +1751,87 @@ impl CopperEditJob {
                     if needs_relations {
                         self.relation_groups = Some(merged.clone());
                     }
-                    if view.teardrops().is_empty() {
-                        if self.inspect_vias {
-                            let inspection_members = if view.vias().iter().any(|via| via.net_assignment.is_some()) { &merged } else { &members };
-                            let presentation = view.net_presentation_from_contacts(lands, inspection_members, false, None);
-                            self.via_inspection = Some(view.inspect_routed_with_contacts(Ok((&copper, &presentation))));
-                        }
-                        let geometry = BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, members, merged);
-                        if let Err(error) = validate_tie_contacts(&source.snapshot, view.target, &geometry, &self.added, &self.moved_footprints) {
-                            reject_short(defer_short, &mut self.deferred_short, error)?;
-                        }
-                        let deferred;
-                        let rules = NetRules::new(view, source.effective.clone())?;
-                        (class_rules, deferred) = self.candidate_class_rules(view, &geometry, rules.as_ref(), defer_short)?;
-                        if let Some(error) = deferred {
-                            self.deferred_short.get_or_insert(error);
-                        }
-                        self.check_route_via_holes(lands.len(), view, &geometry, class_rules.as_ref())?;
-                        if self.replacement_origins.is_some() {
-                            self.replacement_geometry = Some(Arc::new(geometry));
-                        }
-                    } else {
-                        // Reuse the worker's contact batches. Map candidate memberships after
-                        // reconciliation and validate teardrops in bounded phase-5 batches.
-                        let (next, highest) = Session::prepare_change_before_regeneration(
-                            Some(&source.snapshot),
-                            self.context.defer_net_reconciliation,
-                            self.relation_stage,
-                            (**project).clone(),
-                            true,
-                        )?;
-                        let view = next.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-                        if self.inspect_vias {
-                            let inspection_members = if view.vias().iter().any(|via| via.net_assignment.is_some()) { &merged } else { &members };
-                            let presentation = view.net_presentation_from_contacts(lands, inspection_members, false, None);
-                            self.via_inspection = Some(view.inspect_routed_with_contacts(Ok((&copper, &presentation))));
-                        }
-                        let geometry = Arc::new(BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, members, merged));
-                        if let Err(error) = validate_tie_contacts(&source.snapshot, view.target, &geometry, &self.added, &self.moved_footprints) {
-                            reject_short(defer_short, &mut self.deferred_short, error)?;
-                        }
-                        let rules = NetRules::with_via_assignments(view, source.effective.clone(), self.assigned.values().copied())?;
-                        if self.check_route_vias || self.replacement_origins.is_some() || rules.is_some() {
+                    if let Some((copper, members)) = self.class_islands.take() {
+                        if view.teardrops().is_empty() {
+                            if self.inspect_vias {
+                                let inspection_members = if view.vias().iter().any(|via| via.net_assignment.is_some()) { &merged } else { &members };
+                                let presentation = view.net_presentation_from_contacts(lands, inspection_members, false, None);
+                                self.via_inspection = Some(view.inspect_routed_with_contacts(Ok((&copper, &presentation))));
+                            }
+                            if needs_loop_removal {
+                                self.loop_members = Some(merged.clone());
+                            }
+                            let geometry = BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, members, merged);
+                            if let Err(error) = validate_tie_contacts(&source.snapshot, view.target, &geometry, &self.added, &self.moved_footprints) {
+                                reject_short(defer_short, &mut self.deferred_short, error)?;
+                            }
                             let deferred;
+                            let rules = NetRules::new(view, source.effective.clone())?;
                             (class_rules, deferred) = self.candidate_class_rules(view, &geometry, rules.as_ref(), defer_short)?;
                             if let Some(error) = deferred {
                                 self.deferred_short.get_or_insert(error);
                             }
+                            self.check_route_via_holes(lands.len(), view, &geometry, class_rules.as_ref())?;
+                            if self.replacement_origins.is_some() {
+                                self.replacement_geometry = Some(Arc::new(geometry));
+                            }
+                        } else if needs_loop_removal {
+                            // Run loop removal first, then re-enter contact building so teardrop
+                            // regeneration and class/tie validation run on the final board.
+                            self.loop_members = Some(merged);
+                        } else {
+                            // Reuse the worker's contact batches. Map candidate memberships after
+                            // reconciliation and validate teardrops in bounded phase-5 batches.
+                            let (next, highest) = Session::prepare_change_before_regeneration(
+                                Some(&source.snapshot),
+                                self.context.defer_net_reconciliation,
+                                self.relation_stage,
+                                (**project).clone(),
+                                true,
+                            )?;
+                            let view = next.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+                            if self.inspect_vias {
+                                let inspection_members = if view.vias().iter().any(|via| via.net_assignment.is_some()) { &merged } else { &members };
+                                let presentation = view.net_presentation_from_contacts(lands, inspection_members, false, None);
+                                self.via_inspection = Some(view.inspect_routed_with_contacts(Ok((&copper, &presentation))));
+                            }
+                            let geometry = Arc::new(BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, members, merged));
+                            if let Err(error) = validate_tie_contacts(&source.snapshot, view.target, &geometry, &self.added, &self.moved_footprints) {
+                                reject_short(defer_short, &mut self.deferred_short, error)?;
+                            }
+                            let rules = NetRules::with_via_assignments(view, source.effective.clone(), self.assigned.values().copied())?;
+                            if self.check_route_vias || self.replacement_origins.is_some() || rules.is_some() {
+                                let deferred;
+                                (class_rules, deferred) = self.candidate_class_rules(view, &geometry, rules.as_ref(), defer_short)?;
+                                if let Some(error) = deferred {
+                                    self.deferred_short.get_or_insert(error);
+                                }
+                            }
+                            self.check_route_via_holes(lands.len(), view, &geometry, class_rules.as_ref())?;
+                            if self.replacement_origins.is_some() {
+                                self.replacement_geometry = Some(geometry.clone());
+                            }
+                            self.regeneration = Some(PendingRegeneration {
+                                state: teardrop::Regeneration::new(next, source.clone(), geometry, rules),
+                                highest,
+                                class_rules,
+                            });
+                            self.phase = if self.replacement_origins.is_some() { 4 } else { 5 };
+                            self.work = 0;
+                            return Ok(false);
                         }
-                        self.check_route_via_holes(lands.len(), view, &geometry, class_rules.as_ref())?;
-                        if self.replacement_origins.is_some() {
-                            self.replacement_geometry = Some(geometry.clone());
-                        }
-                        self.regeneration = Some(PendingRegeneration {
-                            state: teardrop::Regeneration::new(next, source.clone(), geometry, rules),
-                            highest,
-                            class_rules,
-                        });
-                        self.phase = if self.replacement_origins.is_some() { 4 } else { 5 };
-                        self.work = 0;
-                        return Ok(false);
+                    } else if needs_loop_removal {
+                        self.loop_members = Some(merged);
                     }
                 }
                 self.candidate = candidate;
                 self.class_rules = class_rules;
                 if self.replacement_origins.is_none() {
+                    if needs_loop_removal && self.start_loop_removal() {
+                        self.phase = PHASE_LOOP_REMOVAL;
+                        self.work = 0;
+                        return Ok(false);
+                    }
                     self.finish_prepared()?;
                     return Ok(true);
                 }
@@ -1610,9 +1851,14 @@ impl CopperEditJob {
                             changed: self.added.clone(),
                             first_segment_width_nm: self.first_segment_width_nm,
                         },
-                        &self.params,
+                        self.circular_prefix.as_ref().unwrap_or(&self.params),
                         self.displacements.as_ref().ok_or_else(|| CommandError::Unavailable("Missing compound displacements.".into()))?,
                     )?;
+                    let validation = if self.command == crate::board::circular_guide::ROUTE_GUIDE && self.circular_prefix.is_some() {
+                        validation.with_route_landing(param(&self.params, "to")?, param(&self.params, "layer")?, param(&self.params, "width_nm")?)
+                    } else {
+                        validation
+                    };
                     self.replacement_validation = Some(validation.collect_collisions(self.collect_collisions));
                 }
                 if let Some(validation) = &mut self.replacement_validation
@@ -1701,6 +1947,7 @@ impl CopperEditJob {
                 let Some(finalize) = self.finalize.take() else {
                     return Err(CommandError::Unavailable("board finalization state is unavailable".into()));
                 };
+                let (loop_removal, dry_run) = self.take_loop_removal_report(Some(&finalize.project));
                 let source = &self.context.source;
                 let via_inspection = if self.inspect_vias {
                     let view = finalize.project.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
@@ -1725,6 +1972,8 @@ impl CopperEditJob {
                     params: self.params.clone(),
                     class_rules: finalize.class_rules,
                     report: self.take_report(),
+                    loop_removal,
+                    dry_run,
                     via_inspection,
                     created: self.created.take(),
                     checked_arcs: false,
@@ -1733,6 +1982,7 @@ impl CopperEditJob {
                 self.work = 0;
                 return Ok(true);
             }
+            PHASE_LOOP_REMOVAL => return self.advance_loop_removal(budget),
             _ => {}
         }
         self.phase += 1;
@@ -1752,6 +2002,27 @@ impl CopperEditJob {
         let presentation = view.net_presentation_from_contacts(lands, members, false, None);
         Ok(view.inspect_routed_with_contacts(Ok((copper, &presentation))))
     }
+}
+
+/// Loop removal treats every copper item the route did not add as old copper, so it would
+/// remove or report the tracks and vias this same command displaces. Refuse the combination
+/// until loop removal can tell displaced copper apart.
+fn refuse_loop_flags_with_displacements(command: &'static str, params: &Value) -> Result<(), CommandError> {
+    let (remove_loops, dry_run) = add_tracks_loop_flags(command, params);
+    if (remove_loops || dry_run) && (params.get("replacements").is_some() || params.get("via_moves").is_some()) {
+        return Err(CommandError::InvalidParams(
+            "remove_loops and dry_run cannot be combined with replacements or via_moves; the displaced copper would be treated as old copper.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Read the optional `remove_loops` and `dry_run` flags for `pcb.add_tracks` edits.
+fn add_tracks_loop_flags(command: &'static str, params: &Value) -> (bool, bool) {
+    if command != ADD_TRACKS {
+        return (false, false);
+    }
+    (params.get("remove_loops").and_then(Value::as_bool) == Some(true), params.get("dry_run").and_then(Value::as_bool) == Some(true))
 }
 
 #[cfg(test)]
@@ -2418,6 +2689,7 @@ mod tests {
                 drill_nm: 300_000,
                 protection: None,
                 test_points: Default::default(),
+                stitch_group: None,
             }];
             board_data.tracks = vec![Track {
                 id: track,
@@ -2654,5 +2926,16 @@ mod tests {
         assert_eq!(s.revision(), revision);
         assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+    }
+
+    /// Loop-removal and dry-run flags apply only to `pcb.add_tracks` edits, including Phase 0 no-ops.
+    #[test]
+    fn phase0_loop_flags_follow_add_tracks_only() {
+        let both = json!({"remove_loops": true, "dry_run": true});
+        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &both), (true, true));
+        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({"remove_loops": true})), (true, false));
+        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({"dry_run": true})), (false, true));
+        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({})), (false, false));
+        assert_eq!(add_tracks_loop_flags(MOVE_TRACKS, &both), (false, false));
     }
 }

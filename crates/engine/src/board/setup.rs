@@ -1,12 +1,16 @@
 //! Stable layer identities and a uniform rigid stackup, independent of editor appearance.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::materials::{self, Construction, Material};
+use super::{
+    materials::{self, Construction, Material},
+    reference_intent::{ReferenceBinding, ReferenceIntent},
+    silkscreen::Settings,
+};
 use crate::{CommandError, SET_BOARD_SETUP, Session, fresh_id};
 
 #[cfg(test)]
@@ -23,7 +27,7 @@ pub use solder_mask::SolderMask;
 /// Resource limits for the first format, not identities or fixed layer-number assignments.
 const MAX_LAYERS: usize = 128;
 pub(crate) const MAX_COPPER: usize = 64;
-const MAX_NAME: usize = 80;
+pub(super) const MAX_NAME: usize = 80;
 /// Maximum supported laminate thickness, in nanometers (100 mm).
 const MAX_THICKNESS_NM: i64 = 100_000_000;
 /// Largest accepted base copper weight, in thousandths of an ounce per square foot (100 oz).
@@ -776,6 +780,43 @@ impl BoardSetup {
     }
 }
 
+/// Canonical input shared by review and adoption. Transport addressing and preview metadata
+/// are excluded; explicit replacement remains distinct from omission even if both are a no-op.
+#[derive(Debug, PartialEq, Eq)]
+struct SetupRequest {
+    setup: BoardSetup,
+    resolve_existing_footprints: bool,
+    silkscreen: Option<Settings>,
+    reference_intent: Option<ReferenceIntent>,
+    review_reference_bindings: Vec<ReferenceBinding>,
+}
+
+impl SetupRequest {
+    /// Parse and normalize one candidate, preserving distinctions that affect review authority.
+    fn parse(project: &crate::Project, params: &Value) -> Result<(Self, Vec<groups::PrunedGroupMembership>), CommandError> {
+        project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let (setup, pruned) = groups::candidate(project, &params["setup"])?;
+        let request = Self {
+            setup,
+            resolve_existing_footprints: params["resolve_existing_footprints"].as_bool() == Some(true),
+            silkscreen: parse_optional(params, "silkscreen")?,
+            reference_intent: parse_optional(params, "reference_intent")?,
+            review_reference_bindings: params
+                .get("review_reference_bindings")
+                .map(ReferenceBinding::parse_reviews)
+                .transpose()
+                .map_err(CommandError::InvalidParams)?
+                .unwrap_or_default(),
+        };
+        Ok((request, pruned))
+    }
+}
+
+/// Preserve omission; a supplied field must decode to a complete value, not null.
+fn parse_optional<T: serde::de::DeserializeOwned>(params: &Value, key: &str) -> Result<Option<T>, CommandError> {
+    params.get(key).map(|value| T::deserialize(value).map_err(|e| CommandError::InvalidParams(e.to_string()))).transpose()
+}
+
 impl Session {
     /// Create the initial topology once. Populated boards require explicit opt-in to resolve
     /// existing ComponentSide/AllCopper bindings through the engine's front/all-copper rules;
@@ -843,10 +884,16 @@ impl Session {
         self.validate_project_command(SET_BOARD_SETUP, params)?;
         self.check_revision(params)?;
         self.validate_board_setup_token(params)?;
-        if let Some(project) = self.board_setup_candidate(params)? {
+        let live_board = self.snapshot().map(|snapshot| snapshot.board.clone());
+        if let Some((project, reference_only)) = self.board_setup_candidate(params)? {
             let prepared = self.prepare_change(project)?;
             authorize()?;
             self.publish(prepared);
+            // A published reference-only edit re-points the shared fill slot at the new board
+            // allocation so a completed pour stays served; previews never reach this.
+            if reference_only && let (Some(old_board), Some(published)) = (live_board, self.project()) {
+                published.board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner).rekey_reference_only(&old_board, &published.board);
+            }
             self.report_committed(SET_BOARD_SETUP, params);
         } else if self.setup_preview.is_some() {
             authorize()?;
@@ -856,13 +903,12 @@ impl Session {
     }
 
     /// Build the same candidate for Preview and Apply, checking setup-specific constraints.
-    /// Keep the profile identity and pinned material revisions. Populated topology changes need
-    /// explicit consent and compatible surviving bindings; occupied drawing and track layers
-    /// must remain valid. A catalog reorder alone is a no-op. Optional silkscreen settings are
-    /// included in the candidate. Shared edit preparation then checks cross-project invariants.
-    pub(super) fn board_setup_candidate(&self, params: &Value) -> Result<Option<crate::Project>, CommandError> {
+    /// Preserve the stack identity and published material revisions. Reconcile reference intent
+    /// in the same candidate as physical setup and silk; validate cross-project invariants before publication.
+    fn board_setup_candidate(&self, params: &Value) -> Result<Option<(crate::Project, bool)>, CommandError> {
         let project = self.open_project()?;
-        let (setup, _) = groups::candidate(project, &params["setup"])?;
+        let (request, _) = SetupRequest::parse(project, params)?;
+        let SetupRequest { setup, resolve_existing_footprints, silkscreen, reference_intent, review_reference_bindings } = &request;
         let before = project.board.setup.as_ref().ok_or_else(|| CommandError::Unavailable("initialize board setup first".to_owned()))?;
         if before.stackup.id != setup.stackup.id {
             return Err(CommandError::InvalidParams("editing board setup must retain its stackup profile ID".to_owned()));
@@ -875,36 +921,50 @@ impl Session {
             }
         }
         if !project.board.footprints().is_empty()
-            && !before.same_topology(&setup)
-            && !(params["resolve_existing_footprints"].as_bool() == Some(true) && before.compatible_bindings(&setup))
+            && !before.same_topology(setup)
+            && !(*resolve_existing_footprints && before.compatible_bindings(setup))
         {
             return Err(CommandError::Unavailable(
                 "populated layer changes require resolve_existing_footprints=true and compatible retained surface identities and layer roles"
                     .to_owned(),
             ));
         }
-        if !before.same_topology(&setup) {
-            super::padstack::validate_topology_change(&project.board, before, &setup).map_err(CommandError::InvalidParams)?;
-            super::footprint_rule_area::validate_topology_change(&project.board, before, &setup).map_err(CommandError::InvalidParams)?;
+        if !before.same_topology(setup) {
+            super::padstack::validate_topology_change(&project.board, before, setup).map_err(CommandError::InvalidParams)?;
+            super::footprint_rule_area::validate_topology_change(&project.board, before, setup).map_err(CommandError::InvalidParams)?;
         }
-        let silkscreen = params
-            .get("silkscreen")
-            .map(|settings| serde_json::from_value(settings.clone()).map_err(|e| CommandError::InvalidParams(e.to_string())))
-            .transpose()?;
-        let silk_changed = silkscreen.is_some_and(|settings| project.board.silkscreen.unwrap_or_default() != settings);
-        if before != &setup || silk_changed {
-            let mut project = project.clone();
-            let board = std::sync::Arc::make_mut(&mut project.board);
-            board.setup = Some(setup);
-            if silk_changed {
-                board.silkscreen = silkscreen;
+        let prior_intent = &project.board.reference_intent;
+        let intent = reference_intent.as_ref().unwrap_or_else(|| prior_intent.intent());
+        let revised_intent = if intent != prior_intent.intent() || !review_reference_bindings.is_empty() {
+            Some(prior_intent.edit(intent, review_reference_bindings, setup, &project.net_registry).map_err(CommandError::InvalidParams)?)
+                .filter(|next| next != prior_intent.as_ref())
+        } else {
+            if before != setup {
+                intent.validate(Some(setup), &project.net_registry, None).map_err(CommandError::InvalidParams)?;
             }
+            None
+        };
+        let silk_changed = silkscreen.is_some_and(|settings| project.board.silkscreen.unwrap_or_default() != settings);
+        let reference_only = revised_intent.is_some() && before == setup && !silk_changed;
+        if before != setup || silk_changed || revised_intent.is_some() {
+            let mut project = project.clone();
+            let board = Arc::make_mut(&mut project.board);
+            board.setup = Some(setup.clone());
+            if silk_changed {
+                board.silkscreen = *silkscreen;
+            }
+            if let Some(intent) = revised_intent {
+                board.reference_intent = Arc::new(intent);
+            }
+            // A reference-only edit changed no pour input; a completed pour stays served by
+            // re-pointing the shared fill slot at the new board allocation. The caller rekeys
+            // only when the change is authorized and published, never for a preview.
             if let Some(mut data) = project.board.drawings.clone() {
                 data.validate(&project).map_err(CommandError::InvalidParams)?;
             }
             crate::board::track::validate(&project, &mut project.board.tracks.clone(), &mut project.board.vias.clone())
                 .map_err(CommandError::InvalidParams)?;
-            return Ok(Some(project));
+            return Ok(Some((project, reference_only)));
         }
         Ok(None)
     }
@@ -924,7 +984,7 @@ fn unique_id(ids: &mut BTreeSet<Uuid>, id: Uuid) -> Result<(), String> {
 }
 
 /// Bound human labels without accepting blank, padded or control-character names.
-fn valid_text(field: &str, value: &str) -> Result<(), String> {
+pub(super) fn valid_text(field: &str, value: &str) -> Result<(), String> {
     if value.is_empty() || value.trim() != value || value.chars().count() > MAX_NAME || value.chars().any(char::is_control) {
         Err(format!("{field} must contain 1 to {MAX_NAME} characters without surrounding whitespace or control characters"))
     } else {
@@ -933,6 +993,6 @@ fn valid_text(field: &str, value: &str) -> Result<(), String> {
 }
 
 /// An optional field may be absent, but an explicit null is not a valid physical value.
-fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
 }

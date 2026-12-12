@@ -359,6 +359,7 @@ fn convert(
                 reference_offset: None,
                 orientation: None,
                 assembly_label: None,
+                courtyard_required: false,
             };
             let unresolved_models = definition.imported_body_models.iter().filter(|model| model.asset.is_none()).count();
             if !diagnostic_only && unresolved_models != 0 {
@@ -935,7 +936,7 @@ fn convert_artwork(source: &source::Artwork, bottom: bool) -> Option<Artwork> {
     };
     let graphic = convert_artwork_shape(source, bottom)?;
     graphic.validate(definition::MAX_OFFSET_NM).ok()?;
-    Some(Artwork { purpose, graphic })
+    Some(Artwork::new(purpose, graphic))
 }
 
 /// A filled silkscreen polygon or rectangle of a footprint, as a board silkscreen polygon at its
@@ -4300,7 +4301,7 @@ mod tests {
         let reopened = decode_packed(&packed).unwrap().project;
         assert_eq!(encode_packed(reopened.clone()).unwrap(), packed);
         let definition = reopened.board.definitions.values().find(|definition| !definition.layer_artwork.is_empty()).unwrap();
-        assert_eq!(definition.format, "pcbcraft-footprint/21");
+        assert_eq!(definition.format, "pcbcraft-footprint/22");
         assert_eq!(definition.layer_artwork.len(), 6);
         let fills: Vec<_> = definition.layer_artwork.iter().flat_map(|item| item.paths()).filter(|path| !path.triangles.is_empty()).collect();
         assert_eq!(fills.len(), 2);

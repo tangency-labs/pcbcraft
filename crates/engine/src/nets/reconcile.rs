@@ -50,14 +50,15 @@ pub(super) fn requalify(records: &mut Registry, scope: Scope) {
 }
 
 /// Choose only unique persisted anchor evidence, never largest membership or traversal order.
-fn continuation(record: &Record, targets: &[usize], after: &Graph) -> Option<usize> {
+fn continuation(record: &Record, targets: &[usize], after: &Graph, relocated: &BTreeMap<Anchor, Anchor>) -> Option<usize> {
     if targets.len() == 1 {
         return targets.first().copied();
     }
-    if let Some(index) = after.network(&record.primary).filter(|index| targets.contains(index)) {
+    let lookup = |anchor: &Anchor| after.network(anchor).or_else(|| relocated.get(anchor).and_then(|mapped| after.network(mapped)));
+    if let Some(index) = lookup(&record.primary).filter(|index| targets.contains(index)) {
         return Some(index);
     }
-    let fallbacks: BTreeSet<_> = record.fallbacks.iter().filter_map(|a| after.network(a)).filter(|index| targets.contains(index)).collect();
+    let fallbacks: BTreeSet<_> = record.fallbacks.iter().filter_map(lookup).filter(|index| targets.contains(index)).collect();
     if fallbacks.len() == 1 { fallbacks.first().copied() } else { None }
 }
 
@@ -393,7 +394,13 @@ impl Project {
     /// active successor (a merge or an explicit ambiguity resolution) follow that successor in
     /// the same transaction; ambiguous and removed identities keep their references for review.
     pub(crate) fn reconcile_nets(&mut self, before: Option<&Project>) -> Result<(), CommandError> {
-        self.reconcile_registry(before)?;
+        self.reconcile_nets_with_anchors(before, &BTreeMap::new())
+    }
+
+    /// Reconcile nets while following explicit old-to-new anchor relocations (for example a
+    /// surviving net label whose occurrence changed when its child sheet merged into its parent).
+    pub(crate) fn reconcile_nets_with_anchors(&mut self, before: Option<&Project>, relocated: &BTreeMap<Anchor, Anchor>) -> Result<(), CommandError> {
+        self.reconcile_registry(before, relocated)?;
         if let Some(before) = before.filter(|before| before.same_document(self))
             && !Arc::ptr_eq(&before.net_registry, &self.net_registry)
         {
@@ -403,7 +410,7 @@ impl Project {
     }
 
     /// Reconcile the registry itself; see [`Self::reconcile_nets`] for the contract.
-    fn reconcile_registry(&mut self, before: Option<&Project>) -> Result<(), CommandError> {
+    fn reconcile_registry(&mut self, before: Option<&Project>, relocated: &BTreeMap<Anchor, Anchor>) -> Result<(), CommandError> {
         let Some(before) = before.filter(|before| before.same_document(self)) else {
             return self.net_registry.validate(self).map_err(CommandError::InvalidParams);
         };
@@ -466,6 +473,18 @@ impl Project {
                 by_source.insert(index, record.clone());
             }
         }
+        let mut relocated_storage = None;
+        let relocated = if old_scope != scope && !relocated.is_empty() {
+            relocated_storage.insert(
+                relocated
+                    .iter()
+                    .map(|(old_anchor, new_anchor)| (Anchor { scope, ..old_anchor.clone() }, Anchor { scope, ..new_anchor.clone() }))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+        } else {
+            relocated
+        };
+        let lookup = |anchor: &Anchor| after.network(anchor).or_else(|| relocated.get(anchor).and_then(|mapped| after.network(mapped)));
         let targets: Vec<Vec<usize>> = old
             .networks
             .iter()
@@ -473,14 +492,7 @@ impl Project {
                 if !network.meaningful() {
                     return Vec::new();
                 }
-                network
-                    .anchors
-                    .iter()
-                    .filter_map(|a| after.network(a))
-                    .filter(|i| after.networks[*i].meaningful())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect()
+                network.anchors.iter().filter_map(lookup).filter(|i| after.networks[*i].meaningful()).collect::<BTreeSet<_>>().into_iter().collect()
             })
             .collect();
         let mut sources = vec![Vec::new(); after.networks.len()];
@@ -489,7 +501,7 @@ impl Project {
                 sources[*branch].push(index);
             }
         }
-        let chosen: BTreeMap<_, _> = by_source.iter().map(|(index, r)| (r.id, continuation(r, &targets[*index], &after))).collect();
+        let chosen: BTreeMap<_, _> = by_source.iter().map(|(index, r)| (r.id, continuation(r, &targets[*index], &after, relocated))).collect();
         let mut result: BTreeMap<_, _> = registry.records.iter().map(|r| (r.id, r.clone())).collect();
         let mut ids = registry.reserved_ids();
         let mut assigned = vec![None; after.networks.len()];
@@ -510,7 +522,7 @@ impl Project {
             let persistent = parents.iter().any(|source| by_source.contains_key(source));
             let retained = retain.source(index, parents);
             let mut record = if let Some(retained) = retained {
-                network.retained(retained).map_err(CommandError::InvalidParams)?
+                network.retained_with_anchors(retained, relocated).map_err(CommandError::InvalidParams)?
             } else {
                 let mut record = network.record(allocate(result.len(), &mut ids)?, None).map_err(CommandError::InvalidParams)?;
                 record.generated_number = Some(super::numbering::allocate(&mut last_number).map_err(CommandError::InvalidParams)?);

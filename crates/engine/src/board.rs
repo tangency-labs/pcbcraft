@@ -12,6 +12,7 @@ pub mod assembly;
 pub mod assembly_profile;
 pub mod assignment;
 pub(crate) mod back_annotation;
+pub mod circular_guide;
 pub mod class_rules;
 pub mod clearance;
 pub mod clipboard;
@@ -37,6 +38,7 @@ pub(crate) mod local_nets;
 #[cfg(test)]
 mod lock_storage_tests;
 pub(crate) mod net_successors;
+pub mod radius_route;
 pub mod user_artwork;
 
 #[cfg(test)]
@@ -57,6 +59,7 @@ pub mod pad_process;
 pub mod padstack;
 mod pair_index;
 pub mod placement_report;
+pub mod plane_zone;
 pub mod post_machining;
 pub mod power;
 pub mod projection;
@@ -64,6 +67,7 @@ pub mod query;
 pub mod ratsnest;
 pub mod reference;
 pub mod reference_check;
+pub mod reference_intent;
 pub mod region;
 pub(crate) mod relations;
 pub mod replication;
@@ -76,6 +80,7 @@ pub mod setup;
 mod side_tests;
 pub mod silkscreen;
 pub mod slot;
+pub mod stitch;
 pub mod teardrop;
 pub mod test_points;
 pub mod track;
@@ -517,6 +522,8 @@ fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Poi
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Board {
     pub(crate) relations: Option<Arc<relations::Relations>>,
+    /// Board-local defaults, profiles and their reviewed sources are outside the physical stackup.
+    pub(crate) reference_intent: Arc<reference_intent::StoredReferenceIntent>,
     pub(crate) local_nets: Arc<local_nets::LocalNets>,
     pub(crate) zones: Vec<zones::Zone>,
     pub(crate) pour_keepouts: Vec<zones::PourKeepout>,
@@ -550,11 +557,14 @@ pub(crate) struct Board {
     by_component: BTreeMap<u64, usize>,
 }
 impl Board {
-    /// Return whether two boards have identical physical state, ignoring reference-only
-    /// `relations`. Exhaustively destructures `Board` so new physical fields are never missed.
+    /// Return whether two boards have identical physical state. Two authored records are not
+    /// physical copper and are ignored: reference-only `relations`, and `reference_intent`
+    /// (plane defaults and profiles), so editing either alone never counts as a physical change.
+    /// Exhaustively destructures `Board` so new physical fields are never missed.
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
         let Self {
             relations: _,
+            reference_intent: _,
             local_nets,
             zones,
             pour_keepouts,

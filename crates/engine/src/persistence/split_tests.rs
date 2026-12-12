@@ -649,11 +649,11 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => super::documents::MODEL_PROJECT_FORMAT,
+        ENTRY_POINT => super::documents::SIMULATION_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::COMBINED_ISLAND_AREA_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::SLANTED_RELATION_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::LOCKED_BUS_SHEET_FORMAT,
-        path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V9,
+        path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V11,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
         path => panic!("unexpected versioned document {path}"),
     };
@@ -686,7 +686,7 @@ fn newer_document_formats_are_refused_as_newer() {
         value["format"] = json!("pcbcraft-board/99");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::COMBINED_ISLAND_AREA_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::SLANTED_RELATION_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
@@ -1416,6 +1416,15 @@ fn no_pairs_cold_save_step_256_is_linear_and_byte_exact() {
     );
 }
 
+/// A footprint definition shared by many placements is scanned for layer-specific pads once
+/// per board pass, not once per placement: stepped Save, `encode_documents`,
+/// `check_board_document_size` and `validate_board` each visit the 1,024 pads of the shared
+/// definition exactly once for 512 placements, and the mixed board adds only the one pad
+/// scanned in the padstack definition. Cancelling a stepped Save while it is between pinned
+/// definitions leaves the snapshot clean, so the next Save writes the same documents. The
+/// missing-stackup, inner-layer-override and invalid-override errors stay the same on all
+/// three paths with the same scan count, and an unplaced padstack definition without a
+/// stackup does not reject the ordinary placements.
 #[test]
 fn shared_definition_padstack_scan_runs_once_per_board_pass() {
     use crate::board::{
@@ -1478,6 +1487,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
         reference_offset: None,
         orientation: None,
         assembly_label: None,
+        courtyard_required: false,
     });
     ordinary_def.validate().unwrap();
 
@@ -1561,6 +1571,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
         reference_offset: None,
         orientation: None,
         assembly_label: None,
+        courtyard_required: false,
     });
     padstack_def.validate().unwrap();
 
@@ -1755,6 +1766,344 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
     let _ = take_padstack_scan_visits();
     assert_eq!(super::documents::check_board_document_size(&bad_override).unwrap_err(), override_err);
     assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+}
+
+/// Phase 31 checks board drawings one item per step for curved-drawing write-format selection,
+/// short-circuits on the first curved drawing, matches `Project::board_write_format()` and
+/// `check_board_document_size`, and restores the lower precedence format once curved drawings are removed.
+#[test]
+fn metered_board_drawing_checks_select_curved_format_and_short_circuit() {
+    use crate::{ADD_DRAWING, DELETE_DRAWING, board::setup::LayerPurpose};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Metered drawing checks","create_board":true})).unwrap();
+    let outline_layer =
+        s.project().unwrap().boards().next().unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let straight_points = |index: i64| json!([{"x_nm":index * 5_000_000,"y_nm":0},{"x_nm":index * 5_000_000 + 2_000_000,"y_nm":0}]);
+    for index in 0..4_i64 {
+        apply(&mut s, ADD_DRAWING, json!({"layer":outline_layer,"points":straight_points(index),"closed":false}));
+    }
+
+    let straight = s.snapshot().unwrap();
+    let mut encoder = DocumentsEncoder::new(straight.clone());
+    let mut seen_straight = Vec::new();
+    let straight_docs = bounded_document_steps("straight drawing check save", 2048, || {
+        let encoded = encoder.step(1)?;
+        if let Some(index) = encoder.board_drawing_checks_progress() {
+            seen_straight.push(index);
+        }
+        Ok(encoded)
+    })
+    .unwrap();
+    assert_eq!(seen_straight, vec![0, 1, 2, 3, 4], "phase 31 must check one straight drawing per step");
+    assert_eq!(straight_docs, encode_documents(straight.clone()).unwrap());
+    let straight_board: Value = serde_json::from_slice(&straight_docs[&board_path(&straight_docs)]).unwrap();
+    assert_eq!(straight_board["format"], CURRENT_BOARD_FORMAT);
+    assert_eq!(straight.board_write_format(), CURRENT_BOARD_FORMAT);
+    assert!(super::documents::check_board_document_size(&straight).is_ok());
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Metered curved short-circuit","create_board":true})).unwrap();
+    let outline_layer =
+        s.project().unwrap().boards().next().unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    for index in 0..2_i64 {
+        apply(&mut s, ADD_DRAWING, json!({"layer":outline_layer,"points":straight_points(index),"closed":false}));
+    }
+    apply(
+        &mut s,
+        ADD_DRAWING,
+        json!({
+            "layer": outline_layer,
+            "points": [{"x_nm":5_000_000,"y_nm":0},{"x_nm":0,"y_nm":5_000_000}],
+            "arcs": [{"edge":0,"center":{"x_nm":0,"y_nm":0},"direction":"clockwise"}],
+            "closed": false
+        }),
+    );
+    let curved_id = s.project().unwrap().board.drawings.as_ref().unwrap().items.iter().find(|item| !item.arcs.is_empty()).unwrap().id;
+    for index in 3..5_i64 {
+        apply(&mut s, ADD_DRAWING, json!({"layer":outline_layer,"points":straight_points(index),"closed":false}));
+    }
+
+    // Place the curved drawing deterministically at index 2 (after two straight drawings and before two more)
+    // so short-circuiting does not depend on random UUID sort order.
+    let mut curved_ordered = (*s.snapshot().unwrap()).clone();
+    let items = &mut Arc::make_mut(&mut curved_ordered.board).drawings.as_mut().unwrap().items;
+    let curved_pos = items.iter().position(|item| item.id == curved_id).unwrap();
+    let curved_item = items.remove(curved_pos);
+    items.insert(2, curved_item);
+    for (index, item) in items.iter_mut().enumerate() {
+        item.id = uuid::Uuid::from_u128(index as u128 + 1);
+    }
+    let curved = Arc::new(curved_ordered);
+    let mut encoder = DocumentsEncoder::new(curved.clone());
+    let mut seen_curved = Vec::new();
+    let curved_docs = bounded_document_steps("curved drawing check save", 2048, || {
+        let encoded = encoder.step(1)?;
+        if let Some(index) = encoder.board_drawing_checks_progress() {
+            seen_curved.push(index);
+        }
+        Ok(encoded)
+    })
+    .unwrap();
+    assert_eq!(seen_curved, vec![0, 1, 2], "phase 31 must short-circuit on the first curved drawing");
+    assert_eq!(curved_docs, encode_documents(curved.clone()).unwrap());
+    let curved_board: Value = serde_json::from_slice(&curved_docs[&board_path(&curved_docs)]).unwrap();
+    assert_eq!(curved_board["format"], super::documents::CURVED_DRAWING_BOARD_FORMAT);
+    assert_eq!(curved.board_write_format(), super::documents::CURVED_DRAWING_BOARD_FORMAT);
+    assert!(super::documents::check_board_document_size(&curved).is_ok());
+    assert_eq!(encode_documents(decode_documents(&curved_docs).unwrap()).unwrap(), curved_docs);
+
+    // Curved drawings take precedence over board-only footprints and pad overrides, and revert once removed.
+    apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    let symbol = s.project().unwrap().symbols()[0].id();
+    apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
+    let mut combined = (*s.snapshot().unwrap()).clone();
+    let fp = Arc::make_mut(&mut combined.board).footprints_mut().last_mut().unwrap();
+    fp.board_reference = Some("FID1".into());
+    let combined = Arc::new(combined);
+    let combined_docs = encode_documents(combined.clone()).unwrap();
+    let combined_board: Value = serde_json::from_slice(&combined_docs[&board_path(&combined_docs)]).unwrap();
+    assert_eq!(combined_board["format"], super::documents::CURVED_DRAWING_BOARD_FORMAT);
+    assert_eq!(combined.board_write_format(), super::documents::CURVED_DRAWING_BOARD_FORMAT);
+    assert!(super::documents::check_board_document_size(&combined).is_ok());
+
+    apply(&mut s, DELETE_DRAWING, json!({"drawing":curved_id}));
+    let mut reverted = (*s.snapshot().unwrap()).clone();
+    Arc::make_mut(&mut reverted.board).footprints_mut().last_mut().unwrap().board_reference = Some("FID1".into());
+    let reverted = Arc::new(reverted);
+    let reverted_docs = encode_documents(reverted.clone()).unwrap();
+    let reverted_board: Value = serde_json::from_slice(&reverted_docs[&board_path(&reverted_docs)]).unwrap();
+    assert_eq!(reverted_board["format"], super::documents::BOARD_ONLY_FORMAT);
+    assert_eq!(reverted.board_write_format(), super::documents::BOARD_ONLY_FORMAT);
+    assert!(super::documents::check_board_document_size(&reverted).is_ok());
+}
+
+/// `pcbcraft-board/85` coexists with `/63`–`/67` features (zone holes, pour keepouts,
+/// standalone silkscreen text, local nets, and windowed paste overrides), agrees across
+/// `encode_documents`, `DocumentsEncoder`, `board_write_format()`, and `check_board_document_size`,
+/// round-trips cleanly through `decode_documents`, and steps back down the `/67` -> `/66` -> `/65`
+/// -> `/64` -> `/63` precedence ladder once curved drawings and higher-precedence features are removed.
+#[test]
+fn curved_board_76_coexists_with_63_through_67_and_downgrades_cleanly() {
+    use crate::{
+        ADD_DRAWING, CONNECT_PINS, DELETE_DRAWING, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_RESISTOR,
+        board::{
+            definition::PadShape,
+            drawing::{Text, VerticalAlign},
+            local_nets::{LocalNets, Row},
+            padstack::{LandGeometry, OffsetLand, PadStack, SET_PAD_PROPERTIES},
+            setup::LayerPurpose,
+            zones::{ADD_ZONE, PourKeepout},
+        },
+        schematic::{Point, TextAlign},
+    };
+
+    /// Verify synchronous encoding, metered encoding, `board_write_format()`, size check,
+    /// and decode round-trip all agree on `expected_format`.
+    fn verify_format(project: &Arc<Project>, expected_format: &str) -> (Documents, Arc<Project>) {
+        let docs = encode_documents(project.clone()).unwrap();
+        let mut encoder = DocumentsEncoder::new(project.clone());
+        let metered = bounded_document_steps("metered coexistence save", 4096, || encoder.step(1)).unwrap();
+        assert_eq!(metered, docs);
+        let board_json: Value = serde_json::from_slice(&docs[&board_path(&docs)]).unwrap();
+        assert_eq!(board_json["format"], expected_format);
+        assert_eq!(project.board_write_format(), expected_format);
+        assert!(super::documents::check_board_document_size(project).is_ok());
+        let reopened = decode_documents(&docs).unwrap();
+        assert_eq!(encode_documents(reopened.clone()).unwrap(), docs);
+        (docs, reopened)
+    }
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Coexistence 76 + 63..67","create_board":true})).unwrap();
+    apply(&mut s, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    apply(&mut s, PLACE_RESISTOR, json!({"x_nm":25_400_000,"y_nm":0}));
+    apply(&mut s, CONNECT_PINS, json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"}}));
+    apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    apply(
+        &mut s,
+        PLACE_FOOTPRINT,
+        json!({"symbol":"symbol-2","definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":10_000_000,"y_nm":10_000_000}),
+    );
+
+    let view = s.project().unwrap().boards().next().unwrap();
+    let copper_layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+    let outline_layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let silk_layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Silkscreen).unwrap().id;
+    let net_anchor = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    let footprint_id = view.footprints().next().unwrap().id;
+
+    // 1. Add a zone with an interior hole (/63).
+    let zone_exterior = [
+        Point { x_nm: 0, y_nm: 0 },
+        Point { x_nm: 20_000_000, y_nm: 0 },
+        Point { x_nm: 20_000_000, y_nm: 20_000_000 },
+        Point { x_nm: 0, y_nm: 20_000_000 },
+    ];
+    let zone_hole = [
+        Point { x_nm: 5_000_000, y_nm: 5_000_000 },
+        Point { x_nm: 15_000_000, y_nm: 5_000_000 },
+        Point { x_nm: 15_000_000, y_nm: 15_000_000 },
+        Point { x_nm: 5_000_000, y_nm: 15_000_000 },
+    ];
+    apply(
+        &mut s,
+        ADD_ZONE,
+        json!({
+            "layer": copper_layer,
+            "target": {"kind": "derived", "anchor": net_anchor},
+            "points": zone_exterior,
+            "holes": [zone_hole]
+        }),
+    );
+    verify_format(&s.snapshot().unwrap(), super::documents::ZONE_HOLES_BOARD_FORMAT);
+
+    // 2. Add a curved drawing -> steps to /85 while retaining /63 zone holes; deleting it reverts to /63.
+    apply(
+        &mut s,
+        ADD_DRAWING,
+        json!({
+            "layer": outline_layer,
+            "points": [{"x_nm": 25_000_000, "y_nm": 0}, {"x_nm": 35_000_000, "y_nm": 0}],
+            "closed": true,
+            "arcs": [
+                {"edge": 0, "center": {"x_nm": 30_000_000, "y_nm": 0}, "direction": "clockwise"},
+                {"edge": 1, "center": {"x_nm": 30_000_000, "y_nm": 0}, "direction": "clockwise"}
+            ]
+        }),
+    );
+    let curved_id = s.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|d| !d.arcs.is_empty()).unwrap().id;
+    let (_, reopened_63_85) = verify_format(&s.snapshot().unwrap(), super::documents::CURVED_DRAWING_BOARD_FORMAT);
+    assert_eq!(reopened_63_85.board.zones.len(), 1);
+    assert_eq!(reopened_63_85.board.zones[0].holes.len(), 1);
+    assert_eq!(reopened_63_85.board.zones[0].holes[0], zone_hole);
+
+    apply(&mut s, DELETE_DRAWING, json!({"drawing": curved_id}));
+    let (_, reverted_63) = verify_format(&s.snapshot().unwrap(), super::documents::ZONE_HOLES_BOARD_FORMAT);
+    assert_eq!(reverted_63.board.zones[0].holes, vec![zone_hole.to_vec()]);
+
+    // 3. Re-add the curved drawing alongside all /63–/67 features:
+    //    zone hole (/63), pour keepout (/64), standalone silkscreen text (/65),
+    //    local net (/66), and windowed paste override (/67).
+    apply(
+        &mut s,
+        ADD_DRAWING,
+        json!({
+            "layer": outline_layer,
+            "points": [{"x_nm": 25_000_000, "y_nm": 0}, {"x_nm": 35_000_000, "y_nm": 0}],
+            "closed": true,
+            "arcs": [
+                {"edge": 0, "center": {"x_nm": 30_000_000, "y_nm": 0}, "direction": "clockwise"},
+                {"edge": 1, "center": {"x_nm": 30_000_000, "y_nm": 0}, "direction": "clockwise"}
+            ]
+        }),
+    );
+    let curved_id = s.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|d| !d.arcs.is_empty()).unwrap().id;
+
+    // Add standalone silkscreen text (/65).
+    let label = Text {
+        content: "REV B".into(),
+        height_nm: 1_000_000,
+        width_nm: 1_000_000,
+        rotation_mdeg: 0,
+        horizontal: TextAlign::Start,
+        vertical: VerticalAlign::Middle,
+        mirrored: false,
+    };
+    apply(
+        &mut s,
+        ADD_DRAWING,
+        json!({
+            "layer": silk_layer,
+            "points": [{"x_nm": 2_000_000, "y_nm": 2_000_000}],
+            "closed": false,
+            "stroke_nm": 150_000,
+            "text": label
+        }),
+    );
+    let text_id = s.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|d| d.text.is_some()).unwrap().id;
+
+    // Add windowed paste override (/67) on pad 1 of the placed 0402 footprint.
+    let mut windowed = s.project().unwrap().boards().next().unwrap().pad_properties(&footprint_id, "1").unwrap().default.clone();
+    let window = |x_nm, y_nm| OffsetLand {
+        geometry: LandGeometry { width_nm: 200_000, height_nm: 200_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+        offset: Point { x_nm, y_nm },
+    };
+    windowed.pad_stack = Some(Box::new(PadStack {
+        mounting_paste_openings: [(-130_000, -130_000), (130_000, -130_000), (-130_000, 130_000), (130_000, 130_000)]
+            .map(|(x, y)| window(x, y))
+            .into(),
+        ..PadStack::default()
+    }));
+    apply(&mut s, SET_PAD_PROPERTIES, json!({"footprint": footprint_id, "pad": "1", "properties": windowed}));
+
+    // Attach pour keepout (/64), local net (/66), and via protection (/68) to the snapshot.
+    let mut full = (*s.snapshot().unwrap()).clone();
+    let keepout = PourKeepout { name: "Antenna keepout".into(), layers: vec![copper_layer], points: zone_exterior.to_vec(), holes: Vec::new() };
+    Arc::make_mut(&mut full.board).pour_keepouts.push(keepout.clone());
+    let local_nets = LocalNets::from_rows(vec![Row::Net { id: 1, name: "LOCAL_RF".into() }], &full.board).unwrap();
+    Arc::make_mut(&mut full.board).local_nets = Arc::new(local_nets);
+    Arc::make_mut(&mut full.board).via_protection = Some(crate::board::via_protection::ViaProtection::TentedTop);
+    let full = Arc::new(full);
+
+    let (_, reopened_full) = verify_format(&full, super::documents::CURVED_DRAWING_BOARD_FORMAT);
+    assert_eq!(reopened_full.board.zones[0].holes, vec![zone_hole.to_vec()]);
+    assert_eq!(reopened_full.board.pour_keepouts, vec![keepout]);
+    assert_eq!(reopened_full.board.local_nets.rows().len(), 1);
+    assert_eq!(reopened_full.board.via_protection, Some(crate::board::via_protection::ViaProtection::TentedTop));
+    assert!(reopened_full.boards().next().unwrap().drawings().iter().any(|d| d.id == text_id && d.text.as_ref() == Some(&label)));
+    assert!(reopened_full.boards().next().unwrap().drawings().iter().any(|d| d.id == curved_id && d.arcs.len() == 2));
+    assert_eq!(
+        reopened_full
+            .boards()
+            .next()
+            .unwrap()
+            .footprint(&footprint_id)
+            .unwrap()
+            .pads
+            .into_iter()
+            .find(|pad| pad.number == "1")
+            .unwrap()
+            .paste_openings(crate::board::setup::Side::Front)
+            .len(),
+        4
+    );
+
+    // 4. Remove curved drawing -> downgrades cleanly to /68 (via protection).
+    let mut step_68 = (*reopened_full).clone();
+    Arc::make_mut(&mut step_68.board).drawings.as_mut().unwrap().items.retain(|d| d.id != curved_id);
+    let step_68 = Arc::new(step_68);
+    let (_, reopened_68) = verify_format(&step_68, super::documents::VIA_PROTECTION_BOARD_FORMAT);
+
+    // 5. Remove via protection -> downgrades cleanly to /67 (windowed paste overrides).
+    let mut step_67 = (*reopened_68).clone();
+    Arc::make_mut(&mut step_67.board).via_protection = None;
+    let step_67 = Arc::new(step_67);
+    let (_, reopened_67) = verify_format(&step_67, super::documents::WINDOWED_PASTE_BOARD_FORMAT);
+
+    // 5. Remove windowed paste override -> downgrades to /66 (local nets).
+    let mut step_66 = (*reopened_67).clone();
+    Arc::make_mut(&mut step_66.board).footprints_mut().iter_mut().for_each(|fp| fp.pad_overrides.clear());
+    let step_66 = Arc::new(step_66);
+    let (_, reopened_66) = verify_format(&step_66, super::documents::LOCAL_NETS_BOARD_FORMAT);
+
+    // 6. Remove local nets -> downgrades to /65 (standalone silkscreen text).
+    let mut step_65 = (*reopened_66).clone();
+    Arc::make_mut(&mut step_65.board).local_nets = Arc::default();
+    let step_65 = Arc::new(step_65);
+    let (_, reopened_65) = verify_format(&step_65, super::documents::BOARD_TEXT_FORMAT);
+
+    // 7. Remove standalone silkscreen text -> downgrades to /64 (pour keepouts).
+    let mut step_64 = (*reopened_65).clone();
+    Arc::make_mut(&mut step_64.board).drawings.as_mut().unwrap().items.retain(|d| d.id != text_id);
+    let step_64 = Arc::new(step_64);
+    let (_, reopened_64) = verify_format(&step_64, super::documents::POUR_KEEPOUT_BOARD_FORMAT);
+
+    // 8. Remove pour keepout -> downgrades to /63 (zone holes).
+    let mut step_63 = (*reopened_64).clone();
+    Arc::make_mut(&mut step_63.board).pour_keepouts.clear();
+    let step_63 = Arc::new(step_63);
+    verify_format(&step_63, super::documents::ZONE_HOLES_BOARD_FORMAT);
 }
 
 mod solder_mask_format;
