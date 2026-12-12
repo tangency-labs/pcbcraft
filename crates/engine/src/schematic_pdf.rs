@@ -220,8 +220,8 @@ impl Drawing {
         self.exact_path(points, width_nm.max(100_000), closed, fill);
     }
 
-    /// Write one connected vector path at exactly `width_nm`, for sheet drawings whose saved
-    /// width is part of the design and may be thinner than the minimum print stroke.
+    /// Write a vector path at exactly `width_nm`. Sheet drawings and formatted glyphs can
+    /// have authored or proportional strokes thinner than the minimum print stroke.
     fn exact_path(&mut self, points: impl IntoIterator<Item = Point>, width_nm: i64, closed: bool, fill: Fill) {
         let (left, bottom) = (self.left, self.bottom);
         self.pdf.path(points.into_iter().map(|p| [pt(p.x_nm - left), pt(bottom - p.y_nm)]), pt(width_nm), closed, fill);
@@ -249,7 +249,8 @@ impl Drawing {
         Ok((self.pdf.text_width(pt(height), text)? / PT_PER_NM).ceil() as i64)
     }
 
-    /// Anchor regular text at its mid height; angles are counter-clockwise on the finished page.
+    /// Anchor text at mid height with a counter-clockwise page angle. Formatted text uses
+    /// proportional strokes and a separate searchable layer.
     fn text(&mut self, at: Point, height: i64, degrees: u16, align: TextAlign, text: &str) -> Result<(), PdfError> {
         if pcbcraft_text::has_markup(text) {
             use crate::library_graphics::{Geometry, Graphic};
@@ -259,7 +260,7 @@ impl Drawing {
                 fill: Fill::None,
             };
             for path in graphic.paths() {
-                self.path(path, graphic.stroke_nm, false, Fill::None);
+                self.exact_path(path, graphic.stroke_nm, false, Fill::None);
             }
             let logical: String = pcbcraft_text::runs(text).iter().map(|run| run.text).collect();
             return self.pdf.searchable_text(self.point(at), pt(height), f64::from(degrees).to_radians(), align, &logical);

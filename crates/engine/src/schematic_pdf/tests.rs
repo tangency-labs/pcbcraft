@@ -1224,3 +1224,20 @@ fn field_display_shares_empty_and_bounded_caption_rules() {
     assert_eq!(display("N", "${Long}").as_deref(), Some("N: ${Long}"));
     assert_eq!(display("${PROJECTNAME}", "x"), Some(format!("{}: x", project.name)));
 }
+
+/// At the minimum note height, formatted strokes retain their proportional width in the PDF.
+#[test]
+fn small_formatted_notes_keep_their_proportional_pdf_strokes() {
+    let (mut session, target) = fixture();
+    let height = 100_000;
+    apply(
+        &mut session,
+        crate::sheet_text::ADD,
+        json!({"sheet":target.id(),"text":"~{RESET}","x_nm":30*GRID_NM,"y_nm":40*GRID_NM,"height_nm":height}),
+    );
+    let bytes = export(session.project().unwrap(), target).unwrap();
+    let objects = objects(&bytes);
+    let width = format!("{:.5} w", pt(height / 8));
+    assert!(vector_ink(&objects, 3).iter().flat_map(|ink| ink.lines()).any(|line| line == width));
+    assert!(extract(&objects, 3).lines().any(|line| line == "RESET"));
+}

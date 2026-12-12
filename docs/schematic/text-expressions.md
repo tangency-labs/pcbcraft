@@ -9,9 +9,10 @@ stroke fonts for Layout, 3D and fabrication output.
 `${name}` reads a project parameter using its exact spelling. KiCad project `text_variables` are imported
 into that existing parameter list through the same validation as `parameter.set`.
 Supported context names include `${PROJECTNAME}`, `${TITLE}`, `${SHEETNAME}`,
-`${REVISION}`, `${ISSUE_DATE}`, `${COMPANY}`, `${#}` and `${##}`. Sheet and page
-names require a sheet context; board text does not guess one. In placed component
-fields and footprint text, `${REFERENCE}`, `${VALUE}` and custom component field
+`${REVISION}`, `${ISSUE_DATE}`, `${COMPANY}`, `${#}` and `${##}`. The sheet
+name and page variables require a sheet. In board text, `${TITLE}`, `${REVISION}`,
+`${ISSUE_DATE}` and `${COMPANY}` read the matching project parameters when
+available. In placed component fields and footprint text, `${REFERENCE}`, `${VALUE}` and custom component field
 names read the addressed component. Power-symbol annotations use the scalar
 net-name context, so their displayed values stay consistent with connectivity. `${R1:VALUE}` reads a uniquely matching
 component's field. These textual cross-references follow the written designator;

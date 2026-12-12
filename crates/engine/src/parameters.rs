@@ -556,13 +556,13 @@ impl Project {
         }
     }
 
-    /// Replace every reference in `text` with its value as shown on `sheet` (`None` for a text
-    /// that belongs to no sheet). Without a sheet, project references and unique component
-    /// cross-references still resolve, while sheet and page variables require a sheet. References
-    /// that are unknown, nest deeper than a few levels, come after the resolution has expanded [`MAX_EXPANSIONS`]
-    /// references, or whose value would take the result past [`MAX_RESOLVED_LEN`] bytes, stay as
-    /// typed and are listed in [`Resolved::unknown`]. The result is never longer than that limit
-    /// or `text` itself, whichever is longer.
+    /// Resolve text with an optional sheet context. Without one, `${TITLE}`, `${REVISION}`,
+    /// `${ISSUE_DATE}` and `${COMPANY}` use matching project parameters when present.
+    /// Project references and unique component cross-references still work. `${SHEETNAME}`,
+    /// `${#}`, `${##}` and the explicit sheet and instance scopes require a sheet.
+    /// Unknown or over-budget references stay as typed and are listed in [`Resolved::unknown`].
+    /// Output is bounded by [`MAX_RESOLVED_LEN`] or the original byte length, whichever is larger,
+    /// and the resolver makes at most [`MAX_EXPANSIONS`] lookups.
     pub fn resolve_text(&self, sheet: Option<SheetTarget>, text: &str) -> Resolved {
         self.resolve_component_text(sheet, None, text)
     }
