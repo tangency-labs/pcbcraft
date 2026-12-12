@@ -138,6 +138,47 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Open or focus a Manufacturing pane and load a saved fabrication ZIP in it.
+    /// Reuses an existing visible Manufacturing pane when one is open; otherwise opens one beside
+    /// the active view. Preconditions are checked before modifying the layout so a refusal leaves
+    /// the workspace unchanged.
+    pub(super) fn open_exported_fabrication_package(&mut self, ctx: &egui::Context, path: std::path::PathBuf) -> Result<(), String> {
+        if self.home || self.files.busy() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
+            return Err("Finish the current project operation before opening a fabrication ZIP.".into());
+        }
+        if self.manufacturing_files.busy() {
+            return Err("Finish opening the current fabrication package first.".into());
+        }
+        let existing = if self.views.active.manufacturing.is_some() {
+            Some((self.views.host, self.views.active.id()))
+        } else {
+            std::iter::once(self.views.host).chain(self.views.host_order().into_iter().filter(|&host| host != self.views.host)).find_map(|host_id| {
+                let host = self.views.hosts.get(&host_id)?;
+                let id = host.layout.visible_views().into_iter().find(|&id| self.views.view(id).is_some_and(|view| view.manufacturing.is_some()))?;
+                Some((host_id, id))
+            })
+        };
+        let id = if let Some((host, id)) = existing {
+            self.library_editors.focus(None)?;
+            if host == self.views.host {
+                self.activate_editor(ctx, id);
+            } else if let Some(entry) = self.views.hosts.get_mut(&host) {
+                entry.focused = id;
+                entry.layout.activate(id);
+                if let Some(collapsed) = &mut entry.collapsed {
+                    collapsed.activate(id);
+                }
+            }
+            ctx.send_viewport_cmd_to(editor_windows::viewport(host), egui::ViewportCommand::Focus);
+            self.repaint_editors(ctx);
+            id
+        } else {
+            self.place_manufacturing(ctx, Placement::Beside)?;
+            self.views.active.id()
+        };
+        self.open_fabrication_package(ctx, id, Some(path))
+    }
+
     /// Install a result only in the review that started it, including when that pane is inactive.
     pub(super) fn poll_manufacturing(&mut self, ctx: &egui::Context) {
         let Some((id, binding, completion)) = self.manufacturing_files.poll() else { return };

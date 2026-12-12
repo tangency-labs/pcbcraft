@@ -183,7 +183,7 @@ impl PcbApp {
         let source = board_outputs::Source { board, opening: self.session.history_root_revision(), kind: board_outputs::Kind::Assembly };
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.file_notice = None;
-        self.fabrication_exports.start(ctx, source, name, archive, directory)
+        self.fabrication_exports.start(ctx, source, name, archive, directory, false)
     }
 }
 

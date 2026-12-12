@@ -825,7 +825,7 @@ impl PcbApp {
                     kind: crate::board_outputs::Kind::Fabrication,
                 };
                 let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
-                self.fabrication_exports.start(ctx, source, name, archive, directory)
+                self.fabrication_exports.start(ctx, source, name, archive, directory, self.preferences.open_manufacturing_after_export)
             });
         self.message = result.err();
     }

@@ -4539,6 +4539,7 @@ fn mixed_via_sizes_are_read_only_in_properties() {
 #[test]
 fn outputs_export_one_archive_of_fabrication_files() {
     let mut h = routable();
+    h.state_mut().preferences.open_manufacturing_after_export = false;
     click(&mut h, "Manufacture");
     click(&mut h, "Configure fabrication outputs");
     click(&mut h, "Generate ZIP");
@@ -4640,6 +4641,7 @@ fn recipe_harness<'a>() -> Harness<'a, PcbApp> {
 #[test]
 fn manufacture_menu_exports_saved_output_recipe_archive() {
     let mut h = recipe_harness();
+    h.state_mut().preferences.open_manufacturing_after_export = false;
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     click(&mut h, "Manufacture");
     click(&mut h, "Fabrication menu");
@@ -4680,6 +4682,7 @@ fn manufacture_menu_exports_saved_output_recipe_archive() {
 #[test]
 fn manufacturing_pane_opens_a_saved_recipe_archive() {
     let mut h = recipe_harness();
+    h.state_mut().preferences.open_manufacturing_after_export = false;
     click(&mut h, "Manufacture");
     click(&mut h, "Fabrication menu");
     click(&mut h, "Prototype");

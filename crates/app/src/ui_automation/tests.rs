@@ -3673,6 +3673,7 @@ fn named_item_edit_switches_to_the_open_symbol_the_second_time() {
 #[test]
 fn named_fabrication_menu_keeps_saved_recipe_identities_distinct() {
     let mut h = ready_board();
+    h.state_mut().preferences.open_manufacturing_after_export = false;
     let revision = h.state().session.revision();
     h.state_mut()
         .run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));

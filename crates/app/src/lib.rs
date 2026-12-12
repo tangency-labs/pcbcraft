@@ -3850,13 +3850,22 @@ impl PcbApp {
         self.adopt_opened_library(&ctx);
         self.sync_library_bindings();
         match self.fabrication_exports.poll() {
-            Some((kind, Ok(board_outputs::Outcome::Saved(_)))) => self.file_notice = Some(format!("Saved {}", kind.label())),
+            Some(board_outputs::Completed { kind, source, open_in_viewer, result: Ok(board_outputs::Outcome::Saved(path)) }) => {
+                self.file_notice = Some(format!("Saved {}", kind.label()));
+                if open_in_viewer
+                    && kind == board_outputs::Kind::Fabrication
+                    && source.is_some_and(|source| source.opening == self.session.history_root_revision())
+                    && let Err(error) = self.open_exported_fabrication_package(&ctx, path)
+                {
+                    self.message = Some(error);
+                }
+            }
             #[cfg(any(test, target_arch = "wasm32"))]
-            Some((kind, Ok(board_outputs::Outcome::DownloadRequested))) => {
+            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::DownloadRequested), .. }) => {
                 self.file_notice = Some(format!("Requested {} download; check your browser", kind.label()));
             }
-            Some((_, Ok(board_outputs::Outcome::Cancelled))) | None => {}
-            Some((_, Err(error))) => self.message = Some(error),
+            Some(board_outputs::Completed { result: Ok(board_outputs::Outcome::Cancelled), .. }) | None => {}
+            Some(board_outputs::Completed { result: Err(error), .. }) => self.message = Some(error),
         }
         self.project_file_tick(&ctx);
         #[cfg(target_arch = "wasm32")]
