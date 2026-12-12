@@ -24,6 +24,12 @@ The controls use volts for voltage sources and milliamps for current sources.
 With **Exclude from simulation** set on a component, its model is omitted
 while its schematic wires still define their nets.
 
+Expression probes accept `V(net)`, `V(positive, negative)`, and `I(reference)`.
+Use `I(reference, pin)` to specify a terminal explicitly, including when the
+reference or pin contains a period. A target can be double-quoted to include
+punctuation such as commas or parentheses. Inside quotes, use `\"` for a
+literal quote and `\\` for a literal backslash.
+
 To try a DC analysis, connect a voltage source across two 1 kΩ resistors
 in series and set the source to 5 V. In **Simulation → Run**, select
 **DC operating point** and run the analysis. A voltage probe at the resistor

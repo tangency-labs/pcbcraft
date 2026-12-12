@@ -37,6 +37,8 @@ impl Saved {
 pub(super) enum Outcome {
     Cancelled,
     Exported,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ExportedWithWarning(String),
     Imported(Saved),
 }
 
@@ -75,7 +77,11 @@ fn export(setup: Saved) -> Result<Outcome, String> {
     file.write_all(&data).and_then(|_| file.as_file().sync_all()).map_err(|error| error.to_string())?;
     file.persist(&path).map_err(|error| error.to_string())?;
     #[cfg(target_os = "linux")]
-    std::fs::File::open(directory).and_then(|directory| directory.sync_all()).map_err(|error| error.to_string())?;
+    if let Err(error) = std::fs::File::open(directory).and_then(|directory| directory.sync_all()) {
+        return Ok(Outcome::ExportedWithWarning(format!(
+            "Simulation setup was written. The destination directory could not be synchronized ({error})."
+        )));
+    }
     Ok(Outcome::Exported)
 }
 

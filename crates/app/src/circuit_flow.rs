@@ -105,6 +105,7 @@ impl Default for Setup {
 }
 
 impl Setup {
+    /// Convert display units (ms, µs, and mA) to SI for solver cards.
     fn directive(&self, sweep: Option<&NamedSource>) -> Directive {
         match self.mode {
             Mode::Dc => Directive::OperatingPoint,
@@ -122,24 +123,33 @@ impl Setup {
         }
     }
 
-    fn apply_directive(&mut self, directive: Directive, sweep: Option<&NamedSource>) {
+    /// Apply the parsed card only if its values fit the units used by the setup form.
+    fn apply_directive(&mut self, directive: Directive, sweep: Option<&NamedSource>) -> Result<(), String> {
+        let check = |values: &[f64]| {
+            if values.iter().all(|value| value.is_finite()) { Ok(()) } else { Err("The directive exceeds the supported settings range.".to_owned()) }
+        };
         match directive {
             Directive::OperatingPoint => self.mode = Mode::Dc,
             Directive::Dc { start, stop, step } => {
-                self.mode = Mode::DcSweep;
                 let scale = sweep.map_or(1.0, |source| source_scale(source.kind));
+                let fields = [start * scale, stop * scale, step * scale];
+                check(&fields)?;
+                self.mode = Mode::DcSweep;
                 self.sweep_source = sweep.map(|source| source.id.clone());
-                (self.dc_start, self.dc_stop, self.dc_step) = (start * scale, stop * scale, step * scale);
+                [self.dc_start, self.dc_stop, self.dc_step] = fields;
             }
             Directive::Ac { scale, points, start, stop } => {
                 self.mode = Mode::Ac;
                 (self.ac_scale, self.ac_points, self.ac_start, self.ac_stop) = (scale, points, start, stop);
             }
             Directive::Transient { step, stop, start, max_step } => {
+                let fields = [step * 1e6, stop * 1e3, start * 1e3, max_step * 1e6];
+                check(&fields)?;
                 self.mode = Mode::Transient;
-                (self.print_us, self.stop_ms, self.start_ms, self.step_us) = (step * 1e6, stop * 1e3, start * 1e3, max_step * 1e6);
+                [self.print_us, self.stop_ms, self.start_ms, self.step_us] = fields;
             }
         }
+        Ok(())
     }
 
     /// Use the saved parameters by component ID, with safe defaults for newly added sources.
@@ -414,7 +424,7 @@ fn source_spice_fields(ui: &mut Ui, source: &mut VoltageSource, kind: SourceKind
                 .desired_width(ui.available_width()),
         );
         automation::publish(ui, &response, format!("{scope}:source-text"));
-        if controls::named_button(ui, !text.is_empty(), "Apply source parameters", format!("{scope}:apply-source")).clicked() {
+        if controls::named_button(ui, !text.trim().is_empty(), "Apply source parameters", format!("{scope}:apply-source")).clicked() {
             match VoltageSource::parse(text) {
                 Ok(parsed) => {
                     *source = parsed;
@@ -735,6 +745,7 @@ impl PcbApp {
 }
 
 impl Flow {
+    /// Clear display and picker state while retaining any in-flight solve for the view.
     pub(super) fn deactivate(&mut self) -> bool {
         if !std::mem::take(&mut self.active) {
             return false;
@@ -803,6 +814,7 @@ impl Flow {
         }
     }
 
+    /// Adopt file and solver results before painting and starting work for changed settings.
     fn controls(&mut self, ui: &mut Ui, area: Rect, project: Arc<Project>, view: ViewId, revision: u64) -> Rect {
         self.poll_setup_file(&project);
         let sources: Vec<_> = model::named_sources(&project).into_iter().filter(|source| source.enabled).collect();
@@ -886,10 +898,12 @@ impl Flow {
                         if controls::named_button(ui, true, "Close", "circuit-flow:close-waveforms").clicked() {
                             self.graph = None;
                         }
-                        self.graph_contents(ui, &project, revision);
+                        egui::ScrollArea::vertical().show(ui, |ui| self.graph_contents(ui, &project, revision));
                     });
                 } else {
-                    egui::CentralPanel::default().show(ui, |ui| self.graph_contents(ui, &project, revision));
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| self.graph_contents(ui, &project, revision));
+                    });
                 }
             });
         }
@@ -910,6 +924,7 @@ impl Flow {
         }
     }
 
+    /// Apply an import only when its project and sheet still match the visible view.
     fn poll_setup_file(&mut self, project: &Project) {
         let Some(file) = &self.file else { return };
         let result = match file.try_recv() {
@@ -929,6 +944,9 @@ impl Flow {
                 let count = file.probes.len();
                 file.probes.retain(|probe| probe.on_sheet(project));
                 self.setup = file.setup;
+                self.cancel_probe_placement();
+                self.probe_drag = None;
+                self.overlay = None;
                 self.probes = file.probes;
                 self.plot_probe = 0;
                 let skipped = count - self.probes.len();
@@ -938,6 +956,7 @@ impl Flow {
                     format!("Simulation setup loaded. {skipped} probe(s) could not be restored on this sheet.")
                 });
             }
+            Ok(setup_file::Outcome::ExportedWithWarning(warning)) => self.file_notice = Some(warning),
             Ok(setup_file::Outcome::Exported) => self.file_notice = Some("Simulation setup saved.".into()),
             Ok(setup_file::Outcome::Cancelled) => {}
             Err(error) => self.file_notice = Some(error),
@@ -1041,9 +1060,10 @@ impl Flow {
             automation::publish(ui, &response, "circuit-flow:directive-text");
             ui.horizontal_wrapped(|ui| {
                 if controls::named_button(ui, !self.spice_directive.is_empty(), "Apply directive", "circuit-flow:apply-directive").clicked() {
-                    match Setup::parse_directive(&self.spice_directive, sources) {
-                        Ok((directive, source)) => {
-                            self.setup.apply_directive(directive, source);
+                    match Setup::parse_directive(&self.spice_directive, sources)
+                        .and_then(|(directive, source)| self.setup.apply_directive(directive, source))
+                    {
+                        Ok(()) => {
                             self.setup.sheet_directives = false;
                             self.spice_directive.clear();
                             self.spice_notice = None;
@@ -1122,7 +1142,7 @@ impl Flow {
         let expression_input = ui.add(
             pcbcraft_chrome::properties::input(&mut self.expression)
                 .hint_text("V(R1.2) - V(R1.1)")
-                .char_limit(256)
+                .char_limit(expression::MAX_EXPRESSION_BYTES)
                 .desired_width(ui.available_width()),
         );
         automation::publish(ui, &expression_input, "circuit-flow:probe-text");
@@ -1148,14 +1168,20 @@ impl Flow {
         }
     }
 
+    /// Use only results from the current revision for both wire and probe rendering.
+    fn overlay_for(&self, revision: u64) -> Option<&Overlay> {
+        self.overlay.as_ref().filter(|overlay| overlay.revision == revision)
+    }
+
     pub(super) fn paint(&self, ui: &Ui, project: &Project, camera: &Camera, rect: Rect, revision: u64) {
         if !self.active {
             return;
         }
-        if let Some(overlay) = self.overlay.as_ref().filter(|overlay| overlay.revision == revision) {
+        let overlay = self.overlay_for(revision);
+        if let Some(overlay) = overlay {
             probes::paint_wires(overlay, ui, project, camera, rect);
         }
-        self.paint_probes(ui, project, camera, rect);
+        self.paint_probes(ui, project, camera, rect, overlay);
     }
 }
 
@@ -1448,6 +1474,18 @@ mod marker_tests {
     use super::*;
     use pcbcraft_engine::Session;
     use serde_json::json;
+
+    /// Converted transient settings must be finite before any setup field changes.
+    #[test]
+    fn applying_an_overflowing_directive_preserves_the_setup() {
+        let mut setup = Setup::default();
+        let original = setup.clone();
+        let (card, source) = Setup::parse_directive(".tran 1e303 2e303 0 1e303", &[]).unwrap();
+        assert!(setup.apply_directive(card, source).is_err());
+        assert_eq!(setup, original);
+        let (card, source) = Setup::parse_directive(".tran 5u 4m", &[]).unwrap();
+        assert!(setup.apply_directive(card, source).is_ok());
+    }
 
     /// Repeated presses and workspace switches retain the single outstanding worker.
     #[test]

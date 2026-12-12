@@ -94,8 +94,11 @@ impl Wave {
 impl VoltageSource {
     /// Parameters after the source's terminals in an independent SPICE voltage element.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let parts: Vec<_> = text.split_ascii_whitespace().collect();
         validate_line(text)?;
+        let parts: Vec<_> = text.split_ascii_whitespace().collect();
+        if parts.is_empty() {
+            return Err("Enter source parameters, such as DC 0.".into());
+        }
         let mut source = Self { dc: 0.0, ac: 0.0, phase_deg: 0.0, wave: Wave::Constant };
         let mut dc = false;
         let mut ac = false;

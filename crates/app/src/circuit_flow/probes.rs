@@ -113,14 +113,21 @@ impl Probe {
             VoltagePoint::Pin(pin) => pin.logical(project).is_some(),
             VoltagePoint::Wire(target) => wire(&target.id),
         };
-        match &self.reading {
-            Reading::Voltage(id) | Reading::WireCurrent(id) => wire(id),
-            Reading::VoltageAt(target) => point(target),
-            Reading::Differential(positive, negative) => point(positive) && point(negative),
-            Reading::Current(id) => project.symbol(id).is_some(),
-            Reading::PinCurrent(pin) => pin.logical(project).is_some(),
-            Reading::Expression(_) => true,
-        }
+        let anchor_exists = match &self.anchor {
+            Anchor::Wire(id) | Anchor::WirePoint(WirePoint { id, .. }) => wire(id),
+            Anchor::Pin(pin) => pin.logical(project).is_some(),
+            Anchor::Symbol(id) => project.symbol(id).is_some(),
+            Anchor::Point(_) => true,
+        };
+        anchor_exists
+            && match &self.reading {
+                Reading::Voltage(id) | Reading::WireCurrent(id) => wire(id),
+                Reading::VoltageAt(target) => point(target),
+                Reading::Differential(positive, negative) => point(positive) && point(negative),
+                Reading::Current(id) => project.symbol(id).is_some(),
+                Reading::PinCurrent(pin) => pin.logical(project).is_some(),
+                Reading::Expression(_) => true,
+            }
     }
 }
 
@@ -213,7 +220,18 @@ impl Flow {
         .inspect(|_| ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair))
     }
 
-    pub(crate) fn probe_input(&mut self, ui: &mut Ui, project: &Project, selected: &Selection, camera: &Camera, rect: Rect, enabled: bool) -> bool {
+    /// Capture probe gestures only when the focused schematic grants input.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn probe_input(
+        &mut self,
+        ui: &mut Ui,
+        project: &Project,
+        selected: &Selection,
+        camera: &Camera,
+        rect: Rect,
+        revision: u64,
+        enabled: bool,
+    ) -> bool {
         if !enabled {
             self.probe_drag = None;
             self.probe_pressed = false;
@@ -254,7 +272,7 @@ impl Flow {
         }
 
         self.probe_hover = None;
-        let labels = self.probe_labels(ui, project, camera, rect);
+        let labels = self.probe_labels(ui, project, camera, rect, self.overlay_for(revision));
         let mut capture = self.probe_drag.is_some();
         for label in labels.iter().rev() {
             let bounds = label.bounds.intersect(rect);
@@ -327,7 +345,7 @@ impl Flow {
         self.probe_tool = next;
     }
 
-    fn probe_labels(&self, ui: &Ui, project: &Project, camera: &Camera, rect: Rect) -> Vec<Label> {
+    fn probe_labels(&self, ui: &Ui, project: &Project, camera: &Camera, rect: Rect, overlay: Option<&Overlay>) -> Vec<Label> {
         let mut rows = BTreeMap::new();
         self.probes
             .iter()
@@ -335,7 +353,7 @@ impl Flow {
             .filter_map(|(index, probe)| {
                 let source = probe.anchor.position(project, camera, rect)?;
                 let painter = ui.painter();
-                let text = self.overlay.as_ref().and_then(|overlay| overlay.labels.get(index)).map_or("Awaiting analysis", String::as_str);
+                let text = overlay.and_then(|overlay| overlay.labels.get(index)).map_or("Awaiting analysis", String::as_str);
                 let galley = painter.layout_no_wrap(text.to_owned(), egui::FontId::monospace(12.0), Tokens::drawing().canvas_ink);
                 let at = if let Some(at) = probe.label_at {
                     camera.screen(at, rect)
@@ -355,11 +373,11 @@ impl Flow {
             .collect()
     }
 
-    pub(super) fn paint_probes(&self, ui: &Ui, project: &Project, camera: &Camera, rect: Rect) {
+    pub(super) fn paint_probes(&self, ui: &Ui, project: &Project, camera: &Camera, rect: Rect, overlay: Option<&Overlay>) {
         let tokens = Tokens::drawing();
         let painter = ui.painter_at(rect);
         let stroke = Stroke::new(1.0, tokens.schematic_highlight.gamma_multiply(0.65));
-        for label in self.probe_labels(ui, project, camera, rect) {
+        for label in self.probe_labels(ui, project, camera, rect, overlay) {
             for point in std::iter::once(label.source).chain(label.negative) {
                 if !label.bounds.contains(point) {
                     let end = point.clamp(label.bounds.min, label.bounds.max);

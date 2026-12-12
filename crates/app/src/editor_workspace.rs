@@ -1874,7 +1874,12 @@ impl PcbApp {
                 }
             }
             if simulation_area.height() < area.height().min(164.0) {
-                simulation_area = Rect::from_min_max(egui::pos2(area.center().x - (area.width() * 0.4).min(270.0) / 2.0, area.top()), area.max);
+                let beside = [self.browser.rect(), self.parts.rect()]
+                    .into_iter()
+                    .filter(|card| card.is_positive() && card.intersects(area) && card.left() < area.center().x)
+                    .map(|card| card.right())
+                    .fold(area.left(), f32::max);
+                simulation_area = Rect::from_min_max(egui::pos2(beside.min(area.right()), area.top()), area.max);
             }
             covered.push(self.simulation_controls(ui, simulation_area));
         }

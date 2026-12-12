@@ -83,17 +83,35 @@ impl Samples<Complex64> {
             return Err("Dune did not return both endpoints for the linear AC sweep.".into());
         }
         self.axis.remove(1);
-        for samples in self
-            .net_volts
+        for samples in self.series_mut() {
+            samples.remove(1);
+        }
+        Ok(())
+    }
+
+    /// Iterate all readings on the shared sample axis.
+    fn series_mut(&mut self) -> impl Iterator<Item = &mut Vec<Complex64>> {
+        self.net_volts
             .iter_mut()
             .flatten()
             .chain(self.bare_pin_volts.values_mut())
             .chain(self.component_amps.values_mut())
             .chain(self.terminal_amps.values_mut())
+    }
+
+    /// Discard extra points admitted by the backend's sweep tolerance.
+    fn trim_ac_stop(&mut self, stop: f64) {
+        let tolerance = stop * (4.0 * f64::EPSILON * self.axis.len() as f64);
+        let keep = self.axis.partition_point(|&frequency| frequency <= stop || frequency - stop <= tolerance);
+        self.axis.truncate(keep);
+        if let Some(last) = self.axis.last_mut()
+            && (*last - stop).abs() <= tolerance
         {
-            samples.remove(1);
+            *last = stop;
         }
-        Ok(())
+        for samples in self.series_mut() {
+            samples.truncate(keep);
+        }
     }
 }
 
@@ -186,6 +204,11 @@ pub fn analyze(
         Analysis::DcSweep { start, stop, step } => {
             run_directive(netlist, models, &drive, negative, spice::Directive::Dc { start, stop, step }, "Vdrive")
         }
+        Analysis::Ac { stop_hz, .. } => {
+            let mut samples = run_deck(netlist, models, &drive, negative, &command, axis, None)?;
+            samples.trim_ac_stop(stop_hz);
+            Ok(samples)
+        }
         _ => run_deck(netlist, models, &drive, negative, &command, axis, None),
     }
 }
@@ -208,14 +231,14 @@ fn run_directive(
         return Ok(samples);
     }
     if let spice::Directive::Dc { start, stop, step } = directive {
-        let ratio = (stop - start) / step;
-        let intervals = ratio.next_up().floor() as usize;
-        let hits_stop = intervals as f64 >= ratio.next_down();
-        let grid =
-            (0..=intervals).map(|index| if index == intervals && hits_stop { stop } else { step.mul_add(index as f64, start).min(stop) }).collect();
+        let grid = spice::dc_grid(start, stop, step)?;
         return run_deck(netlist, models, drives, reference, ".op", None, Some((source, grid)));
     }
-    run_deck(netlist, models, drives, reference, &directive.line(source), directive.axis(), None)
+    let mut samples = run_deck(netlist, models, drives, reference, &directive.line(source), directive.axis(), None)?;
+    if let spice::Directive::Ac { stop, .. } = directive {
+        samples.trim_ac_stop(stop);
+    }
+    Ok(samples)
 }
 /// Keep the single-voltage analysis name and give every other drive a generated identifier.
 fn drive_name(kind: SourceKind, index: usize) -> String {

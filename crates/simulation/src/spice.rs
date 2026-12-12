@@ -82,12 +82,7 @@ impl Directive {
     pub fn validate(self) -> Result<(), String> {
         let valid = match self {
             Self::OperatingPoint => true,
-            Self::Dc { start, stop, step } => {
-                [start, stop, step].iter().all(|x| x.is_finite())
-                    && step > 0.0
-                    && (1.0..=4096.0).contains(&((stop - start) / step))
-                    && step >= if start.abs() > stop.abs() { start.next_up() - start } else { stop - stop.next_down() }
-            }
+            Self::Dc { start, stop, step } => dc_grid(start, stop, step).is_ok(),
             Self::Ac { scale, points, start, stop } => {
                 start.is_finite()
                     && stop.is_finite()
@@ -95,7 +90,11 @@ impl Directive {
                     && stop >= start
                     && (1..=4096).contains(&points)
                     && match scale {
-                        Scale::Linear => true,
+                        Scale::Linear => {
+                            let intervals = f64::from(points.max(3) - 1);
+                            let step = (stop - start) / intervals;
+                            start == stop || points == 1 || (advancing(start, stop, step) && step >= stop.next_up() - stop)
+                        }
                         Scale::Decade => ((stop.log10() - start.log10()) * f64::from(points)).floor() < 4096.0,
                         Scale::Octave => ((stop.log2() - start.log2()) * f64::from(points)).floor() < 4096.0,
                     }
@@ -120,4 +119,33 @@ impl Directive {
             Self::Transient { .. } => Some("time"),
         }
     }
+}
+
+/// Check that the spacing stays representable across the whole range.
+fn advancing(start: f64, stop: f64, step: f64) -> bool {
+    step > 0.0 && step >= (start.next_up() - start).max(stop - stop.next_down())
+}
+
+/// Build the validated DC grid, snapping endpoints whose difference is attributable to rounding.
+pub(crate) fn dc_grid(start: f64, stop: f64, step: f64) -> Result<Vec<f64>, String> {
+    let invalid = || "Invalid DC sweep range or sample count.".to_owned();
+    if ![start, stop, step].iter().all(|value| value.is_finite()) || stop <= start || !advancing(start, stop, step) {
+        return Err(invalid());
+    }
+    let ratio = (stop - start) / step;
+    let nearest = ratio.round();
+    let endpoint = step.mul_add(nearest, start);
+    let tolerance = (start.abs().max(stop.abs()) * (2.0 * f64::EPSILON)).min(step * 0.25);
+    let hits_stop = (endpoint - stop).abs() <= tolerance;
+    let intervals = if hits_stop { nearest } else { ratio.floor() };
+    if !(1.0..=4096.0).contains(&intervals) {
+        return Err(invalid());
+    }
+    let intervals = intervals as usize;
+    let positions: Vec<_> =
+        (0..=intervals).map(|index| if index == intervals && hits_stop { stop } else { step.mul_add(index as f64, start) }).collect();
+    if positions.last().is_some_and(|&last| last > stop) || positions.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(invalid());
+    }
+    Ok(positions)
 }

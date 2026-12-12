@@ -1620,7 +1620,7 @@ impl PcbApp {
                 workspace::RibbonSection::Commands(shown) => {
                     let slot = order[shown];
                     #[cfg(not(target_arch = "wasm32"))]
-                    if slot == RUN_SIMULATION_TAB {
+                    if simulation && slot == RUN_SIMULATION_TAB {
                         self.simulation_run_tab(ui);
                         return;
                     }
@@ -2420,7 +2420,8 @@ impl PcbApp {
                         let flow_rect = ui.available_rect_before_wrap();
                         #[cfg(not(target_arch = "wasm32"))]
                         let input_enabled = if let Some(flow) = self.views.active.simulation.as_mut().filter(|flow| flow.active) {
-                            if self.views.active.schematic.tool.is_some() {
+                            let schematic_tool = self.views.active.schematic.tool.is_some();
+                            if schematic_tool {
                                 flow.cancel_probe_placement();
                             }
                             let captured = flow.probe_input(
@@ -2429,7 +2430,8 @@ impl PcbApp {
                                 &self.views.active.schematic.selection,
                                 &self.views.active.camera,
                                 flow_rect,
-                                input_enabled,
+                                self.session.revision(),
+                                input_enabled && !schematic_tool,
                             );
                             input_enabled && !captured
                         } else {

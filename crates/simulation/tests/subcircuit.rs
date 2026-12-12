@@ -8,6 +8,7 @@ use pcbcraft_simulation::subcircuit::inspect_model;
 
 const MODEL: &str = ".SUBCKT Gain InP InN\n* Supplies are listed before the output\n+ VCC VEE OUT PARAMS: A=2\nEout OUT VEE InP InN {A}\n.ENDS Gain\n.SUBCKT Load A B resistance = 1k\nR1 A B {resistance}\n.ENDS Load\n";
 
+/// Change pin captions and graphic order, bind by ordinal terminal ID, and solve the SPICE instance.
 #[test]
 fn symbol_edits_preserve_spice_port_order() {
     let candidates = inspect_model(MODEL).unwrap();

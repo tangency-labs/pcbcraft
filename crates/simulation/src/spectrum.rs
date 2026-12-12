@@ -32,8 +32,11 @@ pub fn hann(seconds: &[f64], values: &[f64], start: f64, stop: f64, count: usize
         while upper + 1 < seconds.len() && seconds[upper] < time {
             upper += 1;
         }
-        let fraction = (time - seconds[upper - 1]) / (seconds[upper] - seconds[upper - 1]);
-        let value = values[upper - 1] + fraction * (values[upper] - values[upper - 1]);
+        let left = seconds[upper - 1];
+        let right = seconds[upper];
+        let span = right - left;
+        let fraction = if span.is_finite() { (time - left) / span } else { (time * 0.5 - left * 0.5) / (right * 0.5 - left * 0.5) };
+        let value = (1.0 - fraction) * values[upper - 1] + fraction * values[upper];
         // Use the periodic Hann window. The coherent gain of this window is 1/2.
         let window = 0.5 - 0.5 * (TAU * sample as f64 / count as f64).cos();
         signals.push(Complex64::new(value * window, 0.0));
@@ -60,12 +63,17 @@ pub fn hann(seconds: &[f64], values: &[f64], start: f64, stop: f64, count: usize
         }
         width *= 2;
     }
-    Ok(signals[..=count / 2]
+    signals[..=count / 2]
         .iter()
         .enumerate()
         .map(|(bin, value)| {
             let scale = if bin == 0 || bin == count / 2 { 2.0 } else { 4.0 };
-            (base_frequency * bin as f64, value.norm() * scale / count as f64)
+            let amplitude = value.norm() * (scale / count as f64);
+            if amplitude.is_finite() {
+                Ok((base_frequency * bin as f64, amplitude))
+            } else {
+                Err("The signal is too large to compute a finite FFT.".into())
+            }
         })
-        .collect())
+        .collect()
 }

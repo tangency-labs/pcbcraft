@@ -1,6 +1,9 @@
 mod wire_flow;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use pcbcraft_engine::{
     Project,
@@ -16,11 +19,15 @@ use pcbcraft_simulation::{
 
 use super::Setup;
 
+/// Samples on a shared axis plus the schematic IDs used to display them.
 #[derive(Debug)]
 pub(super) struct Run {
     pub data: Samples<Complex64>,
+    /// The frequency axis uses decade or octave spacing.
     pub log_frequency: bool,
+    /// First pulse falling edge, in seconds, across the participating sources.
     pub first_fall: Option<f64>,
+    /// The DC axis represents amperes when the selected sweep source supplies current.
     pub sweep_current: bool,
     pub wires: BTreeMap<String, WireResult>,
     pub components: BTreeMap<String, String>,
@@ -28,15 +35,17 @@ pub(super) struct Run {
     terminals: BTreeMap<TerminalRef, usize>,
 }
 
+/// A wire can have solved voltage even when no physical current can be assigned to it.
 #[derive(Debug)]
 pub(super) struct WireResult {
     pub net: usize,
     // Signed contribution of each terminal current along this wire.
-    current_weights: Option<Vec<(TerminalRef, f64)>>,
+    current_weights: Option<Vec<(Arc<TerminalRef>, f64)>>,
     estimated: bool,
 }
 
 impl WireResult {
+    /// True for a drawable loop estimate. False also covers an unavailable current.
     pub fn is_estimated(&self) -> bool {
         self.estimated
     }
@@ -54,7 +63,7 @@ impl Run {
             wire.current_weights
                 .as_ref()?
                 .iter()
-                .filter_map(|(pin, polarity)| self.data.terminal_amps.get(pin)?.get(sample).map(|amps| *amps * *polarity))
+                .filter_map(|(pin, polarity)| self.data.terminal_amps.get(pin.as_ref())?.get(sample).map(|amps| *amps * *polarity))
                 .sum(),
         )
     }
@@ -79,14 +88,19 @@ impl Run {
     }
 
     /// Resolve a SPICE expression target by schematic reference or unambiguous net name.
-    pub fn lookup(&self, signal: Signal, name: &str, sample: usize) -> Option<Complex64> {
+    pub fn lookup(&self, signal: Signal<'_>, name: &str, sample: usize) -> Option<Complex64> {
+        let pin_current = |part: &str, terminal: &str| {
+            let pin = TerminalRef { part: self.components.get(&part.to_ascii_uppercase())?.clone(), terminal: terminal.into() };
+            self.data.terminal_amps.get(&pin)?.get(sample).copied()
+        };
         match signal {
+            Signal::PinCurrent(terminal) => pin_current(name, terminal),
             Signal::Current => {
-                if let Some((part, terminal)) = name.split_once('.') {
-                    let pin = TerminalRef { part: self.components.get(&part.to_ascii_uppercase())?.clone(), terminal: terminal.into() };
-                    self.data.terminal_amps.get(&pin)?.get(sample).copied()
+                if let Some(component) = self.components.get(&name.to_ascii_uppercase()) {
+                    self.component_current(component, sample)
                 } else {
-                    self.component_current(self.components.get(&name.to_ascii_uppercase())?, sample)
+                    let (part, terminal) = name.split_once('.')?;
+                    pin_current(part, terminal)
                 }
             }
             Signal::Voltage => {
@@ -121,6 +135,7 @@ pub(super) struct NamedSource {
     pub authored: Option<pcbcraft_engine::schematic::source::SourceSettings>,
     /// Excluded sources retain editable settings without entering the solver.
     pub enabled: bool,
+    /// Order among participating sources when assigning setup-file defaults.
     pub enabled_index: usize,
     pins: [String; 2],
 }
@@ -279,10 +294,35 @@ pub(super) fn solve(project: &Project, setup: &Setup) -> Result<Run, String> {
         let WireEndpoint::Terminal(pin) = endpoint else { return None };
         project.terminal_symbol(pin).map(|symbol| TerminalRef { part: symbol.component_id(), terminal: pin.number().into() })
     };
-    let modeled_terminal = |endpoint| {
-        let pin = terminal(endpoint)?;
-        data.terminal_amps.contains_key(&pin).then_some((pin, -1.0))
-    };
+    let modeled_pins: BTreeMap<_, _> = data.terminal_amps.keys().map(|pin| (pin, Arc::new(pin.clone()))).collect();
+    let modeled_terminal = |endpoint| Some((modeled_pins.get(&terminal(endpoint)?)?.clone(), -1.0));
+    // Named contacts can join distant wire islands with no pin in the local drawing.
+    let mut pin_nets = BTreeMap::new();
+    for sheet in project.sheets() {
+        if let Some(sheet) = project.for_sheet(sheet.target) {
+            for symbol in sheet.symbols() {
+                let part = symbol.component_id();
+                for pin in symbol.terminals() {
+                    let address = TerminalRef { part: part.clone(), terminal: pin.number().into() };
+                    if let Some(&net) = terminals.get(&address) {
+                        pin_nets.insert(pin, net);
+                    }
+                }
+            }
+        }
+    }
+    let connectivity = project.borrowed_electrical_connectivity();
+    let wire_nets: BTreeMap<_, _> = connectivity
+        .nets
+        .iter()
+        .enumerate()
+        .flat_map(|(group, pins)| {
+            let net = pins.iter().find_map(|pin| pin_nets.get(pin)).copied();
+            connectivity.endpoints(group).filter_map(move |endpoint| Some((endpoint, net?)))
+        })
+        .collect();
+    // Bound the total optional preview table across this analysis.
+    let mut loop_budget = 131_072usize;
     let mut approximated = BTreeSet::new();
     let mut estimates = BTreeMap::new();
     let wires = project
@@ -290,17 +330,17 @@ pub(super) fn solve(project: &Project, setup: &Setup) -> Result<Run, String> {
         .iter()
         .filter_map(|wire| {
             let [start, end] = wire.endpoints();
+            let net = *wire_nets.get(&start).or_else(|| wire_nets.get(&end))?;
             let from = connected(&neighbours, start, wire.ordinal());
             let cycle = from.contains(&end);
             let to = if cycle { BTreeSet::new() } else { connected(&neighbours, end, wire.ordinal()) };
             let local_terminals: BTreeSet<_> = from.iter().chain(&to).copied().filter_map(terminal).collect();
-            let net = local_terminals.iter().find_map(|terminal| terminals.get(terminal)).copied()?;
             let whole_net = netlist.nets[net].terminals.iter().all(|terminal| local_terminals.contains(terminal));
             let current_weights = if !whole_net {
                 None
             } else if cycle {
                 if approximated.insert(net)
-                    && let Some(values) = estimate_loop(project, &from, modeled_terminal)
+                    && let Some(values) = estimate_loop(project, &from, modeled_terminal, &mut loop_budget)
                 {
                     estimates.extend(values);
                 }
@@ -321,8 +361,9 @@ pub(super) fn solve(project: &Project, setup: &Setup) -> Result<Run, String> {
 fn estimate_loop(
     project: &Project,
     endpoints: &BTreeSet<WireEndpoint>,
-    terminal: impl Fn(WireEndpoint) -> Option<(TerminalRef, f64)>,
-) -> Option<BTreeMap<u64, Vec<(TerminalRef, f64)>>> {
+    terminal: impl Fn(WireEndpoint) -> Option<(Arc<TerminalRef>, f64)>,
+    budget: &mut usize,
+) -> Option<BTreeMap<u64, Vec<(Arc<TerminalRef>, f64)>>> {
     let nodes: BTreeMap<_, _> = endpoints.iter().copied().enumerate().map(|(index, endpoint)| (endpoint, index)).collect();
     let inputs: Vec<_> = nodes.iter().filter_map(|(&endpoint, &node)| Some((node, terminal(endpoint)?))).collect();
     let (ordinals, edges): (Vec<_>, Vec<_>) = project
@@ -334,7 +375,12 @@ fn estimate_loop(
             Some((wire.ordinal(), edge))
         })
         .unzip();
+    let weights = edges.len().checked_mul(inputs.len())?;
+    if inputs.is_empty() || weights > *budget {
+        return None;
+    }
     let coefficients = wire_flow::coefficients(nodes.len(), &edges, inputs.iter().map(|(node, _)| *node))?;
+    *budget -= weights;
     Some(
         ordinals
             .into_iter()
@@ -527,6 +573,42 @@ mod tests {
         assert_eq!(sweep.data.axis.len(), 3);
         near(sweep.lookup(Signal::Current, "I1", 1).unwrap(), Complex64::new(0.002, 0.0));
         near(sweep.lookup(Signal::Current, "V2", 1).unwrap(), Complex64::new(-0.005, 0.0));
+        let symbol = project.symbol(&symbols[0]).unwrap();
+        let contact = symbol.terminals().into_iter().find(|pin| pin.number() == "HI").unwrap();
+        let driven = project.terminal_position(contact).unwrap();
+        let island = pcbcraft_engine::schematic::Point { x_nm: 50_800_000, y_nm: -50_800_000 };
+        for at in [driven, island] {
+            session
+                .apply(
+                    pcbcraft_engine::net_labels::ADD,
+                    &json!({
+                        "name":"OUT","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":session.revision()
+                    }),
+                )
+                .unwrap();
+        }
+        session
+            .apply(
+                pcbcraft_engine::DRAW_WIRE,
+                &json!({
+                    "from":island,"to":{"x_nm":island.x_nm + 5_080_000,"y_nm":island.y_nm},
+                    "bends":[],"expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        let project = session.project().unwrap();
+        let id = project.wires().last().unwrap().id();
+        setup.mode = Mode::Dc;
+        let mut result = solve(project, &setup).unwrap();
+        let island_wire = &result.wires[&id];
+        near(result.net_voltage(island_wire.net, 0).unwrap(), Complex64::new(8.0, 0.0));
+        assert_eq!(result.probe_wire_current(island_wire, 0), None);
+
+        let branch = result.lookup(Signal::Current, "R2", 0).unwrap();
+        let pin_current = result.lookup(Signal::Current, "R1.2", 0).unwrap();
+        result.components.insert("R1.2".into(), result.components["R2"].clone());
+        assert_eq!(result.lookup(Signal::Current, "R1.2", 0), Some(branch));
+        assert_eq!(result.lookup(Signal::PinCurrent("2"), "R1", 0), Some(pin_current));
     }
 
     #[test]
