@@ -4,9 +4,11 @@ use super::*;
 use crate::{
     ADD_DRAWING, ADD_TRACKS, ADD_VIA, CONNECT_PINS, INITIALIZE_BOARD_SETUP, MOVE_TRACKS, PLACE_RESISTOR, SET_COPPER_LOCKED,
     board::{
+        arc,
         assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
         definition,
         setup::Side,
+        teardrop,
         track::DEFAULT_WIDTH_NM,
         update::INITIALIZE_BASELINE,
     },
@@ -275,4 +277,105 @@ fn census_digests_detect_geometry_and_lock_changes_with_equal_counts() {
     assert_eq!(after_unlock.census.locked.tracks, 0);
     assert_eq!(after_unlock.census.locked.total, 1);
     assert_ne!(after_unlock.census.digests.tracks, after_move.census.digests.tracks);
+}
+
+/// Boards containing circular arc tracks are refused by direct `BoardView::census`,
+/// `Session::snapshot_census`, and `pcb.census` rather than silently omitting curved copper.
+#[test]
+fn census_refuses_boards_with_circular_arc_tracks() {
+    let mut fixture = census_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let arc = arc::ArcTrack {
+        id: Uuid::from_u128(0xa11c),
+        layer: fixture.front,
+        width_nm: DEFAULT_WIDTH_NM,
+        center: Point { x_nm: 12_000_000, y_nm: 12_000_000 },
+        start: Point { x_nm: 15_000_000, y_nm: 12_000_000 },
+        end: Point { x_nm: 12_000_000, y_nm: 15_000_000 },
+        direction: arc::Direction::Clockwise,
+    };
+    let set_arcs = json!({"board": fixture.board, "arcs": [arc], "expected_revision": fixture.session.revision()});
+    fixture.session.apply(arc::SET_ARCS, &set_arcs).unwrap();
+
+    let params = json!({"board": fixture.board});
+    let expected = CommandError::Unavailable(arc::UNSUPPORTED.into());
+    let revision = fixture.session.revision();
+    let view = fixture.session.project().unwrap().board_view(target).unwrap();
+    assert_eq!(view.arc_tracks().len(), 1);
+    assert_eq!(view.census(revision), Err(expected.clone()));
+    assert_eq!(fixture.session.snapshot_census(target).unwrap_err(), expected);
+    assert_eq!(fixture.session.execute(CENSUS, &params).unwrap_err(), expected);
+    assert_eq!(fixture.session.apply(CENSUS, &params).unwrap_err(), expected);
+
+    // Clearing the circular arc restores census queries across all entry points.
+    let clear_arcs = json!({"board": fixture.board, "arcs": [], "expected_revision": fixture.session.revision()});
+    fixture.session.apply(arc::SET_ARCS, &clear_arcs).unwrap();
+    let cleared_revision = fixture.session.revision();
+    let cleared = fixture.session.project().unwrap().board_view(target).unwrap().census(cleared_revision).unwrap();
+    assert_eq!(fixture.session.snapshot_census(target).unwrap().census, cleared);
+    assert_eq!(fixture.session.execute(CENSUS, &params).unwrap()["census"], serde_json::to_value(&cleared).unwrap());
+}
+
+/// Boards containing via teardrop intents are refused by direct `BoardView::census`,
+/// `Session::snapshot_census`, and `pcb.census` with the teardrop refusal.
+#[test]
+fn census_refuses_boards_with_via_teardrops() {
+    let mut fixture = census_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let at = Point { x_nm: 12_000_000, y_nm: 10_000_000 };
+    let end = Point { x_nm: 15_000_000, y_nm: 10_000_000 };
+    let add_via = json!({
+        "board": fixture.board,
+        "at": at,
+        "via_diameter_nm": 800_000,
+        "via_drill_nm": 400_000,
+        "expected_revision": fixture.session.revision(),
+    });
+    fixture.session.apply(ADD_VIA, &add_via).unwrap();
+    let add_track = json!({
+        "board": fixture.board,
+        "layer": fixture.front,
+        "width_nm": DEFAULT_WIDTH_NM,
+        "points": [at, end],
+        "expected_revision": fixture.session.revision(),
+    });
+    fixture.session.apply(ADD_TRACKS, &add_track).unwrap();
+
+    let view = fixture.session.project().unwrap().board_view(target).unwrap();
+    let via_id = view.vias().iter().find(|via| via.at == at).unwrap().id;
+    let track_id = view.tracks().iter().find(|track| track.start == at && track.end == end).unwrap().id;
+    let record = teardrop::Record {
+        id: Uuid::from_u128(0x7ea1),
+        via: via_id,
+        track: track_id,
+        parameters: teardrop::Parameters { length: teardrop::Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+    };
+    let add_teardrop = json!({
+        "board": fixture.board,
+        "edits": {"add": [record], "remove": []},
+        "expected_revision": fixture.session.revision(),
+    });
+    fixture.session.apply(teardrop::EDIT_TEARDROPS, &add_teardrop).unwrap();
+
+    let params = json!({"board": fixture.board});
+    let expected = CommandError::Unavailable(teardrop::UNSUPPORTED.into());
+    let revision = fixture.session.revision();
+    let view = fixture.session.project().unwrap().board_view(target).unwrap();
+    assert_eq!(view.teardrops().len(), 1);
+    assert_eq!(view.census(revision), Err(expected.clone()));
+    assert_eq!(fixture.session.snapshot_census(target).unwrap_err(), expected);
+    assert_eq!(fixture.session.execute(CENSUS, &params).unwrap_err(), expected);
+    assert_eq!(fixture.session.apply(CENSUS, &params).unwrap_err(), expected);
+
+    // Removing the teardrop restores census queries across all entry points.
+    let remove_teardrop = json!({
+        "board": fixture.board,
+        "edits": {"add": [], "remove": [record.id]},
+        "expected_revision": fixture.session.revision(),
+    });
+    fixture.session.apply(teardrop::EDIT_TEARDROPS, &remove_teardrop).unwrap();
+    let cleared_revision = fixture.session.revision();
+    let cleared = fixture.session.project().unwrap().board_view(target).unwrap().census(cleared_revision).unwrap();
+    assert_eq!(fixture.session.snapshot_census(target).unwrap().census, cleared);
+    assert_eq!(fixture.session.execute(CENSUS, &params).unwrap()["census"], serde_json::to_value(&cleared).unwrap());
 }

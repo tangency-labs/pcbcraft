@@ -132,7 +132,9 @@ impl Session {
 impl BoardView<'_> {
     /// Count footprints, pads, tracks, vias, drawings and zones by kind, layer, net and lock
     /// state, and compute canonical SHA-256 digests over sorted records of each kind.
+    /// Refuses boards with circular arc tracks or via teardrops rather than silently omitting them.
     pub fn census(self, revision: u64) -> Result<Census, CommandError> {
+        self.require_linear_copper().map_err(CommandError::Unavailable)?;
         let (_, copper_nets) = self.copper_with_nets().map_err(CommandError::Unavailable)?;
         let copper_layers: Vec<Uuid> = self
             .setup()
