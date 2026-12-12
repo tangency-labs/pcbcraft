@@ -23,14 +23,17 @@ fn run(dir: &Path, args: &[&str], request: Option<Value>) -> Output {
 
 /// Send a fixed sequence of requests to one session, then close stdin.
 fn exchange(dir: &Path, args: &[&str], requests: impl IntoIterator<Item = Value>) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"))
-        .env(DIR_VARIABLE, dir)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    exchange_timed(dir, args, requests, None)
+}
+
+/// Like [`exchange`], with `PCBCRAFT_MCP_TIMING` set to `timing` or unset.
+fn exchange_timed(dir: &Path, args: &[&str], requests: impl IntoIterator<Item = Value>, timing: Option<&Path>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"));
+    match timing {
+        Some(path) => command.env(pcbcraft_mcp::TIMING_ENV, path),
+        None => command.env_remove(pcbcraft_mcp::TIMING_ENV),
+    };
+    let mut child = command.env(DIR_VARIABLE, dir).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     {
         let mut input = child.stdin.take().unwrap();
         for request in requests {
@@ -94,6 +97,58 @@ fn list_accept_and_discard_preserve_saved_project_bytes() {
     assert!(!store.join(format!("{id}.pc")).exists());
     assert!(!store.join(format!("{id}.journal")).exists());
     assert!(!run(&store, &["recovery", "accept", &id], None).status.success());
+}
+
+/// With `PCBCRAFT_MCP_TIMING` set, a recovery session answers exactly as without it, and the
+/// record of each recovery command counts the recovery itself as command execution: with
+/// inspection, the recovered project's inspection is post-edit inspection on top of it, not the
+/// only phase recorded. Every phase of every record is within its total.
+#[test]
+fn timed_recovery_commands_record_the_recovery_as_command_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("recovery");
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Timed recovery"})).unwrap();
+    let project = session.snapshot().unwrap();
+    let id = new_entry_id(&project);
+    drop(pcbcraft_storage::recovery::EditJournal::create(&store, &id, encode_documents(project).unwrap()).unwrap());
+
+    let recover = |inspect: bool| {
+        let mut arguments = json!({"command":"project.recover", "params":{"id":id}});
+        if !inspect {
+            arguments["inspect"] = json!(false);
+        }
+        call("execute", arguments)
+    };
+    let requests = |inspect: bool| [call("execute", json!({"command":"project.recovery_list"})), recover(inspect)];
+    for inspect in [true, false] {
+        let untimed = exchange_timed(&store, &["mcp", "--recovery"], requests(inspect), None);
+        assert!(untimed.status.success(), "{}", String::from_utf8_lossy(&untimed.stderr));
+        let timing = temp.path().join(format!("timing-{inspect}.jsonl"));
+        let timed = exchange_timed(&store, &["mcp", "--recovery"], requests(inspect), Some(&timing));
+        assert!(timed.status.success(), "{}", String::from_utf8_lossy(&timed.stderr));
+        assert_eq!(timed.stdout, untimed.stdout, "timing must not change a recovery reply");
+        let replies: Vec<Value> = String::from_utf8(timed.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(replies.len(), 2);
+        assert!(replies.iter().all(|reply| reply["result"]["isError"].is_null()), "{replies:?}");
+
+        let records: Vec<Value> = std::fs::read_to_string(&timing).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(records.len(), 2, "{records:?}");
+        for record in &records {
+            assert_eq!(record["ok"], true, "{record}");
+            assert!(record["details"]["execute_ns"].as_u64().unwrap() > 0, "recovery work must be command execution: {record}");
+            assert_eq!(record["clamped_ns"], 0, "{record}");
+            let phases = &record["phases"];
+            let sum: u64 = ["transport_ns", "dispatch_ns", "command_execution_ns", "response_preparation_ns"]
+                .iter()
+                .map(|phase| phases[*phase].as_u64().unwrap())
+                .sum();
+            assert!(sum <= record["total_ns"].as_u64().unwrap(), "{record}");
+        }
+        assert_eq!(records[1]["command"], "project.recover", "{}", records[1]);
+        let inspected = records[1]["details"]["post_edit_inspect_ns"].as_u64().unwrap();
+        assert_eq!(inspected > 0, inspect, "{}", records[1]);
+    }
 }
 
 /// Both MCP discovery tools expose the three recovery commands only in the opt-in session,

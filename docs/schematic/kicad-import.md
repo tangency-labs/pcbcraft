@@ -229,10 +229,14 @@ Supported copper zone outlines become editable native zones on their declared
 copper layers. KiCad zones spanning multiple layers become one outline per
 layer, sharing a net resolved through verified schematic pad membership.
 The importer preserves priority, clearance, thermal gap and spoke width, pad
-connection style and unconditional removal of disconnected islands where
-specified. The report names skipped zone records, including unsupported
-keepout rules, invalid outline cutouts, hatched fills, through-hole-only thermal connections
-and isolated-island area thresholds.
+connection style and island removal. KiCad island removal mode 0 (or no mode)
+removes every isolated island, and mode 1 keeps them all. Mode 2 removes only
+isolated islands smaller than `island_area_min`, read in mm²; it maps to the
+native [unconnected-island area limit](../pcb/copper-zone-outlines.md#island-removal),
+so connected islands are kept whatever their size. The report names skipped zone
+records, including unsupported keepout rules, invalid outline cutouts, hatched
+fills, through-hole-only thermal connections, and mode 2 zones without an
+`island_area_min` value or with one above 1 m².
 
 Enclosed outline holes stay attached to their zone and remain free of that
 zone's copper after reopen and refill.
@@ -282,6 +286,7 @@ file, sheet occurrence, and contact coordinates.
 | Child sheet symbols, parent pins and hierarchical labels | Native sheet occurrences, exact parent pin positions and separate child-side anchors. Repeated labels on a child port become local anchors for that port. A sheet symbol narrower than 10.16 mm or shorter than 7.62 mm, the native minimum, is enlarged to it from its top-left corner, and the report names it with its old and new size. Pins keep their edge and their offset along it; a pin on a right or bottom edge that grew moves out with the edge and gets a short wire back to where its source wiring ends. When that wire would touch a wire, symbol pin, label, junction, no-connect mark or sheet pin not already on the pin's source net, the file is refused, naming the sheet symbol and pin, so that enlarging never changes the connections. The check connects each sheet's wiring once for all its moved pins and refuses the file as too large past a fixed amount of work. The report also says when the grown symbol covers other items on its sheet, kept text and text boxes included |
 | Wires, junction dots, local and global labels | Native wire routes, junctions and net labels with their source text size; a global label keeps its [shape](net-labels.md#global-label-shapes), and one with an unknown shape is placed with the plain outline and reported |
 | No-connect marks on pins or wire ends | No-connect intent on that terminal or wire end |
+| Buses, 2.54 mm bus entries and local labels on a bus | [Buses, bus entries and bus labels](net-labels.md#bus-wires-and-entries). An entry's bus end is whichever end lies on a bus. None of them joins a net, so the import's net check runs without them |
 | Sheet text and text boxes | [Text notes](sheet-text.md), one per KiCad text, multi-line text included, with the source position, quarter-turn rotation, letter height and horizontal alignment. A note's lines are 1.61 letter heights apart, KiCad's stroke-font pitch, and top, centre or bottom justification places the whole block: the note is anchored on its first line with text, and blank lines before and after it keep their space. A text that one note can't hold (more than 64 lines or 2048 characters after wrapping) or whose later lines reach past the schematic area is split into one note per line at the same places and reported as "multi-line sheet texts split into one text note per line". A text box's text is anchored inside its margins, or on its centre when centred, and wrapped at spaces to its width; its border is left out. A box written in the older corner form, `(start ...) (end ...)`, imports as KiCad upgrades it: anchored at its start corner and sized to its end corner, in either order. The margins stay on the box's own sides when the box is turned or its size is negative, and default to half the border width plus 0.75 letter heights. Lines longer than a note's 128-character line limit wrap at spaces within the same note; a line that fits keeps its spaces as written. Hidden or slanted text, heights outside 0.1–10 mm (resized), lines outside the schematic area and lines past a sheet's 256 notes are reported |
 | The paper (`paper`), A4 to A1, landscape or portrait | The sheet's paper and orientation, its top-left corner at the origin the file measures from, so the drawing sits on the paper as in KiCad |
 
@@ -353,7 +358,12 @@ What blocks and what is left out:
   group of two or more pins, or with *duplicate pin numbers are jumpers* set
   (even if no number repeats), including through `extends`. The message names
   the part and the joined pins.
-- Buses and bus entries ([#43](https://github.com/tangency-labs/pcbcraft/issues/43)).
+- Bus forms with no exact native counterpart: diagonal buses, buses that
+  collapse to one point, bus entries other than 2.54 mm along each axis, labels
+  on a bus that aren't vector names such as `D[0..7]` (bus groups like
+  `{SDA SCL}` included), global labels on a bus, labels with a vector or group
+  bus name that aren't on a bus, and buses carried by hierarchical labels or
+  sheet pins: one with a vector or group bus name, or one that lies on a bus.
 - Missing sheet files, cycles, conflicting occurrence records, and parent pins
   without a matching child label. Sub-sheets or hierarchical labels supplied
   through the single-sheet headless command also fail.
@@ -409,7 +419,8 @@ pin) and refuses the result if the native project's connections differ. That
 check uses the same reading of the file as the import, including how a placed
 symbol's rotation and mirror move its pins (turned first, then mirrored, as the
 files observed show). The report counts wire ends that touch nothing, which is
-also what a misplaced pin would leave behind.
+also what a misplaced pin would leave behind; a wire end on a bus entry touches
+the entry.
 
 ## What is left out, and reported
 

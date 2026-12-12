@@ -122,3 +122,26 @@ fn drag_preview_frames_on_an_oversized_sheet() -> Result<(), Box<dyn Error>> {
     report("wire_reshape", &project, samples, failed, routes);
     Ok(())
 }
+
+/// Grab one mid-sheet symbol with its wires attached (`Selection::transformed`, no disconnect,
+/// auto-heal on) on the oversized sheet, whose trunks carry fixed net labels partway along.
+/// Keeping a stretched wire on the labels it passed through must look only at the wires whose
+/// ends moved, so the routes one grab frame builds stay within `MAX_ROUTES_PER_FRAME`, not one
+/// per wire of the sheet.
+#[test]
+fn single_symbol_grab_routes_only_the_wires_it_moves() -> Result<(), Box<dyn Error>> {
+    let (project, _) = fixture()?;
+    assert!(project.net_labels().iter().any(|label| label.style.contact()), "the sheet must hold fixed labels on its wires");
+    let symbol = &project.symbols()[project.symbols().len() / 2];
+    let items = Selection { symbols: [symbol.id()].into(), ..Selection::default() };
+    let delta = crate::schematic::Point { x_nm: super::GRID_NM, y_nm: 0 };
+    let (_, ok, routes) = frame(|| items.transformed(&project, delta, false, 1, true).ok());
+    assert!(ok, "the grab must yield a valid candidate");
+    assert!(routes > 0, "the grab must route the wires it stretches");
+    assert!(
+        routes <= MAX_ROUTES_PER_FRAME,
+        "a one-symbol grab built {routes} routes on {} wires; it must route only the wires it moves",
+        project.wires().len()
+    );
+    Ok(())
+}

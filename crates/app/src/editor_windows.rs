@@ -569,6 +569,9 @@ impl PcbApp {
             Dialog::SplitSheet(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::MergeSheet(edit) => {
+                self.views.bind(edit.source.view());
+            }
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::CommandSearch(search) => {
                 if let Some(view) = search.view {
@@ -580,6 +583,9 @@ impl PcbApp {
             }
             Dialog::OutlineCorners(edit) => {
                 self.views.bind(edit.source.view());
+            }
+            Dialog::ViaZoneNet(choice) => {
+                self.views.bind(choice.source().view());
             }
             _ => {}
         }

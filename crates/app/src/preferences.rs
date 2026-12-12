@@ -138,7 +138,7 @@ pub struct Preferences {
     /// setting.
     #[serde(with = "scheme_list")]
     pub custom_canvas_schemes: Vec<CanvasScheme>,
-    /// Interface language preference (`system`, `en`, or `he`).
+    /// Interface language preference (`system`, `en`, `he`, `fr`, or `zh`).
     pub language: LanguageChoice,
     pub scale_percent: u16,
     pub navigation: Navigation,
@@ -1085,9 +1085,10 @@ fn paper_color(ui: &mut Ui, name: &str, saved: &mut Option<[u8; 3]>, theme_color
 fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
     settings::heading(ui, "Appearance", "How PCBCraft looks.");
     let preferences = &mut *data.preferences;
-    settings::section(ui, "Theme", |ui| {
-        let picked = settings::wide_row(ui, "Theme", &["palette", "color", "colour", "import", "contrast", "system"], |ui| {
-            let choices = theme_picker::choices(&preferences.custom_themes, ui.ctx().system_theme() != Some(egui::Theme::Light));
+    let choices = theme_picker::choices(&preferences.custom_themes, ui.ctx().system_theme() != Some(egui::Theme::Light));
+    let count = format!("{} themes", choices.len());
+    settings::counted_section(ui, "Theme", Some(&count), |ui| {
+        let picked = settings::wide_row(ui, "Theme", &["palette", "color", "colour", "import", "contrast", "system", "filter"], |ui| {
             theme_picker::show(ui, &choices, preferences.theme_id())
         });
         match picked.flatten() {
@@ -2035,7 +2036,7 @@ mod tests {
 
     #[test]
     fn language_preferences_normalize_legacy_iw_and_reject_non_strings() {
-        for choice in [LanguageChoice::System, LanguageChoice::English, LanguageChoice::Hebrew, LanguageChoice::French] {
+        for choice in [LanguageChoice::System, LanguageChoice::English, LanguageChoice::Hebrew, LanguageChoice::French, LanguageChoice::Chinese] {
             let prefs = Preferences { language: choice, ..Preferences::default() };
             assert_eq!(Preferences::parse(&prefs.to_text()).language, choice);
         }
@@ -2043,6 +2044,9 @@ mod tests {
         assert_eq!(Preferences::parse(r#"{"language":"iw"}"#).language, LanguageChoice::Hebrew);
         assert_eq!(Preferences::parse(r#"{"language":"iw-IL"}"#).language, LanguageChoice::Hebrew);
         assert_eq!(Preferences::parse(r#"{"language":"iw_IL.UTF-8"}"#).language, LanguageChoice::Hebrew);
+        assert_eq!(Preferences::parse(r#"{"language":"zh-CN"}"#).language, LanguageChoice::Chinese);
+        assert_eq!(Preferences::parse(r#"{"language":"zh-Hans"}"#).language, LanguageChoice::Chinese);
+        assert_eq!(Preferences::parse(r#"{"language":"zh-TW"}"#).language, LanguageChoice::System);
         assert_eq!(Preferences::parse(r#"{"language":"en-US"}"#).language, LanguageChoice::English);
         assert_eq!(Preferences::parse(r#"{"language":"x-he"}"#).language, LanguageChoice::System);
         assert_eq!(Preferences::parse(r#"{"language":"unknown-lang"}"#).language, LanguageChoice::System);

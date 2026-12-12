@@ -112,6 +112,23 @@ fn a_route_keeps_the_named_anchors_it_runs_through() {
     assert_eq!(s.project().unwrap().connectivity().nets, nets);
 }
 
+/// A bus entry reaches the net of any wire through its wire end, so a jog that carries one
+/// keeps running through it: the straight run would leave the entry unconnected.
+#[test]
+fn a_route_keeps_the_bus_entry_wire_ends_it_runs_through() {
+    let mut s = session();
+    let jogged = draw(&mut s, p(0, 30), &[p(4, 30), p(4, 32), p(6, 32), p(6, 30)], p(10, 30));
+    run(&mut s, crate::buses::DRAW, json!({"points":[p(0, 34), p(10, 34)]}));
+    run(&mut s, crate::buses::PLACE_ENTRY, json!({"x_nm":p(3, 34).x_nm,"y_nm":p(3, 34).y_nm,"direction":"up_right"}));
+    assert_eq!(s.project().unwrap().bus_entries()[0].wire_end(), p(5, 32));
+
+    run(&mut s, CLEAN_UP, json!({"items":wires(&[&jogged])}));
+    let after = route(&s, &jogged);
+    assert!(path_contains_point(&after, p(5, 32)), "{after:?}");
+    assert_ne!(after, [p(0, 30), p(10, 30)]);
+    assert_eq!(s.project().unwrap().bus_analysis().entries[0].status, crate::buses::EntryStatus::Unlabeled, "the entry still meets the wire");
+}
+
 /// A bus label makes no electrical contact, so a wire jog under one can straighten whenever
 /// the shorter route clears the drawn bus stub and name.
 #[test]
@@ -288,6 +305,79 @@ fn routes_do_not_run_along_a_sheet_symbol_outline() {
     assert!(!outline.blocks(p(4, -3), p(4, 0)) && !outline.blocks(p(-2, -1), p(10, -1)) && !outline.blocks(p(8, 0), p(12, 0)));
 }
 
+/// Lock or unlock wires through the shared command at the current revision.
+fn lock(s: &mut Session, ids: &[&str], locked: bool) {
+    run(s, crate::wire::lock::SET_WIRES_LOCKED, json!({"items":{"symbols":[],"wires":ids},"locked":locked}));
+}
+
+/// A locked wire in the selection keeps its exact drawing, endpoints and ID while the
+/// unlocked wires around it are cleaned. Preview and apply both list it as skipped, the
+/// netlist is unchanged and one Undo restores the drawing. Unlocked again, cleanup redraws it.
+#[test]
+fn locked_wires_are_skipped_and_reported() {
+    let mut s = session();
+    let jogged = draw(&mut s, p(0, 0), &[p(4, 0), p(4, 2), p(6, 2), p(6, 0)], p(10, 0));
+    let reviewed = draw(&mut s, p(0, 20), &[p(4, 20), p(4, 22), p(6, 22), p(6, 20)], p(10, 20));
+    let fixed = draw(&mut s, p(5, 8), &[], p(5, 14));
+    let crossing = draw(&mut s, p(0, 10), &[], p(10, 10));
+    lock(&mut s, &[&reviewed], true);
+    let locked_wire = s.project().unwrap().wires().iter().find(|wire| wire.id() == reviewed).unwrap().clone();
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let nets = s.project().unwrap().connectivity().nets.clone();
+    let items = wires(&[&jogged, &reviewed, &crossing]);
+
+    let preview = s.execute(PREVIEW, &json!({"items":items})).unwrap();
+    let report = &preview["wire_cleanup"];
+    assert_eq!(report["skipped_locked_wires"], json!([reviewed]));
+    assert_eq!(report["wires"].as_array().unwrap().iter().map(|wire| wire["id"].as_str().unwrap()).collect::<Vec<_>>(), [&jogged, &crossing]);
+    assert_eq!(report["before"], json!({"bends":4,"crossings":1,"length_nm":24 * GRID_NM}), "totals leave the locked wire out");
+    assert_eq!(s.revision(), revision);
+
+    let applied = s.execute(CLEAN_UP, &json!({"items":items,"expected_revision":revision})).unwrap();
+    assert_eq!(applied["wire_cleanup"]["skipped_locked_wires"], json!([reviewed]));
+    assert_eq!(s.revision(), revision + 1);
+    assert_eq!(route(&s, &jogged), [p(0, 0), p(10, 0)]);
+    assert_eq!(json!(route(&s, &crossing)), report["wires"][1]["after"]);
+    assert_eq!(route(&s, &fixed), [p(5, 8), p(5, 14)]);
+    let kept = s.project().unwrap().wires().iter().find(|wire| wire.id() == reviewed).unwrap().clone();
+    assert_eq!(kept, locked_wire, "the locked wire keeps its points, endpoints, ID and lock");
+    assert_eq!(s.project().unwrap().connectivity().nets, nets);
+
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    lock(&mut s, &[&reviewed], false);
+    let reopened = s.execute(PREVIEW, &json!({"items":wires(&[&reviewed])})).unwrap();
+    assert_eq!(reopened["wire_cleanup"]["skipped_locked_wires"], json!([]));
+    assert_eq!(reopened["wire_cleanup"]["wires"][0]["id"], json!(reviewed));
+}
+
+/// A selection of only locked wires has nothing to apply: preview and apply say so and
+/// nothing changes. Without inspection the apply reply still lists skipped wires.
+#[test]
+fn an_all_locked_selection_has_nothing_to_apply() {
+    let mut s = session();
+    let first = draw(&mut s, p(0, 0), &[p(4, 0), p(4, 2), p(6, 2), p(6, 0)], p(10, 0));
+    let second = draw(&mut s, p(0, 6), &[p(4, 6), p(4, 8)], p(10, 8));
+    lock(&mut s, &[&first, &second], true);
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let items = wires(&[&first, &second]);
+
+    let preview = s.execute(PREVIEW, &json!({"items":items})).unwrap_err();
+    assert_eq!(preview.to_string(), CommandError::InvalidParams(ALL_LOCKED.into()).to_string());
+    let applied = s.execute(CLEAN_UP, &json!({"items":items,"expected_revision":revision})).unwrap_err();
+    assert!(applied.to_string().contains("all selected wires are locked"), "{applied}");
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    lock(&mut s, &[&second], false);
+    let reply = s.execute_without_inspection(CLEAN_UP, &json!({"items":items,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(reply["wire_cleanup"]["skipped_locked_wires"], json!([first]));
+    assert_eq!(route(&s, &first), [p(0, 0), p(4, 0), p(4, 2), p(6, 2), p(6, 0), p(10, 0)]);
+}
+
 /// Issue #915: redrawn one at a time, two short links under label names would detour around
 /// them, one of them across an unselected wire, so the selection would gain bends and a
 /// crossing. Those links keep their drawing while the jog still straightens, and applying
@@ -373,5 +463,5 @@ fn wires_left_through_a_body_or_over_a_pin_are_listed() {
     assert_eq!(s.revision(), revision);
     assert_eq!(applied["wire_cleanup"]["obstructed"], report["obstructed"]);
     let compact = s.execute_without_inspection(CLEAN_UP, &json!({"items":items,"expected_revision":revision})).unwrap();
-    assert_eq!(compact, json!({"revision":revision,"wire_cleanup":{"obstructed":report["obstructed"]}}));
+    assert_eq!(compact, json!({"revision":revision,"wire_cleanup":{"obstructed":report["obstructed"],"skipped_locked_wires":[]}}));
 }

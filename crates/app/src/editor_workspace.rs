@@ -10,7 +10,10 @@ use egui::{Rect, Ui};
 use pcbcraft_chrome::{editor, grid, shell, workspace};
 use pcbcraft_engine::{
     Session, SheetTarget,
-    board::view::{BoardTarget, BoardView},
+    board::{
+        correspondence::{Source, Status},
+        view::{BoardTarget, BoardView},
+    },
     schematic::Point,
     selection::Selection,
 };
@@ -680,6 +683,7 @@ impl EditorViews {
         }
         self.active.inspection.clear();
         self.active.schematic.selected_hierarchy = None;
+        self.active.schematic.selected_bus = None;
         self.active.schematic.selection = selection;
         self.selection_changed(session, policy);
     }
@@ -905,6 +909,29 @@ impl EditorViews {
             return None;
         }
         Some((source, workspace))
+    }
+
+    /// Make a changed inspection the latest selection source, as an edit selection change does,
+    /// so the other views paint its exact counterparts. Nothing is revealed or focused.
+    pub(super) fn inspection_changed(&mut self, id: ViewId) {
+        let Some(workspace) = self.view(id).map(|view| view.workspace) else { return };
+        self.selection_source = Some((id, workspace));
+        self.report_probe = None;
+        self.pending_reveal.clear();
+    }
+
+    /// Exact pin/pad counterparts of the latest source's inspection that view `id` shows: its
+    /// sheet's terminals or its board's visible lands. Only identities the resolver returns are
+    /// used, so an unavailable mapping paints nothing and no owner or other pad stands in.
+    pub(super) fn inspection_counterparts(&self, id: ViewId, session: &Session) -> Vec<Source> {
+        let (Some((source, _)), Some(view)) = (self.probe_source(id, session), self.view(id)) else { return Vec::new() };
+        let found = source.inspection.iter().flat_map(|target| {
+            let found = session.resolve_counterparts(*target, session.revision());
+            // An unavailable mapping keeps its source side in the result: it is not a counterpart.
+            let resolved = found.status == Status::Resolved;
+            found.terminals.into_iter().map(Source::Terminal).chain(found.pads.into_iter().map(Source::Pad)).filter(move |_| resolved)
+        });
+        crate::inspection_selection::shown_among(view, session, found)
     }
 
     /// Resolve an ordinary edit selection and whether it may reveal across sheets.
@@ -1204,6 +1231,8 @@ impl EditorViews {
 
     /// Switch the originating pane's document, retaining prior navigation privately. Views in
     /// other panes stay independent; switching adds no tab strip or named arrangement.
+    /// The painting host is kept, so a detached window that opens a sheet stays bound and the
+    /// outer host restore still exchanges its panels.
     pub(super) fn open_document(&mut self, source: ViewId, target: DocumentTarget, session: &Session) -> Option<ViewId> {
         if !target.available(session) {
             return None;
@@ -1237,7 +1266,11 @@ impl EditorViews {
         if id != source {
             self.suspend();
         }
-        self.bind_main();
+        // Keep the painting host: a detached window that opens a sheet stays bound, so the
+        // outer host restore still exchanges its panels with the main window.
+        if let Some(host) = self.hosts.get(&self.host) {
+            self.bind(host.focused);
+        }
         Some(id)
     }
 
@@ -1701,6 +1734,8 @@ impl PcbApp {
     }
 
     /// Paint the source before delivering a same-frame click that followed its drop.
+    /// A net picked in the Net Inspector on another sheet opens that sheet in the same pane
+    /// before its net is highlighted.
     pub(super) fn editor_workspace_with_click(&mut self, ui: &mut Ui, workspace: Rect, click: Option<RoutedClick>) {
         let has_auxiliary = self
             .views
@@ -1759,19 +1794,32 @@ impl PcbApp {
         let mut properties_rect = Rect::NOTHING;
         if project_focus && !board {
             let inspector_area = properties_area;
-            if let Some(endpoint) = self.net_inspector.show(ui, self.views.active.snapshot(&self.session), inspector_area)
+            if let Some((sheet, endpoint)) = self.net_inspector.show(ui, self.views.active.snapshot(&self.session), inspector_area)
                 && !self.home
                 && !self.project_action_pending()
                 && matches!(self.dialog, Dialog::None)
             {
-                let view = self.views.active.id();
+                // A net picked on another sheet shows that sheet in the same pane first.
+                let target = crate::editor_view::DocumentTarget::Sheet(sheet);
+                let active = self.views.active.id();
+                let view = if self.views.active.target() == Some(target) {
+                    active
+                } else {
+                    self.views.open_document(active, target, &self.session).unwrap_or(active)
+                };
                 self.message = self
                     .views
                     .set_net_probe(view, &self.session, Some(crate::net_highlight::Source::Schematic(endpoint)), self.preferences.selection_follow)
                     .err();
                 self.repaint_editors(ui.ctx());
             }
-            properties_rect = if self.net_inspector.open { self.net_inspector.rect } else { self.selection_properties(ui, area, properties_area) };
+            properties_rect = if self.net_inspector.open {
+                self.net_inspector.rect
+            } else if self.views.active.is_simulation() && !self.views.active.any_selected() {
+                Rect::NOTHING
+            } else {
+                self.selection_properties(ui, area, properties_area)
+            };
             covered.push(properties_rect);
         }
         // Compact columns close up beneath the Properties or Net Inspector card drawn above.
@@ -1842,6 +1890,24 @@ impl PcbApp {
                 let trial_area = workspace::catalog::uncovered(area, &covered);
                 covered.push(self.voltage_drop_card(ui, trial_area, self.views.active.id()));
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.views.active.is_simulation() {
+            let mut simulation_area = area;
+            for obstacle in [self.browser.rect(), self.parts.rect(), properties_rect, filters_rect] {
+                if obstacle.is_positive() && obstacle.left() < area.left() + (area.width() * 0.4).min(270.0) {
+                    simulation_area.min.y = simulation_area.top().max(obstacle.bottom());
+                }
+            }
+            if simulation_area.height() < area.height().min(164.0) {
+                let beside = [self.browser.rect(), self.parts.rect()]
+                    .into_iter()
+                    .filter(|card| card.is_positive() && card.intersects(area) && card.left() < area.center().x)
+                    .map(|card| card.right())
+                    .fold(area.left(), f32::max);
+                simulation_area = Rect::from_min_max(egui::pos2(beside.min(area.right()), area.top()), area.max);
+            }
+            covered.push(self.simulation_controls(ui, simulation_area));
         }
         let mut previous_render_cards = None;
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {
@@ -2018,6 +2084,7 @@ impl PcbApp {
                         && !self.parts.is_modal()
                         && !egui::Popup::is_any_open(ui.ctx());
                     let highlight = self.views.schematic_paint_highlight(id, &self.session);
+                    let counterparts = self.views.inspection_counterparts(id, &self.session);
                     let net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.schematic.clone());
                     let label = format!("Schematic canvas {}", id.0 + 1);
                     let navigation = self.group_pan_navigation();
@@ -2031,9 +2098,13 @@ impl PcbApp {
                                 if let Some(point) = super::pointer_on_canvas(ui, &view.camera) {
                                     self.pointer_next = Some(point);
                                 }
+                                let sources = view.source_labels(&project);
+                                #[cfg(not(target_arch = "wasm32"))]
+                                let flow_rect = ui.available_rect_before_wrap();
                                 schematic_canvas::show(
                                     ui,
                                     &project,
+                                    &sources,
                                     self.session.revision(),
                                     view.id(),
                                     &mut view.camera,
@@ -2044,9 +2115,11 @@ impl PcbApp {
                                     view.schematic.selected_leg.as_ref(),
                                     view.schematic.whole_wire_drag,
                                     view.schematic.selected_hierarchy,
+                                    view.schematic.selected_bus,
                                     &highlight,
                                     net.as_deref(),
                                     &view.inspection,
+                                    &counterparts,
                                     view.filters,
                                     false,
                                     navigation_enabled,
@@ -2060,6 +2133,10 @@ impl PcbApp {
                                     None,
                                     &self.keymap,
                                 );
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if let Some(flow) = &view.simulation {
+                                    flow.paint(ui, &project, &view.camera, flow_rect, self.session.revision());
+                                }
                             }
                         });
                     });

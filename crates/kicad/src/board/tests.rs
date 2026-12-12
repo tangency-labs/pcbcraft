@@ -336,6 +336,25 @@ fn reads_post_machining_and_reports_unrepresentable_artwork_independently() {
     }
 }
 
+/// Empty properties, as KiCad writes for an unset datasheet or description, print nothing and
+/// aren't reported as left-out artwork; a visible non-reference value on silkscreen still is.
+#[test]
+fn empty_footprint_properties_are_not_reported_as_left_out_artwork() {
+    let source = r#"(kicad_pcb (version 20260206)
+        (footprint "Own:Resistor" (layer "F.Cu") (at 1 2)
+          (property "Reference" "R1" (at 0 -1 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+          (property "Datasheet" "" (at 0 0 90) (layer "F.Fab") (hide yes) (effects (font (size 1.27 1.27) (thickness 0.15))))
+          (property "Description" " " (at 0 0 90) (layer "F.SilkS") (hide yes) (effects (font (size 1.27 1.27) (thickness 0.15))))
+          (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask")))
+        (footprint "Own:Resistor" (layer "F.Cu") (at 5 2)
+          (property "Reference" "R2" (at 0 -1 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+          (property "Value" "10k" (at 0 1 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+          (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask"))))"#;
+    let board = read_board(source).unwrap();
+    assert!(board.footprints[0].artwork.is_empty());
+    assert_eq!(board.notes.iter().collect::<Vec<_>>(), [("footprint \"R2\": artwork left out", 1)]);
+}
+
 /// Original two-layer example with a distinct back land, checked under KiCad's board upgrade.
 #[test]
 fn retains_opposite_face_padstack_and_rejects_an_unknown_override() {
