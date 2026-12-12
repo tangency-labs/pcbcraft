@@ -136,7 +136,9 @@ pub enum PaneAction {
 /// rows and dragging are omitted for browser hosts. A primary drag past egui's threshold returns
 /// `Drag`; the host owns the gesture, stable identities and actions applied after rendering.
 /// Detached native panes also expose a leading Dock button, independent of header length.
-pub fn pane_header(ui: &mut Ui, path: &str, focused: bool, native: bool, detached: bool) -> (bool, Option<PaneAction>) {
+/// Without `menu` a secondary click on the tab opens no context menu, so a gesture another
+/// pane holds is not ended by a popup.
+pub fn pane_header(ui: &mut Ui, path: &str, scope: &str, focused: bool, native: bool, detached: bool, menu: bool) -> (bool, Option<PaneAction>) {
     let t = Tokens::get();
     let spacing = ui.spacing().item_spacing.y;
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -178,6 +180,7 @@ pub fn pane_header(ui: &mut Ui, path: &str, focused: bool, native: bool, detache
             egui::CursorIcon::Grab
         });
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, focused, path));
+    crate::automation::publish(ui, &response, scope);
     let painter = ui.painter_at(tab);
     // Keep the tab legible over either canvas, including the always-dark PCB in light mode.
     // Reuse the shared shape for its resting surface and workspace selection/hover palette.
@@ -190,9 +193,11 @@ pub fn pane_header(ui: &mut Ui, path: &str, focused: bool, native: bool, detache
     painter.galley(pos2(dock_rect.right() + t.space_12, tab.center().y - galley.size().y / 2.0), galley, t.text);
     painter.line_segment([tab.left_bottom(), tab.right_bottom()], Stroke::new(2.0, if focused { t.accent } else { t.border }));
     let close = solidcraft_ui_kit::icon_button_at(ui, close_rect, "close", &format!("Close view {path}"));
+    crate::automation::publish(ui, &close, format!("{scope}:close"));
     let mut action = close.on_hover_text("Close view").clicked().then_some(PaneAction::Close);
     if dock_width > 0.0 && dock_rect.width() > t.space_8 {
         let dock = ui.interact(dock_rect, ui.scope_id().with("dock_pane"), Sense::click());
+        crate::automation::publish(ui, &dock, format!("{scope}:dock"));
         dock.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Dock in main window"));
         let ink = ui.painter_at(dock_rect);
         let button = dock_rect.shrink(t.space_3);
@@ -206,7 +211,15 @@ pub fn pane_header(ui: &mut Ui, path: &str, focused: bool, native: bool, detache
     if native && response.drag_started_by(egui::PointerButton::Primary) {
         action = Some(PaneAction::Drag);
     }
-    crate::menu::context(&response, |ui| {
+    if menu {
+        tab_menu(&response, scope, native, detached, &mut action);
+    }
+    (response.on_hover_text(path).clicked(), action)
+}
+
+/// Offer the pane header's view actions from its tab's context menu.
+fn tab_menu(response: &egui::Response, scope: &str, native: bool, detached: bool, action: &mut Option<PaneAction>) {
+    crate::menu::named_context(response, format!("{scope}:menu"), |ui| {
         let mut choices = vec![
             ("Split up", PaneAction::Split(DockSide::Top)),
             ("Split down", PaneAction::Split(DockSide::Bottom)),
@@ -222,11 +235,10 @@ pub fn pane_header(ui: &mut Ui, path: &str, focused: bool, native: bool, detache
         choices.push(("Close view", PaneAction::Close));
         for (label, choice) in choices {
             if crate::MenuItem::new(label).show(ui) {
-                action = Some(choice);
+                *action = Some(choice);
             }
         }
     });
-    (response.on_hover_text(path).clicked(), action)
 }
 
 /// The second half created by docking beside a pane, matching the equal split's orientation.

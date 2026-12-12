@@ -379,6 +379,14 @@ impl Fragment {
     /// separate from existing geometry except for explicitly retained named-net semantics.
     /// A newly copied locked part adopts its required storage metadata in the candidate.
     pub fn placed(&self, destination: &Project, at: Point, first_id: u64, options: &PasteOptions) -> Result<(Project, Selection), CommandError> {
+        if !options.net_name_suffix.is_empty() {
+            // A suffix cannot rename a bus: `D[0..7]_A` breaks the grammar, and no spelling
+            // could rename its members `D0_A`..`D7_A`.
+            let mut buses = self.project.sheets.iter().flat_map(|sheet| sheet.net_labels.iter());
+            if let Some(bus) = buses.find(|label| label.style == crate::net_labels::Style::Bus) {
+                return Err(invalid(format!("A net-name suffix cannot rename bus label {}; paste without a suffix, then rename the bus", bus.name)));
+            }
+        }
         if self.has_hierarchy() {
             return self.placed_hierarchy(destination, at, first_id, options);
         }
@@ -390,6 +398,9 @@ impl Fragment {
     }
 
     /// A hierarchy paste shares the remap across sheets so a multi-unit part is copied once.
+    /// Enforces project-wide symbol and wire caps alongside per-sheet net-label and text limits
+    /// on the addressed destination sheet, returning `CapExceeded` before mutating state. The
+    /// error names the first limit exceeded, its scope, the present count and the pasted count.
     /// Report whether this placement inserted any locked owners, excluding reused owners.
     fn placed_with_parts(
         &self,
@@ -403,12 +414,22 @@ impl Fragment {
             return Err(invalid("flat fragments have no child sheets to relocate"));
         }
 
-        if destination.all_symbols().count() + self.project.all_symbols().count() > crate::schematic::MAX_SYMBOLS
-            || destination.sheets.iter().map(|s| s.wires.len()).sum::<usize>() + self.project.wires().len() > crate::schematic::wiring::MAX_WIRES
-            || destination.sheets.iter().map(|s| s.net_labels.len()).sum::<usize>() + self.project.net_labels().len() > crate::net_labels::MAX_LABELS
-            || destination.texts().len() + self.project.texts().len() > crate::sheet_text::MAX_TEXTS
-        {
-            return Err(CommandError::CapExceeded("pasted objects exceed project limits".into()));
+        let limits = [
+            ("symbols", "project", destination.all_symbols().count(), self.project.all_symbols().count(), crate::schematic::MAX_SYMBOLS),
+            (
+                "wires",
+                "project",
+                destination.sheets.iter().map(|s| s.wires.len()).sum::<usize>(),
+                self.project.wires().len(),
+                crate::schematic::wiring::MAX_WIRES,
+            ),
+            ("named labels", "sheet", destination.net_labels().len(), self.project.net_labels().len(), crate::net_labels::MAX_LABELS),
+            ("text notes", "sheet", destination.texts().len(), self.project.texts().len(), crate::sheet_text::MAX_TEXTS),
+        ];
+        if let Some((items, scope, present, added, max)) = limits.into_iter().find(|&(_, _, present, added, max)| present + added > max) {
+            return Err(CommandError::CapExceeded(format!(
+                "paste exceeds the limit of {max} {items} per {scope}: the {scope} has {present} and the paste adds {added}"
+            )));
         }
         if options.net_name_suffix.len() > 200 || options.net_name_suffix.chars().any(char::is_control) {
             return Err(invalid("invalid net-name suffix"));
@@ -422,11 +443,16 @@ impl Fragment {
         let mut labels = BTreeMap::new();
         let mut used_references: BTreeSet<_> = destination.components.values().map(|c| c.reference.clone()).collect();
         let mut next_references = BTreeMap::<String, usize>::new();
+        let mut used_numbers = BTreeMap::<String, BTreeSet<usize>>::new();
         let mut pinned = BTreeMap::new();
         for component in destination.components.values() {
             let prefix = component.definition.reference_prefix.clone();
-            let maximum = next_references.entry(prefix).or_default();
-            *maximum = (*maximum).max(component.reference_number);
+            if options.preserve_references {
+                used_numbers.entry(prefix).or_default().insert(component.reference_number);
+            } else {
+                let maximum = next_references.entry(prefix).or_default();
+                *maximum = (*maximum).max(component.reference_number);
+            }
             let d = &component.definition;
             pinned.insert((d.library.clone(), d.id.clone(), d.revision()), d);
         }
@@ -450,12 +476,25 @@ impl Fragment {
             shared_parts.insert(component.ordinal, id);
             let mut copy = component.clone();
             copy.ordinal = id;
+            let prefix = &copy.definition.reference_prefix;
             if options.preserve_references {
                 if !used_references.insert(copy.reference.clone()) {
                     return Err(invalid(format!("reference {} already exists", copy.reference)));
                 }
+                // Display-only annotation decouples shown references from internal numbers;
+                // allocate a free destination-local number without changing the copied reference.
+                let used = used_numbers.entry(prefix.clone()).or_default();
+                let number = next_references.entry(prefix.clone()).or_default();
+                *number += 1;
+                while used.contains(number) {
+                    *number += 1;
+                }
+                if *number > crate::MAX_REFERENCE_NUMBER {
+                    return Err(invalid("no unused references remain"));
+                }
+                used.insert(*number);
+                copy.reference_number = *number;
             } else {
-                let prefix = &copy.definition.reference_prefix;
                 let number = next_references.entry(prefix.clone()).or_default();
                 *number += 1;
                 while used_references.contains(&format!("{prefix}{number}")) {
@@ -680,12 +719,18 @@ impl Session {
 /// The previous net registry can still name removed anchors; publication reconciles its successor.
 /// Validate zone geometry/references before omitting them with the temporary registry; the real
 /// candidate retains both, and publication rechecks zones against the reconciled identities.
+/// Matching groups also name registry nets, so the geometry check omits them too.
 pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, CommandError> {
     project.prepare_no_connect_metadata().map_err(invalid)?;
     crate::board::zones::validate(&project).map_err(invalid)?;
     let mut geometry = project.clone();
     geometry.net_registry = Arc::default();
-    Arc::make_mut(&mut geometry.board).zones.clear();
+    let board = Arc::make_mut(&mut geometry.board);
+    board.zones.clear();
+    board.pour_keepouts.clear();
+    board.matching_groups = Arc::default();
+    // The outer transaction validates the retained relations after reconciliation.
+    board.relations = None;
     let documents = crate::persistence::encode_documents(Arc::new(geometry)).map_err(invalid)?;
     crate::persistence::decode_documents(&documents).map_err(invalid)?;
     Ok(project)

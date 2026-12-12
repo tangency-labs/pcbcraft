@@ -12,7 +12,7 @@ pub const INSPECT_FIELDS: &str = "part.inspect_fields";
 pub(crate) const COMMAND: Command = Command {
     id: INSPECT_FIELDS,
     title: "Inspect Component Fields",
-    summary: "List every physical component once, in project order, with its reference, value, placed unit count, component fields and footprint assignment. A multi-unit part is one row. Reading changes nothing; edit the rows with part.set_fields.",
+    summary: "List each physical component in project order with reference, value, placed unit count, fields and footprint assignment. Rows also carry tolerance when stated. A multi-unit part is one row. Reading changes nothing; edit the rows with part.set_fields.",
     params: &[],
 };
 
@@ -24,6 +24,10 @@ pub struct ComponentRow {
     pub reference: String,
     /// The value as the symbol inspector shows it; submitting it unchanged keeps the value.
     pub value: String,
+    /// The `pcbcraft:tolerance` as percent text, as `part.set_fields` takes it; omitted when the
+    /// part states none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<String>,
     /// Placed schematic units across every sheet.
     pub units: usize,
     /// Component fields by stable ID, in the shape `part.set_fields` writes.
@@ -57,6 +61,7 @@ impl Project {
                 component: part.id(),
                 reference: part.reference.clone(),
                 value: part.display_value().into_owned(),
+                tolerance: part.part.as_ref().and_then(super::Selection::tolerance),
                 units: units.get(&part.ordinal).copied().unwrap_or_default(),
                 fields: part.metadata.fields.clone(),
                 footprint: assignments.get(&part.ordinal).map(|assignment| FootprintRow {

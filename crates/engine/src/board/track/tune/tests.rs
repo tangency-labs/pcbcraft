@@ -1,0 +1,317 @@
+use super::*;
+use crate::board::{
+    power::tests::command::drop_command::net_pads,
+    route_length::MEASURE_ROUTES,
+    track::tests::{copper_layers, route, routed_fixture, view},
+};
+use crate::persistence::encode_documents;
+
+/// A detour on the fixture's three-pad net from its leftmost pad, 2 mm below the pads, to its
+/// middle pad. Returns the session, the net target, the two pad addresses, the long horizontal
+/// segment's ID and the side its bumps can use without turning toward the pads.
+fn tunable() -> (Session, Value, Value, Value, Uuid, &'static str) {
+    let mut s = routed_fixture();
+    let (_, pads, target) = net_pads(&s);
+    let ((_, from, a), (_, to, b)) = (pads[0].clone(), pads[1].clone());
+    let y_nm = a.y_nm.max(b.y_nm) + 2_000_000;
+    let (low_a, low_b) = (Point { x_nm: a.x_nm, y_nm }, Point { x_nm: b.x_nm, y_nm });
+    let front = copper_layers(&s)[0];
+    route(&mut s, front, &[a, low_a, low_b, b]).unwrap();
+    let middle = view(&s).tracks().iter().find(|t| (t.start, t.end) == (low_a, low_b)).unwrap().id;
+    // Walking toward +x, the right side is +y, away from the pads.
+    let away = if low_a.x_nm < low_b.x_nm { "right" } else { "left" };
+    (s, target, from, to, middle, away)
+}
+
+/// Run the command at the current revision and return its reply or the refusal text.
+fn tune(s: &mut Session, mut params: Value) -> Result<Value, String> {
+    params["expected_revision"] = json!(s.revision());
+    s.execute(TUNE_TRACK_LENGTH, &params).map_err(|error| error.to_string())
+}
+
+/// The routed length `pcb.measure_routes` reports for the net, or between two pads.
+fn measured(s: &mut Session, target: &Value, ends: Option<(&Value, &Value)>) -> i64 {
+    let mut params = json!({"target": target});
+    if let Some((from, to)) = ends {
+        (params["from"], params["to"]) = (from.clone(), to.clone());
+    }
+    let reply = s.execute(MEASURE_ROUTES, &params).unwrap();
+    let report = &reply["route_length"];
+    if ends.is_some() { report["path"]["length_nm"].as_i64().unwrap() } else { report["totals"]["length_nm"].as_i64().unwrap() }
+}
+
+/// Adding a set length replaces the segment by a meander in one undo step: the net measures
+/// longer by the request within 1 µm, the reply reports the plan and a zero error, and one
+/// Undo restores the original bytes.
+#[test]
+fn adding_a_length_is_one_undo_step_and_measures_exact() {
+    let (mut s, target, _, _, middle, away) = tunable();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let length = measured(&mut s, &target, None);
+    let revision = s.revision();
+    let reply = tune(&mut s, json!({"track":middle,"add_length_nm":3_000_000,"amplitude_max_nm":3_000_000,"side":away})).unwrap();
+    assert_eq!(s.revision(), revision + 1, "one tuning is one edit");
+    let report = &reply["tune_track_length"];
+    assert_eq!(report["requested_added_nm"], 3_000_000);
+    assert!(report["error_nm"].as_i64().unwrap().abs() <= 1, "{report}");
+    assert_eq!((report["spacing_from"].clone(), report["spacing_nm"].clone()), (json!("three_widths"), json!(3 * DEFAULT_WIDTH_NM)));
+    assert_eq!(report["layout"], "spread");
+    assert_eq!(report["replace_track_path"]["removed"], json!([middle]));
+    assert!(report["bumps"].as_u64().unwrap() >= 1);
+    assert!((measured(&mut s, &target, None) - length - 3_000_000).abs() <= 1_000, "the measurement agrees within 1 µm");
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before, "one Undo restores the straight segment");
+}
+
+/// A pad-to-pad target is reached within 1 µm as `pcb.measure_routes` measures it, and the
+/// reply's before, target and after lengths agree with the measurement.
+#[test]
+fn a_pad_to_pad_target_is_reached() {
+    let (mut s, target, from, to, middle, away) = tunable();
+    let before = measured(&mut s, &target, Some((&from, &to)));
+    let goal = before + 4_321_000;
+    let reply =
+        tune(&mut s, json!({"track":middle,"target_length_nm":goal,"target":target,"from":from,"to":to,"amplitude_max_nm":3_000_000,"side":away}))
+            .unwrap();
+    let length = &reply["tune_track_length"]["length"];
+    assert_eq!((length["scope"].clone(), length["before_nm"].clone(), length["target_nm"].clone()), (json!("path"), json!(before), json!(goal)));
+    assert!(length["error_nm"].as_i64().unwrap().abs() <= 1);
+    assert!((measured(&mut s, &target, Some((&from, &to))) - goal).abs() <= 1_000);
+    let first = view(&s).tracks()[0].id;
+    let error = tune(&mut s, json!({"track":first,"target_length_nm":goal - 1_000,"target":target,"amplitude_max_nm":3_000_000})).unwrap_err();
+    assert!(error.contains("at or above"), "{error}");
+}
+
+/// The edit observer hears one committed edit per tuning, the nested track path replacement,
+/// through `apply` and `execute` alike, and nothing for a dry run.
+#[test]
+fn the_edit_observer_hears_each_tuning_once() {
+    use crate::edits::{CommittedEdit, EditObserver};
+    use std::sync::{Arc, Mutex};
+    #[derive(Debug, Default)]
+    struct Log(Mutex<Vec<(String, u64)>>);
+    impl EditObserver for Log {
+        fn opened(&self, _: Arc<Project>) {}
+        fn committed(&self, edit: CommittedEdit) {
+            self.0.lock().unwrap().push((edit.command, edit.revision));
+        }
+    }
+    let (mut s, _, _, _, middle, away) = tunable();
+    let log = Arc::new(Log::default());
+    s.observe_edits(Some(log.clone()));
+    let request = |s: &Session, dry_run: bool| json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"side":away,"dry_run":dry_run,"expected_revision":s.revision()});
+    s.apply(TUNE_TRACK_LENGTH, &request(&s, true)).unwrap();
+    s.apply(TUNE_TRACK_LENGTH, &request(&s, false)).unwrap();
+    let applied = s.revision();
+    s.apply("edit.undo", &json!({})).unwrap();
+    let undone = s.revision();
+    s.execute(TUNE_TRACK_LENGTH, &request(&s, false)).unwrap();
+    let executed = s.revision();
+    let events = log.0.lock().unwrap().clone();
+    let replaced = super::super::REPLACE_TRACK_PATH.to_owned();
+    assert_eq!(events, [(replaced.clone(), applied), ("edit.undo".to_owned(), undone), (replaced, executed)]);
+}
+
+/// A pad-to-pad target on a segment that a stub meets partway along is refused, dry run or
+/// not, since the path may use only part of the segment and a bump on the rest would not
+/// lengthen it. The board stays unchanged.
+#[test]
+fn a_pad_to_pad_target_on_a_partly_walked_segment_is_refused() {
+    let (mut s, target, from, to, middle, away) = tunable();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    let mid = Point { x_nm: (segment.start.x_nm + segment.end.x_nm) / 2, y_nm: segment.start.y_nm };
+    let offset = if away == "right" { 1_000_000 } else { -1_000_000 };
+    route(&mut s, segment.layer, &[mid, Point { x_nm: mid.x_nm, y_nm: mid.y_nm + offset }]).unwrap();
+    let goal = measured(&mut s, &target, Some((&from, &to))) + 1_000_000;
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    for dry_run in [true, false] {
+        let request = json!({"track":middle,"target_length_nm":goal,"target":target,"from":from,"to":to,"amplitude_max_nm":3_000_000,"side":away,"dry_run":dry_run});
+        let error = tune(&mut s, request).unwrap_err();
+        assert!(error.contains("partway along"), "{error}");
+    }
+    assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
+}
+
+/// A dry run plans and reports without touching the board, revision or history.
+#[test]
+fn a_dry_run_changes_nothing() {
+    let (mut s, _, _, _, middle, away) = tunable();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let reply = tune(&mut s, json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"side":away,"dry_run":true})).unwrap();
+    assert_eq!(reply["tune_track_length"]["dry_run"], true);
+    assert_eq!(reply["tune_track_length"]["replace_track_path"]["added"], json!([]));
+    assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
+}
+
+/// Copper of another net beside the segment blocks the bumps: the tuning is refused, names the
+/// obstacle and leaves the board unchanged. A segment too short for one bump is refused too.
+#[test]
+fn blocked_or_short_segments_are_refused() {
+    let (mut s, _, _, _, middle, away) = tunable();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    let offset = if away == "right" { 1_000_000 } else { -1_000_000 };
+    let beside = [segment.start, segment.end].map(|p| Point { x_nm: p.x_nm, y_nm: p.y_nm + offset });
+    route(&mut s, segment.layer, &beside).unwrap();
+    let obstacle = view(&s).tracks().iter().find(|t| t.start == beside[0]).unwrap().id;
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let error = tune(&mut s, json!({"track":middle,"add_length_nm":3_000_000,"amplitude_max_nm":3_000_000,"side":away})).unwrap_err();
+    assert!(error.contains(&format!("overlap track {obstacle} (no net), inside the 200000 nm clearance")), "{error}");
+    assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
+
+    let short = view(&s).tracks().iter().find(|t| t.id != middle && (t.end == segment.start || t.start == segment.start)).unwrap().id;
+    let error = tune(&mut s, json!({"track":short,"add_length_nm":1_000_000,"amplitude_max_nm":3_000_000})).unwrap_err();
+    assert!(error.contains("one bump needs"), "{error}");
+    let error = tune(&mut s, json!({"track":middle,"amplitude_max_nm":3_000_000})).unwrap_err();
+    assert!(error.contains("exactly one"), "{error}");
+    assert_eq!(s.revision(), revision);
+}
+
+/// The default leg gap is the larger of the clearance rule and three track widths, and says
+/// which applied; an explicit `spacing_nm` wins.
+#[test]
+fn the_default_spacing_is_the_larger_of_clearance_and_three_widths() {
+    assert_eq!(default_spacing(200_000, 150_000), (450_000, "three_widths"));
+    assert_eq!(default_spacing(500_000, 100_000), (500_000, "clearance_rule"));
+    assert_eq!(default_spacing(300_000, 100_000), (300_000, "clearance_rule"));
+    let (mut s, _, _, _, middle, away) = tunable();
+    let reply = tune(&mut s, json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"side":away,"spacing_nm":300_000,"layout":"packed","dry_run":true}))
+        .unwrap();
+    let report = &reply["tune_track_length"];
+    assert_eq!(
+        (report["spacing_nm"].clone(), report["spacing_from"].clone(), report["layout"].clone()),
+        (json!(300_000), json!("spacing_nm"), json!("packed"))
+    );
+}
+
+/// A bump that comes near another net's track without touching it is refused with the object's
+/// kind, net, the real edge-to-edge gap and the required clearance, not "0 nm".
+#[test]
+fn a_near_miss_reports_the_real_gap_and_the_clearance() {
+    let (mut s, _, _, _, middle, away) = tunable();
+    let request = json!({"track":middle,"add_length_nm":1_900_000,"amplitude_max_nm":1_600_000,"layout":"packed","side":away,"dry_run":true});
+    let amplitude = tune(&mut s, request.clone()).unwrap()["tune_track_length"]["amplitude_nm"]["max"].as_i64().unwrap();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    // Bump top centerline at `amplitude`, so the copper gap is the offset less two half widths.
+    let offset = amplitude + DEFAULT_WIDTH_NM + 120_000;
+    let offset = if away == "right" { offset } else { -offset };
+    let beside = [segment.start, segment.end].map(|p| Point { x_nm: p.x_nm, y_nm: p.y_nm + offset });
+    route(&mut s, segment.layer, &beside).unwrap();
+    let obstacle = view(&s).tracks().iter().find(|t| t.start == beside[0]).unwrap().id;
+    let error = tune(&mut s, request).unwrap_err();
+    assert!(error.contains(&format!("come 120000 nm from track {obstacle} (no net), inside the 200000 nm clearance")), "{error}");
+}
+
+/// Same-net copper beyond the clearance rule but inside the requested leg spacing still blocks a
+/// bump: the spacing check searches out to `spacing_nm`, not only to the clearance.
+#[test]
+fn same_net_copper_inside_the_spacing_is_refused_beyond_the_clearance() {
+    let (mut s, _, _, _, middle, away) = tunable();
+    let request = json!({"track":middle,"add_length_nm":3_000_000,"amplitude_max_nm":3_000_000,"layout":"packed","side":away,"spacing_nm":600_000,"dry_run":true});
+    let amplitude = tune(&mut s, request.clone()).unwrap()["tune_track_length"]["amplitude_nm"]["max"].as_i64().unwrap();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    // A stub hanging from the segment's end and running back under the bumps, 0.4 mm from their
+    // tops: outside the 0.2 mm clearance, inside the 0.6 mm spacing.
+    let offset = amplitude + DEFAULT_WIDTH_NM + 400_000;
+    let offset = if away == "right" { offset } else { -offset };
+    let corner = Point { x_nm: segment.end.x_nm, y_nm: segment.end.y_nm + offset };
+    route(&mut s, segment.layer, &[segment.end, corner, Point { x_nm: segment.start.x_nm, y_nm: corner.y_nm }]).unwrap();
+    let hanging = view(&s).tracks().iter().find(|t| t.start == corner).unwrap().id;
+    let error = tune(&mut s, request).unwrap_err();
+    assert!(error.contains(&format!("same-net track {hanging}")) && error.contains("inside the 600000 nm spacing"), "{error}");
+}
+
+/// Left and right are seen looking from the segment's start point to its end point on screen,
+/// y down: on the fixture's horizontal segment, the side named `away` puts every new vertex
+/// below the line (larger y), away from the pads above it.
+#[test]
+fn the_named_side_holds_on_the_board() {
+    let (mut s, _, _, _, middle, away) = tunable();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    assert_eq!(away, if segment.start.x_nm < segment.end.x_nm { "right" } else { "left" });
+    let reply = tune(&mut s, json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"side":away})).unwrap();
+    assert_eq!(reply["tune_track_length"]["segment"], json!({"start": segment.start, "end": segment.end}));
+    let added: Vec<Uuid> = serde_json::from_value(reply["tune_track_length"]["replace_track_path"]["added"].clone()).unwrap();
+    let tracks: Vec<_> = view(&s).tracks().iter().filter(|t| added.contains(&t.id)).cloned().collect();
+    assert!(tracks.iter().all(|t| t.start.y_nm >= segment.start.y_nm && t.end.y_nm >= segment.start.y_nm));
+    assert!(tracks.iter().any(|t| t.start.y_nm > segment.start.y_nm));
+}
+
+/// `from_nm` and `to_nm` steer the meander off a crowded stretch: copper beside the last 3/8
+/// of the segment blocks a full-length tuning, while a range over the first 9/16 succeeds and
+/// keeps every bump inside it. A range past the segment's end is refused.
+#[test]
+fn a_range_avoids_a_crowded_stretch() {
+    let (mut s, _, _, _, middle, away) = tunable();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    let length = segment.length_nm();
+    let (sx, ex) = (segment.start.x_nm, segment.end.x_nm);
+    let at = |along: i64| sx + (ex - sx).signum() * along;
+    let offset = if away == "right" { 1_000_000 } else { -1_000_000 };
+    let y_nm = segment.start.y_nm + offset;
+    route(&mut s, segment.layer, &[Point { x_nm: at(length * 5 / 8), y_nm }, Point { x_nm: ex, y_nm }]).unwrap();
+    let request = json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"side":away});
+    let error = tune(&mut s, request.clone()).unwrap_err();
+    assert!(error.contains("overlap track"), "{error}");
+
+    let mut ranged = request.clone();
+    (ranged["from_nm"], ranged["to_nm"]) = (json!(0), json!(length * 9 / 16));
+    let reply = tune(&mut s, ranged).unwrap();
+    let report = &reply["tune_track_length"];
+    assert_eq!((report["from_nm"].clone(), report["to_nm"].clone()), (json!(0), json!(length * 9 / 16)));
+    assert!(report["error_nm"].as_i64().unwrap().abs() <= 1);
+    let added: Vec<Uuid> = serde_json::from_value(report["replace_track_path"]["added"].clone()).unwrap();
+    let bent: Vec<Point> =
+        view(&s).tracks().iter().filter(|t| added.contains(&t.id)).flat_map(|t| [t.start, t.end]).filter(|p| p.y_nm != segment.start.y_nm).collect();
+    assert!(!bent.is_empty() && bent.iter().all(|p| (p.x_nm - sx).abs() <= length * 9 / 16), "{bent:?}");
+
+    let (mut s, _, _, _, middle, _) = tunable();
+    let error = tune(&mut s, json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"to_nm":length + 10})).unwrap_err();
+    assert!(error.contains("0 <= from_nm < to_nm"), "{error}");
+}
+
+/// The published schema requires `from` and `to` together, as tuning refuses one pad alone.
+#[test]
+fn the_schema_requires_both_pads_or_neither() {
+    let command = crate::catalog().iter().find(|command| command.id == TUNE_TRACK_LENGTH).unwrap();
+    assert_eq!(command.to_json()["params"]["dependentRequired"], serde_json::json!({"from": ["to"], "to": ["from"]}));
+}
+
+/// Planning runs inside the copper job against its captured snapshot, as the live editor's
+/// worker runs it: preparing and stepping the job leaves the session untouched, a concurrent
+/// edit before publication makes the prepared tuning stale with the board unchanged, and a
+/// current one publishes the same plan as the direct command, in one undo step.
+#[test]
+fn the_tuning_job_plans_off_the_session_and_refuses_a_stale_publication() {
+    let (mut s, _, _, _, middle, away) = tunable();
+    let params =
+        |s: &Session| json!({"track":middle,"add_length_nm":3_000_000,"amplitude_max_nm":3_000_000,"side":away,"expected_revision":s.revision()});
+    let snapshot = s.snapshot().unwrap();
+    let mut job = s.prepare_copper_edit(TUNE_TRACK_LENGTH, &params(&s)).unwrap();
+    assert!(!job.step(usize::MAX), "planning yields before the replacement");
+    while !job.step(usize::MAX) {}
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()), "preparation is read-only");
+    let prepared = job.take_result().unwrap().unwrap();
+    s.apply("project.rename", &json!({"name":"Concurrent edit"})).unwrap();
+    let renamed = s.snapshot().unwrap();
+    let stale = s.commit_copper_edit_with_report(prepared).unwrap_err().to_string();
+    assert!(stale.contains("stale"), "{stale}");
+    assert!(std::sync::Arc::ptr_eq(&renamed, &s.snapshot().unwrap()), "a stale tuning publishes nothing");
+
+    let mut job = s.prepare_copper_edit(TUNE_TRACK_LENGTH, &params(&s)).unwrap();
+    while !job.step(usize::MAX) {}
+    let (revision, report) = s.commit_copper_edit_with_report(job.take_result().unwrap().unwrap()).unwrap();
+    let mut report = report.unwrap();
+    assert_eq!(report["revision"], revision);
+    assert_eq!(report["tune_track_length"]["replace_track_path"]["removed"], json!([middle]));
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&renamed, &s.snapshot().unwrap()), "one Undo restores the segment");
+    let direct_params = params(&s);
+    let mut direct = tune(&mut s, direct_params).unwrap();
+    for reply in [&mut report, &mut direct] {
+        reply["tune_track_length"].as_object_mut().unwrap().remove("replace_track_path");
+    }
+    assert_eq!(report["tune_track_length"], direct["tune_track_length"]);
+}

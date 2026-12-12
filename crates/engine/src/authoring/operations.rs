@@ -40,9 +40,14 @@ impl Primitive {
                 appearance: appearance.as_ref().map(|a| crate::schematic::PinAppearance { orientation: a.orientation.transformed(t), ..a.clone() }),
             },
             Self::Graphic { graphic } => Self::Graphic { graphic: graphic.transformed(t)? },
-            Self::Artwork { artwork } => {
-                Self::Artwork { artwork: footprint::Artwork { purpose: artwork.purpose, graphic: artwork.graphic.transformed(t)? } }
-            }
+            Self::Artwork { artwork } => Self::Artwork {
+                artwork: footprint::Artwork {
+                    purpose: artwork.purpose,
+                    graphic: artwork.graphic.transformed(t)?,
+                    height_min_nm: artwork.height_min_nm,
+                    height_max_nm: artwork.height_max_nm,
+                },
+            },
             Self::Line { from, to } => Self::Line { from: t.point(*from)?, to: t.point(*to)? },
             Self::Rectangle { min, max } => {
                 let a = t.point(*min)?;
@@ -65,17 +70,19 @@ impl Primitive {
             Self::Pad { pad } => Self::Pad {
                 pad: footprint::RectPad {
                     center: t.point(pad.center)?,
-                    rotation: t.angle(pad.rotation as i16),
+                    rotation: pad.shape.transformed_rotation(pad.rotation, t),
+                    shape: pad.shape.reflected_local(t),
                     plated_slot: pad.plated_slot.map(|slot| slot.transformed(t)),
-                    opposite_copper: pad.opposite_copper.map(|mut land| {
-                        land.rotation = t.angle(land.rotation as i16);
+                    opposite_copper: pad.opposite_copper.clone().map(|mut land| {
+                        land.rotation = land.shape.transformed_rotation(land.rotation, t);
+                        land.shape = land.shape.reflected_local(t);
                         land
                     }),
                     pad_stack: pad.pad_stack.as_deref().cloned().map(|stack| stack.transformed(t).map(Box::new)).transpose()?,
                     ..pad.clone()
                 },
             },
-            Self::NonPlatedHole { hole } => Self::NonPlatedHole { hole: footprint::CircularNpth { center: t.point(hole.center)?, ..*hole } },
+            Self::NonPlatedHole { hole } => Self::NonPlatedHole { hole: footprint::CircularNpth { center: t.point(hole.center)?, ..hole.clone() } },
             Self::Outline { graphic } => Self::Outline {
                 graphic: footprint::GraphicRect { center: t.point(graphic.center)?, rotation: t.angle(graphic.rotation as i16), ..graphic.clone() },
             },
@@ -103,8 +110,9 @@ pub(super) fn selected(item: &Item, objects: &[u64]) -> Result<Vec<Primitive>, S
         .collect()
 }
 /// Allocate a bounded batch into a temporary candidate, giving copied electrical objects unused numbers.
+/// The batch is bounded by the widest format the draft can move to; final validation picks the format.
 pub(super) fn paste(item: &mut Item, primitives: &[Primitive], offset: Point, cursor: &mut u64) -> Result<(), String> {
-    let limit = item.max_objects();
+    let limit = item.reachable_max_objects();
     if primitives.is_empty() || item.objects.len().saturating_add(primitives.len()) > limit {
         return Err(format!("A definition can contain at most {limit} primitives."));
     }

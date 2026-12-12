@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:symbol:11",
+  "title": "PCBcraft published symbol definition, format 11",
+  "description": "Format 11 adds diode and bipolar transistor bindings with reusable SPICE model parameters.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "id",
+    "revision",
+    "name",
+    "reference_prefix",
+    "default_value",
+    "terminals",
+    "units"
+  ],
+  "properties": {
+    "format": {
+      "const": "pcbcraft-symbol/11"
+    },
+    "id": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/id"
+    },
+    "revision": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/revision"
+    },
+    "name": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/name"
+    },
+    "reference_prefix": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/reference_prefix"
+    },
+    "default_value": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/default_value"
+    },
+    "terminals": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/terminals"
+    },
+    "units": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/units"
+    },
+    "behavior": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/behavior"
+    },
+    "defaults": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/defaults"
+    },
+    "category": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/category"
+    },
+    "source": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/source"
+    },
+    "simulation": {
+      "type": "object",
+      "required": [
+        "model",
+        "terminals"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "enum": [
+            "voltage_source",
+            "current_source",
+            "resistor",
+            "capacitor",
+            "diode",
+            "npn",
+            "pnp"
+          ]
+        },
+        "terminals": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_+\\-]{1,8}$"
+          }
+        },
+        "parameters": {
+          "type": "object",
+          "maxProperties": 128,
+          "propertyNames": {
+            "pattern": "^[A-Za-z][A-Za-z0-9_]{0,31}$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[Ee][+-]?[0-9]+)?[A-Za-z]*$"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "model": {
+                "enum": [
+                  "npn",
+                  "pnp"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "terminals": {
+                "minItems": 3
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "terminals": {
+                "maxItems": 2
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "model": {
+                "enum": [
+                  "voltage_source",
+                  "current_source",
+                  "resistor",
+                  "capacitor"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "parameters": {
+                "maxProperties": 0
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

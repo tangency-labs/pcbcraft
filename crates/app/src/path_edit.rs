@@ -277,6 +277,7 @@ impl Drag {
 #[derive(Clone, Debug)]
 pub(crate) struct VertexAction {
     label: &'static str,
+    handle: Handle,
     points: Option<Vec<Point>>,
 }
 
@@ -284,7 +285,8 @@ impl VertexAction {
     /// Split the addressed edge or remove the addressed corner. The host supplies its model limits.
     pub(crate) fn at(canvas: Canvas<'_>, pointer: Pos2, path: Path<'_>, max_points: usize, valid: impl FnOnce(&[Point]) -> bool) -> Option<Self> {
         let mut points = path.points.to_vec();
-        let (label, possible) = match canvas.handle(pointer, path)? {
+        let handle = canvas.handle(pointer, path)?;
+        let (label, possible) = match handle {
             Handle::Vertex(index) => {
                 points.remove(index);
                 ("Remove vertex", points.len() >= if path.closed { 3 } else { 2 })
@@ -302,7 +304,15 @@ impl VertexAction {
             }
         };
         let points = possible.then_some(points).filter(|points| valid(points));
-        Some(Self { label, points })
+        Some(Self { label, handle, points })
+    }
+
+    /// Return the 0-based vertex index when the menu opened on a corner handle.
+    pub(crate) fn vertex(&self) -> Option<usize> {
+        match self.handle {
+            Handle::Vertex(index) => Some(index),
+            Handle::Edge(_) => None,
+        }
     }
 
     /// Use the same full-width menu row in any canvas.

@@ -4,9 +4,9 @@
 
 ### Available
 
-- Bundled Basic components and Power native libraries with ordinary component instances, explicit
+- Bundled Basic components, Power and Simulation native libraries with ordinary component instances, explicit
   global-terminal roles and editable instance defaults.
-- 30 Basic components and 11 Power symbol types.
+- 30 Basic components symbols, 11 Power symbols and two independent Simulation source symbols.
 - 18 original SMD and plated-header footprint definitions.
 - Saved built-in library switches and configurable typed placement filters.
 - Native generic part/package/MPN selection, typed exact/min/max/range/one-of requirements with
@@ -48,6 +48,12 @@
 - Browser folder/bundle reads with names retained for reopening.
 - Symbol/footprint/part/category/manufacturer search with file/conflict diagnostics, exact part
   resolution and canonical quantity normalization.
+- [3D model records](../design/3d-model-records.md) load from `models/` and appear in search
+  and the library list. A part's package can bind one with an alignment, or be marked
+  as having no body, in `pcbcraft-part/7`. A placed part pins the bound record that was
+  loaded when it was placed, as the record only; a record loaded later is not added to
+  parts already placed. No geometry is read or saved. A STEP file can be
+  [prepared as a model record](../libraries/native-library-sources.md#importing-a-3d-model).
 - Native part placement and typed requirements.
 - External footprint assignment.
 - Complete project pinning and offline reopen after source relocation/removal.
@@ -70,8 +76,13 @@ when a board contains them.
 [Plated footprint slots](../libraries/footprint-library.md#definition-and-placement-contract)
 are authored and inspected independently from the copper land. The board shows
 the finished opening on rotated and back-side placements and checks its full
-annular ring. Fabrication export refuses slot-bearing boards until plated-slot
-machining is supported; non-plated slots are not supported.
+annular ring. Fabrication export routes straight plated and
+[non-plated slots](../libraries/footprint-schema-v14.md#pads-and-finished-openings) in
+their respective Excellon drill files, with the finished slot width rounded to the 0.001 mm
+drill tool resolution. When drill files are
+selected, export stops with an error, and writes no files, when a slot's width rounds to zero, or when a slot longer than
+its width has both cap centres on the same point of the 1 nm board grid. A round slot, whose
+length equals its width, is written as a single drill hit.
 
 Typed quantities accept and display engineering prefixes from atto (`a`) through
 exa (`E`), including femto (`f`) and peta (`P`), with exact canonical values and
@@ -100,13 +111,33 @@ with an electrical type. A placed part's **Pin functions** tab and
 the netlist's terminal metadata and the focused no-connect check use that choice;
 wire endpoints and net membership do not change.
 
-Symbol **Library → Preview pin table…** (and the Library ribbon **Pin table** action)
-and read-only `library.preview_pin_table` parse, column-map and validate CSV/TSV pin
+Symbol **Library → Pin table…** (and the Library ribbon **Pin table** action) edits
+the existing pins of every unit in one table and applies changed, added and deleted
+pins as one undo step; changed numbers go to the pin remap review. See
+[Edit pins in a table](../libraries/properties-and-library-editors.md#edit-pins-in-a-table).
+Symbol **Library → Preview pin table…** and read-only `library.preview_pin_table` parse, column-map and validate CSV/TSV pin
 tables (up to 256 KiB, 4096 rows, 1024 pins, 32 units) with per-row findings and
-grid-aligned unit body estimates. Staging keeps the validated plan in memory with the
+grid-aligned unit body estimates. In `library.preview_pin_table`, `mapping.number` accepts either
+a single zero-based column index or a list of 1 to 8 indices joined in order with optional
+`mapping.number_separator` (empty by default, up to 8 characters), validated like a single
+column. Auto-detection maps the first explicit `Unit` or `Subpart` header to `unit`, ahead of
+any ambiguous header, so its values are normalized and checked. Without one, an ambiguous
+header maps by a value heuristic: a `Bank` column maps only when its values look like unit
+names (a numeric `Bank` column never maps), and a `Part`, `Section` or `Group` column maps when
+its values look like unit names or small 1-based contiguous counts such as `1,2`, even when
+they are really I/O banks. The reply includes `guessed_columns` (each auto-detected field mapped
+to its column index and header) so clients can override guesses. Staging keeps the validated plan in memory with the
 open symbol, without creating pins, altering symbol history or writing to disk; it is
 the input for multi-unit symbol generation, which with re-import diffing remains a
 subsequent step.
+Footprint **Library → Check land pattern…** (the Library ribbon **Land pattern** action
+and the Footprint Properties **Land pattern** section) and read-only
+`library.check_land_pattern_deviation` compute IPC-7351 (February 2005) lands from
+package dimension limits and report per-land deviations in the footprint's drawn frame
+(existing minus computed centre and extents, missing/extra pads, and optional
+tolerance pass/fail). Both routes share the same validation, work without an open
+project and in read-only sessions (including live and headless MCP with
+`inspect: false`), and never alter footprint geometry or undo history.
 Symbol **Library → Remap pins…** and live `app.library_pin_remap` preview explicit
 pin renumbering with separate draft names and pinned-before-number names/nets/native
 package-pad evidence before an effective
@@ -141,12 +172,43 @@ on one placed instance. It does not check standalone circular track ends or edit
 the project. A separate [reviewed Apply command](../libraries/native-library-sources.md#apply-a-reviewed-footprint-revision)
 requires a complete pad map, pins the exact replacement and leaves copper in
 place. Undo restores the old package in one step.
+The shared read-only `library.check` command reports repeated footprint pad
+numbers and incomplete or inconsistent package maps in transported library
+documents, a footprint draft or a part draft. Each finding names its rule, exact
+subject, authored pad occurrences, measured count, limit and basis. On desktop,
+**Check library** in the Parts Library checks the selected native folder on a
+worker. Automation uses headless MCP, including read-only sessions and
+`inspect: false`; the command is not offered through live editor MCP. The check
+changes nothing and does not relax loading or publication; see
+[check library items](../libraries/native-library-sources.md#check-library-items).
 
 Parts Library Preview and `library.where_used` list actual instances of an exact
 native item revision in the open project, separating footprint assignments from
 physical placements and showing whether a newer loaded revision exists. See
 [where-used](../libraries/native-library-sources.md#find-where-a-revision-is-used) for the
 read-only result and its limits.
+
+`library.read_symbol` returns one symbol definition's pins (number, name,
+electrical type, position, orientation and length), drawings and default field
+placement in nanometres. It reads a loaded library record, or the definition
+pinned in the open project for a placed symbol, including imported symbols. It
+changes nothing and works in headless, read-only and live MCP sessions; see
+[reading a symbol definition](../libraries/native-library-sources.md#reading-a-symbol-definition).
+
+`library.prepare_model_import` reads one STEP file sent as base64 (at most
+8 MiB) with its name, license, redistribution and source, and returns a
+validated model record and the asset path and SHA-256 for a native library,
+without writing files. It runs in headless MCP. In the desktop app,
+`app.library_import_model` imports a STEP file of up to 64 MiB by path into a
+writable native library on a worker thread, and the model then appears in
+`library.search` as a `model` item; see
+[importing a 3D model](../libraries/native-library-sources.md#importing-a-3d-model).
+
+[Lifecycle assertions](../libraries/native-library-sources.md#lifecycle-assertions) are separate
+publisher records. With the publishing source loaded, projects can preview, adopt
+and undo an exact assessment through shared commands; inspecting an adopted
+assessment works offline. There is no lifecycle-specific
+editor, finding or placement gate.
 
 Generic-part authoring supports independently optional symbols and footprints in
 `pcbcraft-part/2`, or `pcbcraft-part/5` when the definition carries a

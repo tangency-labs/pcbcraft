@@ -1,22 +1,25 @@
 //! Accepted-connectivity display geometry, independent of the proposed schematic.
 //!
-//! Each net uses a lexicographically spatially sorted spanning chain. Terminals already
-//! joined by copper tracks and vias share an island, and the chain skips pairs whose islands are
-//! already joined, so a fully routed net shows no airwires. This bounded approximation is a
-//! display aid, not a minimum spanning tree, router, clearance or fabrication-readiness check.
+//! Each net's airwires form an exact Euclidean minimum spanning tree over its unjoined copper
+//! islands. Terminals already joined by copper tracks, arcs, vias, fills or internal jumper
+//! groups share an island, so a fully routed net shows no airwires. Edge weights use exact
+//! overflow-free squared Euclidean distance with deterministic canonical endpoint tie-breaking.
 
 use super::{
     Pad,
+    arc::geometry::ArcGeometry,
+    geometry::Contour as PadContour,
     update::SourceCapture,
     view::{BoardTarget, BoardView},
     work::yield_unit,
 };
 use crate::schematic::Point;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     task::{Context, Poll, Waker},
 };
+use uuid::Uuid;
 
 // Counts accepted terminals each build resolves, so a regression can show that unselected
 // nets add no display work. The count applies only to the calling test thread.
@@ -76,6 +79,41 @@ pub struct Ratsnest {
     pub terminal_count: usize,
 }
 
+/// Uncommitted copper geometry from an active route draft, used only to recompute the routed
+/// net's spanning-tree airwires live while routing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutePreview {
+    /// Preview track segments: `(layer_id, start, end, width_nm)`.
+    pub segments: Vec<(Uuid, Point, Point, i64)>,
+    /// Preview through-vias: `(position, diameter_nm)`.
+    pub vias: Vec<(Point, i64)>,
+    /// Active tip of the route (the current end of the preview path).
+    pub tip: Point,
+    /// Layer of the active tip, used when the route has no segment yet.
+    pub tip_layer: Option<Uuid>,
+}
+
+/// Exact 129-bit squared Euclidean distance `(carry, low)` for arbitrary `i64` coordinates.
+type DistSq = (u8, u128);
+
+/// Overflow-free squared Euclidean distance between two board points in nanometres squared.
+#[inline]
+fn dist_sq(a: Point, b: Point) -> DistSq {
+    let dx = a.x_nm.abs_diff(b.x_nm) as u128;
+    let dy = a.y_nm.abs_diff(b.y_nm) as u128;
+    let (lo, carry) = (dx * dx).overflowing_add(dy * dy);
+    (u8::from(carry), lo)
+}
+
+/// Canonical island-resolved net state used by full, cooperative and live preview MST builds.
+struct NetIslands {
+    endpoints: Vec<Endpoint>,
+    nodes: Vec<usize>,
+    parent: Vec<usize>,
+    rank: Vec<u8>,
+    raw_to_node: BTreeMap<usize, usize>,
+}
+
 impl BoardView<'_> {
     /// Whether this board has accepted historical inputs, independently of its net count.
     pub fn has_accepted_connectivity(self) -> bool {
@@ -85,8 +123,8 @@ impl BoardView<'_> {
     /// Resolve accepted connectivity only. Missing baselines and unsupported teardrop copper
     /// return errors instead of an apparently complete empty overlay;
     /// pending schematic edits never alter these connections before reviewed acceptance.
-    /// Every resolvable net forms a spatial chain with one display edge per copper island
-    /// beyond the first: N-1 edges with no tracks, none once copper joins every terminal.
+    /// Every resolvable net forms an exact Euclidean minimum spanning tree over its unjoined
+    /// copper islands: K-1 edges for K unjoined islands, none once copper joins every terminal.
     /// Unplaced or unmapped terminals are reported separately, without phantom endpoints.
     pub fn ratsnest(self) -> Result<Ratsnest, String> {
         self.require_no_teardrops()?;
@@ -109,6 +147,192 @@ impl BoardView<'_> {
             Poll::Ready(result) => result,
             Poll::Pending => Err("ratsnest computation unexpectedly suspended".into()),
         }
+    }
+
+    /// Recompute exact Euclidean MST airwires for one accepted net with an uncommitted active
+    /// route preview. Islands of `net` contacted by the preview's segments or vias merge live,
+    /// and the active route tip acts as a live anchor on the merged island so airwires rubber-band
+    /// and disappear before the route is committed. Other nets and authored state are untouched.
+    pub fn ratsnest_live_for_net(self, copper: &super::track::Copper, net: usize, preview: &RoutePreview) -> Result<Vec<Airwire>, String> {
+        self.require_no_teardrops()?;
+        let board = &self.project().board;
+        let baseline = board
+            .baseline
+            .as_ref()
+            .filter(|baseline| baseline.project == self.target.project && baseline.board == self.target.board)
+            .ok_or_else(|| "board has no accepted connectivity".to_owned())?;
+        let Some(state) = baseline.nets.get(net) else {
+            return Ok(Vec::new());
+        };
+        let internal_groups = super::pad_groups::accepted_jumpers(self);
+        let mut jumper_islands = BTreeMap::<usize, Vec<((u64, usize), usize)>>::new();
+        for (&footprint, sets) in &internal_groups {
+            let id = format!("footprint-{footprint}");
+            for (group, set) in sets.iter().enumerate() {
+                if set.net != net {
+                    continue;
+                }
+                for pad in &set.pads {
+                    if let Some(&island) = copper.pads.get(&(id.clone(), (*pad).to_owned())) {
+                        jumper_islands.entry(set.net).or_default().push(((footprint, group), island));
+                    }
+                }
+            }
+        }
+        let mut islands = build_net_islands_sync(self, state, net, copper, &internal_groups, jumper_islands.get(&net).map(Vec::as_slice), None);
+        if islands.endpoints.len() <= 1 {
+            return Ok(Vec::new());
+        }
+
+        // Build exact copper contact primitives for every preview segment and via.
+        let mut preview_shapes: Vec<(Option<Uuid>, PadContour)> = Vec::with_capacity(preview.segments.len() + preview.vias.len() + 1);
+        for &(layer, start, end, width_nm) in &preview.segments {
+            preview_shapes.push((Some(layer), PadContour::capsule(start, end, width_nm.max(0) as f64 / 2.0)));
+        }
+        for &(pos, diameter_nm) in &preview.vias {
+            preview_shapes.push((None, PadContour::capsule(pos, pos, diameter_nm.max(0) as f64 / 2.0)));
+        }
+        if preview_shapes.is_empty() {
+            preview_shapes.push((preview.tip_layer, PadContour::capsule(preview.tip, preview.tip, 0.0)));
+        }
+        let touches_any = |layers: &[Uuid], contour: &PadContour| -> bool {
+            preview_shapes
+                .iter()
+                .any(|(layer, shape)| layer.is_none_or(|l| layers.contains(&l)) && super::track::linear_copper_touches(shape, contour))
+        };
+        let touches_all_layers =
+            |contour: &PadContour| -> bool { preview_shapes.iter().any(|(_, shape)| super::track::linear_copper_touches(shape, contour)) };
+
+        let mut pad_nodes = BTreeMap::<(String, String), Vec<usize>>::new();
+        for (idx, endpoint) in islands.endpoints.iter().enumerate() {
+            pad_nodes.entry((endpoint.footprint.clone(), endpoint.pad.number.as_str().to_owned())).or_default().push(islands.nodes[idx]);
+        }
+
+        let mut touched_nodes = Vec::new();
+        let mut matched_pads = BTreeSet::new();
+        for land in super::track::lands(self) {
+            if let Some(node_list) = pad_nodes.get(&land.key) {
+                matched_pads.insert(land.key.clone());
+                if touches_any(&land.layers, &land.contour()) {
+                    touched_nodes.extend(node_list.iter().copied());
+                }
+            }
+        }
+        // Fallback for unconfigured pads that have no resolved copper land.
+        for (idx, endpoint) in islands.endpoints.iter().enumerate() {
+            let key = (endpoint.footprint.clone(), endpoint.pad.number.as_str().to_owned());
+            if !matched_pads.contains(&key) {
+                let point_contour = PadContour::capsule(endpoint.position, endpoint.position, 0.0);
+                if touches_all_layers(&point_contour) {
+                    touched_nodes.push(islands.nodes[idx]);
+                }
+            }
+        }
+        if !islands.raw_to_node.is_empty() {
+            for track in self.tracks() {
+                if let Some(&node) = copper.island_for(&track.id).and_then(|raw| islands.raw_to_node.get(&raw)) {
+                    let contour = PadContour::capsule(track.start, track.end, track.width_nm.max(0) as f64 / 2.0);
+                    if touches_any(&[track.layer], &contour) {
+                        touched_nodes.push(node);
+                    }
+                }
+            }
+            for via in self.vias() {
+                if let Some(&node) = copper.island_for(&via.id).and_then(|raw| islands.raw_to_node.get(&raw)) {
+                    let contour = PadContour::capsule(via.at, via.at, via.diameter_nm.max(0) as f64 / 2.0);
+                    if touches_all_layers(&contour) {
+                        touched_nodes.push(node);
+                    }
+                }
+            }
+            for arc in self.arc_tracks() {
+                if let Some(&node) = copper.island_for(&arc.id).and_then(|raw| islands.raw_to_node.get(&raw))
+                    && let Ok(geom) = ArcGeometry::from_track(arc)
+                    && touches_any(&[arc.layer], &PadContour::from_arc(geom))
+                {
+                    touched_nodes.push(node);
+                }
+            }
+        }
+
+        if let Some(&first) = touched_nodes.first() {
+            for &other in &touched_nodes[1..] {
+                join_islands(&mut islands.parent, &mut islands.rank, first, other);
+            }
+            let routed_root = find_root(&mut islands.parent, first);
+            let tip_present = islands
+                .endpoints
+                .iter()
+                .enumerate()
+                .any(|(i, ep)| find_root(&mut islands.parent, islands.nodes[i]) == routed_root && ep.position == preview.tip);
+            if !tip_present
+                && let Some(rep) = islands
+                    .endpoints
+                    .iter()
+                    .enumerate()
+                    .find(|(i, _)| find_root(&mut islands.parent, islands.nodes[*i]) == routed_root)
+                    .map(|(_, ep)| ep.clone())
+            {
+                let mut tip_endpoint = rep;
+                tip_endpoint.position = preview.tip;
+                islands.endpoints.push(tip_endpoint);
+                islands.nodes.push(routed_root);
+            }
+        }
+
+        let chosen = mst_edges_sync(&islands.endpoints, &islands.nodes, &mut islands.parent);
+        Ok(chosen.into_iter().map(|(lo, hi)| Airwire { net, from: islands.endpoints[lo].clone(), to: islands.endpoints[hi].clone() }).collect())
+    }
+
+    /// Recompute exact Euclidean MST airwires for the given accepted nets while a footprint is
+    /// previewed at a new pose, so MST topology updates live during a drag.
+    pub fn ratsnest_live_for_moved_footprint(
+        self,
+        copper: &super::track::Copper,
+        nets: &[usize],
+        footprint: &str,
+        transform: impl Fn(Point) -> Point,
+    ) -> Result<Vec<Airwire>, String> {
+        self.require_no_teardrops()?;
+        let board = &self.project().board;
+        let baseline = board
+            .baseline
+            .as_ref()
+            .filter(|baseline| baseline.project == self.target.project && baseline.board == self.target.board)
+            .ok_or_else(|| "board has no accepted connectivity".to_owned())?;
+        let internal_groups = super::pad_groups::accepted_jumpers(self);
+        let mut jumper_islands = BTreeMap::<usize, Vec<((u64, usize), usize)>>::new();
+        for (&fp, sets) in &internal_groups {
+            let id = format!("footprint-{fp}");
+            for (group, set) in sets.iter().enumerate() {
+                if !nets.contains(&set.net) {
+                    continue;
+                }
+                for pad in &set.pads {
+                    if let Some(&island) = copper.pads.get(&(id.clone(), (*pad).to_owned())) {
+                        jumper_islands.entry(set.net).or_default().push(((fp, group), island));
+                    }
+                }
+            }
+        }
+        let mut lines = Vec::new();
+        for &net in nets {
+            let Some(state) = baseline.nets.get(net) else { continue };
+            let mut islands = build_net_islands_sync(
+                self,
+                state,
+                net,
+                copper,
+                &internal_groups,
+                jumper_islands.get(&net).map(Vec::as_slice),
+                Some((footprint, &transform)),
+            );
+            let chosen = mst_edges_sync(&islands.endpoints, &islands.nodes, &mut islands.parent);
+            for (lo, hi) in chosen {
+                lines.push(Airwire { net, from: islands.endpoints[lo].clone(), to: islands.endpoints[hi].clone() });
+            }
+        }
+        Ok(lines)
     }
 
     /// Share display ordering and membership, yielding during published unroute preparation.
@@ -134,6 +358,24 @@ impl BoardView<'_> {
             net_count: baseline.nets.len(),
             terminal_count: 0,
         };
+        let internal_groups = match nets {
+            Some(nets) => super::pad_groups::accepted_jumpers_for_nets::<COOPERATIVE>(self, nets).await,
+            None => super::pad_groups::accepted_jumpers(self),
+        };
+        let mut jumper_islands = BTreeMap::<_, Vec<_>>::new();
+        for (&footprint, sets) in &internal_groups {
+            let id = format!("footprint-{footprint}");
+            for (group, set) in sets.iter().enumerate() {
+                for pad in &set.pads {
+                    if COOPERATIVE {
+                        yield_unit().await;
+                    }
+                    if let Some(&island) = copper.pads.get(&(id.clone(), (*pad).to_owned())) {
+                        jumper_islands.entry(set.net).or_default().push(((footprint, group), island));
+                    }
+                }
+            }
+        }
         let selected = nets.map_or(baseline.nets.len(), <[usize]>::len);
         for position in 0..selected {
             if COOPERATIVE {
@@ -200,6 +442,20 @@ impl BoardView<'_> {
             let mut parent = Vec::new();
             let mut rank = Vec::new();
             let mut nodes = Vec::with_capacity(endpoints.len());
+            let mut internal_nodes = BTreeMap::new();
+            for &(group, island) in jumper_islands.get(&net).into_iter().flatten() {
+                if COOPERATIVE {
+                    yield_unit().await;
+                }
+                let node = *compact.entry(island).or_insert_with(|| {
+                    let next = parent.len();
+                    parent.push(next);
+                    rank.push(0_u8);
+                    next
+                });
+                let first = *internal_nodes.entry(group).or_insert(node);
+                join_islands(&mut parent, &mut rank, first, node);
+            }
             for (index, endpoint) in endpoints.iter().enumerate() {
                 if COOPERATIVE {
                     yield_unit().await;
@@ -213,38 +469,262 @@ impl BoardView<'_> {
                     next
                 });
                 nodes.push(node);
+                if let Some(sets) = internal_groups.get(&endpoint.pad.footprint) {
+                    for (group, _) in sets.iter().enumerate().filter(|(_, set)| set.net == net && set.pads.contains(endpoint.pad.number.as_str())) {
+                        let first = *internal_nodes.entry((endpoint.pad.footprint, group)).or_insert(node);
+                        join_islands(&mut parent, &mut rank, first, node);
+                    }
+                }
             }
-            for (index, pair) in endpoints.windows(2).enumerate() {
+            let chosen = mst_edges::<COOPERATIVE>(&endpoints, &nodes, &mut parent).await;
+            for (lo, hi) in chosen {
                 if COOPERATIVE {
                     yield_unit().await;
                 }
-                let (Some(from), Some(to), Some(&left), Some(&right)) = (pair.first(), pair.get(1), nodes.get(index), nodes.get(index + 1)) else {
-                    continue;
-                };
-                let a = find_root(&mut parent, left);
-                let b = find_root(&mut parent, right);
-                if a != b {
-                    result.lines.push(Airwire { net, from: from.clone(), to: to.clone() });
-                    let (ra, rb) = (rank.get(a).copied().unwrap_or(0), rank.get(b).copied().unwrap_or(0));
-                    if ra < rb {
-                        if let Some(slot) = parent.get_mut(a) {
-                            *slot = b;
-                        }
-                    } else {
-                        if let Some(slot) = parent.get_mut(b) {
-                            *slot = a;
-                        }
-                        if ra == rb
-                            && let Some(slot) = rank.get_mut(a)
-                        {
-                            *slot = ra.saturating_add(1);
-                        }
-                    }
-                }
+                result.lines.push(Airwire { net, from: endpoints[lo].clone(), to: endpoints[hi].clone() });
             }
         }
         Ok(result)
     }
+}
+
+/// Build sorted endpoints and Union-Find islands for one accepted net synchronously, optionally
+/// transforming endpoints on one moving footprint.
+fn build_net_islands_sync(
+    view: BoardView<'_>,
+    state: &super::update::NetState,
+    net: usize,
+    copper: &super::track::Copper,
+    internal_groups: &BTreeMap<u64, Vec<super::pad_groups::JumperSet<'_>>>,
+    jumper_islands: Option<&[((u64, usize), usize)]>,
+    moved: Option<(&str, &dyn Fn(Point) -> Point)>,
+) -> NetIslands {
+    let board = &view.project().board;
+    let mut endpoints = Vec::with_capacity(state.terminals.len());
+    for key in &state.terminals {
+        let terminal = TerminalAddress { board: view.target, component: key.component, terminal: key.terminal.clone() };
+        let Some(footprint) = board.by_component.get(&key.component).and_then(|index| board.footprints.get(*index)) else {
+            continue;
+        };
+        let numbers = footprint.pads_for(&key.terminal);
+        if numbers.is_empty() {
+            continue;
+        }
+        let fp_id = format!("footprint-{}", footprint.id);
+        let mut resolved = Vec::with_capacity(numbers.len());
+        let mut complete = true;
+        for number in numbers {
+            let Some(mut position) = footprint.pad_position(number, board) else {
+                complete = false;
+                break;
+            };
+            if let Some((target_fp, transform)) = moved
+                && fp_id == target_fp
+            {
+                position = transform(position);
+            }
+            let pad = Pad { board: Some(view.target.board), footprint: footprint.id, number };
+            resolved.push(Endpoint { terminal: terminal.clone(), pad, footprint: fp_id.clone(), position });
+        }
+        if complete {
+            endpoints.extend(resolved);
+        }
+    }
+    endpoints.sort_by(|a, b| {
+        (a.position.x_nm, a.position.y_nm, a.terminal.component, &a.terminal.terminal).cmp(&(
+            b.position.x_nm,
+            b.position.y_nm,
+            b.terminal.component,
+            &b.terminal.terminal,
+        ))
+    });
+    let mut compact = BTreeMap::new();
+    let mut parent = Vec::new();
+    let mut rank = Vec::new();
+    let mut nodes = Vec::with_capacity(endpoints.len());
+    let mut internal_nodes = BTreeMap::new();
+    for &(group, island) in jumper_islands.into_iter().flatten() {
+        let node = *compact.entry(island).or_insert_with(|| {
+            let next = parent.len();
+            parent.push(next);
+            rank.push(0_u8);
+            next
+        });
+        let first = *internal_nodes.entry(group).or_insert(node);
+        join_islands(&mut parent, &mut rank, first, node);
+    }
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        let raw = copper.pads.get(&(endpoint.footprint.clone(), endpoint.pad.number.as_str().to_owned())).copied().unwrap_or(usize::MAX - index);
+        let node = *compact.entry(raw).or_insert_with(|| {
+            let next = parent.len();
+            parent.push(next);
+            rank.push(0_u8);
+            next
+        });
+        nodes.push(node);
+        if let Some(sets) = internal_groups.get(&endpoint.pad.footprint) {
+            for (group, _) in sets.iter().enumerate().filter(|(_, set)| set.net == net && set.pads.contains(endpoint.pad.number.as_str())) {
+                let first = *internal_nodes.entry((endpoint.pad.footprint, group)).or_insert(node);
+                join_islands(&mut parent, &mut rank, first, node);
+            }
+        }
+    }
+    NetIslands { endpoints, nodes, parent, rank, raw_to_node: compact }
+}
+
+/// Synchronous wrapper around [`mst_edges`] for live preview paths.
+fn mst_edges_sync(endpoints: &[Endpoint], nodes: &[usize], parent: &mut [usize]) -> Vec<(usize, usize)> {
+    let mut work = std::pin::pin!(mst_edges::<false>(endpoints, nodes, parent));
+    match work.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(edges) => edges,
+        Poll::Pending => Vec::new(),
+    }
+}
+
+/// Exact Euclidean minimum spanning tree over unjoined copper islands using Prim's algorithm.
+///
+/// Candidate edges are totally ordered by `(dist_sq(from, to), min(u, v), max(u, v))`, so the
+/// spanning tree is unique and identical between synchronous and cooperative execution. Every
+/// returned edge has `lo < hi` and the output is sorted in ascending `(lo, hi)` order.
+async fn mst_edges<const COOPERATIVE: bool>(endpoints: &[Endpoint], nodes: &[usize], parent: &mut [usize]) -> Vec<(usize, usize)> {
+    let n = endpoints.len();
+    if n <= 1 {
+        return Vec::new();
+    }
+    let mut root_to_island = BTreeMap::new();
+    let mut island_of = Vec::with_capacity(n);
+    let mut island_members: Vec<Vec<usize>> = Vec::new();
+    for (idx, &node) in nodes.iter().enumerate() {
+        if COOPERATIVE {
+            yield_unit().await;
+        }
+        let root = find_root(parent, node);
+        let island = *root_to_island.entry(root).or_insert_with(|| {
+            let id = island_members.len();
+            island_members.push(Vec::new());
+            id
+        });
+        island_of.push(island);
+        island_members[island].push(idx);
+    }
+    let k = island_members.len();
+    if k <= 1 {
+        return Vec::new();
+    }
+
+    let mut best: Vec<Option<(DistSq, usize, usize)>> = vec![None; n];
+    let mut visited_island = vec![false; k];
+    visited_island[0] = true;
+    let mut remaining = Vec::with_capacity(n);
+    for (idx, &isl) in island_of.iter().enumerate() {
+        if COOPERATIVE {
+            yield_unit().await;
+        }
+        if isl != 0 {
+            remaining.push(idx);
+        }
+    }
+    for &u in &island_members[0] {
+        let pu = endpoints[u].position;
+        for &v in &remaining {
+            if COOPERATIVE {
+                yield_unit().await;
+            }
+            let (lo, hi) = if u < v { (u, v) } else { (v, u) };
+            let cand = (dist_sq(pu, endpoints[v].position), lo, hi);
+            if best[v].is_none_or(|cur| cand < cur) {
+                best[v] = Some(cand);
+            }
+        }
+    }
+
+    let mut chosen_sync = if COOPERATIVE { Vec::new() } else { Vec::with_capacity(k - 1) };
+    let mut chosen_coop = BTreeSet::new();
+    for _ in 1..k {
+        let mut pick: Option<(DistSq, usize, usize, usize)> = None;
+        for &v in &remaining {
+            if COOPERATIVE {
+                yield_unit().await;
+            }
+            if let Some((d, lo, hi)) = best[v]
+                && pick.is_none_or(|(pd, plo, phi, _)| (d, lo, hi) < (pd, plo, phi))
+            {
+                pick = Some((d, lo, hi, v));
+            }
+        }
+        let Some((_, lo, hi, v)) = pick else { break };
+        if COOPERATIVE {
+            chosen_coop.insert((lo, hi));
+        } else {
+            chosen_sync.push((lo, hi));
+        }
+        let new_island = island_of[v];
+        visited_island[new_island] = true;
+
+        let mut write = 0;
+        for read in 0..remaining.len() {
+            if COOPERATIVE {
+                yield_unit().await;
+            }
+            let idx = remaining[read];
+            if !visited_island[island_of[idx]] {
+                remaining[write] = idx;
+                write += 1;
+            }
+        }
+        remaining.truncate(write);
+
+        for &u in &island_members[new_island] {
+            let pu = endpoints[u].position;
+            for &w in &remaining {
+                if COOPERATIVE {
+                    yield_unit().await;
+                }
+                let (elo, ehi) = if u < w { (u, w) } else { (w, u) };
+                let cand = (dist_sq(pu, endpoints[w].position), elo, ehi);
+                if best[w].is_none_or(|cur| cand < cur) {
+                    best[w] = Some(cand);
+                }
+            }
+        }
+    }
+
+    if COOPERATIVE {
+        let mut out = Vec::with_capacity(chosen_coop.len());
+        for edge in chosen_coop {
+            yield_unit().await;
+            out.push(edge);
+        }
+        out
+    } else {
+        chosen_sync.sort_unstable();
+        chosen_sync
+    }
+}
+
+/// Join may resolve either a proven internal connection or a displayed airwire.
+fn join_islands(parent: &mut [usize], rank: &mut [u8], left: usize, right: usize) -> bool {
+    let a = find_root(parent, left);
+    let b = find_root(parent, right);
+    if a == b {
+        return false;
+    }
+    let (ra, rb) = (rank.get(a).copied().unwrap_or(0), rank.get(b).copied().unwrap_or(0));
+    if ra < rb {
+        if let Some(slot) = parent.get_mut(a) {
+            *slot = b;
+        }
+    } else {
+        if let Some(slot) = parent.get_mut(b) {
+            *slot = a;
+        }
+        if ra == rb
+            && let Some(slot) = rank.get_mut(a)
+        {
+            *slot = ra.saturating_add(1);
+        }
+    }
+    true
 }
 
 /// Resolve a disjoint-set root with path halving and checked indexing.

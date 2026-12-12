@@ -184,3 +184,221 @@ fn interleaved_copper_islands_merge_transitively_in_endpoint_order() {
     assert_eq!(sync_result.lines[0].to, full.lines[0].to);
     assert_eq!(coop_result, sync_result);
 }
+
+/// Build an accepted 5-pad cross net (center at (0,0), arms 10 mm N/S/E/W on resistor pad 2)
+/// with default board setup so tracks and copper islands can be routed across it.
+fn five_pad_cross_fixture() -> (Session, uuid::Uuid) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session
+        .apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let front = session
+        .project()
+        .unwrap()
+        .board_view(session.project().unwrap().board_target().unwrap())
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == super::super::setup::LayerPurpose::Copper && layer.side == Some(super::super::setup::Side::Front))
+        .unwrap()
+        .id;
+    let offsets = [
+        (0_i64, 0_i64),           // Center
+        (0_i64, 10_000_000_i64),  // North
+        (0_i64, -10_000_000_i64), // South
+        (-10_000_000_i64, 0_i64), // West
+        (10_000_000_i64, 0_i64),  // East
+    ];
+    for index in 0..offsets.len() {
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":index as i64 * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let definition = super::super::definition::basic_components("resistor-0402").unwrap();
+    // Pad "2" on resistor-0402 sits at (+500_000 nm, 0) from footprint center; offset each
+    // footprint by (-500_000, 0) so the five pad centers form an exact 10 mm cross around (0,0).
+    let pad2_x_offset = definition.pads.iter().find(|p| p.number.as_str() == "2").unwrap().center.x_nm;
+    for (index, ((symbol, component), (x_nm, y_nm))) in symbols.iter().zip(offsets).enumerate() {
+        session
+            .apply(
+                super::super::assignment::ASSIGN_FOOTPRINT,
+                &json!({"component":format!("component-{component}"),"library":definition.library,"definition":definition.id,
+                "definition_revision":definition.revision,"mapping":{"1":"2","2":"1"},"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        session
+            .apply(
+                super::super::assignment::PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":format!("component-{component}"),"x_nm":x_nm - pad2_x_offset,"y_nm":y_nm,
+                "expected_revision":session.revision()}),
+            )
+            .unwrap();
+        if index > 0 {
+            session
+                .apply(
+                    CONNECT_PINS,
+                    &json!({"from":{"symbol":symbols[0].0,"terminal":"1"},
+                    "to":{"symbol":symbol,"terminal":"1"},"expected_revision":session.revision()}),
+                )
+                .unwrap();
+        }
+    }
+    let project = session.project().unwrap();
+    let at = project.terminal_position(project.symbols[0].terminals()[0]).unwrap();
+    session
+        .apply(crate::net_labels::ADD, &json!({"name":"CROSS","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":session.revision()}))
+        .unwrap();
+    session.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    (session, front)
+}
+
+fn total_length_nm(lines: &[Airwire]) -> f64 {
+    lines
+        .iter()
+        .map(|line| {
+            let dx = (line.to.position.x_nm - line.from.position.x_nm) as f64;
+            let dy = (line.to.position.y_nm - line.from.position.y_nm) as f64;
+            dx.hypot(dy)
+        })
+        .sum()
+}
+
+/// A 5-pad cross net produces 4 star airwires matching the exact Euclidean minimum spanning tree
+/// length (40 mm, within 1 um; not the ~48.28 mm spatial chain). Routing one link leaves 3,
+/// routing all leaves 0, and sync matches cooperative identically.
+#[test]
+fn five_pad_cross_mst_length_and_routed_island_reduction() {
+    let (mut session, front) = five_pad_cross_fixture();
+    {
+        let project = session.project().unwrap();
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let full = view.ratsnest().unwrap();
+        assert_eq!(full.lines.len(), 4);
+        let len = total_length_nm(&full.lines);
+        assert!((len - 40_000_000.0).abs() <= 1_000.0, "expected 40 mm MST within 1 um, got {len} nm: {:?}", full.lines);
+        // Sync and cooperative paths must match bit-for-bit.
+        let copper = view.copper().unwrap();
+        let mut work = std::pin::pin!(view.build_ratsnest::<true>(&copper, None));
+        let mut context = Context::from_waker(Waker::noop());
+        let coop = loop {
+            if let Poll::Ready(result) = work.as_mut().poll(&mut context) {
+                break result.unwrap();
+            }
+        };
+        assert_eq!(coop, full);
+    }
+
+    // Route one link (Center -> North): 3 airwires remain, total length 30 mm.
+    session
+        .apply(
+            super::super::track::ADD_TRACKS,
+            &json!({"layer":front,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":0,"y_nm":10_000_000}],
+            "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let after_one = ratsnest(session.project().unwrap());
+    assert_eq!(after_one.lines.len(), 3);
+    assert!((total_length_nm(&after_one.lines) - 30_000_000.0).abs() <= 1_000.0);
+
+    // Route the remaining 3 links: 0 airwires remain.
+    for target in [(0, -10_000_000), (-10_000_000, 0), (10_000_000, 0)] {
+        session
+            .apply(
+                super::super::track::ADD_TRACKS,
+                &json!({"layer":front,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":target.0,"y_nm":target.1}],
+                "expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    assert!(ratsnest(session.project().unwrap()).lines.is_empty());
+}
+
+/// Live routing preview recomputes the active net's MST as the route tip moves, merges islands
+/// once the preview reaches another pad, and re-anchors airwires when the tip moves closer to
+/// another unjoined pad.
+#[test]
+fn live_route_preview_rubber_bands_and_merges_islands() {
+    let (session, front) = five_pad_cross_fixture();
+    let project = session.project().unwrap();
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let copper = view.copper().unwrap();
+    let net = view.ratsnest().unwrap().lines[0].net;
+
+    // 1. Mid-route halfway from Center (0,0) to North (0,10mm): North airwire rubber-bands from (0,5mm).
+    let mid = view
+        .ratsnest_live_for_net(
+            &copper,
+            net,
+            &RoutePreview {
+                segments: vec![(front, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 0, y_nm: 5_000_000 }, 250_000)],
+                vias: Vec::new(),
+                tip: Point { x_nm: 0, y_nm: 5_000_000 },
+                tip_layer: Some(front),
+            },
+        )
+        .unwrap();
+    assert_eq!(mid.len(), 4);
+    assert!((total_length_nm(&mid) - 35_000_000.0).abs() <= 1_000.0, "expected 35 mm with mid-route tip: {mid:?}");
+
+    // 2. Preview reaches North (0,10mm): Center and North merge live, leaving 3 airwires (30 mm).
+    let joined = view
+        .ratsnest_live_for_net(
+            &copper,
+            net,
+            &RoutePreview {
+                segments: vec![(front, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 0, y_nm: 10_000_000 }, 250_000)],
+                vias: Vec::new(),
+                tip: Point { x_nm: 0, y_nm: 10_000_000 },
+                tip_layer: Some(front),
+            },
+        )
+        .unwrap();
+    assert_eq!(joined.len(), 3);
+    assert!((total_length_nm(&joined) - 30_000_000.0).abs() <= 1_000.0, "expected 30 mm after live join: {joined:?}");
+
+    // 3. Route starting from North (0,10mm) toward East at (5mm,5mm): East airwire jumps from
+    // Center (10 mm) to the closer route tip (7.07 mm), shrinking total MST length below 40 mm.
+    let reanchored = view
+        .ratsnest_live_for_net(
+            &copper,
+            net,
+            &RoutePreview {
+                segments: vec![(front, Point { x_nm: 0, y_nm: 10_000_000 }, Point { x_nm: 5_000_000, y_nm: 5_000_000 }, 250_000)],
+                vias: Vec::new(),
+                tip: Point { x_nm: 5_000_000, y_nm: 5_000_000 },
+                tip_layer: Some(front),
+            },
+        )
+        .unwrap();
+    assert_eq!(reanchored.len(), 4);
+    let expected = 20_000_000.0 + 2.0 * (5_000_000.0_f64).hypot(5_000_000.0);
+    assert!((total_length_nm(&reanchored) - expected).abs() <= 1_000.0, "expected {expected} nm, got {}", total_length_nm(&reanchored));
+}
+
+/// Live footprint-move preview recomputes MST topology for the moving footprint's nets.
+#[test]
+fn live_footprint_move_preview_updates_mst_topology() {
+    let (session, _) = five_pad_cross_fixture();
+    let project = session.project().unwrap();
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let copper = view.copper().unwrap();
+    let full = view.ratsnest().unwrap();
+    let net = full.lines[0].net;
+    // Find the North pad's footprint (0, 10mm) and drag it to (12mm, 0) beside East (10mm, 0).
+    let north_fp =
+        full.lines.iter().flat_map(|l| [&l.from, &l.to]).find(|ep| ep.position == Point { x_nm: 0, y_nm: 10_000_000 }).unwrap().footprint.clone();
+    let moved = view.ratsnest_live_for_moved_footprint(&copper, &[net], &north_fp, |_| Point { x_nm: 12_000_000, y_nm: 0 }).unwrap();
+    assert_eq!(moved.len(), 4);
+    // MST now connects (12mm, 0) to East (10mm, 0) (2 mm) instead of Center (12 mm): total 32 mm.
+    assert!((total_length_nm(&moved) - 32_000_000.0).abs() <= 1_000.0, "expected 32 mm, got {}", total_length_nm(&moved));
+}
+
+/// Squared Euclidean distance never overflows even at extreme i64 coordinate bounds.
+#[test]
+fn dist_sq_handles_extreme_i64_coordinates_without_overflow() {
+    let a = Point { x_nm: i64::MIN, y_nm: i64::MIN };
+    let b = Point { x_nm: i64::MAX, y_nm: i64::MAX };
+    let c = Point { x_nm: i64::MAX, y_nm: i64::MIN };
+    assert!(dist_sq(a, c) < dist_sq(a, b));
+    assert_eq!(dist_sq(a, a), (0, 0));
+}

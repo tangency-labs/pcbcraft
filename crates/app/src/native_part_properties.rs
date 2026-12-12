@@ -1,6 +1,6 @@
 //! Native part selection forms capture view authority and submit one shared engine transaction.
 use crate::{Dialog, PcbApp, ViewInput};
-use pcbcraft_chrome::{properties, shell};
+use pcbcraft_chrome::{automation, properties, shell};
 use pcbcraft_engine::library::parts::{Requirement, Value};
 use pcbcraft_engine::part_instances::{SET_PART, Selection};
 use serde_json::json;
@@ -79,6 +79,7 @@ impl PcbApp {
             .and_then(|project| project.components().find(|part| part.id() == edit.component))
             .map(|part| part.reference().to_owned())
             .unwrap_or_default();
+        let scope = format!("native_part_properties:{}:{}", edit.source.view().0, edit.component);
         let action = pcbcraft_chrome::catalog::property_form(ctx, "native_part_selection", "Part selection", 760.0, "Apply", |ui| {
             properties::identity(ui, &reference, &edit.selection.resolved.definition.name);
             properties::field(ui, "Package", |ui| {
@@ -93,14 +94,17 @@ impl PcbApp {
                     .truncate()
                     .selected_text(label)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut edit.selection.package, None, "Unassigned");
+                        let unassigned = ui.selectable_value(&mut edit.selection.package, None, "Unassigned");
+                        automation::publish(ui, &unassigned, format!("{scope}:package:unassigned"));
                         for (id, package) in &edit.selection.resolved.definition.packages {
-                            ui.selectable_value(&mut edit.selection.package, Some(id.clone()), &package.name);
+                            let response = ui.selectable_value(&mut edit.selection.package, Some(id.clone()), &package.name);
+                            automation::publish(ui, &response, format!("{scope}:package:{}", json!(id)));
                         }
                     })
                     .response;
                 shell::keep_dropdown_above(ui, &response);
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Package"));
+                automation::publish(ui, &response, format!("{scope}:package"));
             });
             properties::field(ui, "Manufacturer part", |ui| {
                 let label = edit
@@ -119,12 +123,18 @@ impl PcbApp {
                     .truncate()
                     .selected_text(label)
                     .show_ui(ui, |ui| {
-                        if ui.selectable_label(edit.selection.manufacturer.is_none(), "Generic").clicked() {
+                        let generic = ui.selectable_label(edit.selection.manufacturer.is_none(), "Generic");
+                        automation::publish(ui, &generic, format!("{scope}:manufacturer:generic"));
+                        if generic.clicked() {
                             edit.selection.manufacturer = None;
                         }
                         for record in records {
-                            let selected = edit.selection.manufacturer.as_ref().is_some_and(|current| current.reference() == record.reference());
-                            if ui.selectable_label(selected, format!("{} · {}", record.manufacturer, record.mpn)).clicked() {
+                            let address = record.reference();
+                            let selected = edit.selection.manufacturer.as_ref().is_some_and(|current| current.reference() == address);
+                            let response = ui.selectable_label(selected, format!("{} · {}", record.manufacturer, record.mpn));
+                            let key = json!([address.library, address.id, address.revision]);
+                            automation::publish(ui, &response, format!("{scope}:manufacturer:{key}"));
+                            if response.clicked() {
                                 edit.selection.package = Some(record.package.clone());
                                 edit.selection.manufacturer = Some(record);
                             }
@@ -133,6 +143,7 @@ impl PcbApp {
                     .response;
                 shell::keep_dropdown_above(ui, &response);
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Manufacturer part"));
+                automation::publish(ui, &response, format!("{scope}:manufacturer"));
             });
             if let Some(category) = &edit.selection.resolved.category {
                 properties::section(ui, "Design requirements");
@@ -140,8 +151,10 @@ impl PcbApp {
                     if let Some(draft) = edit.drafts.get_mut(id) {
                         ui.push_id(id, |ui| {
                             let fixed = edit.selection.resolved.definition.fixed_parameters.contains_key(id);
+                            let field_scope = format!("{scope}:requirement:{id}");
                             ui.add_enabled_ui(!fixed, |ui| {
-                                draft.show(ui, &if fixed { format!("{} (fixed)", field.name) } else { field.name.clone() })
+                                let label = if fixed { format!("{} (fixed)", field.name) } else { field.name.clone() };
+                                draft.show(ui, &label, &field_scope);
                             });
                         });
                     }

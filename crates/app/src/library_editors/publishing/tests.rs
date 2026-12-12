@@ -16,7 +16,9 @@ fn fixture() -> (PcbApp, tempfile::TempDir) {
         serde_json::from_slice(include_bytes!("../../../../../libraries/basic-components/footprints/header-1x02-254.json")).unwrap();
     for mut item in [symbol, Item::edit_footprint(&footprint).unwrap()] {
         item.library = "workshop".into();
-        let prepared = engine::prepare(Arc::new(item), &manifest, 0, None, false).unwrap();
+        // Keep the bundled revision as this workshop's published history (connector r4, header r3).
+        let latest = item.revision - 1;
+        let prepared = engine::prepare(Arc::new(item), &manifest, latest, None, true).unwrap();
         pcbcraft_storage::library::publishing::publish(&root, &prepared).unwrap();
     }
     let mut app = PcbApp::default();
@@ -158,6 +160,11 @@ fn publish_to_different_library_and_new_item_in_same_library_are_explicit_copies
         assert_eq!(copied.library, "team");
         assert_ne!(copied.id, item_id);
         assert!(!session.dirty());
+        // #618: the confirmation names the item, and the file is named after it, starting at r1.
+        assert_eq!(app.library_editors.notice.as_deref(), Some(format!("Saved {} to the library.", copied.name).as_str()));
+        let directory = if kind == 1 { "symbols" } else { "footprints" };
+        let file = format!("{}-r1.json", pcbcraft_engine::library::file_names::slug(&copied.name));
+        assert!(destination.join(directory).join(&file).is_file(), "{file} missing in {directory}");
         let original = app.session.libraries().source_items("workshop-source").iter().find(|item| item.key.id == item_id).unwrap();
         assert_eq!(original.inspect(), before);
         assert_eq!(original.key.revision, original_revision);
@@ -472,4 +479,770 @@ fn library_ribbon_new_item_and_publish_dialog_use_existing_workspace_host() {
         assert!(matches!(h.state().dialog, Dialog::None));
         assert!(h.state().library_editors.documents[&id].session.published().is_none());
     }
+}
+
+/// A publication that completes after a failed picker open replaces the shown open error, so
+/// the Footprint Editor shows the publication result instead of the older error (#727). Every
+/// completion except a cancellation marks its notice; a cancelled publication keeps the error.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn publication_result_replaces_a_shown_open_error_in_the_editor() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let open_error = "This is a published footprint, not an editable library item.";
+    let mut app = PcbApp::default();
+    app.library_editors.open(Item::new(Kind::Footprint).unwrap(), true).unwrap();
+    app.run_window_command(&egui::Context::default(), "app.set_workspace", &serde_json::json!({"workspace": "footprint_editor"})).unwrap();
+    let send = app.library_editors.files.stand_in();
+    app.library_editors.open_target = Some(app.views.active.id());
+    send.send(Err(open_error.into())).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    assert_eq!(h.state().message.as_deref(), Some(open_error));
+    assert!(h.query_by_label_contains("published footprint").is_some());
+
+    let publish = |h: &mut Harness<'_, PcbApp>, completion: Completion| {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        h.state_mut().library_editors.publisher.pending = Some(receive);
+        send.send(Event::Finished(Ok(completion))).unwrap();
+        h.run();
+    };
+    publish(&mut h, Completion::Cancelled(None));
+    assert_eq!(h.state().message.as_deref(), Some(open_error));
+
+    let refused = "Could not publish r2: the library folder is read-only.";
+    publish(&mut h, Completion::NotWritten(refused.into()));
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().library_editors.notice(), Some(refused));
+    assert!(h.query_by_label_contains("Could not publish r2").is_some());
+    assert!(h.query_by_label_contains("published footprint").is_none());
+}
+
+/// Build a GUI harness whose New library dialog targets an empty folder from Add library.
+#[allow(clippy::unwrap_used)]
+fn create_here_harness(folder: &std::path::Path) -> egui_kittest::Harness<'static, PcbApp> {
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &json!({})).unwrap();
+    app.dialog = Dialog::NewLibrary(NewLibrary::in_folder(folder.to_str().unwrap().to_owned()));
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1500., 900.))
+        .with_max_steps(64)
+        .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.state_mut().automation.observing = true;
+    h.run();
+    h
+}
+
+/// **Create library here** shows the chosen folder, publishes live targets for its fields and
+/// actions, writes `library.json` into that folder itself (no subfolder) and registers it (#728).
+#[test]
+fn create_library_here_writes_into_the_chosen_folder_and_registers_it() {
+    use egui_kittest::kittest::Queryable;
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("bench-parts");
+    std::fs::create_dir(&folder).unwrap();
+    let locator = folder.to_str().unwrap().to_owned();
+    let mut h = create_here_harness(&folder);
+    assert!(h.query_all_by_label("Folder").next().is_some());
+    assert!(h.query_all_by_label("Choose folder…").next().is_none());
+    let ctx = h.ctx.clone();
+    for (prefix, handles) in [("new_native_library:", &["primary", "cancel"][..]), ("new_library:", &["name", "id", "license"][..])] {
+        let targets = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":prefix})).unwrap();
+        for handle in handles {
+            let name = format!("{prefix}{handle}");
+            assert!(targets["handles"].as_array().unwrap().iter().any(|target| target["name"] == name.as_str()), "missing {name} in {targets}");
+        }
+    }
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    crate::tests::click(&mut h, "Create library here");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.state().library_editors.publisher.busy() && Instant::now() < deadline {
+        h.run();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!h.state().library_editors.publisher.busy(), "library creation did not complete");
+    h.run();
+    assert!(folder.join("library.json").is_file());
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    let app = h.state();
+    assert!(matches!(app.dialog, Dialog::None));
+    let registration = app.library_sources.registered.iter().find(|r| r.path == locator).expect("created folder was not registered");
+    let catalog = app.session.libraries().inspect();
+    assert!(catalog.as_array().unwrap().iter().any(|s| s["source"] == registration.source.as_str() && s["library"] == "bench-parts"));
+}
+
+/// Cancelling **Create library here** writes nothing and registers nothing (#728).
+#[test]
+fn cancelling_create_library_here_writes_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("bench-parts");
+    std::fs::create_dir(&folder).unwrap();
+    let locator = folder.to_str().unwrap().to_owned();
+    let mut h = create_here_harness(&folder);
+    crate::tests::click(&mut h, "Cancel");
+    h.run();
+    let app = h.state();
+    assert!(matches!(app.dialog, Dialog::None));
+    assert!(!app.library_editors.publisher.busy());
+    assert!(!app.library_sources.registered.iter().any(|r| r.path == locator));
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+}
+
+/// With the saved registration list full, **Create library here** is refused before anything is
+/// written: the chosen folder stays empty, so a retry in the same folder still works.
+#[test]
+fn create_library_with_a_full_registration_list_leaves_the_folder_empty() {
+    use crate::native_sources::Registration;
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("bench-parts");
+    std::fs::create_dir(&folder).unwrap();
+    let locator = folder.to_str().unwrap().to_owned();
+    let mut h = create_here_harness(&folder);
+    {
+        let sources = &mut h.state_mut().library_sources;
+        // Large entries first, then tiny ones, so the slack left is smaller than any real registration.
+        let big = format!("/libraries/{}", "x".repeat(240));
+        for (prefix, path) in [("filler-", big.as_str()), ("t", "")] {
+            for index in 0.. {
+                let registration = Registration { source: format!("{prefix}{index}"), path: path.into(), name: String::new(), writable: true };
+                if !sources.fits(&registration) {
+                    break;
+                }
+                sources.registered.push(registration);
+            }
+        }
+    }
+    let before = h.state().library_sources.registered.len();
+    crate::tests::click(&mut h, "Create library here");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.state().library_editors.publisher.busy() && Instant::now() < deadline {
+        h.run();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!h.state().library_editors.publisher.busy(), "library creation did not complete");
+    h.run();
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0, "the chosen folder must stay empty");
+    let app = h.state();
+    assert_eq!(app.library_editors.notice(), Some(crate::native_sources::LIST_FULL_MESSAGE));
+    assert_eq!(app.library_sources.registered.len(), before);
+    assert!(!app.library_sources.registered.iter().any(|r| r.path == locator));
+    assert!(!app.session.libraries().inspect().as_array().unwrap().iter().any(|s| s["library"] == "bench-parts"));
+}
+
+/// With the catalog's total-data budget spent, **Create library here** is refused before anything
+/// is written: the chosen folder stays empty, so the library is not created and then orphaned by
+/// the registration check.
+#[test]
+fn create_library_over_the_catalog_budget_leaves_the_folder_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("bench-parts");
+    std::fs::create_dir(&folder).unwrap();
+    let mut h = create_here_harness(&folder);
+    h.state_mut().session.set_library_budget_for_tests(0);
+    crate::tests::click(&mut h, "Create library here");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.state().library_editors.publisher.busy() && Instant::now() < deadline {
+        h.run();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!h.state().library_editors.publisher.busy(), "library creation did not complete");
+    h.run();
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0, "the chosen folder must stay empty");
+    let app = h.state();
+    assert!(!app.session.libraries().inspect().as_array().unwrap().iter().any(|s| s["library"] == "bench-parts"));
+    let Dialog::NewLibrary(draft) = &app.dialog else { panic!("the New library form stays open with the refusal") };
+    assert!(draft.error.as_deref().is_some_and(|error| error.contains("total library data")), "{:?}", draft.error);
+}
+
+/// Edit on an item that is already open shows that document: one document, the same session,
+/// unsaved edit and revision kept, a notice instead of an error. The document limit does not
+/// apply, because nothing new is opened. Driven through the live `app.library_catalog_edit`
+/// command; the Item menu's Edit row has no named handle of its own.
+#[test]
+fn catalog_edit_of_an_open_item_switches_to_it_even_at_the_document_limit() {
+    for (kind, item_id, noun) in [(1, "connector", "symbol"), (2, "header-1x02-254", "footprint")] {
+        let (mut app, _temp) = fixture();
+        let ctx = Context::default();
+        let view = app.views.active.id();
+        let browse = json!({"view":view.0,"source":"workshop-source","type":kind,"item":item_id});
+        app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+        app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+        let id = app.library_editors.active.unwrap();
+        app.library_editors.edit(id, 0, Action::Delete { objects: vec![3] }).unwrap();
+        let edited = app.library_editors.documents[&id].session.snapshot();
+        let revision = app.library_editors.documents[&id].session.revision();
+        // Another document takes the focus, then Edit is chosen again for the first item.
+        let other = app.library_editors.open(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        assert_eq!(app.library_editors.active, Some(other));
+        for _ in 0..2 {
+            app.run_window_command(&ctx, "app.set_workspace", &json!({"view":view.0,"workspace":"library"})).unwrap();
+            app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+            app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+            assert_eq!(app.library_editors.documents.len(), 2, "{noun}");
+            assert_eq!(app.library_editors.active, Some(id), "{noun}");
+            assert_eq!(app.views.active.definition, Some(id), "{noun}");
+            assert_eq!(app.library_editors.documents[&id].session.revision(), revision, "{noun}");
+            assert_eq!(app.library_editors.documents[&id].session.snapshot(), edited, "{noun}");
+            assert!(app.library_editors.documents[&id].session.dirty(), "{noun}");
+            assert_eq!(app.library_editors.notice(), Some(format!("Switched to the open {noun}; its edits were kept.").as_str()));
+            assert_eq!(app.message, None);
+            app.library_editors.focus(Some(other)).unwrap();
+        }
+        // At the four-document limit the switch still works.
+        for _ in 0..2 {
+            app.library_editors.open(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        }
+        assert_eq!(app.library_editors.documents.len(), 4);
+        app.run_window_command(&ctx, "app.set_workspace", &json!({"view":view.0,"workspace":"library"})).unwrap();
+        app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+        app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+        assert_eq!(app.library_editors.active, Some(id), "{noun}");
+        assert_eq!(app.library_editors.documents.len(), 4, "{noun}");
+    }
+}
+
+/// When the open document was opened from an older revision than the one now selected, the
+/// notice names the open revision so the person knows which one they are looking at.
+#[test]
+fn catalog_edit_of_an_open_item_names_its_open_revision_when_another_is_selected() {
+    let (mut app, _temp) = fixture();
+    let ctx = Context::default();
+    let view = app.views.active.id();
+    let browse = json!({"view":view.0,"source":"workshop-source","type":1,"item":"connector"});
+    app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+    app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+    let id = app.library_editors.active.unwrap();
+    let base = app.library_editors.documents[&id].session.published().unwrap().revision;
+    // Another revision of the same item appears in the library while the document stays open.
+    let path = app.library_sources.registered[0].path.clone();
+    let path = std::path::Path::new(&path);
+    let manifest = pcbcraft_storage::library::publishing::read_manifest(path).unwrap();
+    let prepared = engine::prepare(app.library_editors.documents[&id].session.snapshot(), &manifest, base, Some(base), false).unwrap();
+    pcbcraft_storage::library::publishing::publish(path, &prepared).unwrap();
+    app.session.install_library_source("workshop-source", Arc::new(pcbcraft_storage::library::load(path).unwrap())).unwrap();
+    app.run_window_command(&ctx, "app.set_workspace", &json!({"view":view.0,"workspace":"library"})).unwrap();
+    app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+    assert_eq!(app.views.active.library.as_ref().unwrap().selected_key().unwrap().revision, base + 1);
+    app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+    assert_eq!(app.library_editors.documents.len(), 1);
+    assert_eq!(app.library_editors.notice(), Some(format!("Switched to the open symbol, open at revision {base}; its edits were kept.").as_str()));
+}
+
+/// Switching to an already open item through the live `app.library_catalog_edit` command
+/// replaces a shown failed-open error with the switch notice instead of hiding behind it. An
+/// unrelated shell message is kept, as for save, export and publication results.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn catalog_edit_switch_replaces_a_shown_open_error() {
+    let (mut app, _temp) = fixture();
+    let ctx = Context::default();
+    let view = app.views.active.id();
+    let browse = json!({"view":view.0,"source":"workshop-source","type":1,"item":"connector"});
+    app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+    app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+    let switched = "Switched to the open symbol; its edits were kept.";
+    let switch_again = |app: &mut PcbApp| {
+        app.run_window_command(&ctx, "app.set_workspace", &json!({"view":view.0,"workspace":"library"})).unwrap();
+        app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+        app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+        app.adopt_opened_library(&ctx);
+    };
+
+    // A picker open fails, and the shell shows its error.
+    let open_error = "This is a published footprint, not an editable library item.";
+    let send = app.library_editors.files.stand_in();
+    app.library_editors.open_target = Some(view);
+    send.send(Err(open_error.into())).unwrap();
+    app.library_editors.poll();
+    app.adopt_opened_library(&ctx);
+    assert_eq!(app.message.as_deref(), Some(open_error));
+
+    switch_again(&mut app);
+    assert_eq!(app.message, None);
+    assert_eq!(app.library_editors.notice(), Some(switched));
+
+    app.message = Some("Unrelated problem".into());
+    switch_again(&mut app);
+    assert_eq!(app.message.as_deref(), Some("Unrelated problem"));
+    assert_eq!(app.library_editors.notice(), Some(switched));
+}
+
+/// A conflicting catalog revision is refused even when its identity is already open: the live
+/// `app.library_catalog_edit` command follows the disabled Edit in Parts Library and does not
+/// switch to the open document, which keeps its edits and stays in the background.
+#[test]
+fn catalog_edit_refuses_a_conflicting_selection_whose_identity_is_open() {
+    for (kind, item_id, noun) in [(1, "connector", "symbol"), (2, "header-1x02-254", "footprint")] {
+        let (mut app, temp) = fixture();
+        let ctx = Context::default();
+        let view = app.views.active.id();
+        let browse = json!({"view":view.0,"source":"workshop-source","type":kind,"item":item_id});
+        app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+        app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+        let id = app.library_editors.active.unwrap();
+        app.library_editors.edit(id, 0, Action::Delete { objects: vec![3] }).unwrap();
+        let edited = app.library_editors.documents[&id].session.snapshot();
+        let base = app.library_editors.documents[&id].session.published().unwrap().revision;
+        // A second source publishes different content under the same library, item and revision.
+        let twin = temp.path().join("twin");
+        let manifest = pcbcraft_storage::library::publishing::read_manifest(std::path::Path::new(&app.library_sources.registered[0].path)).unwrap();
+        pcbcraft_storage::library::publishing::create(&twin, &manifest).unwrap();
+        let mut item = (*edited).clone();
+        item.revision = base;
+        let prepared = engine::prepare(Arc::new(item), &manifest, base - 1, None, true).unwrap();
+        pcbcraft_storage::library::publishing::publish(&twin, &prepared).unwrap();
+        app.session.install_library_source("twin-source", Arc::new(pcbcraft_storage::library::load(&twin).unwrap())).unwrap();
+        app.library_editors.open(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        app.run_window_command(&ctx, "app.set_workspace", &json!({"view":view.0,"workspace":"library"})).unwrap();
+        app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+        let key = app.views.active.library.as_ref().unwrap().selected_key().unwrap().clone();
+        assert_eq!(key.revision, base, "{noun}");
+        assert!(app.session.libraries().conflicting(&key), "{noun}: the fixture must select a conflicting revision");
+        let (active, shown) = (app.library_editors.active, app.views.active.definition);
+
+        let refused = app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap_err();
+        assert!(refused.contains("conflicting revision"), "{noun}: {refused}");
+        assert_eq!(app.library_editors.documents.len(), 2, "{noun}");
+        assert_eq!((app.library_editors.active, app.views.active.definition), (active, shown), "{noun}: nothing is focused or shown");
+        assert_ne!(app.views.active.definition, Some(id), "{noun}: the open document must not be shown");
+        assert_eq!(app.library_editors.documents[&id].session.snapshot(), edited, "{noun}");
+        assert_eq!(app.library_editors.notice(), None, "{noun}");
+    }
+}
+
+/// A generated one-solid STEP box from the geometry crate's fixtures.
+const BOX: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/box.step");
+
+/// Import metadata for the box, as an agent passes it.
+fn box_metadata() -> Value {
+    json!({"name":"Box body","license":"CC0-1.0","redistribution":"allowed",
+        "source":{"kind":"original","reference":"pcbcraft","locator":"geometry fixtures"}})
+}
+
+/// Run one live window command through the same MCP policy an agent uses.
+fn live_command(app: &mut PcbApp, ctx: &Context, command: &str, params: Value) -> Result<Value, pcbcraft_mcp::Failure> {
+    let request = json!({"method":"engine.execute","params":{"command":command,"params":params}});
+    pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx }, &request)
+}
+
+/// A STEP file imported by path is read and checked on the publication worker, written as its
+/// asset and then its r1 record, and the refreshed catalog lists it as a `model` item.
+#[test]
+fn model_import_by_path_publishes_the_asset_and_record_and_lists_the_model() {
+    use sha2::{Digest, Sha256};
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let step = temp.path().join("box.STEP");
+    std::fs::write(&step, BOX).unwrap();
+    let params = json!({"source":"workshop-source","path":step,"metadata":box_metadata()});
+    live_command(&mut app, &ctx, "app.library_import_model", params.clone()).unwrap();
+    assert!(app.library_editors.publisher.busy());
+    finish(&mut app, &ctx);
+    let root = temp.path().join("workshop");
+    let sha = format!("{:x}", Sha256::digest(BOX));
+    assert_eq!(std::fs::read(root.join(format!("models/assets/{sha}.step"))).unwrap(), BOX);
+    let record = std::fs::read_to_string(root.join("models/box-body-r1.json")).unwrap();
+    assert!(record.contains(&sha), "{record}");
+    assert_eq!(app.library_editors.notice.as_deref(), Some("Saved Box body to the library."));
+    assert!(app.library_editors.publisher.recovery.is_none());
+    let found = live_command(&mut app, &ctx, sources::SEARCH, json!({"query":"Box","kind":"model"})).unwrap();
+    assert_eq!(found[0]["source"], "workshop-source", "{found}");
+    assert_eq!(found[0]["key"], json!({"library":"workshop","kind":"model","id":"box-body","revision":1}), "{found}");
+    // The same file and metadata again is refused by the shared engine rule and writes nothing.
+    live_command(&mut app, &ctx, "app.library_import_model", params).unwrap();
+    finish(&mut app, &ctx);
+    assert!(app.library_editors.notice.as_deref().unwrap_or_default().contains("already exists"), "{:?}", app.library_editors.notice);
+    assert_eq!(std::fs::read_dir(root.join("models")).unwrap().count(), 2);
+}
+
+/// Refusals before any worker starts: an unknown or read-only source, a relative path, and a
+/// file that is not `.step`/`.stp`. A missing file and a file over 64 MiB are refused by the
+/// worker without writing anything.
+#[test]
+fn model_import_refuses_bad_sources_paths_and_oversized_files() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    let run = |app: &mut PcbApp, source: &str, path: Value| {
+        live_command(app, &ctx, "app.library_import_model", json!({"source":source,"path":path,"metadata":box_metadata()}))
+    };
+    let error = run(&mut app, "missing", json!(step)).unwrap_err();
+    assert!(error.to_string().contains("writable"), "{error}");
+    assert!(run(&mut app, "workshop-source", json!("box.step")).is_err());
+    let text = temp.path().join("box.txt");
+    std::fs::write(&text, BOX).unwrap();
+    assert!(run(&mut app, "workshop-source", json!(text)).unwrap_err().to_string().contains(".step"));
+    assert!(!app.library_editors.publisher.busy());
+
+    run(&mut app, "workshop-source", json!(temp.path().join("absent.step"))).unwrap();
+    finish(&mut app, &ctx);
+    assert!(app.library_editors.notice.as_deref().unwrap_or_default().contains("absent.step"), "{:?}", app.library_editors.notice);
+    let large = temp.path().join("large.stp");
+    std::fs::File::create(&large).unwrap().set_len(pcbcraft_engine::library::parts::MAX_MODEL_BYTES + 1).unwrap();
+    run(&mut app, "workshop-source", json!(large)).unwrap();
+    finish(&mut app, &ctx);
+    assert!(app.library_editors.notice.as_deref().unwrap_or_default().contains("64 MiB"), "{:?}", app.library_editors.notice);
+    assert!(!temp.path().join("workshop/models").exists());
+}
+
+const CYLINDER: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/cylinder.step");
+
+/// Capture an import of `box.step` with `box_metadata()` into the workshop as if the worker
+/// stopped after the asset or record could have become visible.
+#[allow(clippy::unwrap_used)]
+fn capture_box_import(app: &mut PcbApp, temp: &tempfile::TempDir) {
+    use pcbcraft_engine::library::model_import;
+    let root = temp.path().join("workshop");
+    let manifest = pcbcraft_storage::library::publishing::read_manifest(&root).unwrap();
+    let destination = pcbcraft_storage::library::load(&root).unwrap();
+    let metadata = model_import::Metadata::parse(&box_metadata()).unwrap();
+    let prepared = model_import::prepare(BOX, &metadata, &destination, &manifest, 0, None, false).unwrap();
+    let generation = app.session.libraries().generation();
+    app.library_editors.publisher.recovery = Some(Request {
+        document: 0,
+        source: "workshop-source".into(),
+        path: root.to_str().unwrap().to_owned(),
+        generation,
+        prepared: Capture::Model(Arc::new(prepared)),
+    });
+}
+
+/// A second writable library, `bench`, registered as `bench-source`.
+#[allow(clippy::unwrap_used)]
+fn add_bench_library(app: &mut PcbApp, temp: &tempfile::TempDir) {
+    let root = temp.path().join("bench");
+    pcbcraft_storage::library::publishing::create(&root, &engine::new_library("bench", "Bench", "MIT").unwrap()).unwrap();
+    app.session.install_library_source("bench-source", Arc::new(pcbcraft_storage::library::load(&root).unwrap())).unwrap();
+    app.library_sources.registered.push(crate::native_sources::Registration {
+        source: "bench-source".into(),
+        path: root.to_str().unwrap().into(),
+        name: "Bench".into(),
+        writable: true,
+    });
+}
+
+fn cylinder_metadata() -> Value {
+    json!({"name":"Pin cylinder","license":"MIT","redistribution":"unknown",
+        "source":{"kind":"original","reference":"pcbcraft","locator":"geometry fixtures"}})
+}
+
+/// Model files written under a library's `models` folder, assets included.
+fn model_files(temp: &tempfile::TempDir, library: &str) -> usize {
+    walk(&temp.path().join(library).join("models"))
+}
+fn walk(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |entries| entries.flatten().map(|entry| if entry.path().is_dir() { walk(&entry.path()) } else { 1 }).sum())
+}
+
+/// While an uncertain model import is pending, an import of an entirely different model, the
+/// same model to another library, or the same metadata with another file is refused with the
+/// verify instruction. The captured model is not published by it and nothing is written.
+#[test]
+fn an_uncertain_model_import_refuses_a_different_import() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    add_bench_library(&mut app, &temp);
+    capture_box_import(&mut app, &temp);
+    let (boxed, cylinder) = (temp.path().join("box.step"), temp.path().join("cylinder.step"));
+    std::fs::write(&boxed, BOX).unwrap();
+    std::fs::write(&cylinder, CYLINDER).unwrap();
+    for request in [
+        json!({"source":"workshop-source","path":cylinder,"metadata":cylinder_metadata()}),
+        json!({"source":"bench-source","path":boxed,"metadata":box_metadata()}),
+    ] {
+        let error = live_command(&mut app, &ctx, "app.library_import_model", request).unwrap_err().to_string();
+        assert!(error.contains("app.library_verify_model_import") && error.contains("Box body"), "{error}");
+        assert!(!app.library_editors.publisher.busy());
+    }
+    // The same metadata and destination with another file is refused once the worker reads it.
+    live_command(&mut app, &ctx, "app.library_import_model", json!({"source":"workshop-source","path":cylinder,"metadata":box_metadata()})).unwrap();
+    finish(&mut app, &ctx);
+    let notice = app.library_editors.notice.clone().unwrap_or_default();
+    assert!(notice.contains("app.library_verify_model_import"), "{notice}");
+    assert!(app.library_editors.publisher.recovery.is_some());
+    assert_eq!((model_files(&temp, "workshop"), model_files(&temp, "bench")), (0, 0));
+}
+
+/// Importing exactly the captured request again (same destination, file and metadata) retries
+/// it: the captured r1 is verified and written once, never a second revision.
+#[test]
+fn retrying_the_captured_model_import_verifies_it() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    capture_box_import(&mut app, &temp);
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    live_command(&mut app, &ctx, "app.library_import_model", json!({"source":"workshop-source","path":step,"metadata":box_metadata()})).unwrap();
+    finish(&mut app, &ctx);
+    assert_eq!(app.library_editors.notice.as_deref(), Some("Saved Box body to the library."));
+    assert!(app.library_editors.publisher.recovery.is_none());
+    assert_eq!(model_files(&temp, "workshop"), 2);
+    assert!(std::fs::read_to_string(temp.path().join("workshop/models/box-body-r1.json")).unwrap().contains("CC0-1.0"));
+}
+
+/// `app.library_verify_model_import` verifies the captured model deliberately; the import it
+/// refused before then runs as asked. Without a model capture the command refuses.
+#[test]
+fn verifying_a_model_import_explicitly_keeps_the_new_import_available() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let error = live_command(&mut app, &ctx, "app.library_verify_model_import", json!({})).unwrap_err().to_string();
+    assert!(error.contains("No 3D model import is unconfirmed"), "{error}");
+    capture_box_import(&mut app, &temp);
+    let cylinder = temp.path().join("cylinder.step");
+    std::fs::write(&cylinder, CYLINDER).unwrap();
+    let request = json!({"source":"workshop-source","path":cylinder,"metadata":cylinder_metadata()});
+    assert!(live_command(&mut app, &ctx, "app.library_import_model", request.clone()).is_err());
+    live_command(&mut app, &ctx, "app.library_verify_model_import", json!({})).unwrap();
+    finish(&mut app, &ctx);
+    assert_eq!(app.library_editors.notice.as_deref(), Some("Saved Box body to the library."));
+    assert!(app.library_editors.publisher.recovery.is_none());
+    live_command(&mut app, &ctx, "app.library_import_model", request).unwrap();
+    finish(&mut app, &ctx);
+    assert_eq!(app.library_editors.notice.as_deref(), Some("Saved Pin cylinder to the library."));
+    assert!(std::fs::read_to_string(temp.path().join("workshop/models/pin-cylinder-r1.json")).unwrap().contains("MIT"));
+    assert_eq!(model_files(&temp, "workshop"), 4);
+}
+
+/// Another document's uncertain publication refuses both a model import and the model verify.
+#[test]
+fn an_uncertain_drawing_publication_refuses_model_import_and_verify() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let manifest = pcbcraft_storage::library::publishing::read_manifest(&temp.path().join("workshop")).unwrap();
+    let drawing = engine::prepare(Arc::new(Item::new(Kind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
+    capture_box_import(&mut app, &temp);
+    let captured = app.library_editors.publisher.recovery.take().unwrap();
+    app.library_editors.publisher.recovery = Some(Request { document: 7, prepared: Capture::Drawing(drawing), ..captured });
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    let error = live_command(&mut app, &ctx, "app.library_import_model", json!({"source":"workshop-source","path":step,"metadata":box_metadata()}));
+    assert!(error.unwrap_err().to_string().contains("Verify the previous uncertain publication"));
+    let error = live_command(&mut app, &ctx, "app.library_verify_model_import", json!({}));
+    assert!(error.unwrap_err().to_string().contains("No 3D model import is unconfirmed"));
+    assert!(!app.library_editors.publisher.busy());
+}
+
+/// "Review edits" in the close prompt verifies an uncertain 3D model import, which has no
+/// document to show, instead of closing the prompt with the recovery left unresolved.
+#[test]
+fn reviewing_edits_verifies_an_uncertain_model_import() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    capture_box_import(&mut app, &temp);
+    app.review_library_edits(&ctx, None);
+    finish(&mut app, &ctx);
+    assert_eq!(app.library_editors.notice.as_deref(), Some("Saved Box body to the library."));
+    assert!(app.library_editors.publisher.recovery.is_none());
+}
+
+/// While a model import is unconfirmed, the ribbon's 3D model tool becomes the explicit verify
+/// action instead of a file picker; once verified it imports again.
+#[test]
+fn gui_ribbon_verifies_an_unconfirmed_model_import() {
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"source":"workshop-source","type":0})).unwrap();
+    capture_box_import(&mut app, &temp);
+    let mut h = Harness::builder().with_size(egui::vec2(1500., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.get_by_label("Verify unconfirmed 3D model import").click();
+    h.run();
+    let ctx = h.ctx.clone();
+    finish(h.state_mut(), &ctx);
+    h.run();
+    assert_eq!(h.state().library_editors.notice.as_deref(), Some("Saved Box body to the library."));
+    assert!(!h.get_by_label("Import 3D model…").accesskit_node().is_disabled());
+}
+
+/// Deliver a finished publisher result as the worker would, then handle it.
+#[allow(clippy::unwrap_used)]
+fn complete_with(app: &mut PcbApp, ctx: &Context, completion: Completion) {
+    let (send, receive) = mpsc::sync_channel(1);
+    app.library_editors.publisher.pending = Some(receive);
+    send.send(Event::Finished(Ok(completion))).unwrap();
+    app.poll_library_publication(ctx);
+}
+
+/// The Parts Library ribbon offers Import 3D model… while a writable library exists. A picked
+/// STEP file opens a form that names the destination library and the record metadata; Import
+/// stays disabled until the licence and redistribution are stated, then runs the
+/// `app.library_import_model` path, and the library's item list shows the model.
+#[test]
+fn gui_import_3d_model_from_a_picked_file_lists_the_model() {
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    let (mut app, temp) = fixture();
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    let ctx = Context::default();
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"source":"workshop-source","type":0})).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1500., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    assert!(!h.get_by_label("Import 3D model…").accesskit_node().is_disabled());
+    let ctx = h.ctx.clone();
+    complete_with(h.state_mut(), &ctx, Completion::ModelPicked(step.clone()));
+    h.run();
+    h.get_by_label("Import 3D model");
+    assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Name").value().as_deref(), Some("box"));
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Import").accesskit_node().is_disabled());
+    h.get_by_role_and_label(egui::Role::TextInput, "License").click();
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "License").type_text("CC0-1.0");
+    h.run();
+    crate::tests::click(&mut h, "Redistribution");
+    crate::tests::click(&mut h, "Allowed");
+    assert!(!h.get_by_role_and_label(egui::Role::Button, "Import").accesskit_node().is_disabled());
+    crate::tests::click(&mut h, "Import");
+    finish(h.state_mut(), &ctx);
+    h.run();
+    assert_eq!(h.state().library_editors.notice.as_deref(), Some("Saved box to the library."));
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let record = std::fs::read_to_string(temp.path().join("workshop/models/box-r1.json")).unwrap();
+    assert!(record.contains("CC0-1.0") && record.contains("\"allowed\"") && record.contains("box.step"), "{record}");
+    assert!(!record.contains(temp.path().to_str().unwrap()), "the record never stores the host path: {record}");
+    h.get_by_label("3D model workshop/box r1");
+}
+
+/// A refused import keeps the form open with the reason, and Cancel closes it without writing.
+#[test]
+fn gui_import_3d_model_shows_refusals_in_the_form() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let (mut app, temp) = fixture();
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    let ctx = Context::default();
+    complete_with(&mut app, &ctx, Completion::ModelPicked(step));
+    let mut h = Harness::builder().with_size(egui::vec2(1500., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "License").click();
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "License").type_text("CC0-1.0");
+    h.run();
+    crate::tests::click(&mut h, "Redistribution");
+    crate::tests::click(&mut h, "Unknown");
+    // A second operation is running, so the shared command refuses before any worker starts.
+    let (_send, receive) = mpsc::sync_channel(1);
+    h.state_mut().library_editors.publisher.pending = Some(receive);
+    crate::tests::click(&mut h, "Import");
+    h.get_by_label("Finish the current library operation first.");
+    h.state_mut().library_editors.publisher.pending = None;
+    crate::tests::click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(!temp.path().join("workshop/models").exists());
+}
+
+/// A STEP file picked while another dialog is open waits for it to close instead of replacing it.
+#[test]
+fn a_picked_model_does_not_replace_another_dialog() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    app.dialog = Dialog::LibraryClose(None);
+    complete_with(&mut app, &ctx, Completion::ModelPicked(temp.path().join("boîtier.step")));
+    assert!(matches!(app.dialog, Dialog::LibraryClose(None)));
+    app.dialog = Dialog::None;
+    app.poll_library_publication(&ctx);
+    assert!(matches!(&app.dialog, Dialog::ModelImport(draft) if draft.name == "boîtier" && draft.origin == "boîtier.step"));
+}
+
+/// A non-UTF-8 filename is escaped before rendering and refused on Import,
+/// without depending on platform fonts to supply the replacement character.
+#[cfg(unix)]
+#[test]
+fn gui_import_3d_model_refuses_a_non_utf8_path() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    use std::os::unix::ffi::OsStrExt;
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let step = temp.path().join(std::ffi::OsStr::from_bytes(b"box\xff.step"));
+    complete_with(&mut app, &ctx, Completion::ModelPicked(step.clone()));
+    let Dialog::ModelImport(draft) = &app.dialog else { panic!("model import form missing") };
+    assert_eq!(draft.path, step);
+    assert_eq!(draft.name, r"box\xff");
+    assert_eq!(draft.origin, r"box\xff.step");
+    assert_eq!(model_path_text(draft.path.file_name()), r"box\xff.step");
+    let mut h = Harness::builder().with_size(egui::vec2(1500., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "License").click();
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "License").type_text("CC0-1.0");
+    h.run();
+    crate::tests::click(&mut h, "Redistribution");
+    crate::tests::click(&mut h, "Unknown");
+    crate::tests::click(&mut h, "Import");
+    h.get_by_label("Rename the file so its path is valid UTF-8, then pick it again.");
+    assert!(matches!(h.state().dialog, Dialog::ModelImport(_)));
+}
+
+/// Opening a FIFO named like a STEP file returns at once instead of waiting for a writer, so a
+/// picked special file cannot hold the publication worker.
+#[cfg(target_os = "linux")]
+#[test]
+fn model_import_fifo_open_returns_without_a_writer() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("model.step");
+    mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || send.send(open_model_file(&path)).unwrap());
+    let error = receive.recv_timeout(Duration::from_secs(5)).expect("opening a FIFO must not wait for a writer").unwrap_err();
+    assert!(error.contains("not a regular file"), "{error}");
+}
+
+/// With no writable library registered there is nowhere to import to, so the tool is disabled.
+#[test]
+fn import_3d_model_needs_a_writable_library() {
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    let (mut app, _temp) = fixture();
+    app.library_sources.registered.clear();
+    let mut h = Harness::builder().with_size(egui::vec2(1500., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    assert!(h.get_by_label("Import 3D model…").accesskit_node().is_disabled());
+}
+
+/// The live editor's MCP command list offers `app.library_import_model` with the shared
+/// metadata schema, and not the headless-only inline preparation.
+#[test]
+fn live_mcp_lists_the_model_import_with_its_metadata_schema() {
+    let (mut app, _temp) = fixture();
+    let ctx = Context::default();
+    let request = json!({"method":"engine.commands"});
+    let list = pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: &mut app, ctx: &ctx }, &request).unwrap();
+    let commands = list.as_array().unwrap();
+    let import = commands.iter().find(|entry| entry["id"] == "app.library_import_model").expect("listed");
+    assert_eq!(import["params"]["properties"]["metadata"]["required"], json!(["name", "license", "redistribution", "source"]), "{import}");
+    assert!(!commands.iter().any(|entry| entry["id"] == sources::PREPARE_MODEL_IMPORT));
+}
+
+/// Imported models are a browser kind of their own: the library's tree has a 3D models node
+/// that lists only models, and the Type filter offers 3D model.
+#[test]
+fn browser_lists_imported_models_under_their_own_node() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    live_command(&mut app, &ctx, "app.library_import_model", json!({"source":"workshop-source","path":step,"metadata":box_metadata()})).unwrap();
+    finish(&mut app, &ctx);
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"source":"workshop-source","type":0})).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1500., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    crate::tests::click(&mut h, "Browser tree actions");
+    crate::tests::click(&mut h, "Expand all branches");
+    crate::tests::click(&mut h, "3D models in Workshop");
+    h.get_by_label("3D model workshop/box-body r1");
+    assert!(h.query_by_label("Symbol workshop/connector r4").is_none());
 }

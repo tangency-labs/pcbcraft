@@ -34,16 +34,55 @@ fn description(property: Property) -> &'static str {
     }
 }
 
+/// Labels and boundary descriptions of the optional drill-spacing rules, by schema field name.
+pub(super) fn hole_label(field: &str) -> (&'static str, &'static str) {
+    match field {
+        "hole_to_hole_nm" => ("Hole to hole", "Space between the edges of two drilled holes, on any nets, including two vias of one net."),
+        _ => ("Hole to copper", "Space from the edge of a drilled hole to copper of another net, on every copper layer the hole passes through."),
+    }
+}
+
+/// Reserve the diagram cell and give it the same accessible caption and hover as its rule.
+/// Returns the rectangle to paint, or `None` when it is scrolled out of view.
+fn diagram_cell(ui: &mut Ui, label: &str, description: &str) -> Option<Rect> {
+    let (rect, response) = ui.allocate_exact_size(vec2(104., 48.), egui::Sense::hover());
+    let caption = format!("{label} diagram: {description}");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &caption));
+    response.on_hover_text(format!("{description} Illustrative, not to scale."));
+    ui.is_rect_visible(rect).then_some(rect)
+}
+
+/// Draw a fixed-scale example of an optional drill-spacing rule: two holes for hole to hole,
+/// or a hole beside a track for hole to copper.
+pub(super) fn show_hole(ui: &mut Ui, field: &str) {
+    let (label, description) = hole_label(field);
+    let Some(rect) = diagram_cell(ui, label, description) else { return };
+    let t = Tokens::get();
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let at = |x, y| rect.min + vec2(x, y);
+    let dimension = Stroke::new(1.5, t.accent);
+    let hole = |center| {
+        painter.circle_filled(center, 10., t.dialog_body);
+        painter.circle_stroke(center, 10., Stroke::new(1., t.text_dim));
+    };
+    if field == "hole_to_hole_nm" {
+        painter.circle_filled(at(24., 24.), 17., t.stack_copper);
+        painter.circle_filled(at(80., 24.), 17., t.stack_copper);
+        hole(at(24., 24.));
+        hole(at(80., 24.));
+        measure(&painter, at(34., 24.), at(70., 24.), dimension);
+    } else {
+        // An inner layer without a land: the rule still measures from the drill edge.
+        hole(at(24., 24.));
+        painter.rect_filled(Rect::from_min_max(at(74., 2.), at(92., 46.)), 0., t.stack_copper);
+        measure(&painter, at(34., 24.), at(74., 24.), dimension);
+    }
+}
+
 /// Draw a fixed-scale example of the named dimension beside its field. Screen readers receive
 /// the same boundary description as the hover; the drawing is not a live geometry preview.
 pub(super) fn show(ui: &mut Ui, property: Property) {
-    let (rect, response) = ui.allocate_exact_size(vec2(104., 48.), egui::Sense::hover());
-    let caption = format!("{} diagram: {}", label(property), description(property));
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &caption));
-    response.on_hover_text(format!("{} Illustrative, not to scale.", description(property)));
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
+    let Some(rect) = diagram_cell(ui, label(property), description(property)) else { return };
     let t = Tokens::get();
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let at = |x, y| rect.min + vec2(x, y);

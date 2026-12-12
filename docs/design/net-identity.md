@@ -167,13 +167,28 @@ group, require type-specific reconciliation. Unknown constraint types cannot
 be copied automatically. The implementation rule contract must specify and test inheritance
 per property; no implementation may blanket-copy every binding or discard it.
 
-A merge receives a fresh ID with lineage to its sources. Equal/shareable class
+Wholly joining one or more unnamed networks (none of which splits across multiple
+results) without authored net intent, class bindings, appearance overrides or
+external pair, ambiguity, voltage or board references into a single named net
+whose chosen continuation is the resulting network retains that named net's
+persistent ID and retires the absorbed records as merged into it. Otherwise,
+a merge receives a fresh ID with lineage to its sources. Equal/shareable class
 bindings reconcile without a user task, and unclassified connectivity does not
 by itself conflict with an existing class. Conflicting explicit classes or
 non-combinable constraints remain unresolved, with their source assignments
 retained. Many-to-many topology changes use the same anchor and property rules
 on the affected subgraph. IDs retired by an actual merge are never reassigned
 to another net.
+
+Board references follow lineage, not names. In the transaction that retires an
+identity with exactly one successor (a merge, or an explicit ambiguity resolution
+retiring a provisional branch), zones and explicit via assignments in the same
+project and scope move to that successor, or to the active end of a chain of
+single successors. Locked vias keep their saved assignment. Undo restores the previous targets with the registry. An
+ambiguous identity, a removal without successors and identities retired by an
+earlier edit keep their references; their findings name the source UUID and any
+current candidates or recorded successors. Differential pairs keep their exact
+member UUIDs, as the [registry storage contract](../formats/net-registry-storage.md#differential-pair-records) describes.
 
 ## Ownership transfer reconciliation
 

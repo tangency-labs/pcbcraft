@@ -18,8 +18,17 @@ impl Edit {
                 .budget
                 .checked_sub(self.project.wires.len())
                 .ok_or_else(|| CommandError::CapExceeded("wire healing exceeds this edit's comparison budget".into()))?;
+            // Only junction ends of touched wires can be removed; count just their degrees.
+            let ends: BTreeSet<_> = self
+                .project
+                .wires
+                .iter()
+                .filter(|wire| self.touched.contains(&wire.ordinal))
+                .flat_map(|wire| wire.endpoints)
+                .filter(|end| matches!(end, WireEndpoint::Junction(_)))
+                .collect();
             let mut degree = BTreeMap::new();
-            for end in self.project.wires.iter().flat_map(|wire| wire.endpoints) {
+            for end in self.project.wires.iter().flat_map(|wire| wire.endpoints).filter(|end| ends.contains(end)) {
                 *degree.entry(end).or_insert(0) += 1;
             }
             let mut remove = BTreeSet::new();
@@ -29,7 +38,7 @@ impl Edit {
                     && wire
                         .endpoints
                         .iter()
-                        .any(|end| matches!(end, WireEndpoint::Junction(_)) && !self.protected.contains(end) && degree.get(end) == Some(&1))
+                        .any(|end| matches!(end, WireEndpoint::Junction(_)) && degree.get(end) == Some(&1) && !self.protected.contains(end))
                 {
                     remove.insert(wire.ordinal);
                     neighbors.extend(wire.endpoints);

@@ -25,6 +25,7 @@ pub struct Report {
 /// A footprint retained after schematic deletion keeps the former instance ID and designator.
 #[derive(Debug, Serialize)]
 pub struct Instance {
+    /// Empty for a board-only placement, whose address is in `board.footprint`.
     pub part_instance: String,
     pub reference: Option<String>,
     pub part: Option<Reference>,
@@ -87,6 +88,7 @@ fn instances(project: &Project, key: &Key) -> Vec<Instance> {
     let board = project.boards().next(); // This project model registers at most one physical board.
     let assignments = project.package_assignments();
     let mut uses = BTreeMap::new();
+    let mut board_only_uses = Vec::new();
     for component in project.components() {
         let ordinal = component.ordinal;
         let assigned =
@@ -109,6 +111,8 @@ fn instances(project: &Project, key: &Key) -> Vec<Instance> {
             Kind::ManufacturerPart => {
                 selection.and_then(|part| part.manufacturer.as_ref()).is_some_and(|item| matches(&item.library, &item.id, item.revision))
             }
+            // Projects do not pin or bind model records yet.
+            Kind::Model => false,
         };
         if used {
             let mut row = instance(project, ordinal);
@@ -123,8 +127,25 @@ fn instances(project: &Project, key: &Key) -> Vec<Instance> {
     }
     if let Some(board) = board {
         for footprint in project.board.footprints() {
+            let board_use = || BoardUse {
+                id: board.target.board,
+                name: board.name().into(),
+                footprint: Some(format!("footprint-{}", footprint.id)),
+                pending_removal: footprint.pending_removal(project),
+            };
             let row = if key.kind == Kind::Footprint {
                 if !footprint.library.as_deref().is_some_and(|library| matches(library, &footprint.definition, footprint.definition_revision)) {
+                    continue;
+                }
+                if let Some(reference) = &footprint.board_reference {
+                    board_only_uses.push(Instance {
+                        part_instance: String::new(),
+                        reference: Some(reference.clone()),
+                        part: None,
+                        assigned: false,
+                        assignment_excluded: false,
+                        board: Some(board_use()),
+                    });
                     continue;
                 }
                 uses.entry(footprint.component).or_insert_with(|| instance(project, footprint.component))
@@ -133,15 +154,10 @@ fn instances(project: &Project, key: &Key) -> Vec<Instance> {
             } else {
                 continue;
             };
-            row.board = Some(BoardUse {
-                id: board.target.board,
-                name: board.name().into(),
-                footprint: Some(format!("footprint-{}", footprint.id)),
-                pending_removal: !project.component_is_board_eligible(footprint.component),
-            });
+            row.board = Some(board_use());
         }
     }
-    uses.into_values().collect()
+    uses.into_values().chain(board_only_uses).collect()
 }
 
 /// Use the schematic designator when present and the accepted board designator for a retained

@@ -15,12 +15,13 @@ pub const SET_APPEARANCE: &str = "nets.set_appearance";
 /// Inspect the effective drawing appearance of one logical net without promoting it.
 pub const INSPECT_APPEARANCE: &str = "nets.inspect_appearance";
 
-/// Smallest supported drawn stroke, in hundredths of a point (0.5 pt).
+/// Smallest nominal drawn stroke at 100% zoom, in hundredths of a point (0.5 pt).
 pub const MIN_WIDTH_CP: u16 = 50;
-/// Largest supported drawn stroke, in hundredths of a point (8 pt).
+/// Largest nominal drawn stroke at 100% zoom, in hundredths of a point (8 pt).
 pub const MAX_WIDTH_CP: u16 = 800;
-/// Default schematic wire stroke, in hundredths of a point. Matches the shared canvas token.
-pub const DEFAULT_WIDTH_CP: u16 = 160;
+/// Default wire stroke in hundredths of a point at 100% drawing zoom (0.96 pt), matching
+/// a standard 120 µm pin lead on the nominal 10.16-point / 1.27 mm schematic grid.
+pub const DEFAULT_WIDTH_CP: u16 = 96;
 
 /// A saved, sparse override. Missing fields mean "use the theme default".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,7 +30,7 @@ pub struct Appearance {
     /// Opaque RGB channels for a schematic wire, from 0 through 255.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "stored_color")]
     pub color: Option<[u8; 3]>,
-    /// Drawn stroke width in hundredths of a point, kept in whole numbers for stable saves.
+    /// Nominal stroke width at 100% zoom, in hundredths of a point, kept as an integer for stable saves.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "stored_width")]
     pub width_cp: Option<u16>,
 }
@@ -187,8 +188,7 @@ impl Session {
         }
         let (mut candidate, id) = original.with_promoted_net(&target)?;
         let mut registry = (*candidate.net_registry).clone();
-        let record = registry
-            .records
+        let record = std::sync::Arc::make_mut(&mut registry.records)
             .iter_mut()
             .find(|record| record.id == id)
             .ok_or_else(|| CommandError::InvalidParams("Missing appearance identity.".into()))?;
@@ -266,7 +266,7 @@ impl Project {
     /// projects keep the existing paint cost. A single network-index-to-appearance map replaces a
     /// per-wire registry scan, and one electrical-to-logical network lookup is reused for every
     /// fallback wire instead of rescanning the graph. Wires without a supported current identity
-    /// are omitted; selection and highlight colors still take precedence when drawing.
+    /// are omitted; selection and highlight outlines are added separately when drawing.
     pub fn wire_appearances(&self) -> Result<BTreeMap<String, Appearance>, CommandError> {
         if !self.net_registry.has_appearance() {
             return Ok(BTreeMap::new());

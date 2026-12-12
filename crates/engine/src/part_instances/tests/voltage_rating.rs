@@ -65,6 +65,7 @@ fn voltage_rating_round_trips_in_generic_and_manufacturer_parts() {
     part.packages.insert(
         "test".into(),
         Package {
+            model: None,
             name: "Synthetic test package".into(),
             footprint: Reference { library: "basic-components".into(), id: "capacitor-0603".into(), revision: 4 },
             mapping: BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),

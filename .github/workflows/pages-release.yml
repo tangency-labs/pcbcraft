@@ -1,0 +1,62 @@
+name: Publish web app
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    if: ${{ !github.event.repository.private && ((github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v'))) }}
+    uses: ./.github/workflows/web-build.yml
+    with:
+      stage-pages: true
+
+  pages-deploy:
+    needs: [web]
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+      queue: max
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Check current stable release and tagged revision
+        id: revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAGES_RELEASE_ID: ${{ github.event.release.id }}
+          PAGES_RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+        shell: bash
+        run: |
+          latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '[.id, .tag_name] | @tsv')"
+          if [[ -z "$PAGES_RELEASE_ID" ]]; then
+            PAGES_RELEASE_ID="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$PAGES_RELEASE_TAG" --jq '.id')"
+          fi
+          expected="$(printf '%s\t%s' "$PAGES_RELEASE_ID" "$PAGES_RELEASE_TAG")"
+          if [[ "$latest" != "$expected" ]]; then
+            echo "Skipping Pages deployment: this release is no longer GitHub's latest stable release."
+            exit 0
+          fi
+
+          tagged_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$PAGES_RELEASE_TAG" --jq '.sha')"
+          if [[ "$tagged_sha" != "$GITHUB_SHA" ]]; then
+            echo "The release tag no longer points to the built commit." >&2
+            exit 1
+          fi
+          echo "current=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/configure-pages@v5
+        if: steps.revision.outputs.current == 'true'
+      - id: deployment
+        if: steps.revision.outputs.current == 'true'
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="380" height="510" viewBox="246 133 760 1020"
+     role="img" aria-labelledby="title description">
+  <title id="title">PCBCraft</title>
+  <desc id="description">The three boards of the PCBCraft logo drop into place one at a time,
+    green, then gold, then green. The finished stack presses together once and settles into
+    the logo, and the PCBCraft wordmark drops in beneath it last. It holds, then fades and
+    starts again.</desc>
+  <defs>
+    <!-- The board geometry and colors are copied unchanged from pcbcraft.svg. -->
+    <linearGradient id="board-green" gradientUnits="userSpaceOnUse"
+                    x1="0" y1="0" x2="390" y2="390">
+      <stop offset="0" stop-color="#00ca7b"/>
+      <stop offset="1" stop-color="#00b96e"/>
+    </linearGradient>
+    <linearGradient id="board-gold" gradientUnits="userSpaceOnUse"
+                    x1="0" y1="0" x2="390" y2="390">
+      <stop offset="0" stop-color="#e8cc86"/>
+      <stop offset="1" stop-color="#d7b76b"/>
+    </linearGradient>
+    <rect id="board-outline" x="0" y="0" width="390" height="390" rx="36"/>
+    <g id="board-edge">
+      <rect x="306.5179436" y="501" width="638.9641128" height="28"/>
+      <g transform="translate(0 28)">
+        <use xlink:href="#board-outline"
+             transform="matrix(.866025403784 .5 -.866025403784 .5 626 306)"/>
+      </g>
+    </g>
+    <g id="board">
+      <use xlink:href="#board-edge" fill="#008f55"/>
+      <use xlink:href="#board-outline"
+           transform="matrix(.866025403784 .5 -.866025403784 .5 626 306)"
+           fill="url(#board-green)"/>
+    </g>
+    <g id="gold-board">
+      <use xlink:href="#board-edge" fill="#a58542"/>
+      <use xlink:href="#board-outline"
+           transform="matrix(.866025403784 .5 -.866025403784 .5 626 306)"
+           fill="url(#board-gold)"/>
+    </g>
+  </defs>
+  <style>
+    /* Without animation (reduced motion, or a renderer without CSS) every board sits where
+       pcbcraft.svg draws it, so the still frame is the finished lockup. The timing matches
+       crates/chrome/src/loading_mark.rs: the stack is complete at 46% of the 4 s cycle and
+       the wordmark has landed at 50%. The wordmark is IBM Plex Sans SemiBold outlined, the
+       app bar's face, and takes the page's text colour. */
+    .drop { animation: 4s linear infinite both; }
+    .bottom { animation-name: bottom; }
+    .middle { animation-name: middle; }
+    .top { animation-name: top; }
+    .word { animation-name: word; }
+    .cycle { animation: cycle 4s linear infinite both; }
+    @keyframes bottom {
+      0%, 4% { transform: translateY(-130px); opacity: 0; animation-timing-function: cubic-bezier(.55, 0, .9, .45); }
+      8% { opacity: 1; }
+      17% { transform: translateY(0); animation-timing-function: ease-out; }
+      19.5% { transform: translateY(-9px); animation-timing-function: ease-in; }
+      22%, 100% { transform: translateY(0); opacity: 1; }
+    }
+    @keyframes middle {
+      0%, 14% { transform: translateY(-130px); opacity: 0; animation-timing-function: cubic-bezier(.55, 0, .9, .45); }
+      18% { opacity: 1; }
+      27% { transform: translateY(0); animation-timing-function: ease-out; }
+      29.5% { transform: translateY(-9px); animation-timing-function: ease-in; }
+      32%, 37% { transform: translateY(0); animation-timing-function: ease-in-out; }
+      40% { transform: translateY(10px); animation-timing-function: ease-in-out; }
+      46%, 100% { transform: translateY(0); opacity: 1; }
+    }
+    @keyframes top {
+      0%, 24% { transform: translateY(-130px); opacity: 0; animation-timing-function: cubic-bezier(.55, 0, .9, .45); }
+      28% { opacity: 1; }
+      37% { transform: translateY(0); animation-timing-function: ease-in-out; }
+      40% { transform: translateY(22px); animation-timing-function: ease-in-out; }
+      46%, 100% { transform: translateY(0); opacity: 1; }
+    }
+    @keyframes word {
+      0%, 40% { transform: translateY(-30px); opacity: 0; animation-timing-function: ease-out; }
+      50%, 100% { transform: translateY(0); opacity: 1; }
+    }
+    @keyframes cycle {
+      0%, 90% { opacity: 1; }
+      98%, 100% { opacity: 0; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .drop, .cycle { animation: none; }
+    }
+  </style>
+
+  <g class="cycle">
+    <g class="drop bottom"><use xlink:href="#board" transform="translate(0 256)"/></g>
+    <g class="drop middle"><use xlink:href="#gold-board" transform="translate(0 128)"/></g>
+    <g class="drop top"><use xlink:href="#board"/></g>
+    <g class="drop word">
+      <path transform="translate(365.9 1125) scale(.122)" fill="currentColor"
+            d="M213.7 -0.0L81.7 -0.0L81.7 -698.0L396.4 -698.0Q460.8 -698.0 507.1 -671.0Q553.4 -644.1 578.4 -595.3Q603.4 -546.6 603.4 -481.8Q603.4 -417.3 578.4 -368.7Q553.4 -320.2 507.1 -292.9Q460.8 -265.6 396.4 -265.6L213.7 -265.6L213.7 -0.0ZM213.7 -583.1L213.7 -380.5L383.7 -380.5Q409.6 -380.5 427.9 -389.5Q446.1 -398.5 456.1 -416.1Q466.1 -433.7 466.1 -458.6L466.1 -505.0Q466.1 -530.6 456.1 -547.8Q446.1 -565.0 427.9 -574.1Q409.6 -583.1 383.7 -583.1L213.7 -583.1ZM994.1 12.0Q901.9 12.0 834.3 -28.1Q766.7 -68.3 730.0 -147.4Q693.4 -226.6 693.4 -344.3Q693.4 -462.0 730.0 -543.5Q766.7 -625.0 834.3 -667.5Q901.9 -710.0 994.1 -710.0Q1087.4 -710.0 1149.9 -670.0Q1212.4 -630.0 1248.9 -549.2L1136.5 -489.2Q1121.1 -536.2 1086.9 -564.4Q1052.8 -592.7 994.1 -592.7Q920.3 -592.7 876.9 -542.7Q833.4 -492.7 833.4 -402.6L833.4 -293.0Q833.4 -203.6 876.9 -154.5Q920.3 -105.3 994.1 -105.3Q1053.3 -105.3 1090.2 -137.0Q1127.1 -168.7 1144.6 -215.8L1251.8 -152.6Q1214.6 -75.4 1151.0 -31.7Q1087.4 12.0 994.1 12.0ZM1364.7 -0.0L1364.7 -698.0L1688.4 -698.0Q1774.4 -698.0 1823.7 -649.0Q1873.0 -600.0 1873.0 -518.7Q1873.0 -466.0 1855.2 -433.9Q1837.4 -401.9 1808.8 -386.9Q1780.1 -371.9 1748.0 -369.3L1748.0 -363.3Q1771.2 -363.0 1797.2 -353.9Q1823.1 -344.7 1846.4 -325.7Q1869.7 -306.7 1884.4 -275.6Q1899.1 -244.6 1899.1 -199.9Q1899.1 -144.3 1875.6 -99.0Q1852.1 -53.7 1811.6 -26.9Q1771.1 -0.0 1719.1 -0.0L1364.7 -0.0ZM1496.7 -298.6L1496.7 -112.1L1681.1 -112.1Q1705.8 -112.1 1723.7 -121.0Q1741.6 -130.0 1751.4 -147.0Q1761.1 -163.9 1761.1 -188.3L1761.1 -222.3Q1761.1 -246.8 1751.4 -263.7Q1741.6 -280.7 1723.7 -289.6Q1705.8 -298.6 1681.1 -298.6L1496.7 -298.6ZM1496.7 -585.9L1496.7 -407.3L1660.0 -407.3Q1683.9 -407.3 1701.0 -416.0Q1718.2 -424.6 1727.3 -441.2Q1736.4 -457.8 1736.4 -481.0L1736.4 -512.2Q1736.4 -535.4 1727.3 -552.0Q1718.2 -568.6 1701.0 -577.3Q1683.9 -585.9 1660.0 -585.9L1496.7 -585.9ZM2299.1 12.0Q2206.9 12.0 2139.3 -28.1Q2071.7 -68.3 2035.0 -147.4Q1998.4 -226.6 1998.4 -344.3Q1998.4 -462.0 2035.0 -543.5Q2071.7 -625.0 2139.3 -667.5Q2206.9 -710.0 2299.1 -710.0Q2392.4 -710.0 2454.9 -670.0Q2517.4 -630.0 2553.9 -549.2L2441.5 -489.2Q2426.1 -536.2 2391.9 -564.4Q2357.8 -592.7 2299.1 -592.7Q2225.3 -592.7 2181.9 -542.7Q2138.4 -492.7 2138.4 -402.6L2138.4 -293.0Q2138.4 -203.6 2181.9 -154.5Q2225.3 -105.3 2299.1 -105.3Q2358.3 -105.3 2395.2 -137.0Q2432.1 -168.7 2449.6 -215.8L2556.8 -152.6Q2519.6 -75.4 2456.0 -31.7Q2392.4 12.0 2299.1 12.0ZM2789.7 -0.0L2661.7 -0.0L2661.7 -522.3L2789.7 -522.3L2789.7 -414.0L2794.7 -414.0Q2801.5 -441.8 2818.4 -466.4Q2835.3 -491.1 2863.6 -506.7Q2891.8 -522.3 2933.1 -522.3L2960.6 -522.3L2960.6 -401.5L2920.6 -401.5Q2877.6 -401.5 2848.4 -392.8Q2819.1 -384.1 2804.4 -366.5Q2789.7 -348.9 2789.7 -319.7L2789.7 -0.0ZM3510.0 -0.0L3438.9 -0.0Q3410.4 -0.0 3387.9 -13.5Q3365.5 -27.0 3353.0 -52.8Q3340.4 -78.5 3340.4 -113.8L3340.4 -125.0L3372.1 -89.6L3336.4 -89.6Q3323.2 -39.8 3282.7 -13.9Q3242.1 12.0 3183.9 12.0Q3104.0 12.0 3061.0 -30.4Q3018.0 -72.7 3018.0 -141.9Q3018.0 -195.8 3044.4 -231.1Q3070.9 -266.3 3120.8 -284.2Q3170.7 -302.0 3241.5 -302.0L3330.1 -302.0L3330.1 -340.4Q3330.1 -383.4 3307.1 -407.8Q3284.2 -432.2 3232.8 -432.2Q3188.2 -432.2 3160.4 -412.6Q3132.6 -393.0 3114.4 -365.8L3038.2 -434.0Q3067.0 -479.3 3115.1 -506.8Q3163.2 -534.3 3241.7 -534.3Q3347.4 -534.3 3402.7 -485.9Q3458.0 -437.4 3458.0 -347.7L3458.0 -101.7L3510.0 -101.7L3510.0 -0.0ZM3330.1 -225.1L3248.0 -225.1Q3197.7 -225.1 3172.7 -208.7Q3147.8 -192.2 3147.8 -160.5L3147.8 -143.8Q3147.8 -112.8 3168.7 -96.7Q3189.7 -80.7 3226.5 -80.7Q3255.9 -80.7 3279.0 -89.3Q3302.1 -97.9 3316.1 -114.8Q3330.1 -131.8 3330.1 -156.3L3330.1 -225.1ZM3640.3 -0.0L3640.3 -420.6L3563.4 -420.6L3563.4 -522.3L3640.3 -522.3L3640.3 -596.7Q3640.3 -666.0 3677.1 -703.0Q3713.9 -740.0 3784.3 -740.0L3875.0 -740.0L3875.0 -638.3L3768.2 -638.3L3768.2 -522.3L3875.0 -522.3L3875.0 -420.6L3768.2 -420.6L3768.2 -0.0L3640.3 -0.0ZM4218.6 -0.0L4127.1 -0.0Q4061.4 -0.0 4026.7 -34.6Q3992.0 -69.1 3992.0 -132.9L3992.0 -420.6L3914.8 -420.6L3914.8 -522.3L3955.0 -522.3Q3983.9 -522.3 3994.4 -535.7Q4005.0 -549.0 4005.0 -575.7L4005.0 -664.6L4120.0 -664.6L4120.0 -522.3L4226.6 -522.3L4226.6 -420.6L4120.0 -420.6L4120.0 -101.7L4218.6 -101.7L4218.6 -0.0Z"/>
+    </g>
+  </g>
+</svg>

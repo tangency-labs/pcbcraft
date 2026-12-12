@@ -10,7 +10,7 @@ use super::PdfError;
 const CODES: usize = 255;
 const GLYPH_STROKE: f64 = 70.;
 
-pub(super) struct Page {
+pub(crate) struct Page {
     size: [f64; 2],
     ink: String,
     codes: BTreeMap<char, usize>,
@@ -32,7 +32,7 @@ struct Glyph {
 
 impl Page {
     /// Start in PDF points with a paper-sized clip, black ink and round line ends and joins.
-    pub(super) fn new([width, height]: [f64; 2]) -> Self {
+    pub(crate) fn new([width, height]: [f64; 2]) -> Self {
         Self {
             size: [width, height],
             ink: format!("q\n0 0 {width:.5} {height:.5} re W n\n1 J 1 j\n"),
@@ -52,24 +52,62 @@ impl Page {
         }
     }
 
-    /// Paint a nonempty polyline with optional closure and a solid ink or paper fill.
-    pub(super) fn path(&mut self, points: impl IntoIterator<Item = [f64; 2]>, width: f64, closed: bool, fill: Fill) {
-        let _ = writeln!(self.ink, "{width:.5} w");
-        if !path(&mut self.ink, points) {
+    /// Set both stroking and nonstroking ink so strokes, fills and text share the print colour.
+    pub(super) fn set_ink(&mut self, rgb: [u8; 3]) {
+        let [r, g, b] = rgb.map(|channel| f64::from(channel) / 255.);
+        let _ = writeln!(self.ink, "{r:.5} {g:.5} {b:.5} RG\n{r:.5} {g:.5} {b:.5} rg");
+    }
+
+    /// Paint a nonempty polyline. A paper fill changes only nonstroking ink, and only for
+    /// this path; it must not change the outline or the colour of subsequent text.
+    pub(crate) fn path(&mut self, points: impl IntoIterator<Item = [f64; 2]>, width: f64, closed: bool, fill: Fill) {
+        let mut points = points.into_iter().peekable();
+        if points.peek().is_none() {
             return;
         }
+        if fill == Fill::Background {
+            self.ink.push_str("q\n1 g\n");
+        }
+        let _ = writeln!(self.ink, "{width:.5} w");
+        path(&mut self.ink, points);
         if closed {
             self.ink.push_str("h\n");
         }
         self.ink.push_str(match fill {
             Fill::None => "S\n",
             Fill::Solid => "B\n",
-            Fill::Background => "1 g B 0 g\n",
+            Fill::Background => "B\nQ\n",
         });
     }
 
+    /// Scope paper-white ink around lettering glyphs on a Solid fill, restoring the prior
+    /// stroking and nonstroking ink afterwards. Viewers paint uncoloured Type 3 glyphs with
+    /// either the fill or the stroke colour, so both are set inside the saved state.
+    pub(super) fn lettering_white(&mut self, white: bool) {
+        self.ink.push_str(if white { "q\n1 g 1 G\n" } else { "Q\n" });
+    }
+
+    /// Save the graphics state and clip later output to the rectangle between two corners, in
+    /// PDF points. [`Self::restore`] ends the clip and restores colours set meanwhile.
+    pub(super) fn clip_rect(&mut self, a: [f64; 2], b: [f64; 2]) {
+        let [left, bottom] = [a[0].min(b[0]), a[1].min(b[1])];
+        let [width, height] = [(a[0] - b[0]).abs(), (a[1] - b[1]).abs()];
+        let _ = writeln!(self.ink, "q\n{left:.5} {bottom:.5} {width:.5} {height:.5} re W n");
+    }
+
+    /// Restore the graphics state saved by [`Self::clip_rect`].
+    pub(super) fn restore(&mut self) {
+        self.ink.push_str("Q\n");
+    }
+
+    /// The page's content stream so far, for tests that check emitted operators.
+    #[cfg(test)]
+    pub(super) fn ink(&self) -> &str {
+        &self.ink
+    }
+
     /// Measure a single line with the same advances used in the emitted font.
-    pub(super) fn text_width(&mut self, height: f64, text: &str) -> Result<f64, PdfError> {
+    pub(crate) fn text_width(&mut self, height: f64, text: &str) -> Result<f64, PdfError> {
         let mut width = 0.;
         for c in text.chars() {
             let i = self.code(c)?;
@@ -80,7 +118,7 @@ impl Page {
 
     /// Emit real text. The glyph codes only address the drawn face; a ToUnicode map independently
     /// preserves the original scalars for selection and search, including missing-glyph fallbacks.
-    pub(super) fn text(&mut self, at: [f64; 2], height: f64, angle: f64, align: TextAlign, text: &str) -> Result<(), PdfError> {
+    pub(crate) fn text(&mut self, at: [f64; 2], height: f64, angle: f64, align: TextAlign, text: &str) -> Result<(), PdfError> {
         let (sin, cos) = angle.sin_cos();
         for (row, line) in text.lines().enumerate() {
             if line.is_empty() {
@@ -147,31 +185,32 @@ impl Page {
 }
 
 /// An outline entry in page order. A child refers to an earlier parent page index.
-pub(super) struct Bookmark<'a> {
-    pub(super) title: &'a str,
-    pub(super) parent: Option<usize>,
+pub(crate) struct Bookmark<'a> {
+    pub(crate) title: &'a str,
+    pub(crate) parent: Option<usize>,
 }
 
-pub(super) struct Document {
+pub(crate) struct Document {
     objects: Objects,
     pages: Vec<usize>,
     links: Vec<(usize, Vec<Link>)>,
+    regular_fonts: BTreeMap<Vec<char>, usize>,
 }
 
 impl Document {
     /// Reserve the catalog and page tree before assigning page and resource references.
-    pub(super) fn new() -> Self {
-        Self { objects: Objects(vec![String::new(); 2]), pages: Vec::new(), links: Vec::new() }
+    pub(crate) fn new() -> Self {
+        Self { objects: Objects(vec![String::new(); 2]), pages: Vec::new(), links: Vec::new(), regular_fonts: BTreeMap::new() }
     }
 
-    /// Append a page and its local resources; each page gets a distinct indirect reference.
-    pub(super) fn add_page(&mut self, mut page: Page) {
+    /// Append a distinct page, reusing embedded regular subsets whose PDF codes agree.
+    pub(crate) fn add_page(&mut self, mut page: Page) {
         page.ink.push_str("Q\n");
         let id = self.objects.push(String::new());
         let contents = self.objects.push(stream(&page.ink));
         let mut fonts = String::new();
         for (i, glyphs) in page.glyphs.chunks(CODES).enumerate() {
-            let font = self.objects.font(glyphs);
+            let font = self.regular_font(glyphs);
             let _ = write!(fonts, "/F{i} {font} 0 R ");
         }
         let [width, height] = page.size;
@@ -188,8 +227,20 @@ impl Document {
         }
     }
 
+    /// The regular bundled face is fixed. Sharing requires identical scalar order so both
+    /// the drawing program and the ToUnicode map agree with every page's one-byte codes.
+    fn regular_font(&mut self, glyphs: &[Glyph]) -> usize {
+        let codes: Vec<_> = glyphs.iter().map(|glyph| glyph.unicode).collect();
+        if let Some(&font) = self.regular_fonts.get(&codes) {
+            return font;
+        }
+        let font = self.objects.font(glyphs);
+        self.regular_fonts.insert(codes, font);
+        font
+    }
+
     /// Close the page dictionaries, tree and optional outline, then write the xref table.
-    pub(super) fn finish(mut self, bookmarks: &[Bookmark<'_>]) -> Result<Vec<u8>, PdfError> {
+    pub(crate) fn finish(mut self, bookmarks: &[Bookmark<'_>]) -> Result<Vec<u8>, PdfError> {
         self.add_annotations();
         let mut kids = String::new();
         for (i, page) in self.pages.iter().enumerate() {

@@ -1,0 +1,168 @@
+{
+  "format": "pcbcraft-symbol/11",
+  "id": "npn",
+  "revision": 1,
+  "name": "Simulation NPN",
+  "reference_prefix": "Q",
+  "default_value": "Simulation NPN",
+  "defaults": {
+    "metadata": {
+      "fields": {},
+      "attributes": {
+        "do_not_populate": false,
+        "exclude_from_bom": true,
+        "exclude_from_board": true,
+        "exclude_from_simulation": false,
+        "exclude_from_position_files": true
+      }
+    },
+    "field_layout": {}
+  },
+  "terminals": [
+    {
+      "id": "C",
+      "name": "Collector",
+      "electrical_type": "passive"
+    },
+    {
+      "id": "B",
+      "name": "Base",
+      "electrical_type": "passive"
+    },
+    {
+      "id": "E",
+      "name": "Emitter",
+      "electrical_type": "passive"
+    }
+  ],
+  "units": [
+    {
+      "id": "main",
+      "drawing": [
+        {
+          "type": "line",
+          "from_nm": [
+            -5080000,
+            0
+          ],
+          "to_nm": [
+            -1270000,
+            0
+          ]
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            -1270000,
+            -2540000
+          ],
+          "to_nm": [
+            -1270000,
+            2540000
+          ]
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            -1270000,
+            -1270000
+          ],
+          "to_nm": [
+            2540000,
+            -3810000
+          ]
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            2540000,
+            -3810000
+          ],
+          "to_nm": [
+            2540000,
+            -5080000
+          ]
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            -1270000,
+            1270000
+          ],
+          "to_nm": [
+            2540000,
+            3810000
+          ]
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            2540000,
+            3810000
+          ],
+          "to_nm": [
+            2540000,
+            5080000
+          ]
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            1030000,
+            3370000
+          ],
+          "to_nm": [
+            2540000,
+            3810000
+          ]
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            2540000,
+            3810000
+          ],
+          "to_nm": [
+            1650000,
+            2520000
+          ]
+        }
+      ],
+      "pins": [
+        {
+          "terminal": "C",
+          "at_nm": [
+            2540000,
+            -5080000
+          ]
+        },
+        {
+          "terminal": "B",
+          "at_nm": [
+            -5080000,
+            0
+          ]
+        },
+        {
+          "terminal": "E",
+          "at_nm": [
+            2540000,
+            5080000
+          ]
+        }
+      ]
+    }
+  ],
+  "simulation": {
+    "model": "npn",
+    "terminals": [
+      "C",
+      "B",
+      "E"
+    ],
+    "parameters": {
+      "IS": "10f",
+      "BF": "100"
+    }
+  }
+}
