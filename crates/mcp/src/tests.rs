@@ -473,6 +473,50 @@ fn sheet_text_commands_are_shared_with_mcp() {
     assert_eq!(session.project().unwrap().texts()[0].text, "TP1");
 }
 
+/// The merge preview survives suppressed inspection through MCP without mutating, and
+/// `schematic.merge_sheet` folds the child sheet back into its parent as one undo step.
+#[test]
+fn merge_preview_and_apply_through_mcp_as_one_undo_step() {
+    use pcbcraft_engine::sheet_split::{MERGE, PREVIEW_MERGE, SPLIT};
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    for x in [0, 50_800_000] {
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    let (from, to) = (json!({"symbol":symbols[0],"terminal":"2"}), json!({"symbol":symbols[1],"terminal":"1"}));
+    session.apply(CONNECT_PINS, &json!({"from":from,"to":to,"expected_revision":session.revision()})).unwrap();
+    let main = session.project().unwrap().sheet_target();
+    let items = json!({"symbols":[symbols[0]],"wires":[]});
+    let split = json!({"command":SPLIT,"params":{"items":items,"name":"Split","expected_revision":session.revision()},"inspect":false});
+    crate::backend::call_session(&mut session, "engine.execute", &split).unwrap();
+    let child = session.project().unwrap().sheets().find(|sheet| sheet.name == "Split").unwrap().target;
+
+    let before_merge = session.snapshot().unwrap();
+    let revision = session.revision();
+    let preview = json!({"command":PREVIEW_MERGE,"params":{"sheet":child.id(),"expected_revision":revision},"inspect":false});
+    let report = crate::backend::call_session(&mut session, "engine.execute", &preview).unwrap();
+    assert_eq!(report["revision"], json!(revision));
+    assert!(report.get("project").is_none());
+    assert_eq!(report["merge_preview"]["can_merge"], json!(true));
+    assert_eq!(report["merge_preview"]["parent_sheet"], json!(main.id()));
+    assert_eq!(report["merge_preview"]["removed_ports"].as_array().map(Vec::len), Some(1));
+    assert!(std::sync::Arc::ptr_eq(&before_merge, &session.snapshot().unwrap()));
+
+    let merge = json!({"command":MERGE,"params":{"sheet":child.id(),"expected_revision":revision},"inspect":false});
+    let done = crate::backend::call_session(&mut session, "engine.execute", &merge).unwrap();
+    assert_eq!(done["revision"], json!(session.revision()));
+    assert_eq!(session.project().unwrap().sheets().len(), 1);
+    assert_eq!(session.project().unwrap().symbols().len(), 2);
+
+    let root_refused = json!({"command":PREVIEW_MERGE,"params":{"sheet":main.id()},"inspect":false});
+    let refused = crate::backend::call_session(&mut session, "engine.execute", &root_refused).unwrap_err();
+    assert_eq!(refused.code(), "invalid_params");
+
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(session.project().unwrap().sheets().len(), 2);
+}
 /// Shared MCP dispatch preserves focused query data with inspect:false and uses the same edit.
 #[test]
 fn no_connect_commands_and_focused_check_are_shared_with_mcp() {
@@ -523,8 +567,49 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert!(std::sync::Arc::ptr_eq(&report, &s.erc_report().unwrap().0));
     assert_eq!(ran["erc_report"]["rules"][0]["rule"], "no_connect");
     assert_eq!(ran["erc_report"]["rules"][0]["result"]["no_connect_check"], call(&mut s, no_connect::CHECK)["no_connect_check"]);
+    assert_eq!(ran["erc_report"]["rules"][1]["rule"], "bus");
+    assert_eq!(ran["erc_report"]["rules"][2]["rule"], "hierarchy_pairing");
+    assert_eq!(ran["erc_report"]["rules"][2]["total_findings"], 0);
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":"project.rename","params":{"name":"Changed"},"inspect":false})).unwrap();
     assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
+}
+
+/// Hierarchy pairing findings are returned through the shared `schematic.run_erc` and
+/// `schematic.erc_report` MCP commands without editing the project.
+#[test]
+fn erc_commands_report_hierarchy_pairing_findings_through_mcp() {
+    use pcbcraft_engine::{
+        erc,
+        hierarchy::{ADD_LABEL, CREATE_CHILD, REMOVE_SHEET},
+    };
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    s.apply(CREATE_CHILD, &json!({"sheet": main.id(), "name": "Power", "x_nm": 10_160_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Power").unwrap().target;
+    s.apply(ADD_LABEL, &json!({"sheet": child.id(), "name": "EN", "direction": "input", "x_nm": 0, "y_nm": 0, "expected_revision": s.revision()}))
+        .unwrap();
+    let block = s.project().unwrap().sheet_symbols()[0].id;
+    s.apply(REMOVE_SHEET, &json!({"sheet": main.id(), "id": format!("sheet-symbol-{block}"), "expected_revision": s.revision()})).unwrap();
+
+    let call = |s: &mut Session, command: &str| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command": command, "params": {}, "inspect": false})).unwrap()
+    };
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let ran = call(&mut s, erc::RUN);
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(call(&mut s, erc::REPORT), ran);
+    assert_eq!(ran["erc_report"]["rules"][2]["rule"], "hierarchy_pairing");
+    assert_eq!(ran["erc_report"]["rules"][2]["title"], "Unmatched hierarchical labels");
+    assert_eq!(ran["erc_report"]["rules"][2]["total_findings"], 1);
+    let finding = &ran["erc_report"]["rules"][2]["result"]["hierarchy_pairing"]["findings"][0];
+    assert_eq!(finding["rule"], erc::hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL);
+    assert_eq!(finding["severity"], "error");
+    assert_eq!(finding["name"], "EN");
+    assert_eq!(finding["child"]["sheet"]["path"], "Power");
+    assert!(finding.get("parent").is_none());
 }
 
 /// Replacing the open project over MCP via `project.new` or `project.import_kicad_schematic`
@@ -760,6 +845,39 @@ fn native_part_resolution_and_units_are_available_through_mcp() {
     assert_eq!(normalized, json!({"type":"quantity","value":"0.1","unit":"Ohm"}));
 }
 
+/// MCP compares two loaded candidates through the engine read command, keeping its reply with
+/// `inspect:false`; the generic part's missing resistance stays unknown.
+#[test]
+fn native_candidate_comparison_is_available_through_mcp() {
+    let mut server = server();
+    let documents = json!({
+        "library.json":include_str!("../../../examples/native-parts/library.json"),
+        "symbols/resistor.json":include_str!("../../../examples/native-parts/symbols/resistor.json"),
+        "footprints/resistor-0603.json":include_str!("../../../examples/native-parts/footprints/resistor-0603.json"),
+        "categories/resistor.json":include_str!("../../../examples/native-parts/categories/resistor.json"),
+        "parts/resistor.json":include_str!("../../../examples/native-parts/parts/resistor.json"),
+        "manufacturer-parts/test-resistor-100m.json":include_str!("../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")
+    });
+    let loaded = call(&mut server, "execute", json!({"command":"library.load_source","params":{"source":"demo","documents":documents.clone()}}));
+    assert_ne!(loaded["isError"], true);
+    let params = json!({
+        "candidates":[
+            {"kind":"part","library":"parts-demo","id":"resistor","revision":1},
+            {"kind":"manufacturer_part","library":"parts-demo","id":"test-resistor-100m","revision":1}
+        ],
+        "requirements":{"pcbcraft:resistance":{"operator":"at_most","value":{"type":"quantity","value":"0.1","unit":"Ohm"}}}
+    });
+    let reply = call(&mut server, "execute", json!({"command":"library.compare_parts","inspect":false,"params":params.clone()}));
+    assert_ne!(reply["isError"], true, "{reply}");
+    let result = body(&reply);
+    let resistance = result["fields"].as_array().unwrap().iter().find(|field| field["field"] == "pcbcraft:resistance").unwrap();
+    assert_eq!(resistance["values"], json!([null, {"type":"quantity","value":"0.1","unit":"Ohm"}]));
+    assert_eq!(resistance["results"], json!(["unknown", "pass"]));
+    let mut session = Session::default();
+    session.execute("library.load_source", &json!({"source":"demo","documents":documents})).unwrap();
+    assert_eq!(result, session.execute("library.compare_parts", &params).unwrap(), "MCP and the engine give one result");
+}
+
 /// Headless and live clients share preview/apply capability validation, including
 /// dedicated read-query results when the caller suppresses project inspection.
 #[cfg(not(target_arch = "wasm32"))]
@@ -869,6 +987,150 @@ fn board_edge_tools_share_layer_geometry_and_undo() {
     assert_eq!(deleted["project"]["boards"][0]["drawings"], json!([]));
     let undone = body(&call(&mut s, "execute", json!({"command":"edit.undo","params":{}})));
     assert_eq!(undone["project"], updated["project"]);
+}
+
+/// Real wire input, not `json!`, must retain repeated drawing arc members until refusal.
+#[test]
+fn drawing_arc_wire_refuses_duplicate_members_without_editing() {
+    use pcbcraft_engine::{ADD_DRAWING, SET_DRAWING, persistence::encode_documents};
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Fixture(Rc<RefCell<Session>>);
+    impl crate::backend::Backend for Fixture {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, crate::Failure> {
+            crate::backend::call_session(&mut self.0.borrow_mut(), method, &params)
+        }
+        fn describe(&self) -> String {
+            "drawing arc test session".into()
+        }
+    }
+
+    let session = Rc::new(RefCell::new(Session::default()));
+    let mut server = Server::new(Box::new(Fixture(session.clone())));
+    let opened = body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}})));
+    let layer = &opened["project"]["boards"][0]["layers"][0]["id"];
+    let points = json!([{"x_nm":5_000_000,"y_nm":0},{"x_nm":0,"y_nm":5_000_000}]);
+    let arcs = json!([{"edge":0,"center":{"x_nm":0,"y_nm":0},"direction":"clockwise"}]);
+    let initial = call(
+        &mut server,
+        "execute",
+        json!({"command":ADD_DRAWING,"params":{"layer":layer,"points":points,"arcs":arcs,
+        "closed":false,"expected_revision":opened["revision"]}}),
+    );
+    assert_ne!(initial["isError"], true, "{initial}");
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let drawing = &before["project"]["boards"][0]["drawings"][0]["id"];
+    assert_eq!(&body(&initial)["drawing_id"], drawing);
+    let bytes = encode_documents(session.borrow().snapshot().unwrap()).unwrap();
+    let reply = |server: &mut Server, wire: &str| serde_json::from_str::<Value>(&server.handle_line(wire).unwrap()).unwrap();
+    for (command, identity_key, id) in [(ADD_DRAWING, "layer", layer), (SET_DRAWING, "drawing", drawing)] {
+        // An accepted Set would change direction, so silently ignoring the duplicates cannot
+        // satisfy the unchanged-revision assertion even when it is not a second Add.
+        let mut valid_arcs = arcs.clone();
+        valid_arcs[0]["direction"] = json!("counterclockwise");
+        let mut params = json!({"points":points,"arcs":valid_arcs,"closed":false,"expected_revision":before["revision"]});
+        params[identity_key] = id.clone();
+        let request =
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"execute","arguments":{"command":command,"params":params}}});
+        let wire = request.to_string();
+        for (prefix, repeated) in [
+            (r#""arcs":["#, r#""arcs":[],"arcs":["#),
+            (r#""edge":0"#, r#""edge":1,"edge":0"#),
+            (r#""center":{"x_nm":0,"y_nm":0}"#, r#""center":{"x_nm":1,"y_nm":0},"center":{"x_nm":0,"y_nm":0}"#),
+            (r#""direction":"counterclockwise"#, r#""direction":"clockwise","direction":"counterclockwise"#),
+            (r#""center":{"x_nm":0"#, r#""center":{"x_nm":1,"x_nm":0"#),
+            (r#""center":{"x_nm":0,"y_nm":0}"#, r#""center":{"x_nm":0,"y_nm":1,"y_nm":0}"#),
+        ] {
+            let duplicate = wire.replacen(prefix, repeated, 1);
+            assert_ne!(duplicate, wire);
+            assert_eq!(serde_json::from_str::<Value>(&duplicate).unwrap(), request, "the normalized request would look valid");
+            let refused = reply(&mut server, &duplicate);
+            assert_eq!(refused["id"], 1);
+            assert!(refused.get("error").is_none(), "{refused}");
+            assert_eq!(refused["result"]["isError"], true);
+            assert_eq!(refused["result"]["structuredContent"]["error"]["code"], "invalid_params");
+            assert!(refused["result"]["content"][0]["text"].as_str().unwrap().contains("duplicate field"), "{refused}");
+            let batch = reply(&mut server, &format!(r#"[{{"jsonrpc":"2.0","id":2,"method":"ping"}},{duplicate}]"#));
+            assert_eq!(batch, json!([{"jsonrpc":"2.0","id":2,"result":{}},refused]));
+            assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+            assert_eq!(encode_documents(session.borrow().snapshot().unwrap()).unwrap(), bytes);
+        }
+        let mut empty_last = request.clone();
+        empty_last["params"]["arguments"]["params"]["arcs"] = json!([]);
+        let replaced = empty_last.to_string().replacen(r#""arcs":[]"#, &format!(r#""arcs":{},"arcs":[]"#, valid_arcs), 1);
+        assert_eq!(serde_json::from_str::<Value>(&replaced).unwrap(), empty_last);
+        let refused = reply(&mut server, &replaced);
+        assert_eq!(refused["result"]["structuredContent"]["error"]["code"], "invalid_params");
+        assert_eq!(reply(&mut server, &format!("[{replaced}]")), json!([refused]));
+        assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+        assert_eq!(encode_documents(session.borrow().snapshot().unwrap()).unwrap(), bytes);
+
+        // A valid wire command reaches the ordinary dispatcher, unlike its repeated variant.
+        let ctrl = Rc::new(RefCell::new(Session::default()));
+        ctrl.borrow_mut().open_snapshot(session.borrow().snapshot().unwrap());
+        let mut request = request;
+        request["params"]["arguments"]["params"]["expected_revision"] = json!(ctrl.borrow().revision());
+        let accepted = reply(&mut Server::new(Box::new(Fixture(ctrl))), &request.to_string());
+        assert_ne!(accepted["result"]["isError"], true, "{accepted}");
+    }
+}
+
+/// A drawing intent inside `pcb.preview_relation` gets the same raw arc check as the direct
+/// command, so a preview token never carries an arc list with repeated members dropped.
+#[test]
+fn relation_preview_drawing_intent_refuses_duplicate_arc_members() {
+    use pcbcraft_engine::{ADD_DRAWING, persistence::encode_documents};
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Fixture(Rc<RefCell<Session>>);
+    impl crate::backend::Backend for Fixture {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, crate::Failure> {
+            crate::backend::call_session(&mut self.0.borrow_mut(), method, &params)
+        }
+        fn describe(&self) -> String {
+            "relation preview drawing arc test session".into()
+        }
+    }
+
+    let session = Rc::new(RefCell::new(Session::default()));
+    let mut server = Server::new(Box::new(Fixture(session.clone())));
+    let opened = body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}})));
+    let layer = &opened["project"]["boards"][0]["layers"][0]["id"];
+    let points = json!([{"x_nm":5_000_000,"y_nm":0},{"x_nm":0,"y_nm":5_000_000}]);
+    let arcs = json!([{"edge":0,"center":{"x_nm":0,"y_nm":0},"direction":"counterclockwise"}]);
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let bytes = encode_documents(session.borrow().snapshot().unwrap()).unwrap();
+    let intent = json!({"command":ADD_DRAWING,"params":{"layer":layer,"points":points,"arcs":arcs,"closed":false}});
+    let params = json!({"intent":intent,"expected_revision":before["revision"]});
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"execute","arguments":{"command":"pcb.preview_relation","params":params}}});
+    let wire = request.to_string();
+    let reply = |server: &mut Server, wire: &str| serde_json::from_str::<Value>(&server.handle_line(wire).unwrap()).unwrap();
+    for (prefix, repeated) in [
+        (r#""arcs":["#, r#""arcs":[],"arcs":["#),
+        (r#""edge":0"#, r#""edge":1,"edge":0"#),
+        (r#""center":{"x_nm":0,"y_nm":0}"#, r#""center":{"x_nm":1,"y_nm":0},"center":{"x_nm":0,"y_nm":0}"#),
+        (r#""direction":"counterclockwise"#, r#""direction":"clockwise","direction":"counterclockwise"#),
+        (r#""center":{"x_nm":0"#, r#""center":{"x_nm":1,"x_nm":0"#),
+    ] {
+        let duplicate = wire.replacen(prefix, repeated, 1);
+        assert_ne!(duplicate, wire);
+        assert_eq!(serde_json::from_str::<Value>(&duplicate).unwrap(), request, "the normalized request would look valid");
+        let refused = reply(&mut server, &duplicate);
+        assert_eq!(refused["id"], 1);
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert_eq!(refused["result"]["structuredContent"]["error"]["code"], "invalid_params");
+        assert!(refused["result"]["content"][0]["text"].as_str().unwrap().contains("duplicate field"), "{refused}");
+        let batch = reply(&mut server, &format!(r#"[{{"jsonrpc":"2.0","id":2,"method":"ping"}},{duplicate}]"#));
+        assert_eq!(batch, json!([{"jsonrpc":"2.0","id":2,"result":{}},refused]));
+        assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+        assert_eq!(encode_documents(session.borrow().snapshot().unwrap()).unwrap(), bytes);
+    }
+    // The valid wire preview still reaches the relation preview, alone and in a batch.
+    let accepted = reply(&mut server, &wire);
+    assert_ne!(accepted["result"]["isError"], true, "{accepted}");
+    let batch = reply(&mut server, &format!("[{}]", wire.replacen(r#""id":1"#, r#""id":3"#, 1)));
+    assert_ne!(batch[0]["result"]["isError"], true, "{batch}");
 }
 
 #[test]
@@ -1143,6 +1405,7 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         "library.read_symbol",
         "library.remove_source",
         "library.resolve_part",
+        "library.review_package_map",
         "library.search",
         "library.where_used",
     ] {
@@ -1167,6 +1430,110 @@ fn native_source_search_and_placement_share_the_mcp_session() {
     let placed = body(&placed);
     assert_ne!(call(&mut s, "execute", json!({"command":"library.remove_source","params":{"source":"workshop-source"}}))["isError"], true);
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), placed);
+}
+
+/// MCP `library.review_package_map` inspects a 1,024-pad BGA footprint with 3 unmapped pads and 1
+/// pad mapped to two terminals, returning all 1,024 pads naturally sorted and exactly 4 findings.
+#[test]
+fn mcp_review_package_map_inspects_1024_pad_bga_and_bounded_findings() {
+    use pcbcraft_engine::authoring::{Action, ArrayNumbering, Item, Kind as AuthoringKind, Session as AuthoringSession};
+    use pcbcraft_engine::schematic::Point;
+
+    let mut authoring = AuthoringSession::new(Item::new(AuthoringKind::Footprint).unwrap(), false).unwrap();
+    authoring.execute(0, Action::Delete { objects: vec![2, 3] }).unwrap();
+    authoring
+        .execute(
+            1,
+            Action::Array {
+                objects: vec![1],
+                columns: 32,
+                rows: 32,
+                column_step: Point { x_nm: 800_000, y_nm: 0 },
+                row_step: Point { x_nm: 0, y_nm: 800_000 },
+                numbering: Some(ArrayNumbering::BallGrid { skip_jedec: true }),
+            },
+        )
+        .unwrap();
+    let mut native_fp = authoring.snapshot().export_native().unwrap();
+    native_fp["library"] = json!("bga-mcp");
+    native_fp["id"] = json!("bga-1024");
+    native_fp["revision"] = json!(1);
+    let all_pads: Vec<String> = native_fp["pads"].as_array().unwrap().iter().map(|p| p["number"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(all_pads.len(), 1024);
+
+    let omitted = ["A2", "A10", "AA1"];
+    let sym_names: Vec<String> = all_pads.iter().filter(|name| !omitted.contains(&name.as_str())).cloned().collect();
+    let units: Vec<_> = sym_names
+        .chunks(128)
+        .enumerate()
+        .map(|(unit, chunk)| {
+            let pins: Vec<_> = chunk
+                .iter()
+                .enumerate()
+                .map(|(index, name)| json!({"terminal":name,"at_nm":[(index as i64 % 16 - 8) * 1_270_000,(index as i64 / 16 - 4) * 1_270_000]}))
+                .collect();
+            json!({"id":format!("u{}", unit + 1),"drawing":[{"type":"rect","min_nm":[-11_430_000,-6_350_000],"max_nm":[10_160_000,5_080_000]}],"pins":pins})
+        })
+        .collect();
+    let terminals: Vec<_> = sym_names.iter().map(|name| json!({"id":name,"electrical_type":"passive"})).collect();
+    let symbol_json = json!({"format":"pcbcraft-symbol/4","id":"bga-1024","revision":1,"name":"BGA 32x32","reference_prefix":"U",
+        "default_value":"BGA1024","terminals":terminals,"units":units});
+
+    let mut mapping = serde_json::Map::new();
+    for name in &sym_names {
+        if name == "A1" {
+            mapping.insert(name.clone(), json!(["A1", "A3"]));
+        } else {
+            mapping.insert(name.clone(), json!([name]));
+        }
+    }
+    let part = json!({
+        "format": "pcbcraft-part/2",
+        "library": "bga-mcp",
+        "id": "bga-1024-part",
+        "revision": 1,
+        "name": "BGA 1024",
+        "license": "MIT OR Apache-2.0",
+        "source": {"kind": "original", "reference": "Synthetic BGA MCP fixture", "locator": "bga-1024"},
+        "symbol": {"library": "bga-mcp", "id": "bga-1024", "revision": 1},
+        "packages": {
+            "bga": {
+                "name": "BGA-1024",
+                "footprint": {"library": "bga-mcp", "id": "bga-1024", "revision": 1},
+                "mapping": mapping
+            }
+        }
+    });
+
+    let mut s = server();
+    let loaded = call(
+        &mut s,
+        "execute",
+        json!({"command":"library.load_source","params":{"source":"bga-mcp","documents":{
+            "library.json": r#"{"format":"pcbcraft-library/1","id":"bga-mcp","name":"BGA MCP","license":"MIT OR Apache-2.0"}"#,
+            "symbols/bga-1024.json": serde_json::to_string_pretty(&symbol_json).unwrap(),
+            "footprints/bga-1024.json": serde_json::to_string_pretty(&native_fp).unwrap(),
+        }}}),
+    );
+    assert_ne!(loaded["isError"], true, "{loaded}");
+
+    let reviewed = call(&mut s, "execute", json!({"command":"library.review_package_map","inspect":false,"params":{"record":part,"package":"bga"}}));
+    assert_ne!(reviewed["isError"], true, "{reviewed}");
+    let body = body(&reviewed);
+    let pkg = &body["packages"][0];
+    assert_eq!(pkg["pad_count"], 1024);
+    assert_eq!(pkg["pads"].as_array().unwrap().len(), 1024);
+    assert_eq!(pkg["terminal_count"], 1021);
+    assert_eq!(pkg["terminals"].as_array().unwrap().len(), 1021);
+    assert_eq!(pkg["review"]["total_findings"], 4);
+    assert_eq!(pkg["review"]["truncated_count"], 0);
+    let findings = pkg["review"]["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 4);
+    assert_eq!(findings[0]["pad"], "A2");
+    assert_eq!(findings[1]["pad"], "A3");
+    assert_eq!(findings[1]["kind"], "pad_mapped_twice");
+    assert_eq!(findings[2]["pad"], "A10");
+    assert_eq!(findings[3]["pad"], "AA1");
 }
 
 /// Setup reviews return the same data through the native live adapter and headless MCP,
@@ -4426,6 +4793,77 @@ fn merging_tracks_over_mcp_returns_the_diff() {
     assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
 }
 
+/// Re-routing with `remove_loops` over MCP returns the loop-removal diff for both dry runs and
+/// applied edits, removes the old redundant segments in the same undo step, and restores them
+/// on one `edit.undo`.
+#[test]
+fn rerouting_with_loop_removal_over_mcp_returns_the_diff() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap();
+    let layer = setup
+        .project()
+        .unwrap()
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    let old_points = json!([{"x_nm":0,"y_nm":0},{"x_nm":0,"y_nm":5_000_000},{"x_nm":10_000_000,"y_nm":5_000_000},{"x_nm":10_000_000,"y_nm":0}]);
+    setup
+        .apply(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board":board.board,"layer":layer,"width_nm":250_000,"points":old_points,"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    let old_tracks: Vec<_> = setup.project().unwrap().board_view(board).unwrap().tracks().iter().map(|track| track.id).collect();
+    assert_eq!(old_tracks.len(), 3);
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let new_points = json!([{"x_nm":0,"y_nm":0},{"x_nm":0,"y_nm":-5_000_000},{"x_nm":10_000_000,"y_nm":-5_000_000},{"x_nm":10_000_000,"y_nm":0}]);
+    let mut params = json!({
+        "board": board.board,
+        "layer": layer,
+        "width_nm": 250_000,
+        "points": new_points,
+        "remove_loops": true,
+        "dry_run": true,
+        "expected_revision": before["revision"],
+    });
+    let preview = call(&mut server, "execute", json!({"command":pcbcraft_engine::ADD_TRACKS,"params":params}));
+    assert_ne!(preview["isError"], true, "{preview}");
+    let preview = body(&preview);
+    assert_eq!(preview["revision"], before["revision"]);
+    assert_eq!(preview["loop_removal"]["dry_run"], true);
+    assert_eq!(preview["loop_removal"]["changed"], true);
+    assert_eq!(preview["loop_removal"]["removed_tracks"], json!(old_tracks));
+    assert!(preview.get("track_ids").is_none() && preview.get("via_ids").is_none() && preview.get("replacement_track_ids").is_none(), "{preview}");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+
+    params["dry_run"] = json!(false);
+    let applied = call(&mut server, "execute", json!({"command":pcbcraft_engine::ADD_TRACKS,"params":params}));
+    assert_ne!(applied["isError"], true, "{applied}");
+    let applied = body(&applied);
+    assert_eq!(applied["loop_removal"]["dry_run"], false);
+    assert_eq!(applied["loop_removal"]["changed"], true);
+    assert_eq!(applied["loop_removal"]["removed_tracks"], json!(old_tracks));
+    let mut created_tracks: Vec<_> = applied["track_ids"].as_array().unwrap().iter().map(|id| id.as_str().unwrap()).collect();
+    assert_eq!(created_tracks.len(), 3);
+    created_tracks.sort_unstable();
+    assert_eq!(json!(created_tracks), applied["loop_removal"]["added_tracks"]);
+    assert_eq!(applied["via_ids"], json!([]));
+    assert_eq!(applied["replacement_track_ids"], json!([]));
+    let after = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(after["revision"], applied["revision"]);
+    assert_eq!(after["project"]["boards"][0]["tracks"].as_array().unwrap().len(), 3);
+
+    let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
+    assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
+}
+
 /// Headless and live dispatch both list `pcb.replace_track_path` and answer it with the same
 /// removed/added report when inspection is suppressed; one Undo restores the original run.
 #[cfg(not(target_arch = "wasm32"))]
@@ -5331,4 +5769,57 @@ fn preview_pin_table_composed_number_and_guessed_columns_over_mcp() {
     assert_eq!(composed_body["rows"][0]["number"], "A-1");
     assert_eq!(composed_body["rows"][2]["number"], "B-1");
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), initial);
+}
+
+/// The schematic-to-PCB guide is a Markdown resource that `initialize` points to. Every command
+/// it names is in the engine catalog, so a renamed or removed command fails here. Its
+/// `describe_commands` calls describe exactly those commands, each command once, and every reply
+/// fits the tool output budget of clients that cannot open long results (#636).
+#[test]
+fn workflow_guide_names_catalog_commands_that_its_bounded_describe_calls_fetch() {
+    let uri = "pcbcraft://guides/schematic-to-pcb";
+    let mut s = server();
+    let init = rpc(&mut s, "initialize", json!({"protocolVersion": crate::PROTOCOL_VERSION}));
+    assert!(init["result"]["instructions"].as_str().unwrap().contains(uri), "{init}");
+    let listed = rpc(&mut s, "resources/list", json!({}));
+    let entry = listed["result"]["resources"].as_array().unwrap().iter().find(|r| r["uri"] == uri).cloned();
+    assert_eq!(entry.map(|r| r["mimeType"].clone()), Some(json!("text/markdown")), "{listed}");
+
+    let read = rpc(&mut s, "resources/read", json!({"uri": uri}));
+    assert_eq!(read["result"]["contents"][0]["uri"], uri, "{read}");
+    assert_eq!(read["result"]["contents"][0]["mimeType"], "text/markdown");
+    let guide = read["result"]["contents"][0]["text"].as_str().unwrap();
+    for topic in ["part", "wir", "footprint", "board", "rout", "check"] {
+        assert!(guide.to_lowercase().contains(topic), "guide covers {topic}: {guide}");
+    }
+
+    let is_command = |span: &&str| span.split_once('.').is_some_and(|(ns, name)| !ns.is_empty() && !name.is_empty() && !span.contains(' '));
+    let named: Vec<&str> = guide.split('`').skip(1).step_by(2).filter(is_command).collect();
+    assert!(named.len() >= 10, "{guide}");
+    for id in &named {
+        assert!(pcbcraft_engine::command(id).is_some(), "the guide names `{id}`, which the catalog lacks");
+    }
+
+    let calls: Vec<Value> =
+        guide.lines().filter_map(|line| line.strip_prefix("describe_commands ")).map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(!calls.is_empty(), "{guide}");
+    let mut fetched = Vec::new();
+    for arguments in calls {
+        let batch: Vec<String> = arguments["commands"].as_array().unwrap().iter().map(|id| id.as_str().unwrap().to_owned()).collect();
+        assert!(batch.len() <= crate::MAX_DESCRIBE_COMMANDS);
+        let described = call(&mut s, "describe_commands", arguments);
+        assert_ne!(described["isError"], true, "{described}");
+        let chars: usize = described["content"].as_array().unwrap().iter().map(|part| part["text"].as_str().unwrap().chars().count()).sum();
+        assert!(chars <= crate::COMPACT_LIST_BUDGET, "{batch:?} reply holds {chars} characters");
+        for (id, entry) in batch.iter().zip(body(&described).as_array().unwrap()) {
+            assert_eq!(entry["id"], id.as_str());
+            assert!(entry.get("error").is_none() && entry["params"].is_object(), "{entry}");
+        }
+        fetched.extend(batch);
+    }
+    let mut unique: Vec<String> = named.iter().map(|id| (*id).to_owned()).collect();
+    unique.sort_unstable();
+    unique.dedup();
+    fetched.sort_unstable();
+    assert_eq!(fetched, unique, "the calls fetch exactly the commands the guide names, each once");
 }

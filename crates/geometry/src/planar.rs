@@ -28,7 +28,7 @@ mod stroke;
 pub const TOLERANCE_NM: f64 = 0.1;
 const TOLERANCE_MM: f64 = TOLERANCE_NM / NM_PER_MM as f64;
 // Match the six SolidCore dependencies in the workspace Cargo.toml.
-const WORKER_KERNEL_PIN: &str = "f8c2d0d9db0c64e53e885526fed3247143da1c09";
+const WORKER_KERNEL_PIN: &str = "dd93d97dabb9425838c3523bcd2a2a827ea37c09";
 const BOX_RESERVE_MM: f64 = 0.000_050;
 /// Assembled faces retain many independently checked loops without sending that
 /// total edge count through an offset/Boolean operand's profile validator.
@@ -790,13 +790,12 @@ fn checked_assembled(regions: Vec<Region2>) -> Result<Regions> {
     checked_coordinates(regions)
 }
 
-/// Explain a refused result profile in plain words. The kernel reports several different
-/// defects as one `Budget` refusal: too many segments in all, a loop without segments, or a
-/// loop that does not close. Name the one that applies, with the size of the largest gap and
-/// where it is, so a failed fill or clearance calculation can be traced to its geometry.
+/// Explain a refused result profile in plain words, retaining the host's segment, empty-loop
+/// and closure diagnostics across kernel versions. Include the largest gap and its location
+/// so a failed fill can be traced to its geometry; report new kernel refusals without panic.
 fn refused(profiles: &[profile::Region2], refusal: profile::ProfileRefusal) -> GeometryError {
     let message = match refusal {
-        profile::ProfileRefusal::Budget => {
+        profile::ProfileRefusal::SegmentBudget(_) | profile::ProfileRefusal::EmptyLoop(_) | profile::ProfileRefusal::OpenLoop(_) => {
             let loops: Vec<_> = profiles.iter().flat_map(profile::Region2::loops).collect();
             let count = loops.iter().map(|lp| lp.segs.len()).sum::<usize>();
             if count > profile::MAX_SEGMENTS {
@@ -815,6 +814,8 @@ fn refused(profiles: &[profile::Region2], refusal: profile::ProfileRefusal) -> G
         }
         profile::ProfileRefusal::LineOrArc => "planar result has a line of no length or an arc the geometry kernel cannot build".to_owned(),
         profile::ProfileRefusal::FreeForm => "planar result has a free-form curve of no length or with an invalid weight".to_owned(),
+        profile::ProfileRefusal::ClosureTolerance => "planar result has an invalid loop closure tolerance".to_owned(),
+        other => format!("planar result was refused by the geometry kernel: {other}"),
     };
     GeometryError::new(ErrorCode::OperationFailed, message)
 }

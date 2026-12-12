@@ -373,6 +373,7 @@ pub(super) fn show(ui: &mut Ui, entries: &[Entry], rect: Rect) -> Vec<Placed> {
     let row = shared::Row {
         groups,
         labels: true,
+        small_icons: false,
         accent: solidcraft_theme::TabAccent::current(&ctx),
         exit: false,
         reveal: None,
@@ -399,26 +400,17 @@ pub(super) fn show(ui: &mut Ui, entries: &[Entry], rect: Rect) -> Vec<Placed> {
     };
     let mut row_ui = ui.new_child(UiBuilder::new().id_salt("ribbon_row").max_rect(rect).layout(Layout::left_to_right(Align::Min)));
     row_ui.set_clip_rect(ui.clip_rect().intersect(rect));
-    let mut flyout_picks: Vec<Option<usize>> = entries.iter().map(|_| None).collect();
     let mut open_at_more = None;
-    // The » flyouts are popups outside the host's enabled scope: a disabled ribbon disables
-    // their rows, so they neither run commands nor publish enabled targets.
+    // The toolkit owns overflow menu drawing; command state and dispatch stay in the host.
     let enabled = row_ui.is_enabled();
-    let mut more_rows = |ui: &mut Ui, index: usize| {
-        let Some(entry) = entries.get(index) else { return false };
-        if !enabled {
-            ui.disable();
-        }
+    let mut more_rows = |index: usize| {
+        let entry = entries.get(index)?;
         if entry.control.is_some() {
-            let label = format!("{}…", entry.title);
-            let handle = format!("toolbar:{}:menu", entry.title);
-            if crate::MenuItem::new(&label).named(&handle).show(ui) {
-                open_at_more = Some(index);
-            }
-        } else if let Some(picked) = menu_rows(ui, entry, &[]) {
-            flyout_picks[index] = Some(picked);
+            let mut item = solidcraft_ui_kit::Item::action(&format!("pcbcraft:ribbon:control:{index}"), &format!("{}…", entry.title), "").on(enabled);
+            item.aliases.push(format!("toolbar:{}:menu", entry.title));
+            return Some(vec![item]);
         }
-        true
+        Some(overflow_items(entry, &ids[index], enabled))
     };
     let out = shared::show(&mut row_ui, &row, rect, &mut more_rows);
     let mut placed: Vec<Placed> = entries.iter().map(|entry| Placed { title: entry.title.clone(), ..Placed::default() }).collect();
@@ -456,8 +448,29 @@ pub(super) fn show(ui: &mut Ui, entries: &[Entry], rect: Rect) -> Vec<Placed> {
             _ => {}
         }
     }
-    for (slot, picked) in placed.iter_mut().zip(flyout_picks) {
-        slot.picked = slot.picked.or(picked);
+    for item in &out.menu_picked {
+        if let Some(index) = item.id.strip_prefix("pcbcraft:ribbon:control:").and_then(|index| index.parse::<usize>().ok()) {
+            open_at_more = Some(index);
+        } else if let Some((group, index)) =
+            ids.iter().enumerate().find_map(|(g, ids)| ids.iter().position(|known| known == &item.id).map(|i| (g, i)))
+            && let Some(slot) = placed.get_mut(group)
+        {
+            slot.picked = Some(index);
+        }
+    }
+    for (item, response) in &out.menu_rows {
+        // Popup rows live outside the ribbon's clip rectangle and keep their own layer.
+        let publish = |name| {
+            crate::automation::layer_region(&ctx, response.layer_id, name, response.interact_rect, item.enabled && enabled && response.enabled())
+        };
+        if let Some(index) = item.id.strip_prefix("ribbon:overflow:").and_then(|index| index.parse::<usize>().ok())
+            && let Some(entry) = entries.get(index)
+        {
+            publish(format!("toolbar:{}:overflow", entry.title));
+        }
+        for alias in &item.aliases {
+            publish(alias.clone());
+        }
     }
     let more_rect = solidcraft_ui_registry::rect_of(&names.more).filter(|_| out.groups.len() < entries.len());
     if let Some(more) = more_rect {
@@ -661,6 +674,34 @@ fn menu_popup<R>(ctx: &egui::Context, menu: Menu, hold: bool, add: impl FnOnce(&
         .map(|response| response.inner)
 }
 
+/// Convert an overflowed group's commands into shared menu data, retaining host icons,
+/// check states and both menu and command aliases for live input. Disabled ribbons retain
+/// disabled rows; returned picks are dispatched only by the caller.
+fn overflow_items(entry: &Entry, ids: &[String], enabled: bool) -> Vec<solidcraft_ui_kit::Item> {
+    let mut items = Vec::new();
+    for (index, tool) in entry.tools.iter().enumerate() {
+        if index == entry.buttons && index > 0 {
+            items.push(solidcraft_ui_kit::Item::sep());
+        }
+        let mut item = solidcraft_ui_kit::Item::action(&ids[index], &tool.label, "").key(&tool.shortcut).on(enabled && tool.enabled);
+        let icon = tool.icon;
+        item.icon = solidcraft_ui_kit::ItemIcon::paint(move |painter, rect, opacity| {
+            let mut painter = painter.clone();
+            painter.multiply_opacity(opacity);
+            super::paint_menu_glyph(&painter, icon, rect.center(), rect.width().min(rect.height()));
+        });
+        item.tip = Some(tool.description.clone());
+        item.checked = tool.menu_check.map(|_| tool.active);
+        item.radio = matches!(tool.menu_check, Some(CheckKind::Choice));
+        item.aliases.push(format!("toolbar:{}:menu:{}", entry.title, tool.key));
+        if let Some(name) = entry.target(index) {
+            item.aliases.push(name);
+        }
+        items.push(item);
+    }
+    items
+}
+
 /// List a group's commands as menu rows: its buttons, a separator, then its drop-down-only
 /// entries, each with its glyph, shortcut and check state. Each row is published as
 /// `toolbar:GROUP:menu:KEY` and its egui id is salted with KEY, the command's key (its label
@@ -787,6 +828,71 @@ mod tests {
             });
             output.textures_delta.clear();
         }
+    }
+
+    /// Shared overflow flyouts retain live targets outside the ribbon clip, keep disabled
+    /// commands inert and return a selected command to the correct host group.
+    #[test]
+    fn overflow_flyouts_preserve_targets_disabled_state_and_dispatch() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let tool = |label, enabled| RibbonTool {
+            icon: ToolIcon::Outputs,
+            label,
+            description: label,
+            shortcut: "",
+            enabled,
+            active: false,
+            menu_check: None,
+        };
+        let entries =
+            [Entry::group("First", &[tool("First action", true)], &[]), Entry::group("Second", &[tool("Blocked", false), tool("Run", true)], &[])];
+        let frame = |events| {
+            let mut picked = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(800., 500.))), events, ..Default::default() },
+                |ui| {
+                    crate::automation::begin(ui.ctx(), true);
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let rect = Rect::from_min_size(ui.max_rect().min, vec2(60., shared::GROUP_HEIGHT));
+                        picked = show(ui, &entries, rect)[1].picked;
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            picked
+        };
+        let settle = || {
+            for _ in 0..3 {
+                frame(Vec::new());
+            }
+        };
+        let target = |name: &str| crate::automation::targets(&ctx).into_iter().find(|target| target.name == name).unwrap();
+        let click = |at| {
+            frame(vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ]);
+            frame(vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }])
+        };
+        settle();
+        click(target(MORE_TARGET).rect.center());
+        settle();
+        click(target("toolbar:Second:overflow").rect.center());
+        settle();
+        let blocked = target("toolbar:Second:menu:Blocked");
+        assert!(!blocked.enabled);
+        assert_eq!(click(blocked.rect.center()), None);
+        settle();
+        let run = target("toolbar:Second:Run");
+        assert!(run.enabled);
+        assert!(run.rect.top() > shared::GROUP_HEIGHT, "the command is in the popup, not on the ribbon");
+        assert_eq!(click(run.rect.center()), Some(1));
     }
 
     /// A drop-down-only entry keeps its caller-supplied key, not its display label, as its
