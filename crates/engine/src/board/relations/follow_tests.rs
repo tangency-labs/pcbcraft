@@ -204,3 +204,91 @@ fn follow_leaves_a_board_without_driving_or_gap_rows_byte_identical() {
     assert_eq!(super::follow(&before, &mut next, &fixed).unwrap(), Default::default());
     assert_eq!(encode_documents(Arc::new(next)).unwrap(), native);
 }
+
+/// A two-layer copy of [`fixture`], so tracks and vias can be added on the front copper.
+fn routed() -> (Session, uuid::Uuid) {
+    let mut s = fixture(false);
+    run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true})).unwrap();
+    let layer = crate::board::track::tests::copper_layers(&s)[0];
+    (s, layer)
+}
+
+/// The center of one pad of one placement, as the copper checks see it.
+fn pad_center(s: &Session, index: usize, pad: &str) -> crate::schematic::Point {
+    let project = s.project().unwrap();
+    let id = footprint_id(s, index);
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    crate::board::track::lands(view).into_iter().find(|land| land.key.0 == id && land.key.1 == pad).unwrap().center
+}
+
+/// Add one straight 0.2 mm track on `layer` and return its ID.
+fn track(s: &mut Session, layer: uuid::Uuid, from: crate::schematic::Point, to: crate::schematic::Point) -> uuid::Uuid {
+    let before: Vec<_> = s.project().unwrap().board.tracks.iter().map(|t| t.id).collect();
+    run(s, crate::ADD_TRACKS, json!({"layer":layer,"width_nm":200_000,"points":[from, to]})).unwrap();
+    s.project().unwrap().board.tracks.iter().find(|t| !before.contains(&t.id)).unwrap().id
+}
+
+/// One track by ID.
+fn track_by_id(s: &Session, id: uuid::Uuid) -> crate::board::track::Track {
+    s.project().unwrap().board.tracks.iter().find(|t| t.id == id).unwrap().clone()
+}
+
+/// A track end that the selection moves onto a follower's old pad stays on the selected part:
+/// track-end ownership comes from the board before the move, so no end is moved twice.
+#[test]
+fn a_track_end_moved_onto_a_followers_old_pad_stays_with_the_selection() {
+    let (mut s, layer) = routed();
+    let (a0, a1) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 1, "fp.origin", None));
+    driving(&mut s, "horizontal", a0, a1);
+    let (on_a, on_f) = (pad_center(&s, 0, "1"), pad_center(&s, 1, "1"));
+    let free = crate::schematic::Point { x_nm: on_a.x_nm, y_nm: on_a.y_nm + 8_000_000 };
+    let id = track(&mut s, layer, on_a, free);
+    let delta = (on_f.x_nm - on_a.x_nm, on_f.y_nm - on_a.y_nm);
+
+    shift(&mut s, &[0], delta.0, delta.1).unwrap();
+    let moved = track_by_id(&s, id);
+    assert_eq!(pad_center(&s, 0, "1"), on_f, "part 0 lands its pad where the follower's pad was");
+    assert_eq!(moved.start, pad_center(&s, 0, "1"), "the end stays on the selected part");
+    assert_eq!(moved.end, free);
+}
+
+/// A contact-preserving move refuses when a follower stretches its track away from a via that
+/// touches the track between its ends: the follower's tracks count as moved copper.
+#[test]
+fn a_contact_preserving_move_refuses_when_a_follower_pulls_its_track_off_a_via() {
+    let (mut s, layer) = routed();
+    let (a0, a1) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 1, "fp.origin", None));
+    driving(&mut s, "horizontal", a0, a1);
+    let on_f = pad_center(&s, 1, "1");
+    let far = crate::schematic::Point { x_nm: on_f.x_nm, y_nm: on_f.y_nm + 6_000_000 };
+    track(&mut s, layer, on_f, far);
+    let middle = json!({"x_nm":on_f.x_nm,"y_nm":on_f.y_nm + 3_000_000});
+    run(&mut s, crate::ADD_VIA, json!({"at":middle,"via_diameter_nm":600_000,"via_drill_nm":300_000})).unwrap();
+
+    let footprints = json!([footprint_id(&s, 0)]);
+    let error =
+        unchanged(&mut s, |s| run(s, MOVE_ITEMS, json!({"items":{"footprints":footprints},"dx_nm":1_000_000,"dy_nm":0,"preserve_contacts":true})));
+    assert!(error.to_string().contains("detach existing copper"), "{error}");
+}
+
+/// The drag preview shows the followers and their track ends exactly where the committed move
+/// puts them.
+#[test]
+fn the_move_preview_places_the_followers_as_the_committed_move_does() {
+    let (mut s, layer) = routed();
+    let (a0, a1) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 1, "fp.origin", None));
+    driving(&mut s, "horizontal", a0, a1);
+    let on_f = pad_center(&s, 1, "2");
+    track(&mut s, layer, on_f, crate::schematic::Point { x_nm: on_f.x_nm, y_nm: on_f.y_nm + 6_000_000 });
+    let source = s.snapshot().unwrap();
+    let items = crate::board::clipboard::BoardSelection::parse(&json!({"footprints":[footprint_id(&s, 0)]})).unwrap();
+    let plan = crate::board::movement::MovePlan::new(source.clone(), source.board_target().unwrap(), items).unwrap();
+    let delta = crate::schematic::Point { x_nm: 2_000_000, y_nm: 1_000_000 };
+    let preview = plan.followed(plan.at(delta).unwrap()).unwrap();
+
+    shift(&mut s, &[0], delta.x_nm, delta.y_nm).unwrap();
+    let committed = s.project().unwrap();
+    assert_ne!(committed.board.footprints()[1], source.board.footprints()[1], "part 1 follows");
+    assert_eq!(preview.board.footprints(), committed.board.footprints());
+    assert_eq!(preview.board.tracks, committed.board.tracks);
+}

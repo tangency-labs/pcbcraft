@@ -152,6 +152,60 @@ impl MovePlan {
         self.reshape_tracks(&mut next, delta)?;
         Ok(Arc::new(next))
     }
+    /// A preview from [`Self::at`] or [`Self::connected_at`] with the parts that follow the
+    /// selection to keep driving dimensions (see `relations::follow`) and their track ends, placed
+    /// as the committed move places them. An error is the refusal the command would give.
+    pub fn followed(&self, shown: Arc<Project>) -> Result<Arc<Project>, CommandError> {
+        if Arc::ptr_eq(&shown, &self.source) || shown.board.relations.is_none() {
+            return Ok(shown);
+        }
+        let mut next = Arc::unwrap_or_clone(shown);
+        self.follow_selection(&mut next)?;
+        Ok(Arc::new(next))
+    }
+    /// Move the parts that follow the selection in `next`, a candidate of this plan, and bring the
+    /// track ends that sat on their pads in the source with them. Ownership comes from the source:
+    /// an end the selection already moved (a selected track, or an end on a selected pad) is not
+    /// moved again, and an end that only reached a follower's pad by the move does not follow it.
+    /// Returns the follower footprint IDs and the tracks whose ends followed them.
+    fn follow_selection(&self, next: &mut Project) -> Result<(BTreeSet<String>, BTreeSet<Uuid>), CommandError> {
+        if next.board.relations.is_none() {
+            return Ok(Default::default());
+        }
+        let fixed = self.items.footprints.iter().filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-")).collect();
+        let placed = next.clone();
+        let followers: BTreeSet<String> =
+            super::relations::follow(&self.source, next, &fixed)?.into_iter().map(|id| format!("footprint-{id}")).collect();
+        if followers.is_empty() {
+            return Ok((followers, BTreeSet::new()));
+        }
+        let view = self.source.board_view(self.target).ok_or_else(|| invalid("Board is unavailable."))?;
+        let owned = super::track::carried_ends(view, &followers);
+        let dragged = super::track::install_carried_tracks(&placed, next, &followers)?;
+        let tracks = &mut Arc::make_mut(&mut next.board).tracks;
+        let mut followed = BTreeSet::new();
+        for track in &dragged.tracks {
+            let (Ok(index), Ok(old)) =
+                (tracks.binary_search_by_key(&track.id, |t| t.id), placed.board.tracks.binary_search_by_key(&track.id, |t| t.id))
+            else {
+                continue;
+            };
+            let old = &placed.board.tracks[old];
+            let selected = self.items.tracks.contains(&track.id);
+            let (start, end) = owned.get(&track.id).copied().unwrap_or_default();
+            let (carried_start, carried_end) = self.carried.get(&track.id).copied().unwrap_or_default();
+            if !start || carried_start || selected {
+                tracks[index].start = old.start;
+            }
+            if !end || carried_end || selected {
+                tracks[index].end = old.end;
+            }
+            if tracks[index] != *old {
+                followed.insert(track.id);
+            }
+        }
+        Ok((followers, followed))
+    }
 }
 /// The original undo entry of successive canvas nudge steps. Kept by the input owner;
 /// the session still checks revision and undo-tip identity on every attempted repeat.
@@ -239,18 +293,9 @@ pub(crate) fn move_candidate(source: &Arc<Project>, params: &Value) -> Result<Op
     if preserve_contacts && next.board == source.board {
         return Ok(None);
     }
+    let (followers, followed) = plan.follow_selection(&mut next)?;
     let mut footprints = plan.items.footprints.clone();
-    if next.board.relations.is_some() {
-        // Dimension followers move after the selection, so their own track ends follow them.
-        let placed = next.clone();
-        let fixed = footprints.iter().filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-")).collect();
-        let followers: BTreeSet<String> =
-            super::relations::follow(source, &mut next, &fixed)?.into_iter().map(|id| format!("footprint-{id}")).collect();
-        if !followers.is_empty() {
-            super::track::carry_copper(&placed, &mut next, &followers)?;
-            footprints.extend(followers);
-        }
-    }
+    footprints.extend(followers);
     let (mut tracks, mut vias) = (next.board.tracks.clone(), next.board.vias.clone());
     super::track::validate(&next, &mut tracks, &mut vias).map_err(invalid)?;
     super::arc::validate(&next, &next.board.arcs).map_err(invalid)?;
@@ -263,6 +308,7 @@ pub(crate) fn move_candidate(source: &Arc<Project>, params: &Value) -> Result<Op
         .chain(plan.items.arcs.iter().copied())
         .chain(plan.carried.keys().copied())
         .chain(reshaped)
+        .chain(followed)
         .collect();
     if preserve_contacts && (!affected.is_empty() || !footprints.is_empty()) {
         let before = source.board_view(target).ok_or_else(|| invalid("Board is unavailable."))?;

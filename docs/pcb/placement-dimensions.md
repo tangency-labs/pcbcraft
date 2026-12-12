@@ -112,6 +112,11 @@ closed form, with no solver (Least movement):
   moves. A move by `dx` therefore carries every part on the same x tree by
   `dx`; a turn carries the parts placed from a pad by that pad's movement.
 - Attached track ends follow every moved part, and the edit is one undo step.
+  An end follows the part it sat on before the edit; an end the selection
+  already moved is not moved again. With `preserve_contacts`, a follower's
+  tracks are checked for lost contacts like the selection's own.
+- Dragging parts on the canvas shows the followers and their track ends
+  where the move will place them, before release.
 - A part cannot follow when a dimension holds it to the board origin: the edit
   is refused with that dimension named (`held_by_origin`) and nothing changes.
   A part placed from the origin by its own origin can still turn, and can move
