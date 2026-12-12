@@ -55,6 +55,14 @@ def run(args, cwd, timeout=600, **kwargs):
                         pass
                 child.wait()
             raise
+        # A host can exit before its detached provider finishes closing a guest.
+        # This session belongs only to this launch; do not leave descendants on
+        # either a successful or failed foreground exit.
+        if os.name == "posix":
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         result = subprocess.CompletedProcess(args, child.returncode, stdout, stderr)
         result.check_returncode()
         return result

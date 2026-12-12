@@ -25,7 +25,7 @@ fn failed_registration_preserves_existing_owner_and_cancels_only_the_rejected_po
 #[test]
 fn stale_completions_cannot_replace_a_restarted_session_or_revive_a_stopped_one() {
     let (mut host, provider, ctx, key) = registered();
-    host.action(&key, Request::Start).unwrap();
+    host.action(&key, Request::Start { visible: true }).unwrap();
     let first = provider.commands.recv().unwrap().generation;
     provider.publish(Event { generation: first, update: Update::Ready }).unwrap();
     host.poll(&ctx);
@@ -34,7 +34,7 @@ fn stale_completions_cannot_replace_a_restarted_session_or_revive_a_stopped_one(
     provider.commands.recv().unwrap();
     provider.publish(Event { generation: first, update: Update::Stopped }).unwrap();
     host.poll(&ctx);
-    host.action(&key, Request::Start).unwrap();
+    host.action(&key, Request::Start { visible: true }).unwrap();
     let second = provider.commands.recv().unwrap().generation;
     assert!(second > first);
     provider.publish(Event { generation: first, update: Update::Ready }).unwrap();
@@ -51,6 +51,7 @@ fn stale_completions_cannot_replace_a_restarted_session_or_revive_a_stopped_one(
     assert_eq!(host.panes[&key].phase, Phase::Stopped);
 }
 
+/// Queue refusal preserves the next generation and current lifecycle state.
 #[test]
 fn full_request_queue_refuses_start_without_consuming_session_identity() {
     let (mut host, _provider, _ctx, key) = registered();
@@ -58,7 +59,7 @@ fn full_request_queue_refuses_start_without_consuming_session_identity() {
         host.panes[&key].port.commands.try_send(Command { generation: 0, request: Request::Visibility(false) }).unwrap();
     }
     let generation = host.next_generation;
-    assert!(host.action(&key, Request::Start).is_err());
+    assert!(host.action(&key, Request::Start { visible: true }).is_err());
     assert_eq!(host.next_generation, generation);
     assert_eq!(host.panes[&key].phase, Phase::Stopped);
 }
@@ -66,16 +67,17 @@ fn full_request_queue_refuses_start_without_consuming_session_identity() {
 #[test]
 fn stalled_start_is_cancelled_without_waiting_for_or_joining_the_provider() {
     let (mut host, provider, ctx, key) = registered();
-    host.action(&key, Request::Start).unwrap();
+    host.action(&key, Request::Start { visible: true }).unwrap();
     host.panes.get_mut(&key).unwrap().since = Instant::now() - Duration::from_secs(6);
     host.poll(&ctx);
     assert!(matches!(host.panes[&key].phase, Phase::Failed(_)));
     assert!(provider.cancelled());
-    assert!(host.action(&key, Request::Start).is_err());
+    assert!(host.action(&key, Request::Start { visible: true }).is_err());
     host.action(&key, Request::Visibility(false)).unwrap();
     assert!(!host.panes[&key].visible);
 }
 
+/// Congestion cancels the provider instead of silently losing its focus release.
 #[test]
 fn input_congestion_cancels_instead_of_losing_a_focus_release() {
     let (mut host, provider, ctx, key) = registered();
@@ -111,6 +113,7 @@ fn configured_host_shortcuts_remain_local_while_surface_keys_are_consumed() {
     assert!(provider.commands.try_iter().any(|command| matches!(command.request, Request::Input { events, .. } if events.iter().any(|event| matches!(event, egui::Event::Key { key: egui::Key::Delete, .. })))));
 }
 
+/// Normal startup retains the installed contribution and its provider.
 #[test]
 fn registration_survives_opening_a_project_through_the_normal_startup_worker() {
     let mut h = crate::tests::startup_harness();
@@ -132,4 +135,135 @@ fn registration_survives_opening_a_project_through_the_normal_startup_worker() {
     assert_eq!(h.state().hosted_panes.active.as_deref(), Some(key.as_str()));
     assert!(h.state().hosted_panes.visible());
     assert!(!provider.cancelled());
+}
+
+/// Every start carries current visibility, including Hide during stopping and Show while stopped.
+#[test]
+fn restart_synchronizes_visibility_after_a_stopping_hide() {
+    let (mut host, provider, ctx, key) = registered();
+    host.action(&key, Request::Start { visible: true }).unwrap();
+    let first = provider.commands.recv().unwrap().generation;
+    host.action(&key, Request::Stop).unwrap();
+    host.action(&key, Request::Visibility(false)).unwrap();
+    provider.publish(Event { generation: first, update: Update::Stopped }).unwrap();
+    host.poll(&ctx);
+    host.action(&key, Request::Visibility(true)).unwrap();
+    provider.commands.try_iter().for_each(drop);
+    host.action(&key, Request::Start { visible: false }).unwrap();
+    assert!(matches!(provider.commands.recv().unwrap().request, Request::Start { visible: true }));
+}
+
+/// A press uses its own position, and its release follows its owner across the boundary.
+#[test]
+fn pointer_batches_keep_inside_presses_and_their_outside_releases() {
+    let (mut host, provider, ctx, key) = registered();
+    host.panes.get_mut(&key).unwrap().phase = Phase::Running;
+    host.panes.get_mut(&key).unwrap().rect = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(100.0, 100.0));
+    let button = |x, pressed| egui::Event::PointerButton {
+        pos: egui::pos2(x, 50.0),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut output = ctx.run_ui(
+        egui::RawInput { focused: true, events: vec![button(99.0, true), egui::Event::PointerMoved(egui::pos2(101.0, 50.0))], ..Default::default() },
+        |ui| host.input(ui.ctx(), true, |_, _| false),
+    );
+    output.textures_delta.clear();
+    let input = provider.commands.recv().unwrap();
+    assert!(
+        matches!(input.request, Request::Input { focused: true, events } if events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. })))
+    );
+    let mut output = ctx.run_ui(egui::RawInput { focused: true, events: vec![button(101.0, false)], ..Default::default() }, |ui| {
+        host.input(ui.ctx(), true, |_, _| false)
+    });
+    output.textures_delta.clear();
+    assert!(
+        matches!(provider.commands.recv().unwrap().request, Request::Input { events, .. } if events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. })))
+    );
+    let mut output = ctx.run_ui(
+        egui::RawInput { focused: true, events: vec![button(101.0, true), egui::Event::PointerMoved(egui::pos2(99.0, 50.0))], ..Default::default() },
+        |ui| host.input(ui.ctx(), true, |_, _| false),
+    );
+    output.textures_delta.clear();
+    assert!(!provider.commands.try_iter().any(|command| matches!(command.request, Request::Input { events, .. } if events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. })))));
+}
+
+/// Foreground input over the surface remains in egui instead of leaking into the provider.
+#[test]
+fn foreground_widget_keeps_its_keys_and_does_not_focus_the_covered_pane() {
+    let (mut host, provider, ctx, key) = registered();
+    let pane = host.panes.get_mut(&key).unwrap();
+    pane.phase = Phase::Running;
+    pane.rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+    pane.focused = true;
+    pane.layer = Some(egui::LayerId::background());
+    for _ in 0..2 {
+        let mut output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 500.0))), ..Default::default() },
+            |ui| {
+                egui::Area::new(egui::Id::unique("foreground-test"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(egui::pos2(1.0, 1.0))
+                    .default_size(egui::vec2(200.0, 200.0))
+                    .show(ui.ctx(), |ui| {
+                        ui.set_min_size(egui::vec2(200.0, 200.0));
+                        ui.label("Foreground control");
+                    });
+            },
+        );
+        output.textures_delta.clear();
+    }
+    assert_eq!(ctx.layer_id_at(egui::pos2(50.0, 50.0)).unwrap().order, egui::Order::Foreground);
+    let mut retained = Vec::new();
+    let events = vec![
+        egui::Event::PointerButton {
+            pos: egui::pos2(50.0, 50.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::Text("composer".into()),
+    ];
+    let mut output = ctx.run_ui(egui::RawInput { focused: true, events, ..Default::default() }, |ui| {
+        host.input(ui.ctx(), true, |_, _| false);
+        retained = ui.input(|input| input.events.clone());
+    });
+    output.textures_delta.clear();
+    assert!(!host.panes[&key].focused);
+    assert!(retained.iter().any(|event| matches!(event, egui::Event::Text(text) if text == "composer")));
+    assert!(
+        !provider.commands.try_iter().any(
+            |command| matches!(command.request, Request::Input { events, .. } if events.iter().any(|event| matches!(event, egui::Event::Text(_))))
+        )
+    );
+}
+
+/// Leased resources are released on stop and when stale completions are discarded.
+#[test]
+fn leased_frames_follow_generation_and_stop_lifetimes() {
+    struct Lease(Arc<std::sync::atomic::AtomicUsize>);
+    impl FrameLease for Lease {
+        fn texture_id(&self) -> egui::TextureId {
+            egui::TextureId::User(42)
+        }
+    }
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let (mut host, provider, ctx, key) = registered();
+    host.action(&key, Request::Start { visible: true }).unwrap();
+    let generation = provider.commands.recv().unwrap().generation;
+    let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    provider.publish(Event { generation, update: Update::Ready }).unwrap();
+    provider.publish(Event { generation, update: Update::LeasedFrame(Arc::new(Lease(dropped.clone()))) }).unwrap();
+    host.poll(&ctx);
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+    host.action(&key, Request::Stop).unwrap();
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    provider.publish(Event { generation: generation + 1, update: Update::LeasedFrame(Arc::new(Lease(dropped.clone()))) }).unwrap();
+    host.poll(&ctx);
+    assert_eq!(dropped.load(Ordering::SeqCst), 2);
 }

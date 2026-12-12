@@ -1,0 +1,79 @@
+# Cross-process pane experiment
+
+The branch-local runner connects PCBcraft's contributed pane to the pinned
+upstream MockCAE executable through `craft-embed`. MockCAE is a stand-in UI with
+a load slider and a decorative stress plot; it does not run FieldCraft solvers.
+The real SolidCraft and FieldCraft guest modes remain upstream work.
+
+This is an explicit Linux/Vulkan experiment. The upstream prototype still lacks
+formal Vulkan external layout/queue ownership transfer. The bridge completes a
+GPU-to-GPU copy into an immutable host-owned texture before polling upstream
+again, which may return the source to the guest. Presentation does not copy pixels through CPU
+memory. This prevents the pane from sampling a guest texture after its release;
+it does not resolve or qualify the underlying external-memory implementation.
+
+## Prepare and run
+
+Use an allowed SolidCraft Git checkout containing revision
+`e58290896d382104135a7dac1c67c860f14a9cd3`. Choose a new on-disk output directory,
+not a build tree under RAM-backed `/tmp`:
+
+```sh
+python3 scripts/embedding-pane.py prepare \
+  --source-repository /path/to/solidcraft --output /path/to/pane-experiment
+CARGO_TARGET_DIR=/path/to/shared-target python3 scripts/embedding-pane.py build \
+  --output /path/to/pane-experiment
+CARGO_TARGET_DIR=/path/to/shared-target python3 scripts/embedding-pane.py run \
+  --output /path/to/pane-experiment
+```
+
+The generated workspace depends on the current branch's app source and copies
+the runner source on build. Build and run must use the same target directory.
+Preparation/build records retain upstream, adapted and host source hashes.
+PCBcraft's normal Cargo manifest and lockfile receive no transport dependency.
+Both experiment launchers use the existing desktop window-chrome helper and
+enable PCBcraft's integrated title-bar controls. The runner opens the bundled
+sensor-node project through the normal startup
+worker, using its own application settings. A project cannot select an executable.
+Only explicit launch starts the known prepared mock.
+
+Start the pane to launch a guest. Its controls receive pane-local pointer and
+keyboard input over the private channel. Stop closes and reaps that guest on the
+provider thread; Start creates another generation. Hide pauses requests for new
+frames while retaining the session. Show resumes them. A guest exit leaves the
+pane stopped so it can be started again; a provider/GPU failure cancels the port.
+A failed port requires a fresh registration or a fresh experiment launch.
+
+The pane's stable handles have prefix `hosted:pcbcraft:cross-process-mock:` and
+suffixes `start`, `stop`, `hide`, `surface`, `toggle`. The mock's internal controls
+are pixels inside the imported surface, not host named widgets. Discover the
+surface rect through live inspection and send input in window-local coordinates.
+The example's explicit `PCBCRAFT_HOST_PANE_CONNECTION` option enables the usual
+private live connection file; never include its credentials in evidence.
+
+## Lifetime and failure boundaries
+
+The provider owns the upstream host, process and synchronous methods. It uses
+bounded app mailboxes, a 200 ms Unix host write timeout and a two-second wait for
+each GPU copy. Lifecycle completions retry for up to five seconds off the UI;
+presentation events can be coalesced. Each published renderer registration owns
+its immutable local texture until its last lease is dropped. Deregistration does
+not wait for the GPU; wgpu retains submitted resources through ordinary renderer
+lifetime handling. The launcher owns the process group and removes remaining
+descendants after normal exit, failure, timeout or interruption.
+
+The original isolated probe is preserved. The experiment adds only a diagnostic
+child PID accessor and the write timeout to its extracted upstream runtime.
+Foreground controls, Home and native host ownership remain PCBcraft input policy;
+providers do not gain electronics commands, project authority or plugin grants.
+
+This is not zero-copy presentation: it adds one GPU copy per published frame.
+No platform parity, foreign-GPU correctness, presentation latency or endurance
+qualification follows from a successful demonstration. Minimized/occluded pacing,
+IME, clipboard platform output and runtime guest theme changes remain unqualified.
+See the [host adapter](hosted-pane-adapter.md) and
+[upstream compatibility probe](embedding-probe.md) for the adjacent boundaries.
+
+The retained [native evidence](../../tools/embedding-probe/cross-process/README.md)
+contains source fingerprints, test/lint logs, the guest Solve/crash/restart checks,
+both-theme captures and the ordinary-editor replay with its baseline mapping.

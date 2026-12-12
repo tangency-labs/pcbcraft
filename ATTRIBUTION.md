@@ -2212,3 +2212,11 @@ MIT OR Apache-2.0 work. Their presentation composes the existing chrome split,
 Craft panel container, buttons and ribbon fitting. No custom generic control,
 external asset or runtime dependency was added. The mock is an in-process worker,
 not a port of SolidCraft's host or a cross-process GPU implementation.
+
+The cross-process pane runner and preparation script are original PCBcraft
+MIT OR Apache-2.0 work. They prepare the previously inspected SolidCraft prototype
+revision noted above, retaining its licenses and recording a diagnostic child
+PID accessor and Unix host-write timeout in the extracted runtime. The runner
+uses its original MockCAE example unchanged and publishes host-owned GPU copies
+through the pane's frame-lease seam. No external EDA source, asset or library data
+was used; no upstream embedding crate enters the normal app dependency graph.

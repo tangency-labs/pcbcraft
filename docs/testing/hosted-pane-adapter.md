@@ -2,8 +2,9 @@
 
 The `experimental-host-pane` feature adds a transient contributed surface beside
 the real editor canvas. The same owned contribution descriptor supplies its
-title and View-ribbon action. The first backend is an original mock worker;
-this is not the SolidCraft CAD editor or the upstream shared-texture transport.
+title and View-ribbon action. The basic example uses an original mock worker. A separate
+[cross-process experiment](cross-process-pane.md) connects the same pane to the
+upstream MockCAE stand-in; neither example embeds the SolidCraft CAD editor.
 
 ## Run the example
 
@@ -48,13 +49,16 @@ timeout and retries lifecycle publication only outside the UI thread.
 
 A full command queue refuses a lifecycle action before changing state. Input
 queue failure cancels the session rather than leaving a silently lost key/button
-release. Focused surface keys are consumed before editor shortcuts, while the
+release. Each pointer press is routed from its own position, with its release retaining
+that owner. Foreground controls and Home keep their input. Focused surface keys
+are consumed before editor shortcuts, while the
 configured host Quit chord stays with PCBcraft. Pointer coordinates are relative
 to the surface. Modal/file operations disable pane actions and revoke its focus.
 IME, clipboard platform output, cursor negotiation, minimized/occluded pacing and
 foreign GPU texture leases are not qualified by this mock adapter.
 
-The current frame type holds an immutable egui-managed texture. It does not
+The basic frame type holds an immutable egui-managed texture. An optional
+`FrameLease` also retains a provider-owned immutable renderer registration. It does not
 claim to solve cross-process GPU ownership or introduce a CPU-copy fallback for
 `craft-embed`. An upstream adapter must supply a qualified resource lease and
 keep its synchronous IPC/teardown away from the UI. See the

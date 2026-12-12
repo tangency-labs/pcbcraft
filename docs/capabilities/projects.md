@@ -38,7 +38,9 @@
 ## Navigation
 
 The opt-in [hosted pane experiment](../testing/hosted-pane-adapter.md) adds an
-original mock surface and a contribution-based View-ribbon action. It is separate
+original mock surface and a contribution-based View-ribbon action. A separate
+[cross-process runner](../testing/cross-process-pane.md) hosts upstream MockCAE
+through the prototype transport. Both are separate
 from default builds; external SolidCraft/FieldCraft guests and a packaged plugin
 workspace/ribbon API remain unimplemented.
 

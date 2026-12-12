@@ -35,7 +35,7 @@ fn hosted_pane_actions_and_focused_keys_share_live_targets_without_editing_the_b
     );
     command(&mut h, "ui.click", json!({"window":0,"target":{"handle":format!("{scope}start")}})).unwrap();
     assert_eq!(finish(&mut h)["state"], "completed");
-    let start = provider.commands.try_iter().find(|command| matches!(command.request, Request::Start)).unwrap();
+    let start = provider.commands.try_iter().find(|command| matches!(command.request, Request::Start { .. })).unwrap();
     provider.publish(Event { generation: start.generation, update: Update::Ready }).unwrap();
     h.run();
     command(&mut h, "ui.click", json!({"window":0,"target":{"handle":format!("{scope}surface")}})).unwrap();
@@ -4066,4 +4066,28 @@ fn named_ratsnest_net_controls_reach_the_view_filter() {
     assert!(!h.state().views.active.board.ratsnest_nets.hides(Some(net)));
     assert!(h.state().views.active.board.ratsnest_nets.hides(Some(nets[1].0)));
     assert_eq!(h.state().session.inspect(), before);
+}
+
+/// Home must keep Escape after a click in the former hosted surface rectangle.
+#[cfg(feature = "experimental-host-pane")]
+#[test]
+fn hosted_pane_cannot_capture_home_input() {
+    use crate::hosted_panes::{Contribution, Event, Port, Request, Update};
+    let mut h = ready();
+    let (port, provider) = Port::channel(&h.ctx);
+    let key = h.state_mut().register_hosted_pane(Contribution { owner: "test".into(), id: "home".into(), title: "Home test".into() }, port).unwrap();
+    h.run();
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":format!("hosted:{key}:start")}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    let generation = provider.commands.try_iter().find(|c| matches!(c.request, Request::Start { .. })).unwrap().generation;
+    provider.publish(Event { generation, update: Update::Ready }).unwrap();
+    h.run();
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":format!("hosted:{key}:surface")}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.state_mut().show_home();
+    h.run();
+    assert!(h.state().home);
+    command(&mut h, "ui.key", json!({"window":0,"key":"Escape"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    assert!(!h.state().home);
 }

@@ -21,12 +21,13 @@ were refused by the focus guard, so input parity there remains unqualified.
 
 The ordinary-editor rendered replay compares base
 `fb4d5a279da3b8e6548bc055bcf78b12c1656a93` with the source fingerprint in
-`host-source-hashes.json`. Only the startup regression test changed after this
-fingerprint; runtime source is unchanged. The candidate enables the feature but
+`host-source-hashes.json`. For the first adapter slice at `c06c8f016`, only the startup regression test
+changed after this fingerprint; its runtime source matched. Later cross-process
+work has separate evidence and does not replace these historical samples. The candidate enables the feature but
 registers no pane. Both runs use the same reference-v1 fixture, Vulkan hardware,
 CI profile and one iteration. Raw reports contain artifact hashes and samples;
 environment files and the comparator output are retained beside them. The
-comparison passed its correctness/threshold checks. A single sample cannot
+comparison passed report validation and comparability checks. A single sample cannot
 establish tail latency, improvement, pane workload cost or Wayland endurance.
 
 Failure-path tests cover rejected registration without replacing the owner,

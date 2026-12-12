@@ -1,0 +1,3 @@
+    Blocking waiting for file lock on build directory
+    Checking pcbcraft-embedding-pane-probe v0.1.0 (/home/travisl/projects/PCBcraft/setup/2026-12-11-craft-embed/cross-process/pane-host)
+    Finished `ci` profile [optimized + debuginfo] target(s) in 2m 45s

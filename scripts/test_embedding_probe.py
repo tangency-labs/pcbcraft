@@ -57,6 +57,31 @@ class ProbeTests(unittest.TestCase):
         self.assertIn("diagnostic", failure.exception.output)
 
     @unittest.skipUnless(sys.platform == "linux", "this process-group assertion uses Linux /proc")
+    @unittest.skipUnless(os.name == "posix", "process-group cleanup is POSIX")
+    def test_normal_host_exit_does_not_leave_its_guest_running(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "normal-guest.pid"
+            descendant = (
+                "import os,pathlib,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid())); time.sleep(30)"
+            )
+            parent = (
+                "import pathlib,subprocess,sys,time; "
+                f"subprocess.Popen([sys.executable,'-c',{descendant!r}]); "
+                f"marker=pathlib.Path({str(marker)!r}); "
+                "deadline=time.monotonic()+5; "
+                "exec('while not marker.exists():\\n if time.monotonic()>deadline: raise RuntimeError(\"guest did not start\")\\n time.sleep(.01)')"
+            )
+            probe.run([sys.executable, "-c", parent], Path(directory), timeout=10)
+            pid = int(marker.read_text())
+            deadline = time.monotonic() + 3
+            while Path(f"/proc/{pid}/status").exists():
+                if "State:\tZ" in Path(f"/proc/{pid}/status").read_text():
+                    break
+                self.assertLess(time.monotonic(), deadline, "guest survived normal host exit")
+                time.sleep(.01)
+
+    @unittest.skipUnless(sys.platform == "linux", "this process-group assertion uses Linux /proc")
     def test_timeout_stops_term_ignoring_descendant_and_preserves_peer(self):
         with tempfile.TemporaryDirectory() as directory:
             marker = Path(directory) / "guest.pid"

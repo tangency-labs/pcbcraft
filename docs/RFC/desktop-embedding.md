@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Status | Draft, open for comment; isolated upstream probe and opt-in mock pane adapter available, no external guest integration or application dependency adoption |
+| Status | Draft, open for comment; isolated upstream probe, opt-in pane adapter and cross-process MockCAE experiment available; no real app guest or normal application dependency adoption |
 | Started | 2026-12-11 |
 | Owner | @travle1 |
 | Tracking | [#1264](https://github.com/tangency-labs/pcbcraft/issues/1264) |
@@ -51,8 +51,19 @@ the original RFC inspection, not the later branch's implementation inventory.
 The [experimental hosted pane adapter](../testing/hosted-pane-adapter.md) now
 exercises a transient pane in the actual editor with an original mock provider.
 It uses one owned contribution descriptor for workspace placement and the View
-ribbon, preserving a seam for #100's future plugin host. The adapter does not
-link `craft-embed`, launch SolidCraft or establish a released plugin interface.
+ribbon, preserving a seam for #100's future plugin host. A separate
+[cross-process runner](../testing/cross-process-pane.md) links the pinned
+prototype to this pane and GPU-copies imported MockCAE frames into immutable
+host-owned textures before upstream can release their source. Normal application
+dependencies remain unchanged. This experiment does not launch SolidCraft,
+establish a released plugin interface or qualify Vulkan external ownership.
+
+A separate [Craft add-in design](https://github.com/dudedagger42/craft-platform-sc/blob/craft/addins-spike-060-transport/docs/craft/PROTOCOL-DESIGN.md)
+reports a reference FieldCraft study/goal demo with host-drawn described UI,
+command capabilities and result overlays. It explicitly lists full UI surfaces
+as unimplemented. Those are author-reported prototype capabilities, not verified
+by this branch. They are relevant to #100's workspace/ribbon/command host and
+future alignment with embedding; no add-in runtime or protocol is adopted here.
 
 The draft separates shared textures and presentation/input messages from design
 updates. Its host starts the guest with a private inherited channel; GPU resource

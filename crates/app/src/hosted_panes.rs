@@ -38,7 +38,7 @@ pub struct Command {
 /// Host intent. Providers translate it to their own transport off the UI thread.
 #[derive(Debug)]
 pub enum Request {
-    Start,
+    Start { visible: bool },
     Stop,
     Visibility(bool),
     Resize { pixels: [u32; 2], scale: f32 },
@@ -58,8 +58,33 @@ pub enum Update {
     /// Immutable texture managed through egui's ordinary texture lifecycle.
     /// Foreign GPU textures need a separately qualified lease adapter.
     Frame(TextureHandle),
+    /// Immutable renderer registration whose owner retains and frees its GPU resource.
+    LeasedFrame(Arc<dyn FrameLease>),
     Stopped,
     Failed(String),
+}
+
+/// A provider-owned immutable frame registration. Dropping the last lease must not
+/// block, join a worker or wait for a GPU. Providers must complete foreign reads
+/// before publishing and retain resources until the renderer no longer needs them.
+pub trait FrameLease: Send + Sync {
+    /// Return a registration in this host's renderer, with the whole texture usable.
+    fn texture_id(&self) -> egui::TextureId;
+}
+
+enum Presentation {
+    Managed(TextureHandle),
+    Leased(Arc<dyn FrameLease>),
+}
+
+impl Presentation {
+    /// Share one paint path while each frame retains its own resource owner.
+    fn id(&self) -> egui::TextureId {
+        match self {
+            Self::Managed(texture) => texture.id(),
+            Self::Leased(lease) => lease.texture_id(),
+        }
+    }
 }
 
 impl std::fmt::Debug for Update {
@@ -67,6 +92,7 @@ impl std::fmt::Debug for Update {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Ready => f.write_str("Ready"),
+            Self::LeasedFrame(frame) => f.debug_tuple("LeasedFrame").field(&frame.texture_id()).finish(),
             Self::Stopped => f.write_str("Stopped"),
             Self::Frame(texture) => f.debug_tuple("Frame").field(&texture.id()).finish(),
             Self::Failed(error) => f.debug_tuple("Failed").field(error).finish(),
@@ -143,9 +169,12 @@ struct Pane {
     phase: Phase,
     generation: u64,
     since: Instant,
-    texture: Option<TextureHandle>,
+    texture: Option<Presentation>,
     rect: Rect,
     focused: bool,
+    pressed: Vec<egui::PointerButton>,
+    layer: Option<egui::LayerId>,
+    widget: Option<egui::Id>,
     visible: bool,
     size: Option<([u32; 2], f32)>,
     notice: Option<String>,
@@ -212,6 +241,9 @@ impl Host {
                 texture: None,
                 rect: Rect::NOTHING,
                 focused: false,
+                pressed: Vec::new(),
+                layer: None,
+                widget: None,
                 visible: true,
                 size: None,
                 notice: None,
@@ -222,17 +254,20 @@ impl Host {
     }
 
     /// Start/stop share one guarded path for ribbon, header and named UI input.
-    fn action(&mut self, key: &str, request: Request) -> Result<(), String> {
+    fn action(&mut self, key: &str, mut request: Request) -> Result<(), String> {
         let pane = self.panes.get_mut(key).ok_or("The contributed pane is unavailable.")?;
         let generation = match request {
-            Request::Start if matches!(pane.phase, Phase::Stopped | Phase::Failed(_)) && !pane.port.cancelled.load(Ordering::Acquire) => {
+            Request::Start { .. } if matches!(pane.phase, Phase::Stopped | Phase::Failed(_)) && !pane.port.cancelled.load(Ordering::Acquire) => {
                 self.next_generation
             }
             Request::Stop if matches!(pane.phase, Phase::Starting | Phase::Running) => pane.generation,
             Request::Visibility(_) => pane.generation,
             _ => return Err("This pane action is unavailable in its current state.".into()),
         };
-        let start = matches!(request, Request::Start);
+        if matches!(request, Request::Start { .. }) {
+            request = Request::Start { visible: pane.visible };
+        }
+        let start = matches!(request, Request::Start { .. });
         let next = if start { self.next_generation.checked_add(1).ok_or("Pane session identities are exhausted.")? } else { self.next_generation };
         let visibility = if let Request::Visibility(shown) = request { Some(shown) } else { None };
         // Nothing changes when a bounded queue refuses the request.
@@ -282,7 +317,8 @@ impl Host {
                 }
                 match event.update {
                     Update::Ready if pane.phase == Phase::Starting => pane.phase = Phase::Running,
-                    Update::Frame(texture) if pane.phase == Phase::Running => pane.texture = Some(texture),
+                    Update::Frame(texture) if pane.phase == Phase::Running => pane.texture = Some(Presentation::Managed(texture)),
+                    Update::LeasedFrame(frame) if pane.phase == Phase::Running => pane.texture = Some(Presentation::Leased(frame)),
                     Update::Stopped => {
                         pane.phase = Phase::Stopped;
                         pane.texture = None;
@@ -315,35 +351,54 @@ impl Host {
     pub(crate) fn input(&mut self, ctx: &Context, enabled: bool, reserved: impl Fn(egui::Key, egui::Modifiers) -> bool) {
         let Some(pane) = self.active.as_ref().and_then(|key| self.panes.get_mut(key)) else { return };
         let old_focus = pane.focused;
-        let over = ctx.input(|input| input.pointer.interact_pos().is_some_and(|at| pane.rect.contains(at)));
-        if !enabled || !pane.visible || pane.phase != Phase::Running || !ctx.input(|input| input.focused) {
+        let active = enabled && pane.visible && pane.phase == Phase::Running && ctx.input(|input| input.focused);
+        let uncovered = |at| pane.rect.contains(at) && pane.layer.is_none_or(|layer| ctx.layer_id_at(at) == Some(layer));
+        let other_widget = ctx.memory(|memory| memory.focused().is_some_and(|id| Some(id) != pane.widget));
+        if !active || other_widget {
             pane.focused = false;
-        } else if ctx.input(|input| input.pointer.any_pressed()) {
-            pane.focused = over;
+            pane.pressed.clear();
+        }
+        let mut events = Vec::new();
+        if active {
+            let origin = pane.rect.min.to_vec2();
+            let pointer = ctx.input(|input| input.pointer.interact_pos());
+            let mut remaining = ctx.input_mut(|input| std::mem::take(&mut input.events));
+            remaining.retain(|event| {
+                match event {
+                    egui::Event::PointerButton { pos, button, pressed, modifiers } => {
+                        let inside = uncovered(*pos);
+                        if *pressed {
+                            pane.focused = inside;
+                            if inside && !pane.pressed.contains(button) {
+                                pane.pressed.push(*button);
+                            }
+                        }
+                        let owned = pane.pressed.contains(button);
+                        if owned {
+                            events.push(egui::Event::PointerButton { pos: *pos - origin, button: *button, pressed: *pressed, modifiers: *modifiers });
+                        }
+                        if !pressed {
+                            pane.pressed.retain(|held| held != button);
+                        }
+                    }
+                    egui::Event::PointerMoved(at) => {
+                        if uncovered(*at) || !pane.pressed.is_empty() {
+                            events.push(egui::Event::PointerMoved(*at - origin));
+                        }
+                    }
+                    egui::Event::Key { key, modifiers, .. } if reserved(*key, *modifiers) => return true,
+                    egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) if pane.focused => {
+                        events.push(event.clone());
+                        return false;
+                    }
+                    egui::Event::MouseWheel { .. } | egui::Event::Zoom(_) if pointer.is_some_and(uncovered) => events.push(event.clone()),
+                    _ => {}
+                }
+                true
+            });
+            ctx.input_mut(|input| input.events = remaining);
         }
         let focused = pane.focused;
-        let mut events = Vec::new();
-        if enabled && pane.visible && pane.phase == Phase::Running {
-            let origin = pane.rect.min.to_vec2();
-            ctx.input_mut(|input| {
-                input.events.retain(|event| {
-                    match event {
-                        egui::Event::Key { key, modifiers, .. } if reserved(*key, *modifiers) => return true,
-                        egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) if focused => {
-                            events.push(event.clone());
-                            return false;
-                        }
-                        egui::Event::PointerMoved(at) if over || focused => events.push(egui::Event::PointerMoved(*at - origin)),
-                        egui::Event::PointerButton { pos, button, pressed, modifiers } if over || (!pressed && old_focus) => {
-                            events.push(egui::Event::PointerButton { pos: *pos - origin, button: *button, pressed: *pressed, modifiers: *modifiers })
-                        }
-                        egui::Event::MouseWheel { .. } | egui::Event::Zoom(_) if over => events.push(event.clone()),
-                        _ => {}
-                    }
-                    true
-                })
-            });
-        }
         if (!events.is_empty() || old_focus != focused)
             && pane.port.commands.try_send(Command { generation: pane.generation, request: Request::Input { events, focused } }).is_err()
         {
@@ -374,7 +429,7 @@ impl Host {
             ui.horizontal(|ui| {
                 let start = matches!(pane.phase, Phase::Stopped | Phase::Failed(_)) && !pane.port.cancelled.load(Ordering::Acquire);
                 if controls::named_button(ui, start, "Start", format!("hosted:{key}:start")).clicked() {
-                    action = Some(Request::Start);
+                    action = Some(Request::Start { visible: pane.visible });
                 }
                 if controls::named_button(ui, matches!(pane.phase, Phase::Starting | Phase::Running), "Stop", format!("hosted:{key}:stop")).clicked()
                 {
@@ -397,6 +452,11 @@ impl Host {
             let (rect, response) = ui.allocate_exact_size(ui.available_size().max(egui::vec2(1.0, 1.0)), egui::Sense::click_and_drag());
             automation::publish_enabled(ui, &response, format!("hosted:{key}:surface"), pane.phase == Phase::Running);
             pane.rect = rect;
+            pane.layer = Some(ui.layer_id());
+            pane.widget = Some(response.id);
+            if pane.focused {
+                response.request_focus();
+            }
             if let Some(texture) = &pane.texture {
                 ui.painter().image(texture.id(), rect, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
             }

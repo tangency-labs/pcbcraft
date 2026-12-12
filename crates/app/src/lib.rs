@@ -1818,7 +1818,8 @@ impl PcbApp {
         }
         #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
         if self.views.host == editor_layout::HostId::ROOT {
-            self.hosted_panes.ribbon(ui);
+            let enabled = matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
+            ui.add_enabled_ui(enabled, |ui| self.hosted_panes.ribbon(ui));
         }
     }
 
@@ -3764,9 +3765,15 @@ impl PcbApp {
             }
             self.hosted_panes.poll(&ctx);
             let keymap = &self.keymap;
-            self.hosted_panes.input(&ctx, matches!(self.dialog, Dialog::None) && !self.files.busy(), |key, modifiers| {
-                keymap.matches_key_event(keymap::FILE_QUIT, key, modifiers)
-            });
+            self.hosted_panes.input(
+                &ctx,
+                self.views.host == editor_layout::HostId::ROOT
+                    && !self.home
+                    && matches!(self.dialog, Dialog::None)
+                    && !self.files.busy()
+                    && !self.project_action_pending(),
+                |key, modifiers| keymap.matches_key_event(keymap::FILE_QUIT, key, modifiers),
+            );
         }
         // Apply source availability before restored readers capture their catalog generation.
         self.sync_library_preferences();

@@ -1,0 +1,38 @@
+
+running 34 tests
+test tests::split_editors::a_single_pane_still_navigates_under_the_pointer ... ok
+test tests::split_editors::a_floating_window_over_the_inactive_pane_keeps_its_wheel ... ok
+test tests::split_editors::returning_to_a_pane_does_not_revive_its_wire_gesture ... ok
+test tests::split_editors::browser_follow_reveals_wire_bounds_in_the_uncovered_target ... ok
+test tests::split_editors::split_layout_preserves_views_and_fits_narrow_windows ... ok
+test tests::split_editors::right_drag_pan_over_the_inactive_pane_keeps_focus ... ok
+test tests::split_editors::an_overlay_does_not_activate_the_pane_under_its_text_field ... ok
+test tests::split_editors::hovering_the_inactive_pane_navigates_it_without_focus ... ok
+test tests::split_editors::opening_and_reopening_a_split_copies_the_active_camera ... ok
+test tests::split_editors::context_menu_modal_blocks_same_frame_follow ... ok
+test tests::split_editors::moving_in_the_second_pane_repaints_both_canvases ... ok
+test tests::split_editors::a_reopened_preferences_dropdown_takes_the_new_pick ... ok
+test tests::split_editors::browser_and_home_preserve_view_identity_and_project_state ... ok
+test tests::split_editors::modal_and_replacement_keep_both_views_on_the_current_project ... ok
+test tests::split_editors::select_all_shortcut_targets_only_the_focused_schematic_pane ... ok
+test tests::split_editors::browser_highlights_prune_deleted_targets_and_reset_on_reopen ... ok
+test tests::split_editors::a_press_focuses_the_pane_it_lands_in_within_the_frame ... ok
+test tests::split_editors::mixed_schematic_and_board_panes_navigate_under_the_pointer ... ok
+test tests::split_editors::ribbon_grids_follow_top_panes_and_grid_visibility ... ok
+test tests::split_editors::right_click_on_the_inactive_pane_focuses_it_and_opens_its_menu ... ok
+test tests::split_editors::split_views_keep_navigation_and_selection_but_share_undo ... ok
+test tests::split_editors::linked_highlights_are_visible_without_becoming_edit_selections ... ok
+test tests::split_editors::parts_drag_cannot_place_into_an_inactive_pane ... ok
+test tests::split_editors::panels_stay_put_and_tabs_name_the_sheet_in_both_views ... ok
+test tests::split_editors::a_focusing_press_decides_focus_over_an_earlier_middle_press ... ok
+test tests::split_editors::single_view_reclaims_the_header_and_panel_clearance ... ok
+test tests::split_editors::pane_headers_meet_their_canvases_in_both_split_orientations ... ok
+test tests::split_editors::hidden_split_grids_still_snap_in_each_view ... ok
+test tests::split_editors::a_primary_press_decides_focus_over_a_right_press_in_the_same_frame ... ok
+test tests::split_editors::view_settings_support_cancel_apply_defaults_and_search ... ok
+test tests::split_editors::grid_opacity_reaches_both_views_without_changing_editor_state ... ok
+test tests::split_editors::delayed_selection_reveals_are_discarded_when_their_context_changes ... ok
+test tests::split_editors::selection_follow_respects_direction_and_never_locks_the_camera ... ok
+test tests::split_editors::box_selection_and_atomic_group_edits_work_in_each_pane ... ok
+
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 2439 filtered out; finished in 0.93s

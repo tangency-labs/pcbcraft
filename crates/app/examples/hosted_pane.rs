@@ -35,7 +35,8 @@ fn mock_provider(ctx: egui::Context, provider: Provider) {
         };
         let Command { generation: requested, request } = command;
         let repaint = match request {
-            Request::Start => {
+            Request::Start { visible: shown } => {
+                visible = shown;
                 generation = requested;
                 running = true;
                 if !publish(&provider, Event { generation, update: Update::Ready }) {
@@ -97,7 +98,10 @@ fn main() -> eframe::Result {
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/sensor-node/project.json"));
     let options = eframe::NativeOptions {
         persist_window: false,
-        viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 900.0]),
+        viewport: pcbcraft_app::desktop_window_chrome(
+            egui::ViewportBuilder::default().with_inner_size([1400.0, 900.0]).with_min_inner_size(pcbcraft_app::MAIN_WINDOW_MIN_SIZE),
+        ),
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration::default().with_surface_config(eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY),
         ..Default::default()
     };
     eframe::run_native(
@@ -105,6 +109,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let mut app = Box::new(pcbcraft_app::PcbApp::new(cc));
+            app.set_integrated_titlebar(true);
             let (port, provider) = Port::channel(&cc.egui_ctx);
             app.register_hosted_pane(
                 Contribution { owner: "pcbcraft".into(), id: "host-adapter-demo".into(), title: "Host adapter demo".into() },

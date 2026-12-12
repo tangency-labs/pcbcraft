@@ -1,0 +1,7 @@
+{
+  "revision": "c06c8f016a97673520dad2a2dd90e746c6465765",
+  "report": "host-after.json",
+  "source_fingerprint": "host-source-hashes.json",
+  "reused_existing_record": true,
+  "scope": "one ordinary-editor replay, feature enabled, no pane; correctness/comparability, no latency threshold"
+}
