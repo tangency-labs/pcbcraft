@@ -179,17 +179,18 @@ fn keep_wires_refuses_a_pin_outside_the_junction_bounds() {
     let mut s = Session::default();
     s.apply("project.new", &json!({})).unwrap();
     let edge = crate::schematic::MAX_CENTER_NM;
-    for x in [edge, edge - 20 * GRID_NM] {
-        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    for y in [0, 20 * GRID_NM] {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":edge,"y_nm":y,"expected_revision":s.revision()})).unwrap();
     }
     s.apply(
         DRAW_WIRE,
-        &json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"},"bends":[],"auto_heal":false,"expected_revision":s.revision()}),
+        &json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"2"},"bends":[],"auto_heal":false,"expected_revision":s.revision()}),
     )
     .unwrap();
     let saved = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     s.open_snapshot(persistence::decode_documents(&saved).unwrap());
     let before = s.snapshot().unwrap();
+    assert_eq!(before.wires().len(), 1);
     let pin = before.endpoint_position(before.wires()[0].endpoints()[0]).unwrap();
     assert!(pin.x_nm > edge);
     let revision = s.revision();
