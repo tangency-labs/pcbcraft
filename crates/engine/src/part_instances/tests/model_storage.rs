@@ -539,3 +539,66 @@ fn bytes_only_a_restricted_model_uses_are_dropped() {
     assert_eq!(snapshot.asset_payload(&asset(BODY)), None, "bytes only a restricted model uses were kept");
     assert_eq!(snapshot.asset_payload(&asset(TALL)), Some(TALL));
 }
+
+/// Place the built-in voltage source and give it its own source settings, which need
+/// project/71 or newer. Returns the settings as stored.
+fn add_simulation_source(session: &mut Session) -> crate::schematic::source::SourceSettings {
+    use crate::schematic::source::{VoltageSource, Wave};
+    let source = session.libraries.latest_symbol("simulation", "voltage-source").unwrap();
+    let params = json!({"library":"simulation","definition":"voltage-source","definition_revision":source.revision(),
+        "definition_digest":sources::symbol_digest(&source).unwrap(),"x_nm":0,"y_nm":20_000_000});
+    apply(session, crate::PLACE_SYMBOL, params);
+    let symbol = session.project().unwrap().symbols().last().unwrap().id().to_string();
+    let settings = VoltageSource { dc: 3.0, ac: 0.0, phase_deg: 0.0, wave: Wave::Constant };
+    apply(session, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"simulation_source":settings}));
+    simulation_sources(session.project().unwrap())[0]
+}
+
+/// The simulation source settings of every placed part, in project order.
+fn simulation_sources(project: &crate::Project) -> Vec<crate::schematic::source::SourceSettings> {
+    project.components().filter_map(|part| part.simulation_source).collect()
+}
+
+/// A project with simulation source settings and no model storage setting stays project/71:
+/// it reopens with its settings, and an unchanged save writes the same bytes.
+#[test]
+fn a_simulation_only_project_stays_project_71() {
+    let mut session = fixture(&[("resistor-body", BODY, "allowed")], library(&[BODY]));
+    let settings = add_simulation_source(&mut session);
+    let native = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(document_format(&native[ENTRY_POINT]).as_deref(), Some(SIMULATION_FORMAT));
+    assert!(!String::from_utf8_lossy(&native[ENTRY_POINT]).contains("model_storage"));
+    assert!(!native.keys().any(|path| path.starts_with("assets/")));
+
+    let reopened = decode_documents(&native).unwrap();
+    assert_eq!(simulation_sources(&reopened), vec![settings]);
+    assert!(has_current_write_formats(&native, &reopened));
+    assert_eq!(encode_documents(reopened).unwrap(), native);
+}
+
+/// Simulation source settings and embedded models save together under project/72 and
+/// container/4, reopen offline with both, and an unchanged save writes the same bytes.
+#[test]
+fn simulation_sources_and_embedded_models_save_and_reopen_together() {
+    let mut session = fixture(&[("resistor-body", BODY, "allowed")], library(&[BODY]));
+    let settings = add_simulation_source(&mut session);
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+    session.execute(sources::REMOVE, &json!({"source":"native-parts"})).unwrap();
+    let native = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(document_format(&native[ENTRY_POINT]).as_deref(), Some(STORAGE_FORMAT));
+    assert_eq!(native.get(&asset(BODY)).map(Vec::as_slice), Some(BODY));
+
+    let reopened = decode_documents(&native).unwrap();
+    assert_eq!(reopened.asset_payload(&asset(BODY)), Some(BODY));
+    assert_eq!(simulation_sources(&reopened), vec![settings]);
+    assert!(has_current_write_formats(&native, &reopened));
+    assert_eq!(encode_documents(reopened).unwrap(), native);
+
+    let packed = encode_packed(session.snapshot().unwrap()).unwrap();
+    let manifest: Json = serde_json::from_slice(&unzip(&packed)["manifest.json"]).unwrap();
+    assert_eq!(manifest["format"], "pcbcraft-container/4");
+    let unpacked = decode_packed(&packed).unwrap();
+    assert_eq!(unpacked.documents, native);
+    assert_eq!(simulation_sources(&unpacked.project), vec![settings]);
+    assert_eq!(encode_packed(unpacked.project).unwrap(), packed);
+}
