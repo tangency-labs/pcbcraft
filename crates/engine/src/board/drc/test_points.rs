@@ -74,6 +74,10 @@ impl Requirement {
         if !value.is_object() {
             return Err(invalid("must be an object with a purpose".into()));
         }
+        // Serde also reads a unit variant from a one-key object; the schema allows only strings.
+        if value.get("purpose").is_some_and(|purpose| !purpose.is_string()) {
+            return Err(invalid("purpose must be assembly or fabrication".into()));
+        }
         let raw: Raw = serde_json::from_value(value.clone()).map_err(|error| invalid(error.to_string()))?;
         if raw.default > MAX_REQUIRED || raw.nets.values().any(|count| *count > MAX_REQUIRED) {
             return Err(invalid(format!("counts must be from 0 to {MAX_REQUIRED}")));
@@ -104,6 +108,7 @@ impl Requirement {
         }
     }
 
+    /// The purpose as the request spells it: `assembly` or `fabrication`.
     fn purpose_name(&self) -> &'static str {
         match self.purpose {
             Purpose::Assembly => "assembly",

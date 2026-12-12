@@ -133,6 +133,7 @@ fn malformed_requirements_are_refused() {
     for requirement in [
         json!({"default":1}),
         json!({"purpose":"probe","default":1}),
+        json!({"purpose":{"assembly":null},"default":1}),
         json!({"purpose":"assembly","default":-1}),
         json!({"purpose":"assembly","default":1,"nets":{"NO SUCH NET":1}}),
         json!({"purpose":"assembly","default":1,"extra":true}),
