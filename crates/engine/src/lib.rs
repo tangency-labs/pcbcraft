@@ -6295,10 +6295,23 @@ impl Project {
     }
 
     /// Copy this snapshot under another name, for a save that names the project after its file.
-    /// The name is trimmed and checked like `project.rename`'s; an invalid one is an error and
-    /// the copy shares every other collection with this snapshot.
+    /// Uses the same validation as `project.rename` and reconciles nets if electrical
+    /// name substitution changes.
     pub fn renamed(&self, name: &str) -> Result<Self, CommandError> {
-        Ok(Self { name: name_param(&json!({"name": name}))?, ..self.clone() })
+        self.with_checked_name(name_param(&json!({"name": name}))?)
+    }
+
+    /// Change the name and keep cached connectivity only when all electrical names stay equal.
+    fn with_checked_name(&self, name: String) -> Result<Self, CommandError> {
+        let mut next = Self { name, ..self.clone() };
+        if self.name != next.name && self.electrical_names_change(&next) {
+            next.named_graph = Arc::default();
+            for sheet in Arc::make_mut(&mut next.sheets) {
+                sheet.connectivity = Arc::default();
+            }
+            next.reconcile_nets(Some(self))?;
+        }
+        Ok(next)
     }
 
     /// Whether two snapshots share terminal groups and readable pin/net presentation.
@@ -6607,8 +6620,10 @@ impl Session {
             }
             let mut next = Project::clone(project);
             let occurrences_adopted = next.adopt_occurrence_metadata(saved);
-            if project.name == original.name {
-                next.name = saved.name.clone();
+            if project.name == original.name
+                && let Ok(renamed) = next.with_checked_name(saved.name.clone())
+            {
+                next = renamed;
             }
             if let Some(saved_layout) = &saved.layout {
                 if next.layout.is_none() {
@@ -8267,13 +8282,10 @@ impl Session {
                 self.erc = None;
             }
             "project.rename" => {
-                // The name is metadata: publish it without preparing connectivity, so the
-                // candidate keeps every shared board, sheet and net collection and a completed
-                // copper pour stays current.
                 let name = name_param(params)?;
-                let mut project = self.open_project()?.clone();
-                if project.name != name {
-                    project.name = name;
+                let previous = self.open_project()?;
+                if previous.name != name {
+                    let project = previous.with_checked_name(name)?;
                     self.publish_prepared_change(project, 0);
                 }
             }

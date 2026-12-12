@@ -215,7 +215,15 @@ pub(super) fn paint(
             let chosen = selected == Some((Kind::SheetPin, pin.label.id));
             let (stroke, text_color) =
                 if chosen { (Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent), tokens.accent) } else { (stroke, tokens.text) };
-            let ink = pin_ink(painter, bounds, camera.screen(point, rect), pin.edge, &project.resolved_net_name(&pin.label.name), step, text_color);
+            let ink = pin_ink(
+                painter,
+                bounds,
+                camera.screen(point, rect),
+                pin.edge,
+                &project.resolved_sheet_pin_name(block, &pin.label.name),
+                step,
+                text_color,
+            );
             painter.line_segment(ink.stub, stroke);
             if let Some((text, galley)) = ink.text {
                 painter.galley(text.min, galley, text_color);
@@ -297,7 +305,7 @@ pub(super) fn bounds(painter: &Painter, project: &Project, camera: &Camera, rect
                 block_rect(project, block, camera, rect),
                 camera.screen(pin.at, rect),
                 pin.edge,
-                &project.resolved_net_name(&pin.label.name),
+                &project.resolved_sheet_pin_name(block, &pin.label.name),
                 step,
                 color,
             );
@@ -380,7 +388,7 @@ fn pin_at<'a>(
                     bounds,
                     camera.screen(pin.at, rect),
                     pin.edge,
-                    &project.resolved_net_name(&pin.label.name),
+                    &project.resolved_sheet_pin_name(block, &pin.label.name),
                     step,
                     egui::Color32::PLACEHOLDER,
                 );

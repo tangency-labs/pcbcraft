@@ -280,7 +280,7 @@ impl Drawing {
     /// Properties, commands or persistence. Unknowns remain visible; invalid or excessive
     /// single-line output retains the original text instead of creating unbounded geometry.
     pub fn resolved<'a>(&'a self, project: &crate::Project) -> std::borrow::Cow<'a, Self> {
-        let Some(style) = self.text.as_ref().filter(|text| crate::parameters::has_references(&text.content)) else {
+        let Some(style) = self.text.as_ref().filter(|text| crate::parameters::needs_resolution(&text.content)) else {
             return std::borrow::Cow::Borrowed(self);
         };
         let shown = project.resolve_text(None, &style.content).text;

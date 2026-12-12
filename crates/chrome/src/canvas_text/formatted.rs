@@ -74,8 +74,28 @@ pub(super) fn layout(painter: &Painter, mut job: LayoutJob) -> Arc<Galley> {
         if placed.ends_with_newline {
             cursor += 1;
         }
+        // Insert bars immediately before the glyphs so text-color overrides include them.
+        // Keeping their indices before every glyph also keeps color-glyph detection accurate.
+        let insertion = row.visuals.glyph_vertex_range.start;
+        let previous_len = row.visuals.mesh.vertices.len();
         for (rect, color) in bars {
             row.visuals.mesh.add_colored_rect(rect, color);
+        }
+        let extra = row.visuals.mesh.vertices.len() - previous_len;
+        if extra != 0 {
+            row.visuals.mesh.vertices[insertion..].rotate_right(extra);
+            for index in &mut row.visuals.mesh.indices {
+                let old = *index as usize;
+                if old >= previous_len {
+                    *index = (insertion + old - previous_len) as u32;
+                } else if old >= insertion {
+                    *index += extra as u32;
+                }
+            }
+            for glyph in &mut row.glyphs {
+                glyph.first_vertex += extra as u32;
+            }
+            row.visuals.glyph_vertex_range.end += extra;
         }
         let bounds = row.visuals.mesh.calc_bounds();
         let lift = -bounds.top().min(0.);

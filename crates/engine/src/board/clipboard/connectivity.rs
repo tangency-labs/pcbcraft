@@ -15,6 +15,10 @@ pub(super) fn validate(project: &Project, circuits: &[Circuit], components: &BTr
     let mut globals = BTreeMap::<(usize, usize), BTreeSet<String>>::new();
     for (index, circuit) in circuits.iter().enumerate() {
         let p = &circuit.fragment.project;
+        let source = project
+            .for_sheet(crate::SheetTarget { project: project.id, sheet: circuit.source_sheet })
+            .ok_or_else(|| invalid("copied circuit source sheet is unavailable"))?;
+        validate_names(p, &source, p, "")?;
         let graph = p.electrical_connectivity();
         for terminal in p.symbols().iter().flat_map(|s| s.terminals()).filter(|t| selected.contains(t)) {
             let group = graph.net_index_for(terminal);
@@ -77,6 +81,27 @@ pub(super) fn validate(project: &Project, circuits: &[Circuit], components: &BTr
             return Err(invalid(
                 "PCB copy would lose an internal connection. Include the connecting components or copy the complete schematic subtree first.",
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Verify that moving authored expressions into a new context preserves the copied names.
+/// The optional duplicate suffix belongs to both the authored and effective names.
+pub(super) fn validate_names(fragment: &Project, source: &Project, destination: &Project, suffix: &str) -> Result<(), CommandError> {
+    let names = fragment
+        .net_labels()
+        .iter()
+        .filter(|label| label.style.contact())
+        .map(|label| label.name.as_str())
+        .chain(fragment.power_terminals().map(|(_, name, _)| name));
+    for name in names.filter(|name| name.contains("${")) {
+        let authored = format!("{name}{suffix}");
+        let expected = format!("{}{suffix}", source.resolved_net_name(name));
+        if destination.resolved_net_name(&authored) != expected {
+            return Err(invalid(format!(
+                "PCB copy or paste would change the electrical name {name:?}. Use a destination with matching text variables."
+            )));
         }
     }
     Ok(())

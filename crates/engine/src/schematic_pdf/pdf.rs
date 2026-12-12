@@ -13,7 +13,7 @@ const GLYPH_STROKE: f64 = 70.;
 pub(crate) struct Page {
     size: [f64; 2],
     ink: String,
-    codes: BTreeMap<char, usize>,
+    codes: BTreeMap<(char, bool), usize>,
     glyphs: Vec<Glyph>,
     links: Vec<Link>,
 }
@@ -110,7 +110,7 @@ impl Page {
     pub(crate) fn text_width(&mut self, height: f64, text: &str) -> Result<f64, PdfError> {
         let mut width = 0.;
         for c in text.chars() {
-            let i = self.code(c)?;
+            let i = self.code(c, true)?;
             width += self.glyphs[i].width;
         }
         Ok(width * height / 1000.)
@@ -119,12 +119,22 @@ impl Page {
     /// Emit real text. The glyph codes only address the drawn face; a ToUnicode map independently
     /// preserves the original scalars for selection and search, including missing-glyph fallbacks.
     pub(crate) fn text(&mut self, at: [f64; 2], height: f64, angle: f64, align: TextAlign, text: &str) -> Result<(), PdfError> {
+        self.text_run(at, height, angle, align, text, true)
+    }
+
+    /// Emit selectable characters with the usual advances and Unicode map but no glyph ink.
+    pub(crate) fn searchable_text(&mut self, at: [f64; 2], height: f64, angle: f64, align: TextAlign, text: &str) -> Result<(), PdfError> {
+        self.text_run(at, height, angle, align, text, false)
+    }
+
+    /// Encode visible or blank glyphs into the same text positioning and Unicode machinery.
+    fn text_run(&mut self, at: [f64; 2], height: f64, angle: f64, align: TextAlign, text: &str, visible: bool) -> Result<(), PdfError> {
         let (sin, cos) = angle.sin_cos();
         for (row, line) in text.lines().enumerate() {
             if line.is_empty() {
                 continue;
             }
-            let codes = line.chars().map(|c| self.code(c)).collect::<Result<Vec<_>, _>>()?;
+            let codes = line.chars().map(|c| self.code(c, visible)).collect::<Result<Vec<_>, _>>()?;
             let width: f64 = codes.iter().map(|&i| self.glyphs[i].width * height / 1000.).sum();
             let x = match align {
                 TextAlign::Start => 0.,
@@ -146,9 +156,9 @@ impl Page {
         Ok(())
     }
 
-    /// Assign each Unicode scalar once, in stable first-use order.
-    fn code(&mut self, c: char) -> Result<usize, PdfError> {
-        if let Some(&code) = self.codes.get(&c) {
+    /// Assign each visible or blank form of a Unicode scalar in stable first-use order.
+    fn code(&mut self, c: char, visible: bool) -> Result<usize, PdfError> {
+        if let Some(&code) = self.codes.get(&(c, visible)) {
             return Ok(code);
         }
         let glyph = stroke_glyph(c).ok_or(PdfError::FontUnavailable)?;
@@ -165,14 +175,16 @@ impl Page {
         });
         let [l, b, r, t] = bounds;
         let mut program = format!("{width:.0} 0 {l:.0} {b:.0} {r:.0} {t:.0} d1\n{GLYPH_STROKE} w 1 J 1 j\n");
-        for line in glyph.paths {
-            if path(&mut program, line.iter().map(|[x, y]| [x * scale, y * scale])) {
-                program.push_str("S\n");
+        if visible {
+            for line in glyph.paths {
+                if path(&mut program, line.iter().map(|[x, y]| [x * scale, y * scale])) {
+                    program.push_str("S\n");
+                }
             }
         }
         let code = self.glyphs.len();
         self.glyphs.push(Glyph { unicode: c, width, bounds, program });
-        self.codes.insert(c, code);
+        self.codes.insert((c, visible), code);
         Ok(code)
     }
 

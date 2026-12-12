@@ -361,8 +361,10 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
     }
     serde_json::from_slice::<Header>(entry).ok().is_some_and(|header| {
         header.format == VARIANT_PROJECT_FORMAT
-            || (matches!(header.format.as_str(), MODEL_PROJECT_FORMAT | SIMULATION_PROJECT_FORMAT | STORAGE_PROJECT_FORMAT | VARIABLE_NET_PROJECT_FORMAT)
-                && header.assembly_variants.is_some())
+            || (matches!(
+                header.format.as_str(),
+                MODEL_PROJECT_FORMAT | SIMULATION_PROJECT_FORMAT | STORAGE_PROJECT_FORMAT | VARIABLE_NET_PROJECT_FORMAT
+            ) && header.assembly_variants.is_some())
     })
 }
 

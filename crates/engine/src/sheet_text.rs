@@ -102,7 +102,7 @@ impl Text {
     /// Resolve a disposable display/output note in its addressed sheet. Authored text stays
     /// editable and unchanged; values exceeding note limits retain their original expression.
     pub fn resolved<'a>(&'a self, project: &Project) -> std::borrow::Cow<'a, Self> {
-        if !crate::parameters::has_references(&self.text) {
+        if !crate::parameters::needs_resolution(&self.text) {
             return std::borrow::Cow::Borrowed(self);
         }
         let shown = project.resolve_text(Some(project.sheet_target()), &self.text).text;

@@ -155,11 +155,12 @@ fn glyph(c: char) -> &'static str {
 }
 
 /// Lay out centered lettering with exact overall ink height and stroke width. Letter spacing
-/// is 0.2 times height; all paths remain physical geometry before any viewport projection.
+/// scales with the run height. Scripts shift from the common baseline, and overbars add
+/// physical strokes. Malformed or over-budget markup retains literal glyphs.
 pub(super) fn legacy_lettering(text: &str, top: i64, style: Settings) -> Vec<Vec<Point>> {
     if pcbcraft_text::has_markup(text) {
         let runs = pcbcraft_text::runs(text);
-        if runs.iter().any(|run| run.format != pcbcraft_text::Format::default()) {
+        if !matches!(runs.as_slice(), [run] if run.text == text && run.format == pcbcraft_text::Format::default()) {
             let h = style.text_height_nm as f64;
             let total: f64 = runs.iter().map(|run| run.text.chars().count() as f64 * h * f64::from(run.format.scale)).sum();
             let mut cursor = -total / 2.;
@@ -173,12 +174,20 @@ pub(super) fn legacy_lettering(text: &str, top: i64, style: Settings) -> Vec<Vec
                     ..style
                 };
                 // Runs contain literal text only; call the unchanged primitive directly.
-                paths.extend(legacy_plain(run.text, top - (f64::from(run.format.rise) * h).round() as i64, inner).into_iter().map(|mut path| {
-                    for point in &mut path {
-                        point.x_nm += (cursor + width / 2.).round() as i64;
-                    }
-                    path
-                }));
+                paths.extend(
+                    legacy_plain(
+                        run.text,
+                        top + style.text_height_nm - inner.text_height_nm - (f64::from(run.format.rise) * h).round() as i64,
+                        inner,
+                    )
+                    .into_iter()
+                    .map(|mut path| {
+                        for point in &mut path {
+                            point.x_nm += (cursor + width / 2.).round() as i64;
+                        }
+                        path
+                    }),
+                );
                 if let Some(rise) = run.format.overbar {
                     let y_nm = top + style.text_height_nm - (f64::from(rise) * h).round() as i64;
                     paths.push(vec![Point { x_nm: cursor.round() as i64, y_nm }, Point { x_nm: (cursor + width).round() as i64, y_nm }]);

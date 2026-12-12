@@ -327,6 +327,11 @@ pub fn has_references(text: &str) -> bool {
     (text.contains('@') || text.contains("${")) && pieces(text).iter().any(|piece| matches!(piece, Piece::Reference { .. } | Piece::Variable { .. }))
 }
 
+/// Whether text needs substitution or contains a literal-at escape.
+pub fn needs_resolution(text: &str) -> bool {
+    text.contains("@@") || has_references(text)
+}
+
 /// A text with its references replaced.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Resolved {
@@ -547,8 +552,9 @@ impl Project {
     }
 
     /// Replace every reference in `text` with its value as shown on `sheet` (`None` for a text
-    /// that belongs to no sheet, which can name only `@project`). References that name nothing,
-    /// nest deeper than a few levels, come after the resolution has expanded [`MAX_EXPANSIONS`]
+    /// that belongs to no sheet). Without a sheet, project references and unique component
+    /// cross-references still resolve, while sheet and page variables require a sheet. References
+    /// that are unknown, nest deeper than a few levels, come after the resolution has expanded [`MAX_EXPANSIONS`]
     /// references, or whose value would take the result past [`MAX_RESOLVED_LEN`] bytes, stay as
     /// typed and are listed in [`Resolved::unknown`]. The result is never longer than that limit
     /// or `text` itself, whichever is longer.
@@ -642,6 +648,7 @@ impl Project {
                     self.parameter_value(Scope::Sheet, Some(sheet), name)
                 }
                 Some(Scope::Project) => self.parameter_value(Scope::Project, Some(sheet), name),
+                None if matches!(name, "#" | "##") => None,
                 None => {
                     if let Some(key) = variable_sheet_key(name) {
                         reached.borrow_mut().insert(key.into());

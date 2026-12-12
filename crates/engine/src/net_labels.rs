@@ -114,6 +114,41 @@ impl Project {
         std::borrow::Cow::Owned(resolved.text)
     }
 
+    /// Resolve a pin label in the child sheet that owns it.
+    pub fn resolved_sheet_pin_name<'a>(&self, block: &crate::hierarchy::SheetSymbol, name: &'a str) -> std::borrow::Cow<'a, str> {
+        if !name.contains("${") {
+            return std::borrow::Cow::Borrowed(name);
+        }
+        self.for_sheet(crate::SheetTarget { project: self.id, sheet: block.child })
+            .map_or(std::borrow::Cow::Borrowed(name), |child| child.resolved_net_name(name))
+    }
+
+    /// Compare variable-based electrical names before and after a metadata change.
+    /// Literal-only sheets need no projection or resolution.
+    pub(crate) fn electrical_names_change(&self, next: &Self) -> bool {
+        self.sheets().enumerate().any(|(index, info)| {
+            let sheet = &self.sheets[index];
+            let mut names = sheet
+                .net_labels
+                .iter()
+                .filter(|label| label.style.contact())
+                .map(|label| label.name.as_str())
+                .chain(sheet.labels.iter().map(|label| label.name.as_str()))
+                .chain(
+                    sheet
+                        .symbols
+                        .iter()
+                        .filter(|symbol| symbol.definition.power_terminal().is_some())
+                        .filter_map(|symbol| self.components.get(&symbol.component).map(|part| part.value())),
+                )
+                .filter(|name| name.contains("${"));
+            let Some(first) = names.next() else { return false };
+            let Some(before) = self.for_sheet(info.target) else { return false };
+            let Some(after) = next.for_sheet(info.target) else { return true };
+            std::iter::once(first).chain(names).any(|name| before.resolved_net_name(name) != after.resolved_net_name(name))
+        })
+    }
+
     /// Whether names, hierarchy or multi-unit parts require project-wide electrical resolution.
     pub(crate) fn requires_project_graph(&self) -> bool {
         self.sheets.iter().any(|sheet| {
@@ -250,7 +285,9 @@ impl Project {
                 links.push([end, end]);
                 let name = project.resolved_net_name(&label.name).into_owned();
                 names.insert(end, (1, name.clone()));
-                local.insert(name, end);
+                if let Some(previous) = local.insert(name, end) {
+                    links.push([previous, end]);
+                }
             }
             for block in project.sheet_symbols() {
                 links.extend(project.sheet_pins(block).map(|pin| [WireEndpoint::SheetPin(pin.label.id), WireEndpoint::Label(pin.label.id)]));

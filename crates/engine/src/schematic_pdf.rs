@@ -252,13 +252,17 @@ impl Drawing {
     /// Anchor regular text at its mid height; angles are counter-clockwise on the finished page.
     fn text(&mut self, at: Point, height: i64, degrees: u16, align: TextAlign, text: &str) -> Result<(), PdfError> {
         if pcbcraft_text::has_markup(text) {
-            let note = crate::sheet_text::Text { id: 0, text: text.into(), at, rotation: degrees, height_nm: height, align };
-            for graphic in note.graphics() {
-                for path in graphic.paths() {
-                    self.path(path, graphic.stroke_nm, false, Fill::None);
-                }
+            use crate::library_graphics::{Geometry, Graphic};
+            let graphic = Graphic {
+                geometry: Geometry::Text { at, text: text.into(), height_nm: height, rotation: (360 - degrees) % 360, align },
+                stroke_nm: (height / 8).max(1),
+                fill: Fill::None,
+            };
+            for path in graphic.paths() {
+                self.path(path, graphic.stroke_nm, false, Fill::None);
             }
-            return Ok(());
+            let logical: String = pcbcraft_text::runs(text).iter().map(|run| run.text).collect();
+            return self.pdf.searchable_text(self.point(at), pt(height), f64::from(degrees).to_radians(), align, &logical);
         }
         self.pdf.text(self.point(at), pt(height), f64::from(degrees).to_radians(), align, text)
     }
@@ -565,7 +569,7 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
                 PinEdge::Bottom => (0, -GRID_NM, along, -LABEL_NM),
             };
             page.path([pin.at, add(pin.at, dx, dy)], STROKE_NM, false, Fill::None);
-            page.text(add(pin.at, dx, dy + gap), LABEL_NM, 0, align, &sheet.resolved_net_name(&pin.label.name))?;
+            page.text(add(pin.at, dx, dy + gap), LABEL_NM, 0, align, &sheet.resolved_sheet_pin_name(block, &pin.label.name))?;
         }
     }
     Ok(())

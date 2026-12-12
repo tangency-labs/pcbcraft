@@ -788,12 +788,15 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
     let is_removed_port = |end: WireEndpoint| matches!(end, WireEndpoint::Label(id) | WireEndpoint::SheetPin(id) if child_label_ids.contains(&id));
 
     let mut removed_ports_by_net: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    let child_project = project
+        .for_sheet(crate::SheetTarget { project: project.id, sheet: child_before.sheet_id })
+        .ok_or_else(|| CommandError::NotFound("unknown child sheet".into()))?;
     for label in child_before.labels.iter() {
         if let Some(net) = before_graph
             .overview_net_index(WireEndpoint::Label(label.id))
             .or_else(|| before_graph.overview_net_index(WireEndpoint::SheetPin(label.id)))
         {
-            removed_ports_by_net.entry(net).or_default().insert(label.name.clone());
+            removed_ports_by_net.entry(net).or_default().insert(child_project.resolved_net_name(&label.name).into_owned());
         }
     }
     let mut removed_pin_pos_by_net: BTreeMap<usize, Point> = BTreeMap::new();

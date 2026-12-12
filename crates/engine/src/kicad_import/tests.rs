@@ -2035,3 +2035,15 @@ fn electrical_variables_refuse_unmodeled_sheet_context() {
     let error = super::text_variables::validate_source(&source, Some(&settings), false).unwrap_err();
     assert!(error.to_string().contains("sheet or label-field context"), "{error}");
 }
+
+/// Expanded names must pass the same mixed-marker guard as authored literal names.
+#[test]
+fn electrical_variables_check_the_finished_name_and_marker_kind() {
+    let settings = json!({"text_variables":{"SIGNAL":"RESET","SUFFIX":"","SPACE":" "}});
+    let source = file("(label \"A${SPACE}B${SUFFIX}\" (at 0 0 0))");
+    let imported = import_with_settings(&source, "Expressions", Some(&settings)).unwrap();
+    assert_eq!(imported.project.resolved_net_name("A${SPACE}B${SUFFIX}"), "A B");
+    let mixed = file("(label \"${SIGNAL}\" (at 0 0 0)) (global_label \"RESET\" (at 10 0 0) (shape input))");
+    let error = import_with_settings(&mixed, "Expressions", Some(&settings)).unwrap_err();
+    assert!(error.to_string().contains("different kinds of electrical marker"), "{error}");
+}

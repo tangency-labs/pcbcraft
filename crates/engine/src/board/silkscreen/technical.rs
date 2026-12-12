@@ -84,7 +84,8 @@ pub(crate) fn stroke_glyph(c: char) -> Option<StrokeGlyph> {
 }
 
 /// Lay out smooth proportional strokes at nominal capital height. Round glyphs retain their
-/// optical overshoot and descenders; ink spacing is at least one sixth of text height. Missing
+/// optical overshoot and descenders. Scripts shift from a common baseline and scale the
+/// ink gap with their height. Overbars add strokes, and invalid markup stays literal. Missing
 /// characters use the font's question mark, preserving a visible indication rather than omission.
 pub(crate) fn lettering(text: &str, top: i64, style: Settings) -> Vec<Vec<Point>> {
     let Some(font) = font() else {

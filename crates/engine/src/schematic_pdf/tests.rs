@@ -693,6 +693,16 @@ fn saved_net_label_text_keeps_180_rotation_and_start_alignment() {
         (tx - anchor_x).abs() < 1e-4 && (ty - expected_ty).abs() < 1e-4,
         "expected Start-aligned anchor ({anchor_x}, {expected_ty}), got ({tx}, {ty})"
     );
+    apply(
+        &mut session,
+        crate::net_labels::ADD,
+        json!({"sheet":target.id(),"name":"~{RESET}","style":"local","x_nm":x,"y_nm":y + 4*GRID_NM,"rotation":0,"text":text}),
+    );
+    let bytes = export(session.project().unwrap(), target).unwrap();
+    let runs = text_runs(&objects(&bytes), 3);
+    let (_, [a, b, c, d, tx, _]) = *runs.iter().find(|(name, _)| name == "RESET").unwrap();
+    assert!((a + 1.).abs() < 1e-5 && b.abs() < 1e-5 && c.abs() < 1e-5 && (d + 1.).abs() < 1e-5);
+    assert!((tx - anchor_x).abs() < 1e-4);
 }
 
 /// Build a net that spans three pages, alongside a disconnected local label with the same

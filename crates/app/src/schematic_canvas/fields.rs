@@ -89,7 +89,7 @@ fn ink(
         .into_iter()
         .map(|mut field| {
             if let Some(project) = project
-                && pcbcraft_engine::parameters::has_references(&field.text)
+                && pcbcraft_engine::parameters::needs_resolution(&field.text)
             {
                 field.text = project.resolve_symbol_text(symbol, &field.text).text;
             }

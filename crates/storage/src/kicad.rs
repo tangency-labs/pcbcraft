@@ -103,7 +103,7 @@ fn import_paired(schematic: &Path, board: Option<&Path>, settings: Option<&serde
     };
     let Some(board) = board else {
         if let Some(settings) = settings {
-            pcbcraft_engine::kicad_import::project_settings::apply(&mut imported, settings).map_err(|error| error.to_string())?;
+            pcbcraft_engine::kicad_import::project_settings::apply_board_defaults(&mut imported, settings).map_err(|error| error.to_string())?;
         }
         return Ok(imported);
     };

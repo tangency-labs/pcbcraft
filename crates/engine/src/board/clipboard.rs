@@ -932,6 +932,13 @@ impl BoardFragment {
                 cursor = candidate.allocation_high_water().checked_add(1).ok_or_else(|| invalid("clipboard exhausts object IDs"))?;
                 next = candidate;
             }
+            for circuit in &self.circuits {
+                let placement = &options.schematic_targets[&circuit.source_sheet];
+                let sheet = next.resolve_sheet(Some(&placement.sheet.to_string()))?;
+                let projection = next.for_sheet(sheet).ok_or_else(|| invalid("destination sheet unavailable"))?;
+                let fragment = &circuit.fragment.project;
+                connectivity::validate_names(fragment, fragment, &projection, &options.items.net_name_suffix)?;
+            }
             next.sheet_index = 0;
             if let Some(accepted) = destination.board.baseline.as_ref() {
                 if self.footprints.iter().any(|f| f.library.is_none()) {

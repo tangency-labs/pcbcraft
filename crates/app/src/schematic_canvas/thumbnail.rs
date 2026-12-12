@@ -58,11 +58,14 @@ impl Thumbnail {
                 .union(grid_bounds(symbol.unit_definition(), symbol.turns(), symbol.is_mirrored()).translate(grid_pos(symbol.position).to_vec2()));
             let mut metadata = project.component(symbol)?.metadata.clone();
             for field in metadata.fields.values_mut() {
-                if pcbcraft_engine::parameters::has_references(&field.value) {
+                if pcbcraft_engine::parameters::needs_resolution(&field.name) {
+                    field.name = project.resolve_symbol_text(symbol, &field.name).text;
+                }
+                if pcbcraft_engine::parameters::needs_resolution(&field.value) {
                     field.value = project.resolve_symbol_text(symbol, &field.value).text;
                 }
             }
-            points += metadata.fields.values().map(|f| f.value.len()).sum::<usize>();
+            points += metadata.fields.values().map(|f| f.name.len() + f.value.len()).sum::<usize>();
             if points > MAX_POINTS {
                 return None;
             }

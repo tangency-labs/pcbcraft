@@ -7,6 +7,12 @@ use serde_json::{Value, json};
 /// Apply supported project defaults to a converted board and report unconverted settings.
 /// An out-of-range setting leaves the imported geometry available with its native defaults.
 pub fn apply(imported: &mut Imported, settings: &Value) -> Result<(), CommandError> {
+    apply_variables(imported, settings)?;
+    apply_board_defaults(imported, settings)
+}
+
+/// Apply board defaults after the schematic has already imported project variables.
+pub fn apply_board_defaults(imported: &mut Imported, settings: &Value) -> Result<(), CommandError> {
     let design_rules = &settings["board"]["design_settings"]["rules"];
     let net_settings = &settings["net_settings"];
     let default_class = net_settings["classes"].as_array().and_then(|classes| classes.iter().find(|entry| entry["name"] == "Default"));
@@ -18,7 +24,6 @@ pub fn apply(imported: &mut Imported, settings: &Value) -> Result<(), CommandErr
     {
         imported.report.note("KiCad named net classes and assignments left out");
     }
-    apply_variables(imported, settings)?;
     let Some(target) = imported.project.board_target() else {
         if !design_rules.is_null() || default_class.is_some() {
             imported.report.note("KiCad board defaults left out because the project has no imported board");

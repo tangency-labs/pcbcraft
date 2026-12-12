@@ -11,6 +11,7 @@ use serde_json::Value;
 
 /// Refuse unmodeled electrical contexts before conversion. Plain formatting needs no context.
 pub(super) fn validate_source(source: &Schematic, settings: Option<&Value>, flat: bool) -> Result<(), CommandError> {
+    let mut expanded_labels = std::collections::BTreeMap::new();
     for label in &source.labels {
         if !label.name.contains("${") {
             continue;
@@ -22,6 +23,10 @@ pub(super) fn validate_source(source: &Schematic, settings: Option<&Value>, flat
         if super::buses::bus_name(&label.name) || super::buses::bus_name(&expanded) {
             return Err(refusal(&label.name, "variable-based bus names are not supported"));
         }
+        expanded_labels.insert(label.name.as_str(), expanded);
+    }
+    if !expanded_labels.is_empty() {
+        validate_marker_kinds(source, &expanded_labels)?;
     }
     for symbol in &source.symbols {
         if let Some(definition) = source.lib_symbols.get(&symbol.lib_symbol)
@@ -35,6 +40,28 @@ pub(super) fn validate_source(source: &Schematic, settings: Option<&Value>, flat
     for pin in source.sheets.iter().flat_map(|sheet| &sheet.pins) {
         if pin.name.contains("${") {
             return Err(refusal(&pin.name, "sheet-pin variable context is not supported"));
+        }
+    }
+    Ok(())
+}
+
+/// Keep the flat importer’s mixed-marker refusal when a variable expands to the same name.
+fn validate_marker_kinds(source: &Schematic, expanded: &std::collections::BTreeMap<&str, String>) -> Result<(), CommandError> {
+    let mut kinds = std::collections::BTreeMap::<&str, u8>::new();
+    for label in &source.labels {
+        let name = expanded.get(label.name.as_str()).map_or(label.name.as_str(), String::as_str);
+        let kind = if label.kind == pcbcraft_kicad::schematic::LabelKind::Global { 1 } else { 2 };
+        *kinds.entry(name).or_default() |= kind;
+    }
+    for value in source.symbols.iter().filter_map(|symbol| {
+        let definition = source.lib_symbols.get(&symbol.lib_symbol)?;
+        (definition.power && !super::is_power_flag(definition)).then(|| symbol.property("Value").or_else(|| definition.property("Value"))).flatten()
+    }) {
+        *kinds.entry(value).or_default() |= 4;
+    }
+    for (authored, name) in expanded {
+        if kinds.get(name.as_str()).is_some_and(|kind| kind.count_ones() > 1) {
+            return Err(refusal(authored, "the expanded name is used by different kinds of electrical marker"));
         }
     }
     Ok(())
@@ -94,7 +121,7 @@ fn expand(text: &str, settings: Option<&Value>, depth: usize, lookups: &mut usiz
         remaining = &token[raw.len()..];
     }
     append(&mut output, remaining)?;
-    if output.is_empty() || output.trim() != output || output.chars().any(char::is_control) {
+    if depth == 0 && (output.is_empty() || output.trim() != output || output.chars().any(char::is_control)) {
         return Err("variable result is not a valid scalar net name");
     }
     Ok(output)

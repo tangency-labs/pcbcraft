@@ -218,6 +218,7 @@ fn expression_print_updates_cache_and_manufacturing_after_parameter_edits() {
             .unwrap();
     };
     parameter(&mut session, "~{RESET}");
+    assert_eq!(view(&session).footprints().find(|f| f.id == id).unwrap().reference_appearance.text, "~{RESET}");
     let before = session.snapshot().unwrap();
     let target = view(&session).target;
     let paths = |project: &crate::Project| {

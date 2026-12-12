@@ -443,3 +443,25 @@ fn power_annotation_variables_match_electrical_names() {
         assert_eq!(graph.net_name(graph.net_index_for(terminal).unwrap()), expected);
     }
 }
+
+/// A warmed graph must agree with a save-name copy, a command rename and a fresh reopen.
+#[test]
+fn project_name_variables_reconcile_after_rename_and_save_as() {
+    let mut s = session();
+    s.apply("project.rename", &json!({"name":"Before"})).unwrap();
+    let sheet = s.project().unwrap().sheet_target();
+    let a = resistor(&mut s, sheet, 0);
+    let b = resistor(&mut s, sheet, 20 * G);
+    label(&mut s, sheet, a, "${PROJECTNAME}", "local");
+    label(&mut s, sheet, b, "Before", "local");
+    let original = s.snapshot().unwrap();
+    assert_eq!(original.electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+    let saved = Arc::new(original.renamed("After").unwrap());
+    assert_eq!(saved.electrical_connectivity().net_for(a).unwrap(), &[a]);
+    let reopened = persistence::decode_documents(&persistence::encode_documents(saved.clone()).unwrap()).unwrap();
+    assert_eq!(reopened.electrical_connectivity().net_for(a).unwrap(), &[a]);
+    s.apply("project.rename", &json!({"name":"After"})).unwrap();
+    assert_eq!(s.project().unwrap().electrical_connectivity().net_for(a).unwrap(), &[a]);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.project().unwrap().electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+}

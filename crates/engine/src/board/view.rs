@@ -409,8 +409,19 @@ pub struct UserGraphicView {
     pub triangles: Vec<[u32; 3]>,
 }
 
-/// Resolve only expression-bearing footprint text on disposable copies. Byte-budget checks
-/// and geometry consume this same bounded projection; ordinary definitions stay borrowed.
+/// Resolve the same bounded placement value for path generation and the artwork byte budget.
+fn resolved_artwork_value<'a>(project: &Project, footprint: &super::Footprint, value: &'a str) -> std::borrow::Cow<'a, str> {
+    if crate::parameters::needs_resolution(value) {
+        let resolved = project.resolve_component_text(None, Some(footprint.component), value);
+        if resolved.text.chars().count() <= 128 && !resolved.text.chars().any(char::is_control) {
+            return std::borrow::Cow::Owned(resolved.text);
+        }
+    }
+    std::borrow::Cow::Borrowed(value)
+}
+
+/// Expand variables for physical artwork while retaining the pinned originals for editing.
+/// Values outside the physical text limits keep their authored expression.
 #[allow(clippy::type_complexity)]
 fn resolved_user_text<'a>(
     project: &Project,
@@ -422,13 +433,13 @@ fn resolved_user_text<'a>(
         if resolved.text.chars().count() <= 128 && !resolved.text.chars().any(char::is_control) { resolved.text } else { raw.to_owned() }
     };
     let mut artwork = std::borrow::Cow::Borrowed(definition.layer_artwork.as_slice());
-    if definition.layer_artwork.iter().any(|item| matches!(item, super::user_artwork::Artwork::Text { text, .. } if matches!(&text.content, super::user_artwork::Content::Literal { value } if crate::parameters::has_references(value)))) {
+    if definition.layer_artwork.iter().any(|item| matches!(item, super::user_artwork::Artwork::Text { text, .. } if matches!(&text.content, super::user_artwork::Content::Literal { value } if crate::parameters::needs_resolution(value)))) {
         artwork = std::borrow::Cow::Owned(definition.layer_artwork.iter()
         .map(|item| {
             let mut item = item.clone();
             if let super::user_artwork::Artwork::Text { text, .. } = &mut item
                 && let super::user_artwork::Content::Literal { value } = &mut text.content
-                && crate::parameters::has_references(value)
+                && crate::parameters::needs_resolution(value)
             {
                 *value = expand(value);
             }
@@ -437,9 +448,9 @@ fn resolved_user_text<'a>(
         .collect());
     }
     let mut fields = std::borrow::Cow::Borrowed(definition.fields.as_slice());
-    if definition.fields.iter().any(|field| crate::parameters::has_references(&field.value)) {
+    if definition.fields.iter().any(|field| crate::parameters::needs_resolution(&field.value)) {
         for field in fields.to_mut() {
-            if crate::parameters::has_references(&field.value) {
+            if crate::parameters::needs_resolution(&field.value) {
                 field.value = expand(&field.value);
             }
         }
@@ -619,6 +630,7 @@ impl<'a> BoardView<'a> {
         }
         let Some(reference) = footprint.reference_on(self.project) else { return 0 };
         let value = footprint.display_value(self.project);
+        let value = resolved_artwork_value(self.project, footprint, &value);
         let resolve = user_artwork_layers(self.project, footprint, definition);
         let (artwork, fields) = resolved_user_text(self.project, footprint, definition);
         super::user_artwork::text_bytes(&artwork, &fields, (reference, &value), |layer| resolve(layer).is_some())
@@ -860,7 +872,12 @@ impl<'a> BoardView<'a> {
                     .is_some_and(|d| d.reference.is_some() || footprint.reference_text.as_ref().is_some_and(|text| text.visible == Some(true))),
                 reference_offset: footprint.reference_offset.unwrap_or(super::DEFAULT_REFERENCE_OFFSET),
                 reference_text: footprint.reference_text.clone(),
-                reference_appearance: super::reference::Resolved::new(definition, reference, self.silkscreen(), footprint.reference_text.as_ref()),
+                reference_appearance: super::reference::Resolved::new(
+                    definition,
+                    reference,
+                    self.silkscreen(),
+                    resolved_reference_text(self.project, footprint).as_ref(),
+                ),
                 pending_removal: footprint.pending_removal(self.project),
                 bottom: footprint.bottom,
                 locked: footprint.locked,
@@ -1071,7 +1088,7 @@ enum ProjectionArtwork {
 
 /// Project owned paths to physical layers and retain their source ownership.
 /// The pad-copper projection emits only pad-owned outlines without triangles or generated
-/// profile paths. The full projection includes all visible artwork and outline paths.
+/// profile paths. The full projection resolves bounded visible text and includes outline paths.
 fn user_graphics(
     project: &Project,
     footprint: &super::Footprint,
@@ -1108,7 +1125,8 @@ fn user_graphics(
             .collect();
     }
     let (artwork, fields) = resolved_user_text(project, footprint, definition);
-    let mut graphics: Vec<_> = super::user_artwork::paths(&artwork, &fields, Some((reference, value)), |layer| resolve(layer).is_some())
+    let value = resolved_artwork_value(project, footprint, value);
+    let mut graphics: Vec<_> = super::user_artwork::paths(&artwork, &fields, Some((reference, &value)), |layer| resolve(layer).is_some())
         .filter_map(|(local_layer, path)| {
             Some(UserGraphicView {
                 layer: resolve(local_layer)?,
@@ -1233,21 +1251,27 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
     result
 }
 
-/// Place the complete generated lettering at the automatic anchor plus the library and placement offsets.
-///
-/// The lettering is generated, never authored, so every path gets the default height band
-/// with `height_explicit` false. A placement whose definition is missing yields no paths.
-fn reference_graphics(project: &Project, footprint: &super::Footprint, reference: &str, offset: Point) -> Vec<GraphicView> {
-    let Some(definition) = project.board.definition_for(footprint) else { return Vec::new() };
+/// Resolve the printed override within the reference length limit for both paths and inspection.
+fn resolved_reference_text(project: &Project, footprint: &super::Footprint) -> Option<super::reference::Text> {
     let mut appearance = footprint.reference_text.clone();
     if let Some(raw) = appearance.as_mut().and_then(|appearance| appearance.text.as_mut())
-        && crate::parameters::has_references(raw)
+        && crate::parameters::needs_resolution(raw)
     {
         let resolved = project.resolve_component_text(None, Some(footprint.component), raw);
         if resolved.text.chars().count() <= 128 && !resolved.text.chars().any(char::is_control) {
             *raw = resolved.text;
         }
     }
+    appearance
+}
+
+/// Place the complete generated lettering at the automatic anchor plus the library and placement offsets.
+///
+/// The lettering is generated, never authored, so every path gets the default height band
+/// with `height_explicit` false. A placement whose definition is missing yields no paths.
+fn reference_graphics(project: &Project, footprint: &super::Footprint, reference: &str, offset: Point) -> Vec<GraphicView> {
+    let Some(definition) = project.board.definition_for(footprint) else { return Vec::new() };
+    let appearance = resolved_reference_text(project, footprint);
     let style = project.board.silkscreen.unwrap_or_default();
     let stroke_nm = super::reference::Resolved::new(Some(definition), reference, style, appearance.as_ref()).size.stroke_width_nm;
     let side = if footprint.bottom { super::setup::Side::Back } else { super::setup::Side::Front };
