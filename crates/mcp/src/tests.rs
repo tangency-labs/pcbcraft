@@ -1391,6 +1391,7 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         "library.available_revisions",
         "library.check",
         "library.check_land_pattern_deviation",
+        "library.generate_land_pattern_footprint",
         pcbcraft_engine::library::sources::lifecycle::LOOKUP,
         "library.list_sources",
         "library.load_source",
@@ -5408,6 +5409,90 @@ fn land_pattern_deviation_check_is_shared_by_headless_read_only_and_live_mcp() {
 
     // Invalid parameters are refused cleanly over MCP.
     let bad = call(&mut reader_server, "execute", json!({"command": sources::CHECK_LAND_PATTERN_DEVIATION, "params": {"input": chip_input}}));
+    assert_eq!(bad["isError"], true);
+}
+
+/// A footprint generated from a land pattern is the same unsaved item through headless,
+/// read-only and live MCP, and checking it against its own input reports no deviation.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn land_pattern_footprint_generation_is_shared_by_headless_read_only_and_live_mcp() {
+    use crate::live::{Editor, call_editor};
+    use pcbcraft_engine::{Session, SessionScope, library::sources};
+
+    struct OpenEditor(Session);
+    impl Editor for OpenEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            vec![]
+        }
+        fn inspect(&self) -> Value {
+            json!({})
+        }
+        fn run_window_command(&mut self, _: &str, _: &Value) -> Result<(), crate::Failure> {
+            Err("not a window command".into())
+        }
+    }
+
+    // Synthetic limits in the shape of a 3.9 mm SOIC-8; not a vendor data sheet.
+    let input = json!({
+        "family": "gull_wing",
+        "density": "b",
+        "lead_span": {"min_nm": 5_800_000, "max_nm": 6_200_000},
+        "terminal_length": {"min_nm": 400_000, "max_nm": 1_270_000},
+        "terminal_width": {"min_nm": 310_000, "max_nm": 510_000},
+        "body_width": {"min_nm": 3_800_000, "max_nm": 4_000_000},
+        "pitch_nm": 1_270_000,
+        "pin_count": 8,
+        "fabrication_tolerance_nm": 100_000,
+        "placement_tolerance_nm": 50_000
+    });
+    let params = json!({
+        "input": input,
+        "footprint": {"id": "soic-8-generated", "name": "SOIC-8 generated", "body_length": {"min_nm": 4_800_000, "max_nm": 5_000_000}}
+    });
+    let execute = json!({"command": sources::GENERATE_LAND_PATTERN_FOOTPRINT, "params": params, "inspect": false});
+
+    let mut headless_server = Server::new(Box::new(Headless::default()));
+    let mut reader_server = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, None)));
+    let reply = call(&mut headless_server, "execute", execute.clone());
+    assert_ne!(reply["isError"], true, "{reply}");
+    let reply = body(&reply);
+    assert_eq!(reply["item"]["id"], "soic-8-generated");
+    assert_eq!(reply["item"]["name"], "SOIC-8 generated");
+    assert_eq!(reply["pattern"]["lands"].as_array().map(Vec::len), Some(8));
+    assert_eq!(reply["saved"], false);
+    let reader_reply = call(&mut reader_server, "execute", execute.clone());
+    assert_ne!(reader_reply["isError"], true, "{reader_reply}");
+    assert_eq!(body(&reader_reply), reply);
+
+    // The returned item is a valid authoring envelope: the deviation check accepts it as is.
+    let check = call(
+        &mut reader_server,
+        "execute",
+        json!({"command": sources::CHECK_LAND_PATTERN_DEVIATION, "params": {"item": reply["item"], "input": params["input"], "tolerance_nm": 0}, "inspect": false}),
+    );
+    assert_ne!(check["isError"], true, "{check}");
+    let check = body(&check);
+    assert_eq!((check["largest_deviation_nm"].as_u64(), check["within_tolerance"].as_bool()), (Some(0), Some(true)));
+
+    let mut live_session = Session::default();
+    live_session.apply("project.new", &json!({})).unwrap();
+    let before = live_session.inspect();
+    let mut editor = OpenEditor(live_session);
+    let live_reply = call_editor(&mut editor, &json!({"method": "engine.execute", "params": execute})).unwrap();
+    assert_eq!(live_reply, reply);
+    assert_eq!(editor.0.inspect(), before);
+
+    // A gull-wing request without its body length is refused.
+    let mut missing = params.clone();
+    missing["footprint"].as_object_mut().unwrap().remove("body_length");
+    let bad = call(&mut reader_server, "execute", json!({"command": sources::GENERATE_LAND_PATTERN_FOOTPRINT, "params": missing}));
     assert_eq!(bad["isError"], true);
 }
 

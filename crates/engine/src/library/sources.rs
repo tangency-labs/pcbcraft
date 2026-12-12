@@ -80,6 +80,8 @@ pub const PREVIEW_PIN_REMAP: &str = "library.preview_pin_remap";
 pub const PREVIEW_PIN_TABLE: &str = "library.preview_pin_table";
 /// Compare a footprint's surface pads against IPC-7351 lands computed from package dimensions.
 pub const CHECK_LAND_PATTERN_DEVIATION: &str = "library.check_land_pattern_deviation";
+/// Generate a new footprint draft from IPC-7351 lands computed from package dimensions.
+pub const GENERATE_LAND_PATTERN_FOOTPRINT: &str = "library.generate_land_pattern_footprint";
 
 /// Accept missing legacy attribution only when every definition field otherwise matches.
 /// Complete source definitions still compare their full content, including provenance.
@@ -112,7 +114,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 21] = [
+pub(crate) const COMMANDS: [Command; 22] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -470,6 +472,25 @@ pub(crate) const COMMANDS: [Command; 21] = [
                 summary: "Optional non-negative maximum allowed deviation (nm) to evaluate `within_tolerance`",
                 required: false,
                 kind: ParamKind::LandPatternTolerance,
+            },
+        ],
+    },
+    Command {
+        id: GENERATE_LAND_PATTERN_FOOTPRINT,
+        title: "Generate footprint from land pattern",
+        summary: "Create a footprint draft from IPC-7351 lands. Builds pads, fabrication outline, courtyard and silkscreen from package dimensions. Returns an unsaved authoring item; changes no library, document or project.",
+        params: &[
+            Param {
+                name: "input",
+                summary: "IPC-7351 package family, density level, dimension limits (nm) and fabrication/placement tolerances (nm); gull-wing needs body_width",
+                required: true,
+                kind: ParamKind::LandPatternInput,
+            },
+            Param {
+                name: "footprint",
+                summary: "New footprint id and display name, gull-wing body_length limits (nm), optional reference_prefix and default_value",
+                required: true,
+                kind: ParamKind::LandPatternFootprint,
             },
         ],
     },
@@ -1707,6 +1728,9 @@ impl Session {
             PREVIEW_PIN_TABLE => crate::authoring::pin_table::preview_from_params(params).map_err(CommandError::InvalidParams),
             CHECK_LAND_PATTERN_DEVIATION => {
                 crate::board::land_pattern::deviation::check_from_params(params, &self.libraries).map_err(CommandError::InvalidParams)
+            }
+            GENERATE_LAND_PATTERN_FOOTPRINT => {
+                crate::board::land_pattern::generate::generate_from_params(params).map_err(CommandError::InvalidParams)
             }
             PREVIEW_PIN_REMAP => {
                 let fail = CommandError::InvalidParams;
