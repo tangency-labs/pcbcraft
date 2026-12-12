@@ -14,8 +14,8 @@ returns the full `before` and `after` lists without changing the project,
 revision or undo history. Apply is one undo step, and an equal list is a no-op.
 Caller-supplied UUIDs make replay and external parametric updates explicit;
 inspect the current revision before retrying a stale request. An empty list
-removes all arcs. The engine command is shared by live and headless MCP; there
-is no interactive curved-route tool yet.
+removes all arcs. The engine command is shared by live and headless MCP; the
+[guide and numeric-radius tools](radius-routing.md) add clearance-checked circular copper interactively.
 
 Each record has these fields:
 
@@ -76,10 +76,12 @@ on arc boards: that mode only checks contacts between pads, straight tracks and
 vias. `pcb.paste` takes the clipboard `text` and a destination, with optional quarter-turn
 `rotation`; it has no `items` argument. Board clipboard fragments with circular
 arcs use `pcbcraft-clipboard/14`, which can also carry filled silkscreen
-drawings and editable silkscreen text. Combining arcs with pinned non-plated holes, plated slots or device
-supply ranges in one fragment is refused. Fragments without arcs keep their
+drawings, editable silkscreen text and board drawings with circular-arc edges.
+Combining arcs with pinned non-plated holes, plated slots or device
+supply ranges in one fragment is refused. Fragments without arcs omit `arcs`;
+those with curved drawings still use `/14`, and the rest keep their
 existing clipboard format (including `pcbcraft-clipboard/13` for text or `/12`
-for filled silkscreen without text) and omit `arcs`.
+for filled silkscreen without text).
 
 ## Supported and unsupported consumers
 
@@ -112,20 +114,24 @@ arc contacts in the derived connectivity. It uses curved geometry and round
 end caps.
 
 The PCB Layout Track tool can route around arcs with Walkaround or Shove.
-The canvas selects and edits existing arcs as described in
+Ordinary straight-track and via edits remain available beside arcs, and the canvas
+selects and edits existing arcs as described in
 [Editing circular tracks in PCB Layout](#editing-circular-tracks-in-pcb-layout). Shared
 [clearance queries](copper-clearance-query.md) and both DRC paths check arc
-spacing on common copper layers, track width, electrical shorts and spacing
-to straight Board Outline edges. When a current zone fill cannot be computed,
+spacing on common copper layers and electrical shorts. Only the two DRC paths
+also check arc track width and arc spacing to Board Outline edges (straight
+and circular-arc); clearance queries check copper spacing, shorts and
+clearance to through-hole obstacles, including non-plated holes, but not
+track width or the outline. When a current zone fill cannot be computed,
 DRC reports the affected zones as unavailable. Route-rule contact queries
 (`pcb.route_rules`), [route planning](route-planning.md) (`pcb.plan_route`,
 walkaround and shove) and `pcb.add_tracks` treat each arc as fixed copper and
-check routes against its exact sweep. Other copper preparation commands, such as
-`pcb.move_tracks`, `pcb.add_via` and track reshaping, still refuse arc boards
-instead of omitting arcs or treating their endpoints as a straight segment.
-Board inspection exposes the exact `arcs` list and `geometry_supported: false`
-for these remaining straight-only editing operations. Logical schematic inspection remains independent of physical
-geometry.
+check routes against its exact sweep. Ordinary track/via movement, reshaping,
+size and net edits, via insertion and copper deletion use mixed-copper validation;
+unsupported commands keep their own refusal rather than omitting arcs or treating
+them as straight chords. Board inspection exposes the exact `arcs` list and retains
+`geometry_supported: false` for consumers that still require straight-only
+geometry. Logical schematic inspection remains independent of physical geometry.
 
 Saving, reopening, undo/redo and `pcb.set_arc_tracks` remain available.
 Folder and archive saves preserve authored arcs in the
@@ -154,9 +160,9 @@ arcs are selected and edited on the canvas through the same commands as MCP:
 - **Move.** **M**, a held drag on an arc, and the arrow-key nudge move the
   copper selection (arcs, straight tracks and vias, with any graphics or zones
   selected alongside them) rigidly in one
-  `pcb.move_items` edit. On a board with arcs, an unselected track end on a
-  moved via does not follow, because contact-preserving moves cover straight
-  copper only.
+  `pcb.move_items` edit. On a board with arcs, moving a via without the track
+  attached to it is refused, because contact-preserving moves cover straight
+  copper only; select the track as well.
 - **Rotate.** **R** and **Shift+R** (or Layout › Modify › Rotate) turn a
   selection of arcs alone a quarter turn about the centre of their bounds in
   one `pcb.transform_arc_tracks` edit.
@@ -176,18 +182,16 @@ arcs are selected and edited on the canvas through the same commands as MCP:
   `{scope}:arc_layer` and `{scope}:arc_layer:{layer id}` under
   `copper_properties:{view}:`.
 
-On a board with arcs, these canvas edits are refused because the engine
-cannot yet carry or reshape straight copper next to arcs:
+Straight tracks and vias keep their ordinary edits beside arcs: Drag Track,
+width, via size, via net and Place › Via. The engine still refuses these edits
+on a board with arcs:
 
 - moving, rotating or flipping footprints, alone or in a group, and the
   footprint transform fields in Properties;
-- Drag Track (**D**) and pushing a held straight track with its neighbours
-  (a held straight track moves rigidly instead);
 - Flip of arcs, and Rotate of a selection that mixes arcs with straight
   tracks or vias;
-- straight track width, via size, via net and copper lock edits in
-  Properties, which are shown read-only;
-- Place › Via, merging tracks, moving footprint reference text, and drawing
+- copper lock and via protection in Properties, which are disabled;
+- merging tracks, moving footprint reference text, and drawing
   or editing graphics and zones, which the engine refuses with its
   circular-copper message.
 

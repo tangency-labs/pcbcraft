@@ -21,10 +21,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// board with circular tracks; the canvas refuses the gesture before it starts a preview.
 pub(super) const ARC_FOOTPRINT_NOTICE: &str =
     "Footprints can't be moved, rotated or flipped on a board with circular tracks yet. Arcs, tracks and vias can still be moved.";
-/// Pushing a straight track while its neighbours stretch reshapes linear copper only.
-pub(super) const ARC_DRAG_NOTICE: &str = "Drag Track isn't available on a board with circular tracks yet. Press M to move the selection instead.";
-/// Saved teardrop intents block canvas edits until they are removed.
-pub(super) const TEARDROP_NOTICE: &str = "Remove the saved teardrop intents with pcb.edit_teardrops to resume board editing.";
+/// Contact-preserving moves cover straight copper only, so on an arc board a via leaves its track.
+pub(super) const ARC_VIA_NOTICE: &str = "On a board with circular tracks, a moved via can't carry the track attached to it. Select the attached track as well, or select the connected copper with U.";
+/// Drag Track reshapes straight tracks; a circular arc moves as a whole instead.
+pub(super) const ARC_DRAG_NOTICE: &str = "Drag Track works on straight tracks. Press M to move a circular track.";
 
 /// A local transform draft retains its originating input authority until completion or cancellation.
 #[derive(Clone, Debug)]
@@ -180,6 +180,8 @@ impl FootprintCache {
 #[derive(Default)]
 pub(super) struct Overlays<'a> {
     pub(super) drc: &'a [(Point, bool)],
+    /// Exact lands of another view's pin/pad inspection, lit like this view's inspected lands.
+    pub(super) counterparts: &'a [pcbcraft_engine::board::correspondence::Source],
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) reference: Option<crate::board_reference_check::Location>,
 }
@@ -239,9 +241,10 @@ fn paint_reference_location(
 /// layer changes display priority for spanning lands without rebinding any geometry.
 /// Selection filters suppress picking and transform shortcuts, without hiding rendered geometry.
 /// Net highlighting shares derived connectivity keyed to the view's board/revision authority.
-/// Circular arcs are picked, box-selected, moved, rotated and deleted like other copper. On a
-/// board with arcs, footprint transforms and Drag Track are refused with a notice, because the
-/// engine cannot yet carry or reshape straight copper there; saved teardrops refuse all editing.
+/// Circular arcs are picked, box-selected, moved, rotated and deleted like other copper, beside
+/// ordinary straight-track and via edits. On a board with arcs, footprint transforms are refused
+/// with a notice, because the engine carries only straight copper there; saved teardrops refuse
+/// all editing. Track placement publishes only through the checked copper job.
 /// Pad presses cannot start footprint/track drags; captured reference moves retain their
 /// ordinary source, enabled-input and focus checks while crossing pad copper.
 /// Eligible pad presses take priority over owner/track picks, and idle Shift+Space cycles
@@ -271,16 +274,12 @@ pub(super) fn show(
     keymap: &crate::keymap::Keymap,
     outline_preview: Option<&crate::board_outline_corners::CanvasPreview<'_>>,
 ) -> Interaction {
-    let circular = !project.arc_tracks().is_empty();
-    if !project.teardrops().is_empty() {
-        // A Delete pressed while the ruler owns input must not act once linear copper returns.
+    if let Err(error) = project.require_no_teardrops() {
         state.zones.delete_requested = false;
         state.drawing.delete_requested = false;
         state.tracks.take_key_requests();
-        if let Err(error) = project.require_linear_copper() {
-            ui.label(error);
-        }
-        ui.label(TEARDROP_NOTICE);
+        ui.label(error);
+        ui.label("Remove the saved teardrop intents with pcb.edit_teardrops to resume board editing.");
         return Interaction::default();
     }
     let idle = !crate::board_clipboard::busy(state);
@@ -288,7 +287,7 @@ pub(super) fn show(
     let response = ui.allocate_rect(rect, Sense::CLICK | Sense::DRAG);
     let popup_open = egui::Popup::is_any_open(ui.ctx());
     let enabled = owner_enabled && !popup_open;
-    let route_menu_open = state.tracks.tool && response.context_menu_opened();
+    let route_menu_open = (state.tracks.tool || state.tracks.radius.active) && response.context_menu_opened();
     let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if routed.is_some() || secondary_pressed_here(&response) {
         state.context_menu_allowed = idle;
@@ -495,6 +494,13 @@ pub(super) fn show(
         state.tracks.move_requested = true;
     }
     // An actual pad can claim its click. The footprint envelope never masks exposed copper.
+    let route_eligible = state.draft.is_none()
+        && state.box_drag.is_none()
+        && !footprint_drag
+        && state.zones.tool.is_none()
+        && state.zones.source().is_none()
+        && state.drawing.tool.is_none()
+        && state.drawing.source().is_none();
     let route = crate::board_tracks::interact(
         ui,
         &response,
@@ -504,14 +510,8 @@ pub(super) fn show(
         state.active_layer.as_deref(),
         &state.hidden_layers,
         source,
-        (enabled || owner_enabled && route_menu_open)
-            && state.draft.is_none()
-            && state.box_drag.is_none()
-            && !footprint_drag
-            && state.zones.tool.is_none()
-            && state.zones.source().is_none()
-            && state.drawing.tool.is_none()
-            && state.drawing.source().is_none(),
+        (enabled || owner_enabled && route_menu_open) && route_eligible,
+        owner_enabled && popup_open && route_eligible,
         if primary_drag { press_on_pad } else { over_pad.is_some() },
         copper_kinds,
     );
@@ -668,7 +668,7 @@ pub(super) fn show(
             if let Some((press, items)) = group {
                 state.movement.request_drag(source, camera.snap(press, rect), items);
                 ui.ctx().request_repaint();
-            } else if let Some(footprint) = picked.filter(|_| circular) {
+            } else if let Some(footprint) = picked.filter(|_| !project.arc_tracks().is_empty()) {
                 // Footprint transforms carry straight track ends, which the engine refuses on arc boards.
                 out.selection = Some(BTreeSet::from([footprint.id.clone()]));
                 out.error = Some((source, ARC_FOOTPRINT_NOTICE.to_owned()));
@@ -848,7 +848,7 @@ pub(super) fn show(
         (Some(ratsnest), Some(connectivity)) if filter_airwires => Some(state.airwire_nets.get(ratsnest, connectivity)),
         _ => None,
     };
-    let inspected_pads = crate::inspection_selection::pad_numbers(project.target, inspection);
+    let inspected_pads = crate::inspection_selection::pad_numbers(project.target, inspection.iter().chain(overlays.counterparts));
     let mut collision_pads = Vec::new();
     let inks = PadInk {
         copper: color,

@@ -224,7 +224,7 @@ impl PcbApp {
     /// Cancel if input expires or the selection changes before pickup or while moving. A group whose
     /// via holds an unselected track end is captured for the contact-preserving move on a board
     /// without circular arcs; on an arc board the group moves rigidly, and a group with footprints
-    /// is refused with a notice. Saved teardrops refuse every group move.
+    /// or with such a via is refused with a notice. Saved teardrops refuse every group move.
     pub(super) fn board_move_ready(&mut self, ctx: &Context, id: ViewId, enabled: bool) -> bool {
         let Some(project) = self.session.snapshot() else { return false };
         let Some(view) = self.views.view_mut(id) else { return false };
@@ -232,7 +232,7 @@ impl PcbApp {
             return false;
         }
         if let Some(board) = view.board.target.and_then(|target| project.board_view(target))
-            && let Err(error) = crate::board_clipboard::require_no_teardrops(board)
+            && let Err(error) = board.require_no_teardrops()
         {
             view.board.movement = State::default();
             view.board.move_requested = false;
@@ -286,9 +286,12 @@ impl PcbApp {
         }
         let (Some(source), Some(target)) = (input, view.board.target) else { return false };
         let Some(board) = project.board_view(target) else { return false };
-        let linear = board.arc_tracks().is_empty();
-        if !linear && !items.footprints.is_empty() {
+        if !board.arc_tracks().is_empty() && !items.footprints.is_empty() {
             self.message = Some(crate::board_canvas::ARC_FOOTPRINT_NOTICE.into());
+            return false;
+        }
+        if crate::board_tracks::detaches_via_track(board, &items.tracks.union(&items.vias).copied().collect()) {
+            self.message = Some(crate::board_canvas::ARC_VIA_NOTICE.into());
             return false;
         }
         let visible = crate::board_canvas::all_visible(board, &view.board, view.filters, &self.board_appearance);
@@ -308,7 +311,7 @@ impl PcbApp {
         // Decided once per pickup: a selected via holding an unselected track end moves through
         // the contact-preserving path, as the arrow nudge and a copper-only drag do.
         let anchors = crate::board_tracks::via_anchors(&items.vias, board.vias());
-        let preserve = linear && crate::board_tracks::holds_track_end(&anchors, board.tracks(), &items.tracks);
+        let preserve = crate::board_tracks::holds_track_end(&anchors, board.tracks(), &items.tracks);
         match MovePlan::new(project.clone(), target, items.clone()) {
             Ok(plan) => {
                 view.board.movement.draft = Some(Draft {

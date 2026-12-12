@@ -211,6 +211,13 @@ enum Outcome {
     /// unchanged, the capture lets the session adopt its saved metadata into older history.
     #[cfg(not(target_arch = "wasm32"))]
     Saved(Saved, Arc<Project>),
+    /// A desktop folder save that failed after publishing its recovery journal, with the
+    /// target whose baseline accepts that save's recovered documents on the next Save (#1046).
+    #[cfg(not(target_arch = "wasm32"))]
+    SaveFailed {
+        error: String,
+        target: native::Target,
+    },
     #[cfg(target_arch = "wasm32")]
     Downloaded,
 }
@@ -774,6 +781,14 @@ impl ProjectFiles {
                     "Project saved".to_owned()
                 };
                 Some(Update::Message(text))
+            }
+            // Failed saves never change the session; only the retry baseline is kept.
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(Outcome::SaveFailed { error, target }) => {
+                if let Some(saved) = self.saved.as_mut() {
+                    saved.target.adopt_retry(target);
+                }
+                Some(Update::Error(error))
             }
             #[cfg(target_arch = "wasm32")]
             Ok(Outcome::Downloaded) => Some(Update::Message("Project download requested".to_owned())),

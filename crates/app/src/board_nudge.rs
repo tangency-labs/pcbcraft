@@ -82,7 +82,9 @@ impl PcbApp {
         let (Some(project), Some(target)) = (self.session.project(), view.board.target) else { return };
         let Some(source) = view.input(&self.session) else { return };
         let items = crate::board_clipboard::selection(&view.board, project);
-        let linear = project.board_view(target).is_none_or(|board| board.arc_tracks().is_empty());
+        let board = project.board_view(target);
+        let linear = board.is_none_or(|board| board.arc_tracks().is_empty());
+        let detaches = board.is_some_and(|board| crate::board_tracks::detaches_via_track(board, &items.tracks.union(&items.vias).copied().collect()));
         let selection = if !items.is_empty() {
             Selection::Items(items)
         } else if let Some(reference) = &view.board.reference.selected {
@@ -124,6 +126,10 @@ impl PcbApp {
                 }
             } else {
                 state = State::default();
+            }
+            if detaches {
+                self.message = Some(crate::board_canvas::ARC_VIA_NOTICE.into());
+                break;
             }
             let revision = source.revision;
             let (command, params) = match &selection {

@@ -89,7 +89,7 @@ pub(super) enum CopperAction {
 /// Mixed track widths show the first width and set all of them; vias
 /// of different sizes show "Mixed" and stay read-only, since each via field sends both sizes.
 /// Selected circular arcs come first through [`arc_properties`]. On a board with circular arcs
-/// the straight track and via controls are read-only, because the engine refuses their edits there.
+/// the lock and via protection controls are disabled, because the engine refuses those edits there.
 pub(super) fn copper_properties(
     ui: &mut Ui,
     target: pcbcraft_engine::board::view::BoardView<'_>,
@@ -119,10 +119,7 @@ pub(super) fn copper_properties(
     if tracks.is_empty() && vias.is_empty() {
         return None;
     }
-    if !target.arc_tracks().is_empty() {
-        property(ui, "Tracks and vias", "Read-only on a board with circular tracks");
-        ui.disable();
-    }
+    let linear = target.arc_tracks().is_empty();
     let any_locked = tracks.iter().any(|track| track.locked) || vias.iter().any(|via| via.locked);
     let all_locked = tracks.iter().all(|track| track.locked) && vias.iter().all(|via| via.locked);
     let mut lock = if all_locked {
@@ -134,13 +131,17 @@ pub(super) fn copper_properties(
     };
     let original_lock = lock;
     ui.label("Lock");
-    let response = pcbcraft_chrome::controls::Choice::from_id_salt(("copper_lock", salt)).selected_text(lock).show_ui(ui, |ui| {
-        for (key, label) in [("unlocked", "Unlocked"), ("locked", "Locked")] {
-            let option = ui.selectable_value(&mut lock, label, label);
-            automation::publish(ui, &option, format!("{handle}:lock:{key}"));
-        }
-    });
-    response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Copper lock"));
+    let response = ui
+        .add_enabled_ui(linear, |ui| {
+            pcbcraft_chrome::controls::Choice::from_id_salt(("copper_lock", salt)).selected_text(lock).show_ui(ui, |ui| {
+                for (key, label) in [("unlocked", "Unlocked"), ("locked", "Locked")] {
+                    let option = ui.selectable_value(&mut lock, label, label);
+                    automation::publish(ui, &option, format!("{handle}:lock:{key}"));
+                }
+            })
+        })
+        .inner;
+    response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled() && linear, "Copper lock"));
     automation::publish(ui, &response.response, format!("{handle}:lock"));
     ui.end_row();
     if lock != original_lock {
@@ -209,7 +210,7 @@ pub(super) fn copper_properties(
             });
         }
         ui.end_row();
-        if let Some(action) = via_protection(ui, &vias, &handle, salt) {
+        if let Some(action) = via_protection(ui, &vias, linear, &handle, salt) {
             // As with Net, a width committed earlier in this frame is published first.
             return Some(match edit {
                 Some((command, params)) => CopperAction::Command(command, params),
@@ -357,10 +358,11 @@ fn arc_properties(
 /// Differing values show "Mixed". Choosing a value that every selected via already has submits
 /// nothing. Locked vias stay editable because protection changes no copper. Publishes
 /// `{handle}:via_protection` and one `{handle}:via_protection:{value}` target per choice, with
-/// `board_default` for following the board default.
+/// `board_default` for following the board default. With `enabled` false the choice is shown only.
 fn via_protection(
     ui: &mut Ui,
     vias: &[&pcbcraft_engine::board::track::Via],
+    enabled: bool,
     handle: &str,
     salt: impl std::hash::Hash + std::fmt::Debug,
 ) -> Option<CopperAction> {
@@ -375,15 +377,19 @@ fn via_protection(
         Some(Some(value)) => value.label(),
     };
     ui.label("Protection");
-    let response = pcbcraft_chrome::controls::Choice::from_id_salt(("via_protection", salt)).selected_text(shown).show_ui(ui, |ui| {
-        let option = ui.selectable_value(&mut protection, Some(None), "Board default");
-        automation::publish(ui, &option, format!("{handle}:via_protection:board_default"));
-        for value in ViaProtection::ALL {
-            let option = ui.selectable_value(&mut protection, Some(Some(value)), value.label());
-            automation::publish(ui, &option, format!("{handle}:via_protection:{}", value.as_str()));
-        }
-    });
-    response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Via protection"));
+    let response = ui
+        .add_enabled_ui(enabled, |ui| {
+            pcbcraft_chrome::controls::Choice::from_id_salt(("via_protection", salt)).selected_text(shown).show_ui(ui, |ui| {
+                let option = ui.selectable_value(&mut protection, Some(None), "Board default");
+                automation::publish(ui, &option, format!("{handle}:via_protection:board_default"));
+                for value in ViaProtection::ALL {
+                    let option = ui.selectable_value(&mut protection, Some(Some(value)), value.label());
+                    automation::publish(ui, &option, format!("{handle}:via_protection:{}", value.as_str()));
+                }
+            })
+        })
+        .inner;
+    response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled() && enabled, "Via protection"));
     automation::publish(ui, &response.response, format!("{handle}:via_protection"));
     ui.end_row();
     if protection == original {

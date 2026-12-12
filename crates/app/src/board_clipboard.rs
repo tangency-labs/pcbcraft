@@ -153,12 +153,6 @@ pub(super) fn editable_straight_track<'a>(
     Ok(track)
 }
 
-/// Refuse canvas edits while saved teardrop intents exist; the engine cannot regenerate them
-/// after an edit. Circular arcs alone do not refuse clipboard, delete or selection commands.
-pub(super) fn require_no_teardrops(board: BoardView<'_>) -> Result<(), String> {
-    if board.teardrops().is_empty() { Ok(()) } else { Err(crate::board_canvas::TEARDROP_NOTICE.into()) }
-}
-
 /// A canvas tool or preview retains exclusive ownership of input and its source selection.
 pub(super) fn busy(state: &BoardState) -> bool {
     state.clipboard.active() || authored_tool(state)
@@ -195,11 +189,10 @@ impl PcbApp {
         }
     }
 
-    /// Canvas clipboard edits support straight and circular copper; only saved teardrop intents,
-    /// which the engine cannot yet regenerate, refuse them.
+    /// Refuse unsupported teardrop intents without blocking edits to ordinary objects beside arcs.
     fn require_canvas_clipboard_board(&self) -> Result<(), String> {
         let board = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target)).ok_or("No board is open.")?;
-        require_no_teardrops(board)
+        board.require_no_teardrops()
     }
 
     /// Reject canvas paste only when the destination board itself refuses clipboard edits.
@@ -451,7 +444,7 @@ impl PcbApp {
         let valid = enabled
             && !authored_tool(&view.board)
             && view.accepts(placement.source, &self.session)
-            && !ctx.egui_wants_keyboard_input()
+            && !crate::clipboard::clipboard_keyboard_blocked(ctx)
             && !ctx.input(|i| i.events.iter().any(|event| matches!(event, Event::WindowFocused(false))));
         if !valid || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             view.board.clipboard = State::default();
@@ -482,7 +475,7 @@ impl PcbApp {
             view.board.clipboard.paste = Some(placement.clone());
         }
         let rect = ui.available_rect_before_wrap();
-        let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
+        let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|_| ui.rect_contains_pointer(rect));
         let at = pointer.map(|p| view.camera.snap(p, rect)).unwrap_or_else(|| placement.fragment.anchor());
         let candidate = placement.preview.at(at, placement.options.items.quarter_turns);
         let error = candidate.as_ref().err().map(ToString::to_string);
@@ -642,7 +635,7 @@ impl PcbApp {
     pub(super) fn select_all_board(&mut self) {
         let Some(project) = self.session.project() else { return };
         let Some(board) = self.views.active.board.target.and_then(|t| project.board_view(t)) else { return };
-        if let Err(error) = require_no_teardrops(board) {
+        if let Err(error) = board.require_no_teardrops() {
             self.message = Some(error);
             return;
         }

@@ -247,3 +247,38 @@ fn routes_and_vias_snap_to_arc_ends_and_midpoint() {
     h.run();
     assert_eq!(h.state().session.revision(), revision);
 }
+
+/// On an arc board a via that would leave its attached track behind does not move, by drag or
+/// arrow key, and says why; with the track selected too, both move in one edit.
+#[test]
+fn a_via_is_not_detached_from_its_track_on_an_arc_board() {
+    let (mut h, _) = arc_board();
+    let joint = Point { x_nm: 2_540_000, y_nm: 2_540_000 };
+    let track = add_track(&mut h, joint, Point { x_nm: 2_540_000, y_nm: 7_620_000 });
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at":joint,"expected_revision":revision}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    let via = h.state().session.project().unwrap().boards().next().unwrap().vias()[0].id;
+    let revision = h.state().session.revision();
+    h.state_mut().views.active.board.tracks.selected = BTreeSet::from([via]);
+    h.run();
+    drag_between(&mut h, joint, Point { x_nm: joint.x_nm - 1_270_000, y_nm: joint.y_nm });
+    assert_eq!(h.state().message.as_deref(), Some(crate::board_canvas::ARC_VIA_NOTICE));
+    assert_eq!(h.state().session.revision(), revision);
+    h.state_mut().message = None;
+    h.key_press(egui::Key::ArrowLeft);
+    h.run();
+    assert_eq!(h.state().message.as_deref(), Some(crate::board_canvas::ARC_VIA_NOTICE));
+    assert_eq!(h.state().session.revision(), revision);
+
+    h.state_mut().message = None;
+    h.state_mut().views.active.board.tracks.selected = BTreeSet::from([via, track]);
+    h.run();
+    h.key_press(egui::Key::ArrowLeft);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    assert_eq!(board.vias()[0].at, board.tracks().iter().find(|t| t.id == track).unwrap().start, "the pair stays joined");
+}
