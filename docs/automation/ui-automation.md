@@ -354,7 +354,13 @@ and `catalog:filters:enabled`, `catalog:filters:manufacturer` and
 name dropdowns; choose `:any` or the JSON-quoted name under that prefix, such as
 `catalog:filters:package_name:"0603"`.
 `catalog:compare:add` picks the selected part or manufacturer part for the
-comparison, and `catalog:compare:close` closes it.
+comparison, and `catalog:compare:close` closes it. A part row's context menu item
+is `<row handle>:menu:compare`, such as
+`catalog:item:part:["parts-demo","resistor",1]:menu:compare`; with two picks,
+`catalog:compare:tab:results` and `catalog:compare:tab:comparison` switch tabs.
+In Parts Library the same item is `library_items:<row name>:menu:compare`, with
+`library:compare:tab:results`, `library:compare:tab:comparison` and
+`library:compare:close`.
 Where a pinned project part has an unplaced unit, open `catalog:existing_unit` and select
 `catalog:existing_unit:[COMPONENT_ID,UNIT_ID]`.
 

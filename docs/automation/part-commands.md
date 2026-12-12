@@ -8,7 +8,7 @@ returns native dependency documents. It never fetches or substitutes definitions
 example, resistance `100 mΩ` produces
 `{"type":"quantity","value":"0.1","unit":"Ohm"}`. Both operations are read-only
 and work without an open project. `library.compare_parts` shows two loaded
-candidates of one category side by side against optional typed `requirements`
+candidates side by side, of one category or of different ones, against optional typed `requirements`
 and `present` fields that must have a value;
 see [native library sources](../libraries/native-library-sources.md#part-definitions-and-categories).
 [The native contracts](../libraries/part-schema.md)

@@ -48,6 +48,9 @@ pub(super) struct State {
     where_used: Option<project::WhereUsedPreview>,
     symbol_camera: crate::library_preview::Camera,
     footprint_camera: crate::library_preview::Camera,
+    /// Parts picked with Add to comparison from an item row's context menu; two open the
+    /// Comparison tab beside the items until Close comparison.
+    pub(crate) compare: crate::parts_browser::comparison::Comparison,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) model_preview: crate::model_preview::State,
 }
@@ -1039,6 +1042,8 @@ impl PcbApp {
                 chrome::Region::Items => {
                     if let Some(id) = state.part_document {
                         self.part_document_form(ui, id);
+                    } else if state.compare.tabs(ui, "library:compare:tab") {
+                        state.compare.show(ui, self.session.libraries(), "library:compare", |_| Default::default());
                     } else {
                         self.library_items(ui, &mut state, &loaded);
                     }
@@ -1354,7 +1359,8 @@ impl PcbApp {
             self.library_table(ui, state, &rows, state.kind == 4, &counts);
         }
     }
-    /// Build domain columns while the chrome adapter owns selectable table rendering.
+    /// Build domain columns while the chrome adapter owns selectable table rendering. Part and
+    /// orderable rows have a context menu with Add to comparison.
     fn library_table(
         &self,
         ui: &mut egui::Ui,
@@ -1407,9 +1413,16 @@ impl PcbApp {
         } else {
             &["Name", "Type", "Category", "Packages", "Orderable", "Rev"]
         };
-        chrome::table(ui, headers, &rows, |action| match action {
+        let menus: Vec<_> = items.iter().map(|(item, _)| state.compare.menu(&item.key)).collect();
+        let menus: Vec<&[chrome::RowMenuItem<'_>]> = items
+            .iter()
+            .zip(&menus)
+            .map(|((item, _), menu)| if matches!(item.key.kind, Kind::Part | Kind::ManufacturerPart) { &menu[..] } else { &[] })
+            .collect();
+        chrome::table_with_menus(ui, headers, &rows, &menus, |action| match action {
             chrome::ItemAction::Select(index) => state.selected = Some(items[index].0.key.clone()),
             chrome::ItemAction::Toggle(index) => toggle(&mut state.expanded, items[index].0.key.clone()),
+            chrome::ItemAction::Menu(index, _) => state.compare.add(crate::parts_browser::comparison::record_candidate(items[index].0)),
         });
     }
     /// Preview exact metadata and dependencies, with an opt-in use report for an open project.
