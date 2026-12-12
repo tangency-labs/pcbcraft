@@ -1694,7 +1694,7 @@ impl PcbApp {
 
     /// Run one chat request through the live dispatcher and answer it. An expired request is
     /// dropped unrun: its caller has already given up.
-    fn run_chat_request(&mut self, ctx: &egui::Context, request: Request) {
+    fn run_chat_request(&mut self, ctx: &egui::Context, mut request: Request) {
         if request.expired() {
             return;
         }
@@ -1725,6 +1725,7 @@ impl PcbApp {
             self.message = None;
             self.file_notice = Some(format!("{title} by the Assistant"));
             self.assistant.note(format!("Edited: {title}. Undo reverts it."));
+            request.warn(self.session.model_notices());
         }
         self.answer_or_hold(request, result, true);
         self.repaint_editors(ctx);
@@ -2731,17 +2732,12 @@ mod copper_tests {
         assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), TRACKS);
     }
 
-    /// A deferred footprint revision that pins a model it cannot embed answers with the same
-    /// `model_not_embedded` warning as a synchronous edit, with inspection off.
-    #[test]
-    fn deferred_footprint_revision_reply_carries_model_warnings() {
-        use pcbcraft_engine::{
-            PLACE_ASSIGNED_FOOTPRINT,
-            library::{
-                parts::{BOUND_PART_FORMAT, ModelRecord, Reference},
-                sources::{LOAD, PREVIEW_FOOTPRINT_REVISION, part_digest},
-            },
-            part_instances::PLACE_PART,
+    /// The copper fixture with a demo library whose resistor revision 2 pins a model record
+    /// that forbids redistribution, so Embed cannot copy its bytes.
+    fn restricted_model_app() -> (PcbApp, egui::Context) {
+        use pcbcraft_engine::library::{
+            parts::{BOUND_PART_FORMAT, ModelRecord},
+            sources::LOAD,
         };
         let (mut app, ctx, _) = fixture();
         let original: Value = serde_json::from_str(include_str!("../../../examples/native-parts/parts/resistor.json")).unwrap();
@@ -2768,6 +2764,22 @@ mod copper_tests {
             "models/resistor-body.json":record.encode().unwrap(),
         });
         app.session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+        (app, ctx)
+    }
+
+    /// A deferred footprint revision that pins a model it cannot embed answers with the same
+    /// `model_not_embedded` warning as a synchronous edit, with inspection off.
+    #[test]
+    fn deferred_footprint_revision_reply_carries_model_warnings() {
+        use pcbcraft_engine::{
+            PLACE_ASSIGNED_FOOTPRINT,
+            library::{
+                parts::Reference,
+                sources::{PREVIEW_FOOTPRINT_REVISION, part_digest},
+            },
+            part_instances::PLACE_PART,
+        };
+        let (mut app, ctx) = restricted_model_app();
         let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
         let digest = part_digest(app.session.libraries().resolve_part(&reference).unwrap());
         app.session
@@ -2794,6 +2806,31 @@ mod copper_tests {
                 reply.try_recv().ok()
             })
             .expect("the footprint revision finishes within 64 worker batches");
+        assert_eq!(answer["result"]["revision"], json!(app.session.revision()), "{answer}");
+        let warnings = answer["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {answer}"));
+        assert_eq!(warnings.len(), 1, "{answer}");
+        assert_eq!(warnings[0]["code"], "model_not_embedded");
+        assert_eq!(warnings[0]["reason"], "redistribution: not_allowed");
+    }
+
+    /// An Assistant edit run on the editor thread that pins a model it cannot embed answers with
+    /// the same `model_not_embedded` warning as live MCP, with inspection off.
+    #[test]
+    fn assistant_edit_reply_carries_model_warnings() {
+        use pcbcraft_engine::{
+            library::{parts::Reference, sources::part_digest},
+            part_instances::PLACE_PART,
+        };
+        let (mut app, ctx) = restricted_model_app();
+        app.session.apply("project.set_model_storage", &json!({"default":"embed","expected_revision":app.session.revision()})).unwrap();
+        let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 2 };
+        let digest = part_digest(app.session.libraries().resolve_part(&reference).unwrap());
+        let body = json!({"method":"engine.execute","params":{"command":PLACE_PART,"inspect":false,"params":{
+            "library":"parts-demo","definition":"resistor","definition_revision":2,"definition_digest":digest,
+            "package":"0603","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}}});
+        let (r, reply, _) = request(&app, body);
+        app.run_chat_request(&ctx, r);
+        let answer = reply.try_recv().unwrap();
         assert_eq!(answer["result"]["revision"], json!(app.session.revision()), "{answer}");
         let warnings = answer["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {answer}"));
         assert_eq!(warnings.len(), 1, "{answer}");
