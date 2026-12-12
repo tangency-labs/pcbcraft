@@ -1523,7 +1523,8 @@ pads, or (when `remove_vias: false`) contain an internal old via. Locked copper 
 reported in place of the wider-path reason when a path has both. Previewing loop
 removals without changing the board requires both `remove_loops: true` and
 `dry_run: true`; the preview returns the same `loop_removal` diff (including
-`split_tracks` and `kept_vias`). The same solver is also available as a
+`split_tracks` and `kept_vias`). On a board that stores circular arcs, loop
+removal plans no removals. The same solver is also available as a
 standalone post-placement cleanup command, `pcb.remove_loops`, which preserves
 the named `keep_tracks` (and optional `keep_vias`) while removing redundant old
 loop spans in one undo step under identical mid-segment split, protection,
