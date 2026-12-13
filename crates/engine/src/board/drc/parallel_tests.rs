@@ -56,7 +56,7 @@ fn fixture(copper_layers: usize) -> Session {
 /// Pad 2 of the part at (5, `y`) mm.
 fn pad(s: &Session, y: i64) -> Point {
     let footprint = view(s).footprints().find(|footprint| footprint.position == Point { x_nm: 5 * MM, y_nm: y * MM }).unwrap();
-    footprint.pads.iter().find(|pad| pad.number == "2").unwrap().position
+    footprint.pads.iter().find(|pad| pad.number == "2").unwrap().center
 }
 
 /// Route from the part at (5, `row`) mm through (8 mm, `row`) and along `points`.
@@ -173,7 +173,7 @@ fn neighbouring_layers_have_their_own_limit() {
 #[test]
 fn classes_choose_the_nets() {
     let mut s = side_by_side();
-    let mut class = |s: &mut Session, name: &str| {
+    let class = |s: &mut Session, name: &str| {
         apply(s, net_classes::CREATE, json!({"name":name,"rules":{}}));
         s.project().unwrap().net_classes().definitions.iter().find(|class| class.name == name).unwrap().id
     };

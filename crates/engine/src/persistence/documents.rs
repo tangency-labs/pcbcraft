@@ -1886,7 +1886,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let keeps_layout = board.dimension_follow == Some(crate::board::relations::Follow::KeepLayout);
     if (follow_format && !keeps_layout)
-        || (keeps_layout && !follow_format && !waiver_format)
+        || (keeps_layout && !follow_format && !parallel_run_format)
         || board.dimension_follow == Some(crate::board::relations::Follow::LeastMovement)
     {
         return Err(format!(
