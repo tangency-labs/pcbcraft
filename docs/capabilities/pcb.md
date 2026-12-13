@@ -109,7 +109,8 @@
   clearance to resolved pad contours, width, annular ring, optional hole-to-hole and
   hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), an optional
   minimum [solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) between same-side mask
-  openings, unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
+  openings, optional limits on [parallel runs](../pcb/board-rules.md#parallel-runs) of two nets,
+  unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
   per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
   nets, from the accepted ratsnest, read-only, so
@@ -404,7 +405,7 @@ persistent nets, signal paths through series parts or differential pairs, with a
 tolerance, authored through shared headless/live MCP commands with Undo, dry runs and
 named refusals. They are saved in `board.json`. Groups of nets leave the format unchanged;
 a group with a signal path needs `pcbcraft-board/89`, and one with a pair or a pair skew
-limit `pcbcraft-board/92`, which earlier versions refuse to open.
+limit `pcbcraft-board/93`, which earlier versions refuse to open.
 `pcb.matching_group_report` evaluates them read-only against routed lengths: each
 member's length, the target, the deviation and pass/fail, with unmeasurable members
 named. DRC and the router do not use them yet.

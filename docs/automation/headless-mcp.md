@@ -134,13 +134,14 @@ maximums downward. The report includes per-property `sources`. Kinds are `short`
 `hole_to_copper` (only when the optional [drill-spacing rules](../pcb/board-rules.md#drill-spacing)
 are set), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
-`zone_fabrication`, `silkscreen_clearance` and `mask_sliver` (only when the optional
-[minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set). A
+`zone_fabrication`, `silkscreen_clearance`, `mask_sliver` (only when the optional
+[minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set) and `parallel_run`
+(only with a [parallel run limit](../pcb/board-rules.md#parallel-runs)). A
 `silkscreen_unavailable` or `mask_sliver_unavailable` finding indicates that an opening could
 not be resolved or measured. An `unconnected_unavailable` finding indicates that unrouted
 connections were not checked; its message gives the reason, such as a board with footprints
 but no [accepted connectivity](../pcb/board-ratsnest.md) yet (a board imported from KiCad,
-say). `short` and `unconnected` findings also carry `nets`: each
+say). `short`, `unconnected` and `parallel_run` findings also carry `nets`: each
 entry has a snapshot-local `net` index (not a saved ID), a display `name` and the involved
 component `terminals`. An unrouted connection lists its one net and both endpoint terminals,
 and its message names the net, such as "Unrouted connection on net GND". When the net has no

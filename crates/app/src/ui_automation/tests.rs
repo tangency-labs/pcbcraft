@@ -2334,6 +2334,43 @@ fn named_board_defaults_edit_mask_sliver_rule() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// A parallel run limit is added, edited, applied and removed through named controls, and an
+/// unreadable length stops Apply (#1372).
+#[test]
+fn named_board_defaults_edit_parallel_run_limits() {
+    use pcbcraft_engine::INITIALIZE_BOARD_SETUP;
+
+    let mut h = ready_board();
+    let view = h.state().views.active.id().0;
+    let session = &mut h.state_mut().session;
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let board = session.project().unwrap().board_target().unwrap();
+    h.run();
+    click_handle(&mut h, &format!("board_layers:{view}:setup"));
+    click_handle(&mut h, "board_setup:page:board_defaults");
+    let scope = format!("board_rules:{view}:{}", board.board);
+    let builtin = format!("{scope}:builtin");
+    click_handle(&mut h, &builtin);
+    command(&mut h, "ui.scroll", json!({"window":0,"target":{"handle":builtin},"delta_x":0,"delta_y":-4000})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    click_handle(&mut h, &format!("{scope}:parallel_runs:add"));
+    h.run();
+    let limit = format!("{scope}:parallel_runs:0");
+    click_handle(&mut h, &format!("{limit}:layers"));
+    click_handle(&mut h, &format!("{limit}:layers:neighboring"));
+    replace_named_text(&mut h, &format!("{limit}:gap"), "0.4 mm");
+    replace_named_text(&mut h, &format!("{limit}:length"), "15 mm");
+    click_handle(&mut h, "button:Apply board defaults");
+    let saved = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().parallel_runs;
+    assert_eq!(json!(saved(&h)), json!([{"classes":[null,null],"layers":"neighboring","gap_nm":400_000,"length_nm":15_000_000}]));
+    click_handle(&mut h, &format!("{limit}:remove"));
+    click_handle(&mut h, "button:Apply board defaults");
+    assert!(saved(&h).is_empty());
+}
+
 /// Rule page handles distinguish editable class fields, assignment targets and voltage owners.
 #[test]
 fn named_net_classes_create_and_assign_a_class() {

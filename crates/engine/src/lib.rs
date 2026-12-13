@@ -372,6 +372,7 @@ enum ParamKind {
     DrawingPoints,
     DrawingArcs,
     BoardDrawingText,
+    BoardDrawingCode,
     DrawingId,
     /// Corner treatment style for closed outline editing (`chamfer`; extensible to future styles).
     OutlineCornerStyle,
@@ -447,6 +448,7 @@ enum ParamKind {
     BoardRules,
     HoleSpacing,
     SolderMask,
+    ParallelRuns,
     PlacementOrigin,
     TestPointTarget,
     PlacedPadProperties,
@@ -760,6 +762,7 @@ impl ParamKind {
                     "mirrored":{"type":"boolean"}
                 }})
             }
+            Self::BoardDrawingCode => board::drawing::code::schema(),
             Self::DrawingId => json!({"type":"string","format":"uuid"}),
             Self::OutlineCornerStyle => json!({"type":"string","enum":["chamfer"]}),
             Self::CircularGuide => board::circular_guide::address_schema(),
@@ -825,6 +828,7 @@ impl ParamKind {
             Self::BoardRules => board::rules::schema(),
             Self::HoleSpacing => board::rules::hole_spacing_schema(),
             Self::SolderMask => board::rules::solder_mask_schema(),
+            Self::ParallelRuns => board::rules::parallel_runs_schema(),
             Self::PlacementOrigin => board::origin::schema(),
             Self::TestPointTarget => board::test_points::target_schema(),
             Self::PlacedPadProperties => {
@@ -1582,6 +1586,8 @@ impl ParamKind {
                 Ok(())
             }
             Self::SolderMask => Err("must be an object with an optional min_mask_sliver_nm length"),
+            Self::ParallelRuns if board::rules::parse_parallel_runs(value).is_ok() => Ok(()),
+            Self::ParallelRuns => Err("must list at most 64 different limits, each with two classes (UUID or null), layers, gap_nm and length_nm"),
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
             Self::PlacementOrigin => Err("must be a board_zero, outline_lower_left or in-range point origin, or null to reset"),
             Self::PlacedPadProperties if board::padstack::valid_properties(value) => Ok(()),
@@ -1775,6 +1781,9 @@ impl ParamKind {
             Self::BoardDrawingText => {
                 serde_json::from_value::<board::drawing::Text>(value.clone()).map(|_| ()).map_err(|_| "must contain board text metrics")
             }
+            Self::BoardDrawingCode => serde_json::from_value::<board::drawing::code::Code>(value.clone())
+                .map(|_| ())
+                .map_err(|_| "must contain a code's symbology, content and module_nm, with supported settings"),
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
             Self::OutlineCornerStyle if value.as_str().and_then(board::drawing::CornerStyle::parse).is_some() => Ok(()),
             Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer)"),
@@ -4108,6 +4117,12 @@ const CATALOG: &[Command] = &[
                 summary: "Silkscreen text metrics with a single anchor in points",
                 kind: ParamKind::BoardDrawingText,
             },
+            Param {
+                name: "code",
+                required: false,
+                summary: "QR code text and settings, centred on a single point on silkscreen; it takes no stroke, fill or text",
+                kind: ParamKind::BoardDrawingCode,
+            },
         ],
     },
     Command {
@@ -4138,6 +4153,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Silkscreen text metrics with a single anchor in points",
                 kind: ParamKind::BoardDrawingText,
+            },
+            Param {
+                name: "code",
+                required: false,
+                summary: "QR code text and settings, centred on a single point on silkscreen; it takes no stroke, fill or text",
+                kind: ParamKind::BoardDrawingCode,
             },
         ],
     },
@@ -4974,6 +4995,12 @@ const CATALOG: &[Command] = &[
                 summary: "Optional solder-mask minimum min_mask_sliver_nm; an omitted field is unchecked. Omit the parameter to keep the saved one",
                 kind: ParamKind::SolderMask,
             },
+            Param {
+                name: "parallel_runs",
+                required: false,
+                summary: "Optional limits on how long two nets may run side by side closer than a gap: two net-class UUIDs (null for any net), same or neighboring copper layers, gap_nm and length_nm. Omit the parameter to keep the saved ones; an empty list removes them",
+                kind: ParamKind::ParallelRuns,
+            },
         ],
     },
     Command {
@@ -5474,7 +5501,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: CHECK_DESIGN,
         title: "Check Design Rules",
-        summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing and solder mask slivers, unrouted connections, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
+        summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing, solder mask slivers and parallel run limits, unrouted connections, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
         params: &[
             BOARD,
             Param {
