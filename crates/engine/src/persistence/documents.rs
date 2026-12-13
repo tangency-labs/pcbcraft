@@ -4880,8 +4880,8 @@ impl BoardHeaderSteps {
 
 /// Emit optional board fields after accepted history and before matching groups.
 /// The pad-override marker preserves the format-60 flag when a newer feature (reference intent,
-/// a drawing arc, a via stitch group, a slanted dimension or a solder mask rule) takes precedence and there are no remaining pad
-/// overrides to recover it from.
+/// a drawing arc, a via stitch group, a slanted dimension, a solder mask rule or a code) takes precedence and
+/// there are no remaining pad overrides to recover it from.
 fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &BoardChecks) -> Result<(), String> {
     let board = &project.board;
     if board.pad_override_format
@@ -4889,7 +4889,8 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &Board
             || checks.drawing_format.has_curved
             || checks.has_stitch_groups
             || board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted)
-            || board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule))
+            || board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule)
+            || checks.drawing_format.has_code)
         && !checks.placement_format.has_pad_overrides
     {
         bytes.write_all(b"  \"pad_override_format\": true,\n").map_err(|e| e.to_string())?;
