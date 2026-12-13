@@ -20,7 +20,7 @@ use pcbcraft_engine::{
     },
 };
 use std::sync::{
-    Arc, Weak,
+    Arc,
     mpsc::{self, Receiver, TryRecvError},
 };
 
@@ -50,8 +50,8 @@ struct Opened {
 /// the window is closed, so that a second check never runs beside it.
 #[derive(Debug)]
 pub(super) struct Run {
-    project: Weak<Project>,
-    board: BoardTarget,
+    /// The window opening that started it.
+    opening: Arc<()>,
     profile: Arc<FabricationProfile>,
     receive: Receiver<CapabilityReport>,
 }
@@ -64,6 +64,8 @@ pub(super) struct Edit {
     pub(super) view: ViewId,
     board: BoardTarget,
     project: Arc<Project>,
+    /// Tells this opening from others: pours can change in between without a new project.
+    opening: Arc<()>,
     profiles: Vec<Opened>,
     shown: usize,
     /// The limit whose places are listed; all of them without one.
@@ -91,7 +93,7 @@ impl Edit {
     }
 
     /// Adopt finished work without waiting, and start the next check once the worker in `run` has
-    /// ended. A result for a closed profile or an earlier project is dropped.
+    /// ended. A result for a closed profile or an earlier opening is dropped.
     fn poll(&mut self, ctx: &egui::Context, run: &mut Option<Run>) {
         if let Some(receive) = &self.picker {
             match receive.try_recv() {
@@ -116,8 +118,7 @@ impl Edit {
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => Check::Failed("The check stopped before it finished.".into()),
             };
-            if current.board == self.board
-                && Weak::ptr_eq(&current.project, &Arc::downgrade(&self.project))
+            if Arc::ptr_eq(&current.opening, &self.opening)
                 && let Some(opened) = self.profiles.iter_mut().find(|opened| Arc::ptr_eq(&opened.profile, &current.profile))
             {
                 opened.check = check;
@@ -125,7 +126,7 @@ impl Edit {
             *run = None;
         }
         if let Some(opened) = self.profiles.iter_mut().find(|opened| matches!(opened.check, Check::Waiting)) {
-            match start(ctx, &self.project, self.board, &opened.profile) {
+            match start(ctx, &self.opening, (&self.project, self.board), &opened.profile) {
                 Ok(started) => *run = Some(started),
                 Err(error) => opened.check = Check::Failed(error),
             }
@@ -135,9 +136,14 @@ impl Edit {
 
 /// Check the captured project on a worker, which keeps its own hold on it and never blocks a
 /// closed window. The browser has no threads and checks at once.
-fn start(ctx: &egui::Context, project: &Arc<Project>, board: BoardTarget, profile: &Arc<FabricationProfile>) -> Result<Run, String> {
+fn start(
+    ctx: &egui::Context,
+    opening: &Arc<()>,
+    (project, board): (&Arc<Project>, BoardTarget),
+    profile: &Arc<FabricationProfile>,
+) -> Result<Run, String> {
     let (send, receive) = mpsc::sync_channel(1);
-    let started = Run { project: Arc::downgrade(project), board, profile: profile.clone(), receive };
+    let started = Run { opening: opening.clone(), profile: profile.clone(), receive };
     let (ctx, project, profile) = (ctx.clone(), project.clone(), profile.clone());
     let run = move || {
         if let Some(view) = project.board_view(board) {
@@ -304,7 +310,17 @@ impl PcbApp {
         let (Some(board), Some(project)) = (self.views.active.board.target, self.session.snapshot()) else { return };
         let profiles = self.fabrication_profiles.iter().map(|profile| Opened { profile: profile.clone(), check: Check::Waiting }).collect();
         let view = self.views.active.id();
-        self.dialog = Dialog::FabricationCheck(Box::new(Edit { view, board, project, profiles, shown: 0, limit: None, picker: None, error: None }));
+        self.dialog = Dialog::FabricationCheck(Box::new(Edit {
+            view,
+            board,
+            project,
+            opening: Arc::default(),
+            profiles,
+            shown: 0,
+            limit: None,
+            picker: None,
+            error: None,
+        }));
     }
 
     /// Draw the window. A click on a place closes it and frames the objects there in the view
@@ -440,15 +456,24 @@ mod tests {
             Arc::new(FabricationProfile::decode(&serde_json::to_vec(&document).unwrap()).unwrap())
         };
         let report = |profile: &FabricationProfile| project.board_view(board).unwrap().check_capability(profile);
-        let mut edit =
-            Edit { view: ViewId::default(), board, project: project.clone(), profiles: Vec::new(), shown: 0, limit: None, picker: None, error: None };
-        let running = |profile: &Arc<FabricationProfile>| {
+        let mut edit = Edit {
+            view: ViewId::default(),
+            board,
+            project: project.clone(),
+            opening: Arc::default(),
+            profiles: Vec::new(),
+            shown: 0,
+            limit: None,
+            picker: None,
+            error: None,
+        };
+        let running = |opening: &Arc<()>, profile: &Arc<FabricationProfile>| {
             let (send, receive) = mpsc::sync_channel(1);
-            (send, Some(Run { project: Arc::downgrade(&project), board, profile: profile.clone(), receive }))
+            (send, Some(Run { opening: opening.clone(), profile: profile.clone(), receive }))
         };
         let ctx = egui::Context::default();
         let (closed, open) = (profile(1), profile(2));
-        let (send, mut run) = running(&closed);
+        let (send, mut run) = running(&edit.opening, &closed);
         edit.add(open.clone());
         edit.poll(&ctx, &mut run);
         assert!(Arc::ptr_eq(&run.as_ref().unwrap().profile, &closed), "the closed profile's worker still has the slot");
@@ -457,7 +482,12 @@ mod tests {
         assert!(Arc::ptr_eq(&run.as_ref().unwrap().profile, &open), "the next check starts");
         assert!(matches!(edit.profiles[0].check, Check::Waiting), "the late result is dropped");
 
-        let (send, mut run) = running(&open);
+        let (send, mut run) = running(&Arc::default(), &open);
+        send.send(report(&open)).unwrap();
+        edit.poll(&ctx, &mut run);
+        assert!(run.is_some() && matches!(edit.profiles[0].check, Check::Waiting), "an earlier opening's result is dropped and the check runs again");
+
+        let (send, mut run) = running(&edit.opening, &open);
         send.send(report(&open)).unwrap();
         edit.poll(&ctx, &mut run);
         assert!(run.is_none() && matches!(edit.profiles[0].check, Check::Done(_)));
