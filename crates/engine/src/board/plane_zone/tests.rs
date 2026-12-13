@@ -1052,10 +1052,24 @@ fn tied_plane_syncs_and_refuses_on_board_setup_outline_layer_changes() {
         s.apply(DELETE_FOOTPRINTS, &json!({"board":board,"expected_revision":s.revision(),"footprints":footprints})).unwrap();
     }
     assert!(view(&s).footprints().next().is_none());
-    drawing(&mut s, &STOCK, true);
     let outline_layer = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
     let mech_layer = Uuid::from_u128(0x5e70_0001);
     let curved_mech_layer = Uuid::from_u128(0x5e70_0002);
+    // Author STOCK with an explicit stroke_nm so reclassifying its layer between Outline and
+    // Mechanical passes drawing-layer validation and exercises `sync_tied_zones`.
+    let stock_points: Vec<_> = STOCK.iter().map(|&[x_nm, y_nm]| Point { x_nm, y_nm }).collect();
+    s.apply(
+        ADD_DRAWING,
+        &json!({
+            "board": board,
+            "expected_revision": s.revision(),
+            "layer": outline_layer,
+            "points": stock_points,
+            "closed": true,
+            "stroke_nm": 100_000,
+        }),
+    )
+    .unwrap();
 
     // Create a tied plane with 0.5 mm pullback on STOCK ([-5..25, -5..35]).
     let mut args = params(&s, layer, Options { connection: Connection::Solid, ..Options::default() });
@@ -1143,7 +1157,8 @@ fn tied_plane_syncs_and_refuses_on_board_setup_outline_layer_changes() {
     let rev = s.revision();
     let preview_reply = s.execute(PREVIEW_BOARD_SETUP, &json!({"board":board,"expected_revision":rev,"setup":no_outline})).unwrap();
     assert_eq!(preview_reply["board_setup_preview"]["can_apply"], json!(false));
-    assert!(preview_reply["board_setup_preview"]["refusal"]["message"].as_str().unwrap().contains("Cannot update outline-tied plane zone"));
+    let msg = preview_reply["board_setup_preview"]["refusal"]["message"].as_str().unwrap();
+    assert!(msg.contains("Cannot update outline-tied plane zone"), "{msg}");
     let err = refuses(&mut s, SET_BOARD_SETUP, &json!({"board":board,"expected_revision":rev,"setup":no_outline})).to_string();
     assert!(err.contains("Cannot update outline-tied plane zone"), "{err}");
     assert_eq!(view(&s).zones()[0].points, initial_points);
@@ -1153,6 +1168,8 @@ fn tied_plane_syncs_and_refuses_on_board_setup_outline_layer_changes() {
     let rev = s.revision();
     let preview_reply = s.execute(PREVIEW_BOARD_SETUP, &json!({"board":board,"expected_revision":rev,"setup":multi_outline})).unwrap();
     assert_eq!(preview_reply["board_setup_preview"]["can_apply"], json!(false));
+    let msg = preview_reply["board_setup_preview"]["refusal"]["message"].as_str().unwrap();
+    assert!(msg.contains("Cannot update outline-tied plane zone"), "{msg}");
     let err = refuses(&mut s, SET_BOARD_SETUP, &json!({"board":board,"expected_revision":rev,"setup":multi_outline})).to_string();
     assert!(err.contains("Cannot update outline-tied plane zone"), "{err}");
     assert_eq!(view(&s).zones()[0].points, initial_points);
@@ -1162,7 +1179,8 @@ fn tied_plane_syncs_and_refuses_on_board_setup_outline_layer_changes() {
     let rev = s.revision();
     let preview_reply = s.execute(PREVIEW_BOARD_SETUP, &json!({"board":board,"expected_revision":rev,"setup":curved_outline})).unwrap();
     assert_eq!(preview_reply["board_setup_preview"]["can_apply"], json!(false));
-    assert!(preview_reply["board_setup_preview"]["refusal"]["message"].as_str().unwrap().contains("needs a Board Outline of straight edges"));
+    let msg = preview_reply["board_setup_preview"]["refusal"]["message"].as_str().unwrap();
+    assert!(msg.contains("needs a Board Outline of straight edges"), "{msg}");
     let err = refuses(&mut s, SET_BOARD_SETUP, &json!({"board":board,"expected_revision":rev,"setup":curved_outline})).to_string();
     assert!(err.contains("needs a Board Outline of straight edges"), "{err}");
     assert_eq!(view(&s).zones()[0].points, initial_points);
