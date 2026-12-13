@@ -63,7 +63,7 @@ impl ParallelRuns {
     pub(super) fn capture(board: BoardView<'_>, unit: units::Unit) -> Self {
         let captured = board.effective_rules().parallel_runs;
         let mut classes: Vec<_> = board.net_class_names().map(|(id, name)| (id, name.to_owned())).collect();
-        classes.sort_by(|(_, a), (_, b)| a.to_lowercase().cmp(&b.to_lowercase()));
+        classes.sort_by_key(|(_, name)| name.to_lowercase());
         Self { rows: captured.iter().map(|run| Row::new(*run, unit)).collect(), captured, classes }
     }
 
