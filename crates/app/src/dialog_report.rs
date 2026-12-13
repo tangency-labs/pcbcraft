@@ -210,6 +210,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Waive(_) => ("waive_finding", Some("Waive Finding"), fixed(dialog_target!("waive_finding", "cancel"))),
         Dialog::RoutingSize(edit) => ("routing_size", None, owned(edit.dismiss_target())),
         Dialog::OutlineCorners(edit) => ("outline_corners", Some("Chamfer Outline Corners"), owned(edit.dismiss_target())),
+        Dialog::ArtworkImport(edit) => ("artwork_import", Some("Import Artwork"), owned(edit.dismiss_target())),
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
         Dialog::BoardProperties(edit) => ("board_properties", None, owned(edit.dismiss_target())),
@@ -398,6 +399,7 @@ mod tests {
             | Dialog::RoutingSize(_)
             | Dialog::Waive(_)
             | Dialog::OutlineCorners(_)
+            | Dialog::ArtworkImport(_)
             | Dialog::OutputSetup(_)
             | Dialog::BoardProperties(_)
             | Dialog::EditFields(_)
