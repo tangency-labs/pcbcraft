@@ -15,8 +15,8 @@
 - Results on the schematic:
   - current-flow markers;
   - voltage, differential, current and expression probes with placed readouts;
-  - transient playback from 0.01× to 8×, with a time slider and a jump to the first falling
-    edge;
+  - transient playback from 0.01× to 8×, with a time slider and **Jump to fall**, which moves
+    the cursor 2.5% of the run past the earliest pulse fall, stopping at the end of the run;
   - sample sliders for DC sweeps and AC responses, and an animated AC phase preview.
 - A waveform chart in a split pane or a separate window, with an FFT view for transient results.
 - Analysis settings, playback speed and probes saved per sheet with the project, plus `.pcsim`

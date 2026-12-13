@@ -90,7 +90,7 @@ in the browser.
 
 | Area | What works | Guide |
 | --- | --- | --- |
-| Schematics | Place parts from the Parts Catalog, draw and reshape orthogonal wires, buses and bus entries, mark unused pins, name nets with labels and power symbols, add text notes, lines and rectangles, use flat or hierarchical sheets, run an on-demand ERC report and export a vector PDF | [Editor guide](docs/editor-guide.md) |
+| Schematics | Place parts from the Parts Catalog, draw and reshape orthogonal wires, buses and bus entries, mark unused pins, name nets with labels and power symbols, add text notes, lines and rectangles, use flat or hierarchical sheets and run an on-demand ERC report | [Editor guide](docs/editor-guide.md) |
 | PCB layout | Assign pinned footprints, review changes before applying them, draw a Board Outline, move, rotate and flip footprints, place tracks and through vias, route around fixed copper, [route differential pairs over MCP](docs/pcb/route-planning.md#differential-pairs), round track corners into arcs, draw copper zones with derived pours, add QR codes on silkscreen, import SVG or DXF artwork and outlines, highlight nets | [Layout guide](docs/pcb-layout-workflow.md) |
 | Checks | DRC for shorts, copper clearance, track width, via annular rings, unrouted connections, board edges and courtyard overlap | [Check the board](docs/pcb-layout-workflow.md#check-the-board) |
 | Simulation | A desktop Simulation workspace on the schematic: DC operating point, DC sweep, AC response and transient analyses, with probes on the drawn circuit and bundled source, diode and transistor models | [Simulation](docs/schematic/simulation.md) |
@@ -105,7 +105,10 @@ in the browser.
 
 - Full ERC and DRC coverage, the remaining copper-zone output, advanced routing, and
   assembled 3D models and STEP export remain in development.
-- Arbitrary pad shapes and slot contours in the Outline Gerber are not yet supported.
+- The Outline Gerber carries the board outline only, not slot contours.
+- Specctra DSN export skips pads with curved edges outside the basic shapes, openings or several
+  copper regions.
+- Schematic PDF output is an engine API only, with no export action in the editor or over MCP yet.
 - The current checks and exporters do not establish manufacturing readiness.
 
 The [capability inventory](docs/capabilities.md) separates available features from

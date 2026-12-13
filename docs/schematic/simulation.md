@@ -67,8 +67,10 @@ solves the circuit.
 | **Transient** | **Start (ms)**, **Stop (ms)**, **Output step (µs)** and **Max step (µs)** |
 
 **Use schematic directives** takes the analysis from a directive written in a text note on the
-sheet instead. **SPICE directive** shows the line for the current settings. You can copy it, or
-edit it and choose **Apply directive** to update the settings.
+sheet instead. **SPICE directive** shows the line for the current settings, read-only. To change the settings
+from a directive, copy the line into the field below it, edit it there and choose **Apply
+directive**. Applying a directive also clears **Use schematic directives**, so later edits to the
+sheet's note no longer drive the analysis.
 
 ## Read the results
 
@@ -79,9 +81,10 @@ The results controls depend on the analysis:
   - **Play** steps through the whole run in about eight seconds at **Playback speed** 1×. The
     speed ranges from 0.01× to 8×.
   - **Replay** starts again from the beginning.
-  - **Jump to fall** appears when a pulse source's first falling edge lies inside the run. It
-    moves the cursor 2.5% of the run past that edge, so with a long run and a short pulse period
-    the cursor can land several pulses later.
+  - **Jump to fall** appears when the earliest first falling edge among the pulse sources lies
+    inside the run. It moves the cursor 2.5% of the run past that edge, stopping at the end of
+    the run, so with a long run and a short pulse period the cursor can land several pulses
+    later.
 - **DC sweep** and **AC response:** the slider chooses a sample and shows its source level or
   frequency. An AC result also animates the phase, one cycle every three seconds at 1×.
 - **DC operating point:** **Pause flow** and **Resume flow** stop and restart the current
@@ -105,8 +108,9 @@ expression syntax, including quoting, see the
 
 **Waveforms** opens a chart of one probe in a split pane, and **Detach waveforms** opens it in a
 separate window. Choose the probe from the list above the chart. For a transient result,
-**FFT** shows the spectrum instead. Outside the FFT view, the chart's cursor marks the instant
-or sample shown on the schematic.
+**FFT** shows the spectrum instead. Outside the FFT view, a click or drag on the chart moves the
+cursor. It can land between solved samples, and the schematic then shows the last sample at or
+before the cursor.
 
 ## Save and share the setup
 
