@@ -158,8 +158,10 @@ nothing, so it does not count for these rules.
 ## What does not re-place parts
 
 Nothing is re-solved on undo, save or open, or by another edit. Moving or
-turning a footprint keeps its dimensions, as the next section says, and never
-changes a dimension's value. A driving dimension whose live measure differs from its value
+turning a footprint keeps its dimensions, as the next section says. In Least
+movement it never changes a dimension's value; [Keep layout](#keep-layout) turns a
+driving dimension with its parts, so a quarter turn swaps horizontal and vertical
+and a turn can reverse the sign of its value. A driving dimension whose live measure differs from its value
 (on a board edited before this rule) shows its `target_nm` beside the live
 `measure` until its value is set again; a move keeps that measure as it is. On a board without dimensions,
 moves, locks and DRC are unchanged.
@@ -214,12 +216,47 @@ of the whole group, so a client gets the same edit by moving the same parts.
 - A part without driving or edge-to-edge dimensions to other parts drags
   alone, as on a board without dimensions.
 
+### Keep layout
+
+A board setting chooses how a turn keeps the dimensions: Least movement (the
+default, above) or Keep layout. **Place › Keep layout** in the Place group's
+menu turns it on or off for the board, through `pcb.set_dimension_follow` with
+`"mode": "least_movement"` or `"keep_layout"`, the command MCP clients use. The
+change is one undo step, and `inspect` reports `"dimension_follow": "keep_layout"`
+on a board that keeps the layout.
+
+With Keep layout, a turn of a part by 90, 180 or 270 degrees turns its whole
+dimension-connected group as one rigid body:
+
+- The group is every part tied to the turned part through driving or
+  edge-to-edge dimensions, and their own such partners. Each part of the group
+  turns by the same angle about the turned part, as if it were one part.
+- Each driving dimension in the group turns with it and keeps measuring the
+  same pair: on a quarter turn a horizontal dimension becomes vertical and a
+  vertical one horizontal, and its signed value follows the new direction. A
+  half turn keeps the kind and reverses the sign. A label turns with the parts.
+- The turn, the moved parts, their track ends and the dimensions are one undo
+  step.
+- Another angle is refused with a driving dimension of the group named
+  (`quarter_turns_only`), and nothing changes. A group with no driving dimension
+  turns as in Least movement, by any angle.
+- A dimension from the board origin does not turn. When the turn would change
+  it, the turn is refused with that dimension named (`held_by_origin`). A turn
+  about the picked feature itself, such as a part's origin, keeps it. A turn
+  that keeps its value is refused the same way when a turned dimension would set
+  the same axis of the same part, because each placement axis keeps one driving
+  dimension.
+- Reference dimensions in the group only measure: they keep their kind.
+- Moves, alignments and flips are the same in both modes.
+
 ## Storage
 
 A board where a dimension stores a slanted edge saves as `pcbcraft-board/87`,
 even when it also has a driving dimension, via stitch groups, drawing arcs,
 reference intent or exact lineage. A board whose rules set a minimum solder mask
-sliver saves as `pcbcraft-board/88` instead, which accepts all of these. Without either, via stitch groups save
+sliver saves as `pcbcraft-board/88` instead, which accepts all of these. A board set to
+[Keep layout](#keep-layout) saves as `pcbcraft-board/90`, which accepts all of these too; a
+board with Least movement does not store the setting and keeps its format and bytes. Without either, via stitch groups save
 as `pcbcraft-board/86`, then drawing arcs as `pcbcraft-board/85`, then
 reference intent as `pcbcraft-board/83` (or `pcbcraft-board/84` with exact
 lineage), ahead of the driving formats. Otherwise a board with a driving dimension

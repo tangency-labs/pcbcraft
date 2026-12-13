@@ -576,6 +576,13 @@ Parallel routes and pads joined through a pour are `ambiguous`, unrouted pads
 `not_connected`. The read-only report is identical headless and live and kept
 with `inspect: false`; see [Route length](pcb/route-length.md).
 
+`pcb.round_track_corners` replaces corners between selected straight segments
+with tangent arcs of `radius_nm` or `radius_widths`, concentric for both
+conductors of a differential pair, in one undo step. It is refused unchanged,
+naming the corner, when the radius does not fit or clearance would break, and
+`dry_run: true` previews the report. The report is kept with `inspect: false`;
+see [Round track corners](pcb/round-corners.md).
+
 `pcb.matching_group_report` evaluates a board's
 [length-matching groups](formats/matching-groups.md#evaluating-groups), or one
 `group`, against routed lengths: each member net's routed length between its
@@ -618,6 +625,15 @@ refused, naming what the bump would reach; [Length tuning](pcb/length-tuning.md)
 lists each refusal and what it reports. A segment or range too short and a length outside the amplitude
 limits are refused with a reason too. The reply reports the bumps, the
 length added and the error; see [Length tuning](pcb/length-tuning.md).
+
+`pcb.export_specctra_dsn` writes the board as a Specctra `.dsn` design for an
+external autorouter: copper layers, the outline as the boundary, placed
+footprints with their pads as padstacks, nets, the default rules and one
+`(class ...)` block per distinct set of net-class rules, in micrometres with Y
+flipped up. Existing copper, zones, holes and pads it cannot write are listed in
+`findings`, never dropped silently. It edits nothing, gives the same bytes for
+the same board, and keeps its reply with `inspect: false`; see
+[Specctra DSN export](formats/specctra-dsn-export.md).
 
 `pcb.route_pair` routes both tracks of a saved differential pair along one
 centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
@@ -733,6 +749,7 @@ pcbcraft-cli timing-summary mcp-timing.jsonl
 - [Generate fabrication files and review a ZIP](manufacturing/fabrication-mcp.md)
 - [Check a fabrication package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
 - [Generate BOM and placement files](manufacturing/bom-and-placement.md)
+- [Export a Specctra design for an external autorouter](formats/specctra-dsn-export.md)
 
 `pcb.add_drawing` and `pcb.set_drawing` accept `arcs`, an optional array of
 exact circular-arc edges with `edge`, `center` and `direction`. MCP rejects

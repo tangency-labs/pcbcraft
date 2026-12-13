@@ -8,42 +8,42 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// Each placement's native position in ID order.
-fn positions(s: &Session) -> Vec<(i64, i64)> {
+pub(super) fn positions(s: &Session) -> Vec<(i64, i64)> {
     s.project().unwrap().board.footprints().iter().map(|f| (f.x_nm, f.y_nm)).collect()
 }
 
 /// The live signed measure of one listed row.
-fn measured(s: &mut Session, id: &Value) -> i64 {
+pub(super) fn measured(s: &mut Session, id: &Value) -> i64 {
     let rows = run(s, LIST, json!({})).unwrap()["relations"].as_array().unwrap().clone();
     rows.into_iter().find(|r| &r["id"] == id).unwrap()["measure"]["signed_nm"].as_i64().unwrap()
 }
 
 /// The native ID string of one placement.
-fn footprint_id(s: &Session, index: usize) -> String {
+pub(super) fn footprint_id(s: &Session, index: usize) -> String {
     format!("footprint-{}", s.project().unwrap().board.footprints()[index].id)
 }
 
 /// Add a dimension and make it driving at its current measure.
-fn driving(s: &mut Session, kind: &str, a: Value, b: Value) -> Value {
+pub(super) fn driving(s: &mut Session, kind: &str, a: Value, b: Value) -> Value {
     let id = add(s, kind, a, b);
     run(s, EDIT, json!({"id":id,"edit":{"driving":true}})).unwrap();
     id
 }
 
 /// Move placements by a whole-nanometre step through the native selection move.
-fn shift(s: &mut Session, indexes: &[usize], dx_nm: i64, dy_nm: i64) -> Result<Value, CommandError> {
+pub(super) fn shift(s: &mut Session, indexes: &[usize], dx_nm: i64, dy_nm: i64) -> Result<Value, CommandError> {
     let footprints: Vec<_> = indexes.iter().map(|&i| footprint_id(s, i)).collect();
     run(s, MOVE_ITEMS, json!({"items":{"footprints":footprints},"dx_nm":dx_nm,"dy_nm":dy_nm}))
 }
 
 /// Turn one placement in place through the native transform command.
-fn turn(s: &mut Session, index: usize, rotation: u16) -> Result<Value, CommandError> {
+pub(super) fn turn(s: &mut Session, index: usize, rotation: u16) -> Result<Value, CommandError> {
     let f = s.project().unwrap().board.footprints()[index].clone();
     run(s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":format!("footprint-{}", f.id),"x_nm":f.x_nm,"y_nm":f.y_nm,"rotation":rotation}))
 }
 
 /// Part 1 sits 3 mm above the others so a vertical dimension to it has a nonzero measure.
-fn raised() -> Session {
+pub(super) fn raised() -> Session {
     let mut s = fixture(false);
     let f = s.project().unwrap().board.footprints()[1].clone();
     let params = json!({"footprint":format!("footprint-{}", f.id),"x_nm":f.x_nm,"y_nm":f.y_nm + 3_000_000,"rotation":0});

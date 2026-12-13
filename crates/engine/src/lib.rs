@@ -399,6 +399,10 @@ enum ParamKind {
     TrackEnds,
     ArcTracks,
     ArcIds,
+    /// A corner arc's centerline radius in whole nanometres, from 1 to 100 mm.
+    CornerRadius,
+    /// A corner arc's centerline radius as a positive multiple of the track width, at most 100.
+    CornerRadiusWidths,
     TeardropEdits,
     /// Matching-group members: net member objects; counts and duplicates are checked by the command.
     MatchingMembers,
@@ -785,6 +789,8 @@ impl ParamKind {
             Self::ArcIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::arc::MAX_ARCS,"uniqueItems":true,"items":canonical_non_nil_uuid_schema()})
             }
+            Self::CornerRadius => json!({"type":"integer","minimum":1,"maximum":board::round_corners::MAX_RADIUS_NM}),
+            Self::CornerRadiusWidths => json!({"type":"number","exclusiveMinimum":0,"maximum":100}),
             Self::TeardropEdits => board::teardrop::schema(),
             Self::MatchingMembers => board::matching_groups::members_schema(),
             Self::MatchingReference => board::matching_groups::reference_schema(),
@@ -1492,6 +1498,10 @@ impl ParamKind {
                 })
                 .map(|_| ())
                 .ok_or("must contain 1–4096 unique non-nil arc UUIDs"),
+            Self::CornerRadius if value.as_i64().is_some_and(|n| (1..=board::round_corners::MAX_RADIUS_NM).contains(&n)) => Ok(()),
+            Self::CornerRadius => Err("must be a whole radius from 1 to 100000000 nanometers"),
+            Self::CornerRadiusWidths if value.as_f64().is_some_and(|k| k > 0. && k <= board::round_corners::MAX_RADIUS_WIDTHS) => Ok(()),
+            Self::CornerRadiusWidths => Err("must be a number of track widths above 0 and at most 100"),
             Self::FillRegion => board::fill::inspect::parse_region(value).map(|_| ()),
             Self::FillPointLimit if value.as_u64().is_some_and(|n| (1..=board::fill::inspect::MAX_POINTS as u64).contains(&n)) => Ok(()),
             Self::FillPointLimit => Err("must be a whole number of boundary vertices from 1 to 65536"),
@@ -2125,6 +2135,9 @@ impl Command {
                 {"required":["record"], "not":{"anyOf":[{"required":["library"]}, {"required":["definition"]}, {"required":["definition_revision"]}]}},
                 {"required":["library", "definition", "definition_revision"], "not":{"required":["record"]}}
             ]);
+        }
+        if self.id == board::round_corners::ROUND_CORNERS {
+            schema["oneOf"] = json!([{"required":["radius_nm"]}, {"required":["radius_widths"]}]);
         }
         if self.id == board::reference_check::CHECK {
             // Exactly one selection source: a saved profile or explicit manual references.
@@ -3567,6 +3580,7 @@ const CATALOG: &[Command] = &[
     board::relations::commands::CANCEL_COMMAND,
     board::relations::commands::LIST_COMMAND,
     board::relations::commands::FEATURES_COMMAND,
+    board::relations::commands::FOLLOW_COMMAND,
     Command {
         id: PREVIEW_UPDATE,
         title: "Preview Board Update",
@@ -4423,6 +4437,39 @@ const CATALOG: &[Command] = &[
                 name: "dry_run",
                 required: false,
                 summary: "Validate and report the full diff without changing revision or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: board::round_corners::ROUND_CORNERS,
+        title: "Round Track Corners",
+        summary: "Replace each corner between two selected straight track segments with a tangent native arc of the given radius, in one undo step. Where the selection holds both conductors of a differential pair bending in parallel, they get concentric arcs (inner radius, outer radius plus the pitch) so the gap stays constant, and the report gives how each bend changes the pair's skew. Refused with the board unchanged, naming the corner, when the radius does not fit the adjacent segments, an arc would break copper or board-edge clearance the sharp corner kept, enter an area that forbids tracks or be too short for Gerber export, copper would lose a contact, or a pair corner has no parallel partner. Joints at vias, branches or width changes, and the pair corners matching them, are left alone and listed. dry_run changes nothing and lists no new arc IDs.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param {
+                name: "tracks",
+                required: true,
+                summary: "Unique track segment UUIDs; every corner where exactly two of them meet is rounded",
+                kind: ParamKind::TrackIds,
+            },
+            Param {
+                name: "radius_nm",
+                required: false,
+                summary: "Arc centerline radius in integer nanometers (the inner radius of a pair bend); give this or radius_widths",
+                kind: ParamKind::CornerRadius,
+            },
+            Param {
+                name: "radius_widths",
+                required: false,
+                summary: "Arc centerline radius as a multiple of each corner's track width; give this or radius_nm",
+                kind: ParamKind::CornerRadiusWidths,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Validate and report the rounding without changing revision or history",
                 kind: ParamKind::Flag,
             },
         ],
@@ -5720,6 +5767,12 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::Flag,
             },
         ],
+    },
+    Command {
+        id: board::specctra::EXPORT_SPECCTRA_DSN,
+        title: "Export Specctra DSN",
+        summary: "Generate a Specctra .dsn design of the board for an external autorouter: outline, copper layers, placed footprints with their pads, nets, default rules and net-class rules. Content the file leaves out, such as existing copper, zones and holes, is listed in findings. Edits nothing; execute returns the file's name and text.",
+        params: &[BOARD],
     },
     Command {
         id: SET_TEST_POINT,
@@ -7324,6 +7377,7 @@ impl Session {
             | SET_PLACEMENT_ORIGIN
             | board::arc::SET_ARCS
             | board::arc::TRANSFORM_ARCS
+            | board::round_corners::ROUND_CORNERS
             | board::teardrop::EDIT_TEARDROPS
             | SET_ASSEMBLY_PROFILE
             | SET_OUTPUT_RECIPE
@@ -7375,6 +7429,7 @@ impl Session {
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
             | netlist::EXPORT_BOARD_NETLIST
+            | board::specctra::EXPORT_SPECCTRA_DSN
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | ADD_TRACKS
             | ADD_VIA
@@ -7518,6 +7573,7 @@ impl Session {
                     let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
                     let groups = board.inspect_matching_groups();
                     if !groups.is_empty() { value["matching_groups"] = json!(groups); }
+                    if board.keeps_layout() { value["dimension_follow"] = json!(board::relations::Follow::KeepLayout); }
                     if projection.in_boards() { value["footprints"] = json!(crate::board::projection::placed_footprints(p)); }
                     value
                 }).collect::<Vec<_>>(),
@@ -7588,6 +7644,7 @@ impl Session {
     /// [`wire::WireChanges`]), and creating board commands add the IDs they created. Circular
     /// record replacement and track merging return their full authored diff. `pcb.transform_arc_tracks`
     /// returns `arc_tracks.before` and `arc_tracks.after`; a dry run returns that diff without publishing an edit.
+    /// `pcb.round_track_corners` returns its `round_track_corners` report, with new arc IDs only when applied.
     /// With `remove_loops` or `dry_run`, `pcb.add_tracks` returns its authored diff and the IDs
     /// created on apply. Library queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
@@ -7627,11 +7684,12 @@ impl Session {
             return self.relation_command(id, params, usize::MAX);
         }
         self.refuse_stale(id, params)?;
-        if matches!(id, board::arc::SET_ARCS | board::arc::TRANSFORM_ARCS | board::teardrop::EDIT_TEARDROPS) {
+        if matches!(id, board::arc::SET_ARCS | board::arc::TRANSFORM_ARCS | board::round_corners::ROUND_CORNERS | board::teardrop::EDIT_TEARDROPS) {
             let before = self.revision;
             let result = match id {
                 board::arc::SET_ARCS => self.set_arc_tracks(params)?,
                 board::arc::TRANSFORM_ARCS => self.transform_arc_tracks(params)?,
+                board::round_corners::ROUND_CORNERS => self.round_track_corners(params)?,
                 _ => self.edit_teardrops(params)?,
             };
             if self.revision != before {
@@ -7788,6 +7846,10 @@ impl Session {
         if id == netlist::EXPORT_BOARD_NETLIST {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"netlist":self.board_netlist_report(params)?}));
+        }
+        if id == board::specctra::EXPORT_SPECCTRA_DSN {
+            self.validate_project_command(id, params)?;
+            return self.specctra_dsn_report(params);
         }
         if id == board::fabrication::review::connectivity::CHECK_CONNECTIVITY {
             self.validate_project_command(id, params)?;
@@ -8439,6 +8501,10 @@ impl Session {
             self.set_arc_tracks(params)?;
             return Ok(self.revision());
         }
+        if id == board::round_corners::ROUND_CORNERS {
+            self.round_track_corners(params)?;
+            return Ok(self.revision());
+        }
         if id == board::arc::TRANSFORM_ARCS {
             self.transform_arc_tracks(params)?;
             return Ok(self.revision());
@@ -8483,8 +8549,9 @@ impl Session {
     /// as fixed copper; the copper job validates the route against the exact arc geometry. All
     /// still refuse active teardrops. Track merge and unroute refuse active
     /// teardrops at admission for both preview and apply. Fabrication checks its copper support in
-    /// the writer because a configured run can leave copper out. State-specific setup diagnostics
-    /// remain with handlers.
+    /// the writer because a configured run can leave copper out. The Specctra export writes no
+    /// routed copper and reports arcs and teardrops among what it leaves out, so it runs on any
+    /// board. State-specific setup diagnostics remain with handlers.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
@@ -8501,6 +8568,7 @@ impl Session {
                     | EXPORT_FABRICATION
                     | EXPORT_ASSEMBLY
                     | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
+                    | board::specctra::EXPORT_SPECCTRA_DSN
                     | PREVIEW_REFERENCE_RENAME
                     | board::reference_check::CHECK
                     | board::via_nets::INSPECT_VIA_CONTACTS
@@ -8520,6 +8588,7 @@ impl Session {
                     | board::plane_zone::PREVIEW_PLANE_ZONE
                     | board::plane_zone::APPLY_PLANE_ZONE
                     | board::arc::TRANSFORM_ARCS
+                    | board::round_corners::ROUND_CORNERS
                     | CHECK_DESIGN
                     | REFILL_ZONES
                     | UNFILL_ZONES
@@ -8640,6 +8709,7 @@ impl Session {
                 | EXPORT_ASSEMBLY
                 | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
                 | netlist::EXPORT_BOARD_NETLIST
+                | board::specctra::EXPORT_SPECCTRA_DSN
                 | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                 | ADD_TRACKS
                 | ADD_VIA
@@ -8666,7 +8736,7 @@ impl Session {
         ) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
         }
-        if matches!(id, board::arc::SET_ARCS | board::arc::TRANSFORM_ARCS | board::teardrop::EDIT_TEARDROPS) {
+        if matches!(id, board::arc::SET_ARCS | board::arc::TRANSFORM_ARCS | board::round_corners::ROUND_CORNERS | board::teardrop::EDIT_TEARDROPS) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
             return Ok(());
         }
@@ -9213,6 +9283,9 @@ impl Session {
             }
             board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING => {
                 self.assembly_drawing_report(params)?;
+            }
+            board::specctra::EXPORT_SPECCTRA_DSN => {
+                self.specctra_dsn_report(params)?;
             }
             netlist::EXPORT_BOARD_NETLIST => {
                 if params["dry_run"].as_bool() == Some(true) {
@@ -10198,18 +10271,20 @@ impl Session {
     }
 
     /// The compatibility guard still rejects all other board changes when it cannot revalidate
-    /// existing arc or teardrop geometry. Reference intent does not affect physical copper, so
-    /// compare the complete candidate with only that field temporarily restored to its old value.
+    /// existing arc or teardrop geometry. Reference intent and the dimension follow setting do not
+    /// affect physical copper, so compare the complete candidate with only those fields
+    /// temporarily restored to their old values.
     /// The comparison runs on a private copy and never disturbs the shared board.
     fn board_changed_beyond_reference_intent(before: &Arc<board::Board>, after: &Arc<board::Board>) -> bool {
         if Arc::ptr_eq(before, after) {
             return false;
         }
-        if before.reference_intent == after.reference_intent {
+        if before.reference_intent == after.reference_intent && before.dimension_follow == after.dimension_follow {
             return before != after;
         }
         let mut candidate = (**after).clone();
         candidate.reference_intent = before.reference_intent.clone();
+        candidate.dimension_follow = before.dimension_follow;
         before.as_ref() != &candidate
     }
 
