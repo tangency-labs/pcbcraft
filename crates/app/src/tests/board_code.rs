@@ -148,3 +148,31 @@ fn properties_edits_a_placed_code() {
     expected.code.as_mut().unwrap().content = "B2".into();
     assert_eq!(second, expected);
 }
+
+/// Properties reports the same QR text the board prints when a parameter changes.
+#[test]
+fn properties_shows_the_code_that_fits_at_its_position() {
+    let mut h = board();
+    let view = h.state().session.project().unwrap().boards().next().unwrap();
+    let silk = view.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen).unwrap().id;
+    let centre = Point { x_nm: 900_000_000, y_nm: 0 };
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_DRAWING,
+        &json!({"layer":silk,"points":[{"x_nm":centre.x_nm,"y_nm":centre.y_nm}],"closed":false,
+            "code":{"symbology":"qr","content":"${BATCH}","module_nm":5_000_000},"expected_revision":revision}),
+    );
+    h.state_mut().views.active.camera.center_on(centre);
+    h.run();
+    let drawing = placed(&h).unwrap();
+    let cursor = at(&h, centre.x_nm, centre.y_nm);
+    for (value, reads_parameter) in [("2026-12".to_owned(), true), ("x".repeat(512), false)] {
+        let revision = h.state().session.revision();
+        h.state_mut().run("parameter.set", &json!({"scope":"project","name":"BATCH","value":value,"expected_revision":revision}));
+        h.run();
+        click_canvas_at(&mut h, cursor);
+        assert_eq!(h.state().views.active.board.drawing.selected, Some(drawing.id.to_string()));
+        assert!(h.query_by_label_contains("with its clear margin").is_some());
+        assert_eq!(h.query_by_label_contains("Reads:").is_some(), reads_parameter);
+    }
+}

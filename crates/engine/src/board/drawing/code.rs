@@ -120,8 +120,9 @@ impl Code {
         std::borrow::Cow::Borrowed(self)
     }
 
+    /// After validation, check that the centre and the bounds including the quiet zone fit
+    /// within the coordinate range. Test the centre before adding the symbol offsets.
     pub(super) fn fits_at(&self, centre: Point) -> bool {
-        // Check the centre before adding offsets to coordinates read from a file.
         crate::wire::valid_point(&centre)
             && self.bounds(centre).is_some_and(|area| crate::wire::valid_point(&area.min) && crate::wire::valid_point(&area.max))
     }
