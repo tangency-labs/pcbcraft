@@ -433,7 +433,7 @@ fn read(text: &str) -> Result<Grid, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let first = text.lines().next().unwrap_or_default();
     let count = |separator: u8| first.bytes().filter(|byte| *byte == separator).count();
-    let separator = [b',', b'\t', b';'].into_iter().rev().max_by_key(|separator| count(*separator)).unwrap_or(b',');
+    let separator = b",\t;".iter().copied().rev().max_by_key(|separator| count(*separator)).unwrap_or(b',');
     let table = parse_records(text, separator, MAX_ROWS);
     if let Some(line) = table.unclosed_quote_line.or(table.data_after_quote_line) {
         return Err(format!("Line {line} has a misplaced double quote."));
