@@ -4,6 +4,7 @@
 
 use std::{
     ffi::{OsStr, OsString},
+    io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -160,7 +161,8 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("pcbcraft-cli: {error}");
+            // The error may be about stderr itself, so a failed write must not panic as `eprintln!` does.
+            let _ = writeln!(io::stderr(), "pcbcraft-cli: {error}");
             ExitCode::FAILURE
         }
     }

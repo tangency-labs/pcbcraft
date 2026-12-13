@@ -129,6 +129,10 @@ fn output_that_cannot_be_written_fails_the_run() {
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         assert!(text(&output.stderr).contains("could not write the output"), "{args:?}: {}", text(&output.stderr));
     }
+    let full = fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+    let args = ["check", "board.pc", "--json", "-"];
+    let output = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).current_dir(dir.path()).args(args).stderr(full).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "the summary and the error both go to a full stderr");
 }
 
 /// Unconnected pins are warnings: they fail the check only with `--fail-on warning`. A project
