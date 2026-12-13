@@ -582,6 +582,13 @@ Parallel routes and pads joined through a pour are `ambiguous`, unrouted pads
 `not_connected`. The read-only report is identical headless and live and kept
 with `inspect: false`; see [Route length](pcb/route-length.md).
 
+`pcb.round_track_corners` replaces corners between selected straight segments
+with tangent arcs of `radius_nm` or `radius_widths`, concentric for both
+conductors of a differential pair, in one undo step. It is refused unchanged,
+naming the corner, when the radius does not fit or clearance would break, and
+`dry_run: true` previews the report. The report is kept with `inspect: false`;
+see [Round track corners](pcb/round-corners.md).
+
 `pcb.matching_group_report` evaluates a board's
 [length-matching groups](formats/matching-groups.md#evaluating-groups), or one
 `group`, against routed lengths: each member net's routed length between its
