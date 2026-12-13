@@ -239,6 +239,11 @@ fn crossing_neighbours_have_no_area() {
     // Two arcs on nearly the same circle that meet only at their corners.
     let sliver = area(&[nm(0, -MM), nm(0, MM)], json!([arc(0, p(0, 0), "clockwise"), arc(1, nm(500, 0), "counterclockwise")]));
     assert!(sliver["value"].is_number(), "{sliver}");
+    // A circle drawn as two arcs whose centres are a nanometre apart.
+    let r = MM / 2;
+    let circle = json!([arc(0, p(0, 0), "clockwise"), arc(1, nm(-1, 0), "clockwise")]);
+    let circle = area(&[nm(0, -r), nm(0, r)], circle);
+    assert!((circle["value"].as_f64().unwrap_or_else(|| panic!("{circle}")) - std::f64::consts::PI * (r as f64).powi(2)).abs() < 1e7, "{circle}");
 }
 
 /// Holes whose sizes round to one tool in the drill files share a row.
