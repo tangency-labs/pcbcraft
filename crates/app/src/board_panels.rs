@@ -278,6 +278,12 @@ impl PcbApp {
                             });
                             return;
                         }
+                        if let Some(code) = &drawing.code {
+                            ui.add_enabled_ui(settings_enabled && !state.editing_footprint(), |ui| {
+                                copper_edit = crate::board_code::properties_form(ui, target, &drawing, code, unit, revision);
+                            });
+                            return;
+                        }
                         let layer_name = target
                             .layers()
                             .into_iter()
