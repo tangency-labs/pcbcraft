@@ -42,6 +42,8 @@ pub mod part_instances;
 pub mod persistence;
 pub mod phase_timing;
 pub mod pin_functions;
+#[cfg(feature = "plugins")]
+pub mod plugin_host;
 pub mod query;
 pub mod schematic;
 pub mod schematic_pdf;
