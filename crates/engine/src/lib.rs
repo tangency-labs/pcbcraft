@@ -4444,6 +4444,18 @@ const CATALOG: &[Command] = &[
                 summary: "Each track UUID with its start, end and optional intermediate bends for a connected drag",
                 kind: ParamKind::TrackEnds,
             },
+            Param {
+                name: "remove_loops",
+                required: false,
+                summary: "Remove redundant old loops closed by the reshaped tracks while keeping locked copper, wider paths, and copper needed for surviving connections or pours",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "remove_vias",
+                required: false,
+                summary: "Allow loop removal to delete redundant internal old vias along removed loops (defaults to true when remove_loops is set)",
+                kind: ParamKind::Flag,
+            },
         ],
     },
     Command {
@@ -7382,6 +7394,9 @@ impl Session {
         {
             return self.add_tracks_with_report(params);
         }
+        if id == RESHAPE_TRACKS && params.get("remove_loops").and_then(Value::as_bool) == Some(true) {
+            return self.reshape_tracks_with_report(params);
+        }
         if id == REMOVE_LOOPS {
             return self.remove_loops_with_report(params);
         }
@@ -7820,6 +7835,9 @@ impl Session {
             && (params.get("remove_loops").and_then(Value::as_bool) == Some(true) || params.get("dry_run").and_then(Value::as_bool) == Some(true))
         {
             return self.add_tracks_with_report(params);
+        }
+        if id == RESHAPE_TRACKS && params.get("remove_loops").and_then(Value::as_bool) == Some(true) {
+            return self.reshape_tracks_with_report(params);
         }
         if id == REMOVE_LOOPS {
             return self.remove_loops_with_report(params);

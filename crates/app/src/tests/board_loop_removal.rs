@@ -682,10 +682,10 @@ fn route_context_menu_and_router_settings_toggle_loop_removal() {
     h.key_press(Key::X);
     h.run();
     right_click_route(&mut h, p(a1.x_nm + 2_540_000, -8_890_000));
-    click(&mut h, "Remove loops");
+    click(&mut h, "Auto-clean up tracks");
     assert!(!h.state().preferences.routing.auto_remove_loops);
     right_click_route(&mut h, p(a1.x_nm + 2_540_000, -8_890_000));
-    click(&mut h, "Remove loops");
+    click(&mut h, "Auto-clean up tracks");
     assert!(h.state().preferences.routing.auto_remove_loops);
     right_click_route(&mut h, p(a1.x_nm + 2_540_000, -8_890_000));
     click(&mut h, "Remove loops with vias");
@@ -696,10 +696,10 @@ fn route_context_menu_and_router_settings_toggle_loop_removal() {
     // Router Settings panel quick toggles.
     h.state_mut().views.active.board.router_settings_open = true;
     h.run();
-    h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops (Shift+D)").click();
+    h.get_by_role_and_label(egui::Role::CheckBox, "Auto-clean up tracks (Shift+D)").click();
     h.run();
     assert!(!h.state().preferences.routing.auto_remove_loops);
-    h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops (Shift+D)").click();
+    h.get_by_role_and_label(egui::Role::CheckBox, "Auto-clean up tracks (Shift+D)").click();
     h.run();
     assert!(h.state().preferences.routing.auto_remove_loops);
     h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias").click();
@@ -770,4 +770,230 @@ fn shove_mode_displaces_neighbor_while_removing_loop_in_one_undo_step() {
     // Single Undo restores everything cleanly.
     h.state_mut().run("edit.undo", &json!({}));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// While routing a replacement path, the desktop editor previews the exact old segments (including
+/// split-track cut spans) and vias that will be removed; toggling Auto-clean up tracks off clears
+/// the preview, and canceling with Esc leaves the board unchanged.
+#[test]
+fn routing_preview_shows_segments_and_vias_to_remove_and_cancel_leaves_board_unchanged() {
+    let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
+    let top = layer_named(&h, "Top");
+    let bottom = layer_named(&h, "Bottom");
+    let v1 = p(a1.x_nm + 3_810_000, -5_080_000);
+    let v2 = p(a1.x_nm + 11_430_000, -5_080_000);
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({
+            "layer": top,
+            "width_nm": 250_000,
+            "points": [a1, p(a1.x_nm, -5_080_000), v1, v2, p(a2.x_nm, -5_080_000), a2],
+            "layer_changes": [{"at": 2, "layer": bottom}, {"at": 3, "layer": top}],
+            "via_diameter_nm": 600_000,
+            "via_drill_nm": 300_000,
+            "expected_revision": rev
+        }),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+    let old_vias: std::collections::BTreeSet<_> = vias(&h).into_iter().map(|v| v.id).collect();
+    assert_eq!(old_vias.len(), 2);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let rev0 = h.state().session.revision();
+
+    let pt_a = p(a1.x_nm + 1_270_000, -5_080_000);
+    let pt_b = p(a1.x_nm + 13_970_000, -5_080_000);
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, pt_a);
+    click_route(&mut h, p(pt_a.x_nm, -8_890_000));
+    click_route(&mut h, p(pt_b.x_nm, -8_890_000));
+    // Hover over pt_b without clicking so preview preparation runs.
+    h.hover_at(at(&h, pt_b));
+    h.run_steps(200);
+    let preview = h
+        .state()
+        .views
+        .active
+        .board
+        .tracks
+        .loop_removal_preview_for_test()
+        .expect("hovering replacement endpoint should preview old segments and vias to remove");
+    assert_eq!(preview.removed_vias, old_vias, "preview must show both internal old vias");
+    assert!(!preview.removed_segments.is_empty(), "preview must show old track segments to remove");
+    assert!(!preview.split_tails.is_empty(), "preview must preserve surviving outer split tails");
+
+    // Turning Auto-clean up tracks off mid-route clears the removal preview immediately.
+    h.key_press_modifiers(Modifiers::SHIFT, Key::D);
+    h.hover_at(at(&h, pt_b));
+    h.run_steps(200);
+    assert!(
+        h.state().views.active.board.tracks.loop_removal_preview_for_test().is_none(),
+        "disabling Auto-clean up tracks clears the removal preview"
+    );
+
+    // Turning it back on restores the preview; Escape cancels and leaves the board untouched.
+    h.key_press_modifiers(Modifiers::SHIFT, Key::D);
+    h.hover_at(at(&h, pt_b));
+    h.run_steps(200);
+    assert!(h.state().views.active.board.tracks.loop_removal_preview_for_test().is_some());
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(h.state().views.active.board.tracks.loop_removal_preview_for_test().is_none());
+    assert_eq!(h.state().session.revision(), rev0);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Shaping an existing track (`D`-drag) previews old segments to be removed, exposes Auto-clean up
+/// tracks and Remove loops with vias in the right-click menu without leaving the drag, commits the
+/// reshape and cleanup in one undo step, restores everything on one Undo, leaves the board
+/// unchanged on Cancel, and honors toggle-off, locked copper, and per-net AllowLoops overrides.
+#[test]
+fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
+    let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
+    let top = layer_named(&h, "Top");
+    let upper_y = a1.y_nm + 5_080_000;
+    let lower_y = a1.y_nm - 3_810_000;
+    let drag_x = a2.x_nm - 2_540_000;
+    // Upper detour between a1 and a2.
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({
+            "layer": top,
+            "width_nm": 250_000,
+            "points": [a1, p(a1.x_nm, upper_y), p(a2.x_nm, upper_y), a2],
+            "expected_revision": rev
+        }),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+    let upper_ids: std::collections::BTreeSet<_> = tracks(&h).into_iter().map(|t| t.id).collect();
+    assert_eq!(upper_ids.len(), 3);
+
+    // Lower stub attached at a1, ending in a vertical leg 2.54 mm left of a2.
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({
+            "layer": top,
+            "width_nm": 250_000,
+            "points": [a1, p(a1.x_nm, lower_y), p(drag_x, lower_y), p(drag_x, a2.y_nm)],
+            "expected_revision": rev
+        }),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+
+    let drag_mid = p(drag_x, (lower_y + a2.y_nm) / 2);
+    let target_mid = p(a2.x_nm, (lower_y + a2.y_nm) / 2);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let rev0 = h.state().session.revision();
+
+    // Start D-drag on the vertical leg and move it onto a2's X to close the loop.
+    h.hover_at(at(&h, drag_mid));
+    h.run();
+    h.key_press(Key::D);
+    h.run();
+    assert!(h.state().views.active.board.tracks.dragging(), "D starts track shaping");
+    h.hover_at(at(&h, target_mid));
+    h.run_steps(200);
+    let preview = h
+        .state()
+        .views
+        .active
+        .board
+        .tracks
+        .loop_removal_preview_for_test()
+        .expect("shaping a track into a loop should preview old segments to remove");
+    assert_eq!(preview.removed_tracks, upper_ids, "all 3 upper detour segments should appear in preview");
+
+    // Right-click while shaping opens the menu without leaving the edit and toggles Auto-clean up tracks.
+    right_click_route(&mut h, target_mid);
+    assert!(h.state().views.active.board.tracks.dragging(), "right-click menu must not exit track shaping");
+    click(&mut h, "Auto-clean up tracks");
+    assert!(!h.state().preferences.routing.auto_remove_loops);
+    assert!(h.state().views.active.board.tracks.dragging(), "toggling Auto-clean up tracks stays in track shaping");
+    h.hover_at(at(&h, target_mid));
+    h.run_steps(200);
+    assert!(h.state().views.active.board.tracks.loop_removal_preview_for_test().is_none());
+
+    // Toggle back on via right-click menu, then Cancel via right-click menu -> board unchanged.
+    right_click_route(&mut h, target_mid);
+    click(&mut h, "Auto-clean up tracks");
+    assert!(h.state().preferences.routing.auto_remove_loops);
+    assert!(h.state().views.active.board.tracks.dragging());
+    h.hover_at(at(&h, target_mid));
+    h.run_steps(200);
+    assert!(h.state().views.active.board.tracks.loop_removal_preview_for_test().is_some());
+    right_click_route(&mut h, target_mid);
+    click(&mut h, "Cancel");
+    h.run();
+    assert!(!h.state().views.active.board.tracks.dragging());
+    assert_eq!(h.state().session.revision(), rev0);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    // Drag and click to commit: removes upper detour in 1 undo step, and single Undo restores.
+    h.hover_at(at(&h, drag_mid));
+    h.run();
+    h.key_press(Key::D);
+    h.run();
+    h.hover_at(at(&h, target_mid));
+    h.run_steps(200);
+    click_route(&mut h, target_mid);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), rev0 + 1);
+    let after_ids: std::collections::BTreeSet<_> = tracks(&h).into_iter().map(|t| t.id).collect();
+    for id in &upper_ids {
+        assert!(!after_ids.contains(id), "upper detour track {id} should be removed on shaping commit");
+    }
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    // With Auto-clean up tracks OFF, shaping commits without removing the upper detour.
+    h.state_mut().preferences.routing.auto_remove_loops = false;
+    h.run();
+    h.hover_at(at(&h, drag_mid));
+    h.run();
+    h.key_press(Key::D);
+    h.run();
+    h.hover_at(at(&h, target_mid));
+    h.run_steps(200);
+    click_route(&mut h, target_mid);
+    assert_eq!(h.state().message, None);
+    let kept_ids: std::collections::BTreeSet<_> = tracks(&h).into_iter().map(|t| t.id).collect();
+    for id in &upper_ids {
+        assert!(kept_ids.contains(id), "toggle OFF must keep upper detour track {id}");
+    }
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    // With Auto-clean up tracks ON and a locked upper track, shaping preserves the loop and posts a notice.
+    h.state_mut().preferences.routing.auto_remove_loops = true;
+    let locked_track = *upper_ids.iter().next().unwrap();
+    let board_id = h.state().views.active.board.target.unwrap().board;
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::track::SET_COPPER_LOCKED,
+        &json!({"board": board_id, "tracks": [locked_track], "locked": true, "expected_revision": rev}),
+    );
+    h.run();
+    h.hover_at(at(&h, drag_mid));
+    h.run();
+    h.key_press(Key::D);
+    h.run();
+    h.hover_at(at(&h, target_mid));
+    h.run_steps(200);
+    click_route(&mut h, target_mid);
+    assert_eq!(h.state().message, None);
+    let locked_after: std::collections::BTreeSet<_> = tracks(&h).into_iter().map(|t| t.id).collect();
+    for id in &upper_ids {
+        assert!(locked_after.contains(id), "locked upper detour track {id} must be preserved during shaping");
+    }
+    assert!(
+        h.state().loop_notice.as_deref().is_some_and(|n| n.contains("locked")),
+        "expected locked notice during shaping, got {:?}",
+        h.state().loop_notice
+    );
 }

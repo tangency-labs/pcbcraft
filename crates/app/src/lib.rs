@@ -3223,7 +3223,9 @@ impl PcbApp {
                 self.start_measure();
             }
             self.views.active.board.tracks.connected_requested = self.keymap.consume(ctx, keymap::BOARD_SELECT_CONNECTED);
-            if self.views.active.board.tracks.tool && self.keymap.consume(ctx, keymap::BOARD_TOGGLE_LOOP_REMOVAL) {
+            if (self.views.active.board.tracks.tool || self.views.active.board.tracks.dragging())
+                && self.keymap.consume(ctx, keymap::BOARD_TOGGLE_LOOP_REMOVAL)
+            {
                 self.preferences.routing.auto_remove_loops = !self.preferences.routing.auto_remove_loops;
                 self.views.active.board.tracks.invalidate_preview_preparation();
                 self.loop_notice = Some(if self.preferences.routing.auto_remove_loops {

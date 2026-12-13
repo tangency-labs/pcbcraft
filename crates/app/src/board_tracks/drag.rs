@@ -95,6 +95,7 @@ impl super::SegmentDrag {
         sizes: (i64, i64, i64),
         offset: Offset,
         drop_requested: bool,
+        (remove_loops, remove_vias): (bool, bool),
     ) -> Result<bool, String> {
         let Some(stop) = self.stop.as_mut() else { return Ok(false) };
         stop.target = offset;
@@ -102,7 +103,9 @@ impl super::SegmentDrag {
             self.held = false;
             self.placing = true;
         }
-        if let Some(requested) = preparation.stop_target(sizes).filter(|&requested| stop.use_request(requested, self.placing)) {
+        if let Some(requested) =
+            preparation.stop_target(sizes, remove_loops, remove_vias).filter(|&requested| stop.use_request(requested, self.placing))
+        {
             if let Some(landing) = preparation.stop_landing() {
                 let generation = preparation.ready_generation();
                 if stop.generation != generation {
@@ -133,11 +136,9 @@ impl super::SegmentDrag {
             stop.blockers.clear();
             return Ok(self.placing);
         }
-        let edit = super::Command::new(
-            self.source,
-            pcbcraft_engine::RESHAPE_TRACKS,
-            super::json!({"board":board.board,"expected_revision":self.source.revision}),
-        );
+        let mut params = super::json!({"board":board.board,"expected_revision":self.source.revision});
+        super::apply_loop_params(&mut params, remove_loops, remove_vias);
+        let edit = super::Command::new(self.source, pcbcraft_engine::RESHAPE_TRACKS, params);
         preparation.request_stop(
             edit,
             self.layer.clone(),
@@ -147,6 +148,8 @@ impl super::SegmentDrag {
                 pickup: self.pickup,
                 target: offset,
                 previous_clear: stop.clear,
+                remove_loops,
+                remove_vias,
             },
         );
         Ok(false)

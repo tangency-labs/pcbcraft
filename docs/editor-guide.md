@@ -1515,13 +1515,16 @@ checked, because **Shift+D** or a per-net override can disable Automatic on the 
 the **Remove loops with vias** sub-option (default **on**, active whenever any of the
 three modes is enabled):
 
-- **Automatic loop removal** (default **on**): closing a loop on the same net removes the
-  redundant old span in the same undo step as the new route, across Walkaround, Highlight,
-  Shove, and Shove-through-vias modes. Press **Shift+D** while routing (listed in
-  **Preferences → Shortcuts** as **Toggle automatic loop removal while routing**) — or use the
-  **Remove loops** and **Remove loops with vias** toggles in **Router Settings** or the
-  route context menu — to toggle loop removal on the fly; loops closed while toggled off
-  stay intact when toggled back on.
+- **Automatic loop removal** (default **on**): closing a loop on the same net while routing
+  or shaping an existing track (**D** / drag) previews the old segments (including cut spans
+  of split straight tracks) and redundant internal vias that will be removed, and commits the
+  edit and cleanup together in one undo step across Walkaround, Highlight, Shove,
+  Shove-through-vias, and Stop modes. Canceling (**Esc** or **Cancel**) leaves the board
+  unchanged. Press **Shift+D** while routing or shaping (listed in **Preferences → Shortcuts**
+  as **Toggle automatic loop removal while routing**) — or use the **Auto-clean up tracks**
+  and **Remove loops with vias** toggles in **Router Settings** or in the right-click menu
+  while routing or shaping a track — to change it without leaving the edit; loops closed while
+  toggled off stay intact when toggled back on.
 - **Remove loops when holding modifier during placement** (default **off**): when
   Automatic is off globally, toggled off with **Shift+D**, or overridden to **Allow loops**
   on the net, holding the chosen placement modifier (customizable in **Preferences → PCB
@@ -1543,9 +1546,9 @@ override (**Follow global**, **Remove loops**, or **Allow loops**) in PCB Layout
 rules**. When an old loop is preserved because the new route is narrower than the old
 tracks or an old track is locked, the status bar shows a brief non-blocking notice.
 
-When re-routing an existing connection through `pcb.add_tracks`, passing
-`remove_loops: true` deletes the redundant old span (and any now-redundant
-internal vias unless `remove_vias: false` is set, reporting any removed authored
+When re-routing an existing connection through `pcb.add_tracks` or reshaping existing tracks
+through `pcb.reshape_tracks`, passing `remove_loops: true` deletes the redundant old span (and
+any now-redundant internal vias unless `remove_vias: false` is set, reporting any removed authored
 teardrops in `removed_teardrops`) of the cycle closed by the new route in the
 same undo step, splitting straight segments at interior contact points so
 surviving outer tails stay intact (a teardrop on a split segment moves to the

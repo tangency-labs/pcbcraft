@@ -2025,6 +2025,12 @@ impl Session {
         self.copper_edit_with_loop_report(ADD_TRACKS, params)
     }
 
+    /// Run `pcb.reshape_tracks` through the shared copper-preparation pipeline and return its
+    /// loop-removal diff (and revision).
+    pub(crate) fn reshape_tracks_with_report(&mut self, params: &Value) -> Result<Value, CommandError> {
+        self.copper_edit_with_loop_report(RESHAPE_TRACKS, params)
+    }
+
     /// Run standalone `pcb.remove_loops` through the shared copper-preparation pipeline and
     /// return its loop-removal diff (and revision). On a dry run or when no redundant loops
     /// are removed, nothing changes and undo is untouched.
@@ -2264,6 +2270,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let mut fragments = None;
     let mut contact_check = None;
     let mut bent_drags = BTreeSet::new();
+    let mut reshaped_sources = BTreeSet::new();
     let mut first_segment_width_nm = None;
     let mut created = matches!(command, ADD_TRACKS | ADD_VIA)
         .then(|| CreatedCopper { command: if command == ADD_VIA { ADD_VIA } else { ADD_TRACKS }, ..CreatedCopper::default() });
@@ -2448,6 +2455,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                 (tracks[position].start, tracks[position].end) = (ends.start, ends.end);
             }
         }
+        reshaped_sources.extend(unique.iter().copied());
         added.extend(unique);
     } else if command == REPLACE_TRACK_PATH {
         let replaced = replace_path::replace(project, &mut tracks, params, &mut added)?;
@@ -2500,7 +2508,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         }
         let mut fresh = Vec::new();
         let origins = replacements::apply(&mut tracks, &changes.tracks, &bent_drags, &mut added, &mut fresh)?;
-        displaced.extend(origins.keys().copied());
+        displaced.extend(origins.iter().filter(|(_, origin)| !reshaped_sources.contains(origin)).map(|(&id, _)| id));
         if let Some(created) = &mut created {
             created.replacement_tracks = fresh;
         }

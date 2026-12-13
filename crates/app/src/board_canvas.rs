@@ -284,7 +284,7 @@ pub(super) fn show(
     let response = ui.allocate_rect(rect, Sense::CLICK | Sense::DRAG);
     let popup_open = egui::Popup::is_any_open(ui.ctx());
     let enabled = owner_enabled && !popup_open;
-    let route_menu_open = (state.tracks.tool || state.tracks.radius.active) && response.context_menu_opened();
+    let route_menu_open = (state.tracks.tool || state.tracks.radius.active || state.tracks.dragging()) && response.context_menu_opened();
     let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if routed.is_some() || secondary_pressed_here(&response) {
         state.context_menu_allowed = idle;
@@ -496,10 +496,14 @@ pub(super) fn show(
         state.move_requested = false;
         state.tracks.move_requested = true;
     }
-    // Resolve cached connectivity with net IDs ahead of routing interaction so active routes can
-    // snap mid-segment strictly onto same-net tracks and honor per-net loop overrides.
+    // Resolve cached connectivity with net IDs ahead of routing/shaping interaction so active
+    // routes can snap mid-segment strictly onto same-net tracks and both routing and shaping
+    // honor per-net loop overrides.
     let palette = appearance.net_palette(project.target, state.net_colors_visible());
-    let route_connectivity = state.tracks.tool.then(|| state.copper_connectivity(project, source, true).ok()).flatten();
+    let route_connectivity =
+        (state.tracks.tool || state.tracks.dragging() || state.tracks.drag_segment_requested || !state.tracks.selected.is_empty() || primary_drag)
+            .then(|| state.copper_connectivity(project, source, true).ok())
+            .flatten();
     // An actual pad can claim its click. The footprint envelope never masks exposed copper.
     let route_eligible = state.draft.is_none()
         && state.box_drag.is_none()
@@ -1067,6 +1071,7 @@ pub(super) fn show(
             state.box_drag = None;
         }
     }
+    crate::board_tracks::paint_loop_removal_preview(&p, rect, camera, project, &state.tracks, &state.hidden_layers);
     if route.consumed {
         crate::board_tracks::paint_draft(
             &p,

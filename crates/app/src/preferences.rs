@@ -1532,13 +1532,18 @@ fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
         );
     });
     settings::section(ui, "Loop removal", |ui| {
-        settings::row_with_keywords(ui, "Automatic loop removal", &["routing", "loop", "loops", "remove", "shift+d", "altium"], |ui| {
-            let response = settings::checkbox(ui, "Enabled", "Automatic loop removal", &mut routing.auto_remove_loops);
-            pcbcraft_chrome::automation::publish(ui, &response, "preferences:routing:auto_remove_loops");
-        });
+        settings::row_with_keywords(
+            ui,
+            "Automatic loop removal",
+            &["routing", "shaping", "auto-clean", "cleanup", "loop", "loops", "remove", "shift+d", "altium"],
+            |ui| {
+                let response = settings::checkbox(ui, "Enabled", "Automatic loop removal", &mut routing.auto_remove_loops);
+                pcbcraft_chrome::automation::publish(ui, &response, "preferences:routing:auto_remove_loops");
+            },
+        );
         settings::hint(
             ui,
-            "Removes the redundant old span when a route reconnects to the same net. Press Shift+D while routing to toggle on the fly; loops closed while off remain intact.",
+            "Auto-clean up tracks: removes the redundant old span when routing or shaping tracks reconnects to the same net. Press Shift+D while routing or shaping to toggle on the fly; loops closed while off remain intact.",
         );
         settings::row_with_keywords(
             ui,

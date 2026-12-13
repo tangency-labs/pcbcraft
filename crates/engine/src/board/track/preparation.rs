@@ -118,6 +118,73 @@ impl CopperPreparation {
     }
 }
 
+/// One straight copper span that loop removal would delete on commit (either a full old track
+/// segment or the removed portion of a split straight segment).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovedSegment {
+    pub track: Uuid,
+    pub layer: Uuid,
+    pub start: Point,
+    pub end: Point,
+    pub width_nm: i64,
+}
+
+/// Old copper segments and vias a prepared copper edit would remove on commit, ready for canvas
+/// preview without duplicating loop-removal geometry in the desktop editor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoopRemovalPreview {
+    /// Source track UUIDs deleted whole (not split).
+    pub removed_tracks: BTreeSet<Uuid>,
+    /// Source track UUIDs split at interior loop contacts, mapped to their surviving tail legs.
+    pub split_tails: BTreeMap<Uuid, Vec<(Point, Point)>>,
+    /// Exact straight spans to highlight as pending removal (whole tracks + cut spans of splits).
+    pub removed_segments: Vec<RemovedSegment>,
+    /// Source via UUIDs deleted along removed loops.
+    pub removed_vias: BTreeSet<Uuid>,
+}
+
+impl LoopRemovalPreview {
+    /// Whether this preview marks at least one segment or via for removal.
+    pub fn has_removals(&self) -> bool {
+        !self.removed_segments.is_empty() || !self.removed_vias.is_empty()
+    }
+}
+
+/// Compute the complement removed span(s) of a straight track `orig` after keeping `kept_legs`.
+fn split_removed_spans(orig: &Track, kept_legs: &[(Point, Point)]) -> Vec<RemovedSegment> {
+    let dx = (orig.end.x_nm - orig.start.x_nm) as f64;
+    let dy = (orig.end.y_nm - orig.start.y_nm) as f64;
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 0.0 {
+        return Vec::new();
+    }
+    let project = |p: Point| ((((p.x_nm - orig.start.x_nm) as f64) * dx + ((p.y_nm - orig.start.y_nm) as f64) * dy) / len2).clamp(0.0, 1.0);
+    let mut intervals: Vec<(f64, Point, f64, Point)> = kept_legs
+        .iter()
+        .map(|&(a, b)| {
+            let (ta, tb) = (project(a), project(b));
+            if ta <= tb { (ta, a, tb, b) } else { (tb, b, ta, a) }
+        })
+        .collect();
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.total_cmp(&b.2)));
+    let mut removed = Vec::new();
+    let mut cursor_t = 0.0;
+    let mut cursor_p = orig.start;
+    for (t0, p0, t1, p1) in intervals {
+        if p0 != cursor_p && t0 > cursor_t + 1e-6 {
+            removed.push(RemovedSegment { track: orig.id, layer: orig.layer, start: cursor_p, end: p0, width_nm: orig.width_nm });
+        }
+        if t1 > cursor_t {
+            cursor_t = t1;
+            cursor_p = p1;
+        }
+    }
+    if cursor_p != orig.end && 1.0 > cursor_t + 1e-6 {
+        removed.push(RemovedSegment { track: orig.id, layer: orig.layer, start: cursor_p, end: orig.end, width_nm: orig.width_nm });
+    }
+    removed
+}
+
 /// An opaque engine-produced edit. Geometry and its successful validation cannot be supplied
 /// by a client boolean; publication consumes this value and rechecks current source authority.
 pub struct PreparedCopperEdit {
@@ -198,10 +265,47 @@ impl PreparedCopperEdit {
     pub fn is_effectful(&self) -> bool {
         !self.dry_run && self.candidate.is_some()
     }
-    /// Loop-removal diff produced when `pcb.add_tracks` runs with `remove_loops` or `dry_run`,
-    /// or when standalone `pcb.remove_loops` runs.
+    /// Loop-removal diff produced when `pcb.add_tracks` or `pcb.reshape_tracks` runs with
+    /// `remove_loops` or `dry_run`, or when standalone `pcb.remove_loops` runs.
     pub fn loop_removal(&self) -> Option<&LoopRemovalReport> {
         self.loop_removal.as_ref()
+    }
+    /// Preview geometry of old segments (including cut portions of split tracks) and vias that
+    /// committing this prepared edit would remove. Returns `None` when nothing would be removed.
+    pub fn loop_removal_preview(&self) -> Option<LoopRemovalPreview> {
+        let report = self.loop_removal.as_ref()?;
+        if report.removed_tracks.is_empty() && report.removed_vias.is_empty() {
+            return None;
+        }
+        let source_view = self.source.snapshot.board_view(self.source.target)?;
+        let source_tracks = source_view.tracks();
+        let cand_tracks = self.candidate.as_ref().and_then(|c| c.board_view(self.source.target)).map(|v| v.tracks()).unwrap_or(&[]);
+        let split_map: BTreeMap<Uuid, &[Uuid]> = report.split_tracks.iter().map(|s| (s.original, s.kept_tracks.as_slice())).collect();
+        let mut preview = LoopRemovalPreview { removed_vias: report.removed_vias.iter().copied().collect(), ..LoopRemovalPreview::default() };
+        for &orig_id in &report.removed_tracks {
+            let Ok(index) = source_tracks.binary_search_by_key(&orig_id, |t| t.id) else {
+                continue;
+            };
+            let orig = &source_tracks[index];
+            if let Some(&kept_ids) = split_map.get(&orig_id) {
+                let kept_legs: Vec<(Point, Point)> = kept_ids
+                    .iter()
+                    .filter_map(|id| cand_tracks.binary_search_by_key(id, |t| t.id).ok().map(|i| (cand_tracks[i].start, cand_tracks[i].end)))
+                    .collect();
+                preview.removed_segments.extend(split_removed_spans(orig, &kept_legs));
+                preview.split_tails.insert(orig_id, kept_legs);
+            } else {
+                preview.removed_tracks.insert(orig_id);
+                preview.removed_segments.push(RemovedSegment {
+                    track: orig.id,
+                    layer: orig.layer,
+                    start: orig.start,
+                    end: orig.end,
+                    width_nm: orig.width_nm,
+                });
+            }
+        }
+        preview.has_removals().then_some(preview)
     }
     /// Newly added track IDs for `pcb.add_tracks`, excluding displaced neighbor tracks.
     pub fn added_tracks(&self) -> &[Uuid] {
@@ -1025,9 +1129,12 @@ impl CopperEditJob {
         Ok(())
     }
 
-    /// Collect newly added track and via IDs for `pcb.add_tracks`, excluding displaced neighbors.
+    /// Collect newly added or reshaped track and via IDs, excluding displaced neighbors.
     fn collect_added_copper(&self, candidate: Option<&Project>) -> (Vec<Uuid>, Vec<Uuid>) {
-        let Some(view) = candidate.filter(|_| self.command == ADD_TRACKS).and_then(|project| project.board_view(self.context.source.target)) else {
+        let Some(view) = candidate
+            .filter(|_| matches!(self.command, ADD_TRACKS | RESHAPE_TRACKS))
+            .and_then(|project| project.board_view(self.context.source.target))
+        else {
             return (Vec::new(), Vec::new());
         };
         let added_tracks = view.tracks().iter().filter(|t| self.added.contains(&t.id) && !self.displaced.contains(&t.id)).map(|t| t.id).collect();
@@ -1144,6 +1251,13 @@ impl CopperEditJob {
             return false;
         };
         let members = self.loop_members.take().unwrap_or_default();
+        if self.allows_copper_overlap() {
+            let items = CopperItems { lands: &lands, tracks: &candidate.board.tracks, vias: &candidate.board.vias, arcs: &[] };
+            if short_from_members(&candidate, items, &members, &self.added, &BTreeSet::new(), None, self.pad_ties.as_ref(), &self.route).is_some() {
+                self.candidate = Some(candidate);
+                return false;
+            }
+        }
         let kept = if self.command == REMOVE_LOOPS { std::mem::take(&mut self.loop_keep) } else { self.added.clone() };
         self.loop_planner = Some(loops::Planner::new(candidate, lands, members, kept, self.displaced.clone(), remove_vias));
         true
@@ -2179,14 +2293,20 @@ impl CopperEditJob {
     }
 }
 
-/// Read the loop-removal flags (`remove_loops`, `dry_run`, `remove_vias`) for `pcb.add_tracks`
-/// and standalone `pcb.remove_loops`. `remove_vias` defaults to `true` when omitted so loop
-/// removal removes redundant internal vias unless the caller opts out with `remove_vias: false`.
+/// Read the loop-removal flags (`remove_loops`, `dry_run`, `remove_vias`) for `pcb.add_tracks`,
+/// `pcb.reshape_tracks`, and standalone `pcb.remove_loops`. `remove_vias` defaults to `true` when
+/// omitted so loop removal removes redundant internal vias unless the caller opts out with
+/// `remove_vias: false`.
 fn loop_flags(command: &'static str, params: &Value) -> (bool, bool, bool) {
     match command {
         ADD_TRACKS => (
             params.get("remove_loops").and_then(Value::as_bool) == Some(true),
             params.get("dry_run").and_then(Value::as_bool) == Some(true),
+            params.get("remove_vias").and_then(Value::as_bool) != Some(false),
+        ),
+        RESHAPE_TRACKS => (
+            params.get("remove_loops").and_then(Value::as_bool) == Some(true),
+            false,
             params.get("remove_vias").and_then(Value::as_bool) != Some(false),
         ),
         REMOVE_LOOPS => {
@@ -3108,6 +3228,9 @@ mod tests {
         assert_eq!(loop_flags(ADD_TRACKS, &json!({"remove_loops": true, "remove_vias": false})), (true, false, false));
         assert_eq!(loop_flags(ADD_TRACKS, &json!({"dry_run": true})), (false, true, true));
         assert_eq!(loop_flags(ADD_TRACKS, &json!({})), (false, false, true));
+        assert_eq!(loop_flags(RESHAPE_TRACKS, &both), (true, false, true));
+        assert_eq!(loop_flags(RESHAPE_TRACKS, &json!({"remove_loops": true, "remove_vias": false})), (true, false, false));
+        assert_eq!(loop_flags(RESHAPE_TRACKS, &json!({})), (false, false, true));
         assert_eq!(loop_flags(REMOVE_LOOPS, &json!({})), (true, false, true));
         assert_eq!(loop_flags(REMOVE_LOOPS, &json!({"remove_vias": false})), (true, false, false));
         assert_eq!(loop_flags(REMOVE_LOOPS, &json!({"dry_run": true})), (true, true, true));

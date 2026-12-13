@@ -264,6 +264,30 @@ pub fn collision_via(p: &Painter, center: Pos2, radius: f32, drill_radius: f32) 
     via_land(p, center, radius, drill_radius, canvas_scheme::active().collision);
 }
 
+/// Highlight an old track span that automatic cleanup will remove when the active edit commits.
+pub fn removal_track(p: &Painter, ends: [Pos2; 2], width: f32) {
+    let color = canvas_scheme::active().collision;
+    let body = width.max(1.5);
+    let tint = color.gamma_multiply(0.28);
+    p.line_segment(ends, Stroke::new(body, tint));
+    for end in ends {
+        p.circle_filled(end, body / 2., tint);
+    }
+    p.extend(egui::Shape::dashed_line(&ends, Stroke::new(1.5, color), 5., 4.));
+}
+
+/// Highlight an old via that automatic cleanup will remove when the active edit commits.
+pub fn removal_via(p: &Painter, center: Pos2, radius: f32, drill_radius: f32) {
+    let color = canvas_scheme::active().collision;
+    let radius = radius.max(2.5);
+    via_land(p, center, radius, drill_radius, color.gamma_multiply(0.32));
+    let stroke = Stroke::new(1.5, color);
+    p.circle_stroke(center, radius + 1., stroke);
+    let arm = (radius * 0.85).max(3.);
+    p.line_segment([center + egui::vec2(-arm, -arm), center + egui::vec2(arm, arm)], stroke);
+    p.line_segment([center + egui::vec2(-arm, arm), center + egui::vec2(arm, -arm)], stroke);
+}
+
 /// Draw a filled annulus around the actual via drill, which shows the plated-hole colour.
 fn via_land(p: &Painter, center: Pos2, radius: f32, drill_radius: f32, fill: Color32) {
     let radius = radius.max(2.);

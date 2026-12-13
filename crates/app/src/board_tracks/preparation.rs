@@ -162,11 +162,15 @@ impl Preparation {
     pub(super) fn request_stop(&mut self, edit: Command, layer: Option<String>, sizes: (i64, i64, i64), cursor: StopCursor) {
         let _ = self.request_copper(edit, layer, sizes, false, Some(RequestCursor::Stop(cursor)));
     }
-    /// Return the captured endpoint only while its request still matches the control sizes.
-    pub(super) fn stop_target(&self, sizes: (i64, i64, i64)) -> Option<(i64, i64)> {
+    /// Return the captured endpoint only while its request still matches the control sizes and loop flags.
+    pub(super) fn stop_target(&self, sizes: (i64, i64, i64), remove_loops: bool, remove_vias: bool) -> Option<(i64, i64)> {
         let wanted = self.wanted.as_ref().filter(|wanted| wanted.key.sizes == sizes)?;
         match &wanted.key.cursor {
-            Some(RequestCursor::Stop(cursor)) => Some(cursor.target),
+            Some(RequestCursor::Stop(cursor))
+                if cursor.remove_loops == remove_loops && (!remove_loops || cursor.remove_vias == remove_vias) =>
+            {
+                Some(cursor.target)
+            }
             _ => None,
         }
     }
@@ -182,9 +186,20 @@ impl Preparation {
             wanted.commit = true;
         }
     }
-    /// Check whether the current request remains authorized after a ribbon size change.
-    pub(super) fn requested_with_sizes(&self, sizes: (i64, i64, i64)) -> bool {
-        self.wanted.as_ref().is_some_and(|wanted| wanted.key.sizes == sizes)
+    /// Check whether the current request remains authorized after a ribbon size or loop-toggle change.
+    pub(super) fn requested_with_loop_flags(&self, sizes: (i64, i64, i64), remove_loops: bool, remove_vias: bool) -> bool {
+        self.wanted.as_ref().is_some_and(|wanted| {
+            wanted.key.sizes == sizes
+                && (wanted.key.params.get("remove_loops").and_then(Value::as_bool) == Some(true)) == remove_loops
+                && (!remove_loops || (wanted.key.params.get("remove_vias").and_then(Value::as_bool) != Some(false)) == remove_vias)
+        })
+    }
+    /// Preview of old segments and vias that committing the current prepared edit would remove.
+    pub(super) fn loop_removal_preview(&self) -> Option<pcbcraft_engine::board::track::preparation::LoopRemovalPreview> {
+        self.ready
+            .as_ref()
+            .filter(|ready| self.wanted.as_ref().is_some_and(|w| w.key == ready.key))
+            .and_then(|ready| ready.edit.loop_removal_preview())
     }
     /// A clamped preview belongs to the same validated edit that is promoted on release.
     pub(super) fn shove_landing(&self) -> Option<&ShoveLanding> {
@@ -571,6 +586,9 @@ impl PcbApp {
                                 tracks.last_route = None;
                             }
                             self.loop_notice = report.as_ref().and_then(loop_preservation_notice);
+                        } else if command == pcbcraft_engine::RESHAPE_TRACKS {
+                            tracks.last_route = None;
+                            self.loop_notice = report.as_ref().and_then(loop_preservation_notice);
                         } else if command == pcbcraft_engine::REMOVE_LOOPS {
                             tracks.last_route = None;
                             self.loop_notice = report.as_ref().and_then(loop_preservation_notice).or_else(|| {
@@ -766,7 +784,7 @@ mod tests {
         let sizes = (250_000, 600_000, 300_000);
         let edit =
             || Command::new(view.input(&s).unwrap(), pcbcraft_engine::RESHAPE_TRACKS, json!({"board":board.board,"expected_revision":s.revision()}));
-        let hover = StopCursor { geometry, pickup, target: (0, 125_000), previous_clear: (0, 0) };
+        let hover = StopCursor { geometry, pickup, target: (0, 125_000), previous_clear: (0, 0), remove_loops: false, remove_vias: true };
         p.request_stop(edit(), Some(layer.clone()), sizes, hover.clone());
         assert!(poll(&mut p, &s, &view, &layer).is_none());
         let old_generation = p.generation;

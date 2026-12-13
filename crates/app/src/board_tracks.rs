@@ -276,12 +276,16 @@ struct DragPreview {
 struct SegmentDrag {
     source: ViewInput,
     layer: Option<String>,
+    /// Electrical net of the dragged track for per-net loop-removal overrides.
+    net_id: Option<Uuid>,
     geometry: Arc<pcbcraft_engine::board::movement::TrackDrag>,
     mode: Mode,
     free: bool,
     slide: bool,
     held: bool,
     placing: bool,
+    /// Placement modifier captured on the drop click when automatic loop removal is off.
+    remove_loops_modifier: bool,
     last_clear: (i64, i64),
     boundary: Option<DragBoundary>,
     drop: Option<DragDrop>,
@@ -873,6 +877,17 @@ impl State {
         self.draft.as_ref().map(|draft| draft.points.as_slice())
     }
 
+    /// Old segments and vias that committing the current prepared route or drag would remove.
+    pub(super) fn loop_removal_preview(&self) -> Option<pcbcraft_engine::board::track::preparation::LoopRemovalPreview> {
+        (self.draft.is_some() || self.segment.is_some()).then(|| self.preparation.loop_removal_preview()).flatten()
+    }
+
+    /// Current loop-removal preview for interactive routing and shaping tests.
+    #[cfg(test)]
+    pub(crate) fn loop_removal_preview_for_test(&self) -> Option<pcbcraft_engine::board::track::preparation::LoopRemovalPreview> {
+        self.loop_removal_preview()
+    }
+
     /// Current hover preview target and contact flag, for mid-segment snapping tests.
     #[cfg(test)]
     pub(crate) fn preview_target_for_test(&self) -> Option<(Point, bool)> {
@@ -1417,7 +1432,7 @@ fn route_menu(
         return Some(RouteAction::ToggleMerge);
     }
     menu::separator(ui);
-    if MenuItem::new("Remove loops").toggle(routing.auto_remove_loops).shortcut("Shift+D").show(ui) {
+    if MenuItem::new("Auto-clean up tracks").toggle(routing.auto_remove_loops).shortcut("Shift+D").show(ui) {
         return Some(RouteAction::ToggleRemoveLoops);
     }
     if MenuItem::new("Remove loops with vias").toggle(routing.remove_loops_with_vias).enabled(routing.any_loop_removal_enabled()).show(ui) {
@@ -1425,6 +1440,31 @@ fn route_menu(
     }
     menu::separator(ui);
     MenuItem::new("Cancel").icon(MenuIcon::Close).shortcut("Esc").show(ui).then_some(RouteAction::Cancel)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShapeAction {
+    ToggleAutoCleanup,
+    ToggleRemoveLoopsWithVias,
+    Cancel,
+}
+
+/// Right-click menu while shaping an existing track, letting the user toggle Auto-clean up tracks
+/// or Remove loops with vias without leaving the active drag.
+fn shape_menu(ui: &mut Ui, routing: RoutingPreferences) -> Option<ShapeAction> {
+    let keys = egui::Modifiers { ctrl: ui.input(|input| input.modifiers.ctrl), ..egui::Modifiers::NONE };
+    if ui.input_mut(|input| input.consume_key(keys, egui::Key::Escape)) {
+        ui.close();
+        return None;
+    }
+    if MenuItem::new("Auto-clean up tracks").toggle(routing.auto_remove_loops).shortcut("Shift+D").show(ui) {
+        return Some(ShapeAction::ToggleAutoCleanup);
+    }
+    if MenuItem::new("Remove loops with vias").toggle(routing.remove_loops_with_vias).enabled(routing.any_loop_removal_enabled()).show(ui) {
+        return Some(ShapeAction::ToggleRemoveLoopsWithVias);
+    }
+    menu::separator(ui);
+    MenuItem::new("Cancel").icon(MenuIcon::Close).shortcut("Esc").show(ui).then_some(ShapeAction::Cancel)
 }
 
 /// Where the routing popup opened, in the same screen coordinates as the canvas response.
@@ -1565,9 +1605,9 @@ pub(super) fn interact(
         state.moving = None;
     }
     let Some(source) = source.filter(|_| enabled) else { return out };
-    if !state.tool && state.busy() && crate::board_canvas::secondary_pressed_here(response) {
+    if !state.tool && state.segment.is_none() && state.busy() && crate::board_canvas::secondary_pressed_here(response) {
         state.preparation.cancel();
-        if state.moving.take().is_none() && state.segment.take().is_none() {
+        if state.moving.take().is_none() {
             state.via_tool = false;
         }
         out.consumed = true;
@@ -1961,12 +2001,14 @@ pub(super) fn interact(
             state.segment = Some(SegmentDrag {
                 source,
                 layer: active.map(str::to_owned),
+                net_id: connectivity.and_then(|conn| conn.copper_net(&track)),
                 geometry: Arc::new(geometry),
                 mode: state.drag_policy.router(),
                 free: state.drag_policy == DragPolicy::Free,
                 slide,
                 held: !drag_segment,
                 placing: false,
+                remove_loops_modifier: false,
                 last_clear: (0, 0),
                 boundary: None,
                 drop: None,
@@ -1980,6 +2022,32 @@ pub(super) fn interact(
             });
         }
     }
+    if state.segment.is_some() {
+        let menu_open = response.context_menu_opened();
+        let shape_action = response.context_menu(|ui| shape_menu(ui, routing)).and_then(|menu| menu.inner);
+        if let Some(shape_action) = shape_action {
+            out.consumed = true;
+            match shape_action {
+                ShapeAction::ToggleAutoCleanup => {
+                    out.toggle_auto_remove_loops = true;
+                    state.invalidate_preview_preparation();
+                }
+                ShapeAction::ToggleRemoveLoopsWithVias => {
+                    out.toggle_remove_loops_with_vias = true;
+                    state.invalidate_preview_preparation();
+                }
+                ShapeAction::Cancel => state.escape(),
+            }
+            return out;
+        }
+        if menu_open {
+            if let Some(segment) = &mut state.segment {
+                segment.held = false;
+            }
+            out.consumed = true;
+            return out;
+        }
+    }
     if let Some(segment) = &mut state.segment {
         out.consumed = true;
         // A D placement can cross the toolkit's drag threshold between press and
@@ -1987,6 +2055,7 @@ pub(super) fn interact(
         let primary = PointerButton::Primary;
         let placed_by_mouse = response.clicked_by(primary) || response.drag_stopped_by(primary);
         let release = if segment.held || placed_by_mouse { pointer_release_with_modifiers(response, primary) } else { None };
+        let click_modifiers = release.map_or_else(|| ui.input(|i| i.modifiers), |(_, modifiers)| modifiers);
         let target = release.or_else(|| pointer.map(|position| (position, ui.input(|i| i.modifiers))));
         let offset = target.filter(|_| !segment.placing).map_or_else(
             || segment.stop.as_ref().map_or(segment.offset, |stop| stop.target),
@@ -2010,9 +2079,20 @@ pub(super) fn interact(
             return out;
         }
         let drop_requested = !segment.placing && (released || !segment.held && response.clicked_by(primary));
+        let modifier_held = if segment.placing {
+            segment.remove_loops_modifier
+        } else {
+            let held = routing.modifier_loop_removal && routing.remove_loops_modifier.matches(click_modifiers);
+            if drop_requested {
+                segment.remove_loops_modifier = held;
+            }
+            held
+        };
+        let net_override = segment.net_id.map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
+        let (remove_loops, remove_vias) = effective_loop_removal(routing, net_override, modifier_held);
         let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
         if segment.stop.is_some() {
-            match segment.update_stop(&mut state.preparation, view.target, sizes, offset, drop_requested) {
+            match segment.update_stop(&mut state.preparation, view.target, sizes, offset, drop_requested, (remove_loops, remove_vias)) {
                 Ok(false) => {}
                 Ok(true) if state.preparation.committing() => {
                     state.committed_paths = segment.stop.take().map_or_else(Vec::new, |stop| stop.paths);
@@ -2027,9 +2107,9 @@ pub(super) fn interact(
             return out;
         }
         let shove = segment.shoving();
-        // A latched drop keeps its offset even when a ribbon size change invalidates
-        // the request. Reprepare that offset just as we would a new pointer target.
-        let needs_preview = !segment.paths.is_empty() && !state.preparation.requested_with_sizes(sizes);
+        // A latched drop keeps its offset even when a ribbon size or loop-toggle change
+        // invalidates the request. Reprepare that offset just as we would a new pointer target.
+        let needs_preview = !segment.paths.is_empty() && !state.preparation.requested_with_loop_flags(sizes, remove_loops, remove_vias);
         if shove {
             if !needs_preview {
                 segment.show_prepared_shove(&state.preparation);
@@ -2141,6 +2221,7 @@ pub(super) fn interact(
                 } else if segment.mode == Mode::Highlight {
                     params["allow_clearance_violations"] = json!(true);
                 }
+                apply_loop_params(&mut params, remove_loops, remove_vias);
                 let edit = Command::new(segment.source, pcbcraft_engine::RESHAPE_TRACKS, params);
                 if commit {
                     state.committed_paths = if shove { std::mem::take(&mut segment.preview.paths) } else { std::mem::take(&mut segment.paths) };
@@ -2442,6 +2523,7 @@ pub(super) fn paint(
         None => point,
     };
     // Paint the proposed path through publication, including any bends between fixed ends.
+    let removal_preview = state.loop_removal_preview();
     let dragged: std::collections::BTreeMap<_, _> = state.displayed_drag_paths().iter().map(|r| (r.track, r)).collect();
     let (replacements, visible_moves) = state.displacements();
     let replacements: std::collections::BTreeMap<_, _> = replacements.iter().map(|r| (r.track, r)).collect();
@@ -2495,6 +2577,29 @@ pub(super) fn paint(
             }
             continue;
         }
+        if attached.is_none()
+            && let Some(preview) = &removal_preview
+        {
+            if preview.removed_tracks.contains(&track.id) {
+                let ends = [camera.screen(track.start, rect), camera.screen(track.end, rect)];
+                let width = width_px(camera, rect, track.width_nm);
+                labels.cover_track(ends, width);
+                segment(color, track.start, track.end, track.width_nm, false, Some(false));
+                continue;
+            }
+            if let Some(tails) = preview.split_tails.get(&track.id) {
+                let width = width_px(camera, rect, track.width_nm);
+                for &(start, end) in tails {
+                    let ends = [camera.screen(start, rect), camera.screen(end, rect)];
+                    labels.cover_track(ends, width);
+                    segment(color, start, end, track.width_nm, selected, emphasized);
+                    if let Some(name) = names.and_then(|names| names.get(&track.id)) {
+                        labels.track(ends, width, name, ink, dimmed || faded);
+                    }
+                }
+                continue;
+            }
+        }
         let original = carried.iter().find(|t| t.id == track.id).unwrap_or(track);
         let fallback = preserved.get(&track.id).copied().unwrap_or([moved(original.start, selected), moved(original.end, selected)]);
         let points = attached.map_or(fallback.as_slice(), |path| &path.points);
@@ -2547,15 +2652,56 @@ pub(super) fn paint(
         let displaced = centers.get(&item.id);
         let center = displaced.copied().unwrap_or_else(|| moved(item.at, selected));
         let dimmed = drag_active && displaced.is_none() && !drag_via_contacts.contains(&(center.x_nm, center.y_nm));
-        let emphasized = if drag_active { dimmed.then_some(false) } else { focus.map(|focus| focus.contains_copper(&item.id)) };
+        let will_remove = removal_preview.as_ref().is_some_and(|preview| preview.removed_vias.contains(&item.id));
+        let emphasized = if will_remove {
+            Some(false)
+        } else if drag_active {
+            dimmed.then_some(false)
+        } else {
+            focus.map(|focus| focus.contains_copper(&item.id))
+        };
         let screen = camera.screen(center, rect);
         let radius = width_px(camera, rect, item.diameter_nm) / 2.;
         let drill = width_px(camera, rect, item.drill_nm) / 2.;
         labels.cover_disc(screen, radius);
-        pcbcraft_chrome::board::via(&painter, screen, radius, drill, selected, displaced.is_some(), emphasized);
+        pcbcraft_chrome::board::via(&painter, screen, radius, drill, selected && !will_remove, displaced.is_some(), emphasized);
         let visible = view.layers().iter().any(|layer| layer.purpose == LayerPurpose::Copper && !hidden.contains(&layer.id.to_string()));
         if visible && let Some(name) = names.and_then(|names| names.get(&item.id)) {
-            labels.via(screen, width_px(camera, rect, item.diameter_nm), name, dimmed);
+            labels.via(screen, width_px(camera, rect, item.diameter_nm), name, dimmed || will_remove);
+        }
+    }
+}
+
+/// Highlight old track spans (including cut spans of split tracks) and vias that automatic
+/// cleanup would remove when the active route or track-shaping edit commits.
+pub(super) fn paint_loop_removal_preview(
+    painter: &egui::Painter,
+    rect: Rect,
+    camera: &Camera,
+    view: BoardView<'_>,
+    state: &State,
+    hidden: &BTreeSet<String>,
+) {
+    let Some(preview) = state.loop_removal_preview() else { return };
+    for span in &preview.removed_segments {
+        if !hidden.contains(&span.layer.to_string()) {
+            pcbcraft_chrome::board::removal_track(
+                painter,
+                [camera.screen(span.start, rect), camera.screen(span.end, rect)],
+                width_px(camera, rect, span.width_nm),
+            );
+        }
+    }
+    let vias = view.vias();
+    for id in &preview.removed_vias {
+        if let Ok(index) = vias.binary_search_by_key(id, |via| via.id) {
+            let via = &vias[index];
+            pcbcraft_chrome::board::removal_via(
+                painter,
+                camera.screen(via.at, rect),
+                width_px(camera, rect, via.diameter_nm) / 2.,
+                width_px(camera, rect, via.drill_nm) / 2.,
+            );
         }
     }
 }
@@ -2624,6 +2770,7 @@ pub(super) fn prepare_preview(
     let Some(draft) = &state.draft else {
         return;
     };
+    let mut hover_net_id = None;
     if !state.radius.active {
         if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|p| rect.contains(*p)) {
             let layer = draft.layer.clone();
@@ -2631,6 +2778,7 @@ pub(super) fn prepare_preview(
             let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
             let candidate = route_target(pointer, camera, rect, view, &layer, snap_to_grid, false, Some(&active_net), connectivity);
             let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer);
+            hover_net_id = RouteNet::from_contact(snapped.contact.as_ref(), snapped.pad.as_ref(), connectivity).net_id;
             let at = snapped.point;
             state.preview_target = Some((at, snapped.contact.is_some()));
             state.last_preview = Some((at, snapped.contact.is_some()));
@@ -2686,8 +2834,13 @@ pub(super) fn prepare_preview(
                 params["via_diameter_nm"] = json!(state.via_diameter_nm);
                 params["via_drill_nm"] = json!(state.via_drill_nm);
             }
-            let net_override = draft.route_net.net_id.map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
-            let (remove_loops, remove_vias) = effective_loop_removal(routing, net_override, false);
+            let remove_loops_modifier = routing.modifier_loop_removal && response.ctx.input(|i| routing.remove_loops_modifier.matches(i.modifiers));
+            let net_override = draft
+                .route_net
+                .net_id
+                .or(hover_net_id)
+                .map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
+            let (remove_loops, remove_vias) = effective_loop_removal(routing, net_override, remove_loops_modifier);
             apply_loop_params(&mut params, remove_loops, remove_vias);
             if state
                 .preparation

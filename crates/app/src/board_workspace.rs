@@ -594,7 +594,7 @@ impl PcbApp {
             ui.separator();
             ui.add_enabled_ui(loop_controls_enabled, |ui| {
                 ui.label("Loop removal");
-                let auto = settings::checkbox(ui, "Remove loops (Shift+D)", "Remove loops (Shift+D)", &mut routing.auto_remove_loops);
+                let auto = settings::checkbox(ui, "Auto-clean up tracks (Shift+D)", "Auto-clean up tracks (Shift+D)", &mut routing.auto_remove_loops);
                 pcbcraft_chrome::automation::publish(ui, &auto, "router:loop_removal:remove_loops");
                 ui.add_enabled_ui(routing.any_loop_removal_enabled(), |ui| {
                     let vias = settings::checkbox(ui, "Remove loops with vias", "Remove loops with vias", &mut routing.remove_loops_with_vias);

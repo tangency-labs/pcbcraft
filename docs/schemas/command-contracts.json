@@ -19313,6 +19313,12 @@
             ],
             "type": "string"
           },
+          "remove_loops": {
+            "type": "boolean"
+          },
+          "remove_vias": {
+            "type": "boolean"
+          },
           "tracks": {
             "items": {
               "additionalProperties": false,
