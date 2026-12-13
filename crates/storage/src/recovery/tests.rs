@@ -95,6 +95,7 @@ fn ten_edits_survive_a_kill() {
         return;
     }
     let work = tempfile::tempdir().unwrap();
+    let spawning = crate::spawning();
     let mut process = Command::new(std::env::current_exe().unwrap())
         .args([KILL_TEST, "--exact", "--nocapture", "--test-threads=1"])
         .env(CHILD, work.path())
@@ -111,6 +112,7 @@ fn ten_edits_survive_a_kill() {
     let ready = receiver.recv_timeout(CHILD_LIMIT).unwrap_or(false);
     process.kill().unwrap();
     assert!(!process.wait().unwrap().success());
+    drop(spawning);
     assert!(ready, "the child did not journal its edits within {CHILD_LIMIT:?}");
 
     let project = work.path().join("project");
@@ -1824,11 +1826,11 @@ fn pruning_holds_at_most_one_entry_lock_at_a_time() {
         |current| {
             scanned += 1;
             let current_lock = open_entry_lock(&entry_file(dir.path(), current, "lock"), false).unwrap();
-            assert!(current_lock.try_lock().is_err(), "{current} should be locked while scanned");
+            assert!(crate::try_lock(&current_lock).is_err(), "{current} should be locked while scanned");
             for other in ids {
                 if other != current {
                     let other_lock = open_entry_lock(&entry_file(dir.path(), other, "lock"), false).unwrap();
-                    assert!(other_lock.try_lock().is_ok(), "{other} should not remain locked while scanning {current}");
+                    assert!(crate::try_lock(&other_lock).is_ok(), "{other} should not remain locked while scanning {current}");
                 }
             }
         },
