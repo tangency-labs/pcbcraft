@@ -4,7 +4,6 @@ use super::{
     Board, Footprint,
     arc::ArcTrack,
     drawing::Drawing,
-    identity::Ownership,
     teardrop,
     track::{Track, Via},
     view::{BoardTarget, BoardView},
@@ -180,7 +179,7 @@ pub fn compare(before: &Project, after: &Project, board: BoardTarget, limit: usi
     }
     let before = before.board_view(board).ok_or(BoardDiffError::MissingBeforeBoard)?;
     let after = after.board_view(board).ok_or(BoardDiffError::MissingAfterBoard)?;
-    let also_changed = other_data(&before.project().board, &after.project().board);
+    let also_changed = other_data(&before.project().board, &after.project().board, before.name() != after.name());
     let legacy_before = before.legacy_outline_drawing();
     let legacy_after = after.legacy_outline_drawing();
     let mut before = objects(before, &legacy_before).peekable();
@@ -226,15 +225,17 @@ pub fn compare(before: &Project, after: &Project, board: BoardTarget, limit: usi
 }
 
 /// Name the stored data without rows that differs, in [`BoardData`] order. Destructures `Board`
-/// so that a new field cannot be left out of the comparison by accident.
-fn other_data(before: &Board, after: &Board) -> Vec<BoardData> {
+/// so that a new field cannot be left out of the comparison by accident. `renamed` says whether the
+/// names the two boards show differ.
+fn other_data(before: &Board, after: &Board, renamed: bool) -> Vec<BoardData> {
     let Board {
         relations,
         dimension_follow,
         reference_intent,
         local_nets,
         pour_keepouts,
-        ownership,
+        // The caller compares the name each board shows, which an older file leaves out.
+        ownership: _,
         baseline,
         assignments,
         drawings,
@@ -279,19 +280,11 @@ fn other_data(before: &Board, after: &Board) -> Vec<BoardData> {
         (choices_differ, BoardData::PackageChoices),
         (definitions_differ, BoardData::FootprintDefinitions),
         (drawing_layers_differ, BoardData::DrawingLayers),
-        (board_name(ownership) != board_name(&after.ownership), BoardData::BoardName),
+        (renamed, BoardData::BoardName),
     ]
     .into_iter()
     .filter_map(|(differs, data)| differs.then_some(data))
     .collect()
-}
-
-/// The saved board name, if the file registers its board explicitly. Older files do not.
-fn board_name(ownership: &Ownership) -> Option<&str> {
-    match ownership {
-        Ownership::Explicit(Some(registration)) => Some(&registration.name),
-        Ownership::Explicit(None) | Ownership::Legacy => None,
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
