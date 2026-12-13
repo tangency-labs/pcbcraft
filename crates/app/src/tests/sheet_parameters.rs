@@ -129,6 +129,9 @@ fn sheet_paper_and_frame_are_shown_and_edited_in_properties() {
 #[test]
 fn page_references_are_chosen_in_properties() {
     let mut h = fixture();
+    // The group is below the sheet's parameters.
+    h.get_by_role_and_label(Role::ComboBox, "At labels").scroll_to_me();
+    h.run();
     let revision = h.state().session.revision();
     choose(&mut h, "At labels", "Up to 3 places");
     let limit = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().page_reference_settings().map(|settings| settings.limit);
