@@ -467,3 +467,41 @@ fn command_search_matches_engine_ranking_and_eda_synonyms() {
     let Dialog::CommandSearch(box_state) = &h.state().dialog else { panic!("typed line search open") };
     assert_eq!(box_state.matched_ids(), vec!["pcb.add_tracks"]);
 }
+
+/// Command search needs no local MCP connection: with none enabled, a reversible edit runs from
+/// its name through the in-process dispatcher, the box closes, no text field keeps the keyboard,
+/// and Ctrl+Z on the canvas at once undoes the edit through the shared history.
+#[test]
+fn an_edit_run_without_a_connection_returns_the_keyboard_to_the_canvas_for_undo() {
+    let mut h = harness();
+    resistor_at_origin(&mut h);
+    assert!(h.state().live_control.is_none(), "the editor has no local connection");
+    let before = h.state().session.snapshot().unwrap();
+    search(&mut h, "create board");
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(h.state().session.project().unwrap().board_target().is_some(), "{:?}", h.state().message);
+    assert!(matches!(h.state().dialog, Dialog::None), "the box closes after the run");
+    assert!(!h.ctx.egui_wants_keyboard_input(), "no field keeps keyboard focus after the run");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert_same_content(&before, &h.state().session.snapshot().unwrap());
+}
+
+/// A command whose values the window cannot fill in does not run from its name: Enter only
+/// fills in its id, the box keeps the keyboard and names the values it needs, and the project
+/// is unchanged.
+#[test]
+fn a_command_that_needs_values_does_not_run_from_its_name() {
+    let mut h = harness();
+    resistor_at_origin(&mut h);
+    let before = h.state().session.snapshot().unwrap();
+    search(&mut h, "rename project");
+    h.key_press(Key::Enter);
+    h.run();
+    let Dialog::CommandSearch(search) = &h.state().dialog else { panic!("the box stays open") };
+    assert_eq!(search.query(), "project.rename {");
+    assert!(h.query_by_label_contains("Rename Project needs name").is_some(), "the box names the missing values");
+    assert!(h.ctx.egui_wants_keyboard_input(), "the field keeps the keyboard for the values");
+    assert_same_content(&before, &h.state().session.snapshot().unwrap());
+}

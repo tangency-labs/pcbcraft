@@ -347,6 +347,8 @@ pub struct Label {
     /// The file's identity for this item, lowercase.
     pub uuid: Option<String>,
     pub kind: LabelKind,
+    /// Whether object-local fields could shadow project text variables.
+    pub has_fields: bool,
     pub name: String,
     /// The connection point.
     pub at: Point,
@@ -853,6 +855,7 @@ impl State {
                 "hierarchical_label" => LabelKind::Hierarchical,
                 _ => LabelKind::Local,
             },
+            has_fields: node.child("property").is_some(),
             name: name.to_owned(),
             at: position,
             rotation_mdeg: millidegrees(at.and_then(|a| a.number(2)).unwrap_or(0.0)),

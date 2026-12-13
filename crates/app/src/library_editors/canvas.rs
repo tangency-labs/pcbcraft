@@ -19,6 +19,7 @@ fn mounting_land(pad: &foot::RectPad) -> Option<pcbcraft_engine::board::view::Pa
 mod paths;
 #[cfg(test)]
 mod resize_pin_tests;
+mod selection_halo;
 mod shape_handles;
 use paths::DefinitionPath;
 
@@ -1288,7 +1289,9 @@ impl Document {
                 None => path_preview.is_some(),
             };
             if vertices && let Some(path) = DefinitionPath::of(primitive) {
-                board::vertex_handles(&painter, path.outline().points.iter().map(|point| self.camera.screen(*point, area)), handle_color(item.kind));
+                let outline = path.outline();
+                let points: Vec<_> = outline.points.iter().map(|point| self.camera.screen(*point, area)).collect();
+                board::path_handles(&painter, &points, outline.closed, handle_color(item.kind));
             }
         }
         if let Some(snap) = path_alignment {
@@ -1637,10 +1640,11 @@ fn release_modifiers(input: &egui::InputState) -> egui::Modifiers {
         .unwrap_or(input.modifiers)
 }
 
-/// Paint visible fills in order, then the ordinary geometry and lettering, and finally
-/// courtyard artwork. Move and placement previews participate in the same fill order.
-/// Paint `shown` primitives in layer order: filled graphics, then outlines, then courtyards, then
-/// previews. `footprint` draws selection boxes in the canvas scheme rather than the interface
+/// Paint `shown` primitives in layer order: filled graphics, then outlines and lettering, then
+/// courtyards, then previews. Move and placement previews participate in the same fill order.
+/// Selected drawings get a halo under their ink and a tint inside rectangles and circles. For
+/// unfilled drawings both go straight above the fills, so they never cover pads, pins or
+/// lettering. `footprint` draws the selection in the canvas scheme rather than the interface
 /// palette.
 fn paint_shown_primitives(
     painter: &egui::Painter,
@@ -1655,10 +1659,23 @@ fn paint_shown_primitives(
     }));
     let courtyard = pcbcraft_engine::authoring::courtyard::is_courtyard_primitive;
     let filled = |primitive: &Primitive| matches!(primitive, Primitive::Graphic { graphic } if graphic.fill != Fill::None);
+    let accent = handle_color(if footprint { Kind::Footprint } else { Kind::Symbol });
+    for (_, primitive, selected) in shown.iter().filter(|(_, primitive, _)| filled(primitive)) {
+        if *selected {
+            selection_halo::paint_halo(painter, primitive, camera, area, accent);
+        }
+        paint(painter, primitive, camera, area, *selected, &fills, footprint);
+        if *selected {
+            selection_halo::paint_tint(painter, primitive, camera, area, accent);
+        }
+    }
+    for (_, primitive, _) in shown.iter().filter(|(_, primitive, selected)| *selected && !filled(primitive)) {
+        selection_halo::paint_tint(painter, primitive, camera, area, accent);
+        selection_halo::paint_halo(painter, primitive, camera, area, accent);
+    }
     for (_, primitive, selected) in shown
         .iter()
-        .filter(|(_, primitive, _)| filled(primitive))
-        .chain(shown.iter().filter(|(id, primitive, _)| id.is_some() && !filled(primitive) && !courtyard(primitive)))
+        .filter(|(id, primitive, _)| id.is_some() && !filled(primitive) && !courtyard(primitive))
         .chain(shown.iter().filter(|(id, primitive, _)| id.is_some() && courtyard(primitive)))
         .chain(shown.iter().filter(|(id, primitive, _)| id.is_none() && !filled(primitive)))
     {
@@ -2058,6 +2075,30 @@ mod tests {
         );
     }
 
+    /// The tint and halo of a selected unfilled rectangle are painted before a pad inside it, even
+    /// when the pad comes first in the drawing order, so the pad keeps its own colour.
+    #[test]
+    fn the_selection_tint_stays_below_pads() {
+        let pad = Item::new(Kind::Footprint).unwrap().objects[&1].clone();
+        assert!(matches!(pad, Primitive::Pad { .. }));
+        let reach = 20_000_000;
+        let around = Primitive::Rectangle { min: Point { x_nm: -reach, y_nm: -reach }, max: Point { x_nm: reach, y_nm: reach } };
+        let camera = crate::canvas_camera::Camera::default();
+        let area = Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(400., 300.));
+        let ctx = egui::Context::default();
+        let paint = |shown: &[(Option<u64>, &Primitive, bool)]| -> Vec<egui::Shape> {
+            let mut output = ctx.run_ui(Default::default(), |ui| paint_shown_primitives(ui.painter(), shown, &camera, area, true));
+            output.textures_delta.clear();
+            output.shapes.into_iter().map(|clipped| clipped.shape).collect()
+        };
+        let alone = paint(&[(Some(1), &pad, false)]);
+        let shapes = paint(&[(Some(1), &pad, false), (Some(2), &around, true)]);
+        let fill = handle_color(Kind::Footprint).gamma_multiply(0.12);
+        let tint = shapes.iter().position(|shape| matches!(shape, egui::Shape::Path(path) if path.closed && path.fill == fill)).expect("tint");
+        let first = shapes.iter().position(|shape| *shape == alone[0]).expect("pad");
+        assert!(tint < first, "tint at {tint}, pad at {first}");
+    }
+
     /// An omitted mounting land leaves the finished drill inside the editor's physical bounds.
     #[test]
     fn pad_stack_bounds_include_drill_without_mounting_copper() {
@@ -2344,7 +2385,7 @@ mod tests {
         let shapes = painted(&h);
         let handle = shapes
             .iter()
-            .position(|shape| matches!(shape, egui::Shape::Rect(r) if r.fill == tokens.accent && r.rect.center().distance(pos) < 0.1))
+            .position(|shape| matches!(shape, egui::Shape::Rect(r) if r.stroke.color == tokens.accent && r.rect.center().distance(pos) < 0.1))
             .expect("selected corner handle");
         let cover = shapes.iter().rposition(|shape| ink_fill(shape, tokens.canvas_ink)).expect("covering fill");
         assert!(handle > cover, "corner handle painted at {handle}, covering fill painted later at {cover}");

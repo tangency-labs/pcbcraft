@@ -366,7 +366,7 @@ impl Camera {
         let zones = board.zones().iter().filter(|zone| selection.zones.contains(&zone.id)).flat_map(|zone| zone.points.iter().copied());
         let drawings = board.drawings_for_ids(&selection.drawings).into_iter().flat_map(|drawing| {
             let half = (drawing.stroke_nm.unwrap_or(0) + 1) / 2;
-            drawing_extent(drawing).flat_map(move |point| extents(point, half))
+            drawing_extent(board.resolved_drawing(&drawing).into_owned()).flat_map(move |point| extents(point, half))
         });
         footprints
             .chain(tracks)
@@ -434,7 +434,7 @@ impl Camera {
             }
             for drawing in board.drawings_for_ids(&ids) {
                 let half = (drawing.stroke_nm.unwrap_or(0) + 1) / 2;
-                for point in drawing_extent(drawing) {
+                for point in drawing_extent(board.resolved_drawing(&drawing).into_owned()) {
                     for corner in extents(point, half) {
                         include(corner);
                     }
@@ -490,7 +490,12 @@ impl Camera {
         for label in project.net_labels().iter().filter(|label| selection.net_labels.contains(&label.object_id())) {
             bounds = bounds.union(Rect::from_pos(self.screen(label.at, rect)));
         }
-        for [min, max] in project.texts().iter().filter(|text| selection.texts.contains(&text.object_id())).map(crate::sheet_text::extent) {
+        for [min, max] in project
+            .texts()
+            .iter()
+            .filter(|text| selection.texts.contains(&text.object_id()))
+            .map(|text| crate::sheet_text::extent(&text.resolved(project)))
+        {
             bounds = bounds.union(Rect::from_two_pos(self.screen(min, rect), self.screen(max, rect)));
         }
         for [min, max] in
@@ -779,7 +784,7 @@ impl Camera {
                 .flat_map(board_extent)
                 .chain(project.drawings().into_iter().flat_map(|drawing| {
                     let half = if drawing.text.is_some() { (drawing.stroke_nm.unwrap_or(0) + 1) / 2 } else { 0 };
-                    drawing_extent(drawing).flat_map(move |point| extents(point, half))
+                    drawing_extent(project.resolved_drawing(&drawing).into_owned()).flat_map(move |point| extents(point, half))
                 }))
                 .chain(project.zones().iter().flat_map(|zone| zone.points.iter().copied()))
                 .chain(copper)
@@ -1044,7 +1049,12 @@ impl Camera {
         ) {
             bounds = bounds.union(Rect::from_pos((self.screen(point, rect) - rect.center()).to_pos2()).expand(theme::SCHEMATIC_FIT_MARGIN));
         }
-        for [min, max] in project.texts().iter().map(crate::sheet_text::extent).chain(project.graphics().iter().map(|graphic| graphic.extent())) {
+        for [min, max] in project
+            .texts()
+            .iter()
+            .map(|text| crate::sheet_text::extent(&text.resolved(project)))
+            .chain(project.graphics().iter().map(|graphic| graphic.extent()))
+        {
             let drawn = Rect::from_two_pos(self.screen(min, rect), self.screen(max, rect)).translate(-rect.center().to_vec2());
             bounds = bounds.union(drawn.expand(theme::SCHEMATIC_FIT_MARGIN));
         }

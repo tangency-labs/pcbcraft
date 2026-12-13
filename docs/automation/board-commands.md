@@ -305,7 +305,9 @@ project catalog with `expected_revision`, without creating a physical board.
 explicit `classes` and optional `other_classes` UUID sets with built-ins or an
 explicitly addressed `board`. Both queries return their data with `inspect: false`.
 See the [property, conflict and storage contract](../formats/net-classes.md) for examples
-and precedence. `nets.inspect_classes` discovers current typed targets without
+and precedence. Both authoring commands accept an optional sparse `thermal` object
+(`connection`, `thermal_gap_nm`, `spoke_width_nm`) that zone fill applies to pads
+of the class's nets; project inspection reports each zone's `effective_thermal`. `nets.inspect_classes` discovers current typed targets without
 promotion; with a target it returns bindings, origins and conflicts.
 `nets.find_class_candidates` previews authored names matching a `*`/`?` pattern
 and returns typed targets and current classes in strictly bounded pages
@@ -659,3 +661,37 @@ selected corner is not between two straight edges, the distance does not fit an
 adjoining edge, two chamfers on the same edge would overlap, the edit would
 self-intersect or collide with another outline contour, or `expected_revision` is
 stale.
+
+## Outline dimensions
+
+`pcb.set_outline_dimension` sets one dimension of a closed outline drawing
+(outer contour, cut-out, or other closed non-text drawing) by moving its
+vertices. Drawings with arc edges are refused. It keeps the vertex count and order, so edge and corner indices stay
+the same, and it writes ordinary vertices with no file-format change: the
+dimension itself is not stored. It takes `drawing` (UUID), `dimension`, and
+`expected_revision`, plus optional `board` (UUID) and `dry_run`:
+
+| `dimension` | Parameters | Effect |
+| --- | --- | --- |
+| `edge_length` | `edge`, `value_nm`, optional `anchor` | Edge `i` runs from vertex `i` to the next vertex. The free vertex moves along the edge's own line; only that vertex moves. |
+| `width`, `height` | `value_nm`, optional `anchor` | Every vertex strictly past the midline of the drawing's extent on the free side moves by the same distance along X or Y, so chamfers and notches near that side keep their shape. |
+| `corner` | `vertex`, `x_nm`, `y_nm` | Moves one vertex to the exact position. |
+
+`anchor` is `start` (default: the edge's first vertex, or the side with the
+smaller coordinate) or `end`. A parameter that belongs to another dimension is
+refused rather than ignored.
+
+Both previews and applied edits return `revision` and `outline_dimension`
+(`drawing`, `dimension`, `value_nm`, `moved`, `dry_run`, `changed`, `before`,
+`after`), including when `inspect: false` is set. `value_nm` is the resulting
+length: exact for width, height and axis-aligned edges, and the rounded length
+of a diagonal edge whose moved vertex was rounded to whole nanometres; it is
+`null` for `corner`. A value equal to the current one changes nothing. An
+applied change is one undo step. The command refuses atomically when the
+drawing is open or text, an index is out of range, a stretch would fold the
+outline so the requested extent is not reached, an edge would collapse, the
+outline would cross itself, or `expected_revision` is stale. For a drawing on a
+Board Outline layer it also refuses a result that makes the board profile
+invalid when it was valid before, a changed edge that touches or crosses an
+edge of another outline drawing the original outline did not already touch,
+and an edit that moves a cut-out or another outline across this one.

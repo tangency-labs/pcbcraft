@@ -223,6 +223,9 @@ Undo step, so pins may reach ±100 mm, or ±500 mm in a version-8 definition. Se
 subject to the same validation. The origin remains visible on the canvas.
 M starts a move, R/Shift+R rotates, P places a pin/pad, L draws a line, T places
 text, E/double-click opens expanded properties and Escape cancels a gesture.
+A selected line, arc, polyline, rectangle or circle has a translucent halo along its
+ink, and a selected rectangle or circle also has a faint tint inside, drawn under
+pads, pins and text.
 A single selected rectangle or circle shows drag handles: corners and edge
 midpoints resize a rectangle, and four points on a circle set its radius. A drag
 snaps to the grid, previews live and commits one undoable edit on release;
@@ -243,6 +246,9 @@ shape. Over MCP, the `app.library_edit` action `resize_rectangle` with
 `shape_only: true` resizes only the shape, and `replace` still swaps one
 primitive alone.
 Courtyard outlines keep their own vertex handles.
+Where a selected path's vertices crowd together on screen, their handles shrink and
+then disappear so the line stays visible. Zoom in to show them again. Outlines on
+the PCB canvas do the same.
 Ctrl/Cmd+A/C/V/D select all, copy, paste and duplicate in the focused canvas.
 Schema validation checks geometry, unique numbers and valid drills/annuli; it does
 not perform manufacturing DRC. Drafts can temporarily have no terminals or pads
