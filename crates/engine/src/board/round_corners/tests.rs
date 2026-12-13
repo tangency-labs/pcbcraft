@@ -1,7 +1,7 @@
 //! Round track corners through the shared command path. All copper, vias, nets and pairs enter
 //! through ordinary commands on the routed fixture, in free space left of its footprints.
 
-use super::{ROUND_CORNERS, arc_end, has_sharp_joint, match_corners};
+use super::{Corner, ROUND_CORNERS, arc_end, has_sharp_joint, match_corners, parallel_pairs};
 use crate::{
     ADD_VIA, CommandError, Session,
     board::{
@@ -402,7 +402,10 @@ fn a_skipped_pair_corner_keeps_its_partner_sharp() {
     let report = &reply["round_track_corners"];
     assert_eq!(report["corners"].as_array().unwrap().len(), 1);
     assert_eq!(report["corners"][0]["at"], json!(p(-50., -50.)));
-    assert_eq!(report["skipped"], json!([{"at": p(-40.5, -29.5), "reason": "pair_partner"}, {"at": p(-40., -30.), "reason": "via"}]));
+    assert_eq!(
+        report["skipped"],
+        json!([{"at": p(-40.5, -29.5), "layer": layer, "reason": "pair_partner"}, {"at": p(-40., -30.), "layer": layer, "reason": "via"}])
+    );
 
     run(&mut s, ROUND_CORNERS, json!({"tracks": inner, "radius_nm": MM})).unwrap();
     assert_eq!(arcs(&s).len(), 1);
@@ -470,6 +473,10 @@ fn an_arc_too_short_to_export_is_refused() {
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": 3 * MM})).unwrap();
     assert!(crate::board::fabrication::plottable_arc(&arcs(&s)[0]));
+
+    let ids = add(&mut s, layer, &[p(-61., -20.), p(-60., -20.), Point { x_nm: -59 * MM, y_nm: -20 * MM + 10 }]);
+    let message = refusal(run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": MM})), "arc_too_short");
+    assert!(message.ends_with("leave this corner out") && !message.contains("roughly"), "{message}");
 }
 
 /// A via that only touched the middle of a leg is not left behind when the arc consumes both
@@ -511,6 +518,73 @@ fn an_arc_across_a_cutout_is_refused() {
         assert!(message.contains("(-50000000, -30000000)"), "{message}");
     }
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// A leg that already crosses the board edge does not excuse an arc that newly crosses a cutout;
+/// without the cutout, the old crossing alone does not block the bend.
+#[test]
+fn an_old_edge_crossing_does_not_hide_a_new_one() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let ids = add(&mut s, layer, &[p(-60., -30.), p(-50., -30.), p(-50., -20.)]);
+    outline(&mut s, p(0., 0.), 55 * MM);
+    run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": 2 * MM, "dry_run": true})).unwrap();
+    outline(&mut s, p(-50.586, -29.414), 100_000);
+    refusal(run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": 2 * MM})), "corner_edge_clearance");
+}
+
+/// A branch with many legs still shows pair matching the corner between the two that run with
+/// the other conductor, so that conductor stays sharp and the rest of the selection rounds.
+#[test]
+fn a_branch_with_many_legs_keeps_its_pair_partner_sharp() {
+    let (mut s, layer, positive, negative) = paired();
+    via(&mut s, p(-40., -22.), Some(positive));
+    via(&mut s, p(-40.5, -20.), Some(negative));
+    let mut ids = add(&mut s, layer, &[p(-50., -30.), p(-40., -30.), p(-40., -22.)]);
+    for step in 0..16 {
+        let angle = f64::from(step - 8) * 10_f64.to_radians() - std::f64::consts::FRAC_PI_4;
+        ids.extend(add(&mut s, layer, &[p(-40., -30.), p(-40. + 2. * angle.cos(), -30. + 2. * angle.sin())]));
+    }
+    ids.extend(add(&mut s, layer, &[p(-48., -29.5), p(-40.5, -29.5), p(-40.5, -20.)]));
+    ids.extend(add(&mut s, layer, &[p(-60., -50.), p(-50., -50.), p(-50., -40.)]));
+    let reply = run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": MM, "dry_run": true})).unwrap();
+    let report = &reply["round_track_corners"];
+    assert_eq!(report["corners"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        report["skipped"],
+        json!([{"at": p(-40.5, -29.5), "layer": layer, "reason": "pair_partner"}, {"at": p(-40., -30.), "layer": layer, "reason": "branch"}])
+    );
+}
+
+/// Corner pairs are counted before they are kept, and a selection over the limit is refused.
+#[test]
+fn too_many_parallel_corner_pairs_are_refused() {
+    let layer = Uuid::from_u128(1);
+    let corner = |x: f64, y: f64| Corner::new(p(x, y), layer, 250_000, (0, p(x - 5., y)), (1, p(x, y + 5.))).unwrap();
+    let corners: Vec<Corner> = (0..6).map(|step| corner(f64::from(step), -f64::from(step))).collect();
+    let (positive, negative) = ([0, 2, 4], [1, 3, 5]);
+    let edges = parallel_pairs(&corners, &positive, &negative, 9).unwrap();
+    assert_eq!((edges.len(), edges[0], edges[8]), (9, (0, 1), (0, 5)));
+    let error = parallel_pairs(&corners, &positive, &negative, 8).unwrap_err();
+    refusal(Err(error), "too_many_corners");
+}
+
+/// What is left of a segment too short to keep counts once in the length its arc replaces, and
+/// in the pair's skew.
+#[test]
+fn a_dropped_segment_rest_counts_in_the_replaced_length() {
+    let (mut s, layer, positive, negative) = paired();
+    via(&mut s, p(-40., -18.), Some(positive));
+    via(&mut s, p(-48., -29.5), Some(negative));
+    let outer = add(&mut s, layer, &[Point { x_nm: -41_500_001, y_nm: -30 * MM }, p(-40., -30.), p(-40., -18.)]);
+    let inner = add(&mut s, layer, &[p(-48., -29.5), p(-40.5, -29.5), p(-40.5, -20.)]);
+    let both: Vec<Uuid> = outer.iter().chain(&inner).copied().collect();
+    let reply = run(&mut s, ROUND_CORNERS, json!({"tracks": both, "radius_nm": MM, "dry_run": true})).unwrap();
+    let report = &reply["round_track_corners"];
+    assert_eq!(report["removed"].as_array().unwrap().len(), 1);
+    let row = report["corners"].as_array().unwrap().iter().find(|row| row["at"] == json!(p(-40., -30.))).unwrap();
+    assert_eq!(row["replaced_length_nm"], 3_000_001);
+    assert_eq!(report["pairs"][0]["bends"][0]["sharp_skew_nm"], 1_000_001);
 }
 
 /// An arc that would enter a footprint area forbidding tracks, which both segments pass, is

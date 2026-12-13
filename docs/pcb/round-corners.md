@@ -77,7 +77,8 @@ The reply carries `revision` and `round_track_corners`:
 - `corners`: one row per arc, with `at`, `layer`, `tracks`, `width_nm`,
   `radius_nm`, `deflection_deg`, the arc's `center`, `start`, `end` and
   `direction`, and `length_nm`. It also gives `replaced_length_nm` (the two
-  tangent lengths the arc replaces) and `length_change_nm`.
+  tangent lengths the arc replaces, with what was left of a segment too short
+  to keep) and `length_change_nm`.
 - `pairs`: per pair `pair`, `name`, `bends` and the pair's total
   `positive_minus_negative_change_nm`: how much rounding lengthens the positive
   conductor relative to the negative one. Each bend gives `inner_at`,
@@ -86,7 +87,8 @@ The reply carries `revision` and `round_track_corners`:
   minus the inner one, and `sharp_skew_nm` is the same difference for the
   sharp corner it replaced. `positive_minus_negative_change_nm` is the bend's part
   of the total.
-- `skipped`, `removed`, `dry_run`, and `added` (the new arc UUIDs, empty on a
+- `skipped`: each joint left alone, with `at`, `layer` and `reason`.
+- `removed` (the segments the arcs consumed), `dry_run`, and `added` (the new arc UUIDs, empty on a
   dry run).
 
 [Route length](route-length.md) counts each arc by its swept length, so a net's
@@ -102,10 +104,11 @@ a message that names the corner in nanometres:
 | `radius_does_not_fit` | A segment is too short for the tangent lengths of its corners. The message gives the largest radius that fits there; for a pair that is the inner radius. |
 | `radius_too_small` | The radius is below half the track width. |
 | `corner_clearance` | An arc would come closer to other copper than the clearance rule allows, where the sharp corner did not. The board and net-class clearance rules apply. |
-| `corner_edge_clearance` | An arc would come closer to the board edge or a cutout than the edge clearance allows, where the sharp corner did not. |
+| `corner_edge_clearance` | An arc would come closer to the board edge or a cutout than the edge clearance allows, where the sharp corner did not. Each edge is compared with itself. |
 | `corner_keepout` | An arc would enter a footprint area that forbids tracks. |
-| `arc_too_short` | The corner turns so little that the arc's ends would be less than 2 µm apart, which Gerber export refuses. The message gives the smallest radius that works. |
+| `arc_too_short` | The corner turns so little that the arc's ends would be less than 2 µm apart, which Gerber export refuses. The message gives a rough radius that would be long enough when one is within the limits; the segments may not have room for it. |
 | `corner_disconnects` | Rounding would drop a contact, such as a pad under the corner or a via beside a segment the arc replaces. |
+| `too_many_corners` | The selection has more than 262,144 segment or corner combinations to compare. Round fewer tracks at a time. |
 | `pair_corner_unmatched` | A pair corner has no parallel partner, or the partner does not share its bend centre. |
 
 Locked or unknown tracks, boards with teardrops, and edits that would short
