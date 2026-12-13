@@ -1847,6 +1847,24 @@ fn kicad_symbol_libraries_are_added_read_only_and_browse_only() {
     );
     assert_eq!(listed(&app, &packed).and_then(|entry| entry["symbols"].as_u64()), Some(5));
 
+    // So is a native folder under the KiCad library's ID, which would lose placement.
+    let native = temp.path().join("native");
+    std::fs::create_dir(&native).unwrap();
+    let manifest = pcbcraft_engine::authoring::publishing::new_library("kicad-test-symbols", "Native", "MIT OR Apache-2.0").unwrap();
+    std::fs::write(native.join("library.json"), manifest).unwrap();
+    app.library_sources.statuses.clear();
+    run(&mut app, json!({"view":view,"action":"add","path":native.to_str().unwrap()})).unwrap();
+    wait(&mut app);
+    assert!(listed(&app, &native).is_none(), "the native folder is not loaded");
+    assert!(app.library_sources.statuses.values().any(|status| status.starts_with("Another loaded library")), "{:?}", app.library_sources.statuses);
+
+    // A file inside an unpacked library that is not a symbol file still adds the folder.
+    std::fs::write(unpacked.join("README.txt"), "notes").unwrap();
+    run(&mut app, json!({"view":view,"action":"remove","source":folder["source"].as_str().unwrap()})).unwrap();
+    run(&mut app, json!({"view":view,"action":"add","path":unpacked.join("README.txt").to_str().unwrap()})).unwrap();
+    wait(&mut app);
+    assert_eq!(listed(&app, &unpacked).and_then(|entry| entry["symbols"].as_u64()), Some(1));
+
     run(&mut app, json!({"view":view,"action":"remove","source":source})).unwrap();
     assert!(listed(&app, &packed).is_none());
     assert!(packed.is_file() && unpacked.join("R_TEST.kicad_sym").is_file());

@@ -36,9 +36,10 @@ pub(crate) fn folder_locator(path: &std::path::Path) -> Result<String, String> {
 }
 
 /// Whether a registered or requested path names a KiCad symbol library rather than a native
-/// folder. The saved registration keeps only the path, so its extension tells the two apart.
+/// folder: a `.kicad_sym` file or a `.kicad_symdir` folder. The saved registration keeps only
+/// the path, so its extension tells the two apart. Pure path logic, available in the browser.
 pub(crate) fn kicad_locator(path: &std::path::Path) -> bool {
-    pcbcraft_storage::kicad::is_symbol_library(path)
+    path.extension().is_some_and(|extension| extension == "kicad_sym" || extension == "kicad_symdir")
 }
 
 /// Read a KiCad symbol library on a worker. It is never writable: PCBCraft only reads it.
@@ -457,12 +458,16 @@ impl Sources {
                                 let (path, writable) = if cfg!(target_arch = "wasm32") { (Some(String::new()), false) } else { (path, writable) };
                                 let registration =
                                     path.map(|path| Registration { source: job.source.clone(), path, name: source.name().to_owned(), writable });
-                                // Two browse-only libraries under one ID, such as two `Device.kicad_sym`,
-                                // would hide each other's differing symbols as conflicts.
-                                let clash = source.placement_refusal().is_some()
-                                    && session.libraries().inspect().as_array().into_iter().flatten().any(|other| {
-                                        other["source"].as_str() != Some(job.source.as_str()) && other["library"].as_str() == Some(source.library())
-                                    });
+                                // A browse-only library sharing an ID with another source, in either load
+                                // order, would hide differing symbols as conflicts or refuse placement of
+                                // the other source's symbols. Native folders sharing an ID keep their
+                                // existing conflict handling, and Refresh never clashes with itself.
+                                let browse_only = source.placement_refusal().is_some();
+                                let clash = session.libraries().inspect().as_array().into_iter().flatten().any(|other| {
+                                    other["source"].as_str() != Some(job.source.as_str())
+                                        && other["library"].as_str() == Some(source.library())
+                                        && (browse_only || other["placement_refusal"].is_string())
+                                });
                                 if clash {
                                     if let Some(name) = picked {
                                         self.failed_names.insert(job.source.clone(), name);

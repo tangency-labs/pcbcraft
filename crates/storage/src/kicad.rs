@@ -126,18 +126,12 @@ fn load_board<T>(
     convert(&text, &mut |path| models.resolve(path)).map_err(|error| format!("{}: {error}", board.display()))
 }
 
-/// Whether `path` names a KiCad symbol library by its extension: a packed `.kicad_sym` file or an
-/// unpacked `.kicad_symdir` folder. A native library folder has neither.
-pub fn is_symbol_library(path: &Path) -> bool {
-    path.extension().is_some_and(|extension| extension == "kicad_sym" || extension == "kicad_symdir")
-}
-
 /// Read the KiCad symbol library at `path` as a browse-only catalog source, and return it with
 /// the path that names the library: a `.kicad_sym` file, or a `.kicad_symdir` folder, which a
 /// file inside it also stands for. The library is named after that path without its extension.
 ///
 /// An unpacked library reads its regular `.kicad_sym` files only, in name order; symlinks and
-/// other entries are skipped. It may hold at most
+/// other entries are skipped, and an entry whose type can't be read refuses the library. It may hold at most
 /// [`MAX_FILES`](pcbcraft_engine::library::sources::MAX_FILES) of them, and the file, or the
 /// folder's files together, at most
 /// [`MAX_BYTES`](pcbcraft_engine::kicad_import::symbol_library::source::MAX_BYTES). A file that
@@ -167,7 +161,7 @@ pub fn load_symbol_library(path: &Path) -> Result<(pcbcraft_engine::library::sou
         let mut names = Vec::new();
         for entry in std::fs::read_dir(root).map_err(|error| format!("{}: {error}", root.display()))? {
             let entry = entry.map_err(|error| format!("{}: {error}", root.display()))?;
-            let regular = entry.file_type().is_ok_and(|kind| kind.is_file());
+            let regular = entry.file_type().map_err(|error| format!("{}: {error}", entry.path().display()))?.is_file();
             if let Some(file) = entry.file_name().to_str().filter(|file| regular && file.ends_with(".kicad_sym")) {
                 if names.len() == MAX_FILES {
                     return Err(format!("{}: a KiCad symbol library folder may hold at most {MAX_FILES} symbol files", root.display()));

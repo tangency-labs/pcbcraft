@@ -647,9 +647,11 @@ impl PcbApp {
         // Checked after the busy test: an idle source missing from the catalog failed to load.
         let failed = !data.is_some_and(|s| s["available"] == true);
         // PCBCraft only reads a KiCad library: it never moves, checks or deletes its files.
-        if matches!(action, Action::Relocate | Action::Delete | Action::Check)
-            && registration.is_some_and(|r| crate::native_sources::kicad_locator(std::path::Path::new(&r.path)))
-        {
+        #[cfg(not(target_arch = "wasm32"))]
+        let guarded = matches!(action, Action::Relocate | Action::Delete | Action::Check);
+        #[cfg(target_arch = "wasm32")]
+        let guarded = matches!(action, Action::Relocate | Action::Delete);
+        if guarded && registration.is_some_and(|r| crate::native_sources::kicad_locator(std::path::Path::new(&r.path))) {
             let reason = match action {
                 Action::Relocate => "Remove this KiCad library and add it again from its new place",
                 Action::Delete => "PCBCraft never deletes a KiCad library's files",
@@ -813,7 +815,10 @@ impl PcbApp {
                 Ok(())
             }
             Action::Add if path.is_some() => {
-                let kicad = path.as_deref().is_some_and(crate::native_sources::kicad_locator);
+                // A file inside a `.kicad_symdir` folder stands for the folder.
+                let kicad = path.as_deref().is_some_and(|path| {
+                    crate::native_sources::kicad_locator(path) || path.parent().is_some_and(crate::native_sources::kicad_locator)
+                });
                 self.acquire_library(ctx, None, if kicad { AddChoice::KicadSymbols } else { AddChoice::Folder }, path)
             }
             Action::Add => {
