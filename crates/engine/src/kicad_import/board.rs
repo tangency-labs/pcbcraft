@@ -23,6 +23,7 @@ use std::{
 mod compound;
 mod outline;
 mod process;
+mod record_ids;
 mod reference_images;
 mod routing;
 mod silkscreen;
@@ -132,6 +133,59 @@ enum Pairing {
     PartsUnknown,
 }
 
+/// Encode everything that decides the imported layer setup, and the order its IDs are drawn
+/// in: the copper layer names, the authored physical stack and whether adhesive layers are
+/// added. Each field is length-prefixed or tagged, so distinct stacks give distinct seeds; the
+/// encoding is explicit rather than `Debug` output so it stays the same across Rust versions.
+fn setup_seed(copper: &[String], stackup: &source::Stackup, adhesive: bool) -> Vec<u8> {
+    /// Append a presence tag, then the length-prefixed text when present.
+    fn text(seed: &mut Vec<u8>, value: Option<&str>) {
+        match value {
+            None => seed.push(0),
+            Some(value) => {
+                seed.push(1);
+                seed.extend((value.len() as u64).to_le_bytes());
+                seed.extend(value.as_bytes());
+            }
+        }
+    }
+    /// Append a presence tag, then the little-endian value when present.
+    fn number(seed: &mut Vec<u8>, value: Option<i64>) {
+        match value {
+            None => seed.push(0),
+            Some(value) => {
+                seed.push(1);
+                seed.extend(value.to_le_bytes());
+            }
+        }
+    }
+    let mut seed = vec![u8::from(adhesive)];
+    seed.extend((copper.len() as u64).to_le_bytes());
+    for name in copper {
+        text(&mut seed, Some(name));
+    }
+    number(&mut seed, stackup.finished_thickness_nm);
+    seed.extend((stackup.layers.len() as u64).to_le_bytes());
+    for layer in &stackup.layers {
+        match layer {
+            source::StackLayer::Copper { name, thickness_nm } => {
+                seed.push(b'c');
+                text(&mut seed, Some(name));
+                number(&mut seed, *thickness_nm);
+            }
+            source::StackLayer::Dielectric { construction, thickness_nm, material, dk_millionths, df_millionths } => {
+                seed.push(b'd');
+                text(&mut seed, construction.as_deref());
+                number(&mut seed, *thickness_nm);
+                text(&mut seed, material.as_deref());
+                number(&mut seed, dk_millionths.map(i64::from));
+                number(&mut seed, df_millionths.map(i64::from));
+            }
+        }
+    }
+    seed
+}
+
 /// Resolve every distinct model path once, in source order, keyed by path. The sorted map is
 /// both the lookup for conversion and the deterministic seed input for the resolved metadata.
 fn resolve_models(
@@ -164,10 +218,13 @@ fn resolve_models(
 /// named as not yet run. Nothing is returned unless every check passes, so a refused import
 /// never yields a partly built project; a size limit stops at once.
 ///
-/// New IDs are seeded by the incoming project's ID, the board text, the settings and the
-/// metadata `resolve_model` returns for each referenced model path, so a reproducible
-/// schematic import followed by the same board and model files gives the same project,
-/// while changed model bytes (a different SHA-256) change the imported footprint library pin.
+/// A reproducible schematic import followed by the same board, settings and model files gives
+/// the same project. IDs are seeded narrowly so a board edit keeps those it does not touch
+/// (#1110): the board and rule set IDs follow the project ID; the layer, stackup and material
+/// IDs also follow the layer stack ([`setup_seed`]); records without a KiCad UUID follow their
+/// kind and content ([`record_ids::RecordIds`]); saved nets follow their own pad; and the
+/// footprint library pin follows the converted definitions and model bytes ([`pin_definitions`]).
+/// Any other ID falls back to a stream seeded by the whole source.
 /// `resolve_model` is called once per distinct path, in source order.
 ///
 /// A footprint's printed silkscreen reference keeps its source position on the board. A visible
@@ -208,16 +265,22 @@ fn convert(
         let error = CommandError::InvalidParams("KiCad copper stack must have unique layers ordered from F.Cu to B.Cu".into());
         return Err(refusals.stop(error, BOARD_REFUSED, &imported.report));
     }
+    let adhesive = source
+        .footprints
+        .iter()
+        .flat_map(|footprint| &footprint.artwork)
+        .any(|artwork| matches!(artwork.layer.as_str(), "F.Adhes" | "B.Adhes" | "F.Adhesive" | "B.Adhesive"));
+    // Layer, stackup and material IDs follow the layer stack, not the whole board text (#1110).
+    let setup_ids = crate::id_entropy::SeededScope::new(&[
+        b"kicad-board-setup",
+        imported.project.id().as_bytes(),
+        &setup_seed(&copper, &source.stackup, adhesive),
+    ]);
     let mut setup = match stackup::import(&copper, &source.stackup, &mut imported.report) {
         Ok(setup) => setup,
         Err(error) => return Err(refusals.stop(error, BOARD_REFUSED, &imported.report)),
     };
-    if source
-        .footprints
-        .iter()
-        .flat_map(|footprint| &footprint.artwork)
-        .any(|artwork| matches!(artwork.layer.as_str(), "F.Adhes" | "B.Adhes" | "F.Adhesive" | "B.Adhesive"))
-    {
+    if adhesive {
         use board::setup::{LayerPurpose, Side};
         for (name, side) in [("Top Adhesive", Side::Front), ("Bottom Adhesive", Side::Back)] {
             if !setup.layers().iter().any(|layer| layer.purpose == LayerPurpose::Adhesive && layer.side == Some(side)) {
@@ -225,10 +288,14 @@ fn convert(
             }
         }
     }
+    drop(setup_ids);
     let user_layer_names = imported_user_layer_names(&source.footprints, &source.user_layer_names, setup.layers(), &mut imported.report);
     if imported.project.board_target().is_some() {
         return Err(CommandError::InvalidParams("Import the board alongside its source schematic into a new project".into()));
     }
+    // The board ID (and so its folder) and the rule set ID follow the project ID alone, so
+    // board edits keep them (#1110). Board-visible user layer IDs derive from the board ID.
+    let board_ids = crate::id_entropy::SeededScope::new(&[b"kicad-board-identity", imported.project.id().as_bytes()]);
     let mut scratch = crate::Session::default();
     scratch.open_snapshot(imported.project.clone());
     scratch.apply(board::identity::CREATE_BOARD, &serde_json::json!({"setup":setup,"expected_revision":scratch.revision()}))?;
@@ -239,6 +306,7 @@ fn convert(
     } else {
         scratch.open_project()?.clone()
     };
+    drop(board_ids);
     let target = project.board_target().ok_or_else(|| CommandError::Unavailable("the imported board is unavailable".into()))?;
     let mut board = (*project.board).clone();
     let components: BTreeMap<_, _> = project
@@ -253,9 +321,8 @@ fn convert(
     let mut pad_nets = BTreeMap::new();
     let mut next = project.allocation_high_water();
     let mut asset_payloads = (*project.asset_payloads).clone();
-    // Drawn under the board seed, not taken from the schematic-derived project ID, so a
-    // board-only edit that changes a saved definition also changes its library pin.
-    let library = format!("kicad-{}", crate::fresh_id()?.simple());
+    // Replaced by `pin_definitions` once every definition is final.
+    let library = "kicad-import".to_owned();
     // Filled silkscreen from board-only footprints, in board coordinates, imported with the
     // board's own silkscreen polygons.
     let mut footprint_silk = Vec::new();
@@ -789,10 +856,12 @@ fn convert(
     project.asset_payloads = Arc::new(asset_payloads);
     project.numeric_id_high_water = Some(next);
     let allow_open = project.board.definitions.values().any(|definition| !definition.outline_segments.is_empty());
-    let outlined = record(&mut refusals, outline::import(&mut project, &source.edges, allow_open, &mut imported.report))?;
+    let mut record_ids = record_ids::RecordIds::new(project.id());
+    let outlined = record(&mut refusals, outline::import(&mut project, &source.edges, allow_open, &mut record_ids, &mut imported.report))?;
     if outlined {
         record(&mut refusals, outline::classify_footprint_exteriors(&mut project))?;
     }
+    pin_definitions(Arc::make_mut(&mut project.board))?;
     if outlined
         && source.footprints.iter().any(|footprint| !footprint.edges.is_empty())
         && let Some(view) = project.boards().next()
@@ -800,7 +869,10 @@ fn convert(
     {
         imported.report.note(&error);
     }
-    record(&mut refusals, silkscreen::import(&mut project, &source.silk_polygons, &footprint_silk, &source.silk_text, &mut imported.report))?;
+    record(
+        &mut refusals,
+        silkscreen::import(&mut project, &source.silk_polygons, &footprint_silk, &source.silk_text, &mut record_ids, &mut imported.report),
+    )?;
     let routed = routing::import(
         &mut project,
         &copper,
@@ -811,6 +883,7 @@ fn convert(
         &mut imported.report,
         &mut refusals,
         source.refused_routes,
+        &mut record_ids,
     );
     record(&mut refusals, routed)?;
     let complete_keepouts = match zones::import_pour_keepouts(&mut project, &source.pour_keepouts, &copper, &mut imported.report) {
@@ -831,6 +904,7 @@ fn convert(
             &copper,
             &source_nets,
             source.zone_record_count - complete_keepouts,
+            &mut record_ids,
             &mut imported.report,
         );
         record(&mut refusals, zoned)?;
@@ -849,6 +923,19 @@ fn convert(
     imported.report.note("other board drawings left out");
     imported.project = Arc::new(project);
     Ok(imported)
+}
+
+/// Give the imported definitions their library pin: a digest of every definition, including the
+/// SHA-256 of each resolved model and image. Moving a placement, track or drawing keeps the pin;
+/// changing a footprint or its model changes it. The definitions must be final, because the
+/// pinned library name promises their content.
+fn pin_definitions(board: &mut board::Board) -> Result<(), CommandError> {
+    use sha2::{Digest, Sha256};
+    let definitions: Vec<_> = board.definitions.values().collect();
+    let content = serde_json::to_vec(&definitions).map_err(|error| CommandError::Unavailable(format!("imported footprint pin: {error}")))?;
+    let digest = format!("{:x}", Sha256::digest(content));
+    board.rename_library(&format!("kicad-{}", &digest[..32]));
+    Ok(())
 }
 
 /// Record a board stage's refusal and go on, so the stages after it are checked too. `Ok(true)`
@@ -875,7 +962,7 @@ fn drawings_only(footprint: &source::Footprint) -> bool {
     footprint.drawings_only
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 enum SourceNet<'a> {
     Name(&'a str),
     Code(u32),
@@ -2164,7 +2251,8 @@ mod tests {
 
     /// IDs invented for records KiCad gives none (here the outline and the segment without a
     /// UUID) and for the project, board, layers and fields follow from the source, so the same
-    /// files give byte-identical documents. A different board gives different invented IDs.
+    /// files give byte-identical documents. A different outline keeps the board ID (#1110) but
+    /// changes the documents.
     #[test]
     fn reimporting_the_same_sources_gives_identical_documents() {
         use crate::persistence::encode_documents;
@@ -2182,9 +2270,107 @@ mod tests {
         for (path, bytes) in &first {
             assert!(second[path] == *bytes, "{path} differs between identical imports");
         }
-        let (other_board, _) = run(&board.replace("(end 25 25)", "(end 25 26)"));
-        assert_ne!(first_board, other_board);
+        let (other_board, other) = run(&board.replace("(end 25 25)", "(end 25 26)"));
+        assert_eq!(first_board, other_board);
+        assert_ne!(first, other);
         assert_ne!(crate::fresh_id().unwrap(), crate::fresh_id().unwrap());
+    }
+
+    /// #1110: adding one silkscreen note to the board keeps the board ID, its saved folder, the
+    /// layer, stackup and rule set IDs and the documents' paths. A changed layer stack gives
+    /// the layers and stackup new IDs while the board keeps its own.
+    #[test]
+    fn a_small_board_edit_keeps_board_layer_and_rule_ids() {
+        use crate::persistence::encode_documents;
+        let outline = r#" (gr_rect (start 0 0) (end 25 25) (stroke (width 0.05) (type default)) (layer "Edge.Cuts")))"#;
+        let board = format!("{}{outline}", ROUTED_BOARD.strip_suffix(')').unwrap());
+        let settings = json!({"board":{"design_settings":{"rules":{"min_clearance":0.2}}}});
+        let ids = |board: &str| {
+            let schematic = super::super::import(SCHEMATIC, "Repeatable").unwrap();
+            let project = import_with_model_files(schematic, board, Some(&settings), &mut |_| None).unwrap().project;
+            let setup = project.board.setup.clone().unwrap();
+            let layers: Vec<_> = setup.layers().iter().map(|layer| (layer.name.clone(), layer.id)).collect();
+            let rules = project.board.rules.as_ref().map(|rules| rules.id);
+            let paths: Vec<_> = encode_documents(project.clone()).unwrap().into_keys().collect();
+            (project.board_target().unwrap().board, layers, setup.stackup().id, rules, paths)
+        };
+        let note = r#" (gr_text "note" (at 4 3) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15)))))"#;
+        let noted = format!("{}{note}", board.strip_suffix(')').unwrap());
+        let before = ids(&board);
+        assert!(before.3.is_some(), "the settings must create a rule set");
+        assert!(before.4.iter().any(|path| path.contains(&before.0.simple().to_string()[..12])), "{:?}", before.4);
+        assert_eq!(before, ids(&noted));
+        let thicker = board.replacen("(kicad_pcb (version 20260206)", "(kicad_pcb (version 20260206) (general (thickness 1.2))", 1);
+        assert_ne!(thicker, board);
+        let restacked = ids(&thicker);
+        assert_eq!((before.0, before.3, &before.4), (restacked.0, restacked.3, &restacked.4));
+        assert_ne!(before.2, restacked.2);
+        for ((name, id), (_, other)) in before.1.iter().zip(&restacked.1) {
+            assert_ne!(id, other, "layer {name} kept its ID across a changed stack");
+        }
+    }
+
+    /// #1110: an added note and track keep every other record's ID, also for tracks and drawings without
+    /// a KiCad UUID, and keep the footprint library pin.
+    #[test]
+    fn an_added_record_keeps_the_ids_of_records_without_a_kicad_uuid() {
+        let plain = r#" (gr_rect (start 0 0) (end 25 25) (stroke (width 0.05) (type default)) (layer "Edge.Cuts"))
+            (gr_text "one" (at 4 3) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+            (segment (start 20 20) (end 21 20) (width 0.25) (layer "F.Cu") (net 0))
+            (segment (start 20 21) (end 21 21) (width 0.25) (layer "F.Cu") (net 0) (tstamp 5e0a11bc)))"#;
+        let board = format!("{}{plain}", ROUTED_BOARD.strip_suffix(')').unwrap());
+        let records = |board: &str| {
+            let schematic = super::super::import(SCHEMATIC, "Repeatable").unwrap();
+            let project = import(schematic, board).unwrap().project;
+            let view = project.boards().next().unwrap();
+            let drawings: BTreeSet<_> = view.drawings().iter().map(|drawing| drawing.id).collect();
+            let tracks: BTreeSet<_> = view.tracks().iter().map(|track| track.id).collect();
+            let pins: BTreeSet<_> = project.board.footprints().iter().map(|footprint| footprint.library.clone()).collect();
+            let nets: BTreeSet<_> = project.net_registry.records.iter().map(|record| record.id).collect();
+            (drawings, tracks, pins, nets)
+        };
+        let before = records(&board);
+        // The new records come first in the file, so a shared counter would shift every later ID.
+        let edited = board
+            .replacen(
+                r#"(gr_text "one""#,
+                r#"(gr_text "zero" (at 4 6) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15)))) (gr_text "one""#,
+                1,
+            )
+            .replacen(
+                "(segment (start 20 20)",
+                r#"(segment (start 20 19) (end 21 19) (width 0.25) (layer "F.Cu") (net 0)) (segment (start 20 20)"#,
+                1,
+            )
+            // The timestamp still names this track after it moves.
+            .replacen("(start 20 21) (end 21 21)", "(start 20 22) (end 21 22)", 1);
+        let after = records(&edited);
+        assert_eq!(after.0.len(), before.0.len() + 1);
+        assert_eq!(after.1.len(), before.1.len() + 1);
+        assert!(before.0.is_subset(&after.0) && before.1.is_subset(&after.1), "{before:?} {after:?}");
+        assert_eq!((before.2, before.3), (after.2, after.3));
+    }
+
+    /// A zone without a KiCad UUID is told apart by its settings too, so adding one with the same
+    /// boundary and another priority in front of it keeps its ID.
+    #[test]
+    fn an_added_zone_with_other_settings_keeps_the_first_ones_id() {
+        let zone = |priority: u32| {
+            format!(
+                r#" (zone (net "joined") (layer "F.Cu") (priority {priority}) (connect_pads (clearance 0.5)) (min_thickness 0.25)
+                (fill (thermal_gap 0.5) (thermal_bridge_width 0.5))
+                (polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20))))"#
+            )
+        };
+        let ids = |zones: String| {
+            let board = format!("{}{zones})", ROUTED_BOARD.strip_suffix(')').unwrap());
+            let project = import(super::super::import(SCHEMATIC, "Repeatable").unwrap(), &board).unwrap().project;
+            project.board.zones.iter().map(|zone| (zone.options.priority, zone.id)).collect::<BTreeMap<_, _>>()
+        };
+        let before = ids(zone(0));
+        let after = ids(zone(1) + &zone(0));
+        assert_eq!((before.len(), after.len()), (1, 2));
+        assert_eq!(before[&0], after[&0]);
     }
 
     /// A board-only edit that changes a footprint's pads gives that footprint a different
