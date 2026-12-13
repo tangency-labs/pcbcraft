@@ -61,7 +61,9 @@ part at board rotation 90 is written at 270, and one at 45 is written at 315.
 | `.ROUTE_KEEPOUT`, `.VIA_KEEPOUT`, `.PLACE_KEEPOUT` | One per footprint rule area that forbids tracks, vias or footprints. Route keepouts name `TOP`, `BOTTOM`, `BOTH`, `INNER` or `ALL`; placement keepouts name the side and a height of 0, which excludes every part |
 | `.PLACEMENT` | Each placed part with a recorded height: geometry name, part number and reference, then X, Y, mounting offset, rotation, `TOP` or `BOTTOM`, and `PLACED` |
 
-Curved Board Outline drawings are refused; IDF arcs are not written yet.
+Curved Board Outline drawings are refused; IDF arcs are not written yet. Closed
+Board Outline drawings that cross or touch are refused too, because their nesting
+is ambiguous.
 
 ## Library file
 
@@ -86,12 +88,14 @@ still written, because they belong to the board.
 | --- | --- |
 | `no_height` | A part left out because its courtyard records no height; names its reference and footprint |
 | `no_courtyard` | A part left out because it has no closed courtyard |
+| `no_definition` | A placement left out because it has no library definition (a legacy marker placement); names its reference and footprint |
 | `courtyard_bounds` | A part with several courtyard outlines, written as their bounding rectangle |
 | `open_outline` | Open Board Outline paths left out |
 | `outline_piece` | Closed contours outside the outline or inside a cutout, left out |
 | `slot` | Plated or mechanical slots, which IDF drilled holes cannot describe |
 | `keepout_opening` | Footprint rule areas with openings, left out |
 | `keepout_layers` | Keepouts on a copper layer set IDF cannot name |
+| `keepout_restriction` | Pour and pad restrictions of footprint rule areas, which have no IDF keepout; the area's other restrictions are still written |
 | `pour_keepout` | Copper pour keepouts, which have no IDF section |
 
 Strings with a blank are quoted. IDF has no escape for `"`, so a `"` in a name

@@ -397,3 +397,52 @@ fn a_board_without_thickness_or_closed_outline_is_refused() {
     let error = s.execute(EXPORT_IDF, &json!({})).unwrap_err();
     assert!(error.to_string().contains("closed Board Outline"), "{error}");
 }
+
+/// A closed contour that crosses the outline is neither the outline nor a cutout, even when its
+/// first point lies inside, so the export is refused instead of writing loops that meet.
+#[test]
+fn a_contour_crossing_the_outline_is_refused() {
+    let mut s = board();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let crossing = json!([{"x_nm":55*MM,"y_nm":5*MM},{"x_nm":65*MM,"y_nm":5*MM},{"x_nm":65*MM,"y_nm":7*MM},{"x_nm":55*MM,"y_nm":7*MM}]);
+    apply(&mut s, ADD_DRAWING, json!({"layer":layer,"points":crossing,"closed":true}));
+    let error = s.execute(EXPORT_IDF, &json!({})).unwrap_err();
+    assert!(error.to_string().contains("meet"), "{error}");
+}
+
+/// Pour and pad restrictions of footprint rule areas have no IDF keepout: they are counted in a
+/// finding, and the supported restrictions of the same area are still written.
+#[test]
+fn unsupported_footprint_rule_area_restrictions_are_reported() {
+    let mut s = board();
+    let mut mixed = definition("mixed", Some((0, MM)), true);
+    mixed.rule_areas[0].disallow = vec![Restriction::Pours, Restriction::Tracks];
+    let mut pads = mixed.rule_areas[0].clone();
+    pads.id = "pads".into();
+    pads.disallow = vec![Restriction::Pads];
+    mixed.rule_areas.push(pads);
+    mixed.validate().unwrap();
+    add_part(&mut s, &mixed, (30, 35, 0, false));
+    let report = export(&mut s);
+    let found: Vec<_> = report["findings"].as_array().unwrap().iter().filter(|finding| finding["kind"] == "keepout_restriction").collect();
+    assert_eq!(found.len(), 1, "{report:#}");
+    assert_eq!(found[0]["count"], 2);
+    assert_eq!(sections(&file(&report, ".emn"), ".ROUTE_KEEPOUT").len(), 2, "the mixed area keeps its route keepout");
+}
+
+/// A legacy marker placement has no pinned library definition, so it has no outline or height:
+/// it is listed by reference and left out, never skipped silently.
+#[test]
+fn a_placement_without_a_definition_is_listed() {
+    let mut s = board();
+    apply(&mut s, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":-80 * MM}));
+    let symbol = s.project().unwrap().symbols().last().unwrap().id().to_owned();
+    apply(&mut s, crate::PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":15 * MM,"y_nm":35 * MM}));
+    let report = export(&mut s);
+    let legacy = view(&s).footprints().last().unwrap();
+    assert!(view(&s).footprint_definition(&legacy.id).is_none());
+    let listed: Vec<_> = report["findings"].as_array().unwrap().iter().filter(|finding| finding["kind"] == "no_definition").collect();
+    assert_eq!(listed.len(), 1, "{report:#}");
+    assert_eq!(listed[0]["reference"], json!(&*legacy.reference));
+    assert_eq!(listed[0]["footprint"], json!(legacy.id));
+}

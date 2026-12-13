@@ -1777,7 +1777,7 @@ mod hole_tests;
 #[cfg(test)]
 mod mask_tests;
 
-mod courtyard;
+pub(super) mod courtyard;
 mod holes;
 mod mask;
 pub(crate) mod placement;

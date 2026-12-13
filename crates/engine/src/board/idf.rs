@@ -102,6 +102,14 @@ fn inside(point: Point, ring: &[Point]) -> bool {
     })
 }
 
+/// Whether two closed contours share a point: an edge of one crosses, touches or overlaps an
+/// edge of the other.
+fn contours_meet(a: &[Point], b: &[Point]) -> bool {
+    let edges = |ring: &[Point]| (0..ring.len()).map(|i| (ring[i], ring[(i + 1) % ring.len()])).collect::<Vec<_>>();
+    let (a, b) = (edges(a), edges(b));
+    a.iter().any(|&(p, q)| b.iter().any(|&(r, s)| super::drc::courtyard::segments_meet(p, q, r, s)))
+}
+
 /// Append one loop's point records under `label`, wound counterclockwise (Y up) when `ccw`
 /// and clockwise otherwise, with straight edges and its first point repeated at the end.
 /// `points` are already in the written frame and must not repeat their first point.
@@ -178,8 +186,8 @@ impl BoardView<'_> {
     /// library file with one outline and height per footprint definition.
     ///
     /// The output depends only on the board, so the same board gives the same bytes. Fails
-    /// without a board setup, a known thickness or a closed Board Outline, and for curved outline
-    /// drawings. Everything else the files leave out is reported in the findings.
+    /// without a board setup, a known thickness or a closed Board Outline, for curved outline
+    /// drawings, and when closed outline drawings meet. Everything else the files leave out is reported in the findings.
     pub fn idf(self) -> Result<Export, String> {
         let project = self.project();
         let setup = self.setup().ok_or("Initialize the board setup before exporting IDF.")?;
@@ -204,6 +212,10 @@ impl BoardView<'_> {
             .max_by_key(|(index, ring)| (doubled_area(ring).abs(), std::cmp::Reverse(*index)))
             .map(|(index, _)| index)
             .ok_or("Draw a closed Board Outline before exporting IDF.")?;
+        // Nesting by one point is only sound when no two contours meet.
+        if closed.iter().enumerate().any(|(index, ring)| closed[index + 1..].iter().any(|other| contours_meet(ring, other))) {
+            return Err("Closed Board Outline drawings meet, so their nesting is ambiguous; separate them before exporting IDF.".into());
+        }
         // A cutout lies inside the outline and no other contour; deeper nesting is an island.
         let cutouts: Vec<&Vec<Point>> = closed
             .iter()
@@ -319,13 +331,29 @@ impl BoardView<'_> {
         }
         left_out(&mut findings, "keepout_opening", with_openings, "footprint rule areas with openings");
         left_out(&mut findings, "keepout_layers", unsided, "keepouts on copper layers IDF cannot name");
+        let unsupported = footprints
+            .iter()
+            .filter_map(|footprint| self.footprint_definition(&footprint.id))
+            .flat_map(|definition| &definition.rule_areas)
+            .map(|area| area.disallow.iter().filter(|rule| !wanted.contains(rule)).count())
+            .sum();
+        left_out(
+            &mut findings,
+            "keepout_restriction",
+            unsupported,
+            "pour or pad restrictions of footprint rule areas, which IDF keepouts cannot describe",
+        );
         left_out(&mut findings, "pour_keepout", self.pour_keepouts().len(), "copper pour keepouts");
 
         let mut library: BTreeMap<String, Part> = BTreeMap::new();
         let mut placement = String::new();
         let (mut placed, mut without_height) = (0, 0);
         for footprint in &footprints {
-            let Some(definition) = self.footprint_definition(&footprint.id) else { continue };
+            let Some(definition) = self.footprint_definition(&footprint.id) else {
+                findings.push(json!({"kind":"no_definition","reference":footprint.reference,"footprint":footprint.id,
+                    "message":format!("{} has no library definition, so its outline and height are unknown; it is not exported.", footprint.reference)}));
+                continue;
+            };
             let Some((outline, band, bounds)) = self.idf_courtyard(&footprint.id) else {
                 findings.push(json!({"kind":"no_courtyard","reference":footprint.reference,"footprint":footprint.id,
                     "message":format!("{} has no closed courtyard, so its outline is unknown; it is not exported.", footprint.reference)}));
