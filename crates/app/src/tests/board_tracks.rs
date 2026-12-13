@@ -4694,7 +4694,9 @@ fn manufacturing_pane_opens_a_saved_recipe_archive() {
     click(&mut h, "Open Manufacturing beside current view");
     let view = h.state().views.active.id();
     click(&mut h, "Open the last saved fabrication ZIP");
-    let inspect = |app: &PcbApp| app.views.view(view).unwrap().manufacturing.as_ref().unwrap().inspect(&app.manufacturing_files, view);
+    let inspect = |app: &PcbApp| {
+        app.views.view(view).unwrap().manufacturing.as_ref().unwrap().inspect(&app.manufacturing_files, &app.manufacturing_checks, view)
+    };
     for _ in 0..120 {
         h.run();
         let state = inspect(h.state());
@@ -9102,19 +9104,12 @@ fn circular_guide_canvas_routes_around_hole_and_undoes_once() {
     assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
 }
 
-/// Optional review captures use the real test renderer in both themes; ordinary regression
-/// runs do not render or write files. Output is explicitly selected by the developer.
+/// Ordinary regression builds do not enable egui_kittest's wgpu renderer or write captures.
+/// Reject the optional capture request explicitly; screenshots need a dedicated renderer-enabled
+/// diagnostic harness, which is compatible with the v0.61.0 rendering dependencies.
 #[cfg(feature = "performance-harness")]
-fn capture_circular_guide(h: &mut Harness<'_, PcbApp>, stage: &str) {
-    let Some(directory) = std::env::var_os("PCBCRAFT_GUIDE_CAPTURE_DIR") else { return };
-    let original_theme = h.state().preferences.theme;
-    for (theme, name) in [(crate::ThemeChoice::Dark, "dark"), (crate::ThemeChoice::Light, "light")] {
-        h.state_mut().preferences.theme = theme;
-        h.run_steps(2);
-        h.render().unwrap().save(std::path::Path::new(&directory).join(format!("guided-{stage}-{name}.png"))).unwrap();
-    }
-    h.state_mut().preferences.theme = original_theme;
-    h.run_steps(2);
+fn capture_circular_guide(_h: &mut Harness<'_, PcbApp>, stage: &str) {
+    assert!(std::env::var_os("PCBCRAFT_GUIDE_CAPTURE_DIR").is_none(), "guide capture {stage} needs a dedicated renderer-enabled diagnostic harness");
 }
 
 /// One real canvas project exercises both the circular perimeter and the internal hole.

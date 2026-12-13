@@ -60,6 +60,8 @@ enum Action {
     Ground,
     HierarchicalLabel,
     Text,
+    Line,
+    Rectangle,
     NewSheet,
     MoveToNewSheet,
     MergeIntoParentSheet,
@@ -229,6 +231,8 @@ const CAPTURE: &[Group] = &[
             tool_hint_key(Action::Symbol, "Symbol", Icon::Symbol, "Add symbol", keymap::SCHEMATIC_ADD_SYMBOL),
             tool(Action::Ground, "Ground", Icon::Ground, "Place ground", None),
             tool_hint_key(Action::Text, "Text", Icon::Text, "Place text", keymap::SCHEMATIC_ADD_TEXT),
+            tool(Action::Line, "Line", Icon::Line, "Draw graphic lines with no electrical meaning", None),
+            tool(Action::Rectangle, "Rectangle", Icon::Rectangle, "Draw graphic rectangles with no electrical meaning", None),
         ],
         extras: &[],
     },
@@ -344,6 +348,8 @@ impl Action {
                 | Self::Ground
                 | Self::Label
                 | Self::Text
+                | Self::Line
+                | Self::Rectangle
                 | Self::Symbol
                 | Self::Sources
                 | Self::Updates
@@ -427,6 +433,7 @@ impl Action {
                     && (app.views.active.schematic.selection.single_symbol().is_some()
                         || app.views.active.schematic.selection.single_net_label().is_some()
                         || app.views.active.schematic.selection.single_text().is_some()
+                        || (self == Self::Move && app.views.active.schematic.selection.single_graphic().is_some())
                         || (self == Self::Move && app.views.active.schematic.selected_hierarchy.is_some())
                         || (self == Self::Rotate && matches!(app.views.active.schematic.selected_bus, Some(crate::bus::Item::Entry(_)))))
             }
@@ -435,6 +442,7 @@ impl Action {
                     && app.views.active.schematic.tool.is_none()
                     && (app.views.active.schematic.selection.single_symbol().is_some()
                         || app.views.active.schematic.selection.single_text().is_some()
+                        || app.views.active.schematic.selection.single_graphic().is_some()
                         || app.views.active.schematic.selection.len() > 1
                         || matches!(app.views.active.schematic.selected_bus, Some(crate::bus::Item::Entry(_))))
             }
@@ -477,6 +485,9 @@ impl Action {
             Self::BusEntry => matches!(app.views.active.schematic.tool, Some(Tool::BusEntry { .. })),
             Self::NoConnect => matches!(app.views.active.schematic.tool, Some(Tool::NoConnect { .. })),
             Self::Text => matches!(app.views.active.schematic.tool, Some(Tool::Text { .. })),
+            Self::Line | Self::Rectangle => matches!(&app.views.active.schematic.tool,
+                Some(Tool::Graphic { draft: crate::sheet_graphics::Draft::Draw { kind, .. }, .. })
+                    if (*kind == crate::sheet_graphics::Kind::Line) == (self == Self::Line)),
             Self::AutoHeal => app.preferences.auto_heal_wires,
             _ => false,
         }
@@ -494,12 +505,36 @@ impl PcbApp {
             4 => SHEET_GROUPS,
             _ => CAPTURE,
         };
-        for (index, group) in groups.iter().enumerate() {
+        let simulation = self.views.active.is_simulation();
+        let available = |tool: &&ToolSpec| {
+            !simulation
+                || matches!(
+                    tool.action,
+                    Action::Symbol
+                        | Action::Ground
+                        | Action::Text
+                        | Action::Wire
+                        | Action::Label
+                        | Action::Copy
+                        | Action::Cut
+                        | Action::Paste
+                        | Action::Duplicate
+                        | Action::Move
+                        | Action::Rotate
+                        | Action::MirrorHorizontal
+                        | Action::MirrorVertical
+                        | Action::Delete
+                )
+        };
+        let groups = groups.iter().filter_map(|group| {
+            let promoted: Vec<_> = group.tools.iter().filter(available).collect();
+            let extra: Vec<_> = group.extras.iter().filter(available).collect();
+            (!promoted.is_empty() || !extra.is_empty()).then_some((group.title, promoted, extra))
+        });
+        for (index, (title, promoted, extra)) in groups.enumerate() {
             if index > 0 {
                 workspace::ribbon_separator(ui);
             }
-            let promoted = group.tools;
-            let extra = group.extras;
             let format_spec = |t: &ToolSpec| -> (String, String) {
                 let shortcut = match t.key {
                     Some(keymap::EDIT_DELETE) => "Del".to_owned(),
@@ -520,8 +555,8 @@ impl PcbApp {
                 };
                 (description, shortcut)
             };
-            let promoted_strings: Vec<_> = promoted.iter().map(format_spec).collect();
-            let extra_strings: Vec<_> = extra.iter().map(format_spec).collect();
+            let promoted_strings: Vec<_> = promoted.iter().copied().map(format_spec).collect();
+            let extra_strings: Vec<_> = extra.iter().copied().map(format_spec).collect();
             let tools: Vec<_> = promoted
                 .iter()
                 .zip(&promoted_strings)
@@ -548,8 +583,8 @@ impl PcbApp {
                     menu_check: (t.action == Action::AutoHeal).then_some(CheckKind::Toggle),
                 })
                 .collect();
-            if let Some(picked) = workspace::ribbon_group_with_menu(ui, group.title, &tools, &menu)
-                && let Some(tool) = promoted.iter().chain(extra).nth(picked)
+            if let Some(picked) = workspace::ribbon_group_with_menu(ui, title, &tools, &menu)
+                && let Some(tool) = promoted.into_iter().chain(extra).nth(picked)
             {
                 self.ribbon_action(ui.ctx(), tool.action);
             }
@@ -593,6 +628,8 @@ impl PcbApp {
             Action::Ground => self.begin_ground(ctx),
             Action::Label => self.begin_net_label(pcbcraft_engine::net_labels::Style::Local),
             Action::Text => self.begin_text(),
+            Action::Line => self.begin_graphic(crate::sheet_graphics::Kind::Line),
+            Action::Rectangle => self.begin_graphic(crate::sheet_graphics::Kind::Rectangle),
             Action::HierarchicalLabel => self.begin_hierarchy(crate::hierarchy::Kind::Label),
             Action::Subsheet => self.begin_hierarchy(crate::hierarchy::Kind::Sheet),
             Action::MoveToNewSheet => self.begin_split_sheet(),
@@ -647,6 +684,16 @@ impl PcbApp {
                             text,
                             if action == Action::Move { crate::sheet_text::Action::Move } else { crate::sheet_text::Action::Rotate },
                         );
+                    }
+                } else if action == Action::Move
+                    && let Some(graphic) = self
+                        .views
+                        .active
+                        .snapshot(&self.session)
+                        .and_then(|p| p.graphics().iter().find(|g| Some(g.id) == self.views.active.schematic.selection.single_graphic()).cloned())
+                {
+                    if let Some(source) = self.views.active.input(&self.session) {
+                        self.graphic_action(source, graphic, crate::sheet_graphics::Action::Move);
                     }
                 } else {
                     self.edit_selected(if action == Action::Move { SymbolAction::DisconnectMove } else { SymbolAction::Rotate });
