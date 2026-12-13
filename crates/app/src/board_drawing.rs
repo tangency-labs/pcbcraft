@@ -263,7 +263,12 @@ impl State {
     }
     /// Escape cancels unfinished geometry first, then exits a tool, then clears a drawing selection.
     pub(super) fn escape(&mut self) -> bool {
-        if self.draft.take().is_some() || self.edit.take().is_some() || self.tool.take().is_some() {
+        if self.draft.take().is_some() || self.edit.take().is_some() {
+            return true;
+        }
+        if self.tool.take().is_some() {
+            // The prepared code belongs to the tool; keeping it would go on showing its preview.
+            self.code = None;
             return true;
         }
         let had = !self.selection().is_empty();
@@ -750,7 +755,7 @@ pub(super) fn paint(
         }
         if let (Some(code), Some(&centre)) = (&drawing.code, drawing.points.first()) {
             visible_codes.insert(drawing.id);
-            let code = view.resolved_code(code);
+            let code = view.resolved_code(code, centre);
             let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
             paint_code(painter, rect, camera, &mut state.code_inks, drawing.id, &code, centre, color);
             continue;
@@ -824,7 +829,7 @@ pub(super) fn paint(
             .iter()
             .find(|layer| layer.id == placement.layer)
             .map_or(pcbcraft_chrome::canvas_scheme::active().text, |layer| appearance.color(view, layer));
-        let code = view.resolved_code(&placement.code);
+        let code = view.resolved_code(&placement.code, snap.point);
         paint_code(painter, rect, camera, &mut state.code_inks, uuid::Uuid::nil(), &code, snap.point, color.gamma_multiply(0.7));
         (Canvas { camera, rect }).paint_guides(painter, snap);
     }

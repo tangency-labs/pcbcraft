@@ -108,12 +108,20 @@ impl Code {
         self.symbol().map(|_| ())
     }
 
-    /// This code with the project parameters in its text filled in. The original is kept when
-    /// there is nothing to fill in or the result fits no symbol.
-    pub(crate) fn resolved(&self, project: &crate::Project) -> std::borrow::Cow<'_, Self> {
+    /// Whether the code around `centre`, quiet zone included, lies in the board coordinate range.
+    /// The centre is checked first, because a saved file may hold any value there.
+    pub(crate) fn fits(&self, centre: Point) -> bool {
+        crate::wire::valid_point(&centre)
+            && self.bounds(centre).is_some_and(|area| crate::wire::valid_point(&area.min) && crate::wire::valid_point(&area.max))
+    }
+
+    /// This code around `centre` with the project parameters in its text filled in. The original
+    /// is kept when there is nothing to fill in, or when the result fits no symbol or would
+    /// reach outside the board coordinate range there.
+    pub(crate) fn resolved(&self, project: &crate::Project, centre: Point) -> std::borrow::Cow<'_, Self> {
         if crate::parameters::needs_resolution(&self.content) {
             let shown = Self { content: project.resolve_text(None, &self.content).text, ..self.clone() };
-            if shown != *self && shown.validate().is_ok() {
+            if shown != *self && shown.validate().is_ok() && shown.fits(centre) {
                 return std::borrow::Cow::Owned(shown);
             }
         }
