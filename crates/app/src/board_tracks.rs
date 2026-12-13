@@ -2097,7 +2097,7 @@ pub(super) fn interact(
             held
         };
         let net_override = segment.net_id.map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
-        let (remove_loops, remove_vias) = effective_loop_removal(routing, net_override, modifier_held);
+        let (remove_loops, remove_vias) = if segment.free { (false, true) } else { effective_loop_removal(routing, net_override, modifier_held) };
         let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
         if segment.stop.is_some() {
             match segment.update_stop(&mut state.preparation, view.target, sizes, offset, drop_requested, (remove_loops, remove_vias)) {

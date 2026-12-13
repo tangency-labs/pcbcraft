@@ -1238,7 +1238,7 @@ impl CopperEditJob {
     /// loop removal is requested.
     fn start_loop_removal(&mut self) -> bool {
         let (remove_loops, _, remove_vias) = loop_flags(self.command, &self.params);
-        if !remove_loops || self.loop_removal.is_some() {
+        if !remove_loops || self.loop_removal.is_some() || self.allows_copper_collisions() {
             return false;
         }
         // The cleanup graph holds only pads, straight tracks and vias, so a board with circular
@@ -1251,13 +1251,6 @@ impl CopperEditJob {
             return false;
         };
         let members = self.loop_members.take().unwrap_or_default();
-        if self.allows_copper_collisions() {
-            let items = CopperItems { lands: &lands, tracks: &candidate.board.tracks, vias: &candidate.board.vias, arcs: &[] };
-            if short_from_members(&candidate, items, &members, &self.added, &BTreeSet::new(), None, self.pad_ties.as_ref(), &self.route).is_some() {
-                self.candidate = Some(candidate);
-                return false;
-            }
-        }
         let kept = if self.command == REMOVE_LOOPS { std::mem::take(&mut self.loop_keep) } else { self.added.clone() };
         self.loop_planner = Some(loops::Planner::new(candidate, lands, members, kept, self.displaced.clone(), remove_vias));
         true
@@ -1320,8 +1313,14 @@ impl CopperEditJob {
                 Err(std::sync::TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Drag obstacle preparation failed.".into())),
             };
             let Some(query) = query else { return Ok(false) };
-            self.drag =
-                Some(crate::board::route::Search::drag(query, param(&self.params, "tracks")?, param(&self.params, "mode")?, self.cursor.is_some()));
+            let merge_same_net = loop_flags(self.command, &self.params).0 && !self.allows_copper_collisions();
+            self.drag = Some(crate::board::route::Search::drag(
+                query,
+                param(&self.params, "tracks")?,
+                param(&self.params, "mode")?,
+                self.cursor.is_some(),
+                merge_same_net,
+            ));
         }
         let Some(plan) = self.drag.as_mut().and_then(|s| s.step(budget.min(8))) else { return Ok(false) };
         self.drag = None;
