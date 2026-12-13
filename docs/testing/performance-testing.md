@@ -377,7 +377,7 @@ revision, exactly one more straight wire between the requested pins and that Und
 restores the source's content, apart from the highest ID ever used, which Undo
 keeps; the warm conditions then build connectivity again. The first sample of each condition also checks
 that both pins share one net. The report keeps raw total samples and, per phase
-path such as `command/adopt/prepare/core/reconcile/registry/graph_after`, raw
+path such as `command/adopt/core/reconcile/registry/graph_after`, raw
 inclusive samples, nearest-rank p50/p95/p99/max and calls per command. A
 `<parent>/~other` entry is the parent's time outside its direct children; the
 top-level `~other` is time outside every recorded phase. Phases on other threads
