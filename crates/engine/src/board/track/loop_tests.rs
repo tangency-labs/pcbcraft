@@ -1011,7 +1011,7 @@ fn pad_board_near_document_limit(session: &mut Session) -> (String, usize) {
 /// document-size enforcement: both refuse when kept copper pushes the board over the
 /// limit, and both succeed when loop removal frees enough bytes to stay under the ceiling.
 #[test]
-fn dry_run_and_apply_share_16_mib_document_size_limit_and_worker_preparation() {
+fn dry_run_and_apply_share_document_size_limit_and_worker_preparation() {
     let mut s = tests::routed_fixture();
     let front = tests::copper_layers(&s)[0];
     let pads = accepted_pads(&s);
@@ -1047,7 +1047,7 @@ fn dry_run_and_apply_share_16_mib_document_size_limit_and_worker_preparation() {
     }
 
     // Case 2: Equal-width straighter 3-segment route replaces the 5-segment old route,
-    // shrinking the serialized document below 16 MiB. Both dry_run and apply succeed, and
+    // shrinking the serialized document below the document limit. Both dry_run and apply succeed, and
     // prepared edits carry worker-prepared validation (`is_worker_prepared()`).
     let apply_params = json!({
         "board": board(&s),
