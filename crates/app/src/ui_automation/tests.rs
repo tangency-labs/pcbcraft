@@ -2357,8 +2357,6 @@ fn named_board_defaults_edit_parallel_run_limits() {
     assert_eq!(finish(&mut h)["state"], "completed");
     h.run();
     click_handle(&mut h, &format!("{scope}:parallel_runs:add"));
-    command(&mut h, "ui.scroll", json!({"window":0,"target":{"handle":format!("{scope}:parallel_runs:add")},"delta_x":0,"delta_y":-4000})).unwrap();
-    assert_eq!(finish(&mut h)["state"], "completed");
     h.run();
     let limit = format!("{scope}:parallel_runs:0");
     click_handle(&mut h, &format!("{limit}:layers"));
