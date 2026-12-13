@@ -85,6 +85,19 @@ struct Plan {
     existing: BTreeSet<String>,
 }
 
+/// What a request would do, for a review before it is applied.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Preview {
+    /// Pins that get a label.
+    pub labelled: Vec<String>,
+    /// Requested pins left alone, with the reason.
+    pub skipped: BTreeMap<String, Skip>,
+    /// Names on several of the new labels, with their pins.
+    pub repeated: BTreeMap<String, Vec<String>>,
+    /// New names that already name a net the labels reach.
+    pub existing: BTreeSet<String>,
+}
+
 /// Describe the optional pin list for command clients.
 pub(crate) fn pins_schema() -> Value {
     json!({"type":"array","minItems":1,"maxItems":MAX_PINS,"items":{"type":"object","properties":{
@@ -170,6 +183,18 @@ impl Obstacles {
 }
 
 impl Project {
+    /// What [`LABEL_PINS`] would do with `params` on this sheet, without building the edit.
+    /// Refuses what the command refuses while planning; project-wide checks run on apply.
+    pub fn preview_pin_labels(&self, params: &Value) -> Result<Preview, CommandError> {
+        let plan = self.pin_label_plan(params)?;
+        Ok(Preview {
+            labelled: plan.additions.iter().map(|addition| addition.terminal.number().to_owned()).collect(),
+            skipped: plan.skipped.into_iter().map(|(pin, _, reason)| (pin, reason)).collect(),
+            repeated: plan.repeated,
+            existing: plan.existing,
+        })
+    }
+
     /// Work out the labels for one request on this sheet. Refuses an unknown symbol or pin, a
     /// pin listed twice, a name a label cannot have and more labels or wires than fit.
     fn pin_label_plan(&self, params: &Value) -> Result<Plan, CommandError> {
