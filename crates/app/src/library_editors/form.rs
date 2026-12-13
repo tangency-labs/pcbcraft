@@ -6,6 +6,9 @@ use pcbcraft_chrome::{automation, controls};
 /// Shown below the reference offset fields when the default pad clearance trims the reference.
 pub(super) const REFERENCE_CLIPPED: &str = "This reference may violate the default pad clearance";
 
+/// Shown below Fill when None is chosen for artwork whose stroke is zero, which Apply refuses.
+pub(super) const UNFILLED_NEEDS_STROKE: &str = "Set a stroke above 0 mm to remove the fill";
+
 #[derive(Debug)]
 pub(super) struct Draft {
     pub(super) revision: u64,
@@ -89,6 +92,7 @@ impl Draft {
             hidden.push("category");
         }
         if self.kind == Kind::Footprint {
+            // Footprint artwork offers only the fills it can hold; see `footprint_fill`.
             hidden.push("fill");
         }
         if self.kind == Kind::Footprint && self.object.is_none() {
@@ -195,6 +199,9 @@ impl Draft {
         }
         let old_shape = self.value["pad"]["shape"].clone();
         fields(ui, &mut self.value, &mut self.numbers, "", expanded, &hidden, scope);
+        if self.kind == Kind::Footprint {
+            self.footprint_fill(ui, scope);
+        }
         if pad && self.value["pad"]["shape"] != old_shape {
             self.value["pad"]["corner_radius_nm"] = json!(if self.value["pad"]["shape"] == "rounded_rectangle" {
                 self.value["pad"]["width_nm"].as_i64().unwrap_or(600_000).min(self.value["pad"]["height_nm"].as_i64().unwrap_or(600_000)) / 4
@@ -223,6 +230,41 @@ impl Draft {
                         fields.insert(key.into(), value);
                     }
                 }
+            }
+        }
+    }
+
+    /// Show Fill for footprint artwork that can carry one: a closed silkscreen rectangle, circle
+    /// or polyline. Artwork that is already filled shows it too, so a fill that its layer or shape
+    /// no longer allows can be cleared; Apply refuses such a fill with the reason. The choice is
+    /// published as `{scope}:field:artwork.graphic.fill`, with `:none` and `:solid` options,
+    /// matching the generic field handles. Choosing None for artwork without a stroke shows
+    /// [`UNFILLED_NEEDS_STROKE`], since nothing of it would be left to draw. Other selections
+    /// show nothing.
+    fn footprint_fill(&mut self, ui: &mut Ui, scope: &str) {
+        let Some(artwork) =
+            self.value.get("artwork").and_then(|artwork| serde_json::from_value::<pcbcraft_engine::board::definition::Artwork>(artwork.clone()).ok())
+        else {
+            return;
+        };
+        if !artwork.can_fill() && !artwork.filled() {
+            return;
+        }
+        let Some(Value::String(fill)) = self.value["artwork"]["graphic"].get_mut("fill") else { return };
+        let options = ["none", "solid"].map(|option| (option, display(option)));
+        properties::named_choice(
+            ui,
+            "Fill",
+            egui::Id::unique(".artwork.graphic.fill"),
+            fill,
+            &options,
+            &format!("{scope}:field:artwork.graphic.fill"),
+        );
+        if fill == "none" {
+            // Read the stroke as typed; text that is not a length has its own error on Apply.
+            let mut stroke = self.value["artwork"]["graphic"]["stroke_nm"].clone();
+            if resolve(&mut stroke, &self.numbers, ".artwork.graphic.stroke_nm").is_ok() && stroke == 0 {
+                controls::warning(ui, "library:fill-needs-stroke", UNFILLED_NEEDS_STROKE);
             }
         }
     }
@@ -436,6 +478,11 @@ fn label(path: &str) -> String {
         return if axis == "x_nm" { "Reference X offset (mm)" } else { "Reference Y offset (mm)" }.into();
     }
     match path {
+        "symbol_settings.defaults.metadata.attributes.do_not_populate" => return "Do not populate".into(),
+        "symbol_settings.defaults.metadata.attributes.exclude_from_board" => return "Exclude from board".into(),
+        "symbol_settings.defaults.metadata.attributes.exclude_from_bom" => return "Exclude from bill of materials".into(),
+        "symbol_settings.defaults.metadata.attributes.exclude_from_position_files" => return "Exclude from pick-and-place files".into(),
+        "symbol_settings.defaults.metadata.attributes.exclude_from_simulation" => return "Exclude from simulation".into(),
         "assembly_label.position.x_nm" => return "Assembly label X (mm)".into(),
         "assembly_label.position.y_nm" => return "Assembly label Y (mm)".into(),
         "assembly_label.rotation" => return "Assembly label rotation (°)".into(),
@@ -985,5 +1032,89 @@ mod assembly_label_form_tests {
         draft.value["assembly_label"] = json!({"position": defaults.position});
         session.execute(session.revision(), draft.action().unwrap()).unwrap();
         assert_eq!(session.snapshot().assembly_label.unwrap().position, Some(Point { x_nm: 100_000_000, y_nm: 0 }));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod fill_form_tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use pcbcraft_engine::{
+        authoring::{Action, Primitive},
+        board::definition::{Artwork, GraphicPurpose},
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::Point,
+    };
+
+    /// A footprint draft holding one outlined pin-1 triangle, with the Properties form for it.
+    fn triangle_form(purpose: GraphicPurpose, closed: bool) -> (Session, Harness<'static, Draft>) {
+        styled_triangle_form(purpose, closed, 120_000, Fill::None)
+    }
+
+    /// Like [`triangle_form`], with an explicit stroke width and fill.
+    fn styled_triangle_form(purpose: GraphicPurpose, closed: bool, stroke_nm: i64, fill: Fill) -> (Session, Harness<'static, Draft>) {
+        let mut session = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        let points = vec![
+            Point { x_nm: -1_700_000, y_nm: -1_500_000 },
+            Point { x_nm: -1_100_000, y_nm: -1_500_000 },
+            Point { x_nm: -1_700_000, y_nm: -900_000 },
+        ];
+        let graphic = Graphic { geometry: Geometry::Polyline { points, closed }, stroke_nm, fill };
+        session.execute(session.revision(), Action::Insert { primitive: Primitive::Artwork { artwork: Artwork::new(purpose, graphic) } }).unwrap();
+        let id = *session.snapshot().objects.keys().next_back().unwrap();
+        let draft = Draft::new(&session.snapshot(), Some(id), session.revision());
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(900., 700.))
+            .build_ui_state(|ui, draft| Draft::show(draft, ui, true, false, "test_definition"), draft);
+        h.run();
+        (session, h)
+    }
+
+    /// Closed silkscreen artwork shows Fill; choosing Solid and applying fills it and exports
+    /// footprint format 23. Closed fabrication artwork and an open silkscreen polyline show no Fill.
+    #[test]
+    fn footprint_artwork_form_offers_fill_for_closed_silkscreen_only() {
+        let (mut session, mut h) = triangle_form(GraphicPurpose::Silkscreen, true);
+        h.get_by_role_and_label(egui::Role::ComboBox, "Fill").click();
+        h.run();
+        h.get_by_label("Solid").click();
+        h.run();
+        assert_eq!(h.state().value["artwork"]["graphic"]["fill"], "solid");
+        session.execute(session.revision(), h.state().action().unwrap()).unwrap();
+        let Primitive::Artwork { artwork } = session.snapshot().objects.values().next_back().unwrap().clone() else { panic!("expected artwork") };
+        assert_eq!(artwork.graphic.fill, Fill::Solid);
+        assert_eq!(session.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/23");
+
+        for (purpose, closed) in [(GraphicPurpose::Fabrication, true), (GraphicPurpose::Silkscreen, false)] {
+            let (_, h) = triangle_form(purpose, closed);
+            assert!(h.query_by_role_and_label(egui::Role::ComboBox, "Fill").is_none(), "{purpose:?} closed={closed}");
+        }
+    }
+
+    /// A solid mark without a stroke cannot simply lose its fill: choosing None asks for a stroke
+    /// beside the control and Apply names the same requirement, until a positive width is typed.
+    /// A mark that has a stroke keeps it and shows no warning.
+    #[test]
+    fn clearing_a_fill_without_a_stroke_asks_for_one() {
+        let (mut session, mut h) = styled_triangle_form(GraphicPurpose::Silkscreen, true, 0, Fill::Solid);
+        assert!(h.query_by_label(UNFILLED_NEEDS_STROKE).is_none());
+        h.state_mut().value["artwork"]["graphic"]["fill"] = json!("none");
+        h.run();
+        h.get_by_label(UNFILLED_NEEDS_STROKE);
+        let error = session.execute(session.revision(), h.state().action().unwrap()).unwrap_err();
+        assert!(error.contains("needs a stroke width above zero"), "{error}");
+
+        h.state_mut().numbers.insert(".artwork.graphic.stroke_nm".into(), ("0".into(), "0.12".into()));
+        h.run();
+        assert!(h.query_by_label(UNFILLED_NEEDS_STROKE).is_none());
+        session.execute(session.revision(), h.state().action().unwrap()).unwrap();
+        let Primitive::Artwork { artwork } = session.snapshot().objects.values().next_back().unwrap().clone() else { panic!("expected artwork") };
+        assert_eq!((artwork.graphic.fill, artwork.graphic.stroke_nm), (Fill::None, 120_000));
+
+        let (_, mut h) = styled_triangle_form(GraphicPurpose::Silkscreen, true, 120_000, Fill::Solid);
+        h.state_mut().value["artwork"]["graphic"]["fill"] = json!("none");
+        h.run();
+        assert!(h.query_by_label(UNFILLED_NEEDS_STROKE).is_none());
     }
 }

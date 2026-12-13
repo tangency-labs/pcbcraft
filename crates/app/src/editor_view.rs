@@ -19,11 +19,15 @@ pub(super) const NET_COLORS_KEY: &str = "net_colors";
 /// Present when this view dims copper off the active layer. Unlike the other keys it records an
 /// enabled setting, so views saved before the option existed keep full-strength copper.
 pub(super) const DIM_INACTIVE_KEY: &str = "dim_inactive";
+/// Present when this view hides the board's placement dimensions.
+const DIMENSIONS_KEY: &str = "dimensions";
+/// Present when this view hides the board's alignment relations.
+const RELATIONS_KEY: &str = "relations";
 
 /// Whether a saved presentation key is a view overlay setting rather than a physical layer ID.
 /// Layer actions and layer-list refreshes keep these keys while replacing layer visibility.
 fn view_overlay(id: &str) -> bool {
-    matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY)
+    matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY | DIMENSIONS_KEY | RELATIONS_KEY)
 }
 
 /// Most persistent nets one view can list in its ratsnest filter, so a saved arrangement stays bounded.
@@ -415,6 +419,8 @@ pub(super) struct BoardState {
     pub(super) voltage_drop: crate::board_voltage_drop::Card,
     /// The view-only ruler and whether its tool is armed.
     pub(super) measure: crate::board_measure::Measure,
+    /// The Dimension tool, its Driving choice and a refused driving add offered as a reference.
+    pub(super) dimension: crate::board_dimension::Dimension,
     pub(super) draft: Option<crate::board_canvas::Draft>,
     pub(super) reference_drag: Option<crate::board_canvas::ReferenceDrag>,
     pub(super) reference: crate::board_reference::State,
@@ -577,6 +583,34 @@ impl BoardState {
         }
     }
 
+    /// Whether this view draws the board's placement dimensions. On by default.
+    pub(super) fn dimensions_visible(&self) -> bool {
+        !self.hidden_layers.contains(DIMENSIONS_KEY)
+    }
+
+    /// Whether this view draws the board's alignment relations. On by default.
+    pub(super) fn relations_visible(&self) -> bool {
+        !self.hidden_layers.contains(RELATIONS_KEY)
+    }
+
+    /// Show or hide placement dimensions in this view only, saved with its other overlay keys.
+    pub(super) fn set_dimensions_visible(&mut self, visible: bool) {
+        if visible {
+            self.hidden_layers.remove(DIMENSIONS_KEY);
+        } else {
+            self.hidden_layers.insert(DIMENSIONS_KEY.into());
+        }
+    }
+
+    /// Show or hide alignment relations in this view only, saved with its other overlay keys.
+    pub(super) fn set_relations_visible(&mut self, visible: bool) {
+        if visible {
+            self.hidden_layers.remove(RELATIONS_KEY);
+        } else {
+            self.hidden_layers.insert(RELATIONS_KEY.into());
+        }
+    }
+
     /// Replace the view's layer visibility in one action; isolation always reveals the active layer.
     /// Ratsnest visibility is independent of physical layer actions. Neither document revision
     /// nor saved files change, and unfinished drawing gestures expire.
@@ -681,6 +715,8 @@ pub(super) struct EditorView {
     pub(super) manufacturing: Option<crate::manufacturing::State>,
     /// Project-scoped read-only 3D inspection.
     pub(super) render: Option<crate::render_workspace::State>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) simulation: Option<crate::circuit_flow::Flow>,
     pub(super) camera: Camera,
     parked_camera: Camera,
     pub(super) schematic: SchematicState,
@@ -704,6 +740,18 @@ impl EditorView {
     /// Service and definition panes own no project edit authority.
     pub(super) fn auxiliary(&self) -> bool {
         self.definition.is_some() || self.library.is_some() || self.manufacturing.is_some() || self.render.is_some()
+    }
+
+    /// Native schematic views can host Simulation. Auxiliary panes and browser views cannot.
+    pub(super) fn is_simulation(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.simulation.as_ref().is_some_and(|flow| flow.active) && !self.auxiliary()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
     /// Whether this view has anything Zoom to selection can frame: selected board objects in a
@@ -804,6 +852,7 @@ impl EditorView {
                             || !drawing.hierarchical_labels().is_empty()
                             || !drawing.sheet_symbols().is_empty()
                             || !drawing.texts().is_empty()
+                            || !drawing.graphics().is_empty()
                             || !drawing.buses().is_empty()
                             || !drawing.bus_entries().is_empty()
                     })
@@ -842,9 +891,19 @@ impl EditorView {
         Some(projection)
     }
 
+    /// Resolve source labels using the same setup as this view's simulation controls.
+    pub(super) fn source_labels(&self, project: &pcbcraft_engine::Project) -> crate::schematic_canvas::fields::SourceLabels {
+        #[cfg(not(target_arch = "wasm32"))]
+        return crate::circuit_flow::source_labels(project, self.simulation.as_ref());
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = project;
+            Default::default()
+        }
+    }
+
     /// Read a project view's sheet from the current authoritative revision; definition panes return None.
-    /// A cached immutable
-    /// projection avoids rebuilding geometry caches on every frame; stale caches never authorize input.
+    /// A cached immutable projection avoids rebuilding geometry caches on each frame.
     pub(super) fn snapshot(&self, session: &Session) -> Option<std::sync::Arc<pcbcraft_engine::Project>> {
         if self.auxiliary() {
             return None;
@@ -972,6 +1031,8 @@ impl EditorView {
             library: None,
             manufacturing: None,
             render: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            simulation: None,
             camera,
             parked_camera,
             schematic: SchematicState::default(),
@@ -1037,6 +1098,10 @@ impl EditorView {
     /// Switch only this view and restore that workspace's navigation. Old input remains invalid
     /// even when switching back without any document edit.
     pub(super) fn switch(&mut self, workspace: Workspace, session: &Session) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.simulation.as_mut().is_some_and(crate::circuit_flow::Flow::deactivate) {
+            self.release_input();
+        }
         let library = self.library.take().is_some();
         let manufacturing = self.manufacturing.take().is_some();
         let render = self.render.take().is_some();
@@ -1103,6 +1168,11 @@ impl EditorView {
         if self.auxiliary() {
             return None;
         }
+        self.project_control_input(session)
+    }
+
+    /// Validate the project binding for view controls. Callers decide whether to accept auxiliary panes.
+    fn project_control_input(&self, session: &Session) -> Option<ViewInput> {
         let binding = self.binding.filter(|binding| Some(*binding) == Binding::current(session, self.workspace, self.board.target, self.sheet))?;
         Some(ViewInput { view: self.id, target: Some(binding.target), definition: None, input_epoch: self.input_epoch, revision: session.revision() })
     }
@@ -1140,7 +1210,7 @@ impl EditorView {
         if let Some(document) = self.definition {
             return Some(ViewInput { view: self.id, target: None, definition: Some(document), input_epoch: self.input_epoch, revision: 0 });
         }
-        self.input(session).or_else(|| {
+        self.project_control_input(session).or_else(|| {
             self.unavailable.as_ref().map(|state| ViewInput {
                 view: self.id,
                 target: Some(state.target),
@@ -1180,6 +1250,7 @@ impl EditorView {
         self.board.zones.cancel();
         self.board.tracks.cancel();
         self.board.measure.cancel();
+        self.board.dimension.cancel();
         self.board.draft = None;
         self.board.reference_drag = None;
         self.board.placement = None;
@@ -1242,6 +1313,10 @@ impl EditorView {
             self.inspection_layers = self.board.hidden_layers.clone();
         }
         if self.snapshot_root.as_ref().zip(root.as_ref()).is_some_and(|(old, new)| !old.same_document(new)) {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.simulation = None;
+            }
             self.sheet = None;
             // Another document's nets never match, and a stale "show only" would hide every airwire.
             self.board.ratsnest_nets = RatsnestNets::default();

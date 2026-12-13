@@ -18,6 +18,8 @@ mod autosave;
 #[cfg(not(target_arch = "wasm32"))]
 mod app_bar_utilities;
 mod board_colors;
+mod board_dimension;
+mod board_dimensions;
 mod board_drawing;
 mod board_fill;
 pub(crate) use board_fill::board as fill_harness;
@@ -25,6 +27,7 @@ mod board_layers;
 mod board_loop_removal;
 mod board_nudge;
 mod board_outline_corners;
+mod board_outline_dimensions;
 mod board_properties;
 mod board_ratsnest;
 mod board_ratsnest_nets;
@@ -70,6 +73,7 @@ mod net_labels;
 mod no_connect;
 mod optional_board;
 mod panel_docking;
+mod pin_pad_counterparts;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
 mod redo_shortcut;
@@ -77,6 +81,7 @@ mod ribbon;
 mod save_changes;
 mod selection_filters;
 mod selection_move;
+mod sheet_graphics;
 mod sheet_parameters;
 mod sheet_split;
 mod sheet_text;
@@ -373,6 +378,66 @@ fn startup_opens_home_and_cancelled_dialogs_leave_it_visible() {
     new_project_tile(&harness);
     assert!(harness.state().home);
     assert!(harness.state().session().project().is_none());
+}
+
+/// Build the app as the desktop launcher does, splash included, stepping at 60 frames a second.
+/// Construction runs only a few frames, so the splash is still on its first stack.
+fn splash_harness<'a>() -> Harness<'a, PcbApp> {
+    Harness::builder().with_step_dt(1.0 / 60.0).with_max_steps(4).with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| {
+        let mut app = PcbApp::new(cc);
+        app.set_launch_splash(true);
+        app
+    })
+}
+
+/// Step frames until the splash has gone, and return the input clock when it went.
+fn until_the_splash_leaves(harness: &mut Harness<'_, PcbApp>) -> f64 {
+    for _ in 0..600 {
+        if harness.state().launch_splash.is_none() {
+            return harness.ctx.input(|input| input.time);
+        }
+        harness.step();
+    }
+    panic!("the splash never left");
+}
+
+/// The desktop launcher's splash covers Home and is named for assistive technology; a click
+/// skips it mid-stack, and once it has faded Home is the same as a launch without it.
+#[test]
+fn the_launch_splash_covers_home_until_skipped() {
+    let mut harness = splash_harness();
+    assert!(harness.state().launch_splash.is_some());
+    harness.get_by_label("Loading PCBCraft").click();
+    let left = until_the_splash_leaves(&mut harness);
+    assert!(left < f64::from(pcbcraft_chrome::loading_mark::COMPLETE_SECONDS), "the skip did not wait for the stack: {left} s");
+    harness.run();
+    assert!(harness.query_by_label("Loading PCBCraft").is_none());
+    assert!(harness.state().home);
+    new_project_tile(&harness);
+}
+
+/// A shortcut pressed during the splash only skips it, so nothing opens unseen behind it. The
+/// same shortcut works as usual once the splash has gone.
+#[test]
+fn a_shortcut_during_the_launch_splash_only_skips_it() {
+    let mut harness = splash_harness();
+    harness.step();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    let left = until_the_splash_leaves(&mut harness);
+    assert!(left < f64::from(pcbcraft_chrome::loading_mark::COMPLETE_SECONDS), "the key did not skip the splash: left after {left} s");
+    assert!(matches!(harness.state().dialog, Dialog::None), "the shortcut reached the window behind the splash");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    harness.run();
+    assert!(matches!(harness.state().dialog, Dialog::Preferences(_)));
+}
+
+/// Without a skip the splash plays the stack once, holds the logo and leaves by itself.
+#[test]
+fn the_launch_splash_leaves_after_one_stack() {
+    let mut harness = splash_harness();
+    let left = until_the_splash_leaves(&mut harness);
+    let complete = f64::from(pcbcraft_chrome::loading_mark::COMPLETE_SECONDS);
+    assert!(left > complete && left < complete + 1.0, "left after {left} s");
 }
 
 /// Creating a project from the initial Home page enters an Untitled schematic through the shared
@@ -694,11 +759,9 @@ fn the_help_menu_holds_about_shortcuts_issues_and_ai_connection() {
     harness.get_by_label("Enable local connection");
 }
 
-/// The workspace tile opens a picker that lists Schematic as current and the planned
-/// simulation workspace as a disabled row. Clicking it does nothing; Escape, a click outside and
-/// choosing Schematic each close the picker. Keys pressed in the picker don't reach the canvas.
+/// The workspace picker closes on Escape or selection and enables Simulation only on desktop.
 #[test]
-fn the_workspace_tile_opens_a_picker_with_planned_workspaces() {
+fn the_workspace_tile_opens_a_picker_with_desktop_simulation() {
     let mut harness = harness();
     harness.set_size(egui::vec2(1000.0, 900.0));
     harness.run();
@@ -706,12 +769,14 @@ fn the_workspace_tile_opens_a_picker_with_planned_workspaces() {
     click(&mut harness, "Choose workspace");
     assert!(picker_open(&harness));
     harness.get_by_label("Symbol and footprint definitions keep their own histories while schematic and PCB views share the project.");
-    assert!(harness.get_by_label("Simulate").accesskit_node().is_disabled());
+    assert_eq!(harness.get_by_label("Simulation").accesskit_node().is_disabled(), crate::IN_BROWSER);
     assert!(!harness.get_by_label("Schematic").accesskit_node().is_disabled());
 
-    harness.get_by_label("Simulate").click();
-    harness.run();
-    assert!(picker_open(&harness), "a planned row doesn't close the picker");
+    if crate::IN_BROWSER {
+        harness.get_by_label("Simulation").click();
+        harness.run();
+        assert!(picker_open(&harness), "a disabled row keeps the picker open");
+    }
     harness.key_press(Key::Escape);
     harness.run();
     assert!(!picker_open(&harness));
@@ -1389,9 +1454,14 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
     assert!(h.state().preferences.auto_heal_wires);
     click(&mut h, "Preferences");
     click(&mut h, "Schematic");
-    assert_eq!(h.get_by_role(egui::accesskit::Role::CheckBox).accesskit_node().label().as_deref(), Some("Auto-heal wires"));
-    assert_eq!(h.get_by_role(egui::accesskit::Role::CheckBox).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
-    h.get_by_role(egui::accesskit::Role::CheckBox).click();
+    let heal = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").accesskit_node().toggled();
+    assert_eq!(heal(&h), Some(egui::accesskit::Toggled::True));
+    assert_eq!(
+        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Keep wires on delete").accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True),
+        "the schematic page also offers the keep-wires choice, on by default"
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").click();
     h.run();
     assert!(!h.state().preferences.auto_heal_wires);
     click(&mut h, "Cancel");
@@ -1399,13 +1469,16 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
 
     click(&mut h, "Preferences");
     click(&mut h, "Schematic");
-    h.get_by_role(egui::accesskit::Role::CheckBox).click();
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Keep wires on delete").click();
     h.run();
     click(&mut h, "Apply");
+    assert!(!h.state().preferences.keep_wires_on_delete);
     click(&mut h, "Restore page defaults");
-    assert!(h.state().preferences.auto_heal_wires);
+    assert!(h.state().preferences.auto_heal_wires && h.state().preferences.keep_wires_on_delete);
     click(&mut h, "Cancel");
-    assert!(!h.state().preferences.auto_heal_wires);
+    assert!(!h.state().preferences.auto_heal_wires && !h.state().preferences.keep_wires_on_delete);
     assert!(!crate::preferences::Preferences::parse(&h.state().preferences.to_text()).auto_heal_wires);
     choose(&mut h, "Modify menu", "Auto-heal wires");
     assert!(h.state().preferences.auto_heal_wires);
@@ -1416,13 +1489,84 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
     h.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text("smart routing");
     h.run();
     h.run();
-    assert_eq!(h.get_by_role(egui::accesskit::Role::CheckBox).accesskit_node().label().as_deref(), Some("Auto-heal wires"));
-    h.get_by_role(egui::accesskit::Role::CheckBox).click();
+    assert!(heal(&h).is_some(), "the search finds Auto-heal wires");
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").click();
     h.run();
     click(&mut h, "OK");
     assert!(!h.state().preferences.auto_heal_wires);
     assert_eq!(h.state().session.revision(), revision);
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// Keep wires on delete is a Schematic preference with a live target, on by default: Delete
+/// leaves the deleted resistor's wire in place, ending where its pin was, and one Undo restores
+/// the resistor and its connection. Turned off, Delete removes the wire too.
+#[test]
+fn keep_wires_preference_applies_to_editor_delete() {
+    let mut h = harness();
+    resistor_at_origin(&mut h);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        h.state_mut().automation.observing = true;
+    }
+    let session = &mut h.state_mut().session;
+    session
+        .apply(
+            PLACE_SYMBOL,
+            &json!({"definition":"resistor","x_nm":20 * pcbcraft_engine::schematic::GRID_NM,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let ids: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    session
+        .apply(
+            pcbcraft_engine::DRAW_WIRE,
+            &json!({"from":{"symbol":ids[0],"terminal":"2"},"to":{"symbol":ids[1],"terminal":"1"},"bends":[],"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    h.run();
+    assert!(h.state().preferences.keep_wires_on_delete);
+
+    let before = h.state().session.snapshot().unwrap();
+    let pin = before.wire_path(&before.wires()[0])[0];
+    click_canvas(&mut h);
+    assert_eq!(h.state().views.active.schematic.selection.symbols, std::collections::BTreeSet::from([ids[0].clone()]));
+    h.key_press(Key::Delete);
+    h.run();
+    let after = h.state().session.snapshot().unwrap();
+    assert_eq!(after.symbols().iter().map(|symbol| symbol.id()).collect::<Vec<_>>(), [ids[1].clone()]);
+    assert_eq!(after.wires().len(), 1, "the wire stays");
+    assert_eq!(after.wire_path(&after.wires()[0]), before.wire_path(&before.wires()[0]));
+    assert_eq!(after.endpoint_position(after.wires()[0].endpoints()[0]), Some(pin));
+    assert!(matches!(after.wires()[0].endpoints()[0], pcbcraft_engine::schematic::WireEndpoint::Junction(_)), "the former pin end is free");
+    click(&mut h, "Undo");
+    let restored = h.state().session.snapshot().unwrap();
+    assert_eq!((restored.symbols(), restored.wires()), (before.symbols(), before.wires()), "one Undo restores the symbol and its wire");
+
+    click(&mut h, "Preferences");
+    click(&mut h, "Schematic");
+    let at = pcbcraft_chrome::automation::targets(&h.ctx)
+        .into_iter()
+        .find(|target| target.name == "prefs:keep_wires_on_delete")
+        .expect("prefs:keep_wires_on_delete published")
+        .rect
+        .center();
+    h.hover_at(at);
+    h.run_steps(1);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([button(true), button(false)]);
+    h.run_steps(3);
+    click(&mut h, "OK");
+    assert!(!h.state().preferences.keep_wires_on_delete);
+    assert!(!crate::preferences::Preferences::parse(&h.state().preferences.to_text()).keep_wires_on_delete);
+
+    if h.state().views.active.schematic.selection.symbols.is_empty() {
+        click_canvas(&mut h);
+    }
+    assert_eq!(h.state().views.active.schematic.selection.symbols, std::collections::BTreeSet::from([ids[0].clone()]));
+    h.key_press(Key::Delete);
+    h.run();
+    let after = h.state().session.snapshot().unwrap();
+    assert_eq!((after.symbols().len(), after.wires().len()), (1, 0), "with the setting off the wire goes with the symbol");
 }
 
 /// Adding an agent from the AI page returns to the same Preferences window, so Cancel there
@@ -2174,6 +2318,7 @@ mod live_mcp {
     mod coordinate_properties;
     mod describe_commands;
     mod file_commands;
+    mod net_names_lost;
     mod sheet_pins;
 
     use std::{
@@ -2315,7 +2460,11 @@ mod live_mcp {
         let denied = tool(&mut harness, connection, "execute", json!({"command": "project.new", "params": {"name": "other"}}));
         assert_eq!(denied["isError"], true);
         assert!(denied["content"][0]["text"].as_str().unwrap().contains("unsaved changes"), "{denied}");
-        assert_eq!(harness.state().session().inspect(), moved);
+        // The move reply is the inspection plus its `net_changes` report; this move joins or splits nothing.
+        let mut inspected = moved.clone();
+        let net_changes = inspected.as_object_mut().unwrap().remove("net_changes").unwrap_or_else(|| panic!("{moved}"));
+        assert_eq!(net_changes["connectivity"]["count"], 0, "{moved}");
+        assert_eq!(harness.state().session().inspect(), inspected);
 
         click(&mut harness, "Undo");
         let undone = payload(tool(&mut harness, connection, "inspect_project", json!({})));

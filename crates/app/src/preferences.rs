@@ -527,6 +527,11 @@ pub struct Preferences {
     pub auto_heal_wires: bool,
     /// Interactive PCB routing preferences (contact finishing, loop removal, and post-placement shortcut).
     pub routing: RoutingPreferences,
+    /// Keep the wires attached to a symbol when the editor deletes that symbol: each ends at the
+    /// former pin with a free end. On by default; off removes them with the symbol. Wires selected
+    /// for deletion are removed either way. The editor passes this as `keep_wires`; MCP callers
+    /// choose it per request. Never part of a project or its undo history.
+    pub keep_wires_on_delete: bool,
     /// Automatic counterpart navigation; highlighting remains enabled when this is Off.
     pub selection_follow: SelectionFollow,
     /// The unit lengths and coordinates are shown in, and that numbers typed without a unit are
@@ -584,6 +589,7 @@ impl Default for Preferences {
             board_grid_snap: true,
             auto_heal_wires: true,
             routing: RoutingPreferences::default(),
+            keep_wires_on_delete: true,
             selection_follow: SelectionFollow::default(),
             units: Unit::default(),
             panel_style: PanelStyle::default(),
@@ -685,7 +691,10 @@ impl Preferences {
     }
 
     /// Resolve canvas and paper colours from the current palette, including System theme changes.
-    /// Missing overrides follow the theme. Uniform mode uses the canvas for the whole drawing area.
+    /// Missing overrides follow the theme. Uniform mode fills the paper with the canvas colour;
+    /// the surround is the theme's backdrop, which differs from the canvas under a shared theme.
+    /// A personal canvas colour is the exception: it fills the surround too, so a uniform page
+    /// with that override is one colour and casts no shadow, under a shared theme as well.
     pub(crate) fn paper(&self) -> pcbcraft_chrome::paper::Appearance {
         let t = pcbcraft_chrome::Tokens::get();
         let dark = pcbcraft_chrome::theme::is_dark();
@@ -1357,7 +1366,10 @@ fn restore_page_defaults(preferences: &mut Preferences, page: usize) {
         }
         NAVIGATION => preferences.navigation = defaults.navigation,
         VIEWS => preferences.selection_follow = defaults.selection_follow,
-        SCHEMATIC => preferences.auto_heal_wires = defaults.auto_heal_wires,
+        SCHEMATIC => {
+            preferences.auto_heal_wires = defaults.auto_heal_wires;
+            preferences.keep_wires_on_delete = defaults.keep_wires_on_delete;
+        }
         PCB_EDITOR => {
             let shortcut = preferences.routing.post_placement_shortcut;
             preferences.routing = defaults.routing;
@@ -1418,6 +1430,7 @@ fn saving(ui: &mut Ui, data: &mut PageData<'_>) {
 
 /// Automatic wire cleanup shares the Modify menu's saved preference. Disabling it preserves
 /// authored detours and loops; explicit Heal remains available without changing this setting.
+/// Keep wires on delete decides what Delete does to the wires of a deleted symbol.
 fn schematic(ui: &mut Ui, data: &mut PageData<'_>) {
     settings::section(ui, "Wiring", |ui| {
         settings::row_with_keywords(ui, "Auto-heal wires", &["smart routing", "cleanup", "detours", "loops", "overlaps"], |ui| {
@@ -1426,6 +1439,14 @@ fn schematic(ui: &mut Ui, data: &mut PageData<'_>) {
         settings::hint(
             ui,
             "Simplifies overlapping routes, detours and loops while drawing or moving. Turn off to preserve their shape; use Heal for manual cleanup.",
+        );
+        settings::row_with_keywords(ui, "Keep wires on delete", &["symbols", "delete", "replace", "remove", "dangling", "pins"], |ui| {
+            let response = settings::checkbox(ui, "Enabled", "Keep wires on delete", &mut data.preferences.keep_wires_on_delete);
+            pcbcraft_chrome::automation::publish(ui, &response, "prefs:keep_wires_on_delete");
+        });
+        settings::hint(
+            ui,
+            "When you delete a symbol, wires attached to it stay and end where its pins were, ready for a replacement. Selected wires are still deleted.",
         );
     });
 }
@@ -1604,6 +1625,15 @@ fn paper_color(ui: &mut Ui, name: &str, saved: &mut Option<[u8; 3]>, theme_color
     }
 }
 
+/// What Uniform paper shows around the page with the current theme and canvas colour.
+fn uniform_hint(paper: pcbcraft_chrome::paper::Appearance) -> &'static str {
+    if paper.surround == paper.canvas {
+        "The page and the area around it both use the canvas color."
+    } else {
+        "The page uses the canvas color. This theme has its own color around the page; set a canvas color to use one color for both."
+    }
+}
+
 /// Theme, scale, panel style, grid display, schematic paper/canvas colours and units.
 /// The PCB style reflects effective visibility; choosing dots or lines restores a hidden grid.
 fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
@@ -1631,7 +1661,7 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
         }
         settings::hint(
             ui,
-            "Themes change the interface. The schematic and material colours keep PCBCraft's own, following the theme's light or dark base.",
+            "Themes change the interface and the schematic colors. Stackup materials keep PCBCraft's own colors, following the theme's light or dark base.",
         );
     });
     let preferences = &mut *data.preferences;
@@ -1643,6 +1673,9 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
                 &[(PaperBackground::Uniform, "Uniform"), (PaperBackground::Shaded, "Shaded"), (PaperBackground::Custom, "Custom")],
             );
         });
+        if preferences.schematic_paper_background == PaperBackground::Uniform {
+            settings::hint(ui, uniform_hint(preferences.paper()));
+        }
         let t = pcbcraft_chrome::Tokens::get();
         let dark = pcbcraft_chrome::theme::is_dark();
         settings::row_with_keywords(ui, "Canvas color", &["background", "schematic", "theme", "colour"], |ui| {
@@ -2173,6 +2206,7 @@ mod tests {
                 post_placement_shortcut: CustomShortcut { ctrl_or_cmd: true, shift: true, alt: false, key: ShortcutKey::K },
                 remove_loops_with_vias: false,
             },
+            keep_wires_on_delete: true,
             selection_follow: SelectionFollow::SecondaryFollowsPrimary,
             units: Unit::Mm,
             panel_style: PanelStyle::Compact,
@@ -2189,6 +2223,10 @@ mod tests {
             assert_eq!(Preferences::parse(&preferences.to_text()), preferences);
         }
         assert_eq!(Preferences::parse("{}").panel_placement, PanelPlacement::WindowEdges);
+        // Settings saved before the keep-wires choice get its default, and a saved Off stays Off.
+        assert!(Preferences::default().keep_wires_on_delete && Preferences::parse("{}").keep_wires_on_delete);
+        let removing = Preferences { keep_wires_on_delete: false, ..Preferences::default() };
+        assert_eq!(Preferences::parse(&removing.to_text()), removing);
         #[cfg(not(target_arch = "wasm32"))]
         assert!(Preferences::parse("{}").check_updates_automatically);
         // Settings saved before units existed show mils, as the grid did then.
@@ -2245,6 +2283,23 @@ mod tests {
             assert_eq!(follow.paper().fill(), t.schematic_paper);
             assert_eq!(Preferences { schematic_paper_background: PaperBackground::Uniform, ..custom.clone() }.paper().fill(), custom.paper().canvas);
         }
+    }
+
+    /// The Uniform hint says when the theme colours the area around the page differently, and a
+    /// canvas colour override brings both back to one colour.
+    #[test]
+    fn uniform_hint_follows_the_surround() {
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::theme::apply(&ctx, false);
+        let mut preferences = Preferences::default();
+        assert!(uniform_hint(preferences.paper()).contains("both use the canvas color"));
+        pcbcraft_chrome::theme::install_themes();
+        preferences.select_theme("solidcraft-95").unwrap();
+        pcbcraft_chrome::theme::apply_theme(&ctx, false, preferences.active_theme_file());
+        assert!(uniform_hint(preferences.paper()).contains("its own color around the page"));
+        preferences.schematic_canvas_color_light = Some([240, 242, 245]);
+        assert!(uniform_hint(preferences.paper()).contains("both use the canvas color"));
+        pcbcraft_chrome::theme::apply(&ctx, true);
     }
 
     /// Switch the actual chrome theme without rendering a window or changing the project.
@@ -2526,7 +2581,7 @@ mod tests {
         assert_eq!(preferences.theme_id(), "bench", "Cancel after Apply keeps the applied theme");
         let bench = apply(&preferences);
         assert_eq!(bench.panel, egui::Color32::from_rgb(0xf4, 0xef, 0xe2));
-        assert_eq!(bench.canvas, bench.backdrop, "the schematic canvas takes the theme's backdrop");
+        assert_ne!(bench.canvas, bench.backdrop, "the schematic draws on an opaque sheet apart from the theme's backdrop");
         pcbcraft_chrome::theme::apply(&ctx, true);
     }
 
@@ -2575,6 +2630,7 @@ mod tests {
             board_grid_snap: true,
             auto_heal_wires: false,
             routing: custom_routing,
+            keep_wires_on_delete: true,
             selection_follow: SelectionFollow::Both,
             units: Unit::Mm,
             panel_style: PanelStyle::Compact,
@@ -2617,6 +2673,7 @@ mod tests {
                 board_grid_nm: 25 * grid::NM_PER_MIL,
                 auto_heal_wires: false,
                 routing: custom_routing,
+                keep_wires_on_delete: true,
                 autosave_minutes: expected_autosave,
                 save_to_project_minutes: expected_save_to_project,
                 ..Preferences::default()

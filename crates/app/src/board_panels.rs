@@ -286,13 +286,25 @@ impl PcbApp {
                             .into_iter()
                             .find(|layer| layer.id == drawing.layer)
                             .map_or_else(|| "Drawing".to_owned(), |layer| layer.name);
-                        egui::Grid::new("board_drawing_properties").num_columns(2).show(ui, |ui| {
-                            property(ui, "Layer", &layer_name);
-                            property(ui, "Chain", if drawing.closed { "Closed" } else { "Open" });
-                            property(ui, "Vertices", &drawing.points.len().to_string());
-                        });
-                        ui.add_space(6.0);
                         let can_open = settings_enabled && !state.editing_footprint() && input.is_some();
+                        egui::ScrollArea::vertical()
+                            .id_salt(("drawing_properties", view_id))
+                            .max_height(pcbcraft_chrome::properties::form_body_height(area))
+                            .show(ui, |ui| {
+                                egui::Grid::new("board_drawing_properties").num_columns(2).show(ui, |ui| {
+                                    property(ui, "Layer", &layer_name);
+                                    property(ui, "Chain", if drawing.closed { "Closed" } else { "Open" });
+                                    property(ui, "Vertices", &drawing.points.len().to_string());
+                                    if drawing.closed && drawing.arcs.is_empty() {
+                                        // The dimension rows come last, so disabling here leaves the read-only rows above as they are.
+                                        if !can_open {
+                                            ui.disable();
+                                        }
+                                        copper_edit = properties::outline_dimensions(ui, &drawing, unit, view_id, revision);
+                                    }
+                                });
+                            });
+                        ui.add_space(6.0);
                         let button =
                             pcbcraft_chrome::controls::named_button(ui, can_open, "Chamfer corners…", format!("outline_corners:{}:open", view_id.0));
                         if button.clicked()

@@ -142,14 +142,16 @@ keeps it; **Close** or Escape discards it. A project open that finishes while th
 draft and updates the generated details, and a held project action such as a delayed close waits until the
 form is closed. Neither action changes the open project.
 
-On the desktop, the **Search commands** control at the right end of the ribbon, **File → Search
-Commands…** or **Ctrl+K** (also in the Parts Library and the definition editors) expands the
-control in place into a field that finds any command by its name, ID, summary or EDA synonyms
+The **Search commands** control at the right end of the ribbon, **File → Search
+Commands…** or, on the desktop, **Ctrl+K** (also in the Parts Library and the definition editors)
+expands the control in place into a field that finds any command by its name, ID, summary or EDA synonyms
 (such as `trace`, `pour`, `airwire`, `drc` or `gerber`), with the ranked matches directly
 below it. **Fit** stays beside the control in the schematic and PCB editors at every window width;
 the Net Inspector toggle is on **View → Panels**. It shares the same ranked search core and
 command list that `list_commands` offers an AI assistant over the [live connection](mcp.md), view
-and window commands included. Type part of a name, move through the matches with **Up** and
+and window commands included. In the browser, which keeps Ctrl+K for itself, the ribbon control and
+the File menu row open it; it runs in the page with no connection and lists the project commands,
+without the desktop's view and window commands. Type part of a name, move through the matches with **Up** and
 **Down**, then
 press **Enter** or click a match to run it; **Shift+Enter** runs it and keeps the box open, and
 **Tab** fills in the match's ID. **Esc** or a click outside closes the box without running
@@ -170,7 +172,12 @@ card to use it; the window changes at once, **Cancel** goes back to the theme yo
 had and **Apply** or **OK** keeps it. A theme colours the interface, the
 workspace behind the panels, and the schematic and symbol editor drawings:
 their background, wires, symbols and highlights take the theme's colours,
-adjusted so they stay readable. The PCB canvas and footprint editor use the
+adjusted so they stay readable. Under a shared Craft theme the schematic paper,
+the symbol editor and the Parts Library symbol preview draw on the theme's
+opaque sheet paper with its sheet ink: white paper in a light theme and dark
+paper in a dark one. The schematic paper and the library preview cast a soft
+shadow over the theme's backdrop, which is moved lighter or darker when it is
+too close to the paper for the page edge to show. The PCB canvas and footprint editor use the
 canvas colour schemes described below. **System** follows your desktop or browser
 with Dark and Light. **Import theme file…** reads a `solidcraft-theme/1` JSON file
 (at most 256 KiB) and uses it; a file that does not read is refused with the
@@ -193,8 +200,8 @@ Filters only change which cards show, never the theme in use, and they are not
 saved.
 
 A theme changes the interface: panels, text, accents, fields, the Home page and
-dialogs. The schematic and stackup material colours keep PCBCraft's own, picked
-by the theme's light or dark base. PCB canvas colours have their own section on
+dialogs. It also sets the schematic canvas, paper and drawing colours. The stackup material colours keep PCBCraft's own, picked by the
+theme's light or dark base. PCB canvas colours have their own section on
 the same page, described under [PCB colour scheme](#pcb-colour-scheme).
 Agents choose a theme with `app.set_preferences` `theme_file` (an ID from
 `inspect_editor` `preferences.themes`), import one with `theme_import`, or click
@@ -215,8 +222,11 @@ for a clean surround. A new schematic starts with its whole sheet fitted into
 the editor viewport.
 
 Under **Appearance → Schematic canvas**, **Paper background** defaults to
-**Uniform**, with the same canvas colour on both sides of the page outline and
-no paper shadow. **Shaded** uses
+**Uniform**: the page is the canvas colour. With **Dark** and **Light** the
+surround is that colour too and there is no paper shadow; under a shared Craft
+theme the surround is the theme's backdrop and the page casts a shadow, unless
+a custom **Canvas color** is set: that colour then fills the surround too and
+the page has no shadow. A line under the setting says which of the two applies. **Shaded** uses
 the theme's paper fill; **Custom** enables the **Sheet color** picker. **Canvas
 color** changes the schematic editing surface. Both colours follow the active
 theme until overridden, with separate light/dark choices. **Use theme** clears
@@ -459,8 +469,11 @@ including with **W**; remove the mark first. Hovering or quickly clicking near
 an X does not start a wire. Older saved conflicts remain visible in the check.
 The check is a snapshot of one revision: after a project edit, or an Undo or Redo of one, the
 dialog hides its rows and says the schematic changed until you choose **Run again**.
-MCP reads the same report. The no-connect rule is the only ERC rule so far; it
-does not implement type-conflict or power-driver checks.
+MCP reads the same report. ERC checks no-connect markers and open endpoints,
+[bus names and entries](schematic/net-labels.md#bus-wires-and-entries),
+and [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md).
+Choose **Show** to navigate to an unmatched label finding. Parent sheet-pin mismatch,
+boundary direction, type-conflict and power-driver checks are not part of this report.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires
@@ -606,6 +619,15 @@ A note has no electrical meaning. Click its lettering to select it and edit it
 in Properties; **E**, **M**, **R** and **Delete** work on a hovered or selected
 note. See [text notes](schematic/sheet-text.md).
 
+## Lines and rectangles
+
+**Capture → Line** adds a point per click; a double click, **Enter** or **Esc**
+finishes the line. **Capture → Rectangle** draws from two opposite corners.
+Drawings have no electrical meaning and sit beneath the circuit, which keeps
+picking priority over them. Drag a drawing's line to move it or a handle of the
+selected drawing to reshape it, and edit points, width and dashed or dotted
+style in Properties. See [lines and rectangles](schematic/sheet-graphics.md).
+
 ## Symbol properties and selection
 
 The **Selection filters** card sits below Properties in schematic and PCB views.
@@ -736,9 +758,15 @@ mirror as above, wires and net labels are reflected, and wires to unselected
 parts stay on their pins. A move, rotation or mirror that would run such a
 following wire through a net label or power symbol of another net is refused
 with a message instead of joining the two nets; reroute that wire first. With a
-symbol selected, **E** opens its expanded properties and **Delete** removes it
-with its wires. Right-click a symbol for the same actions, and press **Esc** to
-clear the selection.
+symbol selected, **E** opens its expanded properties and **Delete** removes it.
+Each attached wire stays and ends where the symbol's pin was, still connected at
+its other end, so a replacement can be placed without redrawing the wiring.
+Wires that met on that pin stay joined. Wires you selected along with the symbol
+are deleted with it, and one Undo restores the symbol and its connections. To
+delete attached wires with their symbol, turn off **Preferences → Schematic →
+Keep wires on delete**. The setting applies to the Delete key, the Modify menu
+and the symbol's right-click menu. Right-click a symbol for the same
+actions, and press **Esc** to clear the selection.
 New generic resistor and capacitor placements show neutral `R` and `C` values.
 Set their actual ratings in Properties; existing projects and pinned library
 revisions keep their original values.
@@ -926,7 +954,10 @@ offers highlight only (the default), all views, other views following primary,
 or primary following other views. Following reveals out-of-view items once while
 preserving zoom. When you select a PCB footprint, a following schematic pane
 can switch to the sheet containing its linked symbol. The pane does not take
-focus or select that symbol for editing. Primary is the original view even if detached, and its
+focus or select that symbol for editing. An inspected pin or pad highlights its exact
+[counterparts](schematic/pin-pad-selection.md#counterparts-in-other-views) in the other views,
+and Follow selection or Reveal [moves to them](schematic/pin-pad-selection.md#reveal-and-follow-selection);
+the status bar names one that has none. Primary is the original view even if detached, and its
 pane keeps the role whichever sheet it shows; closing it transfers that role to the main window's focused view. Delete acts only on the
 focused view's own selection, and clearing the source selection clears its
 highlights.
@@ -1146,7 +1177,11 @@ right-click a selected corner or edge. Each chosen corner is replaced by a strai
 segment at the entered distance in the board's display units (remembered locally
 for the next use), with live preview before commit and one undo step; invalid
 distances, overlapping chamfers on one edge, non-straight corners and open chains
-are refused without editing the board.
+are refused without editing the board. To size an outline numerically, select it: the
+canvas shows its width, height and edge lengths, and **Properties** edits them
+and each corner position, one undo step per entry. Edits that would make the
+outline cross itself or another outline are refused, keeping the last accepted
+outline.
 
 To route copper, select a copper layer such as **Top** and press **X** or use
 **Layout → Route → Track**. Set **Track / line width** in the persistent controls in the display units
@@ -1199,7 +1234,10 @@ cut-out (the finding also names the cut-out drawing, and the same applies to non
 holes), copper within 0.3 mm of any
 edge, and overlapping footprint courtyards. When Board defaults set the optional
 [drill-spacing rules](pcb/board-rules.md#drill-spacing), it also reports holes too close
-to each other or to copper of another net. Courtyards on the same side are
+to each other or to copper of another net. With the optional
+[minimum solder mask sliver](pcb/board-rules.md#solder-mask-sliver) set, it reports
+neighbouring mask openings on one side that leave too narrow a strip of mask between
+them. Courtyards on the same side are
 compared by their actual rectangle and closed-polyline shapes after rotation and flip,
 so empty space between separate courtyard elements or inside a concave outline is free.
 Courtyards that only touch at an edge or corner pass; overlap and containment are
@@ -1287,7 +1325,10 @@ paste, silkscreen, outline and drill hits. Drill layers list tool diameters
 and hit counts. Preflight checks the included files and reports empty outlines
 and open ends. Packages generated with the default export command are also
 checked for required copper, outline and plated drill files. Select an open
-outline finding to center on an endpoint.
+outline finding to center on an endpoint. **Check connectivity** compares the package's copper with
+the schematic nets and lists opens, shorts and missing pads; select one to center on its
+first pad, when that pad has plotted copper marks. The check needs the desktop app; in the
+browser the command is disabled. See [connectivity checking](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic).
 
 The review uses the exported coordinates and checks that frame identifiers agree
 when present. The workspace is read-only. Its bottom status bar names the project

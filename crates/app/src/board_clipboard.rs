@@ -157,6 +157,7 @@ fn authored_tool(state: &BoardState) -> bool {
         || state.drawing.source().is_some()
         || state.tracks.busy()
         || state.measure.busy()
+        || state.dimension.busy()
 }
 
 impl PcbApp {
