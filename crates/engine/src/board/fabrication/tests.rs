@@ -3733,6 +3733,7 @@ fn fabrication_apply_and_execute_share_validation() {
 }
 
 mod connectivity;
+mod test_netlist;
 mod zone_pours;
 
 /// The GUI ZIP, MCP reply and review pane agree about which files a recipe generated.
