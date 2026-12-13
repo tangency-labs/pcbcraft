@@ -617,10 +617,7 @@ fn a_cross_sheet_unit_alias_warns_the_branch_stays_connected() {
     let sheet2 = app.session.project().unwrap().sheets().nth(1).unwrap().target;
     let rev = app.session.revision();
     app.session
-        .apply(
-            pcbcraft_engine::PLACE_UNIT,
-            &json!({"sheet":sheet2.id(),"component":part,"unit":"b","x_nm":0,"y_nm":0,"expected_revision":rev}),
-        )
+        .apply(pcbcraft_engine::PLACE_UNIT, &json!({"sheet":sheet2.id(),"component":part,"unit":"b","x_nm":0,"y_nm":0,"expected_revision":rev}))
         .unwrap();
 
     let s1 = app.session.project().unwrap().for_sheet(sheet1).unwrap();
