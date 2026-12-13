@@ -378,6 +378,7 @@ enum ParamKind {
     DrawingPoints,
     DrawingArcs,
     BoardDrawingText,
+    BoardDrawingCode,
     DrawingId,
     /// Corner treatment style for closed outline editing (`chamfer`; extensible to future styles).
     OutlineCornerStyle,
@@ -764,6 +765,7 @@ impl ParamKind {
                     "mirrored":{"type":"boolean"}
                 }})
             }
+            Self::BoardDrawingCode => board::drawing::code::schema(),
             Self::DrawingId => json!({"type":"string","format":"uuid"}),
             Self::OutlineCornerStyle => json!({"type":"string","enum":["chamfer"]}),
             Self::CircularGuide => board::circular_guide::address_schema(),
@@ -1780,6 +1782,9 @@ impl ParamKind {
             Self::BoardDrawingText => {
                 serde_json::from_value::<board::drawing::Text>(value.clone()).map(|_| ()).map_err(|_| "must contain board text metrics")
             }
+            Self::BoardDrawingCode => serde_json::from_value::<board::drawing::code::Code>(value.clone())
+                .map(|_| ())
+                .map_err(|_| "must contain a code's symbology, content and module_nm, with supported settings"),
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
             Self::OutlineCornerStyle if value.as_str().and_then(board::drawing::CornerStyle::parse).is_some() => Ok(()),
             Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer)"),
@@ -4141,6 +4146,12 @@ const CATALOG: &[Command] = &[
                 summary: "Silkscreen text metrics with a single anchor in points",
                 kind: ParamKind::BoardDrawingText,
             },
+            Param {
+                name: "code",
+                required: false,
+                summary: "QR code text and settings, centred on a single point on silkscreen; it takes no stroke, fill or text",
+                kind: ParamKind::BoardDrawingCode,
+            },
         ],
     },
     Command {
@@ -4171,6 +4182,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Silkscreen text metrics with a single anchor in points",
                 kind: ParamKind::BoardDrawingText,
+            },
+            Param {
+                name: "code",
+                required: false,
+                summary: "QR code text and settings, centred on a single point on silkscreen; it takes no stroke, fill or text",
+                kind: ParamKind::BoardDrawingCode,
             },
         ],
     },

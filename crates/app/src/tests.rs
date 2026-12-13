@@ -25,6 +25,7 @@ mod board_dimensions;
 mod board_drawing;
 mod board_fill;
 pub(crate) use board_fill::board as fill_harness;
+mod board_code;
 mod board_layers;
 mod board_nudge;
 mod board_outline_corners;
@@ -110,6 +111,16 @@ pub(crate) fn assert_same_content(expected: &Arc<pcbcraft_engine::Project>, actu
     let current_watermark = normalize(&mut actual);
     assert!(current_watermark >= previous_watermark);
     assert_eq!(actual, expected);
+}
+
+/// Reveal the focused pane's actions before inspecting or clicking a header button.
+pub(super) fn hover_focused_header(h: &mut Harness<'_, PcbApp>) {
+    let app = h.state();
+    let id = app.views.active.id();
+    let pane = app.views.hosts[&app.views.host].rects.iter().find(|(key, _)| *key == id).unwrap().1;
+    let header = h.get_all_by_label(&app.view_title(id)).find(|node| pane.contains(node.rect().center())).unwrap().rect();
+    h.hover_at(header.center());
+    h.run();
 }
 
 /// Start editor-control fixtures in explicit one-shot placement without the filter overlay.
@@ -911,7 +922,9 @@ fn project_title_uses_available_space_without_covering_controls() {
             .filter_map(|label| h.query_by_label(label))
             .map(|node| node.rect().left())
             .fold(width, f32::min);
-        assert!(title.right() < controls_left);
+        let layout = h.get_by_label("View layout").rect();
+        assert!(title.right() < layout.left());
+        assert!(layout.right() <= controls_left);
         assert!(h.get_by_label("Unsaved changes").rect().right() < controls_left);
         assert!(h.get_by_label("Close window").rect().right() <= width);
     }
@@ -2077,7 +2090,7 @@ fn dragging_a_part_onto_the_sheet_places_it() {
         .iter()
         .filter_map(|shape| match &shape.shape {
             egui::Shape::LineSegment { points, stroke }
-                if stroke.color == Tokens::get().accent && points.iter().all(|point| canvas.contains(*point)) =>
+                if stroke.color == Tokens::drawing().accent && points.iter().all(|point| canvas.contains(*point)) =>
             {
                 Some(egui::Rect::from_two_pos(points[0], points[1]))
             }
@@ -2703,6 +2716,8 @@ mod live_mcp {
     #[test]
     fn window_commands_match_the_gui_and_leave_the_project_alone() {
         let mut harness = harness();
+        // Keep the reference camera geometry for the exact document-coordinate checks.
+        harness.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
         wiring_project(&mut harness);
         let (port, token) = connect(&mut harness);
         let connection = (port, token.as_str());
