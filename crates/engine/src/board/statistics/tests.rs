@@ -110,7 +110,7 @@ fn the_smallest_clearance_agrees_with_the_clearance_query() {
 #[test]
 fn the_smallest_clearance_matches_an_exhaustive_search() {
     let mut s = routed_fixture();
-    let widest = 1_000 * MM;
+    let widest = crate::schematic::MAX_CENTER_NM;
     for step in 0..4 {
         let target = view(&s).target;
         let pairs = s.clearance_query(target, widest).unwrap().exhaustive_pairs();
