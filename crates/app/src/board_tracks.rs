@@ -1067,7 +1067,6 @@ fn route_target(
 
 /// The KiCad-style two-leg posture from `a` to `b`: one straight run along the major axis and one
 /// 45° diagonal, in either order. Returns the new vertices after `a`, without duplicates.
-#[cfg(test)]
 fn leg(a: Point, b: Point, diagonal_first: bool) -> Vec<Point> {
     let (dx, dy) = (b.x_nm - a.x_nm, b.y_nm - a.y_nm);
     let (adx, ady) = (dx.abs(), dy.abs());
