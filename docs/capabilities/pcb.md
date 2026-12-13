@@ -93,6 +93,8 @@
   With [Keep layout](../pcb/placement-dimensions.md#keep-layout) (Place › Keep layout or
   `pcb.set_dimension_follow`), a quarter turn turns the whole dimension-connected group rigidly
   with its driving dimensions; board format 90 stores the setting.
+- Select matching… in the canvas menu and `pcb.find_matching_objects` find the tracks, arcs, vias
+  or footprints that [share chosen properties](../pcb/select-matching.md) with one object.
 - Modify › Merge Tracks and `pcb.merge_tracks` merge collinear and stacked duplicate segments with
   free shared ends in one undo step.
 - `pcb.replace_track_path` replaces one connected run of segments with a new path between the

@@ -38,6 +38,7 @@ mod board_reference;
 #[cfg(not(target_arch = "wasm32"))]
 mod board_reference_check;
 mod board_rules;
+mod board_select_matching;
 mod board_setup;
 mod board_tracks;
 mod board_update;
@@ -395,6 +396,8 @@ enum Dialog {
     RoutingSize(board_presets::Edit),
     /// Board outline corner chamfer preview and commit dialog.
     OutlineCorners(Box<board_outline_corners::Edit>),
+    /// Choice of the properties other board objects must share to be selected.
+    SelectMatching(Box<board_select_matching::Edit>),
     /// SVG or DXF artwork import onto a board layer, previewed by the engine before commit.
     ArtworkImport(Box<board_artwork_import::Edit>),
     /// Disposable layer/stackup edits retain their originating board and revision.
@@ -1488,6 +1491,7 @@ impl PcbApp {
             .or_else(|| match &self.dialog {
                 Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
                 Dialog::OutlineCorners(edit) => self.views.owner(edit.source.view()),
+                Dialog::SelectMatching(edit) => self.views.owner(edit.source.view()),
                 _ => None,
             })
             .or_else(|| self.copper_pour_host())
@@ -3533,6 +3537,7 @@ impl PcbApp {
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
+            Dialog::SelectMatching(edit) => self.select_matching_dialog(ctx, edit),
             Dialog::ArtworkImport(edit) => self.artwork_import_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
