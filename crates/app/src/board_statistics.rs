@@ -55,9 +55,13 @@ fn label(row: &Row, unit: Unit) -> String {
     }
 }
 
-/// The position column of a smallest feature, empty for every other row.
+/// The position column of a smallest feature with its unit once, empty for every other row.
 fn position(at: Option<Point>, unit: Unit) -> String {
-    at.map_or_else(String::new, |at| format!("{}, {}", units::label(at.x_nm, unit), units::label(at.y_nm, unit)))
+    at.map_or_else(String::new, |at| {
+        let x = units::label(at.x_nm, unit);
+        let x = x.split_once(' ').map_or(x.as_str(), |(number, _)| number);
+        format!("{x}, {}", units::label(at.y_nm, unit))
+    })
 }
 
 impl PcbApp {
@@ -155,7 +159,7 @@ mod tests {
         assert_eq!(value(&Quantity::Count(7), Unit::Mm), "7");
         assert_eq!(value(&Quantity::None, Unit::Mm), "–");
         assert_eq!(value(&Quantity::Unavailable("No outline.".into()), Unit::Mm), "No outline.");
-        assert_eq!(position(Some(Point { x_nm: 1_000_000, y_nm: -500_000 }), Unit::Mm), "1 mm, -0.5 mm");
+        assert_eq!(position(Some(Point { x_nm: 1_000_000, y_nm: -500_000 }), Unit::Mm), "1, -0.5 mm");
         assert_eq!(position(None, Unit::Mm), "");
         let hole = Row {
             key: "plated_hole_300000".into(),
