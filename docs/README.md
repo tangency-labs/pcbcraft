@@ -90,6 +90,7 @@ supported versions and deferred work before extending a format or consumer.
 | KiCad interchange | [Schematic import](schematic/kicad-import.md) |
 | Altium interchange | [Altium ASCII reader](formats/altium-ascii-reader.md): schematic record framing, limits, property value decoders, inventory and single-sheet net membership |
 | Specctra interchange | [DSN export for external autorouters](formats/specctra-dsn-export.md) |
+| IDF interchange | [IDF 3.0 board and library export for mechanical tools](formats/idf-export.md) |
 | Netlist export | [JSON netlist format](formats/netlist-format.md) · [Schema, format 1](schemas/netlist-v1.schema.json) · [Schema, format 2 (board)](schemas/netlist-v2.schema.json) |
 | Schematic document output | [Schematic PDF writer](manufacturing/schematic-pdf.md) |
 | Object identities | [Identity inventory](formats/object-identity.md) |

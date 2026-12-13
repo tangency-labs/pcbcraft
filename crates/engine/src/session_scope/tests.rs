@@ -265,9 +265,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             board::region::INSPECT_REGION => {
                 json!({"bounds":{"min":{"x_nm":-100_000_000,"y_nm":-100_000_000},"max":{"x_nm":100_000_000,"y_nm":100_000_000}},"layer":layer})
             }
-            board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING => {
+            board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING | board::idf::EXPORT_IDF => {
                 // A read refused the same way on both hosts: the fixture board has no placed
-                // part. The successful runs are in board::assembly::drawing::tests.
+                // part and no recorded thickness. The successful runs are in
+                // board::assembly::drawing::tests and board::idf::tests.
                 let params = json!({"board":board});
                 let expected = control.execute(id, &params).unwrap_err();
                 assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");

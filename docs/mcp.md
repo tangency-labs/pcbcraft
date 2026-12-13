@@ -635,6 +635,17 @@ flipped up. Existing copper, zones, holes and pads it cannot write are listed in
 the same board, and keeps its reply with `inspect: false`; see
 [Specctra DSN export](formats/specctra-dsn-export.md).
 
+`pcb.export_idf` writes the board as IDF 3.0 board (`.emn`) and library
+(`.emp`) files for mechanical tools, in millimetres from the placement origin
+with Y up: the outline with cutouts and thickness, drilled holes, keepouts from
+footprint rule areas, and each part's placement with side and rotation. A
+part's outline is its courtyard and its height comes from the courtyard's
+recorded height band; a part without a recorded height is listed in `findings`
+and left out, never given an invented height. Bottom-side rotations follow the
+IDF rule (flip about the part's Y axis, then turn in its own frame). It edits
+nothing, gives the same bytes for the same board, and keeps its reply with
+`inspect: false`; see [IDF export](formats/idf-export.md).
+
 `pcb.route_pair` routes both tracks of a saved differential pair along one
 centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
 fanning each in from `start_positive`/`start_negative` and optionally out to

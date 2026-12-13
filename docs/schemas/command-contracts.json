@@ -12953,6 +12953,19 @@
         "type": "object"
       }
     },
+    "pcb.export_idf": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.export_netlist": {
       "params": {
         "additionalProperties": false,
