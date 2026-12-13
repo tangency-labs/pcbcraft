@@ -314,13 +314,19 @@ fn layer_color(layer: &Layer, scheme: &pcbcraft_chrome::canvas_scheme::CanvasSch
 }
 
 /// Present one finding from the shared preflight report.
-fn finding_label(finding: &Finding) -> &'static str {
-    match finding {
+fn finding_label(finding: &Finding) -> std::borrow::Cow<'static, str> {
+    let text = match finding {
         Finding::MissingTopCopper => "Top copper file is missing.",
         Finding::MissingBottomCopper => "Bottom copper file is missing.",
         Finding::MissingPlatedDrill => "Plated drill file is missing.",
         Finding::MissingOutline => "Board outline file is missing.",
         Finding::EmptyOutline => "Board outline file contains no edges.",
         Finding::OpenOutline { .. } => "Board outline has open ends.",
-    }
+        Finding::UnverifiedNetlistHoles { plated, holes } => {
+            let plating = if *plated { "plated" } else { "non-plated" };
+            let noun = if *holes == 1 { "hole" } else { "holes" };
+            return format!("Test netlist lists {holes} {plating} {noun}, but the package has no {plating} drill file to check them against.").into();
+        }
+    };
+    text.into()
 }
