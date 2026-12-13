@@ -900,7 +900,7 @@ mod tests {
     /// The board is compared with an earlier copy on disk, including edits that are not saved yet.
     /// Neither copy is written, and a copy of itself has no changes.
     #[test]
-    fn compare_board_reports_unsaved_moves_against_a_saved_copy() {
+    fn compare_board_reports_unsaved_edits_against_a_saved_copy() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let entry = source_project(&root);
@@ -915,15 +915,15 @@ mod tests {
         assert_eq!(same["comparison"]["counts"], serde_json::json!({"added": 0, "removed": 0, "changed": 0}), "{same}");
         assert_eq!((&same["comparison"]["changes"], &same["comparison"]["also_changed"]), (&serde_json::json!([]), &serde_json::json!([])));
 
-        let moved = serde_json::json!({"command": "pcb.set_footprint_transform", "params": {"footprint": "footprint-1",
-            "x_nm": 50_000_000, "y_nm": 40_000_000, "rotation": 90, "expected_revision": same["revision"]}});
-        let moved = pcbcraft_mcp::call_tool(&mut session, "execute", &moved, None);
-        assert_ne!(moved["isError"], true, "{moved}");
+        let place = serde_json::json!({"command": "pcb.place_footprint", "params": {"symbol": "symbol-2", "definition": "resistor-0402",
+            "mapping": {"1": "1", "2": "2"}, "x_nm": 50_000_000, "y_nm": 40_000_000, "expected_revision": same["revision"]}});
+        let placed = pcbcraft_mcp::call_tool(&mut session, "execute", &place, None);
+        assert_ne!(placed["isError"], true, "{placed}");
         let report = read(&compare_board(&mut session, serde_json::json!({"path": earlier, "limit": 8})));
-        assert_eq!(report["comparison"]["counts"], serde_json::json!({"added": 0, "removed": 0, "changed": 1}), "{report}");
+        assert_eq!(report["comparison"]["counts"], serde_json::json!({"added": 1, "removed": 0, "changed": 0}), "{report}");
         let row = &report["comparison"]["changes"][0];
-        assert_eq!((&row["id"], &row["kind"]), (&serde_json::json!("footprint-1"), &serde_json::json!("placement")));
-        assert_eq!(row["properties"]["x_nm"]["after"], 50_000_000);
+        assert_eq!((&row["kind"], &row["change"]), (&serde_json::json!("placement"), &serde_json::json!("added")));
+        assert_eq!((&row["after"]["x_nm"], &row["after"]["reference"]), (&serde_json::json!(50_000_000), &serde_json::json!("R1")), "{row}");
         assert_eq!(files(&root), before);
     }
 
