@@ -1571,3 +1571,25 @@ fn bad_swaps_are_refused_without_an_edit() {
     assert!(s.apply(SWAP_FOOTPRINTS, &json!({"footprints":[first, first],"expected_revision":revision})).is_err());
     assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, original));
 }
+
+/// A swap that turns a part out of a gap dimension is refused, and can be reviewed and accepted.
+#[test]
+fn a_swap_that_loses_a_gap_can_be_previewed() {
+    use crate::board::relations::{commands, tests as relations};
+    let mut s = relations::fixture(false);
+    let first = s.project().unwrap().board.footprints()[0].clone();
+    let turned = json!({"footprint":format!("footprint-{}", first.id),"x_nm":first.x_nm,"y_nm":first.y_nm,"rotation":90});
+    relations::run(&mut s, SET_FOOTPRINT_TRANSFORM, turned).unwrap();
+    let (a, b) = (relations::pick(&mut s, 1, "pad.edge", Some("1")), relations::pick(&mut s, 2, "pad.edge", Some("1")));
+    let gap = relations::add(&mut s, "gap", a, b);
+    let parts: Vec<_> = s.project().unwrap().board.footprints()[..2].iter().map(|f| format!("footprint-{}", f.id)).collect();
+    let params = json!({"footprints":parts});
+    let refused = relations::unchanged(&mut s, |s| relations::run(s, SWAP_FOOTPRINTS, params.clone()));
+    assert_eq!(refused.details()["reason"], "would_lose", "{refused}");
+    let intent = json!({"intent":{"command":SWAP_FOOTPRINTS,"params":params}});
+    let preview = relations::run(&mut s, commands::PREVIEW, intent).unwrap()["relation_preview"].clone();
+    let losses: Vec<_> = preview["disclosure"]["losses"].as_array().unwrap().iter().map(|row| row["id"].clone()).collect();
+    assert_eq!(losses, [gap]);
+    relations::run(&mut s, commands::APPLY, json!({"token":preview["token"],"accept_loss":losses,"confirm_remaps":[]})).unwrap();
+    assert_eq!(s.project().unwrap().board.footprints()[1].rotation, 90);
+}
