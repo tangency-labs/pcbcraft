@@ -332,11 +332,7 @@ impl ProbePoint {
 
     /// True when this probe violates the same-side part obstruction or clearance limits in `options`.
     pub fn is_part_obstructed(&self, options: &ProbeOptions) -> bool {
-        if self.under_part.is_some() {
-            !options.allow_under_part
-        } else {
-            self.nearest_part_gap_nm.is_some_and(|gap| gap < options.min_part_gap_nm)
-        }
+        if self.under_part.is_some() { !options.allow_under_part } else { self.nearest_part_gap_nm.is_some_and(|gap| gap < options.min_part_gap_nm) }
     }
 
     /// True when another marked probe sharing a board side is closer than `options.min_probe_spacing_nm`.
