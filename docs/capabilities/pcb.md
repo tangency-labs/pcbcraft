@@ -44,6 +44,8 @@
 - Core-resolved physical pad-layer membership with per-layer copper rendering, editable
   copper/technical layer swatches, ribbon color patches, keyboard layer navigation and a local
   palette shared across views.
+- Built-in and personal [view presets](../pcb/view-presets.md) that set a view's layer visibility,
+  overlays, selection filters and active layer on any board.
 - Layer-addressed Board Outline lines and rectangles with canvas creation, selection,
   vertex/whole-graphic movement and deletion, shared GUI/live/headless MCP transactions, undo,
   stable folder/archive persistence, layer visibility and Fit.
@@ -55,7 +57,8 @@
   It can displace through vias, preserves spacing by default and can merge same-net copper.
 - A route retains its starting net through vertices and vias and refuses foreign-net adoption
   from unconnected pads. Routes, `pcb.add_tracks` and `pcb.add_via` refuse new tracks and vias
-  inside a footprint rule area that forbids them on that layer. Layer-colored previews remain stable during background preparation and
+  inside a footprint rule area that forbids them on that layer. An area can
+  [allow the nets of some pads](../libraries/footprint-schema-v14.md#allow-the-nets-of-some-pads). Layer-colored previews remain stable during background preparation and
   show a clearance halo and pointer-following crosshair. Held Ctrl overrides proximity-based grid
   snapping, which also recognizes pads, track ends and vias.
 - V places a through via with an explicit diameter and drill and switches the routing layer.
@@ -95,6 +98,8 @@
   With [Keep layout](../pcb/placement-dimensions.md#keep-layout) (Place › Keep layout or
   `pcb.set_dimension_follow`), a quarter turn turns the whole dimension-connected group rigidly
   with its driving dimensions; board format 90 stores the setting.
+- Select matching… in the canvas menu and `pcb.find_matching_objects` find the tracks, arcs, vias
+  or footprints that [share chosen properties](../pcb/select-matching.md) with one object.
 - Modify › Merge Tracks and `pcb.merge_tracks` merge collinear and stacked duplicate segments with
   free shared ends in one undo step.
 - `pcb.replace_track_path` replaces one connected run of segments with a new path between the

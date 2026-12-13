@@ -229,6 +229,10 @@ it. `project.boards[].vias[]` report `protection` and `effective_protection`, an
 `project.boards[].via_protection.default` the default. See
 [via protection](../pcb/via-protection.md).
 
+`pcb.find_matching_objects` lists the tracks, arcs, vias or footprints that share chosen
+properties with one `object`, without changing anything. See
+[Select objects that match](../pcb/select-matching.md#from-an-agent).
+
 `pcb.merge_tracks` takes an explicit `board`, `expected_revision` and `tracks` (unique
 UUIDs) and merges the listed unlocked segments that share a layer and width and lie on
 one line: a segment that lies wholly within another (a stacked duplicate, or a shorter
@@ -354,7 +358,8 @@ found, the layer and a contact point; `details` stays empty when the join cannot
 traced to one touch or lies in a very large copper island; see
 [the error codes](command-api.md#error-codes)). A route is also refused when a
 new track or via enters a footprint rule area that forbids it on that layer; the error
-names the area and its footprint, such as `(owner footprint-27)`. Only copper the new route
+names the area and its footprint, such as `(owner footprint-27)`. An area can
+[allow the nets of some pads](../libraries/footprint-schema-v14.md#allow-the-nets-of-some-pads). Only copper the new route
 touches is checked, so a short left by an earlier edit does not block unrelated routes.
 Copper connects where it overlaps on a shared layer, a via joins the copper it overlaps
 on every layer, and the board ratsnest drops airwires between terminals already joined
@@ -389,6 +394,12 @@ hides the others and cancels unfinished drawing in that view.
 `view.set_dim_inactive_layers` takes `view` and `dim` and uses the same handler as
 **Layers → Dim inactive layers**. It fades copper off the active layer in that view
 only, without changing project revision or undo; `inspect_editor` reports the choice in `board.dim_inactive_layers`.
+`view.apply_preset` takes `view` and `preset`, a built-in or saved
+[view preset](../pcb/view-presets.md)'s name in any letter case, and uses the same handler as
+**Layers → View presets**. `view.save_preset` takes `view`, `name` and optional `replace`,
+`view.rename_preset` takes `preset` and `name`, and `view.delete_preset` takes `preset`.
+Presets are the person's settings, so these change no project data, revision or undo;
+`inspect_editor` lists the names in `view_presets.built_in` and `view_presets.saved`.
 `view.set_relation_visibility` takes `view` and `dimensions`, `relations` or both, and
 uses the same handler as **View → Display → Show dimensions / Show relations**. It shows
 or hides the board's [placement dimensions](../pcb/placement-dimensions.md#on-the-canvas)

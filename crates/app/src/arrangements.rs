@@ -7,8 +7,8 @@ pub(super) use edit::Edit;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 use crate::{Dialog, PcbApp};
-use model::{Arrangement, ProjectArrangements, valid_name};
-pub(super) use model::{PanelState, SavedHost, SavedLayout, Snapshot, WindowBounds};
+use model::{Arrangement, ProjectArrangements};
+pub(super) use model::{PanelState, SavedHost, SavedLayout, Snapshot, WindowBounds, valid_name};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;

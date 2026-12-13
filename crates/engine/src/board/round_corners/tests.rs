@@ -629,6 +629,7 @@ fn an_arc_into_a_track_keepout_is_refused() {
             holes: Vec::new(),
             layers: vec![CopperSelector::Mounting],
             disallow: vec![Restriction::Tracks],
+            allow_pad_nets: Vec::new(),
         }];
     }
     s.open_snapshot(Arc::new(project));
