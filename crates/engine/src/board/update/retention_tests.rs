@@ -415,3 +415,150 @@ fn monolithic_encodings_cannot_smuggle_or_discard_accepted_baselines() {
         assert!(error.contains("accepted board baselines require split board format 10"), "{format}: {error}");
     }
 }
+
+/// Cross-probing follows complete terminal membership across pending edits, accepts unchanged
+/// connectivity under a new display name, and recovers after undo without editing the project.
+#[test]
+fn net_counterparts_wait_for_connectivity_review_and_follow_undo() {
+    use crate::board::view::NetCounterpart::{Matched, PendingUpdate, Unavailable};
+
+    let mut session = super::tests::fixture();
+    let pins = json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":session.revision()});
+    session.apply(crate::CONNECT_PINS, &pins).unwrap();
+    let resolve = |session: &Session| session.project().unwrap().boards().next().unwrap().net_counterparts();
+    assert_eq!(resolve(&session).schematic_to_board(0), Matched(0), "legacy copper uses current membership");
+    session.apply(INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    let at = session.project().unwrap().symbols()[0].pins()[1];
+    session
+        .apply(crate::net_labels::ADD, &json!({"name":"SENSE","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":session.revision()}))
+        .unwrap();
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let bytes = encode_documents(before.clone()).unwrap();
+    let renamed = resolve(&session);
+    assert_eq!(renamed.schematic_to_board(0), Matched(0));
+    assert_eq!(renamed.board_to_schematic(0), Matched(0));
+    assert_eq!(renamed.schematic_to_board(usize::MAX), Unavailable);
+    assert_eq!(renamed.board_to_schematic(usize::MAX), Unavailable);
+    assert!(before.boards().next().unwrap().net_names_pending());
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
+    assert_eq!(session.revision(), revision);
+
+    let wire = before.wires()[0].id();
+    session.apply(crate::DELETE_WIRE, &json!({"wire":wire,"expected_revision":session.revision()})).unwrap();
+    assert_eq!(resolve(&session).schematic_to_board(0), PendingUpdate);
+    assert_eq!(resolve(&session).board_to_schematic(0), PendingUpdate);
+
+    let board = before.board_target().unwrap().board;
+    session.apply(PREVIEW_UPDATE, &json!({"board":board,"expected_revision":session.revision()})).unwrap();
+    let token = session.cached_board_update().unwrap().plan_token;
+    session.apply(APPLY_UPDATE, &json!({"board":board,"plan_token":token,"expected_revision":session.revision()})).unwrap();
+    assert_eq!(resolve(&session).schematic_to_board(0), Matched(0));
+    assert_eq!(resolve(&session).board_to_schematic(0), Matched(0));
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(resolve(&session).board_to_schematic(0), PendingUpdate);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(resolve(&session).board_to_schematic(0), Matched(0));
+}
+
+/// Equal historical display names keep separate groups distinct until a schematic merge
+/// makes both accepted groups pending.
+#[test]
+fn net_counterparts_keep_identically_named_board_groups_distinct() {
+    use crate::board::view::NetCounterpart::{Matched, PendingUpdate};
+
+    let mut session = super::tests::fixture();
+    let pins: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| symbol.pins()[0]).collect();
+    for (name, at) in ["LEFT", "RIGHT"].into_iter().zip(pins) {
+        session
+            .apply(crate::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":session.revision()}))
+            .unwrap();
+    }
+    session.apply(INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    let mut project = session.project().unwrap().clone();
+    let board = std::sync::Arc::make_mut(&mut project.board);
+    let baseline = std::sync::Arc::make_mut(board.baseline.as_mut().unwrap());
+    for net in &mut baseline.nets {
+        net.display_name = Some("Same".into());
+    }
+    let probe = project.boards().next().unwrap().net_counterparts();
+    let graph = project.borrowed_electrical_connectivity();
+    let baseline = project.board.baseline.as_ref().unwrap();
+    assert_eq!(baseline.nets.len(), 2);
+    for (board_index, net) in baseline.nets.iter().enumerate() {
+        let key = &net.terminals[0];
+        let pin = project.component_terminal(key.component, &key.terminal).unwrap();
+        let schematic_index = graph.net_index_for(pin).unwrap();
+        assert_eq!(probe.board_to_schematic(board_index), Matched(schematic_index));
+        assert_eq!(probe.schematic_to_board(schematic_index), Matched(board_index));
+    }
+
+    session
+        .apply(
+            crate::CONNECT_PINS,
+            &json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let merged = session.project().unwrap().boards().next().unwrap().net_counterparts();
+    assert_eq!(merged.schematic_to_board(0), PendingUpdate);
+    assert_eq!(merged.board_to_schematic(0), PendingUpdate);
+    assert_eq!(merged.board_to_schematic(1), PendingUpdate);
+}
+
+/// A new unnamed stub with multiple desired lands will be captured by Update PCB.
+/// An unnamed stub on a single land has no board counterpart.
+#[test]
+fn net_counterparts_report_only_capturable_unnamed_singletons_pending() {
+    use crate::{
+        board::view::NetCounterpart::{PendingUpdate, Unavailable},
+        schematic::GRID_NM,
+    };
+    let mut session = initialized();
+    let mut footprint: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")).unwrap();
+    let mut extra = footprint["pads"][0].clone();
+    extra["number"] = json!("3");
+    extra["center"] = json!({"x_nm":0,"y_nm":3_000_000});
+    footprint["pads"].as_array_mut().unwrap().push(extra);
+    session
+        .execute(
+            "library.load_source",
+            &json!({"source":"three-pad","documents":{
+                "library.json":include_str!("../../../../../examples/native-parts/library.json"),
+                "footprints/three.json":footprint.to_string()
+            }}),
+        )
+        .unwrap();
+    let component = session.project().unwrap().symbols()[0].component_id();
+    session
+        .apply(
+            crate::ASSIGN_FOOTPRINT,
+            &json!({"component":component,"library":"parts-demo",
+        "definition":"resistor-0603","definition_revision":1,"mapping":{"1":["1","3"],"2":"2"},
+        "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let symbol = &session.project().unwrap().symbols()[0];
+    let terminals = symbol.terminals();
+    for (terminal, at) in terminals.iter().zip(symbol.pins()) {
+        session
+            .apply(
+                crate::DRAW_WIRE,
+                &json!({"from":terminal.inspect(),
+            "to":{"x_nm":at.x_nm,"y_nm":at.y_nm+2*GRID_NM},"bends":[],"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    let project = session.project().unwrap();
+    let graph = project.borrowed_electrical_connectivity();
+    let probe = project.boards().next().unwrap().net_counterparts();
+    for (&terminal, expected) in terminals.iter().zip([PendingUpdate, Unavailable]) {
+        let index = graph.net_index_for(terminal).unwrap();
+        assert!(graph.net_names(index).is_empty());
+        assert_eq!(probe.schematic_to_board(index), expected);
+    }
+    let proposed = Baseline::proposed(project, &Baseline::current_choices(project), capture_source(project).unwrap()).unwrap();
+    assert_eq!(proposed.nets.len(), 1);
+    assert_eq!(proposed.nets[0].terminals[0].terminal, "1");
+    assert_eq!(proposed.nets[0].accepted_origin(), Some(NetOrigin::Schematic));
+}

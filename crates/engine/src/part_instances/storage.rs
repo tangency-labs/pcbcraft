@@ -2,7 +2,7 @@
 use super::{Record, Selection};
 use crate::{
     library::{
-        parts::{Category, ManufacturerPart, PartDefinition, Reference},
+        parts::{Category, ManufacturerPart, ModelRecord, PartDefinition, Reference},
         sources::ResolvedPart,
     },
     persistence::Documents,
@@ -29,10 +29,15 @@ pub(crate) fn insert(documents: &mut Documents, path: String, bytes: Vec<u8>) ->
     if bytes.len() > crate::persistence::MAX_DOCUMENT_BYTES {
         return Err("Pinned dependency exceeds its native document limit.".into());
     }
-    if documents.get(&path).is_some_and(|existing| existing != &bytes) {
-        return Err(format!("Conflicting pinned definition {path}."));
+    match documents.entry(path) {
+        std::collections::btree_map::Entry::Occupied(existing) if existing.get() != &bytes => {
+            return Err(format!("Conflicting pinned definition {}.", existing.key()));
+        }
+        std::collections::btree_map::Entry::Occupied(_) => {}
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(bytes);
+        }
     }
-    documents.insert(path, bytes);
     Ok(())
 }
 /// Write a canonical JSON dependency without a specialized native definition codec.
@@ -41,21 +46,63 @@ fn write<T: serde::Serialize>(documents: &mut Documents, kind: &str, reference: 
     bytes.push(b'\n');
     insert(documents, path(kind, reference)?, bytes)
 }
-/// Collect one part's complete offline closure, including unselected package choices and optional MPN.
-pub(crate) fn collect(selection: &Selection, documents: &mut Documents) -> Result<(), String> {
-    selection.validate()?;
-    write(documents, "parts", &selection.resolved.definition.reference(), selection.resolved.definition.as_ref())?;
-    if let Some(category) = &selection.resolved.category {
-        write(documents, "categories", &category.reference(), category.as_ref())?;
+
+/// An already validated selection contributes one pinned dependency per step. Preserve
+/// the canonical bytes and conflict checks even for different allocations at the same path.
+#[derive(Default)]
+pub(crate) struct DependencyEncoding {
+    phase: u8,
+    footprint: Option<String>,
+    model: Option<Reference>,
+}
+
+impl DependencyEncoding {
+    /// Retain the exact bytes of at most one dependency; return true after the complete closure.
+    pub(crate) fn step(&mut self, selection: &Selection, documents: &mut Documents) -> Result<bool, String> {
+        match self.phase {
+            0 => write(documents, "parts", &selection.resolved.definition.reference(), selection.resolved.definition.as_ref())?,
+            1 => {
+                if let Some(category) = &selection.resolved.category {
+                    write(documents, "categories", &category.reference(), category.as_ref())?;
+                }
+            }
+            2 => {
+                let choices = &selection.resolved.footprints;
+                let next = self.footprint.as_ref().map_or_else(
+                    || choices.first_key_value(),
+                    |key| choices.range((std::ops::Bound::Excluded(key.clone()), std::ops::Bound::Unbounded)).next(),
+                );
+                if let Some((key, footprint)) = next {
+                    let reference = Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision: footprint.revision };
+                    insert(documents, path("footprints", &reference)?, crate::board::definition::write_saved(footprint)?)?;
+                    self.footprint = Some(key.clone());
+                    return Ok(false);
+                }
+            }
+            3 => {
+                let models = &selection.resolved.models;
+                let next = self.model.as_ref().map_or_else(
+                    || models.first_key_value(),
+                    |key| models.range((std::ops::Bound::Excluded(key.clone()), std::ops::Bound::Unbounded)).next(),
+                );
+                if let Some((reference, model)) = next {
+                    insert(documents, path("models", reference)?, model.encode()?.into_bytes())?;
+                    self.model = Some(reference.clone());
+                    return Ok(false);
+                }
+            }
+            4 => {
+                if let Some(manufacturer) = &selection.manufacturer {
+                    write(documents, "manufacturer-parts", &manufacturer.reference(), manufacturer.as_ref())?;
+                }
+                *self = Self::default();
+                return Ok(true);
+            }
+            _ => return Err("invalid pinned dependency encoding phase".into()),
+        }
+        self.phase += 1;
+        Ok(false)
     }
-    for footprint in selection.resolved.footprints.values() {
-        let reference = Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision: footprint.revision };
-        insert(documents, path("footprints", &reference)?, crate::board::definition::write_saved(footprint)?)?;
-    }
-    if let Some(manufacturer) = &selection.manufacturer {
-        write(documents, "manufacturer-parts", &manufacturer.reference(), manufacturer.as_ref())?;
-    }
-    Ok(())
 }
 /// Read one declared dependency, marking it used only after its path and encoding pass validation.
 fn text<'a>(documents: &'a Documents, used: &mut BTreeSet<String>, kind: &str, reference: &Reference) -> Result<&'a str, String> {
@@ -65,8 +112,18 @@ fn text<'a>(documents: &'a Documents, used: &mut BTreeSet<String>, kind: &str, r
     used.insert(path);
     Ok(text)
 }
+/// Read a pinned model record. A missing, unreadable or foreign record is not pinned: it never
+/// blocks the open, the binding stays, and the next save that re-encodes leaves the file out.
+fn pinned_model(documents: &Documents, used: &mut BTreeSet<String>, reference: &Reference) -> Option<Arc<ModelRecord>> {
+    let path = path("models", reference).ok()?;
+    let bytes = documents.get(&path)?;
+    used.insert(path);
+    let record = ModelRecord::read(std::str::from_utf8(bytes).ok()?).ok()?;
+    (record.reference() == *reference).then(|| Arc::new(record))
+}
 impl Reader {
-    /// Rebuild exact relationships from native files. Missing, foreign or conflicting records reject the project.
+    /// Rebuild exact relationships from native files. Missing, foreign or conflicting records reject the
+    /// project, apart from bound model records, which are pinned only when readable.
     pub(crate) fn selection(
         &mut self,
         record: Record,
@@ -99,7 +156,13 @@ impl Reader {
                 package.validate_definitions(&symbol, &footprint)?;
                 footprints.insert(id.clone(), footprint);
             }
-            let resolved = Arc::new(ResolvedPart { definition: part, symbol: Some(symbol), category, footprints });
+            let models = part
+                .packages
+                .values()
+                .filter_map(|package| package.model.as_ref()?.definition())
+                .filter_map(|reference| Some((reference.clone(), pinned_model(documents, used, reference)?)))
+                .collect();
+            let resolved = Arc::new(ResolvedPart { definition: part, symbol: Some(symbol), category, footprints, models });
             self.parts.insert(record.definition, resolved.clone());
             resolved
         };
@@ -127,11 +190,21 @@ impl Reader {
 /// Check project relationships after ordinary decoding or an isolated placement transaction.
 /// Supplied package choices must agree with the part's native map and pinned footprint content.
 pub(crate) fn validate_project(project: &crate::Project) -> Result<(), String> {
-    let mut meanings = BTreeMap::<String, crate::library::parts::FieldType>::new();
+    let mut validation = PartValidation::default();
     for part in project.components.values() {
-        let Some(selection) = &part.part else {
-            continue;
-        };
+        validation.row(project, part)?;
+    }
+    Ok(())
+}
+
+/// Keep the meaning of each category field across per-component persistence batches.
+#[derive(Default)]
+pub(crate) struct PartValidation(BTreeMap<String, crate::library::parts::FieldType>);
+
+impl PartValidation {
+    /// Validate one instance and its package choice, checking agreement with earlier rows.
+    pub(crate) fn row(&mut self, project: &crate::Project, part: &crate::schematic::PartInstance) -> Result<(), String> {
+        let Some(selection) = &part.part else { return Ok(()) };
         selection.validate()?;
         if Some(&part.definition) != selection.resolved.symbol.as_ref() {
             return Err("Part instance and pinned part symbol content differ.".into());
@@ -143,7 +216,7 @@ pub(crate) fn validate_project(project: &crate::Project) -> Result<(), String> {
         }
         if let Some(category) = &selection.resolved.category {
             for (id, field) in &category.fields {
-                if let Some(previous) = meanings.insert(id.clone(), field.value_type.clone())
+                if let Some(previous) = self.0.insert(id.clone(), field.value_type.clone())
                     && !previous.same_meaning(&field.value_type)
                 {
                     return Err(format!("Conflicting pinned meaning for category field {id}."));
@@ -170,6 +243,6 @@ pub(crate) fn validate_project(project: &crate::Project) -> Result<(), String> {
             None if assigned.is_some() => return Err("Part without a package has an independent physical assignment.".into()),
             None => {}
         }
+        Ok(())
     }
-    Ok(())
 }

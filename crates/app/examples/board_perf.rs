@@ -15,11 +15,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output)?;
             std::io::Write::write_all(&mut file, derived.as_bytes())?;
         }
-        [command, artifact, revision, output] if command == "shove_fixture" || command == "shove_joint_fixture" => {
-            let generate = if command == "shove_joint_fixture" {
-                pcbcraft_app::performance::shove::joint_fixture
-            } else {
-                pcbcraft_app::performance::shove::fixture
+        [command, artifact, revision, output] if matches!(command.as_str(), "shove_fixture" | "shove_joint_fixture" | "shove_pour_fixture") => {
+            let generate = match command.as_str() {
+                "shove_joint_fixture" => pcbcraft_app::performance::shove::joint_fixture,
+                "shove_pour_fixture" => pcbcraft_app::performance::shove::pour_fixture,
+                _ => pcbcraft_app::performance::shove::fixture,
             };
             let derived = generate(&std::fs::read_to_string(artifact)?, revision)?;
             let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output)?;
