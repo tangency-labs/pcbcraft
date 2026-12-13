@@ -127,7 +127,16 @@ fn fitted(points: &[Point], unit: Unit) -> (Point, i64) {
     (center, if radius == 0 { round(FALLBACK_RADIUS_NM) } else { radius })
 }
 
-/// The pads of each placed footprint in a dry run's reply, moved to where it puts them.
+/// Half the side of the square that stands for a pad without copper, or a footprint without pads.
+const MARKER_HALF_NM: i64 = 250_000;
+
+/// A small square around `at`.
+fn marker(at: Point) -> [Point; 4] {
+    [(-1, -1), (1, -1), (1, 1), (-1, 1)].map(|(x, y)| Point { x_nm: at.x_nm + x * MARKER_HALF_NM, y_nm: at.y_nm + y * MARKER_HALF_NM })
+}
+
+/// The pads of each placed footprint in a dry run's reply, moved to where it puts them. A pad
+/// without copper, and the origin of a footprint without pads, get a [`marker`].
 fn moved_pads(board: BoardView<'_>, reply: &Value) -> Vec<Vec<[Point; 4]>> {
     let footprints: BTreeMap<_, _> = board.footprints().map(|footprint| (footprint.id.clone(), footprint)).collect();
     let places = reply["placement"]["footprints"].as_array().map_or(&[][..], Vec::as_slice);
@@ -142,7 +151,12 @@ fn moved_pads(board: BoardView<'_>, reply: &Value) -> Vec<Vec<[Point; 4]>> {
                 let [dx, dy] = [point.x_nm - footprint.position.x_nm, point.y_nm - footprint.position.y_nm].map(|n| n as f64);
                 Point { x_nm: x + (dx * cos + dy * sin).round() as i64, y_nm: y + (dy * cos - dx * sin).round() as i64 }
             };
-            Some(footprint.pads.iter().filter_map(|pad| pad.copper).map(|corners| corners.map(moved)).collect())
+            let mut pads: Vec<_> =
+                footprint.pads.iter().map(|pad| pad.copper.map_or_else(|| marker(moved(pad.center)), |corners| corners.map(moved))).collect();
+            if pads.is_empty() {
+                pads.push(marker(moved(footprint.position)));
+            }
+            Some(pads)
         })
         .collect()
 }
@@ -355,5 +369,20 @@ mod tests {
         assert_eq!((center, radius), (at(10_000_000, 10_000_000), 10_000_000));
         let (center, radius) = fitted(&[at(25_400, 0); 3], Unit::Mil);
         assert_eq!((center, radius), (at(25_400, 0), 394 * 25_400));
+    }
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::*;
+
+    /// A pad without copper is shown as a square around its centre.
+    #[test]
+    fn markers_surround_their_point() {
+        let at = Point { x_nm: 5, y_nm: -7 };
+        let corners = marker(at);
+        assert_eq!(corners.iter().map(|corner| corner.x_nm).sum::<i64>(), 4 * at.x_nm);
+        assert_eq!(corners.iter().map(|corner| corner.y_nm).sum::<i64>(), 4 * at.y_nm);
+        assert_eq!(corners[2].x_nm - corners[0].x_nm, 2 * MARKER_HALF_NM);
     }
 }

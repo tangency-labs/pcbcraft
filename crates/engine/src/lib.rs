@@ -312,6 +312,7 @@ enum ParamKind {
     FootprintId,
     FootprintIds,
     BlockFootprintIds,
+    CircleFootprintIds,
     PartIds,
     ResolveExistingFootprints,
     BoardRotation,
@@ -1003,6 +1004,13 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}})
             }
             Self::FootprintIds => json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::FootprintId.schema()}),
+            Self::CircleFootprintIds => json!({
+                "type":"array",
+                "minItems":2,
+                "maxItems":board::transform::circle::MAX_FOOTPRINTS,
+                "uniqueItems":true,
+                "items":Self::FootprintId.schema()
+            }),
             Self::BlockFootprintIds => json!({
                 "type":"array",
                 "minItems":1,
@@ -1902,6 +1910,13 @@ impl ParamKind {
             {
                 Ok(())
             }
+            Self::CircleFootprintIds
+                if value
+                    .as_array()
+                    .is_some_and(|ids| (2..=board::transform::circle::MAX_FOOTPRINTS).contains(&ids.len()) && Self::FootprintIds.validate(value).is_ok()) =>
+            {
+                Ok(())
+            }
             Self::BlockFootprintIds
                 if value.as_array().is_some_and(|ids| {
                     !ids.is_empty()
@@ -1996,6 +2011,7 @@ impl ParamKind {
             Self::FootprintId => Err("must identify a placed footprint"),
             Self::PartIds => Err("must contain unique component IDs within the symbol limit"),
             Self::FootprintIds => Err("must contain unique placed footprint IDs within the symbol limit"),
+            Self::CircleFootprintIds => Err("must contain 2 to 512 unique placed footprint IDs"),
             Self::BlockFootprintIds => Err("must contain 1 to 256 unique placed footprint IDs"),
             Self::ResolveExistingFootprints => Err("must be a boolean"),
             Self::PadNumber => Err("must be physical pad 1 or 2"),
@@ -4985,7 +5001,7 @@ const CATALOG: &[Command] = &[
         summary: "Place footprints at even angles around a point, spread over the full circle or a set step apart, and optionally turn each one to face the center or away from it. Positions round to the nanometer and rotations to whole degrees. Track ends follow moving pads; edits that join two nets or move a locked footprint are refused. The reply's placement lists each footprint's place, in order; courtyard overlaps are reported as warnings. One undo step.",
         params: &[
             BOARD,
-            Param { required: true, name: "footprints", summary: "2 to 512 placed footprint IDs", kind: ParamKind::FootprintIds },
+            Param { required: true, name: "footprints", summary: "2 to 512 placed footprint IDs", kind: ParamKind::CircleFootprintIds },
             Param { required: true, name: "center", summary: "Center of the circle in board coordinates", kind: ParamKind::Point },
             Param {
                 required: true,

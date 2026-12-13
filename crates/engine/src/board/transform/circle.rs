@@ -150,9 +150,11 @@ impl Project {
                 placed.sort_by(|a, b| natural_cmp(a.reference_on(self).unwrap_or_default(), b.reference_on(self).unwrap_or_default()));
             }
             Order::Current => {
-                // Count from half a step before the first place, so a part just short of it
-                // still comes first.
-                let along = |at: Point| (direction * (angle_of(center, at) - start / 1000.0) + step / 2000.0).rem_euclid(360.0);
+                // Count from the middle of the gap between the last place and the first, so a part
+                // just short of the first place still comes first and an arrangement already made
+                // keeps its order.
+                let gap = turn - step * (ids.len() - 1) as f64;
+                let along = |at: Point| (direction * (angle_of(center, at) - start / 1000.0) + gap / 2000.0).rem_euclid(360.0);
                 placed.sort_by(|a, b| {
                     let [a, b] = [a, b].map(|footprint| along(Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm }));
                     a.total_cmp(&b)

@@ -115,6 +115,28 @@ fn footprints_take_their_places_in_the_chosen_order() {
     assert_eq!(order(&s, &with(request(&ids), json!({"order":"current","clockwise":true})))[..2], [reversed[0].clone(), reversed[10].clone()]);
 }
 
+/// An arrangement with a step of more than half a turn keeps its order when it is made again.
+#[test]
+fn a_wide_step_keeps_its_order() {
+    let (mut s, ids) = board(2);
+    let wide = |order: &str| with(request(&ids), json!({"order":order,"step_mdeg":270_000}));
+    run(&mut s, ARRANGE_ON_CIRCLE, wide("given")).unwrap();
+    let revision = s.revision();
+    run(&mut s, ARRANGE_ON_CIRCLE, wide("current")).unwrap();
+    assert_eq!(s.revision(), revision, "nothing moves");
+}
+
+/// The published schema takes 2 to 512 footprints, as the command does.
+#[test]
+fn the_schema_states_the_footprint_limits() {
+    let schema = crate::ParamKind::CircleFootprintIds.schema();
+    assert_eq!((&schema["minItems"], &schema["maxItems"]), (&json!(2), &json!(MAX_FOOTPRINTS)));
+    let ids = |count: usize| json!((1..=count).map(|id| format!("footprint-{id}")).collect::<Vec<_>>());
+    for (count, accepted) in [(1, false), (2, true), (MAX_FOOTPRINTS, true), (MAX_FOOTPRINTS + 1, false)] {
+        assert_eq!(crate::ParamKind::CircleFootprintIds.validate(&ids(count)).is_ok(), accepted, "{count}");
+    }
+}
+
 /// Refused requests leave the board as it was: too few parts, an unknown or locked one, a step
 /// past a full turn, a place off the range and an extra turn that would be ignored.
 #[test]

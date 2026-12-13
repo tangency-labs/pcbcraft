@@ -81,6 +81,14 @@ fn unreadable_fields_block_arranging() {
     assert_eq!(h.state().session.revision(), revision);
 }
 
+/// While the form is open the other windows' bars are off, so nothing there can replace it.
+#[test]
+fn the_form_owns_its_window() {
+    let h = open();
+    assert_eq!(h.state().window_dialog_host(), Some(h.state().views.main));
+    assert_eq!(h.state().dialog_host(), h.state().views.main);
+}
+
 /// The menu needs two footprints.
 #[test]
 fn one_footprint_opens_nothing() {
