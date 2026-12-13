@@ -2335,7 +2335,7 @@ fn named_board_defaults_edit_mask_sliver_rule() {
 }
 
 /// A parallel run limit is added, edited, applied and removed through named controls, and an
-/// unreadable length stops Apply (#1372).
+/// unreadable gap stops Apply (#1372).
 #[test]
 fn named_board_defaults_edit_parallel_run_limits() {
     use pcbcraft_engine::INITIALIZE_BOARD_SETUP;
