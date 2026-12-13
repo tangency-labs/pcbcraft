@@ -17,6 +17,7 @@ mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
 mod autosave;
 mod board_appearance;
+mod board_artwork_import;
 mod board_canvas;
 mod board_clipboard;
 mod board_dimension;
@@ -394,6 +395,8 @@ enum Dialog {
     RoutingSize(board_presets::Edit),
     /// Board outline corner chamfer preview and commit dialog.
     OutlineCorners(Box<board_outline_corners::Edit>),
+    /// SVG or DXF artwork import onto a board layer, previewed by the engine before commit.
+    ArtworkImport(Box<board_artwork_import::Edit>),
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
@@ -1175,6 +1178,10 @@ impl PcbApp {
         if MenuItem::new("Import…").named("file:import").enabled(file_ready).show(ui) {
             self.request_kicad_import(ui.ctx());
         }
+        let can_import_artwork = self.can_import_artwork();
+        if MenuItem::new("Import Artwork…").named("file:import_artwork").enabled(can_import_artwork).show(ui) {
+            self.open_artwork_import();
+        }
 
         menu::separator(ui);
         let can_save = self.can_save_project();
@@ -1458,12 +1465,14 @@ impl PcbApp {
         self.dialog = Dialog::Report(Box::new(draft));
     }
 
-    /// The editor window that owns the open reporter or command search: the one that opened it.
+    /// The editor window that owns the open reporter, artwork import or command search: the one
+    /// that opened it. Other windows' app bars stay disabled meanwhile, so they can't replace it.
     /// Command search falls back to the main window once its originating editor is closed.
     fn window_dialog_host(&self) -> Option<editor_layout::HostId> {
         match &self.dialog {
             Dialog::Report(draft) => Some(draft.host),
             Dialog::LibrarySimulationModel(draft) => self.views.owner(draft.view),
+            Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
         }
@@ -3524,6 +3533,7 @@ impl PcbApp {
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
+            Dialog::ArtworkImport(edit) => self.artwork_import_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
