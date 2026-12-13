@@ -348,9 +348,14 @@ impl Sources<'_> {
             }
             (LayerPurpose::Silkscreen, Some(side)) => self.silkscreen(layer.id, side),
             (LayerPurpose::Outline, _) => {
-                let profile = self.view.profile_drawings()?;
-                let owned = profile.iter().filter(|drawing| drawing.layer == layer.id);
-                Ok(owned.filter_map(|drawing| self.placer.path(&drawing.points, drawing.closed, &drawing.arcs)).collect())
+                // The profile joins the paths of all outline layers, so with several of them each
+                // one shows its own paths as drawn. An invalid profile is refused either way.
+                let mut profile = self.view.profile_drawings()?;
+                if self.view.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Outline).count() > 1 {
+                    profile = self.view.authored_outline().into_iter().chain(self.view.footprint_outline()).collect();
+                }
+                let shown = profile.iter().filter(|drawing| drawing.layer == layer.id);
+                Ok(shown.filter_map(|drawing| self.placer.path(&drawing.points, drawing.closed, &drawing.arcs)).collect())
             }
             _ => self.lines(layer),
         }

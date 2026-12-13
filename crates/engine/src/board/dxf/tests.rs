@@ -291,6 +291,40 @@ fn layers_with_one_purpose_stay_apart() {
     assert_eq!(only(&s, json!({"layers":[second],"holes":false})).len(), before + 1);
 }
 
+/// A footprint can close an outline that is drawn on two layers. Each layer still exports only
+/// its own paths, not the joined contour.
+#[test]
+fn a_footprint_path_leaves_outline_layers_apart() {
+    let mut s = routed_fixture();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let drawn: Vec<_> = view(&s).drawings().iter().filter(|drawing| drawing.layer == outline.id).map(|drawing| drawing.id).collect();
+    for drawing in drawn {
+        edit(&mut s, crate::DELETE_DRAWING, json!({"drawing":drawing}));
+    }
+    let second = add_layer(&mut s, &outline);
+    // The fixture's three parts stand 8 mm apart and share a definition, so their lines chain.
+    let ends = [Point { x_nm: 0, y_nm: 10_000_000 }, Point { x_nm: 8_000_000, y_nm: 10_000_000 }];
+    let mut project = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = crate::board::definition::USER_ARTWORK_FORMAT.to_owned();
+    definition.outline_segments = vec![ends.to_vec()];
+    s.open_snapshot(Arc::new(project));
+    let lines: Vec<_> = view(&s).footprint_outline().flat_map(|line| line.points).collect();
+    let a = *lines.iter().min_by_key(|at| at.x_nm).unwrap();
+    let b = *lines.iter().max_by_key(|at| at.x_nm).unwrap();
+    let far = |at: Point| Point { y_nm: at.y_nm + 10_000_000, ..at };
+    for (layer, points) in [(outline.id, vec![b, far(b)]), (second, vec![far(b), far(a), a])] {
+        edit(&mut s, ADD_DRAWING, json!({"layer":layer,"closed":false,"points":points}));
+    }
+    let paths = |layer: Uuid| -> Vec<(usize, Vec<f64>)> {
+        only(&s, json!({"layers":[layer],"holes":false})).iter().map(|path| (path.vertices().len(), path.values(70))).collect()
+    };
+    assert_eq!(paths(outline.id), vec![(2, vec![0.]); 4], "its own line and those of the three parts");
+    assert_eq!(paths(second), [(3, vec![0.])]);
+}
+
 /// A QR code is written as its printed squares, not as the dot of its anchor.
 #[test]
 fn a_code_is_written_as_printed() {

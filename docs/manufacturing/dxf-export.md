@@ -34,7 +34,7 @@ right and Y up, seen from the top, also for bottom layers.
 
 | Board content | Drawn as |
 | --- | --- |
-| Board Outline | Centre lines as drawn, cut-outs included |
+| Board Outline | Centre lines as drawn, cut-outs included. With one outline layer, lines that a footprint closes are joined; with several, each layer keeps its own lines |
 | Copper | Outline of the joined copper: pads, tracks, vias and poured zones |
 | Solder mask | Outline of the openings |
 | Silkscreen | Outline of the printed shapes |
