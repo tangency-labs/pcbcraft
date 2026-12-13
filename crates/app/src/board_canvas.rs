@@ -185,6 +185,9 @@ pub(super) struct Overlays<'a> {
     pub(super) counterparts: &'a [pcbcraft_engine::board::correspondence::Source],
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) reference: Option<crate::board_reference_check::Location>,
+    /// Changes since an earlier version of the board.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) compare: Option<crate::board_compare::Overlay>,
 }
 
 /// Project the engine's outward-rounded AABB through the shared camera. Sorting the projected
@@ -1079,6 +1082,10 @@ pub(super) fn show(
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(location) = overlays.reference {
         paint_reference_location(&p, camera, rect, project, location);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(compare) = &overlays.compare {
+        compare.paint(&p, camera, rect, &state.hidden_layers);
     }
     if let Some((window, crossing, hits, released)) = marquee
         && let Some(drag) = &state.box_drag

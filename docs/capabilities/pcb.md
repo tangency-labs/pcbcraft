@@ -331,10 +331,10 @@
 
 ## Implementation notes
 
-A headless session can [compare the board with an earlier copy of the project](../pcb/board-object-diff.md).
-`file.compare_board` lists added, removed and changed tracks, arcs, vias, teardrops,
+**Analyze → Reports → Compare** and headless MCP [compare the board with an earlier copy of the project](../pcb/board-object-diff.md).
+The card marks the changes on the canvas and lists them. `file.compare_board` lists added, removed and changed tracks, arcs, vias, teardrops,
 drawings, zone outlines and placements, and names other board data that differs.
-There is no view of the differences on the board yet
+A Git commit cannot be chosen yet
 ([#1457](https://github.com/tangency-labs/pcbcraft/issues/1457)).
 
 The physical stack also exposes [derived and named layer groups](../pcb/board-materials.md#layer-groups).

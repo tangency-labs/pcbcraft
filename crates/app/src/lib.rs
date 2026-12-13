@@ -21,6 +21,8 @@ mod board_artwork_import;
 mod board_canvas;
 mod board_clipboard;
 mod board_code;
+#[cfg(not(target_arch = "wasm32"))]
+mod board_compare;
 mod board_dimension;
 mod board_dimensions;
 mod board_drawing;
@@ -4156,6 +4158,8 @@ impl PcbApp {
                     ctx.request_repaint();
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            view.board.compare.poll(&ctx, &self.session, view.board.target);
             #[cfg(not(target_arch = "wasm32"))]
             if view.board.reference_check.poll(&self.session, view.board.target) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));

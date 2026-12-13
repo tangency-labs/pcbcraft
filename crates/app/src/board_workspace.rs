@@ -777,6 +777,7 @@ impl PcbApp {
             Some(3) => {
                 self.views.active.board.drc.cancel();
                 self.views.active.board.drc.open = false;
+                self.views.active.board.compare.close();
                 self.views.active.board.reference_check.open = true;
             }
             _ => {}
@@ -814,10 +815,31 @@ impl PcbApp {
             self.views.reveal_highlight(id, &self.session, self.preferences.selection_follow);
         }
         workspace::ribbon_separator(ui);
-        match workspace::ribbon_group(ui, "Reports", &[self.bom_tool(), self.variants_tool()]) {
+        let reports = [
+            self.bom_tool(),
+            self.variants_tool(),
+            #[cfg(not(target_arch = "wasm32"))]
+            RibbonTool {
+                icon: ToolIcon::SplitView,
+                label: "Compare",
+                description: "Show what changed on the board since an earlier copy of the project",
+                shortcut: "",
+                enabled,
+                active: self.views.active.board.compare.open,
+                menu_check: None,
+            },
+        ];
+        match workspace::ribbon_group(ui, "Reports", &reports) {
             Some(0) => self.open_bom(),
-            Some(_) => self.open_variants(),
-            None => {}
+            Some(1) => self.open_variants(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(2) => {
+                self.views.active.board.drc.cancel();
+                self.views.active.board.drc.open = false;
+                self.views.active.board.reference_check.close();
+                self.message = self.compare_board(ui.ctx(), view, None).err();
+            }
+            _ => {}
         }
     }
 
@@ -980,7 +1002,10 @@ impl PcbApp {
     /// results card. The check reads the current board and never edits it.
     pub(super) fn run_drc(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        self.views.active.board.reference_check.close();
+        {
+            self.views.active.board.reference_check.close();
+            self.views.active.board.compare.close();
+        }
         if let Some(target) = self.views.active.board.target {
             let had_deferred = self.views.active.board.drc.has_deferred_frame_hint();
             self.message = self.views.active.board.drc.run(&self.session, target).err();
@@ -1279,6 +1304,10 @@ impl PcbApp {
             ui.push_id(widget, |ui| shell::canvas(ui, |ui| self.board_clipboard_canvas(ui, id, &label)));
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.earlier_board_canvas(ui, id, navigation_enabled, &label) {
+            return;
+        }
         let outline_preview = Self::outline_corners_preview(&self.dialog, &self.views, &self.session, id);
         let Some(project) = self.session.project() else {
             return;
@@ -1300,6 +1329,8 @@ impl PcbApp {
                 .reference_check
                 .location(&self.session, project.target, Self::reference_check_selection(view, project))
                 .filter(|location| !view.board.hidden_layers.contains(&location.layer.to_string())),
+            #[cfg(not(target_arch = "wasm32"))]
+            compare: view.board.compare.overlay(project.target),
         };
         let pick = ui
             .push_id(view.widget_id(), |ui| {
