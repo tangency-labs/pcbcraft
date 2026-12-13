@@ -908,11 +908,7 @@ pub(super) fn show(
                 moved_nets_set.extend(footprint.pads.iter().filter_map(|pad| conn.pad_membership(&footprint.id, &pad.number)));
             }
             moved_nets_set.extend(
-                ratsnest
-                    .lines
-                    .iter()
-                    .filter(|line| line.from.footprint == footprint.id || line.to.footprint == footprint.id)
-                    .map(|line| line.net),
+                ratsnest.lines.iter().filter(|line| line.from.footprint == footprint.id || line.to.footprint == footprint.id).map(|line| line.net),
             );
             let moved_nets: Vec<usize> = moved_nets_set.into_iter().collect();
             if moved_nets.is_empty() {

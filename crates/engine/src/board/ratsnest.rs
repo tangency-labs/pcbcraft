@@ -275,10 +275,7 @@ impl BoardView<'_> {
                         let raw = match fill.island_component(zone_idx, island_idx) {
                             Some(super::fill::IslandComponent::Copper(raw)) => Some(raw),
                             Some(super::fill::IslandComponent::Floating(_)) => None,
-                            None => island
-                                .contacts
-                                .iter()
-                                .find_map(|obj| fill.members.iter().position(|nodes| nodes.binary_search(obj).is_ok())),
+                            None => island.contacts.iter().find_map(|obj| fill.members.iter().position(|nodes| nodes.binary_search(obj).is_ok())),
                         };
                         let Some(&node) = raw.and_then(|raw| islands.raw_to_node.get(&raw)) else {
                             continue;
@@ -370,7 +367,9 @@ impl BoardView<'_> {
             for &net in nets {
                 if let Some(state) = baseline.nets.get(net) {
                     for key in &state.terminals {
-                        if let Some(&idx) = board.by_component.get(&key.component) && let Some(fp) = board.footprints.get(idx) {
+                        if let Some(&idx) = board.by_component.get(&key.component)
+                            && let Some(fp) = board.footprints.get(idx)
+                        {
                             net_fp_ids.insert(fp.id);
                         }
                     }
@@ -404,19 +403,25 @@ impl BoardView<'_> {
                 }
             }
             for t in self.tracks() {
-                if (carried_by_id.contains_key(&t.id) || near_moved(track_bounds(t))) && let Some(raw) = copper.island_for(&t.id) {
+                if (carried_by_id.contains_key(&t.id) || near_moved(track_bounds(t)))
+                    && let Some(raw) = copper.island_for(&t.id)
+                {
                     relevant_raw.insert(raw);
                 }
             }
             for v in self.vias() {
-                if near_moved(via_bounds(v)) && let Some(raw) = copper.island_for(&v.id) {
+                if near_moved(via_bounds(v))
+                    && let Some(raw) = copper.island_for(&v.id)
+                {
                     relevant_raw.insert(raw);
                 }
             }
             let arc_bounds: Vec<Option<[f64; 4]>> =
                 self.arc_tracks().iter().map(|a| ArcGeometry::from_track(a).ok().map(|g| PadContour::from_arc(g).bounds())).collect();
             for (a, bounds) in self.arc_tracks().iter().zip(&arc_bounds) {
-                if bounds.is_some_and(&near_moved) && let Some(raw) = copper.island_for(&a.id) {
+                if bounds.is_some_and(&near_moved)
+                    && let Some(raw) = copper.island_for(&a.id)
+                {
                     relevant_raw.insert(raw);
                 }
             }
@@ -443,9 +448,7 @@ impl BoardView<'_> {
                 .arc_tracks()
                 .iter()
                 .zip(&arc_bounds)
-                .filter(|(a, bounds)| {
-                    copper.island_for(&a.id).is_some_and(|raw| relevant_raw.contains(&raw)) || bounds.is_some_and(&near_moved)
-                })
+                .filter(|(a, bounds)| copper.island_for(&a.id).is_some_and(|raw| relevant_raw.contains(&raw)) || bounds.is_some_and(&near_moved))
                 .map(|(a, _)| a.clone())
                 .collect();
             let items = super::track::CopperItems { lands: &net_lands, tracks: &net_tracks, vias: &net_vias, arcs: &net_arcs };

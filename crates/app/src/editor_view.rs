@@ -1123,7 +1123,9 @@ impl EditorView {
         view.board.hidden_layers = state.hidden_layers.clone();
         view.board.ratsnest_nets = state.ratsnest_nets.clone();
         view.board.ratsnest_classes = state.ratsnest_classes.clone();
-        if view.unavailable.is_none() && let Some(project) = session.project() {
+        if view.unavailable.is_none()
+            && let Some(project) = session.project()
+        {
             view.board.ratsnest_classes.prune_undefined(project.net_classes());
         }
         view.board.layer_defaults_applied = true;

@@ -431,8 +431,8 @@ fn live_route_preview_merges_island_through_zone_fill() {
     };
     // Pour a solid front-copper zone around North (0, 10mm) covering y in [6mm, 14mm].
     // Center (0, 0) stays outside the zone, so 4 airwires remain after refill.
-    let zone_points = [[-4_000_000, 6_000_000], [4_000_000, 6_000_000], [4_000_000, 14_000_000], [-4_000_000, 14_000_000]]
-        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let zone_points =
+        [[-4_000_000, 6_000_000], [4_000_000, 6_000_000], [4_000_000, 14_000_000], [-4_000_000, 14_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
     session
         .apply(
             super::super::zones::ADD_ZONE,
