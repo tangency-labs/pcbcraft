@@ -85,7 +85,7 @@ pub(super) fn form(ui: &mut Ui, draft: &mut Draft, view: BoardView<'_>, unit: Un
         .on_hover_text("Prints the background, so the squares that must be dark stay bare board.");
     match draft.code(unit) {
         Ok(code) => {
-            let shown = view.resolved_code(&code);
+            let shown = view.resolved_code(&code, None);
             if let Some(area) = shown.bounds(ORIGIN) {
                 let side = area.max.x_nm - area.min.x_nm;
                 let size = |length| units::label(length, unit);
@@ -208,7 +208,7 @@ impl PcbApp {
             properties::named_choice(ui, "Layer", id, &mut edit.layer, &options, "board_code:layer");
             ready = form(ui, &mut edit.draft, view, edit.unit, "board_code");
             if let Some(code) = &ready {
-                let shown = view.resolved_code(code);
+                let shown = view.resolved_code(code, None);
                 let ink = shown.ink(ORIGIN);
                 properties::preview(ui, |painter, rect| {
                     let side = shown.bounds(ORIGIN).map_or(1, |area| area.max.x_nm - area.min.x_nm);

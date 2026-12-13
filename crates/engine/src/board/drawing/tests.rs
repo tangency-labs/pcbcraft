@@ -886,3 +886,36 @@ fn a_code_encodes_the_resolved_project_parameter() {
     let written = code::Code { content: "2026-12".into(), ..drawing.code.clone().unwrap() };
     assert_eq!(view.drawing_code_ink(&drawing), written.ink(drawing.points[0]));
 }
+
+#[test]
+fn a_code_that_grows_past_the_coordinate_limit_keeps_its_original_ink_and_gerber() {
+    let mut s = session(true, false);
+    let outline = json!([
+        {"x_nm":750_000_000,"y_nm":-100_000_000},
+        {"x_nm":980_000_000,"y_nm":-100_000_000},
+        {"x_nm":980_000_000,"y_nm":100_000_000},
+        {"x_nm":750_000_000,"y_nm":100_000_000}
+    ]);
+    s.apply(ADD_DRAWING, &json!({"layer":edge(&s),"points":outline,"closed":true,"expected_revision":s.revision()})).unwrap();
+    let id = add_code(&mut s, "${BATCH}");
+    let centre = Point { x_nm: 900_000_000, y_nm: 0 };
+    let at = json!([{"x_nm":centre.x_nm,"y_nm":centre.y_nm}]);
+    let code = json!({"symbology":"qr","content":"${BATCH}","module_nm":code::MAX_MODULE_NM});
+    s.apply(SET_DRAWING, &json!({"drawing":id,"points":at,"code":code,"closed":false,"expected_revision":s.revision()})).unwrap();
+    let top_silkscreen =
+        |view: BoardView<'_>| view.fabrication_outputs().unwrap().into_iter().find(|file| file.name.contains("Silkscreen_Top")).unwrap().contents;
+    let original = top_silkscreen(s.project().unwrap().boards().next().unwrap());
+    assert!(original.contains("G36*"));
+
+    let value = "x".repeat(code::MAX_CONTENT_BYTES);
+    s.apply(crate::parameters::SET, &json!({"scope":"project","name":"BATCH","value":value,"expected_revision":s.revision()})).unwrap();
+    let view = s.project().unwrap().boards().next().unwrap();
+    let drawing = view.drawings().into_iter().find(|drawing| drawing.id == id).unwrap();
+    let authored = drawing.code.as_ref().unwrap();
+    let expanded = code::Code { content: value, ..authored.clone() };
+    assert!(expanded.validate().is_ok());
+    assert!(!crate::wire::valid_point(&expanded.bounds(centre).unwrap().max));
+    assert_eq!(view.resolved_code(authored, Some(centre)).as_ref(), authored);
+    assert_eq!(view.drawing_code_ink(&drawing), drawing.code_ink());
+    assert_eq!(top_silkscreen(view), original);
+}

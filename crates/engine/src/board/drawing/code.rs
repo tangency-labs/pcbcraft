@@ -109,15 +109,21 @@ impl Code {
     }
 
     /// This code with the project parameters in its text filled in. The original is kept when
-    /// there is nothing to fill in or the result fits no symbol.
-    pub(crate) fn resolved(&self, project: &crate::Project) -> std::borrow::Cow<'_, Self> {
+    /// the result cannot be encoded or does not fit at the supplied board position.
+    pub(super) fn resolved(&self, project: &crate::Project, centre: Option<Point>) -> std::borrow::Cow<'_, Self> {
         if crate::parameters::needs_resolution(&self.content) {
             let shown = Self { content: project.resolve_text(None, &self.content).text, ..self.clone() };
-            if shown != *self && shown.validate().is_ok() {
+            if shown != *self && shown.validate().is_ok() && centre.is_none_or(|at| shown.fits_at(at)) {
                 return std::borrow::Cow::Owned(shown);
             }
         }
         std::borrow::Cow::Borrowed(self)
+    }
+
+    pub(super) fn fits_at(&self, centre: Point) -> bool {
+        // Check the centre before adding offsets to coordinates read from a file.
+        crate::wire::valid_point(&centre)
+            && self.bounds(centre).is_some_and(|area| crate::wire::valid_point(&area.min) && crate::wire::valid_point(&area.max))
     }
 
     /// Encode the text at the smallest symbol that holds it and orient the modules.

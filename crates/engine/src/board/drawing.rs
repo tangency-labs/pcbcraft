@@ -244,9 +244,9 @@ impl BoardView<'_> {
         self.resolved_drawing(drawing).text_paths()
     }
 
-    /// A code with the project parameters in its text filled in, as it is printed.
-    pub fn resolved_code(self, code: &code::Code) -> std::borrow::Cow<'_, code::Code> {
-        code.resolved(self.project())
+    /// A code with the project parameters in its text filled in, checking the bounds if placed.
+    pub fn resolved_code(self, code: &code::Code, centre: Option<Point>) -> std::borrow::Cow<'_, code::Code> {
+        code.resolved(self.project(), centre)
     }
 
     /// The rectangles a code drawing paints, with project parameters in its text filled in.
@@ -298,10 +298,10 @@ impl Drawing {
     /// Resolve a disposable text projection without replacing the authored expression used by
     /// Properties, commands or persistence. Unknowns remain visible; invalid or excessive
     /// single-line output retains the original text instead of creating unbounded geometry.
-    /// A code's text resolves the same way and keeps the original when the result fits no symbol.
+    /// A code keeps its original text if the result cannot be encoded at its position.
     pub fn resolved<'a>(&'a self, project: &crate::Project) -> std::borrow::Cow<'a, Self> {
         if let Some(code) = &self.code {
-            return match code.resolved(project) {
+            return match code.resolved(project, self.points.first().copied()) {
                 std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(self),
                 std::borrow::Cow::Owned(shown) => std::borrow::Cow::Owned(Self { code: Some(shown), ..self.clone() }),
             };
@@ -400,10 +400,7 @@ impl Drawing {
                 return Err("a code needs one centre point, and has no stroke, fill, arcs, closed path or text style".into());
             }
             code.validate()?;
-            // The bounds add to the centre, which a saved file may hold at any value.
-            if !crate::wire::valid_point(&self.points[0])
-                || !self.code_bounds().is_some_and(|area| crate::wire::valid_point(&area.min) && crate::wire::valid_point(&area.max))
-            {
+            if !code.fits_at(self.points[0]) {
                 return Err("a code must stay inside the board coordinate range".into());
             }
             return Ok(());
