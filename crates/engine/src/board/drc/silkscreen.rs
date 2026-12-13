@@ -295,7 +295,9 @@ impl Check {
     }
 
     /// Spend one work unit on advancing a cursor, looking up candidates or comparing a pair.
-    /// Report at most one result per ink object and opening object, independent of stroke count.
+    /// Report at most one measured clearance finding per ink object and opening object,
+    /// independent of stroke count; unmeasurable strokes are not recorded as listed and may
+    /// produce multiple `SilkscreenUnavailable` findings for the same ink and opening.
     pub(super) fn step(&mut self, budget: usize, found: &mut Findings) -> bool {
         for _ in 0..budget {
             let Some(cursor) = &mut self.current else {

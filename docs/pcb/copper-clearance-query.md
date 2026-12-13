@@ -92,10 +92,10 @@ hole-to-hole and hole-to-copper rules. After every update its findings equal
 the findings of those kinds in a full design check of the same snapshot and
 rules. Each update captures the courtyards, legend ink, mask openings and holes
 of the whole board again, which takes time at least linear in the board
-(index builds are n log n); each changed courtyard is compared with every
-courtyard, and any copper change repeats every hole's copper window query,
-though not its measurements. The pair and gap decisions are made again only
-where one of their inputs changed:
+(index builds are n log n); each changed courtyard queries same-face
+courtyards with intersecting bounds, and any copper change repeats every
+hole's copper window query, though not its measurements. The pair and gap
+decisions are made again only where one of their inputs changed:
 
 - A pair of courtyards is decided again only if one of them changed, appeared
   or moved.
@@ -108,11 +108,13 @@ where one of their inputs changed:
   its whole old and new contact islands.
 
 If captured order or drill-spacing rules change, that family is checked in
-full. Courtyard rule-area findings stay with the ordinary design check. The same
-refusals apply as for `CopperCheck`: another board, session or opening, an
-earlier revision, or a projection. A refused update keeps the previous report.
-Zones and circular copper are accepted, because none of these checks read
-zone fill.
+full. `report()` returns the default first capped page with exact totals, and
+`report_page(Page)` reads later pages over the cached findings by `next`
+cursor or `next_offset` without re-running the check. Courtyard rule-area
+findings stay with the ordinary design check. The same refusals apply as for
+`CopperCheck`: another board, session or opening, an earlier revision, or a
+projection. A refused update keeps the previous report. Zones and circular
+copper are accepted, because none of these checks read zone fill.
 
 `probe()` replaces one source object when `intended_from` is given, or starts
 with unknown membership otherwise. It combines the intended memberships of all

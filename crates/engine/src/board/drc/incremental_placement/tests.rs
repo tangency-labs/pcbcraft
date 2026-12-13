@@ -5,7 +5,7 @@ use crate::{
     SET_FOOTPRINT_TRANSFORM, SET_SILKSCREEN, SET_VIA_NET, SET_VIA_SIZE, Session,
     board::{
         definition::GraphicPurpose,
-        drc::{Kind, Page},
+        drc::{Cursor, Kind, MAX_LISTED, MAX_PAGE_OFFSET, Page},
         setup::{LayerPurpose, Side},
         track::tests::{copper_layers, view},
     },
@@ -221,6 +221,9 @@ fn layer(session: &Session, purpose: LayerPurpose, side: Side) -> Uuid {
     view(session).layers().into_iter().find(|layer| layer.purpose == purpose && layer.side == Some(side)).unwrap().id
 }
 
+/// Place a new schematic resistor, assign `part` to it, place the footprint at `(x_nm, y_nm)`,
+/// and return the new footprint ID. When `update_baseline` is true, this previews and applies a
+/// board update before placing the footprint so baseline-tracked boards accept the assignment.
 fn add_component_footprint(session: &mut Session, part: &str, x_nm: i64, y_nm: i64, update_baseline: bool) -> String {
     let board = session.project().unwrap().board_target().unwrap().board;
     let schematic_x = session.project().unwrap().symbols().len() as i64 * 20 * MM;
@@ -646,4 +649,137 @@ fn hole_edits_vias_tracks_and_nets_match_full_design_check() {
     check.update(capture(&session, &rules)).unwrap();
     assert_matches_full(&check, &session, "hole: net reassignment to automatic");
     assert!(check.reused().holes <= 5 && check.reused().holes > 0, "clearing via net invalidates h0_pad1 and v_net");
+}
+
+/// With more than 1,000 placement findings, `report()` returns the first capped page and
+/// `report_page` continues across every cached finding by `next` cursor or `next_offset`,
+/// detects staleness after an update, and rejects out-of-range or conflicting page bounds.
+#[test]
+fn report_page_continues_past_one_thousand_findings_and_validates_pages() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let board = session.project().unwrap().board_target().unwrap().board;
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"board": board, "copper_layers": 2}));
+    // 46 clustered vias under a wide hole-to-hole rule produce 46 * 45 / 2 = 1,035 findings.
+    let mut vias = Vec::with_capacity(46);
+    for index in 0..46_i64 {
+        vias.push(add_via(&mut session, (index % 7) * 500_000, (index / 7) * 500_000, 400_000, 200_000));
+    }
+    let rules = json!({"hole_to_hole_nm": 10 * MM});
+    let mut check = PlacementCheck::new(capture(&session, &rules)).unwrap();
+    let first = check.report().clone();
+    assert_eq!(first.total, 1_035);
+    assert_eq!(first.counts.get(&Kind::HoleToHole), Some(&1_035));
+    assert_eq!(first.violations.len(), MAX_LISTED);
+    assert_eq!(first.offset, 0);
+    assert_eq!(first.next_offset, Some(MAX_LISTED));
+    assert!(first.next.is_some());
+
+    // Continue from `first.next` cursor to read the tail page without re-running DRC.
+    let tail_cursor = check.report_page(Page { after: first.next.clone(), fingerprint: Some(first.fingerprint), ..Page::default() }).unwrap();
+    assert_eq!(tail_cursor.total, 1_035);
+    assert_eq!(tail_cursor.offset, MAX_LISTED);
+    assert_eq!(tail_cursor.violations.len(), 35);
+    assert_eq!(tail_cursor.next, None);
+    assert_eq!(tail_cursor.next_offset, None);
+    assert_eq!(tail_cursor.fingerprint, first.fingerprint);
+    assert_eq!(tail_cursor.stale, Some(false));
+
+    // Continue from `first.next_offset` and verify it matches the cursor tail identically.
+    let tail_offset =
+        check.report_page(Page { offset: first.next_offset.unwrap(), fingerprint: Some(first.fingerprint), ..Page::default() }).unwrap();
+    assert_eq!(tail_offset, tail_cursor);
+
+    // Walk all 1,035 findings in 250-item cursor pages and confirm exact partitioning.
+    let mut by_cursor = Vec::new();
+    let mut after: Option<Cursor> = None;
+    loop {
+        let page = check.report_page(Page { after: after.take(), limit: 250, fingerprint: Some(first.fingerprint), ..Page::default() }).unwrap();
+        assert_eq!(page.offset, by_cursor.len());
+        assert_eq!(page.stale, Some(false));
+        by_cursor.extend(page.violations);
+        let Some(next) = page.next else { break };
+        after = Some(Cursor::parse(json!(next).as_str().unwrap()).unwrap());
+    }
+    assert_eq!(by_cursor.len(), 1_035);
+    assert_eq!(&by_cursor[..MAX_LISTED], first.violations.as_slice());
+    assert_eq!(&by_cursor[MAX_LISTED..], tail_cursor.violations.as_slice());
+
+    // After an update changes findings, passing the old fingerprint flags the page as stale.
+    apply(&mut session, MOVE_TRACKS, json!({"vias": [vias[0]], "dx_nm": 50 * MM, "dy_nm": 0}));
+    check.update(capture(&session, &rules)).unwrap();
+    assert_eq!(check.report().total, 45 * 44 / 2);
+    assert_eq!(check.report().next, None);
+    assert_eq!(check.report().next_offset, None);
+    let stale_page = check.report_page(Page { fingerprint: Some(first.fingerprint), ..Page::default() }).unwrap();
+    assert_eq!(stale_page.stale, Some(true));
+    assert_eq!(stale_page.violations, check.report().violations);
+
+    // Invalid page bounds are refused before building a report.
+    assert!(matches!(check.report_page(Page { limit: 0, ..Page::default() }), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(check.report_page(Page { limit: MAX_LISTED + 1, ..Page::default() }), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(check.report_page(Page { offset: MAX_PAGE_OFFSET as usize + 1, ..Page::default() }), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(check.report_page(Page { offset: 1, after: first.next, ..Page::default() }), Err(CommandError::InvalidParams(_))));
+}
+
+/// 4,096 disjoint courtyards build and update through the same-face bounds index without
+/// quadratic pair-key storage, and overlapping pairs keep `(i < j)` endpoint order whether
+/// one or both courtyards changed.
+#[test]
+fn four_thousand_ninety_six_disjoint_courtyards_use_indexed_pairs_without_key_table() {
+    let session = fixture();
+    let template = view(&session).footprints().nth(1).unwrap().into_owned();
+    let make = |index: usize, x_nm: i64, y_nm: i64, bottom: bool| {
+        let mut fp = template.clone();
+        fp.id = format!("footprint-{index}");
+        fp.bottom = bottom;
+        for graphic in &mut fp.graphics {
+            for point in &mut graphic.points {
+                point.x_nm += x_nm - template.position.x_nm;
+                point.y_nm += y_nm - template.position.y_nm;
+            }
+        }
+        Courtyard::capture(&fp).unwrap()
+    };
+    let grid = |i: usize| ((i % 64) as i64 * 10 * MM, (i / 64) as i64 * 10 * MM);
+    let mut courtyards: Vec<_> = (0..4_096)
+        .map(|i| {
+            let (x, y) = grid(i);
+            make(i, x, y, i % 2 == 1)
+        })
+        .collect();
+    let initial = Courtyards::full(courtyards.clone());
+    assert!(initial.pairs.iter().all(Vec::is_empty), "4,096 disjoint courtyards report no overlaps");
+
+    // Move later front courtyard 4000 onto unchanged earlier front courtyard 10 (endpoint order stays 10 before 4000),
+    // move both back courtyards 21 and 31 onto each other (both changed, reported once with 21 before 31),
+    // and move front courtyard 100 onto opposite-face back courtyard 101 (no overlap).
+    let (x10, y10) = grid(10);
+    let (x101, y101) = grid(101);
+    courtyards[4_000] = make(4_000, x10 + 200_000, y10, false);
+    courtyards[21] = make(21, 500 * MM, 500 * MM, true);
+    courtyards[31] = make(31, 500 * MM + 200_000, 500 * MM, true);
+    courtyards[100] = make(100, x101, y101, false);
+
+    let (updated, reused) = initial.update(courtyards.clone());
+    assert_eq!(reused, 4_096 - 4);
+    let expected = Courtyards::full(courtyards);
+    assert_eq!(updated.pairs, expected.pairs);
+    let reported: Vec<_> = updated.pairs.iter().enumerate().flat_map(|(i, list)| list.iter().map(move |(j, v)| (i, *j, v.items.clone()))).collect();
+    assert_eq!(
+        reported,
+        vec![
+            (10, 4_000, vec!["footprint-10".to_string(), "footprint-4000".to_string()]),
+            (21, 31, vec!["footprint-21".to_string(), "footprint-31".to_string()]),
+        ]
+    );
+
+    // Bounds conversion widens conservatively past 2^53 where i64->f64 rounds either way.
+    let round_down = (1_i64 << 53) + 1;
+    let round_up = (1_i64 << 53) + 3;
+    let wide = courtyard_bounds_f64([round_up, -round_down, round_down, -round_up]);
+    assert!((wide[0] as i128) <= i128::from(round_up));
+    assert!((wide[1] as i128) <= i128::from(-round_down));
+    assert!((wide[2] as i128) >= i128::from(round_down));
+    assert!((wide[3] as i128) >= i128::from(-round_up));
 }

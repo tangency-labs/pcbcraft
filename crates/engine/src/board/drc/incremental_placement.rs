@@ -2,13 +2,14 @@
 //!
 //! Each update captures the courtyards, legend ink, mask openings and holes of the whole
 //! board again, which takes time at least linear in the board (index builds are n log n);
-//! each changed courtyard is compared with every courtyard, and any copper change repeats
-//! every hole's copper window query, though not its measurements. The pair and gap
-//! decisions, the costly part, are repeated only where an input of that decision changed;
-//! every other finding is kept.
+//! each changed courtyard queries same-face courtyards with intersecting bounds, and any
+//! copper change repeats every hole's copper window query, though not its measurements.
+//! The pair and gap decisions, the costly part, are repeated only where an input of that
+//! decision changed (unless a family's captured order or rules force a full check); every
+//! other finding is kept.
 
 use super::{
-    Contour, Findings, Report, Violation,
+    Contour, Findings, MAX_LISTED, MAX_PAGE_OFFSET, Page, Report, Violation,
     courtyard::Courtyard,
     holes::{self, HoleCheck},
     silkscreen,
@@ -28,7 +29,8 @@ use uuid::Uuid;
 /// equal to the findings of those kinds in an ordinary design check of the same snapshot:
 /// `courtyard_overlap`, `silkscreen_clearance`, `silkscreen_unavailable`, `hole_to_hole` and
 /// `hole_to_copper`. Courtyard rule-area findings and every other kind stay with the ordinary
-/// design check. The report lists its own capped page of these findings, with exact totals.
+/// design check. [`Self::report`] lists the first capped page of these findings with exact
+/// totals, and [`Self::report_page`] reads any later page over the cached findings.
 pub struct PlacementCheck {
     query: ClearanceQuery,
     courtyards: Courtyards,
@@ -56,7 +58,7 @@ impl PlacementCheck {
         let courtyards = Courtyards::full(capture_courtyards(view));
         let silk = Silk::full(view);
         let holes = Holes::full(&query, view);
-        let report = report(&query, view, &courtyards, &silk, &holes);
+        let report = report(&query, view, &courtyards, &silk, &holes, Page::default());
         Ok(Self { query, courtyards, silk, holes, reused: PlacementReuse::default(), report })
     }
 
@@ -73,7 +75,7 @@ impl PlacementCheck {
         let (courtyards, reused_courtyards) = self.courtyards.update(capture_courtyards(view));
         let (silk, inks) = self.silk.update(view);
         let (holes, reused_holes) = self.holes.update(&self.query, &query, view);
-        self.report = report(&query, view, &courtyards, &silk, &holes);
+        self.report = report(&query, view, &courtyards, &silk, &holes, Page::default());
         self.reused = PlacementReuse { courtyards: reused_courtyards, inks, holes: reused_holes };
         self.courtyards = courtyards;
         self.silk = silk;
@@ -87,9 +89,31 @@ impl PlacementCheck {
         self.query.authority()
     }
 
-    /// The findings in the same order and representation as ordinary DRC.
+    /// The default first page of findings in the same order and representation as ordinary DRC.
+    /// When `next` or `next_offset` is present, read later pages from [`Self::report_page`].
     pub fn report(&self) -> &Report {
         &self.report
+    }
+
+    /// Build one page of the cached placement findings in the same canonical order as
+    /// [`Self::report`], continuing from an earlier report's `next` cursor or `next_offset`
+    /// without re-running the board checks. Validates page bounds to match [`Page::from_params`]:
+    /// `limit` must be in `1..=MAX_LISTED`, `offset` must be at most [`MAX_PAGE_OFFSET`], and
+    /// `offset` may not be combined with `after`.
+    pub fn report_page(&self, page: Page) -> Result<Report, CommandError> {
+        if page.limit == 0 || page.limit > MAX_LISTED {
+            return Err(CommandError::InvalidParams(format!("limit must be an integer from 1 to {MAX_LISTED}")));
+        }
+        if page.after.is_some() && page.offset != 0 {
+            return Err(CommandError::InvalidParams("give either offset or after, not both".into()));
+        }
+        if page.offset > MAX_PAGE_OFFSET as usize {
+            return Err(CommandError::InvalidParams(format!(
+                "offset must be an integer from 0 to {MAX_PAGE_OFFSET}; read later findings with after set to the report's next cursor"
+            )));
+        }
+        let view = self.query.complete_view()?;
+        Ok(report(&self.query, view, &self.courtyards, &self.silk, &self.holes, page))
     }
 
     /// What the last update kept from the prior result.
@@ -98,9 +122,10 @@ impl PlacementCheck {
     }
 }
 
-/// Push the families in the order of the design check, with its report rules and provenance.
-fn report(query: &ClearanceQuery, view: BoardView<'_>, courtyards: &Courtyards, silk: &Silk, holes: &Holes) -> Report {
-    let mut found = Findings::default();
+/// Push the families in the order of the design check, with its report rules and provenance,
+/// listing the requested page of the canonical finding order.
+fn report(query: &ClearanceQuery, view: BoardView<'_>, courtyards: &Courtyards, silk: &Silk, holes: &Holes, page: Page) -> Report {
+    let mut found = Findings::new(page);
     for (_, finding) in courtyards.pairs.iter().flatten() {
         found.push(finding.clone());
     }
@@ -136,8 +161,11 @@ fn unchanged<K: std::hash::Hash + Eq, T>(
 }
 
 /// Keep prior pairs between two unchanged items and decide again every pair with a changed or
-/// new item, among that item's `near` candidates (which must include every pair `measure`
-/// could report). A pair of two changed items is decided once.
+/// new item, among that item's `near` candidates. `near` must be symmetric (`j` in `near(i)`
+/// whenever `i` in `near(j)`), duplicate-free, and include every pair `measure` could report.
+/// Unordered pairs are measured once in `(i.min(j), i.max(j))` order without retaining keys
+/// for rejected pairs: when both endpoints changed, only the visit with `changed < other`
+/// measures the pair.
 fn carry_pairs(
     prior: &Pairs,
     previous: &[Option<usize>],
@@ -155,15 +183,14 @@ fn carry_pairs(
         let Some(old) = old else { continue };
         pairs[new].extend(prior[*old].iter().filter_map(|(j, finding)| Some((current[*j]?, finding.clone()))));
     }
-    let mut both_changed = BTreeSet::new();
     for changed in (0..previous.len()).filter(|&i| previous[i].is_none()) {
         for other in near(changed) {
-            let pair = (changed.min(other), changed.max(other));
-            if other == changed || (previous[other].is_none() && !both_changed.insert(pair)) {
+            if other == changed || (previous[other].is_none() && other < changed) {
                 continue;
             }
-            if let Some(finding) = measure(pair.0, pair.1) {
-                pairs[pair.0].push((pair.1, finding));
+            let (first, second) = (changed.min(other), changed.max(other));
+            if let Some(finding) = measure(first, second) {
+                pairs[first].push((second, finding));
             }
         }
     }
@@ -171,6 +198,48 @@ fn carry_pairs(
         list.sort_by_key(|(j, _)| *j);
     }
     pairs
+}
+
+/// Widen integer courtyard bounds into finite `f64` bounds so rounding never drops an
+/// overlapping pair.
+fn courtyard_bounds_f64(bounds: [i64; 4]) -> [f64; 4] {
+    let min = |v: i64| {
+        let f = v as f64;
+        if (f as i128) > i128::from(v) { f.next_down() } else { f }
+    };
+    let max = |v: i64| {
+        let f = v as f64;
+        if (f as i128) < i128::from(v) { f.next_up() } else { f }
+    };
+    [min(bounds[0]), min(bounds[1]), max(bounds[2]), max(bounds[3])]
+}
+
+/// Same-face bounds index for courtyards: front (0) and back (1), preserving capture order.
+struct CourtyardIndex {
+    faces: [(Vec<usize>, Tree); 2],
+}
+
+impl CourtyardIndex {
+    /// Index captured courtyards by placement side so pair queries visit only same-face
+    /// courtyards with intersecting bounds.
+    fn new(courtyards: &[Courtyard]) -> Self {
+        let mut sources = [Vec::new(), Vec::new()];
+        let mut bounds = [Vec::new(), Vec::new()];
+        for (index, courtyard) in courtyards.iter().enumerate() {
+            let side = usize::from(courtyard.bottom());
+            sources[side].push(index);
+            bounds[side].push(courtyard_bounds_f64(courtyard.bounds()));
+        }
+        let [front_src, back_src] = sources;
+        let [front_bounds, back_bounds] = bounds;
+        Self { faces: [(front_src, Tree::new(front_bounds)), (back_src, Tree::new(back_bounds))] }
+    }
+
+    /// Same-face courtyard indices whose bounds meet `courtyard`'s bounds, in ascending order.
+    fn candidates(&self, courtyard: &Courtyard) -> Vec<usize> {
+        let (source, tree) = &self.faces[usize::from(courtyard.bottom())];
+        tree.candidates(courtyard_bounds_f64(courtyard.bounds()), 0.0).into_iter().map(|i| source[i]).collect()
+    }
 }
 
 fn capture_courtyards(view: BoardView<'_>) -> Vec<Courtyard> {
@@ -190,7 +259,8 @@ impl Courtyards {
     }
 
     /// An overlap depends only on the two captured courtyards, so a pair of unchanged
-    /// courtyards keeps its finding. Each changed or new courtyard is compared with every other.
+    /// courtyards keeps its finding unless prior ids repeat or change order. Each changed or
+    /// new courtyard is compared against same-face courtyards with intersecting bounds.
     fn update(&self, courtyards: Vec<Courtyard>) -> (Self, usize) {
         let prior: Vec<_> = self.courtyards.iter().map(|courtyard| (courtyard.id(), courtyard)).collect();
         let Some(previous) = unchanged(&prior, courtyards.iter().map(|courtyard| (courtyard.id(), courtyard)), |a, b| a == b) else {
@@ -200,9 +270,16 @@ impl Courtyards {
         (Self::with(courtyards, &self.pairs, &previous), reused)
     }
 
+    /// Keep prior overlaps between unchanged courtyards and check each changed or new
+    /// courtyard against same-face courtyards with intersecting bounds.
     fn with(courtyards: Vec<Courtyard>, prior: &Pairs, previous: &[Option<usize>]) -> Self {
-        let count = courtyards.len();
-        let pairs = carry_pairs(prior, previous, |_| (0..count).collect(), |i, j| courtyards[i].overlap(&courtyards[j]));
+        let index = previous.iter().any(Option::is_none).then(|| CourtyardIndex::new(&courtyards));
+        let pairs = carry_pairs(
+            prior,
+            previous,
+            |i| index.as_ref().map_or_else(Vec::new, |index| index.candidates(&courtyards[i])),
+            |i, j| courtyards[i].overlap(&courtyards[j]),
+        );
         Self { courtyards, pairs }
     }
 }
