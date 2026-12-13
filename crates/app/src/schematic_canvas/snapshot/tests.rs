@@ -184,3 +184,18 @@ fn pictures_are_repeatable_in_both_themes() {
         |image: &Image| image.rgba().as_chunks::<4>().0.iter().map(|[r, g, b, _]| u64::from(*r) + u64::from(*g) + u64::from(*b)).sum::<u64>();
     assert!(brightness(&light) > brightness(&dark));
 }
+
+/// A region as wide as the coordinate range is framed whole: each edge lands on the picture's.
+#[test]
+fn the_widest_region_is_framed_whole() {
+    let session = sheet();
+    let project = session.snapshot().unwrap();
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(400., 400.));
+    let corner = |nm| pcbcraft_engine::Point { x_nm: nm, y_nm: nm };
+    let mut camera = Camera::default();
+    camera.frame_sheet(&project, Some([corner(i64::MIN), corner(i64::MAX)]), rect, 4.0);
+    for (nm, edge) in [(i64::MIN, 0.), (i64::MAX, 400.)] {
+        let at = camera.screen(corner(nm), rect);
+        assert!((at.x - edge).abs() < 1. && (at.y - edge).abs() < 1., "{at:?}");
+    }
+}
