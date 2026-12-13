@@ -4,7 +4,7 @@
 use egui::{Rect, Ui};
 use pcbcraft_chrome::{controls, properties, shell, units::Unit, workspace};
 use pcbcraft_engine::{
-    Project, Session, SheetTarget,
+    Project, Session,
     board::{
         correspondence::Source,
         view::{BoardTarget, BoardView},
@@ -516,13 +516,14 @@ impl PcbApp {
             self.views.active.camera.center_on(at);
             return;
         }
-        let Some(project) = self.session.project().map(|project| project.id()) else { return };
+        let Some(project) = self.session.project() else { return };
         let target = match place {
-            Place::Sheet(sheet) => DocumentTarget::Sheet(SheetTarget { project, sheet }),
-            Place::Board(board) => DocumentTarget::Board(BoardTarget { project, board }),
+            Place::Sheet(id) => project.sheets().map(|sheet| sheet.target).find(|sheet| sheet.id() == id).map(DocumentTarget::Sheet),
+            Place::Board(board) => Some(DocumentTarget::Board(BoardTarget { project: project.id(), board })),
         };
         let active = self.views.active.id();
-        match self.views.open_document(active, target, &self.session).and_then(|view| self.views.view_mut(view)) {
+        let shown = target.and_then(|target| self.views.open_document(active, target, &self.session));
+        match shown.and_then(|view| self.views.view_mut(view)) {
             Some(view) => view.camera.request_center(at),
             None => self.message = Some("The sheet or board of this comment no longer exists".into()),
         }

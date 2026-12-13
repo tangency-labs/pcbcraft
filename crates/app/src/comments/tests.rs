@@ -76,7 +76,8 @@ fn a_new_comment_attaches_to_the_selection_or_the_clicked_spot() {
     let mut h = commented();
     click(&mut h, "Add comment…");
     h.get_by_label("Click an object or a spot on the canvas");
-    let footprint = h.state().session.project().unwrap().board_view(h.state().views.active.board.target.unwrap()).unwrap().footprint_ids().next().unwrap();
+    let footprint =
+        h.state().session.project().unwrap().board_view(h.state().views.active.board.target.unwrap()).unwrap().footprint_ids().next().unwrap();
     let camera = &h.state().views.active.camera;
     let canvas = camera.schematic_rect().unwrap();
     // An empty part of the canvas, clear of the cards and the footprint.
