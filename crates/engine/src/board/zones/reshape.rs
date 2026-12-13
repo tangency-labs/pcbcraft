@@ -111,7 +111,7 @@ fn tidy(mut ring: Vec<Point>) -> Vec<Point> {
 /// dropped. A ring with the same corners as one of `kept` is returned exactly as it was.
 fn shapes(material: &Regions, kept: &[&Vec<Point>]) -> Result<Vec<Shape>, CommandError> {
     let ring = |edges: &[Edge]| -> Result<Vec<Point>, CommandError> {
-        let points = edges
+        let points: Vec<_> = edges
             .iter()
             .map(|edge| match edge {
                 Edge::Line { start_nm: [x, y] } => Ok(Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }),
