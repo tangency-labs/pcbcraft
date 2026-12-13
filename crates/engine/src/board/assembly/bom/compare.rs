@@ -287,18 +287,18 @@ impl Side {
     }
 
     /// Give the custom fields this side marked because of its notes the names they have in `other`,
-    /// a build without notes. A field is only known to be marked when `other` has the plain name;
-    /// then each further mark in that name is one too many as well. A field whose own name ends in
-    /// the mark keeps it.
+    /// a build without notes. The notes push a field with their name to the marked name, which
+    /// pushes a field that has that name to the next, and so on. A field is therefore only known
+    /// to be pushed when `other` has the name before it; any other field keeps its own marks.
     fn unmark(&mut self, other: &Self) {
         if !self.notes || other.notes {
             return;
         }
         let has = |name: &str| other.columns.iter().any(|column| column.eq_ignore_ascii_case(name));
-        for name in SUBSTITUTION_COLUMNS.into_iter().filter(|name| has(name)) {
+        for name in SUBSTITUTION_COLUMNS {
             let mut plain = name.to_owned();
-            // Ends at the first name this side lacks, so after at most one turn for each column.
-            loop {
+            // Each turn takes another column of `other`, so this ends.
+            while has(&plain) {
                 let marked = format!("{plain}{CUSTOM_FIELD_MARK}");
                 let Some(column) = self.columns.iter_mut().find(|column| column.eq_ignore_ascii_case(&marked)) else { break };
                 plain = std::mem::replace(column, plain);

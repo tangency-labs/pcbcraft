@@ -265,9 +265,12 @@ fn only_the_marks_a_build_added_are_taken_off() {
         Side::new(read(&format!("Reference,Value{header}{fields},Quantity\nR3,1k{row}{cells},1\n")).unwrap(), None).unwrap()
     };
     let (plain, marked, twice) = (",Substitution", ",Substitution (custom field)", ",Substitution (custom field) (custom field)");
-    for (without, with) in
-        [(plain.to_owned(), marked.to_owned()), (marked.to_owned(), marked.to_owned()), (format!("{plain}{marked}"), format!("{marked}{twice}"))]
-    {
+    for (without, with) in [
+        (plain.to_owned(), marked.to_owned()),
+        (marked.to_owned(), marked.to_owned()),
+        (format!("{plain}{marked}"), format!("{marked}{twice}")),
+        (format!("{plain}{twice}"), format!("{marked}{twice}")),
+    ] {
         let cells = if without.matches(',').count() == 2 { ",A,B" } else { ",A" };
         let same = |before: Side, after: Side| compare(before, after).unwrap().same();
         assert!(same(side(&without, cells, false), side(&with, cells, true)), "{without} and {with}");
