@@ -4,8 +4,9 @@
 views. Classes belong to the project, so schematic-only authoring does not need
 a physical board, footprint, stackup or material catalog. The form uses the
 [existing catalog](../formats/net-classes.md), [assignments](../formats/net-class-assignments.md) and
-[dimensional resolver](../formats/net-class-consumers.md). Its only saved vocabulary
-beyond them is the optional [class thermal settings](../formats/net-classes.md#class-thermal-settings).
+[dimensional resolver](../formats/net-class-consumers.md). Its saved vocabulary beyond dimensional rules consists of the optional
+[class thermal settings](../formats/net-classes.md#class-thermal-settings) and
+[maximum via count](../formats/net-classes.md#maximum-via-count).
 
 On **Class definitions**, choose an existing definition or **New class**, enter its
 name, and check the dimensions the class should contribute. Hard limits and routing
@@ -49,7 +50,9 @@ class preference replaces the baseline even when their values match.
 When an assigned class has thermal settings, a **Zone connections** table shows
 the agreed value and the classes it comes from, **Zone setting** where no class
 has an opinion, and **Classes disagree** under a conflict notice where assigned
-classes differ, in which case each zone's own setting applies.
+classes differ, in which case each zone's own setting applies. When an assigned
+class sets a maximum via count, a **Topology** table shows the strictest
+applicable limit and the contributing classes.
 **Saved assignment origins** shows the net identities retained through topology
 reconciliation. These are the same
 sources available through `nets.inspect_classes`, `net_classes.resolve` and the

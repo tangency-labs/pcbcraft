@@ -34,6 +34,25 @@ pub(crate) fn parse_thermal(value: &Value) -> Result<Thermal, CommandError> {
     Ok(thermal)
 }
 
+/// Optional per-net maximum via count schema; `null` clears an existing limit on update.
+pub(crate) fn max_via_count_schema() -> Value {
+    json!({"type":["integer","null"],"minimum":0,"maximum":MAX_VIA_COUNT})
+}
+
+/// Parse and range-check an optional maximum via count; `null` clears any class opinion.
+pub(crate) fn parse_max_via_count(value: &Value) -> Result<Option<u32>, CommandError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(count) = value.as_u64() else {
+        return Err(CommandError::InvalidParams(format!("max_via_count must be null or an integer from 0 to {MAX_VIA_COUNT}.")));
+    };
+    let count =
+        u32::try_from(count).map_err(|_| CommandError::InvalidParams(format!("max_via_count must be an integer from 0 to {MAX_VIA_COUNT}.")))?;
+    validate_max_via_count(Some(count)).map_err(CommandError::InvalidParams)?;
+    Ok(Some(count))
+}
+
 /// Explicit sets may be empty; repetitions are rejected at the command boundary.
 pub(crate) fn set_schema() -> Value {
     json!({"type":"array","maxItems":MAX_CLASSES,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
@@ -103,18 +122,23 @@ impl Session {
                 Some(value) => parse_thermal(value)?,
                 None => catalog.get(id).map(|class| class.thermal).unwrap_or_default(),
             };
+            // Omitted `max_via_count` keeps the current limit; `null` clears it.
+            let max_via_count = match params.get("max_via_count") {
+                Some(value) => parse_max_via_count(value)?,
+                None => catalog.get(id).and_then(|class| class.max_via_count),
+            };
             let revision = if command == CREATE {
                 1
             } else {
                 let previous = catalog.get(id).ok_or_else(|| CommandError::NotFound("Unknown net class.".into()))?;
-                if previous.name == name && previous.rules == rules && previous.thermal == thermal {
+                if previous.name == name && previous.rules == rules && previous.thermal == thermal && previous.max_via_count == max_via_count {
                     return Ok(());
                 }
                 previous.revision.checked_add(1).ok_or_else(|| CommandError::CapExceeded("Class revision exhausted.".into()))?
             };
             let authored_intent = catalog.get(id).map(|class| class.authored_intent.clone()).unwrap_or_default();
             catalog.definitions.retain(|class| class.id != id);
-            catalog.definitions.push(Definition { id, revision, name, rules, authored_intent, thermal });
+            catalog.definitions.push(Definition { id, revision, name, rules, authored_intent, thermal, max_via_count });
         }
         catalog.definitions.sort_by_key(|class| class.id);
         // Adding the first or removing the last thermal setting selects the catalog format.

@@ -262,6 +262,11 @@ pub enum Kind {
     /// The optional solder mask sliver rule could not resolve or measure an opening, so the
     /// check is incomplete.
     MaskSliverUnavailable,
+    /// A routed net carries more vias than its net-class maximum via count allows.
+    ViaCount,
+    /// A net with a maximum via count could not be measured (incomplete, shorted, looped,
+    /// connected through a copper pour, or unresolved topology).
+    ViaCountUnavailable,
     RuleArea,
 }
 
@@ -435,9 +440,9 @@ impl Findings {
 /// connectivity, say), report one `UnconnectedUnavailable` finding with the reason instead,
 /// so a board whose connections were not checked never looks fully routed. A board without
 /// footprints has nothing to connect.
-fn push_unrouted(view: BoardView<'_>, ratsnest: Result<super::ratsnest::Ratsnest, String>, found: &mut Findings) {
+fn push_unrouted(view: BoardView<'_>, ratsnest: &Result<super::ratsnest::Ratsnest, String>, found: &mut Findings) {
     let lines = match ratsnest {
-        Ok(ratsnest) => ratsnest.lines,
+        Ok(ratsnest) => &ratsnest.lines,
         Err(reason) => {
             if view.footprints().next().is_some() {
                 found.push(Violation {
@@ -453,7 +458,7 @@ fn push_unrouted(view: BoardView<'_>, ratsnest: Result<super::ratsnest::Ratsnest
     };
     let baseline = view.project().board.baseline.as_deref();
     let mut names: BTreeMap<usize, Option<String>> = BTreeMap::new();
-    for line in &lines {
+    for line in lines {
         let name = names.entry(line.net).or_insert_with(|| baseline.and_then(|baseline| baseline.net_name(line.net))).clone();
         found.push(unrouted(name, line));
     }
@@ -798,7 +803,9 @@ impl BoardView<'_> {
             }
         }
 
-        push_unrouted(self, self.ratsnest(), &mut found);
+        let ratsnest = self.ratsnest();
+        push_unrouted(self, &ratsnest, &mut found);
+        let ratsnest_summary = via_count::RatsnestSummary::from_ratsnest(self, &ratsnest);
 
         let keepouts = CopperKeepouts::new(self);
         match &keepouts {
@@ -817,6 +824,8 @@ impl BoardView<'_> {
         while !slivers.step(4096, &mut found) {}
         let mut drills = holes::HoleCheck::new(self, &geometry, holes, &effective.hole_spacing);
         while !drills.step(&geometry, 4096, &mut found) {}
+        let mut via_counts = via_count::ViaCountCheck::new(self, &geometry, members, ratsnest_summary);
+        while !via_counts.step(self, &geometry, fill.as_ref(), 4096, &mut found) {}
 
         found.finish(self, effective, class_rules)
     }
@@ -1776,6 +1785,10 @@ mod hole_tests;
 
 #[cfg(test)]
 mod mask_tests;
+
+mod via_count;
+#[cfg(test)]
+mod via_count_tests;
 
 mod courtyard;
 mod holes;

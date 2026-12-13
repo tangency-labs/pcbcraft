@@ -6,10 +6,11 @@ mod resolve;
 mod tests;
 
 use crate::{Project, board::track};
-pub(crate) use commands::{parse_set, parse_thermal, rules_schema, set_schema, thermal_schema};
+pub(crate) use commands::{max_via_count_schema, parse_max_via_count, parse_set, parse_thermal, rules_schema, set_schema, thermal_schema};
 pub(crate) use resolve::pair_clearance;
 pub use resolve::{
     Conflict, Contribution, ContributionStatus, PairResolution, Resolution, Source, ThermalContribution, ThermalResolution, ThermalSetting,
+    ViaCountContribution, ViaCountResolution,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +18,8 @@ use uuid::Uuid;
 
 /// Bound authored catalog and request work independently of schematic or board size.
 pub const MAX_CLASSES: usize = 256;
+/// Largest per-net maximum via count a class may author; 0 forbids vias on the net.
+pub const MAX_VIA_COUNT: u32 = 1000;
 /// Create a class with a fresh stable identity.
 pub const CREATE: &str = "net_classes.create";
 /// Replace a class's name and sparse dimensional rules, retaining its identity.
@@ -146,6 +149,10 @@ pub const FORMAT: &str = "pcbcraft-net-classes/1";
 /// [`FORMAT`] plus the optional `thermal` object on a definition, so builds that know only
 /// format 1 refuse the settings by version instead of dropping them.
 pub const THERMAL_FORMAT: &str = "pcbcraft-net-classes/2";
+/// Catalog format written only when at least one class sets a maximum via count. It is
+/// [`THERMAL_FORMAT`] plus the optional `max_via_count` field on a definition, so earlier
+/// builds refuse the limit by version instead of dropping it.
+pub const VIA_COUNT_FORMAT: &str = "pcbcraft-net-classes/3";
 
 /// Sparse class thermal intent for pads that join a zone of a net in the class. It mirrors the
 /// zone's own `connection`, `thermal_gap_nm` and `spoke_width_nm` settings, which it replaces for
@@ -181,6 +188,14 @@ pub fn validate_thermal(thermal: &Thermal) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuse maximum via counts outside the supported range. `None` means no class opinion.
+pub fn validate_max_via_count(max_via_count: Option<u32>) -> Result<(), String> {
+    if max_via_count.is_some_and(|count| count > MAX_VIA_COUNT) {
+        return Err(format!("max_via_count must be an integer from 0 to {MAX_VIA_COUNT}."));
+    }
+    Ok(())
+}
+
 /// One independently revisioned rule set, addressed by UUID rather than display name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -193,9 +208,12 @@ pub struct Definition {
     /// Electrical values authored on this class, independent of dimensional routing rules.
     #[serde(default, skip_serializing_if = "crate::nets::intent::IntentV1::is_empty", deserialize_with = "crate::nets::intent::stored")]
     pub(crate) authored_intent: crate::nets::intent::IntentV1,
-    /// Zone connection intent for pads of this class's nets; stored only in [`THERMAL_FORMAT`].
+    /// Zone connection intent for pads of this class's nets; stored in [`THERMAL_FORMAT`] and newer.
     #[serde(default, skip_serializing_if = "Thermal::is_empty")]
     pub thermal: Thermal,
+    /// Optional maximum number of vias allowed on each net in this class; stored only in [`VIA_COUNT_FORMAT`].
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub max_via_count: Option<u32>,
 }
 
 /// Reject repeated dimensional keys before JSON decoding can silently replace authored intent.
@@ -285,24 +303,43 @@ impl Catalog {
         self.definitions.iter().any(|class| !class.thermal.is_empty())
     }
 
-    /// The oldest catalog format that expresses the content: [`THERMAL_FORMAT`] when any class
-    /// carries thermal settings, otherwise [`FORMAT`], so catalogs without them keep their bytes.
+    /// Whether any class carries a maximum via count, which selects [`VIA_COUNT_FORMAT`].
+    pub fn has_max_via_count(&self) -> bool {
+        self.definitions.iter().any(|class| class.max_via_count.is_some())
+    }
+
+    /// The oldest catalog format that expresses the content: [`VIA_COUNT_FORMAT`] when any class
+    /// carries a maximum via count, else [`THERMAL_FORMAT`] when any carries thermal settings,
+    /// otherwise [`FORMAT`], so catalogs without newer settings keep their bytes.
     pub fn content_format(&self) -> &'static str {
-        if self.has_thermal() { THERMAL_FORMAT } else { FORMAT }
+        if self.has_max_via_count() {
+            VIA_COUNT_FORMAT
+        } else if self.has_thermal() {
+            THERMAL_FORMAT
+        } else {
+            FORMAT
+        }
     }
 
     /// Validate the complete bounded catalog before adoption. Duplicate IDs never overwrite
-    /// records. The stored format must be the one its content selects: format 2 requires a class
-    /// with thermal settings and format 1 refuses them, so each catalog has one encoding.
+    /// records. The stored format must be the one its content selects, so each catalog has one encoding.
     pub fn validate(&self) -> Result<(), String> {
+        if matches!(self.format.as_str(), FORMAT | THERMAL_FORMAT) && self.has_max_via_count() {
+            return Err(format!("Class maximum via count requires {VIA_COUNT_FORMAT}."));
+        }
         if self.format == FORMAT && self.has_thermal() {
             return Err(format!("Class thermal settings require {THERMAL_FORMAT}."));
         }
         if self.format == THERMAL_FORMAT && !self.has_thermal() {
             return Err(format!("Unsupported net-class format: {THERMAL_FORMAT} requires class thermal settings."));
         }
+        if self.format == VIA_COUNT_FORMAT && !self.has_max_via_count() {
+            return Err(format!("Unsupported net-class format: {VIA_COUNT_FORMAT} requires a class maximum via count."));
+        }
         crate::named_catalog::validate(&self.format, self.content_format(), "net-class", "class", &self.definitions)?;
-        self.definitions.iter().try_for_each(|class| validate_rules(&class.rules).and_then(|()| validate_thermal(&class.thermal)))
+        self.definitions.iter().try_for_each(|class| {
+            validate_rules(&class.rules).and_then(|()| validate_thermal(&class.thermal)).and_then(|()| validate_max_via_count(class.max_via_count))
+        })
     }
 
     /// Resolve an exact class identity. Names and vector positions are never lookup authority.

@@ -74,6 +74,11 @@ pub(super) const SIMULATION_SETUP_PROJECT_FORMAT: &str = "pcbcraft-project/74";
 /// settings, which it requires. Written only while a class has them, so earlier readers report a
 /// newer file instead of an unknown class field, and other projects keep their header.
 pub(crate) const CLASS_THERMAL_PROJECT_FORMAT: &str = "pcbcraft-project/75";
+/// Project/75 (each of its optional records still optional, including class thermal settings)
+/// plus net classes with a maximum via count, which it requires. Written only while a class sets
+/// one, so earlier readers report a newer file instead of an unknown class field, and other
+/// projects keep their header.
+pub(crate) const CLASS_VIA_COUNT_PROJECT_FORMAT: &str = "pcbcraft-project/77";
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
 const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
@@ -401,6 +406,7 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | VARIABLE_NET_PROJECT_FORMAT
                     | SIMULATION_SETUP_PROJECT_FORMAT
                     | CLASS_THERMAL_PROJECT_FORMAT
+                    | CLASS_VIA_COUNT_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
@@ -415,7 +421,9 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
         simulation_setup: Option<bool>,
     }
     serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
-        header.format == SIMULATION_SETUP_PROJECT_FORMAT || (header.format == CLASS_THERMAL_PROJECT_FORMAT && header.simulation_setup == Some(true))
+        header.format == SIMULATION_SETUP_PROJECT_FORMAT
+            || (matches!(header.format.as_str(), CLASS_THERMAL_PROJECT_FORMAT | CLASS_VIA_COUNT_PROJECT_FORMAT)
+                && header.simulation_setup == Some(true))
     })
 }
 
@@ -431,6 +439,7 @@ fn substitutes_pin_models(project: &Project) -> bool {
 }
 
 /// Select the oldest current envelope that represents all authored data.
+#[allow(clippy::too_many_arguments)]
 fn project_write_format_for(
     has_variants: bool,
     has_pinned_models: bool,
@@ -439,8 +448,11 @@ fn project_write_format_for(
     has_variable_names: bool,
     has_simulation_setup: bool,
     has_class_thermal: bool,
+    has_class_via_count: bool,
 ) -> &'static str {
-    if has_class_thermal {
+    if has_class_via_count {
+        CLASS_VIA_COUNT_PROJECT_FORMAT
+    } else if has_class_thermal {
         CLASS_THERMAL_PROJECT_FORMAT
     } else if has_simulation_setup {
         SIMULATION_SETUP_PROJECT_FORMAT
@@ -479,6 +491,7 @@ fn project_write_format(project: &Project) -> &'static str {
         has_variable_net_names(project),
         !project.simulation_setups.is_empty(),
         project.net_classes.has_thermal(),
+        project.net_classes.has_max_via_count(),
     )
 }
 
@@ -674,7 +687,8 @@ impl ProjectDocument {
             | STORAGE_PROJECT_FORMAT
             | VARIABLE_NET_PROJECT_FORMAT
             | SIMULATION_SETUP_PROJECT_FORMAT
-            | CLASS_THERMAL_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | CLASS_THERMAL_PROJECT_FORMAT
+            | CLASS_VIA_COUNT_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -999,11 +1013,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Project/73 adds variable electrical names. Project/74 adds sheet Simulation setups.
     // Project/75 accepts every project/74 record, each of them optional, and requires a class
     // with thermal settings; its `simulation_setup` field says whether the setup document exists.
+    let class_via_count_format = project.format == CLASS_VIA_COUNT_PROJECT_FORMAT;
     let class_thermal_format = project.format == CLASS_THERMAL_PROJECT_FORMAT;
-    let variable_format = class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
+    let variable_format = class_via_count_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
     let setup_format = match (project.format.as_str(), project.simulation_setup) {
-        (SIMULATION_SETUP_PROJECT_FORMAT, None) | (CLASS_THERMAL_PROJECT_FORMAT, Some(true)) => true,
-        (CLASS_THERMAL_PROJECT_FORMAT, Some(false)) => {
+        (SIMULATION_SETUP_PROJECT_FORMAT, None) | (CLASS_THERMAL_PROJECT_FORMAT | CLASS_VIA_COUNT_PROJECT_FORMAT, Some(true)) => true,
+        (CLASS_THERMAL_PROJECT_FORMAT | CLASS_VIA_COUNT_PROJECT_FORMAT, Some(false)) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
         }
         (format, Some(_)) => return Err(format!("{ENTRY_POINT}: simulation_setup not allowed in {format}.")),
@@ -1453,7 +1468,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if !current_format && (net_intent || class_intent) {
         return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
     }
-    if class_thermal_format != net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal) {
+    let has_via_count = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_max_via_count);
+    if class_via_count_format != has_via_count {
+        return Err(format!("Class maximum via count requires {CLASS_VIA_COUNT_PROJECT_FORMAT}, and that format requires it."));
+    }
+    if !class_via_count_format && class_thermal_format != net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal) {
         return Err(format!("Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, and that format requires them."));
     }
     let has_numbers = stored_registry.is_some_and(crate::nets::Registry::has_generated_numbers);
@@ -3058,7 +3077,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = CLASS_THERMAL_PROJECT_FORMAT;
+    const NEWEST: &'static str = CLASS_VIA_COUNT_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3627,6 +3646,7 @@ impl DocumentsEncoder {
                         self.header.has_variable_names,
                         !p.simulation_setups.is_empty(),
                         p.net_classes.has_thermal(),
+                        p.net_classes.has_max_via_count(),
                     );
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
@@ -3697,7 +3717,7 @@ impl DocumentsEncoder {
                     if !p.model_storage.is_default() {
                         writeln!(self.bytes, "  \"model_storage\": {},", p.model_storage.encode()?).map_err(|e| e.to_string())?;
                     }
-                    if p.net_classes.has_thermal() && !p.simulation_setups.is_empty() {
+                    if (p.net_classes.has_thermal() || p.net_classes.has_max_via_count()) && !p.simulation_setups.is_empty() {
                         self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
                     }
                     write_parameters(&mut self.bytes, &p.parameters)?;

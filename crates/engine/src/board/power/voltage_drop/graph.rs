@@ -425,6 +425,22 @@ pub(crate) fn topology(view: BoardView<'_>, membership: usize, persistent_net: O
 /// One authored zone with its outline material, or the kernel's refusal of that outline.
 type ZoneOutline<'a> = (&'a Zone, Result<Regions, String>);
 
+/// Owned or borrowed board geometry so callers like DRC can reuse geometry already built.
+enum CopperGeometry<'a> {
+    Owned(BoardGeometry),
+    Borrowed(&'a BoardGeometry),
+}
+
+impl CopperGeometry<'_> {
+    /// Read the underlying board geometry regardless of ownership.
+    fn as_ref(&self) -> &BoardGeometry {
+        match self {
+            Self::Owned(geometry) => geometry,
+            Self::Borrowed(geometry) => geometry,
+        }
+    }
+}
+
 /// Board-wide inputs of [`topology`], prepared once and shared by every net a request
 /// examines: the board geometry with its routed items, the zone fill, the authored copper by
 /// identity and each net membership's items. Building a net's topology from them costs that
@@ -432,7 +448,7 @@ type ZoneOutline<'a> = (&'a Zone, Result<Regions, String>);
 /// per preparation; the cache makes this type single-threaded.
 pub(crate) struct BoardCopper<'a> {
     view: BoardView<'a>,
-    geometry: BoardGeometry,
+    geometry: CopperGeometry<'a>,
     fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
     tracks: BTreeMap<Uuid, &'a Track>,
     arcs: BTreeMap<Uuid, &'a ArcTrack>,
@@ -445,27 +461,52 @@ pub(crate) struct BoardCopper<'a> {
 }
 
 impl<'a> BoardCopper<'a> {
-    /// Build the board geometry and indexes once; refuses a board whose geometry is invalid.
-    pub(crate) fn prepare(view: BoardView<'a>) -> Result<Self, CommandError> {
-        #[cfg(test)]
-        PREPARED.with(|count| count.set(count.get() + 1));
-        let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
+    /// Index non-mechanical items by intended net membership for fast per-net topology lookups.
+    fn index_memberships(geometry: &BoardGeometry) -> BTreeMap<usize, Vec<usize>> {
         let mut by_membership: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (index, item) in geometry.items.iter().enumerate().filter(|(_, item)| !item.mechanical) {
             for &net in &item.intended_nets {
                 by_membership.entry(net).or_default().push(index);
             }
         }
+        by_membership
+    }
+
+    /// Build the board geometry and indexes once; refuses a board whose geometry is invalid.
+    pub(crate) fn prepare(view: BoardView<'a>) -> Result<Self, CommandError> {
+        #[cfg(test)]
+        PREPARED.with(|count| count.set(count.get() + 1));
+        let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
+        let by_membership = Self::index_memberships(&geometry);
         Ok(Self {
             view,
             fill: view.filled_zones().and_then(|result| result.ok()),
             tracks: view.tracks().iter().map(|track| (track.id, track)).collect(),
             arcs: view.arc_tracks().iter().map(|arc| (arc.id, arc)).collect(),
             vias: view.vias().iter().map(|via| (via.id, via)).collect(),
-            geometry,
+            geometry: CopperGeometry::Owned(geometry),
             by_membership,
             outlines: OnceCell::new(),
         })
+    }
+
+    /// Reuse board geometry and optional zone fill already prepared by the caller (such as DRC).
+    pub(in crate::board) fn from_geometry(
+        view: BoardView<'a>,
+        geometry: &'a BoardGeometry,
+        fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
+    ) -> Self {
+        let by_membership = Self::index_memberships(geometry);
+        Self {
+            view,
+            fill,
+            tracks: view.tracks().iter().map(|track| (track.id, track)).collect(),
+            arcs: view.arc_tracks().iter().map(|arc| (arc.id, arc)).collect(),
+            vias: view.vias().iter().map(|via| (via.id, via)).collect(),
+            geometry: CopperGeometry::Borrowed(geometry),
+            by_membership,
+            outlines: OnceCell::new(),
+        }
     }
 
     /// Every authored zone with its outline material, built on the first call. A refused
@@ -479,13 +520,14 @@ impl<'a> BoardCopper<'a> {
     /// of fill contacts while no completed fill is current. Candidates come from the
     /// membership's prepared items, so this costs the net's copper times its zones. A refused
     /// outline or contact test of a `net` zone is an `Unavailable` error.
-    fn outline_contacts(&self, membership: usize, net: Uuid) -> Result<BTreeSet<usize>, CommandError> {
+    pub(crate) fn outline_contacts(&self, membership: usize, net: Uuid) -> Result<BTreeSet<usize>, CommandError> {
+        let geometry = self.geometry.as_ref();
         let mut touched = BTreeSet::new();
         let items = self.by_membership.get(&membership).map(Vec::as_slice).unwrap_or_default();
         for (zone, outline) in self.outlines().iter().filter(|(zone, _)| zone.net == net) {
             let outline = outline.as_ref().map_err(|error| CommandError::Unavailable(error.clone()))?;
             for &index in items {
-                let item = &self.geometry.items[index];
+                let item = &geometry.items[index];
                 if touched.contains(&index) || !item.layers.iter().any(|layer| zone.layers.contains(layer)) {
                     continue;
                 }
@@ -513,6 +555,7 @@ pub(crate) fn topology_in(
     zones: ZoneCopper,
 ) -> Result<Topology, CommandError> {
     let BoardCopper { view, geometry, fill, tracks, arcs, vias, by_membership, outlines: _ } = copper;
+    let geometry = geometry.as_ref();
     let fill = match zones {
         ZoneCopper::Ignore => None,
         _ => fill.as_ref(),
