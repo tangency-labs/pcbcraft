@@ -1872,12 +1872,18 @@ fn metered_board_drawing_checks_select_curved_format_and_stop_at_a_code() {
     assert_eq!(encode_documents(decode_documents(&curved_docs).unwrap()).unwrap(), curved_docs);
 
     // A code settles the highest header a drawing needs, so nothing after it is read.
-    let mut coded = (*curved).clone();
-    let silkscreen = s.project().unwrap().boards().next().unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen);
+    let mut laid_out = Session::default();
+    laid_out.apply("project.new", &json!({"name":"Metered code check","create_board":true})).unwrap();
+    apply(&mut laid_out, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let layers = laid_out.project().unwrap().boards().next().unwrap().layers();
+    let silkscreen = layers.into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen).unwrap().id;
+    for index in 0..5_i64 {
+        apply(&mut laid_out, ADD_DRAWING, json!({"layer":silkscreen,"points":straight_points(index),"closed":false}));
+    }
+    let mut coded = (*laid_out.snapshot().unwrap()).clone();
     let item = &mut Arc::make_mut(&mut coded.board).drawings.as_mut().unwrap().items[3];
     item.points.truncate(1);
     item.stroke_nm = None;
-    item.layer = silkscreen.unwrap().id;
     item.code = Some(serde_json::from_value(json!({"symbology":"qr","content":"A1","module_nm":250_000})).unwrap());
     let mut encoder = DocumentsEncoder::new(Arc::new(coded));
     let mut seen_code = Vec::new();
