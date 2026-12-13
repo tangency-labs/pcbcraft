@@ -1572,13 +1572,14 @@ fn bad_swaps_are_refused_without_an_edit() {
     assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, original));
 }
 
-/// A swap that turns a part out of a gap dimension is refused, and can be reviewed and accepted.
+/// A swap that flips and turns a part out of a gap dimension is refused, and can be reviewed and
+/// accepted. Without the flip the other part of the gap turns along.
 #[test]
 fn a_swap_that_loses_a_gap_can_be_previewed() {
     use crate::board::relations::{commands, tests as relations};
     let mut s = relations::fixture(false);
     let first = s.project().unwrap().board.footprints()[0].clone();
-    let turned = json!({"footprint":format!("footprint-{}", first.id),"x_nm":first.x_nm,"y_nm":first.y_nm,"rotation":90});
+    let turned = json!({"footprint":format!("footprint-{}", first.id),"x_nm":first.x_nm,"y_nm":first.y_nm,"rotation":90,"side":"back"});
     relations::run(&mut s, SET_FOOTPRINT_TRANSFORM, turned).unwrap();
     let (a, b) = (relations::pick(&mut s, 1, "pad.edge", Some("1")), relations::pick(&mut s, 2, "pad.edge", Some("1")));
     let gap = relations::add(&mut s, "gap", a, b);
