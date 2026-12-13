@@ -3098,7 +3098,7 @@ impl Versioned for SheetDocument {
 
 impl Versioned for BoardDocument {
     // The highest board format number this reader knows; the newer-format refusal compares numbers.
-    const NEWEST: &'static str = CODE_DRAWING_BOARD_FORMAT;
+    const NEWEST: &'static str = PARALLEL_RUN_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
