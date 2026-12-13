@@ -33,8 +33,9 @@ number, or starts with 5. It is one undo step.
 another sheet, also while the references are not shown. Each entry in
 `page_references.labels` has its `sheet`, `kind` (`global_label`,
 `hierarchical_label` or `sheet_pin`), `endpoint`, `name`, up to `limit` `places`
-with `sheet`, `page` and `zone`, and `more`, the number of further places. An
-optional `sheet` keeps that sheet's labels.
+with `sheet` and `page`, and `more`, the number of further places. A place also
+has `zone` when its page has a frame and it lies inside it. An optional `sheet`
+keeps that sheet's labels.
 
 ## Storage
 
