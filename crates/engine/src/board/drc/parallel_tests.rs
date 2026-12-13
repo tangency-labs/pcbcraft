@@ -140,7 +140,7 @@ fn neighbouring_layers_have_their_own_limit() {
     for (below, expected) in [(1, 1), (2, 0)] {
         let mut s = fixture(4);
         route(&mut s, 5, &[(8 * MM, 10 * MM), (38 * MM, 10 * MM)]);
-        let layers = copper_layers(&s);
+        let layers = crate::board::padstack::copper_order(view(&s).setup().unwrap());
         route(&mut s, 15, &[]);
         let at = Point { x_nm: 8 * MM, y_nm: 15 * MM };
         apply(&mut s, ADD_VIA, json!({"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000}));

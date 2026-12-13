@@ -25994,6 +25994,55 @@
             },
             "type": "object"
           },
+          "parallel_runs": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "classes": {
+                  "items": {
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "format": "uuid",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "gap_nm": {
+                  "maximum": 987300000,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "layers": {
+                  "enum": [
+                    "same",
+                    "neighboring"
+                  ]
+                },
+                "length_nm": {
+                  "maximum": 987300000,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "classes",
+                "layers",
+                "gap_nm",
+                "length_nm"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "uniqueItems": true
+          },
           "rules": {
             "oneOf": [
               {
