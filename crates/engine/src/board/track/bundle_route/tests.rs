@@ -203,6 +203,9 @@ fn refuses_requests_it_cannot_route_cleanly() {
     assert!(refused(&mut f, params).contains("ends[1] is on"), "an end on another net");
     let params = with(&f, "ends", json!([f.ends[0], f.ends[1]]));
     assert!(refused(&mut f, params).contains("one entry for each entry of starts"));
+    let params = with(&f, "gap_nm", json!(199_999));
+    let error = refused(&mut f, params);
+    assert!(error.contains("gap_nm 199999 is below the 200000 nm clearance between"), "{error}");
     let params = with(&f, "gap_nm", json!(150_000));
     assert!(refused(&mut f, params).contains("below the 200000 nm clearance between"));
     let params = with(&f, "width_nm", json!(50_000));
@@ -228,4 +231,42 @@ fn refuses_requests_it_cannot_route_cleanly() {
     let reference = view(&f.s).footprints().find(|footprint| footprint.id == rows[0]).unwrap().reference.to_string();
     let params = request(&f, &straight);
     assert!(refused(&mut f, params).contains(&format!("of {reference}")));
+}
+
+/// On a 45° line rounding can give two tracks more than the asked gap. A gap below the clearance
+/// is refused all the same, and a bundle without members is refused instead of planned.
+#[test]
+fn the_plan_compares_the_asked_gap_and_counts_its_members() {
+    let member = |start: Point| Member { start, end: None, width_nm: 200_000 };
+    let line = [p(0, 0), p(10 * MM, 10 * MM)];
+    let members = [member(p(141_422, -141_422)), member(p(-141_421, 141_421))];
+    assert!(plan(&members, &line, 200_000, |_, _| 200_000).is_ok());
+    let refusal = plan(&members, &line, 199_999, |_, _| 200_000).unwrap_err();
+    assert!(matches!(refusal, Refusal::Close { clearance_nm: 200_000, .. }), "{refusal:?}");
+    assert_eq!(plan(&[], &line, 200_000, |_, _| 200_000).unwrap_err(), Refusal::Count(0));
+    assert_eq!(plan(&members[..1], &line, 200_000, |_, _| 200_000).unwrap_err(), Refusal::Count(1));
+}
+
+/// A pad whose copper on the layer lies beside the pad's own point is refused: the track would
+/// start in empty space.
+#[test]
+fn refuses_a_start_whose_copper_is_elsewhere() {
+    use crate::board::{
+        definition::PadShape,
+        padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
+    };
+    let mut f = fixture(2, 2 * MM, p(30 * MM, 5 * MM));
+    let line = [p(9 * MM, 6 * MM), p(26 * MM, 6 * MM)];
+    let footprint = f.starts[0]["footprint"].as_str().unwrap().to_owned();
+    let mut pad = view(&f.s).pad_properties(&footprint, "2").unwrap().effective.clone();
+    let geometry = LandGeometry { width_nm: 400_000, height_nm: 400_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 };
+    let land = OffsetLand { geometry, offset: p(0, -4 * MM) };
+    pad.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land } }],
+        ..PadStack::default()
+    }));
+    apply(&mut f.s, SET_PAD_PROPERTIES, json!({"footprint":footprint,"pad":"2","properties":pad}));
+    let params = request(&f, &line);
+    let error = refused(&mut f, params);
+    assert!(error.contains("starts[0]: ") && error.contains("beside the pad's own point"), "{error}");
 }

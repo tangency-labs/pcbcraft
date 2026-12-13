@@ -113,12 +113,48 @@ fn lanes_keep_every_pitch_around_corners() {
             for vertex in [segment, segment + 1] {
                 let apart =
                     -from_line(line[segment], line[segment + 1], pair[1][vertex]) + from_line(line[segment], line[segment + 1], pair[0][vertex]);
-                assert!((pitch - 1e-3..pitch + 2.).contains(&apart), "segment {segment}: {apart} nm apart, not {pitch}");
+                assert!((pitch - 1e-3..pitch + 6.).contains(&apart), "segment {segment}: {apart} nm apart, not {pitch}");
             }
         }
     }
     let (left, right) = (from_line(line[0], line[1], lanes[0][0]), from_line(line[0], line[1], lanes[4][0]));
-    assert!((left + right).abs() < 10., "the bundle is centred on the line: {left} and {right}");
+    assert!((left + right).abs() < 20., "the bundle is centred on the line: {left} and {right}");
+}
+
+/// The shortest distance between two segments, measured from their ends in plain floating point.
+fn apart(a: [Point; 2], b: [Point; 2]) -> f64 {
+    let to_segment = |from: Point, [start, end]: [Point; 2]| {
+        let (dx, dy) = ((end.x_nm - start.x_nm) as f64, (end.y_nm - start.y_nm) as f64);
+        let (px, py) = ((from.x_nm - start.x_nm) as f64, (from.y_nm - start.y_nm) as f64);
+        let along = ((px * dx + py * dy) / (dx * dx + dy * dy)).clamp(0., 1.);
+        (px - along * dx).hypot(py - along * dy)
+    };
+    [to_segment(a[0], b), to_segment(a[1], b), to_segment(b[0], a), to_segment(b[1], a)].into_iter().fold(f64::INFINITY, f64::min)
+}
+
+/// Rounding tilts a short segment beside a bend. The tracks still keep the whole pitch between
+/// their rounded segments, over many tracks and for turns either way, without drifting apart.
+#[test]
+fn rounded_lanes_keep_the_pitch_beside_a_short_segment() {
+    let lines = [
+        vec![p(0, 0), p(60_000, 0), p(102_426, 42_426)],
+        vec![p(0, 0), p(60_000, 0), p(102_426, -42_426)],
+        vec![p(0, 0), p(3_000_000, 0), p(3_000_000, 3_000_000), p(9_000_000, 9_000_000)],
+    ];
+    for (line, tracks) in lines.iter().zip([2, 2, 9]) {
+        for pitch in [200_000.5, 200_001., 333_333.5] {
+            let lanes = match lanes(line, &vec![pitch; tracks - 1]) {
+                Ok(lanes) => lanes,
+                Err(tight) => panic!("{line:?} at {pitch}: {tight:?}"),
+            };
+            for pair in lanes.windows(2) {
+                for segment in 0..line.len() - 1 {
+                    let nm = apart([pair[0][segment], pair[0][segment + 1]], [pair[1][segment], pair[1][segment + 1]]);
+                    assert!((pitch - 1e-3..pitch + 12.).contains(&nm), "segment {segment}: {nm} nm apart, not {pitch}");
+                }
+            }
+        }
+    }
 }
 
 /// A bend that one pair fits can be too tight for a wider bundle; the refusal names the segment
