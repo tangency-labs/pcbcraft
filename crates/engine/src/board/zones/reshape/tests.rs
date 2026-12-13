@@ -198,7 +198,7 @@ fn subtracting_leaves_cutouts_or_pieces() {
         (mm(&[(-1, -1), (21, -1), (21, 11), (-1, 11)]), "covers the whole zone"),
         (mm(&[(30, 0), (40, 0), (40, 10)]), "does not overlap"),
         (mm(&[(20, 0), (30, 0), (30, 10), (20, 10)]), "does not overlap"),
-        (mm(&[(1, 1), (9, 9), (9, 1), (1, 9)]), "does not cross itself"),
+        (mm(&[(1, 1), (9, 9), (9, 1), (1, 9)]), "simple bounded polygon"),
     ] {
         refused(&mut s, SUBTRACT_FROM_ZONE, json!({"zone":id,"points":shape}), reason);
     }
