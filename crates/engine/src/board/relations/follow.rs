@@ -3,6 +3,8 @@
 //! turned part turns with it about the turned part's origin, so the edges stay parallel. Then, on
 //! each axis, the parts placed by driving dimensions follow out from those parts so every
 //! driving dimension keeps its measure. A dimension from the board origin cannot follow.
+//! A canvas drag instead moves the whole dimension-connected group (`dimension_group`) as one
+//! selection, so every dimension inside it keeps its measure.
 
 use super::{
     Kind, Relation, State,
@@ -32,6 +34,40 @@ pub(crate) fn follow(before: &Project, next: &mut Project, fixed: &BTreeSet<u64>
         hold_axis(before, next, &rows, axis, &placed, &mut moved)?;
     }
     Ok(moved)
+}
+
+impl crate::board::view::BoardView<'_> {
+    /// The footprints a drag of `footprints` (view ids such as `footprint-7`) moves as one body:
+    /// these and every part tied to them, directly or through other parts, by a live driving or
+    /// edge-to-edge placement dimension. Moving them together with `pcb.move_items` keeps every
+    /// dimension inside the group; a dimension from the board origin still refuses the move
+    /// when the move changes it. A board without such dimensions returns `footprints`. A part a
+    /// saved dimension names but the board no longer holds is left out.
+    pub fn dimension_group(self, footprints: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut group = footprints.clone();
+        let Some(relations) = self.project().board.relations.as_deref() else { return group };
+        let present: BTreeSet<u64> = self.project().board.footprints().iter().map(|f| f.id).collect();
+        let pairs: Vec<[Option<u64>; 2]> = relations
+            .relations
+            .iter()
+            .filter(|row| matches!(row.state, State::Ok {}) && (row.sets().is_some() || row.kind == Kind::Gap))
+            .map(ends)
+            .collect();
+        let mut queue: Vec<u64> = footprints.iter().filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-")).collect();
+        while let Some(id) = queue.pop() {
+            for pair in &pairs {
+                let other = match *pair {
+                    [Some(a), Some(b)] if a == id => b,
+                    [Some(a), Some(b)] if b == id => a,
+                    _ => continue,
+                };
+                if present.contains(&other) && group.insert(format!("footprint-{other}")) {
+                    queue.push(other);
+                }
+            }
+        }
+        group
+    }
 }
 
 /// The native placement of each pick, `None` for the board origin.
