@@ -141,6 +141,24 @@ fn routes_straightened_together_keep_clear_of_each_other() {
     assert!(!conflicts(&s), "{:?}", segments(&s));
 }
 
+/// On the shipped example boards, where many routes move at once and make room for each other,
+/// one run leaves nothing for a second and breaks no clearance.
+#[test]
+fn one_run_settles_whole_boards() {
+    let examples: [&[u8]; 2] =
+        [include_bytes!("../../../../../../examples/dual-led.pc"), include_bytes!("../../../../../../examples/sensor-node.pc")];
+    for example in examples {
+        let mut s = Session::default();
+        s.open_snapshot(crate::persistence::decode_packed(example).unwrap().project);
+        let tracks = |s: &Session| view(s).tracks().iter().map(|track| track.id).collect::<Vec<_>>();
+        let all = tracks(&s);
+        assert_eq!(straighten(&mut s, &all)["changed"], true);
+        assert!(!conflicts(&s));
+        let all = tracks(&s);
+        assert_eq!(straighten(&mut s, &all)["changed"], false);
+    }
+}
+
 /// A locked segment keeps its record and is listed with the reason, while the rest of its
 /// route is straightened up to it. A segment that is not selected stays too.
 #[test]

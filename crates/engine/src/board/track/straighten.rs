@@ -178,12 +178,15 @@ impl Scene<'_> {
         }
         let unit = routes[index].unit;
         let contacts = &self.chains.units[&unit].contacts;
-        for decision in self.query.probe(&contour, &layers, Some(source))?.decisions {
-            let owner = self.chains.owner[decision.second];
+        let nets = &self.query.objects()[source].intended_nets;
+        // Routes that already changed are no longer where the board query has them. They are left
+        // out before the probe combines the nets it touches, so they cannot look like a short.
+        let moved = |index: usize| {
+            let owner = self.chains.owner[index];
+            self.chains.tracks.contains_key(&index) && (owner == unit || changed.contains_key(&owner))
+        };
+        for decision in self.query.probe_membership_excluding(&contour, &layers, nets, moved)?.decisions {
             let is_track = self.chains.tracks.get(&decision.second);
-            if is_track.is_some() && (owner == unit || changed.contains_key(&owner)) {
-                continue;
-            }
             let object = &self.query.objects()[decision.second];
             // Copper without a net is never exempt from clearance, not even to the copper it
             // already joins; that contact may stay.
@@ -199,8 +202,7 @@ impl Scene<'_> {
                 return Ok(false);
             }
         }
-        // Routes that already changed are no longer where the board query has them.
-        let nets = &self.query.objects()[source].intended_nets;
+        // The changed routes count where they are now.
         for (&other, &at) in changed.iter().filter(|&(&other, _)| other != unit) {
             let Some(&(member, _)) = self.chains.units[&other].members.first() else { continue };
             let record = &self.chains.tracks[&member];
