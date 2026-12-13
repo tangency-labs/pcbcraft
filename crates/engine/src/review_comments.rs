@@ -568,7 +568,7 @@ fn new_comment(project: &Project, params: &Value) -> Result<Comment, CommandErro
         Some(board) => Place::Board(project.resolve_board(Some(board))?.board),
         None => Place::Sheet(project.resolve_sheet(params["sheet"].as_str())?.sheet),
     };
-    let object = match params.get("object") {
+    let object: Option<Object> = match params.get("object") {
         Some(object) => Some(serde_json::from_value(object.clone()).map_err(|error| invalid(format!("`object`: {error}")))?),
         None => None,
     };
