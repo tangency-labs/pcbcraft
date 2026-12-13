@@ -108,8 +108,7 @@ fn main() -> ExitCode {
         },
         [command, project, options @ ..] if command == "check" => {
             let Some(options) = checks::Options::parse(options) else {
-                eprintln!("{}", usage());
-                return ExitCode::from(2);
+                return usage_error();
             };
             match checks::check(Path::new(project), &options) {
                 Ok(checks::Verdict::Passed) => Ok(()),
@@ -121,8 +120,7 @@ fn main() -> ExitCode {
         [command, file] if command == "timing-summary" => timing_summary(Path::new(file)),
         [command, options @ ..] if command == "recovery" => {
             let Some(action) = recovery_options(options) else {
-                eprintln!("{}", usage());
-                return ExitCode::from(2);
+                return usage_error();
             };
             recovery_command(action)
         }
@@ -139,8 +137,7 @@ fn main() -> ExitCode {
         }
         [command, options @ ..] if command == "mcp" => {
             let Some((scope, path)) = headless_options(options) else {
-                eprintln!("{}", usage());
-                return ExitCode::from(2);
+                return usage_error();
             };
             let project = path.map(|path| load_project(path, scope)).transpose();
             project.and_then(|project| serve(Box::new(CliHeadless::new(headless(scope, path, project)))))
@@ -154,8 +151,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         _ => {
-            eprintln!("{}", usage());
-            return ExitCode::from(2);
+            return usage_error();
         }
     };
     match result {
@@ -166,6 +162,13 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Show the usage for arguments that were not understood and give exit status 2. A failed write
+/// doesn't panic: the status tells the caller all the same.
+fn usage_error() -> ExitCode {
+    let _ = writeln!(io::stderr(), "{}", usage());
+    ExitCode::from(2)
 }
 
 /// Headless MCP backend that augments `Headless` with the read-only software 3D snapshot command
