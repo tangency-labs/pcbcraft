@@ -309,7 +309,7 @@ impl Session {
             #[cfg(test)]
             relations::probes::hit(relations::probes::Op::RetainChecked);
         }
-        self.update_plan = Some(ReviewSlot::Eco(plan));
+        self.update_plan = Some(ReviewSlot::Eco(Box::new(plan)));
         Ok(())
     }
 
@@ -379,7 +379,10 @@ impl Session {
                 };
                 require_unlocked_removals(&plan.base.snapshot, &plan.accepted, target).map_err(CommandError::InvalidParams)?;
                 prepared.disclosure.consent(params, true)?;
-                let Some(ReviewSlot::Eco(CachedPlan { payload: Payload::Checked { prepared, .. }, .. })) = self.update_plan.take() else {
+                let Some(ReviewSlot::Eco(plan)) = self.update_plan.take() else {
+                    return Err(relations::commands::stale());
+                };
+                let Payload::Checked { prepared, .. } = plan.payload else {
                     return Err(relations::commands::stale());
                 };
                 self.publish(prepared);

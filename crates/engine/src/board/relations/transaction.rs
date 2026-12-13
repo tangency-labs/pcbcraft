@@ -240,8 +240,8 @@ impl Base {
 
 #[derive(Debug)]
 pub(crate) enum ReviewSlot {
-    GenericPrepared(super::commands::Generic),
-    Eco(crate::board::update::CachedPlan),
+    GenericPrepared(Box<super::commands::Generic>),
+    Eco(Box<crate::board::update::CachedPlan>),
 }
 
 /// Canonicalize the explicit choices and reject ambiguity before touching a private candidate.
