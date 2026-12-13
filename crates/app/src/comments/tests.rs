@@ -24,7 +24,7 @@ fn only(h: &Harness<'_, PcbApp>) -> Uuid {
 /// Where the first listed comment's bubble is on the active canvas.
 fn bubble(h: &Harness<'_, PcbApp>) -> egui::Pos2 {
     let camera = &h.state().views.active.camera;
-    let at = camera.screen(h.state().comments.rows[0].at, camera.schematic_rect().unwrap());
+    let at = camera.screen(h.state().comments.rows[0].at, camera.painted_rect().unwrap());
     pcbcraft_chrome::comment_marker::bounds(at, 0).center()
 }
 
@@ -81,7 +81,7 @@ fn a_new_comment_attaches_to_the_selection_or_the_clicked_spot() {
     let footprint =
         h.state().session.project().unwrap().board_view(h.state().views.active.board.target.unwrap()).unwrap().footprint_ids().next().unwrap();
     let camera = &h.state().views.active.camera;
-    let canvas = camera.schematic_rect().unwrap();
+    let canvas = camera.painted_rect().unwrap();
     // An empty part of the canvas, clear of the cards and the footprint.
     let empty = egui::pos2(canvas.center().x, canvas.bottom() - 140.);
     let spot = camera.snap(empty, canvas);

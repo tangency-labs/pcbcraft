@@ -1868,7 +1868,7 @@ impl PcbApp {
                 menu_check: Some(CheckKind::Toggle),
             },
             RibbonTool {
-                icon: ToolIcon::Text,
+                icon: ToolIcon::Shared("drawing_note"),
                 label: "Comments",
                 description: "Toggle Comments",
                 shortcut: "",

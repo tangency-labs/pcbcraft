@@ -2,7 +2,7 @@
 //! commands own the comments; this keeps only what one window shows, so nothing here is saved.
 
 use egui::{Rect, Ui};
-use pcbcraft_chrome::{controls, properties, shell, units::Unit, workspace};
+use pcbcraft_chrome::{controls, library_sources, properties, shell, units::Unit, workspace};
 use pcbcraft_engine::{
     Project, Session,
     board::{
@@ -349,18 +349,14 @@ impl Comments {
             let label = format!("{} · {}", row.subject, first_line(&row.text));
             let replies = match row.replies.len() {
                 0 => String::new(),
-                1 => " · 1 reply".into(),
-                count => format!(" · {count} replies"),
+                1 => "1 reply".into(),
+                count => format!("{count} replies"),
             };
-            let tip = format!("{} · {}{replies}", row.author, row.drawing);
             let selected = self.selected == Some(row.id);
-            let drawn = workspace::tree_row(
-                ui,
-                ui.scope_id().with(("comment", row.id)),
-                &workspace::TreeRow { depth: 0, fold: None, icon: None, label: &label, accessibility_label: None, tip: &tip, selected },
-            );
-            pcbcraft_chrome::automation::publish(ui, &drawn.response, format!("comments:{}:comment:{}", view.0, row.id));
-            if drawn.clicked {
+            let response =
+                library_sources::labeled_row(ui, selected, true, &label, &replies).on_hover_text(format!("{} · {}", row.author, row.drawing));
+            pcbcraft_chrome::automation::publish(ui, &response, format!("comments:{}:comment:{}", view.0, row.id));
+            if response.clicked() {
                 self.action = Some(Action::Show(row.id));
             }
         }
@@ -534,7 +530,7 @@ impl PcbApp {
     pub(super) fn comment_markers(&mut self, ui: &mut Ui, id: ViewId) {
         let enabled = self.comments_enabled() && !egui::Popup::is_any_open(ui.ctx());
         let Some(view) = self.views.view(id) else { return };
-        let Some((place, canvas)) = view_place(view).zip(view.camera.schematic_rect()) else { return };
+        let Some((place, canvas)) = view_place(view).zip(view.camera.painted_rect()) else { return };
         let idle = if matches!(place, Place::Board(_)) {
             !crate::board_clipboard::busy(&view.board)
         } else {
