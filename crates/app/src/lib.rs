@@ -20,6 +20,7 @@ mod board_appearance;
 mod board_artwork_import;
 mod board_canvas;
 mod board_clipboard;
+mod board_code;
 mod board_dimension;
 mod board_dimensions;
 mod board_drawing;
@@ -395,6 +396,8 @@ enum Dialog {
     RoutingSize(board_presets::Edit),
     /// Board outline corner chamfer preview and commit dialog.
     OutlineCorners(Box<board_outline_corners::Edit>),
+    /// Settings of a new QR code, before the click that places it.
+    Code(Box<board_code::Edit>),
     /// SVG or DXF artwork import onto a board layer, previewed by the engine before commit.
     ArtworkImport(Box<board_artwork_import::Edit>),
     /// Disposable layer/stackup edits retain their originating board and revision.
@@ -1488,6 +1491,7 @@ impl PcbApp {
             .or_else(|| match &self.dialog {
                 Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
                 Dialog::OutlineCorners(edit) => self.views.owner(edit.source.view()),
+                Dialog::Code(edit) => self.views.owner(edit.source.view()),
                 _ => None,
             })
             .or_else(|| self.copper_pour_host())
@@ -2135,6 +2139,7 @@ impl PcbApp {
                         let tool = match self.views.active.board.drawing.tool {
                             Some(board_drawing::Tool::Lines) => "Line · ",
                             Some(board_drawing::Tool::Rectangle) => "Rectangle · ",
+                            Some(board_drawing::Tool::Code) => "QR code · ",
                             None => "",
                         };
                         format!("{tool}{name}{}", if hidden { " (hidden)" } else { "" })
@@ -2237,6 +2242,9 @@ impl PcbApp {
                             ui.label(added);
                         }
                         ui.label(dim(self.views.active.board.dimension.status()));
+                    }
+                    if self.views.active.board.drawing.tool == Some(board_drawing::Tool::Code) {
+                        ui.label(dim("Click to place · R to rotate · Esc to cancel"));
                     }
                     if self.views.active.board.tracks.tool {
                         ui.label(dim(if self.views.active.board.tracks.routing() {
@@ -3533,6 +3541,7 @@ impl PcbApp {
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
+            Dialog::Code(edit) => self.code_dialog(ctx, edit),
             Dialog::ArtworkImport(edit) => self.artwork_import_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
