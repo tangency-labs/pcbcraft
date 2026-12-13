@@ -877,6 +877,11 @@ impl State {
         self.draft.as_ref().map(|draft| draft.points.as_slice())
     }
 
+    /// Whether an existing track segment is actively being shaped/dragged.
+    pub(crate) fn dragging(&self) -> bool {
+        self.segment.is_some()
+    }
+
     /// Old segments and vias that committing the current prepared route or drag would remove.
     pub(super) fn loop_removal_preview(&self) -> Option<pcbcraft_engine::board::track::preparation::LoopRemovalPreview> {
         (self.draft.is_some() || self.segment.is_some()).then(|| self.preparation.loop_removal_preview()).flatten()
@@ -2024,7 +2029,8 @@ pub(super) fn interact(
     }
     if state.segment.is_some() {
         let menu_open = response.context_menu_opened();
-        let shape_action = response.context_menu(|ui| shape_menu(ui, routing)).and_then(|menu| menu.inner);
+        let shape_action =
+            menu::named_context(response, format!("canvas_menu:{}:shape", source.view().0), |ui| shape_menu(ui, routing)).and_then(|menu| menu.inner);
         if let Some(shape_action) = shape_action {
             out.consumed = true;
             match shape_action {
@@ -2036,7 +2042,9 @@ pub(super) fn interact(
                     out.toggle_remove_loops_with_vias = true;
                     state.invalidate_preview_preparation();
                 }
-                ShapeAction::Cancel => state.escape(),
+                ShapeAction::Cancel => {
+                    state.escape();
+                }
             }
             return out;
         }
