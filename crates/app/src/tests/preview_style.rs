@@ -779,9 +779,11 @@ fn pcb_board_move_hatches_follower_footprint_and_carried_track_when_enabled() {
     let rev = h.state().session.revision();
     let d0 = Point { x_nm: fp0_pad.x_nm - 6_000_000, y_nm: fp0_pad.y_nm - 6_000_000 };
     let d1 = Point { x_nm: fp0_pad.x_nm - 3_000_000, y_nm: fp0_pad.y_nm - 3_000_000 };
+    let d2 = Point { x_nm: d1.x_nm, y_nm: d0.y_nm };
+    let d3 = Point { x_nm: d0.x_nm, y_nm: d1.y_nm };
     h.state_mut().run(
         pcbcraft_engine::ADD_DRAWING,
-        &json!({"layer": silk_layer, "points": [d0, {"x_nm": d1.x_nm, "y_nm": d0.y_nm}, d1, {"x_nm": d0.x_nm, "y_nm": d1.y_nm}], "closed": true, "stroke_nm": 250_000, "expected_revision": rev}),
+        &json!({"layer": silk_layer, "points": [d0, d2, d1, d3], "closed": true, "stroke_nm": 250_000, "expected_revision": rev}),
     );
     assert_eq!(h.state().message, None);
     h.run();

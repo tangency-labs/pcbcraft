@@ -1030,6 +1030,8 @@ pub(super) fn show(
             ref_state,
         );
         collect_openings(&mut openings, &mut slots, &footprint, camera, rect, state.selection.contains(&footprint.id), fp_state);
+        let reference_hovered =
+            reference_enabled && selectable(&footprint) && response.hover_pos().is_some_and(|pointer| reference_bounds.contains(pointer));
         if reference_preview && hatch_unconfirmed_previews && !footprint.physical_reference {
             board::reference_outline_with_state(
                 &p,
@@ -1038,7 +1040,7 @@ pub(super) fn show(
                 reference_color,
                 board::PreviewState::CommitHatched,
             );
-        } else if selected || reference_enabled && selectable(&footprint) && response.hover_pos().is_some_and(|pointer| reference_bounds.contains(pointer)) {
+        } else if selected || reference_hovered {
             board::reference_outline(&p, reference_bounds, selected, reference_color);
         }
     }
