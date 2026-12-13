@@ -189,6 +189,17 @@ impl RatsnestClasses {
         &self.classes
     }
 
+    /// Whether this view stores a custom airwire colour for `class`.
+    pub(super) fn has_color(&self, class: uuid::Uuid) -> bool {
+        self.colors.contains_key(&class)
+    }
+
+    /// Drop stored colour overrides and visibility entries for classes no longer defined in `catalog`.
+    pub(super) fn prune_undefined(&mut self, catalog: &pcbcraft_engine::net_classes::Catalog) {
+        self.colors.retain(|id, _| catalog.get(*id).is_some());
+        self.classes.retain(|id| catalog.get(*id).is_some());
+    }
+
     /// Custom RGB override for a single net class, if configured in this view.
     pub(super) fn class_color(&self, class: uuid::Uuid) -> Option<egui::Color32> {
         self.colors.get(&class).map(|&[r, g, b]| egui::Color32::from_rgb(r, g, b))
@@ -1111,6 +1122,11 @@ impl EditorView {
         view.board.hidden_layers = state.hidden_layers.clone();
         view.board.ratsnest_nets = state.ratsnest_nets.clone();
         view.board.ratsnest_classes = state.ratsnest_classes.clone();
+        if view.unavailable.is_none()
+            && let Some(project) = session.project()
+        {
+            view.board.ratsnest_classes.prune_undefined(project.net_classes());
+        }
         view.board.layer_defaults_applied = true;
         view.board.active_layer = state.active_layer.clone();
         view.board.default_outline_active = false;

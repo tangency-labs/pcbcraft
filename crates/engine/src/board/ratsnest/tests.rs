@@ -384,13 +384,260 @@ fn live_footprint_move_preview_updates_mst_topology() {
     let copper = view.copper().unwrap();
     let full = view.ratsnest().unwrap();
     let net = full.lines[0].net;
-    // Find the North pad's footprint (0, 10mm) and drag it to (12mm, 0) beside East (10mm, 0).
+    // Find the North pad's footprint (pad "2" at (0, 10mm)) and drag it so pad "2" lands at
+    // (12mm, 0) beside East (10mm, 0).
     let north_fp =
         full.lines.iter().flat_map(|l| [&l.from, &l.to]).find(|ep| ep.position == Point { x_nm: 0, y_nm: 10_000_000 }).unwrap().footprint.clone();
-    let moved = view.ratsnest_live_for_moved_footprint(&copper, &[net], &north_fp, |_| Point { x_nm: 12_000_000, y_nm: 0 }).unwrap();
+    let fp_pos = view.footprint(&north_fp).unwrap().position;
+    let target_pos = Point { x_nm: fp_pos.x_nm + 12_000_000, y_nm: fp_pos.y_nm - 10_000_000 };
+    let moved = view.ratsnest_live_for_moved_footprint(&copper, &[net], &north_fp, target_pos, 0, false).unwrap();
     assert_eq!(moved.len(), 4);
     // MST now connects (12mm, 0) to East (10mm, 0) (2 mm) instead of Center (12 mm): total 32 mm.
     assert!((total_length_nm(&moved) - 32_000_000.0).abs() <= 1_000.0, "expected 32 mm, got {}", total_length_nm(&moved));
+}
+
+/// Live routing preview merges islands when an active draft touches only a filled zone of the
+/// routed net (without touching the target pad directly), and respects layer separation.
+#[test]
+fn live_route_preview_merges_island_through_zone_fill() {
+    let (mut session, front) = five_pad_cross_fixture();
+    let (outline_layer, back) = {
+        let project = session.project().unwrap();
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let layers = view.layers();
+        let outline = layers.iter().find(|l| l.purpose == super::super::setup::LayerPurpose::Outline).unwrap().id;
+        let back = layers
+            .iter()
+            .find(|l| l.purpose == super::super::setup::LayerPurpose::Copper && l.side == Some(super::super::setup::Side::Back))
+            .unwrap()
+            .id;
+        (outline, back)
+    };
+    let board_rect = [[-20_000_000, -20_000_000], [20_000_000, -20_000_000], [20_000_000, 20_000_000], [-20_000_000, 20_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    session
+        .apply(
+            super::super::drawing::ADD_DRAWING,
+            &json!({"layer":outline_layer,"points":board_rect,"closed":true,"stroke_nm":250_000,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let (net, north_target) = {
+        let project = session.project().unwrap();
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let full = view.ratsnest().unwrap();
+        let north_ep = full.lines.iter().flat_map(|l| [&l.from, &l.to]).find(|ep| ep.position == Point { x_nm: 0, y_nm: 10_000_000 }).unwrap();
+        let pad_id = format!("{}:{}", north_ep.footprint, north_ep.pad.number.as_str());
+        (full.lines[0].net, view.net_class_target_for_copper(&pad_id).unwrap().unwrap())
+    };
+    // Pour a solid front-copper zone around North (0, 10mm) covering y in [6mm, 14mm].
+    // Center (0, 0) stays outside the zone, so 4 airwires remain after refill.
+    let zone_points = [[-4_000_000, 6_000_000], [4_000_000, 6_000_000], [4_000_000, 14_000_000], [-4_000_000, 14_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    session
+        .apply(
+            super::super::zones::ADD_ZONE,
+            &json!({
+                "layer": front,
+                "target": north_target,
+                "points": zone_points,
+                "options": super::super::zones::Options {
+                    connection: super::super::zones::Connection::Solid,
+                    min_island_area_nm2: 0,
+                    ..super::super::zones::Options::default()
+                },
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let refilled = session.execute(super::super::fill::REFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(refilled["zone_fill"]["result"]["state"], "ready");
+
+    let project = session.project().unwrap();
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let copper = view.copper().unwrap();
+    assert_eq!(view.ratsnest().unwrap().lines.len(), 4);
+
+    // Draft from Center (0, 0) to (0, 7mm) on front: 3 mm short of North pad, touching ONLY the zone fill.
+    let touching_fill = view
+        .ratsnest_live_for_net(
+            &copper,
+            net,
+            &RoutePreview {
+                segments: vec![(front, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 0, y_nm: 7_000_000 }, 250_000)],
+                vias: Vec::new(),
+                tip: Point { x_nm: 0, y_nm: 7_000_000 },
+                tip_layer: Some(front),
+            },
+        )
+        .unwrap();
+    assert_eq!(touching_fill.len(), 3, "draft touching only the net's zone fill merges that island live: {touching_fill:?}");
+
+    // Same draft on back layer does not contact the front zone fill (no via -> 4 airwires remain).
+    let wrong_layer = view
+        .ratsnest_live_for_net(
+            &copper,
+            net,
+            &RoutePreview {
+                segments: vec![(back, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 0, y_nm: 7_000_000 }, 250_000)],
+                vias: Vec::new(),
+                tip: Point { x_nm: 0, y_nm: 7_000_000 },
+                tip_layer: Some(back),
+            },
+        )
+        .unwrap();
+    assert_eq!(wrong_layer.len(), 4, "back-layer draft without via must not merge front zone fill");
+}
+
+/// Live footprint-move preview resolves post-move copper islands with the same carry rules as
+/// commit across all four cases: SMD pad flipped off-layer, via-in-pad, crossing track, and new
+/// same-net copper contact at the new position.
+#[test]
+fn live_footprint_move_preview_matches_commit_carry_rules() {
+    let find_north = |session: &Session| {
+        let project = session.project().unwrap();
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let full = view.ratsnest().unwrap();
+        let net = full.lines[0].net;
+        let north_fp =
+            full.lines.iter().flat_map(|l| [&l.from, &l.to]).find(|ep| ep.position == Point { x_nm: 0, y_nm: 10_000_000 }).unwrap().footprint.clone();
+        let pos = view.footprint(&north_fp).unwrap().position;
+        (net, north_fp, pos)
+    };
+
+    // 1. SMD pad flipped off-layer during drag: attached front track stays on Front, pad moves to Back.
+    {
+        let (mut session, front) = five_pad_cross_fixture();
+        let (net, north_fp, pos) = find_north(&session);
+        session
+            .apply(
+                super::super::track::ADD_TRACKS,
+                &json!({"layer":front,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":0,"y_nm":10_000_000}],
+                "expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let preview = {
+            let project = session.project().unwrap();
+            let view = project.board_view(project.board_target().unwrap()).unwrap();
+            assert_eq!(view.ratsnest().unwrap().lines.len(), 3);
+            let copper = view.copper().unwrap();
+            view.ratsnest_live_for_moved_footprint(&copper, &[net], &north_fp, pos, 0, true).unwrap()
+        };
+        session
+            .apply(
+                "pcb.set_footprint_transform",
+                &json!({"footprint":north_fp,"x_nm":pos.x_nm,"y_nm":pos.y_nm,"rotation":0,"side":"back","expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let committed = ratsnest(session.project().unwrap()).lines;
+        assert_eq!(preview.len(), 4, "flipping SMD pad off front track disconnects it live");
+        assert_eq!(preview, committed, "flip preview matches committed ratsnest");
+    }
+
+    // 2. Via-in-pad: via stays put while footprint moves away -> disconnects live.
+    {
+        let (mut session, front) = five_pad_cross_fixture();
+        let (net, north_fp, pos) = find_north(&session);
+        let back = {
+            let project = session.project().unwrap();
+            let view = project.board_view(project.board_target().unwrap()).unwrap();
+            view.layers()
+                .into_iter()
+                .find(|l| l.purpose == super::super::setup::LayerPurpose::Copper && l.side == Some(super::super::setup::Side::Back))
+                .unwrap()
+                .id
+        };
+        let _ = front;
+        session
+            .apply(crate::ADD_VIA, &json!({"at":{"x_nm":0,"y_nm":0},"expected_revision":session.revision()}))
+            .unwrap();
+        session
+            .apply(crate::ADD_VIA, &json!({"at":{"x_nm":0,"y_nm":10_000_000},"expected_revision":session.revision()}))
+            .unwrap();
+        session
+            .apply(
+                super::super::track::ADD_TRACKS,
+                &json!({"layer":back,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":0,"y_nm":10_000_000}],
+                "expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let moved_pos = Point { x_nm: pos.x_nm, y_nm: pos.y_nm + 4_000_000 };
+        let preview = {
+            let project = session.project().unwrap();
+            let view = project.board_view(project.board_target().unwrap()).unwrap();
+            assert_eq!(view.ratsnest().unwrap().lines.len(), 3);
+            let copper = view.copper().unwrap();
+            view.ratsnest_live_for_moved_footprint(&copper, &[net], &north_fp, moved_pos, 0, false).unwrap()
+        };
+        session
+            .apply(
+                "pcb.set_footprint_transform",
+                &json!({"footprint":north_fp,"x_nm":moved_pos.x_nm,"y_nm":moved_pos.y_nm,"rotation":0,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let committed = ratsnest(session.project().unwrap()).lines;
+        assert_eq!(preview.len(), 4, "moving pad off via-in-pad disconnects it live");
+        assert_eq!(preview, committed, "via-in-pad preview matches committed ratsnest");
+    }
+
+    // 3. Crossing track: track crosses North pad without ending on it -> stays put when pad moves.
+    {
+        let (mut session, front) = five_pad_cross_fixture();
+        let (net, north_fp, pos) = find_north(&session);
+        session
+            .apply(
+                super::super::track::ADD_TRACKS,
+                &json!({"layer":front,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":0,"y_nm":15_000_000}],
+                "expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let moved_pos = Point { x_nm: pos.x_nm + 5_000_000, y_nm: pos.y_nm };
+        let preview = {
+            let project = session.project().unwrap();
+            let view = project.board_view(project.board_target().unwrap()).unwrap();
+            assert_eq!(view.ratsnest().unwrap().lines.len(), 3);
+            let copper = view.copper().unwrap();
+            view.ratsnest_live_for_moved_footprint(&copper, &[net], &north_fp, moved_pos, 0, false).unwrap()
+        };
+        session
+            .apply(
+                "pcb.set_footprint_transform",
+                &json!({"footprint":north_fp,"x_nm":moved_pos.x_nm,"y_nm":moved_pos.y_nm,"rotation":0,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let committed = ratsnest(session.project().unwrap()).lines;
+        assert_eq!(preview.len(), 4, "moving pad off a crossing track disconnects it live");
+        assert_eq!(preview, committed, "crossing-track preview matches committed ratsnest");
+    }
+
+    // 4. New same-net contact at new position: moving North pad onto a track from Center merges live.
+    {
+        let (mut session, front) = five_pad_cross_fixture();
+        let (net, north_fp, pos) = find_north(&session);
+        session
+            .apply(
+                super::super::track::ADD_TRACKS,
+                &json!({"layer":front,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":10_000_000}],
+                "expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let moved_pos = Point { x_nm: pos.x_nm + 5_000_000, y_nm: pos.y_nm };
+        let preview = {
+            let project = session.project().unwrap();
+            let view = project.board_view(project.board_target().unwrap()).unwrap();
+            assert_eq!(view.ratsnest().unwrap().lines.len(), 4);
+            let copper = view.copper().unwrap();
+            view.ratsnest_live_for_moved_footprint(&copper, &[net], &north_fp, moved_pos, 0, false).unwrap()
+        };
+        session
+            .apply(
+                "pcb.set_footprint_transform",
+                &json!({"footprint":north_fp,"x_nm":moved_pos.x_nm,"y_nm":moved_pos.y_nm,"rotation":0,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let committed = ratsnest(session.project().unwrap()).lines;
+        assert_eq!(preview.len(), 3, "moving pad onto same-net copper merges islands live");
+        assert_eq!(preview, committed, "new-contact preview matches committed ratsnest");
+    }
 }
 
 /// Squared Euclidean distance never overflows even at extreme i64 coordinate bounds.

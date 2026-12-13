@@ -44,7 +44,7 @@ an Undo that brings a net back restores its setting. **Show only** and **Show al
 ratsnest** replace the whole list, so they drop entries kept for nets that left the
 board. After **Show only**, nets added
 later are hidden too, until **Show all ratsnest**. An airwire whose net has no
-persistent ID is always drawn unless the view shows only chosen nets.
+persistent ID is drawn unless the view shows only chosen nets or only chosen net classes.
 
 Each view keeps its own filter, so a split view can keep the full ratsnest in the
 other pane. A new pane opened beside a PCB view starts as a copy of that view's
@@ -117,17 +117,17 @@ The board status reports both airwires and unavailable endpoints when present.
 
 The app caches the engine result by view input authority, board target and document
 revision. Placement, accepted updates and Undo invalidate it; panning, zooming and
-visibility changes preserve authored state. Disposable move/rotation previews
-transform the affected line endpoints with the same transform as the footprint.
+visibility changes preserve authored state. Move and rotation previews recompute the
+spanning tree of each net with a pad on the moved footprint at the previewed position.
 Thin chrome-owned strokes are painted behind pads, independently of physical
 copper and technical-layer visibility.
 
 ## Placement report
 
 `pcb.placement_report` sums up the airwires the ratsnest draws, so an agent can
-compare two placements before routing. It reads the same lines as the overlay, so a
-routed connection, an unplaced terminal or a change to the display approximation
-changes the report in the same way. It is read-only: the revision, Undo and saved
+compare two placements before routing. It reads the same lines as the overlay — the
+exact Euclidean minimum spanning tree of each net's unjoined copper islands — so a
+routed connection or an unplaced terminal changes the report in the same way. It is read-only: the revision, Undo and saved
 bytes stay as they are, and a `--read-only` session can run it, headless or live.
 
 The reply's `placement_report` holds:

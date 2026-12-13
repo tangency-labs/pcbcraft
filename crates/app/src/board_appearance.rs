@@ -670,8 +670,9 @@ impl PcbApp {
         Ok(())
     }
 
-    /// Set or clear a per-view ratsnest airwire colour for a defined net class without editing
-    /// project data, revision or undo history.
+    /// Set or clear a per-view ratsnest airwire colour for a net class without editing project
+    /// data, revision or undo history. Setting a colour requires a defined net class; resetting
+    /// with `None` is also accepted for a deleted class still stored in this view's colour map.
     pub(super) fn set_ratsnest_class_color(&mut self, view: ViewId, class: Uuid, rgb: Option<[u8; 3]>) -> Result<(), String> {
         let target = self
             .views
@@ -680,10 +681,12 @@ impl PcbApp {
             .and_then(|editor| editor.board.target)
             .ok_or("The addressed view must show a board")?;
         let board = self.session.project().and_then(|project| project.board_view(target)).ok_or("The view's board is unavailable")?;
-        if board.net_classes().get(class).is_none() {
+        let defined = board.net_classes().get(class).is_some();
+        let editor = self.views.view_mut(view).ok_or("Unknown view")?;
+        let stored = rgb.is_none() && editor.board.ratsnest_classes.has_color(class);
+        if !defined && !stored {
             return Err("Unknown net class in this project.".into());
         }
-        let editor = self.views.view_mut(view).ok_or("Unknown view")?;
         editor.board.ratsnest_classes.set_color(class, rgb)
     }
 

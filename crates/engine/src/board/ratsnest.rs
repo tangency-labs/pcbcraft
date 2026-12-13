@@ -179,29 +179,29 @@ impl BoardView<'_> {
                 }
             }
         }
-        let mut islands = build_net_islands_sync(self, state, net, copper, &internal_groups, jumper_islands.get(&net).map(Vec::as_slice), None);
+        let mut islands = build_net_islands_sync(self, state, net, copper, &internal_groups, jumper_islands.get(&net).map(Vec::as_slice));
         if islands.endpoints.len() <= 1 {
             return Ok(Vec::new());
         }
 
         // Build exact copper contact primitives for every preview segment and via.
-        let mut preview_shapes: Vec<(Option<Uuid>, PadContour)> = Vec::with_capacity(preview.segments.len() + preview.vias.len() + 1);
+        let mut preview_shapes: Vec<(Option<Uuid>, Point, Point, bool, PadContour)> = Vec::with_capacity(preview.segments.len() + preview.vias.len() + 1);
         for &(layer, start, end, width_nm) in &preview.segments {
-            preview_shapes.push((Some(layer), PadContour::capsule(start, end, width_nm.max(0) as f64 / 2.0)));
+            preview_shapes.push((Some(layer), start, end, width_nm > 0, PadContour::capsule(start, end, width_nm.max(0) as f64 / 2.0)));
         }
         for &(pos, diameter_nm) in &preview.vias {
-            preview_shapes.push((None, PadContour::capsule(pos, pos, diameter_nm.max(0) as f64 / 2.0)));
+            preview_shapes.push((None, pos, pos, diameter_nm > 0, PadContour::capsule(pos, pos, diameter_nm.max(0) as f64 / 2.0)));
         }
         if preview_shapes.is_empty() {
-            preview_shapes.push((preview.tip_layer, PadContour::capsule(preview.tip, preview.tip, 0.0)));
+            preview_shapes.push((preview.tip_layer, preview.tip, preview.tip, false, PadContour::capsule(preview.tip, preview.tip, 0.0)));
         }
         let touches_any = |layers: &[Uuid], contour: &PadContour| -> bool {
             preview_shapes
                 .iter()
-                .any(|(layer, shape)| layer.is_none_or(|l| layers.contains(&l)) && super::track::linear_copper_touches(shape, contour))
+                .any(|(layer, _, _, _, shape)| layer.is_none_or(|l| layers.contains(&l)) && super::track::linear_copper_touches(shape, contour))
         };
         let touches_all_layers =
-            |contour: &PadContour| -> bool { preview_shapes.iter().any(|(_, shape)| super::track::linear_copper_touches(shape, contour)) };
+            |contour: &PadContour| -> bool { preview_shapes.iter().any(|(_, _, _, _, shape)| super::track::linear_copper_touches(shape, contour)) };
 
         let mut pad_nodes = BTreeMap::<(String, String), Vec<usize>>::new();
         for (idx, endpoint) in islands.endpoints.iter().enumerate() {
@@ -253,6 +253,41 @@ impl BoardView<'_> {
                     touched_nodes.push(node);
                 }
             }
+            if let Some(Ok(fill)) = self.filled_zones() {
+                let touches_zone_island = |layer: Uuid, region: &pcbcraft_geometry::planar::Regions| -> bool {
+                    preview_shapes.iter().any(|(shape_layer, start, end, has_area, shape)| {
+                        if shape_layer.is_some_and(|l| l != layer) {
+                            return false;
+                        }
+                        if region.contains([start.x_nm, start.y_nm]).ok().flatten() == Some(true)
+                            || (*end != *start && region.contains([end.x_nm, end.y_nm]).ok().flatten() == Some(true))
+                        {
+                            return true;
+                        }
+                        *has_area
+                            && region.may_intersect_box(shape.bounds()).unwrap_or(false)
+                            && super::fill::intersects_copper(region, shape, 0).unwrap_or(false)
+                    })
+                };
+                for (zone_idx, zone) in fill.zones.iter().enumerate() {
+                    for (island_idx, island) in zone.islands.iter().enumerate() {
+                        let raw = match fill.island_component(zone_idx, island_idx) {
+                            Some(super::fill::IslandComponent::Copper(raw)) => Some(raw),
+                            Some(super::fill::IslandComponent::Floating(_)) => None,
+                            None => island
+                                .contacts
+                                .iter()
+                                .find_map(|obj| fill.members.iter().position(|nodes| nodes.binary_search(obj).is_ok())),
+                        };
+                        let Some(&node) = raw.and_then(|raw| islands.raw_to_node.get(&raw)) else {
+                            continue;
+                        };
+                        if touches_zone_island(zone.layer, &island.region) {
+                            touched_nodes.push(node);
+                        }
+                    }
+                }
+            }
         }
 
         if let Some(&first) = touched_nodes.first() {
@@ -285,13 +320,18 @@ impl BoardView<'_> {
     }
 
     /// Recompute exact Euclidean MST airwires for the given accepted nets while a footprint is
-    /// previewed at a new pose, so MST topology updates live during a drag.
+    /// previewed at a new pose `(position, rotation, bottom)`, resolving copper islands with the
+    /// same attached-track carry rules as commit so flips off-layer, vias in pad, crossing tracks
+    /// and new copper contacts update live before commit. Zone fills are not repoured during a
+    /// drag preview.
     pub fn ratsnest_live_for_moved_footprint(
         self,
         copper: &super::track::Copper,
         nets: &[usize],
         footprint: &str,
-        transform: impl Fn(Point) -> Point,
+        position: Point,
+        rotation: u16,
+        bottom: bool,
     ) -> Result<Vec<Airwire>, String> {
         self.require_no_teardrops()?;
         let board = &self.project().board;
@@ -300,7 +340,131 @@ impl BoardView<'_> {
             .as_ref()
             .filter(|baseline| baseline.project == self.target.project && baseline.board == self.target.board)
             .ok_or_else(|| "board has no accepted connectivity".to_owned())?;
-        let internal_groups = super::pad_groups::accepted_jumpers(self);
+        if nets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let moved_number = crate::schematic::wiring::parse_id(footprint, "footprint-");
+        let mut next = self.project().clone();
+        if let Some(number) = moved_number {
+            let next_board = std::sync::Arc::make_mut(&mut next.board);
+            if let Ok(index) = next_board.footprints.binary_search_by_key(&number, |f| f.id) {
+                let fp = &mut next_board.footprints[index];
+                (fp.x_nm, fp.y_nm, fp.rotation, fp.bottom) = (position.x_nm, position.y_nm, rotation, bottom);
+            }
+        }
+        let after = next.board_view(self.target).ok_or_else(|| "board is unavailable".to_owned())?;
+        let moved_copper = if self.tracks().is_empty() && self.vias().is_empty() && self.arc_tracks().is_empty() {
+            super::track::Copper::default()
+        } else {
+            let carried = if self.tracks().is_empty() {
+                Vec::new()
+            } else {
+                super::track::carry(self, after, &BTreeSet::from([footprint.to_owned()])).map_err(str::to_owned)?
+            };
+            let carried_by_id: BTreeMap<Uuid, super::Track> = carried.into_iter().map(|t| (t.id, t)).collect();
+            let mut net_fp_ids = BTreeSet::new();
+            if let Some(number) = moved_number {
+                net_fp_ids.insert(number);
+            }
+            for &net in nets {
+                if let Some(state) = baseline.nets.get(net) {
+                    for key in &state.terminals {
+                        if let Some(&idx) = board.by_component.get(&key.component)
+                            && let Some(fp) = board.footprints.get(idx)
+                        {
+                            net_fp_ids.insert(fp.id);
+                        }
+                    }
+                }
+            }
+            let net_lands = super::track::lands_from_footprints(after.footprints_where(|f| net_fp_ids.contains(&f.id)));
+            net_lands.iter().try_for_each(super::track::Land::validate_material)?;
+            let mut moved_boxes: Vec<[f64; 4]> =
+                net_lands.iter().filter(|land| land.key.0 == footprint).map(|land| land.contour().bounds()).collect();
+            let track_bounds = |t: &super::Track| -> [f64; 4] {
+                let half = t.width_nm.max(0) as f64 / 2.0;
+                [
+                    t.start.x_nm.min(t.end.x_nm) as f64 - half,
+                    t.start.y_nm.min(t.end.y_nm) as f64 - half,
+                    t.start.x_nm.max(t.end.x_nm) as f64 + half,
+                    t.start.y_nm.max(t.end.y_nm) as f64 + half,
+                ]
+            };
+            let via_bounds = |v: &super::Via| -> [f64; 4] {
+                let r = v.diameter_nm.max(0) as f64 / 2.0;
+                [v.at.x_nm as f64 - r, v.at.y_nm as f64 - r, v.at.x_nm as f64 + r, v.at.y_nm as f64 + r]
+            };
+            for t in carried_by_id.values() {
+                moved_boxes.push(track_bounds(t));
+            }
+            let near_moved =
+                |b: [f64; 4]| moved_boxes.iter().any(|m| b[0] <= m[2] && m[0] <= b[2] && b[1] <= m[3] && m[1] <= b[3]);
+            let mut relevant_raw = BTreeSet::new();
+            for land in &net_lands {
+                if let Some(&raw) = copper.pads.get(&land.key) {
+                    relevant_raw.insert(raw);
+                }
+            }
+            for t in self.tracks() {
+                if (carried_by_id.contains_key(&t.id) || near_moved(track_bounds(t)))
+                    && let Some(raw) = copper.island_for(&t.id)
+                {
+                    relevant_raw.insert(raw);
+                }
+            }
+            for v in self.vias() {
+                if near_moved(via_bounds(v))
+                    && let Some(raw) = copper.island_for(&v.id)
+                {
+                    relevant_raw.insert(raw);
+                }
+            }
+            let arc_bounds: Vec<Option<[f64; 4]>> =
+                self.arc_tracks().iter().map(|a| ArcGeometry::from_track(a).ok().map(|g| PadContour::from_arc(g).bounds())).collect();
+            for (a, bounds) in self.arc_tracks().iter().zip(&arc_bounds) {
+                if bounds.is_some_and(&near_moved)
+                    && let Some(raw) = copper.island_for(&a.id)
+                {
+                    relevant_raw.insert(raw);
+                }
+            }
+            let net_tracks: Vec<super::Track> = self
+                .tracks()
+                .iter()
+                .filter_map(|t| {
+                    if let Some(moved_t) = carried_by_id.get(&t.id) {
+                        Some(moved_t.clone())
+                    } else if copper.island_for(&t.id).is_some_and(|raw| relevant_raw.contains(&raw)) || near_moved(track_bounds(t)) {
+                        Some(t.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let net_vias: Vec<super::Via> = self
+                .vias()
+                .iter()
+                .filter(|v| copper.island_for(&v.id).is_some_and(|raw| relevant_raw.contains(&raw)) || near_moved(via_bounds(v)))
+                .cloned()
+                .collect();
+            let net_arcs: Vec<super::ArcTrack> = self
+                .arc_tracks()
+                .iter()
+                .zip(&arc_bounds)
+                .filter(|(a, bounds)| {
+                    copper.island_for(&a.id).is_some_and(|raw| relevant_raw.contains(&raw)) || bounds.is_some_and(&near_moved)
+                })
+                .map(|(a, _)| a.clone())
+                .collect();
+            super::track::islands_with_arcs(super::track::CopperItems {
+                lands: &net_lands,
+                tracks: &net_tracks,
+                vias: &net_vias,
+                arcs: &net_arcs,
+            })?
+            .0
+        };
+        let internal_groups = super::pad_groups::accepted_jumpers(after);
         let mut jumper_islands = BTreeMap::<usize, Vec<((u64, usize), usize)>>::new();
         for (&fp, sets) in &internal_groups {
             let id = format!("footprint-{fp}");
@@ -309,24 +473,23 @@ impl BoardView<'_> {
                     continue;
                 }
                 for pad in &set.pads {
-                    if let Some(&island) = copper.pads.get(&(id.clone(), (*pad).to_owned())) {
+                    if let Some(&island) = moved_copper.pads.get(&(id.clone(), (*pad).to_owned())) {
                         jumper_islands.entry(set.net).or_default().push(((fp, group), island));
                     }
                 }
             }
         }
+        let after_baseline = after
+            .project()
+            .board
+            .baseline
+            .as_ref()
+            .ok_or_else(|| "board has no accepted connectivity".to_owned())?;
         let mut lines = Vec::new();
         for &net in nets {
-            let Some(state) = baseline.nets.get(net) else { continue };
-            let mut islands = build_net_islands_sync(
-                self,
-                state,
-                net,
-                copper,
-                &internal_groups,
-                jumper_islands.get(&net).map(Vec::as_slice),
-                Some((footprint, &transform)),
-            );
+            let Some(state) = after_baseline.nets.get(net) else { continue };
+            let mut islands =
+                build_net_islands_sync(after, state, net, &moved_copper, &internal_groups, jumper_islands.get(&net).map(Vec::as_slice));
             let chosen = mst_edges_sync(&islands.endpoints, &islands.nodes, &mut islands.parent);
             for (lo, hi) in chosen {
                 lines.push(Airwire { net, from: islands.endpoints[lo].clone(), to: islands.endpoints[hi].clone() });
@@ -488,8 +651,7 @@ impl BoardView<'_> {
     }
 }
 
-/// Build sorted endpoints and Union-Find islands for one accepted net synchronously, optionally
-/// transforming endpoints on one moving footprint.
+/// Build sorted endpoints and Union-Find islands for one accepted net synchronously.
 fn build_net_islands_sync(
     view: BoardView<'_>,
     state: &super::update::NetState,
@@ -497,7 +659,6 @@ fn build_net_islands_sync(
     copper: &super::track::Copper,
     internal_groups: &BTreeMap<u64, Vec<super::pad_groups::JumperSet<'_>>>,
     jumper_islands: Option<&[((u64, usize), usize)]>,
-    moved: Option<(&str, &dyn Fn(Point) -> Point)>,
 ) -> NetIslands {
     let board = &view.project().board;
     let mut endpoints = Vec::with_capacity(state.terminals.len());
@@ -514,15 +675,10 @@ fn build_net_islands_sync(
         let mut resolved = Vec::with_capacity(numbers.len());
         let mut complete = true;
         for number in numbers {
-            let Some(mut position) = footprint.pad_position(number, board) else {
+            let Some(position) = footprint.pad_position(number, board) else {
                 complete = false;
                 break;
             };
-            if let Some((target_fp, transform)) = moved
-                && fp_id == target_fp
-            {
-                position = transform(position);
-            }
             let pad = Pad { board: Some(view.target.board), footprint: footprint.id, number };
             resolved.push(Endpoint { terminal: terminal.clone(), pad, footprint: fp_id.clone(), position });
         }

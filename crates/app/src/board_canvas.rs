@@ -903,14 +903,18 @@ pub(super) fn show(
         };
 
         let live_move_lines = if let Some((draft, footprint)) = draft {
-            let moved_nets: Vec<usize> = ratsnest
-                .lines
-                .iter()
-                .filter(|line| line.from.footprint == footprint.id || line.to.footprint == footprint.id)
-                .map(|line| line.net)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
+            let mut moved_nets_set = BTreeSet::new();
+            if let Some(conn) = connectivity.as_deref() {
+                moved_nets_set.extend(footprint.pads.iter().filter_map(|pad| conn.pad_membership(&footprint.id, &pad.number)));
+            }
+            moved_nets_set.extend(
+                ratsnest
+                    .lines
+                    .iter()
+                    .filter(|line| line.from.footprint == footprint.id || line.to.footprint == footprint.id)
+                    .map(|line| line.net),
+            );
+            let moved_nets: Vec<usize> = moved_nets_set.into_iter().collect();
             if moved_nets.is_empty() {
                 None
             } else {
@@ -918,9 +922,7 @@ pub(super) fn show(
                 let copper_ref = connectivity.as_deref().map(|c| &c.copper).or(copper_owned.as_ref());
                 copper_ref.and_then(|copper| {
                     project
-                        .ratsnest_live_for_moved_footprint(copper, &moved_nets, &footprint.id, |point| {
-                            preview_point(point, footprint.position, footprint.rotation, footprint.bottom, draft)
-                        })
+                        .ratsnest_live_for_moved_footprint(copper, &moved_nets, &footprint.id, draft.position, draft.rotation, draft.bottom)
                         .ok()
                         .map(|lines| (moved_nets, lines))
                 })

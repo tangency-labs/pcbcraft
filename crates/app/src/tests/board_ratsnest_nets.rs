@@ -746,3 +746,207 @@ fn five_pad_cross_mst_paints_four_airwires_and_live_routing_updates_count() {
     h.run();
     assert_eq!(airwires(&h).len(), 3, "routing one cross arm leaves 3 MST airwires on canvas");
 }
+
+/// Moving a footprint whose pad is routed to another pad that carries the net's airwire
+/// (A routed to B, committed airwire B–C) still recomputes that net's MST during the move
+/// preview so the painted airwire switches from B–C to A–C before commit.
+#[test]
+fn move_preview_recomputes_net_when_moved_pad_is_routed_to_airwire_pad() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let rev = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":rev}));
+    // Three footprints in a line: A at x=0, B at x=10mm, C at x=20mm.
+    let mut symbols = Vec::new();
+    for (i, x_nm) in [0_i64, 10_000_000, 20_000_000].into_iter().enumerate() {
+        let rev = h.state().session.revision();
+        h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":(i as i64) * 10_000_000,"y_nm":0,"expected_revision":rev}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        symbols.push(symbol.clone());
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":x_nm,"y_nm":0,"expected_revision":rev}),
+        );
+    }
+    for i in 1..symbols.len() {
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[i],"terminal":"1"},"expected_revision":rev}),
+        );
+    }
+    let rev = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":rev}));
+    let (front, fp_a_pos, pad_a, pad_b, pad_c) = {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        let front = board
+            .layers()
+            .into_iter()
+            .find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper && l.side == Some(pcbcraft_engine::board::setup::Side::Front))
+            .unwrap()
+            .id;
+        let fps: Vec<_> = board.footprints().collect();
+        let pad2 = |idx: usize| fps[idx].pads.iter().find(|p| p.number == "2").unwrap().center;
+        (front, fps[0].position, pad2(0), pad2(1), pad2(2))
+    };
+    // Route A -> B so the only committed airwire is B–C (no committed airwire touches A).
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::track::ADD_TRACKS,
+        &json!({"layer":front,"width_nm":pcbcraft_engine::board::track::DEFAULT_WIDTH_NM,"points":[pad_a, pad_b],"expected_revision":rev}),
+    );
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let to_screen = |h: &Harness<'_, PcbApp>, pt: Point| h.state().views.active.camera.screen(pt, canvas);
+    let committed_lines = airwires(&h);
+    assert_eq!(committed_lines.len(), 1);
+    let committed_len = committed_lines[0][0].distance(committed_lines[0][1]);
+    // Confirm committed airwire spans B–C (~10 mm), not A–C.
+    let b_px = to_screen(&h, pad_b);
+    let c_px = to_screen(&h, pad_c);
+    assert!(
+        (committed_lines[0][0].distance(b_px) < 1.5 && committed_lines[0][1].distance(c_px) < 1.5)
+            || (committed_lines[0][0].distance(c_px) < 1.5 && committed_lines[0][1].distance(b_px) < 1.5),
+        "committed airwire should be B-C"
+    );
+
+    // Start dragging footprint A (routed to B, carrying no committed airwire) toward x = 18 mm,
+    // right beside C (x = 20 mm) -> preview airwire must switch to A–C (~2 mm) before commit!
+    let rev_before = h.state().session.revision();
+    h.hover_at(to_screen(&h, fp_a_pos));
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.draft.is_some(), "footprint move draft active");
+    let target = to_screen(&h, Point { x_nm: fp_a_pos.x_nm + 18_000_000, y_nm: fp_a_pos.y_nm });
+    h.hover_at(target);
+    h.run();
+    assert_eq!(h.state().session.revision(), rev_before, "move preview has not committed");
+    let preview_lines = airwires(&h);
+    assert_eq!(preview_lines.len(), 1);
+    let preview_len = preview_lines[0][0].distance(preview_lines[0][1]);
+    assert!(
+        preview_len < committed_len * 0.4,
+        "live move preview must recompute net MST to A-C (~2 mm), got {preview_len}px vs committed B-C {committed_len}px"
+    );
+    h.key_press(Key::Escape);
+    h.run();
+}
+
+/// `view.set_ratsnest_net` with `action: "all"` clears both per-net and per-class visibility
+/// filters (preserving custom class colours), `view.set_ratsnest_class_color` allows `null`
+/// reset for a deleted class still stored in `colors`, restoring a view prunes undefined
+/// classes, and the Net Inspector summary and eye icons honour combined net and class hiding.
+#[test]
+fn ratsnest_class_filters_net_inspector_all_and_deleted_class_cleanup() {
+    let (mut h, _) = two_nets();
+    let nets = ratsnest_nets(&mut h);
+    let na = nets.iter().find(|(_, name, _)| name == "NA").unwrap().0;
+    let nb = nets.iter().find(|(_, name, _)| name == "NB").unwrap().0;
+
+    let run_edit = |h: &mut Harness<'_, PcbApp>, id: &str, mut params: Value| {
+        params["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().run(id, &params);
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    };
+    run_edit(&mut h, pcbcraft_engine::net_classes::CREATE, json!({"name":"Signal","rules":{}}));
+    run_edit(&mut h, pcbcraft_engine::net_classes::CREATE, json!({"name":"GND","rules":{}}));
+    run_edit(&mut h, pcbcraft_engine::net_classes::CREATE, json!({"name":"Ephemeral","rules":{}}));
+    let (signal_class, gnd_class, ephemeral_class) = {
+        let catalog = h.state().session.project().unwrap().net_classes();
+        (
+            catalog.definitions.iter().find(|d| d.name == "Signal").unwrap().id,
+            catalog.definitions.iter().find(|d| d.name == "GND").unwrap().id,
+            catalog.definitions.iter().find(|d| d.name == "Ephemeral").unwrap().id,
+        )
+    };
+    let net_target = |h: &mut Harness<'_, PcbApp>, net: Uuid| {
+        let app = h.state_mut();
+        let project = app.session.snapshot().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        let input = app.views.active.input(&app.session);
+        let conn = app.views.active.board.copper_connectivity(board, input, true).unwrap();
+        let line = board.ratsnest().unwrap().lines.into_iter().find(|line| conn.airwire_net(line) == Some(net)).unwrap();
+        let pad_id = format!("{}:{}", line.from.footprint, line.from.pad.inspect()["pad"].as_str().unwrap());
+        board.net_class_target_for_copper(&pad_id).unwrap().unwrap()
+    };
+    let na_target = net_target(&mut h, na);
+    let nb_target = net_target(&mut h, nb);
+    run_edit(&mut h, pcbcraft_engine::nets::SET_CLASSES, json!({"target":na_target,"classes":[signal_class]}));
+    run_edit(&mut h, pcbcraft_engine::nets::SET_CLASSES, json!({"target":nb_target,"classes":[gnd_class]}));
+    h.run();
+
+    click(&mut h, "View");
+    click(&mut h, "Toggle Net Inspector");
+    h.run();
+
+    let ctx = h.ctx.clone();
+    let view_id = h.state().views.active.id().0;
+    let red = egui::Color32::from_rgb(0xFF, 0x00, 0x00);
+
+    // F6: hiding GND class updates both the Net Inspector hidden-nets summary and NB's eye icon.
+    h.state_mut()
+        .run_window_command(&ctx, "view.set_ratsnest_class_color", &json!({"view":view_id,"class":signal_class,"color":"#FF0000"}))
+        .unwrap();
+    h.state_mut()
+        .run_window_command(&ctx, "view.set_ratsnest_class", &json!({"view":view_id,"action":"hide","class":gnd_class}))
+        .unwrap();
+    h.run();
+    h.get_by_label("Ratsnest hidden for 1 of 2 nets");
+    assert_eq!(h.get_by_label("Show ratsnest for NA").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    assert_eq!(h.get_by_label("Show ratsnest for NB").accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+
+    // Also hide NA via per-net filter: combined count becomes 2 of 2 and both eyes show hidden.
+    h.state_mut()
+        .run_window_command(&ctx, "view.set_ratsnest_net", &json!({"view":view_id,"action":"hide","net":na}))
+        .unwrap();
+    h.run();
+    h.get_by_label("Ratsnest hidden for 2 of 2 nets");
+    assert_eq!(h.get_by_label("Show ratsnest for NA").accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+    assert_eq!(h.get_by_label("Show ratsnest for NB").accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+
+    // F4: `view.set_ratsnest_net` with `action: "all"` clears both per-net AND class filters,
+    // while keeping the custom class colour intact.
+    h.state_mut()
+        .run_window_command(&ctx, "view.set_ratsnest_net", &json!({"view":view_id,"action":"all"}))
+        .unwrap();
+    h.run();
+    assert_eq!(airwires_with_color(&h, Some(red)).len(), 1, "custom Signal class colour kept");
+    assert_eq!(airwires(&h).len(), 1, "GND airwire returns after set_ratsnest_net all");
+    assert_eq!(h.get_by_label("Show ratsnest for NA").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    assert_eq!(h.get_by_label("Show ratsnest for NB").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+
+    // F5 (part 1): a custom colour saved for a class that is later deleted can be cleared with
+    // `color: null`, while setting a non-null colour or clearing an unstored unknown class fails.
+    h.state_mut()
+        .run_window_command(&ctx, "view.set_ratsnest_class_color", &json!({"view":view_id,"class":ephemeral_class,"color":"#00AA00"}))
+        .unwrap();
+    run_edit(&mut h, pcbcraft_engine::net_classes::REMOVE, json!({"class":ephemeral_class}));
+    h.run();
+    assert!(
+        h.state_mut()
+            .run_window_command(&ctx, "view.set_ratsnest_class_color", &json!({"view":view_id,"class":ephemeral_class,"color":"#0000FF"}))
+            .is_err(),
+        "setting a new colour on a deleted class is still refused"
+    );
+    h.state_mut()
+        .run_window_command(&ctx, "view.set_ratsnest_class_color", &json!({"view":view_id,"class":ephemeral_class,"color":null}))
+        .unwrap();
+    assert!(
+        h.state_mut()
+            .run_window_command(&ctx, "view.set_ratsnest_class_color", &json!({"view":view_id,"class":ephemeral_class,"color":null}))
+            .is_err(),
+        "clearing an unknown class that is no longer stored is refused"
+    );
+    let inspected = crate::window_commands::inspect_editor(h.state());
+    let view_entry = inspected["views"].as_array().unwrap().iter().find(|v| v["id"] == view_id).unwrap();
+    assert!(view_entry["board"]["ratsnest_classes"]["colors"].get(ephemeral_class.to_string()).is_none());
+}
