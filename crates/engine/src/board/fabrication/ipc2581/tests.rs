@@ -195,6 +195,45 @@ fn names_are_qualified_and_unique() {
     let mut names = Names::default();
     assert_eq!(["A:B", "A_B", "", "Net"].map(|name| names.allocate(name, "Net")), ["A_B", "A_B_2", "Net", "Net_2"]);
     assert_eq!(escape("<R&\"1\">\u{1}\n"), "&lt;R&amp;&quot;1&quot;&gt;_&#10;");
+    // Characters the file cannot hold are replaced before names are told apart, not after.
+    let mut names = Names::default();
+    assert_eq!(["A\u{fffe}", "A\u{ffff}", "A_"].map(|name| escape(&names.allocate(name, "Net"))), ["A_", "A__2", "A__3"]);
+}
+
+/// A changed technical layer or package name is reported, and the stackup group keeps away from
+/// every layer name, not only those of the build.
+#[test]
+fn changed_layer_and_package_names_are_reported() {
+    let mut s = round_trip_fixture().unwrap();
+    let before = export(&mut s);
+    assert!(before["findings"].as_array().unwrap().iter().all(|finding| finding["kind"] != "renamed"));
+    let package = all(&Document::parse(text(&before)).unwrap(), "Package")[0].attribute("name").unwrap().to_owned();
+    let mut setup = s.inspect()["project"]["board"]["setup"].clone();
+    for layer in setup["layers"].as_array_mut().unwrap().iter_mut().filter(|layer| layer["side"] == "front") {
+        match layer["purpose"].as_str().unwrap() {
+            "mask" => layer["name"] = json!("Laminate"),
+            "silkscreen" => layer["name"] = json!("Silk:Top"),
+            _ => {}
+        }
+    }
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":s.revision()})).unwrap();
+    let project = std::sync::Arc::make_mut(s.project.as_mut().unwrap());
+    let board = std::sync::Arc::make_mut(&mut project.board);
+    let definition = board.definitions.values_mut().find(|definition| definition.name == package).unwrap();
+    std::sync::Arc::make_mut(definition).name = "Chip:0402".into();
+    let report = export(&mut s);
+    let document = Document::parse(text(&report)).unwrap();
+    check_references(&document);
+    let renames: BTreeSet<_> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| finding["kind"] == "renamed")
+        .map(|finding| ["object", "name", "exported"].map(|key| finding[key].as_str().unwrap()))
+        .collect();
+    assert_eq!(renames, [["layer", "Silk:Top", "Silk_Top"], ["package", "Chip:0402", "Chip_0402"]].into());
+    assert!(all(&document, "Layer").iter().any(|layer| layer.attribute("name") == Some("Laminate")));
+    assert_eq!(all(&document, "StackupGroup")[0].attribute("name"), Some("Laminate_2"));
 }
 
 /// Pours keep their holes as cut-outs and every net its name, and the board's drawn copper has the

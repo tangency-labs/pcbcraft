@@ -106,6 +106,11 @@ impl Xml {
     }
 }
 
+/// Whether XML 1.0 cannot hold `c` in a name: control characters and two noncharacters.
+fn unwritable(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}')
+}
+
 /// Escape an attribute value. Characters XML 1.0 cannot hold at all become `_`.
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -118,19 +123,20 @@ fn escape(text: &str) -> String {
             '\t' | '\n' | '\r' => {
                 let _ = write!(out, "&#{};", u32::from(c));
             }
-            c if c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}') => out.push('_'),
+            c if unwritable(c) => out.push('_'),
             c => out.push(c),
         }
     }
     out
 }
 
-/// The spelling of `name` the format's qualified names allow: not empty and without a colon.
+/// The spelling of `name` the format's qualified names allow: not empty, without a colon and
+/// without characters [`escape`] would change, so that names made unique here stay so in the file.
 fn qualified(name: &str, fallback: &str) -> String {
     if name.is_empty() {
         return fallback.to_owned();
     }
-    name.chars().map(|c| if c == ':' || c.is_control() { '_' } else { c }).collect()
+    name.chars().map(|c| if c == ':' || unwritable(c) { '_' } else { c }).collect()
 }
 
 /// Names in use within one kind of object, given out first come, first served.
@@ -501,13 +507,19 @@ impl BoardView<'_> {
                 };
                 let face = if side == Side::Front { "Top" } else { "Bottom" };
                 let authored = catalog.iter().find(|layer| layer.purpose == purpose && layer.side == Some(side)).map(|layer| layer.name.as_str());
-                layer_names.allocate(authored.unwrap_or_default(), &format!("{face} {fallback}"))
+                let written = layer_names.allocate(authored.unwrap_or_default(), &format!("{face} {fallback}"));
+                if let Some(authored) = authored {
+                    renamed(&mut findings, "layer", authored, &written);
+                }
+                written
             })
             .collect();
         let dielectrics: Vec<_> = (1..setup.stackup().strata.iter().filter(|stratum| matches!(stratum, Stratum::Dielectric { .. })).count() + 1)
             .map(|index| layer_names.allocate(&format!("Dielectric {index}"), "Dielectric"))
             .collect();
         let drill_layer = layer_names.allocate("Drill", "Drill");
+        // `layerOrGroupRef` points at layers and groups alike, so the group needs a name no layer has.
+        let group = layer_names.allocate("Laminate", "Laminate");
 
         let stem = match variant {
             Some(variant) => format!("{}-{}-{}", file_part(&project.name), file_part(self.name()), file_part(&variant.name)),
@@ -549,7 +561,7 @@ impl BoardView<'_> {
         xml.close();
         xml.open("CadData", &[]);
         sheet.layers(&mut xml, &plots, &surfaces, &dielectrics, &drill_layer);
-        sheet.stackup(&mut xml, &dielectrics, &specs, &mut findings);
+        sheet.stackup(&mut xml, &group, &dielectrics, &specs, &mut findings);
         xml.open("Step", &[("name", &step), ("type", "BOARD")]);
         xml.empty("Datum", &[("x", "0.000000"), ("y", "0.000000")]);
         xml.profile(&profile);
@@ -624,7 +636,9 @@ impl<'a> Sheet<'a> {
             renamed(findings, "reference", reference, &written);
             self.references.insert(reference.to_owned(), written.clone());
             let package = *packages.entry((&definition.library, &definition.id, definition.revision)).or_insert_with(|| {
-                self.packages.push(Package { name: package_names.allocate(&definition.name, "Package"), definition });
+                let name = package_names.allocate(&definition.name, "Package");
+                renamed(findings, "package", &definition.name, &name);
+                self.packages.push(Package { name, definition });
                 self.packages.len() - 1
             });
             self.components.push(Component { reference: written, placement, package });
@@ -845,8 +859,8 @@ impl<'a> Sheet<'a> {
     }
 
     /// Write the copper and dielectric build. The format has no way to leave a thickness out, so
-    /// an unknown one is written as zero and reported.
-    fn stackup(&self, xml: &mut Xml, dielectrics: &[String], specs: &[Option<String>], findings: &mut Vec<Value>) {
+    /// an unknown one is written as zero and reported. `group` must differ from every layer name.
+    fn stackup(&self, xml: &mut Xml, group: &str, dielectrics: &[String], specs: &[Option<String>], findings: &mut Vec<Value>) {
         let Some(setup) = self.view.setup() else { return };
         let stackup = setup.stackup();
         let sum: i64 = stackup.strata.iter().filter_map(Stratum::thickness_nm).sum();
@@ -866,9 +880,7 @@ impl<'a> Sheet<'a> {
                 ("stackupStatus", "PROPOSED"),
             ],
         );
-        let mut groups = Names(self.copper.iter().map(|(_, name)| name.clone()).chain(dielectrics.iter().cloned()).collect());
-        let group = groups.allocate("Laminate", "Laminate");
-        xml.open("StackupGroup", &[("name", &group), ("thickness", &length(sum)), ("tolPlus", &length(0)), ("tolMinus", &length(0))]);
+        xml.open("StackupGroup", &[("name", group), ("thickness", &length(sum)), ("tolPlus", &length(0)), ("tolMinus", &length(0))]);
         let (mut copper, mut dielectrics) = (self.copper.iter(), dielectrics.iter());
         for (index, stratum) in stackup.strata.iter().enumerate() {
             let (layer, tolerance) = match stratum {
