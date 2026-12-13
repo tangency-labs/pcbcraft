@@ -56,6 +56,9 @@ fn opened(session: &pcbcraft_engine::Session) -> Opened {
     (session.project().map(Project::id), session.history_root_revision())
 }
 
+/// Why there is nothing to show while no file is chosen.
+const NO_FILE: &str = "Choose the BOM file to compare with.";
+
 /// A BOM saved earlier, read from a file the user chose for the open project.
 #[derive(Clone, Debug)]
 struct Earlier {
@@ -201,8 +204,8 @@ impl Table {
         if self.checking() {
             return self.problems(session);
         }
-        let Some(params) = self.params() else { return Err("Choose the BOM file to compare with.".into()) };
         if !self.comparing() {
+            let params = self.params().unwrap_or_default();
             let reply = session.execute(BOM, &params).map_err(|error| error.to_string())?;
             let rows: Vec<Vec<String>> = reply["rows"].as_array().map_or_else(Vec::new, |rows| rows.iter().map(strings).collect());
             let quantity: usize = rows.iter().filter_map(|cells| cells.last()?.parse::<usize>().ok()).sum();
@@ -211,6 +214,9 @@ impl Table {
         }
         let (project, revision) = (opened(session), session.revision());
         let file = self.earlier.as_ref().filter(|_| self.compare == COMPARE_FILE).map(|earlier| earlier.text.clone());
+        if self.compare == COMPARE_FILE && file.is_none() {
+            return Err(NO_FILE.into());
+        }
         if let Some(last) = &self.compared
             && (last.project, last.revision, &last.build, &last.compare) == (project, revision, &self.build, &self.compare)
             && match (&last.file, &file) {
@@ -220,6 +226,8 @@ impl Table {
         {
             return last.shown.clone();
         }
+        // Only now, because the parameters hold a copy of the whole file.
+        let Some(params) = self.params() else { return Err(NO_FILE.into()) };
         let shown = session.compare_bom(&params).map_err(|error| error.to_string()).map(|comparison| {
             let (header, rows) = without_empty_columns(comparison.table());
             let summary = match rows.len() {

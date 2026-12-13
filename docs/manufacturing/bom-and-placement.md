@@ -128,7 +128,8 @@ comes before `R1A10`. Each format writes its cells this way:
 
 The formula guard gives a cell that starts with `=`, `+`, `-`, `@`, a tab or a
 carriage return a leading single quote, so a spreadsheet shows it as text instead of
-running it as a formula (CWE-1236): an authored value `=1+1` is written `'=1+1`. A
+running it as a formula (CWE-1236): an authored value `=1+1` is written `'=1+1`. Text that
+already looks guarded gets one more quote, so an authored `'=1+1` is written `''=1+1`. A
 plain decimal number, such as the coordinate `-5.0000` or `-.5`, keeps its sign and is not
 prefixed.
 
@@ -318,7 +319,8 @@ could not be compared. It is a read command too.
 
 `project.compare_bom` returns [the changes](#compare-two-boms) between an earlier build and
 `variant`. The earlier build is `before_variant` (absent or `null` is Base) or, with
-`before_bom`, the text of a saved CSV or TSV BOM of at most 8 MiB. The reply has `same`,
+`before_bom`, the text of a saved CSV or TSV BOM of at most 8 MiB whose parts need at most
+256 MiB of cells. The reply has `same`,
 `counts` per kind and `changes`, each with its `kind` (`added`, `removed`, `changed`,
 `quantity`, `designators` or `renumbered`), `before` and `after` (`references` and
 `quantity`) and the line's `cells`; a changed line also lists `fields` with `column`,

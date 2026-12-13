@@ -28,6 +28,8 @@ pub(super) struct Schematic {
     pub(super) parts: [String; 3],
 }
 
+/// Build the project [`Schematic`] describes through commands, with its components' IDs in
+/// placement order.
 pub(super) fn schematic() -> Schematic {
     let mut s = Session::default();
     s.apply("project.new", &json!({"name":"Sensor"})).unwrap();

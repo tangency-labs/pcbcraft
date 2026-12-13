@@ -11,7 +11,13 @@
 //! Parts are matched by component ID, then by designator. Component IDs count up within a project,
 //! so two copies edited apart can use one ID for different parts; an ID only matches when the
 //! designators have the same letters.
-use super::{super::SUBSTITUTION_COLUMNS, super::guard, super::reference_order, BomFile, Grid, Tables, VARIANT, stem};
+use super::{
+    super::{
+        SUBSTITUTION_COLUMNS, guard, reference_order,
+        variants::{MAPPING_COMPATIBLE, NOT_VERIFIED},
+    },
+    BomFile, Grid, Tables, VARIANT, stem,
+};
 use crate::{Command, CommandError, Param, ParamKind, Session, authoring::pin_table::parse_records};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
@@ -22,6 +28,10 @@ pub const COMPARE_BOM: &str = "project.compare_bom";
 pub const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
 /// The most rows a comparison reads from a saved BOM.
 const MAX_ROWS: usize = 100_000;
+/// The most memory the cells of one side's parts may take. A short grouped file can name many
+/// parts that each repeat its line's cells. The most cells a project's own BOM may have fit in half
+/// of it, which leaves the rest for their text.
+const MAX_CELL_BYTES: usize = 256 * 1024 * 1024;
 
 pub(crate) const COMMAND: Command = Command {
     id: COMPARE_BOM,
@@ -164,6 +174,10 @@ impl Comparison {
         (header, rows.collect())
     }
 
+    /// The number of changes per kind, zeros included, and the changes themselves. Each has its
+    /// `kind`, the references and quantity `before` and `after`, and the line's `cells` without
+    /// the empty ones. A changed line also has the differing `fields`, and a renumbered one the
+    /// `renamed` designators.
     fn reply(&self) -> (Value, Value) {
         let counts: serde_json::Map<_, _> =
             Kind::ALL.iter().map(|kind| (kind.key().to_owned(), json!(self.changes.iter().filter(|change| change.kind == *kind).count()))).collect();
@@ -212,9 +226,9 @@ struct Side {
 
 impl Side {
     /// The fitted parts of a per-part or grouped table. Designator, DNP, component ID, quantity
-    /// and substitution columns don't describe the part, so they aren't compared. Fails, naming the
-    /// problem, when a column is missing or written twice, or a row's quantity doesn't match its
-    /// designators.
+    /// and generated substitution columns don't describe the part, so they aren't compared. Fails,
+    /// naming the problem, when a column is missing or written twice, a row's quantity doesn't
+    /// match its designators, or the parts' cells would need more than [`MAX_CELL_BYTES`].
     fn new(grid: Grid) -> Result<Self, String> {
         let mut index = BTreeMap::new();
         for (position, header) in grid.header.iter().enumerate() {
@@ -230,13 +244,21 @@ impl Side {
             return Err(missing("Value"));
         }
         let (dnp, component) = (index.get("dnp").copied(), index.get("component id").copied());
-        let substitution = SUBSTITUTION_COLUMNS.map(|column| index.get(&column.to_lowercase()).copied());
+        let substitution = substitution_notes(&grid, &index);
         let kept: Vec<_> = (0..grid.header.len())
             .filter(|column| ![Some(reference), Some(quantity), dnp, component].contains(&Some(*column)) && !substitution.contains(&Some(*column)))
             .collect();
         let columns = kept.iter().map(|column| grid.header[*column].trim().to_owned()).collect();
         let mut parts = Vec::new();
+        let mut bytes = 0_usize;
         for mut row in grid.rows {
+            // Counted before a cell is copied, from the row as written.
+            let named = if grouped { row.get(reference).map_or(1, |cell| cell.split(',').count()) } else { 1 };
+            let text = kept.iter().filter_map(|column| row.get(*column)).map(String::len).sum();
+            bytes = bytes.saturating_add(cell_bytes(grid.header.len(), text).saturating_mul(named));
+            if bytes > MAX_CELL_BYTES {
+                return Err(TOO_LARGE.into());
+            }
             row.resize(grid.header.len(), String::new());
             if dnp.is_some_and(|column| !row[column].trim().is_empty()) {
                 continue;
@@ -257,14 +279,19 @@ impl Side {
         Ok(Self { columns, parts })
     }
 
-    /// Put every part's cells under `columns`; a column this side lacks is blank.
-    fn arrange(&mut self, columns: &[String]) {
+    /// Put every part's cells under `columns`; a column this side lacks is blank. Fails when that
+    /// would need more than [`MAX_CELL_BYTES`].
+    fn arrange(&mut self, columns: &[String]) -> Result<(), String> {
+        if cell_bytes(columns.len(), 0).saturating_mul(self.parts.len()) > MAX_CELL_BYTES {
+            return Err(TOO_LARGE.into());
+        }
         let own: BTreeMap<_, _> = self.columns.iter().enumerate().map(|(position, column)| (column.to_lowercase(), position)).collect();
         let order: Vec<_> = columns.iter().map(|column| own.get(&column.to_lowercase()).copied()).collect();
         for part in &mut self.parts {
             part.cells =
                 order.iter().map(|position| position.map_or_else(String::new, |position| std::mem::take(&mut part.cells[position]))).collect();
         }
+        Ok(())
     }
 
     /// The parts of each line: equal cells share one, in the order they first appear.
@@ -291,6 +318,28 @@ impl Side {
     }
 }
 
+/// Why a BOM whose cells need more than [`MAX_CELL_BYTES`] is refused.
+const TOO_LARGE: &str = "It is too large: the cells of its parts would need more than 256 MiB.";
+
+/// Memory for one part's cells: one string per column and their text.
+fn cell_bytes(columns: usize, text: usize) -> usize {
+    columns.saturating_mul(size_of::<String>()).saturating_add(text)
+}
+
+/// The two columns a build with substituted parts adds, when they hold only the notes written
+/// there. A custom field may have one of these names in a build without substituted parts, and
+/// its cells are compared like any other.
+fn substitution_notes(grid: &Grid, index: &BTreeMap<String, usize>) -> [Option<usize>; 2] {
+    let columns = SUBSTITUTION_COLUMNS.map(|column| index.get(&column.to_lowercase()).copied());
+    let [Some(mapping), Some(suitability)] = columns else { return [None, None] };
+    let cell = |row: &Vec<String>, column: usize| row.get(column).map_or("", |cell| cell.trim()).to_owned();
+    let generated = grid.rows.iter().all(|row| {
+        let notes = (cell(row, mapping), cell(row, suitability));
+        [("", ""), (MAPPING_COMPATIBLE, NOT_VERIFIED)].contains(&(notes.0.as_str(), notes.1.as_str()))
+    });
+    if generated { columns } else { [None, None] }
+}
+
 /// The letters a designator starts with: `R` for `R12`.
 fn prefix(reference: &str) -> &str {
     reference.split(|character: char| character.is_ascii_digit()).next().unwrap_or_default()
@@ -315,13 +364,14 @@ fn partners(before: &Side, after: &Side) -> Vec<Option<usize>> {
     partners
 }
 
-/// Compare two BOMs as the module documentation describes.
-fn compare(mut before: Side, mut after: Side) -> Comparison {
+/// Compare two BOMs as the module documentation describes. Fails when their columns together
+/// need too much memory.
+fn compare(mut before: Side, mut after: Side) -> Result<Comparison, String> {
     let mut columns = after.columns.clone();
     let known: BTreeSet<_> = columns.iter().map(|column| column.to_lowercase()).collect();
     columns.extend(before.columns.iter().filter(|column| !known.contains(&column.to_lowercase())).cloned());
-    before.arrange(&columns);
-    after.arrange(&columns);
+    before.arrange(&columns)?;
+    after.arrange(&columns)?;
 
     let (old_lines, new_lines) = (before.lines(), after.lines());
     let mut line_of = vec![0; before.parts.len()];
@@ -423,7 +473,22 @@ fn compare(mut before: Side, mut after: Side) -> Comparison {
     changes.sort_by(|a, b| reference_order(first(a), first(b)).then(a.kind.cmp(&b.kind)));
     renumbered.sort_by(|a, b| reference_order(first(a), first(b)));
     changes.extend(renumbered);
-    Comparison { columns, changes }
+    Ok(Comparison { columns, changes })
+}
+
+/// The separator whose header has the columns every BOM has, whatever other characters a custom
+/// field's name holds. Without one, it is the separator that gives the header the most cells, so
+/// that the missing column can be named.
+fn separator(text: &str) -> u8 {
+    let headers = b",\t;".map(|separator| {
+        let header = parse_records(text, separator, 0).records.into_iter().next().map_or_else(Vec::new, |record| record.fields);
+        (separator, header.iter().map(|cell| cell.trim().to_lowercase()).collect::<Vec<_>>())
+    });
+    let whole = headers.iter().find(|(_, header)| {
+        let has = |name: &str| header.iter().any(|cell| cell == name);
+        has("value") && has("quantity") && (has("reference") || has("references"))
+    });
+    whole.or_else(|| headers.iter().rev().max_by_key(|(_, header)| header.len())).map_or(b',', |(separator, _)| *separator)
 }
 
 /// Read a saved BOM: CSV or TSV as [`Grid::csv`] and [`Grid::tsv`] write it, also after a
@@ -431,9 +496,7 @@ fn compare(mut before: Side, mut after: Side) -> Comparison {
 /// well-formed table, or one with more than [`MAX_ROWS`] rows.
 fn read(text: &str) -> Result<Grid, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let first = text.lines().next().unwrap_or_default();
-    let count = |separator: u8| first.bytes().filter(|byte| *byte == separator).count();
-    let separator = b",\t;".iter().copied().rev().max_by_key(|separator| count(*separator)).unwrap_or(b',');
+    let separator = separator(text);
     let table = parse_records(text, separator, MAX_ROWS);
     if let Some(line) = table.unclosed_quote_line.or(table.data_after_quote_line) {
         return Err(format!("Line {line} has a misplaced double quote."));
@@ -482,7 +545,7 @@ impl Session {
             }
             None => build(&params["before_variant"])?,
         };
-        Ok(compare(before, build(&params["variant"])?))
+        compare(before, build(&params["variant"])?).map_err(|reason| CommandError::Unavailable(format!("Could not compare the BOMs. {reason}")))
     }
 
     /// The comparison `params` asks for as a file in `format`, named after the later build:

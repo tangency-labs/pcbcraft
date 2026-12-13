@@ -1,5 +1,5 @@
 use super::super::tests::{LITE, Schematic, schematic};
-use super::{COMPARE_BOM, Side, compare, read};
+use super::{COMPARE_BOM, MAX_TEXT_BYTES, Part, Side, TOO_LARGE, compare, guard, read, unguard};
 use crate::{
     CommandError, EXPORT_BOM, PLACE_RESISTOR, Session,
     board::assembly::{
@@ -35,7 +35,7 @@ fn own(entries: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
 /// Two per-part CSV texts compared without a project.
 fn texts(before: &str, after: &str) -> Vec<(String, String, String)> {
     let side = |text| Side::new(read(text).unwrap()).unwrap();
-    brief(&json!({"changes": compare(side(before), side(after)).reply().1}))
+    brief(&json!({"changes": compare(side(before), side(after)).unwrap().reply().1}))
 }
 
 /// A variant with one part left out and one value changed gives exactly those two differences:
@@ -121,7 +121,7 @@ fn renumbered_designators_are_told_apart() {
     let swapped = format!("{head}R2,10k,component-1,1\nR1,10k,component-2,1\nC1,1u,component-3,1\n");
     assert_eq!(texts(&before, &swapped), own(&[("renumbered", "R1,R2", "R1,R2")]));
     let side = |text: &str| Side::new(read(text).unwrap()).unwrap();
-    let comparison = compare(side(&before), side(&swapped));
+    let comparison = compare(side(&before), side(&swapped)).unwrap();
     assert_eq!(comparison.reply().1[0]["renamed"], json!([{"before":"R1","after":"R2"},{"before":"R2","after":"R1"}]));
     assert_eq!(comparison.table().1[0][3], "R1 -> R2; R2 -> R1");
     let more = format!("{after}R13,10k,component-4,1\n");
@@ -152,10 +152,64 @@ fn a_file_saved_again_by_a_spreadsheet_still_reads() {
     let before = "\u{feff}References;Value;MPN;Quantity\r\n\"R1,R2\";'=1+1;\"a\"\"b;c\";2\r\n";
     let after = "Reference,value,MPN,Rating,Quantity\nR1,'=1+1,\"a\"\"b;c\",,1\nR2,'=1+1,\"a\"\"b;c\",1%,1\n";
     let side = |text| Side::new(read(text).unwrap()).unwrap();
-    let comparison = compare(side(before), side(after));
+    let comparison = compare(side(before), side(after)).unwrap();
     assert_eq!(brief(&json!({"changes": comparison.reply().1})), own(&[("quantity", "R1,R2", "R1"), ("added", "", "R2")]));
     assert_eq!(comparison.columns, ["value", "MPN", "Rating"]);
     assert_eq!(comparison.changes[0].cells, ["=1+1", "a\"b;c", ""]);
+}
+
+/// A custom field's name may hold many separators of another kind, quoted or not, and every
+/// format this project saves is still read.
+#[test]
+fn separators_in_field_names_do_not_change_the_format() {
+    for (header, separator) in
+        [("Reference,Value,;;;;;;;;,Quantity", ","), ("Reference\tValue\ta,b,c,d,e\tQuantity", "\t"), ("Reference;Value;\"x,,,,,,,;\";Quantity", ";")]
+    {
+        let grid = read(&format!("{header}\n{}\n", ["R1", "1k", "x", "1"].join(separator))).unwrap();
+        assert_eq!((grid.header.len(), grid.rows[0].len()), (4, 4), "{header}");
+    }
+}
+
+/// Custom fields named like the substitution columns are compared; the notes a build with
+/// substituted parts writes there are not.
+#[test]
+fn only_generated_substitution_notes_are_left_out() {
+    let before = "Reference,Value,Substitution,Quantity\nR1,1k,A,1\n";
+    assert_eq!(texts(before, &before.replace(",A,", ",B,")), own(&[("changed", "R1", "R1")]));
+    let both = |mapping: &str, suitability: &str| {
+        format!("Reference,Value,Substitution,Electrical suitability,Quantity\nR1,1k,{mapping},{suitability},1\nR2,2k,,,1\n")
+    };
+    assert_eq!(texts(&both("", ""), &both("mapping-compatible", "not verified")), own(&[]));
+    assert_eq!(texts(&both("", ""), &both("by hand", "not verified")), own(&[("changed", "R1", "R1")]));
+}
+
+/// Text that looks like a guarded formula keeps its own quote through a saved file.
+#[test]
+fn an_authored_leading_quote_survives_a_saved_file() {
+    for text in ["=note", "'=note", "''=note", "'-5", "'quoted'", "-5"] {
+        assert_eq!(unguard(guard(text).into_owned()), text);
+    }
+}
+
+/// A small grouped file that names many parts with long cells, or a wide header, is refused
+/// before its cells are copied.
+#[test]
+fn a_file_that_expands_too_far_is_refused() {
+    let references = vec!["R1"; 50_000].join(",");
+    let row = format!("References,Value,Description,Quantity\n\"{references}\",1k,{},50000\n", "x".repeat(100_000));
+    let wide = format!("Reference,Value,Quantity{}\n{}", (0..200_000).map(|index| format!(",c{index}")).collect::<String>(), "R1,1k,1\n".repeat(100));
+    for text in [row, wide] {
+        assert!(text.len() < MAX_TEXT_BYTES);
+        assert_eq!(Side::new(read(&text).unwrap()).unwrap_err(), TOO_LARGE);
+    }
+    let many = (1..=20_000).map(|index| format!("R{index}")).collect::<Vec<_>>().join(",");
+    assert_eq!(Side::new(read(&format!("References,Value,Quantity\n\"{many}\",1k,20000\n")).unwrap()).unwrap().parts.len(), 20_000);
+    let side = |header: &str, rows: usize| Side {
+        columns: vec![header.into()],
+        parts: vec![Part { reference: "R1".into(), component: String::new(), cells: vec![String::new()] }; rows],
+    };
+    let wide = Side { columns: (0..200_000).map(|index| format!("c{index}")).collect(), parts: Vec::new() };
+    assert_eq!(compare(wide, side("Value", 1_000)).unwrap_err(), TOO_LARGE);
 }
 
 /// Text that isn't a BOM is refused with its reason, as are two earlier sides at once.
