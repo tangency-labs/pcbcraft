@@ -554,14 +554,22 @@ impl Session {
             Some(text) => {
                 // Where the project has fields with the names of the substitution columns, so has its
                 // file. A build with substituted parts marks those fields, as they clash with its notes.
-                let authored =
-                    !later.substituted && SUBSTITUTION_COLUMNS.iter().all(|name| later.columns().any(|column| column.eq_ignore_ascii_case(name)));
+                // The mark says nothing when the project has fields with the marked names as well:
+                // then both columns are compared, so that no field is left out.
+                let fields = |mark: &str| {
+                    SUBSTITUTION_COLUMNS.iter().all(|name| {
+                        let field = format!("{name}{mark}");
+                        later.columns().any(|column| column.eq_ignore_ascii_case(&field))
+                    })
+                };
+                let authored = !later.substituted && fields("");
+                let ambiguous = fields(CUSTOM_FIELD_MARK);
                 let side = read(text).and_then(|grid| {
                     let marked = SUBSTITUTION_COLUMNS.iter().all(|name| {
                         let field = format!("{name}{CUSTOM_FIELD_MARK}");
                         grid.header.iter().any(|header| header.trim().eq_ignore_ascii_case(&field))
                     });
-                    Side::new(grid, authored.then_some(marked))
+                    Side::new(grid, authored.then_some(marked && !ambiguous))
                 });
                 side.map_err(|reason| CommandError::InvalidParams(format!("Could not read the BOM file. {reason}")))?
             }
