@@ -307,7 +307,7 @@ fn view_presets_follow_commands_and_assigned_shortcuts() {
     let mut h = board();
     let ctx = h.ctx.clone();
     let view = h.state().views.active.id().0;
-    let mut run = |h: &mut Harness<'_, PcbApp>, id: &str, params: serde_json::Value| h.state_mut().run_window_command(&ctx, id, &params);
+    let run = |h: &mut Harness<'_, PcbApp>, id: &str, params: serde_json::Value| h.state_mut().run_window_command(&ctx, id, &params);
     let initial = h.state().views.active.board.hidden_layers.clone();
     for (id, params) in [
         ("view.apply_preset", json!({"view":view,"preset":"Inner copper"})),
