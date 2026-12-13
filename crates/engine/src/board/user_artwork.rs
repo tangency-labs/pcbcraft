@@ -237,6 +237,7 @@ impl Text {
     /// Adapt the footprint's local text to the same solid lettering used by board drawings.
     fn drawing(&self, component: Option<(&str, &str)>, fields: &[Field]) -> drawing::Drawing {
         drawing::Drawing {
+            code: None,
             id: Uuid::from_u128(1),
             layer: Uuid::from_u128(1),
             points: vec![self.at],

@@ -473,6 +473,9 @@ pub(super) fn show(
         None
     };
     let reference_pick = start.map(|(_, footprint)| footprint.id.clone());
+    if state.rotate_requested != 0 && state.drawing.rotate_code(camera.model_rotation(state.rotate_requested)) {
+        state.rotate_requested = 0;
+    }
     let reference_rotation = camera.model_rotation(state.rotate_requested);
     let (mut reference_consumed, mut reference_edit) =
         move_reference(&response, camera, state, source.filter(|_| reference_enabled), start, reference_press || drag_start, reference_rotation);
@@ -2428,6 +2431,11 @@ fn geometry_for_box(
                 let paths = project.drawing_text_paths(d);
                 let mut hits = paths.iter().map(|points| stroke(points.iter().map(|p| camera.screen(*p, rect)).collect(), points.len() == 1, width));
                 return !paths.is_empty() && if crossing { hits.any(|hit| hit) } else { hits.all(|hit| hit) };
+            }
+            if let Some(area) = project.resolved_drawing(d).code_bounds() {
+                let corners = area.corners().map(|p| camera.screen(p, rect));
+                // A crossing box inside the square touches none of its edges.
+                return (crossing && egui::Rect::from_points(&corners).intersects(window)) || stroke(corners.to_vec(), true, 0.);
             }
             stroke(d.points.iter().map(|p| camera.screen(*p, rect)).collect(), d.closed, width)
         })
