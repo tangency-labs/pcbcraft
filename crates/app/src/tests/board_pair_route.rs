@@ -496,7 +496,10 @@ fn arming_pair_keeps_a_finished_route_and_drops_the_dimension_tool() {
     hover_until_previewed(&mut h, end);
     let pos = at(&h, end);
     h.state_mut().views.active.board.tracks.pause_publication(true);
-    click_canvas_at(&mut h, pos);
+    // The app repaints until the route is published, so it cannot settle here.
+    h.drag_at(pos);
+    h.run_steps(1);
+    h.drop_at(pos);
     h.run_steps(5);
     assert!(h.state().views.active.board.tracks.committing());
     h.state_mut().start_route_pair();
