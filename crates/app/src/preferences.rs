@@ -2258,6 +2258,8 @@ mod tests {
             Preferences {
                 schematic_grid_nm: 10 * grid::NM_PER_MIL,
                 board_grid_nm: 25 * grid::NM_PER_MIL,
+                // The name on comments is typed beside them, not on a page.
+                comment_author: "Ada".into(),
                 auto_heal_wires: false,
                 keep_wires_on_delete: true,
                 autosave_minutes: expected_autosave,
@@ -2271,6 +2273,7 @@ mod tests {
             Preferences {
                 schematic_grid_nm: 10 * grid::NM_PER_MIL,
                 board_grid_nm: 25 * grid::NM_PER_MIL,
+                comment_author: "Ada".into(),
                 autosave_minutes: expected_autosave,
                 save_to_project_minutes: expected_save_to_project,
                 ..Preferences::default()

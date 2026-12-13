@@ -5,6 +5,8 @@ use egui_kittest::{Harness, kittest::Queryable};
 /// Put a comment on the fixture's footprint and open the card.
 fn commented<'a>() -> Harness<'a, PcbApp> {
     let mut h = board_harness();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
     let app = h.state_mut();
     let board = app.session.project().and_then(Project::board_target).unwrap().board;
     let footprint = app.session.project().unwrap().board_view(app.views.active.board.target.unwrap()).unwrap().footprint_ids().next().unwrap();

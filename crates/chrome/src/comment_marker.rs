@@ -13,10 +13,25 @@ pub fn bounds(at: Pos2, slot: usize) -> Rect {
     Rect::from_min_size(pos2(at.x - 4. + slot as f32 * (SIZE.x + 2.), at.y - TAIL - SIZE.y), SIZE)
 }
 
-/// Draw one marker and return its response. An open comment is filled and a resolved one is an
-/// outline. `selected` adds a ring. Without `enabled`, the marker is only drawn and the canvas
-/// below keeps its input. `label` is the accessible name and the hover text.
-pub fn show(ui: &mut Ui, id: Id, at: Pos2, slot: usize, resolved: bool, selected: bool, enabled: bool, label: &str) -> Option<Response> {
+/// What one marker shows and where.
+#[derive(Clone, Copy, Debug)]
+pub struct Marker<'a> {
+    /// The marked point on the screen.
+    pub at: Pos2,
+    /// As in [`bounds`].
+    pub slot: usize,
+    /// An open comment is filled; a resolved one is an outline.
+    pub resolved: bool,
+    /// Adds a ring.
+    pub selected: bool,
+    /// The accessible name and the hover text.
+    pub label: &'a str,
+}
+
+/// Draw one marker and return its response. Without `enabled`, the marker is only drawn and the
+/// canvas below keeps its input.
+pub fn show(ui: &mut Ui, id: Id, marker: Marker<'_>, enabled: bool) -> Option<Response> {
+    let Marker { at, slot, resolved, selected, label } = marker;
     let t = Tokens::get();
     let rect = bounds(at, slot);
     let (fill, ink) = if resolved { (t.panel, t.text_dim) } else { (t.accent, Color32::WHITE) };

@@ -557,7 +557,8 @@ impl PcbApp {
                 }
                 let label = format!("{}: {}", row.author, first_line(&row.text));
                 let key = ui.scope_id().with(("comment_marker", id, row.id));
-                let response = pcbcraft_chrome::comment_marker::show(ui, key, at, index, row.resolved, selected, enabled, &label);
+                let marker = pcbcraft_chrome::comment_marker::Marker { at, slot: index, resolved: row.resolved, selected, label: &label };
+                let response = pcbcraft_chrome::comment_marker::show(ui, key, marker, enabled);
                 if let Some(response) = response {
                     pcbcraft_chrome::automation::publish(ui, &response, format!("comment_marker:{}:{}", id.0, row.id));
                     on_marker |= response.contains_pointer();
