@@ -1482,7 +1482,7 @@ fn probe_access_api_exposes_per_point_accessibility_for_drc_reuse() {
     for at in via_points {
         apply(&mut session, ADD_VIA, json!({"at":at,"via_diameter_nm":500_000,"via_drill_nm":250_000}));
     }
-    let vias: Vec<_> = view(&session).vias().iter().map(|v| v.id).collect();
+    let vias: Vec<_> = via_points.iter().map(|&at| view(&session).vias().iter().find(|v| v.at == at).unwrap().id).collect();
     for &via in &vias {
         mark(&mut session, json!({"kind":"via","via":via}), "assembly", "top");
     }
