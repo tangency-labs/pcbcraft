@@ -86,8 +86,9 @@ reference and reports `no_available_reference`.
 ## Repair duplicate references
 
 Interactive edits and paste still refuse duplicate displayed references, so
-duplicates normally arrive from outside the editor (for example, a Git merge of
-two branches that each added `R5`). Opening a project whose only fault is
+duplicates normally arrive from outside the editor (for example, a Git merge
+where one branch renamed an existing part to `R5` while another branch added
+`R5`). Opening a project whose only fault is
 duplicate displayed references succeeds instead of refusing the file; every
 other decode check still rejects invalid files. Saving such a project is
 allowed, while BOM and assembly exports refuse outputs that include duplicate

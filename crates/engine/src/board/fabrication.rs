@@ -32,7 +32,7 @@ mod outline_view;
 mod pours;
 mod run;
 mod via_schedule;
-pub(super) use pours::check_island as check_pour_island;
+pub(super) use pours::{check_island as check_pour_island, min_width_advice};
 
 pub use self::drill_chart::{DrillChart, DrillChartRow};
 use self::object_attributes::{Object, RoutedNets};
@@ -796,7 +796,7 @@ fn board_graphics(gerber: &mut Gerber, view: BoardView<'_>, purpose: LayerPurpos
     }) {
         if drawing.text.is_some() {
             if let Some(width) = drawing.stroke_nm {
-                for path in drawing.text_paths() {
+                for path in view.drawing_text_paths(&drawing) {
                     gerber.stroke(&path, width, Some(ApertureFunction::Material));
                 }
             }
@@ -1248,6 +1248,18 @@ impl BoardView<'_> {
             let mut silk = Gerber::new(frame);
             for footprint in self.footprints() {
                 for graphic in footprint.graphics.iter().filter(|graphic| graphic.purpose == GraphicPurpose::Silkscreen && graphic.side == side) {
+                    // Filled artwork is a region, like a filled board drawing, with its outline
+                    // stroked only when it has a width.
+                    if !graphic.triangles.is_empty() {
+                        let outline = match graphic.points.as_slice() {
+                            [first, .., last] if first == last => &graphic.points[..graphic.points.len() - 1],
+                            points => points,
+                        };
+                        silk.region(outline, ApertureFunction::Material);
+                        if graphic.stroke_nm.is_some_and(|width| width <= 0) {
+                            continue;
+                        }
+                    }
                     let mut points = graphic.points.clone();
                     if graphic.closed && points.len() > 2 {
                         points.push(points[0]);

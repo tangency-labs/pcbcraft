@@ -388,3 +388,86 @@ fn open_still_refuses_other_decode_faults() {
     dup_id.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
     assert!(decode_documents(&dup_id).is_err());
 }
+
+/// A real two-branch merge where one branch renames an existing part to `R5` (keeping its
+/// original `reference_number`) while another branch adds a new resistor that allocates `R5`
+/// (`reference_number = 5`): the merged split documents keep distinct `(prefix, reference_number)`
+/// pairs, open with the duplicate finding, and repair cleanly with `options.reset_duplicates`.
+#[test]
+fn true_two_branch_merge_rename_and_add_opens_with_duplicate_and_repairs() {
+    let mut base = Session::default();
+    base.apply("project.new", &json!({})).unwrap();
+    let sheet = base.project().unwrap().sheet_target().id();
+    let mut symbols = Vec::new();
+    for i in 0..4_i64 {
+        symbols.push(place(&mut base, PLACE_RESISTOR, json!({"sheet":sheet,"x_nm":i * 4_000_000,"y_nm":0})));
+    }
+    let base_docs = encode_documents(base.snapshot().unwrap()).unwrap();
+
+    // Branch A: rename existing R1 (reference_number 1) to R5.
+    let mut branch_a = open_docs(&base_docs);
+    let renamed_ordinal = branch_a.project().unwrap().all_symbols().find(|u| u.id() == symbols[0]).unwrap().component;
+    set_ref(&mut branch_a, &symbols[0], "R5", false, sheet);
+    let docs_a = encode_documents(branch_a.snapshot().unwrap()).unwrap();
+    let entry_a: Value = serde_json::from_slice(&docs_a[ENTRY_POINT]).unwrap();
+    let renamed_component = entry_a["components"].as_array().unwrap().iter().find(|c| c["id"].as_u64() == Some(renamed_ordinal)).unwrap().clone();
+    assert_eq!(renamed_component["reference"], json!("R5"));
+    assert_eq!(renamed_component["reference_number"], json!(1));
+
+    // Branch B: add a fifth resistor, which allocates reference_number 5 and displayed reference R5.
+    let mut branch_b = open_docs(&base_docs);
+    let added_symbol = place(&mut branch_b, PLACE_RESISTOR, json!({"sheet":sheet,"x_nm":16_000_000,"y_nm":0}));
+    let added_ordinal = branch_b.project().unwrap().all_symbols().find(|u| u.id() == added_symbol).unwrap().component;
+    let mut merged = encode_documents(branch_b.snapshot().unwrap()).unwrap();
+    let mut entry_b: Value = serde_json::from_slice(&merged[ENTRY_POINT]).unwrap();
+    let added_component = entry_b["components"].as_array().unwrap().iter().find(|c| c["id"].as_u64() == Some(added_ordinal)).unwrap();
+    assert_eq!(added_component["reference"], json!("R5"));
+    assert_eq!(added_component["reference_number"], json!(5));
+
+    // Merge Branch A's renamed component record into Branch B's split documents.
+    *entry_b["components"].as_array_mut().unwrap().iter_mut().find(|c| c["id"].as_u64() == Some(renamed_ordinal)).unwrap() = renamed_component;
+    merged.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry_b).unwrap());
+
+    // Merged project opens with R5 reported as a duplicate and repairs only the later R5.
+    let mut session = open_docs(&merged);
+    let renamed_id = format!("component-{renamed_ordinal}");
+    let added_id = format!("component-{added_ordinal}");
+    assert_eq!(
+        session.project().unwrap().duplicate_references(),
+        vec![DuplicateReference { reference: "R5".into(), part_instances: vec![renamed_id, added_id] }]
+    );
+
+    let preview = session.execute(PREVIEW, &json!({"options":{"reset_duplicates":true}})).unwrap();
+    assert_eq!(preview["annotation_preview"]["errors"], json!([]));
+    session.apply(APPLY, &json!({"token":preview["token"]})).unwrap();
+    let after = session.project().unwrap();
+    assert!(after.duplicate_references().is_empty());
+    assert_eq!(after.components.get(&renamed_ordinal).unwrap().reference(), "R5");
+    assert_eq!(after.components.get(&added_ordinal).unwrap().reference(), "R1");
+}
+
+/// `part.set_fields` allows saving edits to a duplicate part when its own displayed reference is
+/// submitted unchanged, while still refusing to rename another part to a reference already in use.
+#[test]
+fn part_set_fields_allows_unchanged_duplicate_reference_and_refuses_new_duplicate() {
+    let MergeFixture { mut session, ids, ordinals, .. } = two_branch_merge_fixture(false, false);
+
+    // Submitting the duplicate part's own unchanged reference alongside a value edit succeeds.
+    let rev = session.revision();
+    let reply = session
+        .execute(crate::part_instances::SET_FIELDS, &json!({"edits":[{"component":ids[2],"reference":"R5","value":"4.7k"}],"expected_revision":rev}))
+        .unwrap();
+    assert_eq!(reply["changes"], json!([{"component":ids[2],"reference":"R5","field":"value","old":"fixture","new":"4.7k"}]));
+    assert_eq!(session.project().unwrap().components.get(&ordinals[2]).unwrap().value(), "4.7k");
+    assert_eq!(session.project().unwrap().duplicate_references().len(), 1);
+
+    // Renaming an unrelated part (R1) to R5 is still refused.
+    let rev = session.revision();
+    assert!(matches!(
+        session.execute(
+            crate::part_instances::SET_FIELDS,
+            &json!({"edits":[{"component":ids[0],"reference":"R5"}],"expected_revision":rev}),
+        ),
+        Err(CommandError::InvalidParams(message)) if message.contains("another component is already R5")
+    ));
+}

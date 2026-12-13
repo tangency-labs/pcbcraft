@@ -157,7 +157,11 @@ remain visible as disabled fields.
 Net Classes pages use `net_classes:VIEW_ID:page:KEY`, with `classes`,
 `net`, and `voltage` as page keys. If the page chooser is used, open
 `net_classes:VIEW_ID:page` first. Class definitions are scoped to their
-class ID or `new` while drafting. Net and voltage choices use their
+class ID or `new` while drafting. Zone connection rows add
+`net_classes:VIEW_ID:definition:CLASS:thermal:SETTING:enabled` and `:value`,
+with `connection`, `thermal_gap_nm` and `spoke_width_nm` as settings; open the
+connection value to reach `:value:thermal`, `:value:solid` and `:value:none`.
+Net and voltage choices use their
 electrical identities. Discover the exact handles with `ui.handles` after
 opening each chooser. From the standalone Rules modal, `net_classes:VIEW_ID:pairs`
 opens Differential pairs, which exposes `differential_pairs:VIEW_ID:filter`,
@@ -354,7 +358,13 @@ and `catalog:filters:enabled`, `catalog:filters:manufacturer` and
 name dropdowns; choose `:any` or the JSON-quoted name under that prefix, such as
 `catalog:filters:package_name:"0603"`.
 `catalog:compare:add` picks the selected part or manufacturer part for the
-comparison, and `catalog:compare:close` closes it.
+comparison, and `catalog:compare:close` closes it. A part row's context menu item
+is `<row handle>:menu:compare`, such as
+`catalog:item:part:["parts-demo","resistor",1]:menu:compare`; with two picks,
+`catalog:compare:tab:results` and `catalog:compare:tab:comparison` switch tabs.
+In Parts Library the same item is `library_items:<row name>:menu:compare`, with
+`library:compare:tab:results`, `library:compare:tab:comparison` and
+`library:compare:close`.
 Where a pinned project part has an unplaced unit, open `catalog:existing_unit` and select
 `catalog:existing_unit:[COMPONENT_ID,UNIT_ID]`.
 
