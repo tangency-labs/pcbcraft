@@ -20,7 +20,7 @@ use pcbcraft_engine::{
     persistence::{ENTRY_POINT, Encoding, OLDEST_READABLE_PROJECT_FORMAT, prepare_opened},
 };
 use pcbcraft_mcp::{
-    Backend, Failure, Headless, Save, SaveAs, SavedProject, Server,
+    Backend, Failure, Headless, ReadCopy, Save, SaveAs, SavedProject, Server,
     live::{Remote, TOKEN_ENV, check_reply_size},
     timing::{TimingSink, format_summary, summarize_file},
 };
@@ -41,7 +41,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli mcp --connection-file FILE [--wait SECONDS]
                         Serve MCP on stdin and stdout. --read-only applies only to headless sessions.
                         An editable headless session can write a new project copy with file.save_as,
-                        and save back to its --project with file.save.
+                        save back to its --project with file.save, and compare its board with
+                        another saved copy of the project with file.compare_board.
                         --recovery enables local recovery commands in an empty session.
                         --connect reads the editor's credential from
                         --token-file, or else from PCBCRAFT_CONTROL_TOKEN.
@@ -438,17 +439,27 @@ fn open_for_edit(path: &Path) -> Result<Opened, String> {
 }
 
 /// A headless session whose `file.save_as` writes new project copies through [`save_copy`] and
-/// whose `file.save` writes back to the opened project through [`save_in_place`]. Read-only
-/// sessions keep both writers only so that they refuse the commands as out of scope.
+/// whose `file.save` writes back to the opened project through [`save_in_place`].
+/// `file.compare_board` reads other copies through [`read_copy`]. Read-only sessions keep all
+/// three only so that they refuse the commands as out of scope.
 fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) -> Headless {
     let source_folder = source.and_then(project_folder);
     let (project, mut saved) = match opened {
         Some(Opened { project, saved }) => (Some(project), saved),
         None => (None, None),
     };
-    Headless::with_scope(scope, project).with_save(Save::new(move |project| save_in_place(&mut saved, project))).with_save_as(SaveAs::new(
-        move |project, destination, encoding| save_copy(project, &destination, encoding, source_folder.as_deref().map(Protected::SourceFolder)),
-    ))
+    Headless::with_scope(scope, project)
+        .with_save(Save::new(move |project| save_in_place(&mut saved, project)))
+        .with_save_as(SaveAs::new(move |project, destination, encoding| {
+            save_copy(project, &destination, encoding, source_folder.as_deref().map(Protected::SourceFolder))
+        }))
+        .with_read_copy(ReadCopy::new(read_copy))
+}
+
+/// Read another saved copy of a project for `file.compare_board`, without taking its writer lock,
+/// recovering an interrupted save or writing anything.
+fn read_copy(path: &Path) -> Result<Arc<Project>, Failure> {
+    pcbcraft_storage::preview(path).map_err(|error| Failure::new(ErrorCode::Unavailable, format!("could not open {}: {error}", path.display())))
 }
 
 /// A `file.save_as` writer for recovery edit sessions (`mcp --recovery` and `recovery accept`).
@@ -879,6 +890,73 @@ mod tests {
         std::fs::create_dir(&legacy).unwrap();
         std::fs::write(legacy.join("project.pc"), "{}").unwrap();
         assert_eq!(project_folder(&legacy.join("project.pc")), Some(legacy));
+    }
+
+    /// Run `file.compare_board` through the MCP `execute` tool.
+    fn compare_board(session: &mut Headless, params: serde_json::Value) -> serde_json::Value {
+        pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.compare_board", "params": params}), None)
+    }
+
+    /// The board is compared with an earlier copy on disk, including edits that are not saved yet.
+    /// Neither copy is written, and a copy of itself has no changes.
+    #[test]
+    fn compare_board_reports_unsaved_moves_against_a_saved_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let mut session = headless(SessionScope::Edit, Some(entry.as_path()), Some(load_project(&entry, SessionScope::Edit).unwrap()));
+        let earlier = root.join("earlier");
+        assert_ne!(save_as(&mut session, &earlier, "folder")["isError"], true);
+        let before = files(&root);
+
+        let read =
+            |result: &serde_json::Value| -> serde_json::Value { serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap() };
+        let same = read(&compare_board(&mut session, serde_json::json!({"path": earlier})));
+        assert_eq!(same["comparison"]["counts"], serde_json::json!({"added": 0, "removed": 0, "changed": 0}), "{same}");
+        assert_eq!((&same["comparison"]["changes"], &same["comparison"]["also_changed"]), (&serde_json::json!([]), &serde_json::json!([])));
+
+        let moved = serde_json::json!({"command": "pcb.set_footprint_transform", "params": {"footprint": "footprint-1",
+            "x_nm": 50_000_000, "y_nm": 40_000_000, "rotation": 90, "expected_revision": same["revision"]}});
+        let moved = pcbcraft_mcp::call_tool(&mut session, "execute", &moved, None);
+        assert_ne!(moved["isError"], true, "{moved}");
+        let report = read(&compare_board(&mut session, serde_json::json!({"path": earlier, "limit": 8})));
+        assert_eq!(report["comparison"]["counts"], serde_json::json!({"added": 0, "removed": 0, "changed": 1}), "{report}");
+        let row = &report["comparison"]["changes"][0];
+        assert_eq!((&row["id"], &row["kind"]), (&serde_json::json!("footprint-1"), &serde_json::json!("placement")));
+        assert_eq!(row["properties"]["x_nm"]["after"], 50_000_000);
+        assert_eq!(files(&root), before);
+    }
+
+    /// Bad parameters, a missing project and an unrelated project are refused with their codes.
+    /// A read-only session refuses the command before it opens anything.
+    #[test]
+    fn compare_board_refusals_are_coded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let mut session = headless(SessionScope::Edit, Some(entry.as_path()), Some(load_project(&entry, SessionScope::Edit).unwrap()));
+        for params in [
+            serde_json::json!({}),
+            serde_json::json!({"path": "relative"}),
+            serde_json::json!({"path": entry, "limit": 257}),
+            serde_json::json!({"path": entry, "board": 1}),
+            serde_json::json!({"path": entry, "x": 1}),
+        ] {
+            assert_eq!(error_code(&compare_board(&mut session, params.clone())), "invalid_params", "{params}");
+        }
+        assert_eq!(error_code(&compare_board(&mut session, serde_json::json!({"path": root.join("missing")}))), "unavailable");
+
+        let mut other = pcbcraft_engine::Session::default();
+        other.apply("project.new", &serde_json::json!({"create_board": true})).unwrap();
+        let unrelated = root.join("unrelated.pc");
+        pcbcraft_storage::conversion::create(other.snapshot().unwrap(), &unrelated, Encoding::Zip).unwrap();
+        let refused = compare_board(&mut session, serde_json::json!({"path": unrelated}));
+        assert_eq!(error_code(&refused), "invalid_params");
+        assert!(refused.to_string().contains("does not have this board"), "{refused}");
+
+        let opened = load_project(&entry, SessionScope::ReadOnly).unwrap();
+        let mut session = headless(SessionScope::ReadOnly, Some(entry.as_path()), Some(opened));
+        assert_eq!(error_code(&compare_board(&mut session, serde_json::json!({"path": root.join("missing")}))), "out_of_scope");
     }
 
     /// A read-only session lists `file.save_as` and `file.save` but refuses both as out of scope
