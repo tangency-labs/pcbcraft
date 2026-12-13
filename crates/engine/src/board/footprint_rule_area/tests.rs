@@ -37,12 +37,12 @@ fn area(id: &str, disallow: &[Restriction], pads: &[&str]) -> RuleArea {
     }
 }
 
-/// Give the shared footprint these areas, at least one of which allows pad nets.
+/// Give the shared footprint these areas, in the format they need.
 fn set_areas(s: &mut Session, areas: &[RuleArea]) {
     let mut project = (*s.snapshot().unwrap()).clone();
     for definition in Arc::make_mut(&mut project.board).definitions.values_mut() {
         let definition = Arc::make_mut(definition);
-        definition.format = PAD_NET_AREA_FORMAT.into();
+        definition.format = crate::board::definition::write_format(&definition.artwork, areas).into();
         definition.rule_areas = areas.to_vec();
         definition.validate().unwrap();
     }
@@ -108,6 +108,54 @@ fn added_tracks_pass_only_on_the_nets_of_the_named_pads() {
     let project = s.snapshot().unwrap();
     let documents = encode_documents(project.clone()).unwrap();
     assert_eq!(decode_documents(&documents).unwrap().board, project.board);
+}
+
+/// Compound edits judge the copper by the nets it ends up on: a track drawn toward an allowed pad
+/// passes, and one that a drag joins to a second net does not.
+#[test]
+fn compound_edits_use_the_final_nets() {
+    let mut s = routed_fixture();
+    set_areas(&mut s, &[area("shield", &[Restriction::Tracks], &["1"])]);
+    let layer = copper_layers(&s)[0];
+    let toward = |s: &mut Session, number: &str| {
+        let [start, end] = down(pad(s, 8, number));
+        let params = json!({"layer": layer, "width_nm": 200_000, "points": [end, start], "replacements": [], "expected_revision": s.revision()});
+        s.apply(crate::ADD_TRACKS, &params)
+    };
+    let error = toward(&mut s, "2").unwrap_err().to_string();
+    assert!(error.contains("rule area SHIELD, which allows only the net of pad 1."), "{error}");
+    toward(&mut s, "1").expect("the new track is on the net of pad 1");
+
+    let [top, low] = down(pad(&s, 8, "1"));
+    let track = view(&s).tracks()[0].clone();
+    let [_, other] = down(pad(&s, 8, "2"));
+    let aside = Point { x_nm: other.x_nm + 2 * MM, y_nm: other.y_nm };
+    let target = view(&s).footprints().find(|footprint| footprint.position.x_nm == 8 * MM).unwrap().id;
+    let target = view(&s).net_class_target_for_copper(&format!("{target}:2")).unwrap().unwrap();
+    s.apply(ADD_VIA, &json!({"at": aside, "target": target, "expected_revision": s.revision()})).unwrap();
+    let drag = |s: &mut Session, end: Point| {
+        let ends = if track.start == low { [end, top] } else { [top, end] };
+        let params = json!({"mode": "highlight", "tracks": [{"track": track.id, "start": ends[0], "end": ends[1]}],
+            "allow_copper_collisions": true, "expected_revision": s.revision()});
+        s.apply(crate::RESHAPE_TRACKS, &params)
+    };
+    let error = drag(&mut s, aside).unwrap_err().to_string();
+    assert!(error.contains("rule area SHIELD"), "joined to the net of pad 2: {error}");
+    drag(&mut s, Point { x_nm: low.x_nm - MM, y_nm: low.y_nm }).expect("still only on the net of pad 1");
+}
+
+/// The accepted nets are indexed once however many placements have an exception, and not at all
+/// without one.
+#[test]
+fn exceptions_share_one_net_index() {
+    use crate::board::update::TERMINAL_NET_INDEX_BUILDS as BUILDS;
+    let mut s = routed_fixture();
+    for (pads, builds) in [(&["1"][..], 1), (&[][..], 0)] {
+        set_areas(&mut s, &[area("shield", &[Restriction::Tracks], pads)]);
+        let before = BUILDS.get();
+        assert_eq!(super::placed(view(&s), |_| true).unwrap().len(), 3);
+        assert_eq!(BUILDS.get() - before, builds, "{pads:?}");
+    }
 }
 
 /// An overlapping area without the exception keeps vias out of the net that may route there.

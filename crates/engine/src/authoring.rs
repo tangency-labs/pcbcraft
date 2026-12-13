@@ -1368,7 +1368,9 @@ impl Item {
         }
         let scope = footprint::HeightKeyScope::enter();
         let mut item: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        if scope.saw_null() && (item.kind != Kind::Footprint || item.format != COURTYARD_HEIGHT_ITEM_FORMAT) {
+        // Formats that keep courtyard heights; earlier ones do not know the keys at all.
+        let heights = [COURTYARD_HEIGHT_ITEM_FORMAT, FILLED_SILK_ITEM_FORMAT, PAD_NET_AREA_ITEM_FORMAT].contains(&item.format.as_str());
+        if scope.saw_null() && (item.kind != Kind::Footprint || !heights) {
             return Err("Invalid or oversized native library item.".into());
         }
         // Prototype simulation drafts occupied /13 and /14. Their binding distinguishes

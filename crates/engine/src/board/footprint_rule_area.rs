@@ -180,12 +180,18 @@ pub(super) fn placed(view: BoardView<'_>, includes: impl Fn(&RuleArea) -> bool) 
         return Ok(Vec::new());
     }
     let order = board.setup.as_ref().map(copper_order).unwrap_or_default();
+    let excepted = |footprint: &&super::Footprint| {
+        board
+            .definition_for(footprint)
+            .is_some_and(|definition| definition.rule_areas.iter().any(|area| !area.allow_pad_nets.is_empty() && includes(area)))
+    };
+    // One traversal shares the accepted-net index, and needs none without an exception.
+    let pads: BTreeMap<_, _> = view.copper_of(board.footprints().iter().filter(excepted)).map(|placed| (placed.id, placed.pads)).collect();
     let mut result = Vec::new();
     let mut vertices = 0;
     for footprint in board.footprints() {
         let Some(definition) = board.definition_for(footprint) else { continue };
         let owner = format!("footprint-{}", footprint.id);
-        let pad_nets = OnceCell::new();
         for area in definition.rule_areas.iter().filter(|area| includes(area)) {
             vertices += point_count(area);
             if vertices > zones::MAX_TOTAL_POINTS {
@@ -202,9 +208,9 @@ pub(super) fn placed(view: BoardView<'_>, includes: impl Fn(&RuleArea) -> bool) 
             let allowed = if area.allow_pad_nets.is_empty() {
                 BTreeSet::new()
             } else {
-                pad_nets
-                    .get_or_init(|| view.footprint(&owner).map_or_else(Vec::new, |placed| placed.pads))
-                    .iter()
+                pads.get(&owner)
+                    .into_iter()
+                    .flatten()
                     .filter(|pad| area.allow_pad_nets.contains(&pad.number))
                     .filter_map(|pad| pad.net_membership)
                     .collect()
@@ -254,6 +260,14 @@ pub(super) struct Hit<'a> {
     pub name: &'a str,
     /// The nets the area does allow, in words, when it names pads.
     pub allows: Option<&'a str>,
+}
+
+impl Hit<'_> {
+    /// The area in words for a message, such as `Footprint 3 rule area ANT, which allows only the
+    /// net of pad 1`.
+    pub fn text(&self) -> String {
+        self.allows.map_or_else(|| self.name.to_owned(), |nets| format!("{}, which allows only {nets}", self.name))
+    }
 }
 
 /// Prebuild only the non-pour areas needed by the design checker or a route search.
@@ -436,6 +450,7 @@ impl<'a> AddedCopper<'a> {
 }
 
 impl Restriction {
+    /// The restriction that covers copper of this kind; none for holes, edges and other objects.
     pub(super) fn for_copper(kind: ObjectKind) -> Option<Self> {
         match kind {
             ObjectKind::Track => Some(Self::Tracks),
