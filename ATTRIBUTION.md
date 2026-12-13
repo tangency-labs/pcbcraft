@@ -2,6 +2,13 @@
 
 PCBCraft's own code is MIT OR Apache-2.0. This file lists what came from elsewhere. Add to it in the same PR whenever you bring something in: source, revision, license, and what changed.
 
+## Split view presentation
+
+The focused canvas, compact view label and inset peer cards adapt the layout
+in SolidCraft's `crates/ui-egui/src/view_tiles.rs` at `dd93d97dabb9425838c3523bcd2a2a827ea37c09`
+(MIT OR Apache-2.0). PCBcraft uses its existing view identities, canvas grids,
+panel placement and window transfer logic with the shared toolkit's panel surfaces.
+
 ## SolidCraft v0.62.0 library consolidation
 
 The shared UI, viewport/rendering, vendored egui/winit patches and six direct
@@ -137,6 +144,12 @@ uses Y down, places items from a paper corner so one template fits every paper
 size, stores JSON, and fixes the value columns instead of measuring label widths.
 The zone band, its markers, the frame renderer and the Browser Frame menu are
 original PCBcraft work.
+
+## QR code encoding
+
+[QR code drawings](docs/pcb/qr-codes.md) are encoded with `qrcodegen` 1.8.0 (MIT, Project Nayuki),
+an unmodified crates.io dependency pinned by Cargo.lock. It has no dependencies of its own. The
+merging of squares into printed rectangles is original PCBcraft work.
 
 ## Layer-aware spatial queries
 

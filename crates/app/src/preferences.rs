@@ -109,8 +109,8 @@ pub enum PaperBackground {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelPlacement {
-    #[default]
     WindowEdges,
+    #[default]
     FocusedPane,
 }
 
@@ -1631,7 +1631,7 @@ mod tests {
             let preferences = Preferences { board_grid_style: style, ..preferences.clone() };
             assert_eq!(Preferences::parse(&preferences.to_text()), preferences);
         }
-        assert_eq!(Preferences::parse("{}").panel_placement, PanelPlacement::WindowEdges);
+        assert_eq!(Preferences::parse("{}").panel_placement, PanelPlacement::FocusedPane);
         // Settings saved before the keep-wires choice get its default, and a saved Off stays Off.
         assert!(Preferences::default().keep_wires_on_delete && Preferences::parse("{}").keep_wires_on_delete);
         let removing = Preferences { keep_wires_on_delete: false, ..Preferences::default() };
