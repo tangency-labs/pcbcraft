@@ -126,6 +126,70 @@ fn load_board<T>(
     convert(&text, &mut |path| models.resolve(path)).map_err(|error| format!("{}: {error}", board.display()))
 }
 
+/// Whether `path` names a KiCad symbol library by its extension: a packed `.kicad_sym` file or an
+/// unpacked `.kicad_symdir` folder. A native library folder has neither.
+pub fn is_symbol_library(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "kicad_sym" || extension == "kicad_symdir")
+}
+
+/// Read the KiCad symbol library at `path` as a browse-only catalog source, and return it with
+/// the path that names the library: a `.kicad_sym` file, or a `.kicad_symdir` folder, which a
+/// file inside it also stands for. The library is named after that path without its extension.
+///
+/// An unpacked library reads its regular `.kicad_sym` files only, in name order; symlinks and
+/// other entries are skipped. It may hold at most
+/// [`MAX_FILES`](pcbcraft_engine::library::sources::MAX_FILES) of them, and the file, or the
+/// folder's files together, at most
+/// [`MAX_BYTES`](pcbcraft_engine::kicad_import::symbol_library::source::MAX_BYTES). A file that
+/// can't be opened or isn't UTF-8, or a library over either limit, refuses the whole library;
+/// a file that isn't a valid symbol file refuses only its own symbol. Nothing is written or
+/// locked. Call from a worker.
+pub fn load_symbol_library(path: &Path) -> Result<(pcbcraft_engine::library::sources::NativeSource, std::path::PathBuf), String> {
+    use pcbcraft_engine::{
+        kicad_import::symbol_library::source::{MAX_BYTES, read_packed, read_unpacked},
+        library::sources::MAX_FILES,
+    };
+    let inside = path.parent().filter(|parent| parent.extension().is_some_and(|extension| extension == "kicad_symdir") && path.is_file());
+    let root = inside.unwrap_or(path);
+    let name = root.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+    let too_large = || format!("{}: a KiCad symbol library may hold at most {} MiB", root.display(), MAX_BYTES >> 20);
+    let read = |file: &Path, remaining: usize| -> Result<String, String> {
+        let mut bytes = Vec::new();
+        File::open(file)
+            .and_then(|source| source.take(remaining as u64 + 1).read_to_end(&mut bytes))
+            .map_err(|error| format!("{}: {error}", file.display()))?;
+        if bytes.len() > remaining {
+            return Err(too_large());
+        }
+        String::from_utf8(bytes).map_err(|_| format!("{}: not UTF-8 text", file.display()))
+    };
+    let source = if root.extension().is_some_and(|extension| extension == "kicad_symdir") {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(root).map_err(|error| format!("{}: {error}", root.display()))? {
+            let entry = entry.map_err(|error| format!("{}: {error}", root.display()))?;
+            let regular = entry.file_type().is_ok_and(|kind| kind.is_file());
+            if let Some(file) = entry.file_name().to_str().filter(|file| regular && file.ends_with(".kicad_sym")) {
+                if names.len() == MAX_FILES {
+                    return Err(format!("{}: a KiCad symbol library folder may hold at most {MAX_FILES} symbol files", root.display()));
+                }
+                names.push(file.to_owned());
+            }
+        }
+        names.sort();
+        let mut files = Vec::with_capacity(names.len());
+        let mut remaining = MAX_BYTES;
+        for file in names {
+            let text = read(&root.join(&file), remaining)?;
+            remaining -= text.len();
+            files.push((file, text));
+        }
+        read_unpacked(files.iter().map(|(file, text)| (file.as_str(), text.as_str())), &name)?
+    } else {
+        read_packed(&read(root, MAX_BYTES)?, &name)?
+    };
+    Ok((source, root.to_path_buf()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

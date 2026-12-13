@@ -35,6 +35,26 @@ pub(crate) fn folder_locator(path: &std::path::Path) -> Result<String, String> {
     path.to_str().filter(|s| s.len() <= MAX_PATH_BYTES).map(str::to_owned).ok_or_else(|| PATH_LIMIT_MESSAGE.into())
 }
 
+/// Whether a registered or requested path names a KiCad symbol library rather than a native
+/// folder. The saved registration keeps only the path, so its extension tells the two apart.
+pub(crate) fn kicad_locator(path: &std::path::Path) -> bool {
+    pcbcraft_storage::kicad::is_symbol_library(path)
+}
+
+/// Read a KiCad symbol library on a worker. It is never writable: PCBCraft only reads it.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_kicad(path: &std::path::Path, picked: &std::sync::OnceLock<String>) -> LoadResult {
+    let (source, root) = pcbcraft_storage::kicad::load_symbol_library(path).inspect_err(|_| {
+        if let Some(name) = path.file_name() {
+            let _ = picked.set(name.to_string_lossy().into_owned());
+        }
+    })?;
+    if let Some(name) = root.file_name() {
+        let _ = picked.set(name.to_string_lossy().into_owned());
+    }
+    Ok(Some((Arc::new(source), Some(folder_locator(&root)?), false)))
+}
+
 /// Personal locators never enter project documents. Browser registrations retain names only.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -180,8 +200,12 @@ impl Sources {
             .name("pcbcraft-native-library".into())
             .spawn(move || {
                 let root = std::path::Path::new(&path);
-                let writable = pcbcraft_storage::library::writable(root);
-                let result = pcbcraft_storage::library::load(root).map(|source| Some((Arc::new(source), Some(path), writable)));
+                let result = if kicad_locator(root) {
+                    read_kicad(root, &std::sync::OnceLock::new())
+                } else {
+                    let writable = pcbcraft_storage::library::writable(root);
+                    pcbcraft_storage::library::load(root).map(|source| Some((Arc::new(source), Some(path), writable)))
+                };
                 let _ = send.send(result);
                 ctx.request_repaint();
             })
@@ -227,6 +251,43 @@ impl Sources {
             .map_err(|e| e.to_string())?;
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
         self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: Some(picked), empty: Some(empty) });
+        Ok(())
+    }
+
+    /// Open a desktop file picker for a KiCad symbol library inside the worker, or read `path`
+    /// without one when a live client names it. A file inside a `.kicad_symdir` folder adds the
+    /// whole folder. Cancel preserves registration, catalog and prior status, as for folders.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn pick_kicad(
+        &mut self,
+        source: String,
+        ctx: &egui::Context,
+        generation: u64,
+        path: Option<std::path::PathBuf>,
+    ) -> Result<(), String> {
+        if self.job.is_some() || self.mutation.is_some() {
+            return Err("A library read is already running".into());
+        }
+        let (send, receive) = mpsc::channel();
+        let ctx = ctx.clone();
+        let picked = Arc::new(std::sync::OnceLock::new());
+        let picked_name = picked.clone();
+        std::thread::Builder::new()
+            .name("pcbcraft-kicad-library".into())
+            .spawn(move || {
+                let chosen = path.or_else(|| {
+                    rfd::FileDialog::new().set_title("KiCad symbol library").add_filter("KiCad symbol library", &["kicad_sym"]).pick_file()
+                });
+                let result = match chosen {
+                    Some(path) => read_kicad(&path, &picked_name),
+                    None => Ok(None),
+                };
+                let _ = send.send(result);
+                ctx.request_repaint();
+            })
+            .map_err(|e| e.to_string())?;
+        let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
+        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: Some(picked), empty: None });
         Ok(())
     }
 
@@ -396,7 +457,21 @@ impl Sources {
                                 let (path, writable) = if cfg!(target_arch = "wasm32") { (Some(String::new()), false) } else { (path, writable) };
                                 let registration =
                                     path.map(|path| Registration { source: job.source.clone(), path, name: source.name().to_owned(), writable });
-                                if registration.as_ref().is_some_and(|registration| !self.fits(registration)) {
+                                // Two browse-only libraries under one ID, such as two `Device.kicad_sym`,
+                                // would hide each other's differing symbols as conflicts.
+                                let clash = source.placement_refusal().is_some()
+                                    && session.libraries().inspect().as_array().into_iter().flatten().any(|other| {
+                                        other["source"].as_str() != Some(job.source.as_str()) && other["library"].as_str() == Some(source.library())
+                                    });
+                                if clash {
+                                    if let Some(name) = picked {
+                                        self.failed_names.insert(job.source.clone(), name);
+                                    }
+                                    self.statuses.insert(
+                                        job.source,
+                                        format!("Another loaded library already uses the ID {}; remove it before adding this one", source.library()),
+                                    );
+                                } else if registration.as_ref().is_some_and(|registration| !self.fits(registration)) {
                                     // Refused before installing, so the saved list stays loadable and a loaded
                                     // source keeps its catalog, path and history.
                                     if let Some(name) = picked {

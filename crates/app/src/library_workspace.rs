@@ -6,6 +6,7 @@ pub(super) mod project;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 use crate::{Dialog, PcbApp, ViewId};
+use pcbcraft_chrome::library_workspace::AddChoice;
 use pcbcraft_chrome::{
     controls, library_workspace as chrome, menu, shell,
     workspace::{self, Placement, RibbonTool, ToolIcon},
@@ -457,9 +458,8 @@ impl PcbApp {
                         if shown == 0 && index == 0 {
                             add_triggered = trigger.clicked();
                             egui::Popup::menu(trigger).frame(menu::frame()).show(|ui| {
-                                let (folder, bundle) = chrome::add_choices(ui);
-                                if folder || bundle {
-                                    acquisition = Some(folder);
+                                if let Some(choice) = chrome::add_choices(ui, !crate::IN_BROWSER) {
+                                    acquisition = Some(choice);
                                 }
                             });
                         }
@@ -562,8 +562,8 @@ impl PcbApp {
         if acquisition.is_some() || authoring_action.is_some() || action.is_some() {
             self.library_editors.notice = None;
         }
-        if let Some(folder) = acquisition {
-            self.message = self.acquire_library(ui.ctx(), None, folder, None).err();
+        if let Some(choice) = acquisition {
+            self.message = self.acquire_library(ui.ctx(), None, choice, None).err();
         }
         // Tools are addressed by (group, index within the group) as listed above.
         if authoring_action == Some((2, 0)) {
@@ -646,6 +646,17 @@ impl PcbApp {
         let registration = self.library_sources.registered.iter().find(|r| r.source == id && !r.path.is_empty());
         // Checked after the busy test: an idle source missing from the catalog failed to load.
         let failed = !data.is_some_and(|s| s["available"] == true);
+        // PCBCraft only reads a KiCad library: it never moves, checks or deletes its files.
+        if matches!(action, Action::Relocate | Action::Delete | Action::Check)
+            && registration.is_some_and(|r| crate::native_sources::kicad_locator(std::path::Path::new(&r.path)))
+        {
+            let reason = match action {
+                Action::Relocate => "Remove this KiCad library and add it again from its new place",
+                Action::Delete => "PCBCraft never deletes a KiCad library's files",
+                _ => "Only native library folders can be checked",
+            };
+            return Some(format!("{name}: {reason}"));
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if matches!(action, Action::Check) {
             let reason = if data.is_some_and(|s| s["builtin"] == true) {
@@ -777,6 +788,18 @@ impl PcbApp {
                 }
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let checked = matches!(action, Action::Relocate | Action::Delete | Action::Check);
+        #[cfg(target_arch = "wasm32")]
+        let checked = matches!(action, Action::Relocate | Action::Delete);
+        let kicad = self
+            .library_sources
+            .registered
+            .iter()
+            .any(|r| source.as_deref() == Some(r.source.as_str()) && crate::native_sources::kicad_locator(std::path::Path::new(&r.path)));
+        if checked && kicad {
+            return Err(self.source_action_refusal(action, source.as_deref()).unwrap_or_else(|| "PCBCraft only reads a KiCad library".into()));
+        }
         self.repaint_editors(ctx);
         match action {
             Action::NewLibrary => {
@@ -789,7 +812,10 @@ impl PcbApp {
                 self.dialog = Dialog::NewLibrary(Default::default());
                 Ok(())
             }
-            Action::Add if path.is_some() => self.acquire_library(ctx, None, true, path),
+            Action::Add if path.is_some() => {
+                let kicad = path.as_deref().is_some_and(crate::native_sources::kicad_locator);
+                self.acquire_library(ctx, None, if kicad { AddChoice::KicadSymbols } else { AddChoice::Folder }, path)
+            }
             Action::Add => {
                 self.dialog = Dialog::AddLibrary(None);
                 Ok(())
@@ -1283,6 +1309,8 @@ impl PcbApp {
         let builtin = data.is_some_and(|s| s["builtin"] == true);
         let kind = if builtin {
             "Built-in"
+        } else if registration.is_some_and(|r| crate::native_sources::kicad_locator(std::path::Path::new(&r.path))) {
+            "KiCad library"
         } else if registration.is_some_and(|r| !r.path.is_empty()) {
             "Folder"
         } else {

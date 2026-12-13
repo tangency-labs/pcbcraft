@@ -682,6 +682,9 @@ pub struct NativeSource {
     reference_images: BTreeMap<String, Arc<[u8]>>,
     /// Where Embed reads this library's model bytes; none for sources loaded from documents.
     model_reader: Option<model_assets::ModelReader>,
+    /// Why this source's items can be browsed but not placed or used by a part, if they can't.
+    /// Set by an adapter whose content has no immutable revisions yet, such as a KiCad library.
+    browse_only: Option<String>,
 }
 impl NativeSource {
     /// Stable manifest identity, including for sources with no valid item documents.
@@ -729,6 +732,7 @@ impl NativeSource {
             documents: documents.clone(),
             reference_images: BTreeMap::new(),
             model_reader: None,
+            browse_only: None,
         };
         for (path, text) in documents.iter().filter(|(path, _)| path.as_str() != "library.json") {
             if path.starts_with("lifecycle-assertions/") {
@@ -774,6 +778,19 @@ impl NativeSource {
         let id = value.get("id")?.as_str()?.to_owned();
         let revision = u32::try_from(value.get("revision")?.as_u64()?).ok()?;
         Some(Key { library: self.library.clone(), kind, id, revision })
+    }
+
+    /// Offer this source's items for browsing and preview only. Placing one of its symbols, or
+    /// validating a part that uses one, is refused with `reason`; the catalog keeps no revision
+    /// history for it, so a changed item is not reported as a conflict.
+    pub fn browse_only(mut self, reason: impl Into<String>) -> Self {
+        self.browse_only = Some(reason.into());
+        self
+    }
+
+    /// Why this source's items can't be placed, if it is browse-only; see [`Self::browse_only`].
+    pub fn placement_refusal(&self) -> Option<&str> {
+        self.browse_only.as_deref()
     }
 
     /// The file diagnostic of a refused item file that declared exactly `key`, if any.
@@ -1100,8 +1117,12 @@ impl Catalog {
     }
 
     /// Validate an unpublished native part against loaded exact dependencies without
-    /// installing it, choosing revisions or changing any project or catalog state.
+    /// installing it, choosing revisions or changing any project or catalog state. A part whose
+    /// symbol comes from a browse-only library is refused with that library's reason.
     pub fn validate_part(&self, part: Arc<PartDefinition>) -> Result<ResolvedPart, String> {
+        if let Some(reason) = part.symbol.as_ref().and_then(|reference| self.placement_refusal(&reference.library)) {
+            return Err(reason.to_owned());
+        }
         let symbol = part
             .symbol
             .as_ref()
@@ -1305,6 +1326,7 @@ impl Catalog {
                 documents: Documents::new(),
                 reference_images: BTreeMap::new(),
                 model_reader: None,
+                browse_only: None,
             });
             // Embedded registrations are bounded by this repository's delivery adapter.
             let source_id = format!("bundled-{id}");
@@ -1377,14 +1399,20 @@ impl Catalog {
     /// [`MAX_CATALOG_BYTES`] of native documents. Reusing an immutable revision with changed content
     /// quarantines it even after an intervening snapshot omitted it. Exceeding the per-registration
     /// history limit leaves the current snapshot intact. Bundled registrations are read-only.
+    /// A browse-only source keeps no revision history (see [`NativeSource::browse_only`]).
     pub fn install(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
         self.check_writable(id).map_err(CommandError::InvalidParams)?;
         if !crate::board::definition::valid_id(id) {
             return Err(CommandError::InvalidParams("Invalid or reserved source ID".into()));
         }
         self.check_budget(id, source.bytes())?;
-        let mut observed = self.observed.get(id).map(|history| (**history).clone()).unwrap_or_default();
-        for item in &source.items {
+        // A browse-only source has no immutable revisions to protect: its history stays empty, so
+        // an edited item reads as the same item changed, not as a conflict.
+        let mut observed = match source.browse_only {
+            Some(_) => RevisionHistory::new(),
+            None => self.observed.get(id).map(|history| (**history).clone()).unwrap_or_default(),
+        };
+        for item in source.items.iter().filter(|_| source.browse_only.is_none()) {
             observed
                 .entry(item.key.clone())
                 .and_modify(|digest| {
@@ -1612,6 +1640,15 @@ impl Catalog {
             })
             .and_then(Item::symbol)
     }
+    /// Why symbols of `library` can't be placed or used by a part: the refusal of an available
+    /// browse-only source holding that library, if any. See [`NativeSource::browse_only`].
+    pub fn placement_refusal(&self, library: &str) -> Option<&str> {
+        self.sources
+            .iter()
+            .filter(|(id, source)| self.source_available(id) && source.library == library)
+            .find_map(|(_, source)| source.placement_refusal())
+    }
+
     /// Exact symbol lookup for the checker, without rescanning the catalog for each part.
     pub(super) fn indexed_symbol(&self, reference: &Reference) -> Option<Arc<SymbolDefinition>> {
         self.exact(reference, Kind::Symbol).ok()?.symbol()
@@ -1682,6 +1719,7 @@ impl Catalog {
                 }
             }
             json!({"source":id,"builtin":self.builtin.contains(id),"library":source.library,"name":source.name,"license":source.license,"available":self.source_available(id),"enabled":!self.disabled_builtin.contains(id),"problems":problems,
+                "placement_refusal":source.browse_only,
                 "symbols":source.items.iter().filter(|i|i.key.kind==Kind::Symbol).count(),"footprints":source.items.iter().filter(|i|i.key.kind==Kind::Footprint).count(),
                 "manufacturer_parts":source.items.iter().filter(|i|i.key.kind==Kind::ManufacturerPart).count(),"models":source.items.iter().filter(|i|i.key.kind==Kind::Model).count(),
                 "parts":source.items.iter().filter(|i|i.key.kind==Kind::Part).count(),"categories":source.items.iter().filter(|i|i.key.kind==Kind::Category).count()})

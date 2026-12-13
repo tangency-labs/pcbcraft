@@ -1,15 +1,60 @@
 # KiCad symbol libraries
 
-PCBcraft can read KiCad symbol libraries and convert their symbols one at a
-time into native symbols. This is the first step of the read-only KiCad library
-connector ([#338](https://github.com/tangency-labs/pcbcraft/issues/338)). It is
-an engine capability without UI or MCP commands so far. Registering a library as
-a source, browsing it in Parts Library and the Parts Catalog, and pinning a
-symbol when it is placed follow in later steps, as the
+PCBcraft can read KiCad symbol libraries, convert their symbols one at a time
+into native symbols, and offer a library for browsing in Parts Library and the
+Parts Catalog. This is part of the read-only KiCad library connector
+([#338](https://github.com/tangency-labs/pcbcraft/issues/338)). Placing a
+symbol from a KiCad library and pinning it into the project follow in a later
+step, as the
 [library sources model](../design/library-sources.md#kicad-libraries-and-vendor-downloads)
 describes.
 
 The original files are only read, never changed.
+
+## Adding a library
+
+On desktop, **Add library › KiCad symbol library…** in Parts Library opens a
+file picker for `.kicad_sym` files. Choosing a packed library file adds it;
+choosing any file inside an unpacked `.kicad_symdir` folder adds the whole
+folder. A live client does the same with `app.library_source` and an `add`
+action whose `path` names the file, the folder or a file in it. The browser app
+doesn't read KiCad libraries.
+
+The library is read on a worker and becomes a source like a native folder:
+
+- **Name and ID.** It is named after the file or folder without its extension,
+  such as `Device`, with the library ID `kicad-` and the name's native ID, such
+  as `kicad-device`. The license reads *Not stated; see the KiCad library's own
+  terms*, because KiCad files don't state one.
+- **Symbols.** Every symbol that [converts](#converting-a-symbol) is offered as
+  revision 1 of a native symbol under its native ID. Symbols whose names map to
+  the same ID, such as `+3V3` and `-3V3`, all get `-` and six hex digits of the
+  SHA-256 of their exact name, so the IDs don't depend on the order of the
+  library. A refused symbol is left out and named with its reason in the
+  source's problems, after what the library as a whole left out. A library
+  without symbols loads with the problem *the library has no symbols*.
+- **Browse only.** Search, preview and the source's problems work as for a
+  native library. The Parts Catalog's **Place** stays disabled, and placing a
+  symbol or validating a part that uses one is refused with *Symbols from a
+  KiCad library can be previewed but not placed yet.* `library.list_sources`
+  reports that text as the source's `placement_refusal`.
+- **Changes.** The catalog keeps no revision history for a KiCad library, so
+  after an edit **Refresh** shows the changed symbol rather than a conflict.
+- **One ID, one library.** A second KiCad library with the same library ID,
+  such as `Device.kicad_sym` from another KiCad version, is refused with
+  *Another loaded library already uses the ID …*, so the two never hide each
+  other's symbols as conflicts.
+- **Files.** The registration keeps only the path, and its extension marks it
+  as KiCad, so a native library folder can't end in `.kicad_symdir`.
+  **Relocate** and **Delete** are refused, and **Remove** only takes the
+  library off the list. A library may hold at most 64 MiB, and an unpacked one
+  at most 8,192 symbol files; a file that can't be opened or isn't UTF-8
+  refuses the library. Its converted symbols must fit a native source: 32 MiB,
+  and 8,191 symbols beside the manifest. The largest library bundled with
+  KiCad 10, `MCU_ST_STM32F4`, converts to 10.4 MiB.
+- **Copies.** **Edit copy** makes an editable native copy under a new identity
+  in a writable library, as for any read-only source. The copy keeps the
+  library's *Not stated* license until it is changed.
 
 ## Reading a library
 
