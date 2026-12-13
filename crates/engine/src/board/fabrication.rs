@@ -31,6 +31,7 @@ mod object_attributes;
 mod outline_view;
 mod pours;
 mod run;
+mod test_netlist;
 mod via_schedule;
 pub(super) use pours::{check_island as check_pour_island, min_width_advice};
 
@@ -960,6 +961,11 @@ impl<'a> Selection<'a> {
         self.content().is_none_or(|content| content.drill)
     }
 
+    /// Only a configured run can add the bare-board test netlist.
+    fn test_netlist(self) -> bool {
+        self.content().is_some_and(|content| content.test_netlist)
+    }
+
     /// Only a configured run can add Gerber X3 assembly layers, and only after the drill files.
     fn assembly_layers(self) -> bool {
         self.content().is_some_and(|content| content.assembly_layers)
@@ -997,8 +1003,9 @@ impl BoardView<'_> {
     /// Produce exactly the selected output kinds, with a consistent coordinate frame.
     /// Resolve layer IDs at generation time so stale selections cannot silently omit files.
     /// A configuration or recipe that selects assembly layers appends one Gerber X3 component
-    /// layer per populated side, in this frame and under the configuration's file stem. When such
-    /// a layer cannot be generated the whole set is refused and no file is returned. Reading the
+    /// layer per populated side, in this frame and under the configuration's file stem. One that
+    /// selects the test netlist adds it after the drill files and schedules. When such
+    /// a file cannot be generated the whole set is refused and no file is returned. Reading the
     /// package back, once it is a ZIP, runs through [`review_assembly_archive`] before files are
     /// returned.
     /// Any curved drawing on the board refuses the whole set, including a drawing on a layer
@@ -1074,9 +1081,9 @@ impl BoardView<'_> {
         let snapshot_header = selection.snapshot_header();
         let routed_nets = if has_copper { RoutedNets::new(self) } else { RoutedNets::default() };
         let nets = &routed_nets;
+        let zone_fill = selection.0.and_then(|configured| configured.zone_fill).cloned().unwrap_or_else(|| self.capture_zone_fill());
         let pours = if has_copper {
-            let zone_fill = selection.0.and_then(|configured| configured.zone_fill).cloned().unwrap_or_else(|| self.capture_zone_fill());
-            pours::Pours::new(self, zone_fill, frame, |net, layer| {
+            pours::Pours::new(self, zone_fill.clone(), frame, |net, layer| {
                 let layer = copper.iter().find(|candidate| candidate.id == layer).map_or("an unknown layer", |layer| layer.name.as_str());
                 match nets.zone(net).net.filter(|name| !name.is_empty()) {
                     Some(net) => format!("copper zone of net {net} on {layer}"),
@@ -1323,6 +1330,9 @@ impl BoardView<'_> {
             if let Some(contents) = via_schedule::schedule(self, frame)? {
                 files.push(Output { name: format!("{base}{}", via_schedule::SUFFIX), contents });
             }
+        }
+        if selection.test_netlist() {
+            files.push(Output { name: format!("{base}{}", test_netlist::SUFFIX), contents: self.test_netlist(frame, &frame_id, zone_fill.clone())? });
         }
         if selection.assembly_layers() {
             // Same snapshot, origin and frame identity as the files above, so one package reads
@@ -1667,9 +1677,10 @@ impl Session {
         }))
     }
 
-    /// In a read-only session, pour the board's zones in memory when `selection` writes copper
-    /// and no fill has been calculated for the current source, through the same derived fill slot
-    /// `pcb.check_design` uses (#1111). Edit sessions keep the pending-fill refusal. It changes no revision, history or project documents. It does nothing for a
+    /// In a read-only session, pour the board's zones in memory when `selection` writes copper or
+    /// the test netlist and no fill has been calculated for the current source, through the same
+    /// derived fill slot `pcb.check_design` uses (#1111). Edit sessions keep the pending-fill
+    /// refusal. It changes no revision, history or project documents. It does nothing for a
     /// board without zones, for removed pours or for a fill that already completed, so exporting
     /// a poured board adds no work. A failed fill is left for `Pours::new` to refuse with its Pour
     /// copper retry hint, except in a read-only session, which cannot run Pour copper: there the
@@ -1682,7 +1693,8 @@ impl Session {
             return Ok(());
         }
         let current = view.filled_zones();
-        if matches!(current, Some(Ok(_))) || !view.layers().iter().any(|layer| layer.purpose == LayerPurpose::Copper && selection.layer(layer.id)) {
+        let needed = selection.test_netlist() || view.layers().iter().any(|layer| layer.purpose == LayerPurpose::Copper && selection.layer(layer.id));
+        if matches!(current, Some(Ok(_))) || !needed {
             return Ok(());
         }
         let failure = match current {

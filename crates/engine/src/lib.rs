@@ -5768,6 +5768,12 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::specctra::EXPORT_SPECCTRA_DSN,
+        title: "Export Specctra DSN",
+        summary: "Generate a Specctra .dsn design of the board for an external autorouter: outline, copper layers, placed footprints with their pads, nets, default rules and net-class rules. Content the file leaves out, such as existing copper, zones and holes, is listed in findings. Edits nothing; execute returns the file's name and text.",
+        params: &[BOARD],
+    },
+    Command {
         id: SET_TEST_POINT,
         title: "Set Test Point",
         summary: "Mark a placed pad or via on the top, bottom or both faces for one test purpose, or clear it, in one undo step.",
@@ -7422,6 +7428,7 @@ impl Session {
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
             | netlist::EXPORT_BOARD_NETLIST
+            | board::specctra::EXPORT_SPECCTRA_DSN
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | ADD_TRACKS
             | ADD_VIA
@@ -7838,6 +7845,10 @@ impl Session {
         if id == netlist::EXPORT_BOARD_NETLIST {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"netlist":self.board_netlist_report(params)?}));
+        }
+        if id == board::specctra::EXPORT_SPECCTRA_DSN {
+            self.validate_project_command(id, params)?;
+            return self.specctra_dsn_report(params);
         }
         if id == board::fabrication::review::connectivity::CHECK_CONNECTIVITY {
             self.validate_project_command(id, params)?;
@@ -8537,8 +8548,9 @@ impl Session {
     /// as fixed copper; the copper job validates the route against the exact arc geometry. All
     /// still refuse active teardrops. Track merge and unroute refuse active
     /// teardrops at admission for both preview and apply. Fabrication checks its copper support in
-    /// the writer because a configured run can leave copper out. State-specific setup diagnostics
-    /// remain with handlers.
+    /// the writer because a configured run can leave copper out. The Specctra export writes no
+    /// routed copper and reports arcs and teardrops among what it leaves out, so it runs on any
+    /// board. State-specific setup diagnostics remain with handlers.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
@@ -8555,6 +8567,7 @@ impl Session {
                     | EXPORT_FABRICATION
                     | EXPORT_ASSEMBLY
                     | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
+                    | board::specctra::EXPORT_SPECCTRA_DSN
                     | PREVIEW_REFERENCE_RENAME
                     | board::reference_check::CHECK
                     | board::via_nets::INSPECT_VIA_CONTACTS
@@ -8695,6 +8708,7 @@ impl Session {
                 | EXPORT_ASSEMBLY
                 | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
                 | netlist::EXPORT_BOARD_NETLIST
+                | board::specctra::EXPORT_SPECCTRA_DSN
                 | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                 | ADD_TRACKS
                 | ADD_VIA
@@ -9268,6 +9282,9 @@ impl Session {
             }
             board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING => {
                 self.assembly_drawing_report(params)?;
+            }
+            board::specctra::EXPORT_SPECCTRA_DSN => {
+                self.specctra_dsn_report(params)?;
             }
             netlist::EXPORT_BOARD_NETLIST => {
                 if params["dry_run"].as_bool() == Some(true) {

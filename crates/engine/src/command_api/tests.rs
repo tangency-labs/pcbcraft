@@ -1280,6 +1280,25 @@ fn tagged_one_of_alternatives_compare_as_ordinary_schemas() {
     }
 }
 
+/// An optional field added to the schema of a nullable parameter is compatible. Without the
+/// `null` arm, or beside an arm of no type, the conservative rule stays.
+#[test]
+fn a_nullable_object_compares_as_an_ordinary_schema() {
+    let object = |extra: bool| {
+        let mut object = json!({"type": "object", "additionalProperties": false, "properties": {"name": {"type": "string"}}});
+        if extra {
+            object["properties"]["test"] = json!({"type": "boolean"});
+        }
+        object
+    };
+    let wrap = |arms: Value| json!({"type": "object", "additionalProperties": false, "properties": {"content": {"oneOf": arms}}});
+    let null = json!({"type": "null"});
+    for (first, compatible) in [(null, true), (json!({"type": "array"}), false), (json!({}), false)] {
+        let changes = differences(wrap(json!([first, object(false)])), wrap(json!([first, object(true)])));
+        assert!(!changes.is_empty() && changes.iter().all(|change| change.starts_with("compatible:") == compatible), "{first}: {changes:?}");
+    }
+}
+
 /// Widening an integer column field to `oneOf [old, array]` is compatible only while the old arm
 /// is kept unchanged and the new arm's type is disjoint from it; each listed case (overlapping or
 /// untyped arm, tightened or duplicated old arm, extra sibling keyword) must stay breaking.
