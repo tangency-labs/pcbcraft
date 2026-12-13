@@ -732,6 +732,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::SET_OUTLINE_DIMENSION
                 | pcbcraft_engine::REPLACE_TRACK_PATH
                 | pcbcraft_engine::TUNE_TRACK_LENGTH
+                | pcbcraft_engine::ROUTE_PAIR
                 | pcbcraft_engine::board::radius_route::ROUTE_RADIUS
                 | pcbcraft_engine::board::circular_guide::ROUTE_GUIDE
                 | pcbcraft_engine::board::circular_guide::INSPECT_GUIDES

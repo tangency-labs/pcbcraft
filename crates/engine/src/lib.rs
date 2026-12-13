@@ -72,8 +72,8 @@ pub use board::rules::SET_RULES;
 pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, SET_COPPER_LOCKED,
-    SET_TRACK_WIDTH, SET_VIA_SIZE, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
+    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, ROUTE_PAIR,
+    SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -2069,6 +2069,7 @@ impl Command {
     /// when adding, at most one when editing.
     /// `pcb.tune_track_length` takes either `add_length_nm` alone or `target_length_nm` with
     /// `target` (and optional `from`/`to`).
+    /// `pcb.route_pair` takes both end pads or neither.
     /// `pcb.estimate_impedance` takes either `track` alone or `side` with `width_nm`.
     fn parameter_schema(&self, omit: Option<&str>) -> Value {
         let included = || self.params.iter().filter(|p| Some(p.name) != omit);
@@ -2149,6 +2150,10 @@ impl Command {
         if self.id == ADD_TRACKS {
             schema["if"] = json!({"required":["segment_widths_nm"]});
             schema["then"] = board::track::segment_width_arity_schema();
+        }
+        if self.id == ROUTE_PAIR {
+            // End pads fan out both tracks or neither.
+            schema["dependentRequired"] = json!({"end_positive": ["end_negative"], "end_negative": ["end_positive"]});
         }
         if self.id == TUNE_TRACK_LENGTH {
             // An added length alone, or a target length with the net (and optional pads) it measures.
@@ -4737,6 +4742,60 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: ROUTE_PAIR,
+        title: "Route Differential Pair",
+        summary: "Route both tracks of a saved differential pair along one centerline in one undo step. The centerline runs at multiples of 45 degrees with turns of at most 90 degrees; the tracks are offset either side of it at width plus gap center to center, mitred at bends so the gap stays constant, and each joins its start pad (and optional end pad) in at most two 45-degree or straight segments. Refused with the board unchanged if a pad is not on its member's net, gap_nm is below the clearance between the pair's nets, a bend is too tight for the pitch, or either track would come within clearance of other copper or the board edge (the obstacle named). Reports both paths, coupled and fan-in lengths and each net's routed length as pcb.measure_routes measures it; dry_run changes nothing.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "pair", required: true, summary: "UUID of a saved differential pair from net inspection", kind: ParamKind::PairId },
+            Param { name: "layer", required: true, summary: "Copper layer UUID for both tracks", kind: ParamKind::DrawingId },
+            Param {
+                name: "centerline",
+                required: true,
+                summary: "Ordered centerline vertices in integer nanometers, between the two tracks; segments horizontal, vertical or at 45 degrees",
+                kind: ParamKind::TrackPath,
+            },
+            Param { name: "width_nm", required: true, summary: "Width of each track in integer nanometers", kind: ParamKind::TrackWidth },
+            Param {
+                name: "gap_nm",
+                required: true,
+                summary: "Edge-to-edge gap between the two coupled tracks in integer nanometers; at least the clearance between the pair's nets",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "start_positive",
+                required: true,
+                summary: "Pad on the pair's positive net where its track starts",
+                kind: ParamKind::PadAddress,
+            },
+            Param {
+                name: "start_negative",
+                required: true,
+                summary: "Pad on the pair's negative net where its track starts",
+                kind: ParamKind::PadAddress,
+            },
+            Param {
+                name: "end_positive",
+                required: false,
+                summary: "Pad on the positive net the track fans out to at the centerline's end; give with end_negative",
+                kind: ParamKind::PadAddress,
+            },
+            Param {
+                name: "end_negative",
+                required: false,
+                summary: "Pad on the negative net the track fans out to at the centerline's end; give with end_positive",
+                kind: ParamKind::PadAddress,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Plan, check and report both tracks without changing revision or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
         id: MERGE_TRACKS,
         title: "Merge Tracks",
         summary: "Merge addressed collinear segments sharing a free end, and stacked duplicates, of one layer and width in one undo step. The lowest UUID survives with the merged ends. Locked segments and ends at a junction, via or pad stay unchanged. Returns the full diff; dry_run changes nothing.",
@@ -7306,6 +7365,7 @@ impl Session {
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
             | TUNE_TRACK_LENGTH
+            | ROUTE_PAIR
             | board::radius_route::ROUTE_RADIUS
             | board::circular_guide::ROUTE_GUIDE
             | MERGE_TRACKS
@@ -7898,6 +7958,10 @@ impl Session {
         if id == TUNE_TRACK_LENGTH {
             self.validate_project_command(id, params)?;
             return self.tune_track_length(params);
+        }
+        if id == ROUTE_PAIR {
+            self.validate_project_command(id, params)?;
+            return self.route_pair(params);
         }
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
@@ -8566,6 +8630,7 @@ impl Session {
                 | RESHAPE_TRACKS
                 | REPLACE_TRACK_PATH
                 | TUNE_TRACK_LENGTH
+                | ROUTE_PAIR
                 | board::radius_route::ROUTE_RADIUS
                 | board::circular_guide::ROUTE_GUIDE
                 | MERGE_TRACKS
@@ -9159,6 +9224,10 @@ impl Session {
             TUNE_TRACK_LENGTH => {
                 self.validate_project_command(id, params)?;
                 self.tune_track_length(params)?;
+            }
+            ROUTE_PAIR => {
+                self.validate_project_command(id, params)?;
+                self.route_pair(params)?;
             }
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;
