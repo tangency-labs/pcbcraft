@@ -169,3 +169,23 @@ fn track_ends_follow_the_arranged_pads() {
     let track = &view.tracks()[0];
     assert!(track.start == end || track.end == end);
 }
+
+/// An arrangement that turns a part out of a gap dimension is refused, and can be reviewed and
+/// accepted.
+#[test]
+fn an_arrangement_that_loses_a_gap_can_be_previewed() {
+    use crate::board::relations::{commands, tests as relations};
+    let mut s = relations::fixture(false);
+    let (a, b) = (relations::pick(&mut s, 1, "pad.edge", Some("1")), relations::pick(&mut s, 2, "pad.edge", Some("1")));
+    let gap = relations::add(&mut s, "gap", a, b);
+    let parts: Vec<_> = s.project().unwrap().board.footprints()[..2].iter().map(|f| format!("footprint-{}", f.id)).collect();
+    let params = json!({"footprints":parts,"center":{"x_nm":30_000_000,"y_nm":30_000_000},"radius_nm":8_000_000,"facing":"center"});
+    let refused = relations::unchanged(&mut s, |s| relations::run(s, ARRANGE_ON_CIRCLE, params.clone()));
+    assert_eq!(refused.details()["reason"], "would_lose", "{refused}");
+    let intent = json!({"intent":{"command":ARRANGE_ON_CIRCLE,"params":params}});
+    let preview = relations::run(&mut s, commands::PREVIEW, intent).unwrap()["relation_preview"].clone();
+    let losses: Vec<_> = preview["disclosure"]["losses"].as_array().unwrap().iter().map(|row| row["id"].clone()).collect();
+    assert_eq!(losses, [gap]);
+    relations::run(&mut s, commands::APPLY, json!({"token":preview["token"],"accept_loss":losses,"confirm_remaps":[]})).unwrap();
+    assert_eq!(s.project().unwrap().board.footprints()[1].rotation % 180, 90);
+}
