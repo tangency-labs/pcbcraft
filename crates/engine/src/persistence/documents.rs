@@ -74,6 +74,10 @@ pub(super) const SIMULATION_SETUP_PROJECT_FORMAT: &str = "pcbcraft-project/74";
 /// settings, which it requires. Written only while a class has them, so earlier readers report a
 /// newer file instead of an unknown class field, and other projects keep their header.
 pub(crate) const CLASS_THERMAL_PROJECT_FORMAT: &str = "pcbcraft-project/75";
+/// Project/75 (each of its optional records still optional, class thermal settings included) plus
+/// ranked alternate parts on components, which it requires. Written only while a component has
+/// alternates, so earlier readers report a newer file and other projects keep their header.
+pub(crate) const ALTERNATES_PROJECT_FORMAT: &str = "pcbcraft-project/76";
 /// Project/75 with every one of its records optional, plus the required `page_references`
 /// setting. Written only while page references are shown, so other projects keep their header.
 pub const PAGE_REFERENCE_PROJECT_FORMAT: &str = "pcbcraft-project/78";
@@ -404,14 +408,15 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | VARIABLE_NET_PROJECT_FORMAT
                     | SIMULATION_SETUP_PROJECT_FORMAT
                     | CLASS_THERMAL_PROJECT_FORMAT
+                    | ALTERNATES_PROJECT_FORMAT
                     | PAGE_REFERENCE_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75` and `/78` do when their `simulation_setup` field
-/// is true.
+/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` do when their `simulation_setup`
+/// field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
     struct Header {
@@ -421,7 +426,7 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     }
     serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
         header.format == SIMULATION_SETUP_PROJECT_FORMAT
-            || (matches!(header.format.as_str(), CLASS_THERMAL_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT)
+            || (matches!(header.format.as_str(), CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT)
                 && header.simulation_setup == Some(true))
     })
 }
@@ -446,6 +451,7 @@ struct EnvelopeNeeds {
     variable_names: bool,
     simulation_setup: bool,
     class_thermal: bool,
+    alternates: bool,
     page_references: bool,
 }
 
@@ -453,6 +459,8 @@ struct EnvelopeNeeds {
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
     if needs.page_references {
         PAGE_REFERENCE_PROJECT_FORMAT
+    } else if needs.alternates {
+        ALTERNATES_PROJECT_FORMAT
     } else if needs.class_thermal {
         CLASS_THERMAL_PROJECT_FORMAT
     } else if needs.simulation_setup {
@@ -492,6 +500,7 @@ fn project_write_format(project: &Project) -> &'static str {
         variable_names: has_variable_net_names(project),
         simulation_setup: !project.simulation_setups.is_empty(),
         class_thermal: project.net_classes.has_thermal(),
+        alternates: project.components.values().any(|part| !part.alternates.is_empty()),
         page_references: project.page_reference_settings.is_some(),
     })
 }
@@ -692,6 +701,7 @@ impl ProjectDocument {
             | VARIABLE_NET_PROJECT_FORMAT
             | SIMULATION_SETUP_PROJECT_FORMAT
             | CLASS_THERMAL_PROJECT_FORMAT
+            | ALTERNATES_PROJECT_FORMAT
             | PAGE_REFERENCE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
@@ -1017,7 +1027,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Project/73 adds variable electrical names. Project/74 adds sheet Simulation setups.
     // Project/75 accepts every project/74 record, each of them optional, and requires a class
     // with thermal settings; its `simulation_setup` field says whether the setup document exists.
-    // Project/78 makes the thermal settings optional too and requires `page_references`.
+    // Project/76 accepts every project/75 record, class thermal settings optional too, and requires
+    // a component with alternate parts. Project/78 makes those optional as well and requires
+    // `page_references`.
     let page_reference_format = project.format == PAGE_REFERENCE_PROJECT_FORMAT;
     let page_references = match (page_reference_format, project.page_references.take()) {
         (true, Some(settings)) => Some(settings.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?),
@@ -1025,15 +1037,23 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (required, _) => check_project_field(&project.format, "page_references", required, !required).map(|()| None)?,
     };
     let class_thermal_format = project.format == CLASS_THERMAL_PROJECT_FORMAT;
-    let variable_format = page_reference_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
+    let alternates_format = project.format == ALTERNATES_PROJECT_FORMAT;
+    let variable_format = page_reference_format || alternates_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
     let setup_format = match (project.format.as_str(), project.simulation_setup) {
-        (SIMULATION_SETUP_PROJECT_FORMAT, None) | (CLASS_THERMAL_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT, Some(true)) => true,
-        (CLASS_THERMAL_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT, Some(false)) => {
+        (SIMULATION_SETUP_PROJECT_FORMAT, None)
+        | (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT, Some(true)) => true,
+        (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT, Some(false)) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
         }
         (format, Some(_)) => return Err(format!("{ENTRY_POINT}: simulation_setup not allowed in {format}.")),
         (_, None) => false,
     };
+    // Checked first, so an earlier header names the alternates rather than a later rule.
+    match (alternates_format, project.components.iter().any(|part| part.alternates.is_some())) {
+        (false, true) if !page_reference_format => return Err(format!("{ENTRY_POINT}: Alternate parts require {ALTERNATES_PROJECT_FORMAT}.")),
+        (true, false) => return Err(format!("{ENTRY_POINT}: {ALTERNATES_PROJECT_FORMAT} holds alternate parts, and that format requires them.")),
+        _ => {}
+    }
     let storage_format = project.format == STORAGE_PROJECT_FORMAT || ((variable_format || setup_format) && project.model_storage.is_some());
     let simulation_format = variable_format || setup_format || storage_format || project.format == SIMULATION_PROJECT_FORMAT;
     let simulation_setups = match (setup_format, documents.contains_key(SIMULATION_SETUP_PATH)) {
@@ -1479,8 +1499,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
     }
     let has_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
-    if class_thermal_format != has_thermal && !page_reference_format {
-        return Err(format!("Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, and that format requires them."));
+    if has_thermal && !class_thermal_format && !alternates_format && !page_reference_format {
+        return Err(format!(
+            "Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT} or {PAGE_REFERENCE_PROJECT_FORMAT}."
+        ));
+    }
+    if class_thermal_format && !has_thermal {
+        return Err(format!("{CLASS_THERMAL_PROJECT_FORMAT} holds class thermal settings, and that format requires them."));
     }
     let has_numbers = stored_registry.is_some_and(crate::nets::Registry::has_generated_numbers);
     if !supports_part_groups {
@@ -2626,6 +2651,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut pin_functions = BTreeMap::new();
     let mut function_count = 0;
     let mut designator_locks = BTreeSet::new();
+    let mut alternates = BTreeMap::new();
     let mut marker_count = layouts.iter().map(|(_, _, _, _, _, ends)| ends.len()).sum::<usize>();
     for component in &mut project.components {
         if let Some(records) = component.pin_functions.take() {
@@ -2637,6 +2663,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         if component.designator_locked.take() == Some(true) {
             designator_locks.insert(component.id);
+        }
+        if let Some(list) = component.alternates.take() {
+            if list.is_empty() {
+                return Err(format!("{ENTRY_POINT}: Alternate parts are a nonempty list; omit an empty one."));
+            }
+            crate::part_instances::alternates::validate(&list).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
+            alternates.insert(component.id, list);
         }
         if let Some(records) = component.no_connects.take() {
             let intents = crate::no_connect::read_intents(records)?;
@@ -2800,6 +2833,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     for id in designator_locks {
         let part = Arc::make_mut(&mut project_data.components).get_mut(&id).ok_or("Missing designator-locked part instance.")?;
         part.designator_locked = true;
+    }
+    for (id, list) in alternates {
+        let part = Arc::make_mut(&mut project_data.components).get_mut(&id).ok_or("Missing alternate-part owner.")?;
+        part.alternates = list;
     }
     for (id, intents) in no_connects {
         let part = Arc::make_mut(&mut project_data.components).get_mut(&id).ok_or("Missing no-connect part.")?;
@@ -3291,6 +3328,7 @@ struct ProjectHeaderFacts {
     has_pinned_models: bool,
     has_source_settings: bool,
     has_variable_names: bool,
+    has_alternates: bool,
     marker_count: usize,
 }
 
@@ -3487,6 +3525,7 @@ impl DocumentsEncoder {
                         self.header.part_validation.row(p, part)?;
                         self.header.has_pinned_models |= part.part.as_ref().is_some_and(|selection| !selection.resolved.models.is_empty());
                         self.header.has_source_settings |= part.simulation_source.is_some();
+                        self.header.has_alternates |= !part.alternates.is_empty();
                         self.header.has_variable_names |= part.definition.power_terminal().is_some() && part.value().contains("${");
                         if !crate::no_connect::valid_terminal_markers(part) {
                             return Err("No-connect intent exceeds its terminal or project limits.".into());
@@ -3656,6 +3695,7 @@ impl DocumentsEncoder {
                         variable_names: self.header.has_variable_names,
                         simulation_setup: !p.simulation_setups.is_empty(),
                         class_thermal: p.net_classes.has_thermal(),
+                        alternates: self.header.has_alternates,
                         page_references: p.page_reference_settings.is_some(),
                     });
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
@@ -3730,7 +3770,10 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    if (p.net_classes.has_thermal() || p.page_reference_settings.is_some()) && !p.simulation_setups.is_empty() {
+                    // /75, /76 and /78 own the setup document only through this flag; /74 owns it implicitly.
+                    if (p.net_classes.has_thermal() || self.header.has_alternates || p.page_reference_settings.is_some())
+                        && !p.simulation_setups.is_empty()
+                    {
                         self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
                     }
                     write_parameters(&mut self.bytes, &p.parameters)?;
@@ -3812,6 +3855,7 @@ impl DocumentsEncoder {
                                 no_connects: crate::no_connect::write_intents(&c.no_connects),
                                 pin_functions: self.project.pin_functions.owner(c.ordinal).and_then(crate::pin_functions::write_choices),
                                 designator_locked: c.designator_locked.then_some(true),
+                                alternates: (!c.alternates.is_empty()).then(|| c.alternates.clone()),
                             },
                         )?;
                         if c.part.is_some() {
