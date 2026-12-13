@@ -626,7 +626,7 @@ a path.
   would cross and refuses. It does not choose another order or change pin assignments.
 - **Spacing.** Neighbouring tracks are `gap_nm` apart, edge to edge, on every segment and
   through 45° and 90° turns. The bundle is centred on the centerline. Positions round to whole
-  nanometres, which can widen a gap by up to 2 nm and never narrows one.
+  nanometres, which can widen a gap by a few nanometres and never narrows one.
 - **Width.** `width_nm` applies to every track. Without it each net uses its preferred width
   from its net classes or the board rules, so widths can differ within a bundle.
 - **Fans.** Each track joins its start, and its end, in at most two segments: a 45° leg and a
@@ -638,7 +638,7 @@ centerline that runs along the row has every start at the same place across the 
 usually refused because the tracks would cross neighbouring pads.
 
 The command refuses, with the board, revision and history unchanged, when a start is on no net,
-two starts share a net, `gap_nm` is below the clearance between two neighbours, a bend is too
+two starts share a net, a pad's copper on the layer lies beside the pad's own point, `gap_nm` is below the clearance between two neighbours, a bend is too
 short for the width of the bundle, or a track would come within clearance of another track, of
 other copper or of the board edge. The message names the nets, the segment or the obstacle. The
 tracks then pass the same checks as `pcb.add_tracks`, and `dry_run` runs all of them without

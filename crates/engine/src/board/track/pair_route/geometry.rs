@@ -7,7 +7,7 @@
 //! exactly one pitch apart through 45° and 90° corners. Offset vertices are rounded to whole
 //! nanometres away from the centerline, so rounding never brings the tracks closer than asked.
 
-use crate::schematic::Point;
+use crate::{board::geometry::PadContour, schematic::Point};
 
 /// A unit direction or normal in board nanometres.
 pub(crate) type Vector = (f64, f64);
@@ -220,8 +220,9 @@ fn check_bends(points: &[Point], mitres: &[Vector], left: f64, least: f64) -> Re
 /// Offset a checked centerline into side-by-side tracks, leftmost first, centred on it.
 /// `pitches_nm` gives the centre-to-centre distance between each track and the next, so there is
 /// one more track than pitches. Each track is placed from the one before it and rounded away
-/// from it, so rounding never brings two neighbours closer than asked; the error is below 2 nm
-/// per pitch. Refuses the first segment too short for the bundle.
+/// from it. Rounding also tilts short segments a little, which can bring two neighbours a
+/// fraction of a nanometre too close, so the track is moved out by whole nanometres until its
+/// rounded segments keep the pitch. Refuses the first segment too short for the bundle.
 pub(crate) fn lanes(points: &[Point], pitches_nm: &[f64]) -> Result<Vec<Vec<Point>>, Tight> {
     let mitres = mitres(points);
     let half = pitches_nm.iter().sum::<f64>() / 2.;
@@ -235,10 +236,35 @@ pub(crate) fn lanes(points: &[Point], pitches_nm: &[f64]) -> Result<Vec<Vec<Poin
     };
     let mut tracks = vec![shifted(points, half)];
     for pitch in pitches_nm {
-        let next = tracks.last().map(|previous| shifted(previous, -pitch));
-        tracks.extend(next);
+        let Some(previous) = tracks.last() else { break };
+        let mut asked = *pitch;
+        let mut next = shifted(previous, -asked);
+        for _ in 0..MAX_WIDENING_NM {
+            if separation(previous, &next) >= pitch - 1e-6 {
+                break;
+            }
+            asked += 1.;
+            next = shifted(previous, -asked);
+        }
+        // The extra nanometres come on top of what `least` allows for.
+        let backwards = |(line, track): (&[Point], &[Point])| dot(direction(line[0], line[1]), direction(track[0], track[1])) <= 0.;
+        if let Some(segment) = points.windows(2).zip(next.windows(2)).position(backwards) {
+            let length_nm = distance(points[segment], points[segment + 1]).round() as i64;
+            return Err(Tight { segment, length_nm, needed_nm: length_nm + least as i64 });
+        }
+        tracks.push(next);
     }
     Ok(tracks)
+}
+
+/// Most whole nanometres one track of a bundle is moved out to make up for rounding.
+const MAX_WIDENING_NM: usize = 64;
+
+/// The shortest distance between the matching segments of two tracks with the same number of
+/// points.
+fn separation(left: &[Point], right: &[Point]) -> f64 {
+    let contour = |pair: &[Point]| PadContour::capsule(pair[0], pair[1], 0.);
+    left.windows(2).zip(right.windows(2)).map(|(left, right)| contour(left).gap(&contour(right))).fold(f64::INFINITY, f64::min)
 }
 
 /// The points from `pad` to `join` in at most two segments at multiples of 45°, ending in the

@@ -89,7 +89,8 @@ struct Resolved {
 }
 
 /// Resolve a joint on `layer`. Refuses, naming the parameter and the copper, when the object
-/// does not exist, has no copper on the layer, or is on no net or on several.
+/// does not exist, has no copper on the layer or none at the point tracks join, or is on no net
+/// or on several.
 fn resolve(view: BoardView<'_>, query: &ClearanceQuery, key: &str, joint: &Joint, layer: Uuid) -> Result<Resolved, CommandError> {
     let unknown = |what: String| CommandError::NotFound(format!("{key}: unknown {what}"));
     let (kind, name, at) = match joint {
@@ -113,6 +114,11 @@ fn resolve(view: BoardView<'_>, query: &ClearanceQuery, key: &str, joint: &Joint
         .find(|object| object.kind == kind && object.name == name && object.layers.contains(&layer))
         .ok_or_else(|| CommandError::InvalidParams(format!("{key}: that copper is not on the route's layer")))?;
     let what = super::tune::describe(view, object);
+    if !object.contour.touches(&PadContour::capsule(at, at, 0.)) {
+        return Err(CommandError::InvalidParams(format!(
+            "{key}: {what} has its copper beside the pad's own point on this layer, so a track there would not touch it; start from a track on that copper"
+        )));
+    }
     match object.intended_nets.as_slice() {
         [membership] => {
             let label = view.net_membership_name(*membership).unwrap_or(what);
@@ -162,6 +168,8 @@ impl Planned {
 /// Why members cannot run side by side along a centerline. Members are named by their index.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Refusal {
+    /// The bundle has this many members, not 2 to [`MAX_NETS`].
+    Count(usize),
     /// The centerline itself is unusable.
     Centerline(String),
     /// The ends of two members lie in the opposite order to their starts.
@@ -204,8 +212,9 @@ fn arrange(members: &[Member], centerline: &[Point]) -> Result<Vec<usize>, Refus
 
 /// Plan side-by-side tracks for `members` along `centerline`, with neighbours `gap_nm` apart
 /// edge to edge, and return them in the order of `members`. `between` is the clearance two
-/// members need by their indices; only tracks closer than that are refused. Pure geometry: the
-/// caller checks the result against the rest of the board.
+/// members need by their indices; a gap below it for two neighbours is refused, and so are tracks
+/// that come closer than it elsewhere. Pure geometry: the caller checks the result against the
+/// rest of the board.
 ///
 /// Each track has one 45° leg and one straight leg at either end. Where the 45° legs fit
 /// depends on how far apart the starts are: wide starts close up best next to the starts, and
@@ -213,8 +222,16 @@ fn arrange(members: &[Member], centerline: &[Point]) -> Result<Vec<usize>, Refus
 /// pads. The shape that suits the starts and ends is tried first, then the others, first for
 /// keeping the whole gap and then for keeping just the clearance.
 pub fn plan(members: &[Member], centerline: &[Point], gap_nm: i64, between: impl Fn(usize, usize) -> i64) -> Result<Vec<Planned>, Refusal> {
+    if !(2..=MAX_NETS).contains(&members.len()) {
+        return Err(Refusal::Count(members.len()));
+    }
     geometry::check_centerline(centerline).map_err(Refusal::Centerline)?;
     let order = arrange(members, centerline)?;
+    // Rounding can widen the tracks' real gap past the clearance, so the asked gap is compared.
+    if let Some(pair) = order.windows(2).find(|pair| gap_nm < between(pair[0], pair[1])) {
+        let clearance_nm = between(pair[0], pair[1]);
+        return Err(Refusal::Close { members: [pair[0], pair[1]], gap_nm: gap_nm as f64, at: centerline[0], clearance_nm });
+    }
     let pitches: Vec<f64> =
         order.windows(2).map(|pair| gap_nm as f64 + (members[pair[0]].width_nm + members[pair[1]].width_nm) as f64 / 2.).collect();
     let runs = geometry::lanes(centerline, &pitches).map_err(|tight| Refusal::Tight {
@@ -248,7 +265,7 @@ pub fn plan(members: &[Member], centerline: &[Point], gap_nm: i64, between: impl
             Some(found) => refusal = refusal.or(Some(found)),
         }
     }
-    Err(refusal.unwrap_or_else(|| Refusal::Centerline("the bundle needs at least two tracks".into())))
+    Err(refusal.unwrap_or(Refusal::Count(members.len())))
 }
 
 /// Join every lane to its member's start and end, taking each 45° leg next to the start or end,
@@ -318,6 +335,7 @@ struct Lane {
 fn explain(refusal: Refusal, asked_nm: i64, lanes: &[Lane]) -> CommandError {
     let name = |index: usize| lanes.get(index).map_or("", |lane| lane.start.label.as_str());
     CommandError::InvalidParams(match refusal {
+        Refusal::Count(count) => format!("a bundle has 2 to {MAX_NETS} tracks, not {count}"),
         Refusal::Centerline(reason) => reason,
         Refusal::Cross([first, second]) => format!(
             "{} and {} would cross: their ends lie in the opposite order to their starts across the route; swap the ends or route them separately",
@@ -358,7 +376,8 @@ fn explain(refusal: Refusal, asked_nm: i64, lanes: &[Lane]) -> CommandError {
 /// nets and publishes it, or drops it for a `dry_run`.
 ///
 /// Refused, with the board unchanged, when: the layer is not a copper layer; `ends` does not
-/// match `starts` in number; a joint is missing, not on the layer or not on exactly one net;
+/// match `starts` in number; a joint is missing, has no copper on the layer where a track would
+/// join it, or is not on exactly one net;
 /// two starts share a net, or an end is on another net than its start; `gap_nm` is below the
 /// clearance between two neighbouring nets; a width breaks a net-class or board minimum; the
 /// centerline is malformed (see `check_centerline`) or a bend too tight for the
