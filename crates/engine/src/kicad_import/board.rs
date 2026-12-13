@@ -943,7 +943,7 @@ fn drawings_only(footprint: &source::Footprint) -> bool {
     footprint.drawings_only
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 enum SourceNet<'a> {
     Name(&'a str),
     Code(u32),
@@ -2329,6 +2329,28 @@ mod tests {
         assert_eq!(after.1.len(), before.1.len() + 1);
         assert!(before.0.is_subset(&after.0) && before.1.is_subset(&after.1), "{before:?} {after:?}");
         assert_eq!((before.2, before.3), (after.2, after.3));
+    }
+
+    /// A zone without a KiCad UUID is told apart by its settings too, so adding one with the same
+    /// boundary and another priority in front of it keeps its ID.
+    #[test]
+    fn an_added_zone_with_other_settings_keeps_the_first_ones_id() {
+        let zone = |priority: u32| {
+            format!(
+                r#" (zone (net "joined") (layer "F.Cu") (priority {priority}) (connect_pads (clearance 0.5)) (min_thickness 0.25)
+                (fill (thermal_gap 0.5) (thermal_bridge_width 0.5))
+                (polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20))))"#
+            )
+        };
+        let ids = |zones: String| {
+            let board = format!("{}{zones})", ROUTED_BOARD.strip_suffix(')').unwrap());
+            let project = import(super::super::import(SCHEMATIC, "Repeatable").unwrap(), &board).unwrap().project;
+            project.board.zones.iter().map(|zone| (zone.options.priority, zone.id)).collect::<BTreeMap<_, _>>()
+        };
+        let before = ids(zone(0));
+        let after = ids(zone(1) + &zone(0));
+        assert_eq!((before.len(), after.len()), (1, 2));
+        assert_eq!(before[&0], after[&0]);
     }
 
     /// A board-only edit that changes a footprint's pads gives that footprint a different

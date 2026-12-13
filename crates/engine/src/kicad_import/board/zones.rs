@@ -100,7 +100,7 @@ pub(super) fn import(
                 omit(report, record, "duplicate zone identifier");
                 continue;
             }
-            None => record_ids.id("zone", &(&record.layers, &points, &holes))?,
+            None => record_ids.id("zone", &(&record.layers, &points, &holes, net, &options))?,
         };
         if !ids.insert(first_id) {
             omit(report, record, "duplicate zone identifier");
