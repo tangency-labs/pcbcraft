@@ -718,6 +718,8 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::no_connect::CHECK
                 | pcbcraft_engine::pin_functions::SET
                 | pcbcraft_engine::CHECK_DESIGN
+                | pcbcraft_engine::board::drc::waivers::WAIVE_FINDING
+                | pcbcraft_engine::board::drc::waivers::REMOVE_WAIVER
                 | pcbcraft_engine::CHECK_ASSEMBLY
                 | pcbcraft_engine::REFILL_ZONES
                 | pcbcraft_engine::UNFILL_ZONES

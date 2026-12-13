@@ -194,7 +194,13 @@ impl HoleCheck {
             } else {
                 format!("Hole-to-hole distance {} is below the {} rule", mm(gap), mm(limit as f64))
             };
-            found.push(violation(Kind::HoleToHole, message, (&hole.name, &hole.contour), (&near.name, &near.contour)));
+            found.push(violation(
+                Kind::HoleToHole,
+                message,
+                super::Measure::new(gap, limit),
+                (&hole.name, &hole.contour),
+                (&near.name, &near.contour),
+            ));
         }
     }
 
@@ -231,7 +237,13 @@ impl HoleCheck {
             } else {
                 format!("Hole-to-copper distance {} is below the {} rule", mm(gap), mm(limit as f64))
             };
-            found.push(violation(Kind::HoleToCopper, message, (&hole.name, &hole.contour), (name, &geometry.items[candidate].contour)));
+            found.push(violation(
+                Kind::HoleToCopper,
+                message,
+                super::Measure::new(gap, limit),
+                (&hole.name, &hole.contour),
+                (name, &geometry.items[candidate].contour),
+            ));
         }
     }
 }
@@ -266,14 +278,14 @@ fn same_net(owner: &Item, copper: &Item) -> bool {
 
 /// Name both objects in canonical order and mark the middle of the gap between them.
 /// Circular sweeps use [`arc_gap_midpoint`]; other copper keeps [`Contour::gap_midpoint`].
-fn violation(kind: Kind, message: String, a: (&str, &Contour), b: (&str, &Contour)) -> Violation {
+fn violation(kind: Kind, message: String, measure: super::Measure, a: (&str, &Contour), b: (&str, &Contour)) -> Violation {
     let (first, second) = if a.0 <= b.0 { (a, b) } else { (b, a) };
     let at: Point = match (first.1.arc_geometry(), second.1.arc_geometry()) {
         (None, Some(arc)) => arc_gap_midpoint(first.1, arc),
         (Some(arc), None) => arc_gap_midpoint(second.1, arc),
         _ => first.1.gap_midpoint(second.1),
     };
-    Violation { kind, message, at, items: vec![first.0.to_owned(), second.0.to_owned()], nets: Vec::new() }
+    Violation { kind, message, at, items: vec![first.0.to_owned(), second.0.to_owned()], nets: Vec::new(), measure: Some(measure) }
 }
 
 /// Mark the middle of the gap between a hole and a circular copper sweep. The hole core is
@@ -387,19 +399,19 @@ mod tests {
         };
         let copper = Contour::from_arc(ArcGeometry::from_track(&arc).unwrap());
         let hole = Contour::capsule(at(10_500_000, 0), at(10_500_000, 0), 150_000.);
-        let marker = violation(Kind::HoleToCopper, String::new(), ("arc", &copper), ("hole", &hole)).at;
+        let marker = violation(Kind::HoleToCopper, String::new(), super::super::Measure { value: 0, limit: 0 }, ("arc", &copper), ("hole", &hole)).at;
         // Drill edge at 10.35 mm, copper edge at 10.1 mm.
         assert_eq!(marker, at(10_225_000, 0));
         let slot = Contour::capsule(at(10_500_000, -1_000_000), at(10_500_000, 1_000_000), 150_000.);
-        let marker = violation(Kind::HoleToCopper, String::new(), ("hole", &slot), ("arc", &copper)).at;
+        let marker = violation(Kind::HoleToCopper, String::new(), super::super::Measure { value: 0, limit: 0 }, ("hole", &slot), ("arc", &copper)).at;
         assert!((marker.x_nm - 10_225_000).abs() <= 2 && marker.y_nm.abs() <= 2, "{marker:?}");
         // A slot centred on the arc's centre: the gap is between (0, 9) and (0, 10) mm.
         let slot = Contour::capsule(at(0, -9_000_000), at(0, 9_000_000), 150_000.);
-        let marker = violation(Kind::HoleToCopper, String::new(), ("hole", &slot), ("arc", &copper)).at;
+        let marker = violation(Kind::HoleToCopper, String::new(), super::super::Measure { value: 0, limit: 0 }, ("hole", &slot), ("arc", &copper)).at;
         assert_eq!(marker, at(0, 9_525_000));
         // A slot crossing the sweep's chord: the gap is about 0.316 mm beyond its (5, 8) mm end.
         let slot = Contour::capsule(at(-5_000_000, 8_000_000), at(5_000_000, 8_000_000), 150_000.);
-        let marker = violation(Kind::HoleToCopper, String::new(), ("hole", &slot), ("arc", &copper)).at;
+        let marker = violation(Kind::HoleToCopper, String::new(), super::super::Measure { value: 0, limit: 0 }, ("hole", &slot), ("arc", &copper)).at;
         assert!((marker.x_nm - 5_163_245).abs() <= 2 && (marker.y_nm - 8_261_191).abs() <= 2, "{marker:?}");
     }
 }

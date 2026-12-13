@@ -97,6 +97,10 @@ impl Session {
         snapshot: std::sync::Arc<crate::Project>,
         fill: super::super::fill::CheckerFill,
     ) -> CheckJob {
+        let found = match snapshot.board_view(target) {
+            Some(view) => Findings::with_waivers(page, view),
+            None => Findings::new(page),
+        };
         CheckJob {
             source: CheckSource {
                 fill_authority: fill.authority,
@@ -122,7 +126,7 @@ impl Session {
             cursor: (0, 1),
             work: 0,
             projection: Default::default(),
-            found: Findings::new(page),
+            found,
             courtyards: Vec::new(),
             silk: None,
             silk_check: None,
@@ -363,6 +367,7 @@ impl CheckJob {
                                 at: super::clearance_marker(a, b),
                                 items: names,
                                 nets: Vec::new(),
+                                measure: Some(super::Measure::new(d.gap_nm, d.clearance_nm)),
                             });
                         }
                     }
@@ -650,6 +655,7 @@ mod tests {
                 at: Point { x_nm: x, y_nm: 0 },
                 items: Vec::new(),
                 nets: Vec::new(),
+                measure: None,
             });
             assert!(findings.listed.len() <= MAX_LISTED);
         }
@@ -678,6 +684,7 @@ mod tests {
                 at: Point { x_nm: (index % 7) as i64, y_nm: 0 },
                 items: Vec::new(),
                 nets: Vec::new(),
+                measure: None,
             });
             assert!(findings.listed.len() <= bound);
         }

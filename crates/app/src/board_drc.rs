@@ -42,6 +42,8 @@ pub(super) struct Drc {
     pub(super) rect: Rect,
     result: Option<Ran>,
     focus: Option<usize>,
+    /// The selected row of the waived and stale waiver lists.
+    waiver: Option<Uuid>,
     queue: jobs::Queue,
     generation: u64,
     waiting: bool,
@@ -62,6 +64,7 @@ impl Default for Drc {
             rect: Rect::NOTHING,
             result: None,
             focus: None,
+            waiver: None,
             queue: Default::default(),
             generation: 0,
             waiting: false,
@@ -85,6 +88,20 @@ pub(super) enum Action {
         board: BoardTarget,
         index: usize,
     },
+    /// Select and frame the objects of a waived finding.
+    FocusItems {
+        at: Point,
+        board: BoardTarget,
+        items: Vec<String>,
+    },
+    /// Ask for a reason to accept the finding at this global position.
+    Waive {
+        index: usize,
+    },
+    RemoveWaiver {
+        board: BoardTarget,
+        waiver: Uuid,
+    },
     Rerun,
     /// An outstanding check was canceled; callers cancel any DRC-owned deferred camera frame so
     /// newly uncovered canvas space does not frame the cleared finding.
@@ -104,7 +121,7 @@ pub(super) enum Action {
 }
 
 /// A short human label for each finding kind.
-fn label(kind: Kind) -> &'static str {
+pub(super) fn label(kind: Kind) -> &'static str {
     match kind {
         Kind::ZoneNetUnavailable => "Zone net unavailable",
         Kind::ZoneDisconnected => "Disconnected zone island",
@@ -175,6 +192,7 @@ impl Drc {
         self.waiting = true;
         self.notice = None;
         self.focus = None;
+        self.waiver = None;
         self.clear_focus_hints();
         self.open = true;
         self.collapsed = false;
@@ -353,10 +371,14 @@ impl Drc {
         match &self.result {
             Some(ran) if Some(ran.source.target()) == board => {
                 let stale = if ran.source.revision() == revision && !ran.outdated { "" } else { " (out of date)" };
+                let waived = match ran.report.waived.len() {
+                    0 => String::new(),
+                    count => format!(", {count} waived"),
+                };
                 match ran.report.total {
-                    0 => format!("DRC clean{stale}"),
-                    1 => format!("DRC 1 issue{stale}"),
-                    total => format!("DRC {total} issues{stale}"),
+                    0 => format!("DRC clean{waived}{stale}"),
+                    1 => format!("DRC 1 issue{waived}{stale}"),
+                    total => format!("DRC {total} issues{waived}{stale}"),
                 }
             }
             _ => "DRC not run".into(),
@@ -387,6 +409,14 @@ impl Drc {
         Some(&ran.report.violations.get(index.checked_sub(ran.report.offset)?)?.items)
     }
 
+    /// Start a waiver for the finding at a global position of the current result. `None` when the
+    /// result is out of date, does not list the position or the finding cannot be waived.
+    pub(super) fn waive_draft(&self, session: &pcbcraft_engine::Session, index: usize) -> Option<crate::board_waivers::Draft> {
+        let ran = self.result.as_ref().filter(|ran| !ran.outdated && ran.source.is_current(session))?;
+        let finding = ran.report.violations.get(index.checked_sub(ran.report.offset)?).filter(|finding| finding.can_be_waived())?;
+        Some(crate::board_waivers::Draft::new(ran.source.target(), ran.source.revision(), finding, &ran.report))
+    }
+
     /// Float the results card inside `area`. Current findings can be focused; stale ones remain
     /// readable without navigating to obsolete objects. Run again requests a fresh check from the
     /// first page. Each listed finding publishes the live target
@@ -395,7 +425,9 @@ impl Drc {
     /// names the same finding on every page; a stale row's target is disabled. When the findings
     /// span more than one page, a wrapping row shows the listed range and total with Previous
     /// and Next page buttons, published as `board_drc:{view}:page:previous` and `:next`; they are
-    /// disabled at the ends, while a check is running and when the result is out of date.
+    /// disabled at the ends, while a check is running and when the result is out of date. A
+    /// focused finding that can be waived offers `board_drc:{view}:waive`; the waived findings and
+    /// stale waivers follow the findings.
     pub(super) fn show(&mut self, ui: &Ui, area: Rect, revision: u64, unit: units::Unit, view: crate::ViewId) -> Action {
         if !self.open {
             let cancel_deferred_frame = self.deferred_frame_hint;
@@ -509,8 +541,21 @@ impl Drc {
                     automation::publish(ui, &row, format!("board_drc:{}:finding:{index}", view.0));
                     if row.clicked() {
                         self.focus = Some(index);
+                        self.waiver = None;
                         action = Action::Focus { at: violation.at, board: ran.source.target(), index };
                     }
+                    if self.focus == Some(index)
+                        && violation.can_be_waived()
+                        && pcbcraft_chrome::controls::named_button(ui, current && !self.waiting, "Waive…", format!("board_drc:{}:waive", view.0))
+                            .clicked()
+                    {
+                        action = Action::Waive { index };
+                    }
+                }
+                let usable = current && !self.waiting;
+                if let Some(picked) = crate::board_waivers::lists(ui, report, ran.source.target(), usable, view.0, &mut self.waiver) {
+                    self.focus = None;
+                    action = picked;
                 }
             });
         });
@@ -712,6 +757,34 @@ fn format_hidden_layers_hint(hidden_layers: &[String]) -> Option<String> {
 }
 
 impl crate::PcbApp {
+    /// Select the objects a report names in the active board view and frame them, or center on
+    /// `at` when they have no drawable bounds. Filters, tools in use and hidden layers are
+    /// treated as for a design check finding. A view that shows another board is left alone.
+    pub(super) fn focus_reported_items(&mut self, at: Point, board: BoardTarget, items: &[String]) {
+        let Some(view) = self.session.project().and_then(|project| project.board_view(board)) else { return };
+        if self.views.active.board.target != Some(board) {
+            return;
+        }
+        let mut editable = finding_selection(items, view);
+        let bounds = self.views.active.camera.board_finding_bounds(view, items);
+        let hidden = finding_hidden_layers(items, view, &self.views.active.board.hidden_layers);
+        let filters = self.views.active.filters;
+        let excluded = filters.retain_board(view, &mut editable);
+        if !crate::board_clipboard::busy(&self.views.active.board) {
+            self.select_board_items(editable);
+            self.views.active.board.filter_hint = filters.excluded_hint(crate::editor_view::Workspace::Board, excluded);
+        }
+        let camera = &mut self.views.active.camera;
+        if !bounds.is_finite() {
+            camera.center_on(at);
+        } else if !camera.frame_bounds(bounds) {
+            camera.request_frame(bounds);
+        }
+        if !hidden.is_empty() {
+            self.message = Some(format!("Shown objects are on hidden layers: {}.", hidden.join(", ")));
+        }
+    }
+
     /// Select a finding's objects in the active board view, which owns the results card, and
     /// frame their exact reported bounds with Zoom to selection's margin and zoom limits. The
     /// editable selection keeps only what the view's selection filters allow, with the click

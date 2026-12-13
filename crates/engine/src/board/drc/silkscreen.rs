@@ -255,6 +255,7 @@ fn unavailable(reason: &str, at: Point, items: Vec<String>) -> Violation {
         at,
         items,
         nets: Vec::new(),
+        measure: None,
     }
 }
 
@@ -322,7 +323,14 @@ impl Check {
                     let face = if side == 0 { "Front" } else { "Back" };
                     let message =
                         format!("{face} silkscreen to solder-mask opening: {:.3} mm, required {:.3} mm", gap.max(0.) * 1e-6, self.clearance * 1e-6);
-                    Violation { kind: Kind::SilkscreenClearance, message, at, items, nets: Vec::new() }
+                    Violation {
+                        kind: Kind::SilkscreenClearance,
+                        message,
+                        at,
+                        items,
+                        nets: Vec::new(),
+                        measure: Some(super::Measure::new(gap, self.clearance.round() as i64)),
+                    }
                 };
                 found.push(finding);
                 if !unknown {

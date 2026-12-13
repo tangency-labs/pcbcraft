@@ -194,6 +194,7 @@ impl SliverCheck {
             at: sliver.at,
             items: names(sliver.openings),
             nets: Vec::new(),
+            measure: Some(super::Measure::new(sliver.gap, limit.round() as i64)),
         })
     }
 }
@@ -206,5 +207,6 @@ fn unavailable(reason: &str, at: Point, items: Vec<String>) -> Violation {
         at,
         items,
         nets: Vec::new(),
+        measure: None,
     }
 }

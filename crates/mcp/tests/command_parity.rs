@@ -815,6 +815,13 @@ fn board_cases(coverage: &mut Coverage) {
     let stitch_group = "11111111-1111-4111-8111-111111111111";
     coverage.run(&s, &[("pcb.set_via_stitch_group", Edit, json!({"board":board,"vias":[via],"group":stitch_group,"expected_revision":null}))]);
     seed(&mut s, "pcb.set_via_stitch_group", json!({"board":board,"vias":[via],"group":stitch_group}));
+    let finding = json!({"kind":"track_width","message":"","at":{"x_nm":4_000_000,"y_nm":3_000_000},"items":[track],"measure":{"value":1,"limit":2}});
+    coverage.run(&s, &[("pcb.waive_finding", Edit, json!({"board":board,"finding":finding,"reason":"Accepted","expected_revision":null}))]);
+    let mut waived = Session::default();
+    waived.open_snapshot(s.snapshot().unwrap());
+    seed(&mut waived, "pcb.waive_finding", json!({"board":board,"finding":finding,"reason":"Accepted"}));
+    let waiver = waived.execute("pcb.check_design", &json!({})).unwrap()["design_check"]["stale_waivers"][0]["waiver"]["id"].clone();
+    coverage.run(&waived, &[("pcb.remove_waiver", Edit, json!({"board":board,"waiver":waiver,"expected_revision":null}))]);
     coverage.run(&s, &[("pcb.remove_stitch_group", Edit, json!({"board":board,"group":stitch_group,"expected_revision":null}))]);
     // A signal path through a named series resistor: pad 1 of the first resistor shares a net
     // with pad 1 of the series part, whose pad 2 shares another net with pad 1 of the last one.

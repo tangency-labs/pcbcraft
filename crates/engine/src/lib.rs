@@ -399,6 +399,8 @@ enum ParamKind {
     MatchingReference,
     /// A matching-group length tolerance; its sign and bound are checked by the command.
     MatchingTolerance,
+    /// One finding of a design check report, passed back unchanged.
+    Finding,
     TrackReplacements,
     ViaMoves,
     AlignMode,
@@ -775,6 +777,7 @@ impl ParamKind {
             Self::MatchingMembers => board::matching_groups::members_schema(),
             Self::MatchingReference => board::matching_groups::reference_schema(),
             Self::MatchingTolerance => board::matching_groups::tolerance_schema(),
+            Self::Finding => board::drc::waivers::finding_schema(),
             Self::PreviousRoute => {
                 let mut schema = board::track::path_schema();
                 schema["minItems"] = json!(0);
@@ -1487,6 +1490,8 @@ impl ParamKind {
             Self::MatchingMembers => board::matching_groups::validate_members_param(value),
             Self::MatchingReference => board::matching_groups::validate_reference_param(value),
             Self::MatchingTolerance => board::matching_groups::validate_tolerance_param(value),
+            Self::Finding if board::drc::waivers::valid_finding(value) => Ok(()),
+            Self::Finding => Err("must be one waivable entry of a report's violations"),
             Self::ZoneOptions => serde_json::from_value::<board::zones::Options>(value.clone())
                 .map_err(|_| "must contain complete zone options")
                 .and_then(|options| options.validate().map_err(|_| "zone option values are out of range")),
@@ -5163,6 +5168,38 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::drc::waivers::WAIVE_FINDING,
+        title: "Waive Finding",
+        summary: "Accept one finding of the design check with a reason, in one undo step. It leaves the counts and is listed under waived. It counts again when it gets worse, its limit changes or one of its objects is gone, and the waiver is then listed under stale_waivers.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param {
+                name: "finding",
+                required: true,
+                summary: "One entry of the violations list of pcb.check_design, unchanged",
+                kind: ParamKind::Finding,
+            },
+            Param { name: "reason", required: true, summary: "Why the finding is accepted, 1 to 500 characters on one line", kind: ParamKind::Text },
+            Param {
+                name: "replaces",
+                required: false,
+                summary: "Waiver UUID to remove in the same step, to change its reason or accept its finding again",
+                kind: ParamKind::ClassId,
+            },
+        ],
+    },
+    Command {
+        id: board::drc::waivers::REMOVE_WAIVER,
+        title: "Remove Waiver",
+        summary: "Remove one waiver in one undo step, so its finding counts again.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "waiver", required: true, summary: "Waiver UUID from the waived or stale_waivers list", kind: ParamKind::ClassId },
+        ],
+    },
+    Command {
         id: CHECK_DESIGN,
         title: "Check Design Rules",
         summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing and solder mask slivers, unrouted connections, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
@@ -7081,6 +7118,8 @@ impl Session {
             | SET_VIA_STITCH_GROUP
             | REMOVE_STITCH_GROUP
             | SET_VIA_PROTECTION
+            | board::drc::waivers::WAIVE_FINDING
+            | board::drc::waivers::REMOVE_WAIVER
             | DRAW_WIRE
             | DELETE_WIRE
             | SLICE_WIRE
@@ -8312,6 +8351,8 @@ impl Session {
                 | SET_VIA_STITCH_GROUP
                 | REMOVE_STITCH_GROUP
                 | SET_VIA_PROTECTION
+                | board::drc::waivers::WAIVE_FINDING
+                | board::drc::waivers::REMOVE_WAIVER
         ) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
         }
@@ -8867,6 +8908,8 @@ impl Session {
             SET_COPPER_LOCKED => self.set_copper_locked(params)?,
             SET_TEST_POINT => self.set_test_point(params)?,
             SET_VIA_PROTECTION => self.set_via_protection(params)?,
+            board::drc::waivers::WAIVE_FINDING => self.waive_finding(params)?,
+            board::drc::waivers::REMOVE_WAIVER => self.remove_waiver(params)?,
             MERGE_TRACKS => {
                 self.merge_tracks(params)?;
             }

@@ -103,6 +103,7 @@
   hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), an optional
   minimum [solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) between same-side mask
   openings, unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
+  A reviewed finding can be [waived](../pcb/waivers.md) with a reason.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
   per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
   nets, from the accepted ratsnest, read-only, so

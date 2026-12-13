@@ -1252,7 +1252,8 @@ bounded objects, such as a missing outline, centers its marker instead. Split an
 detached views of the same board keep their cameras; schematic views still reveal the
 linked parts. Selection uses the ordinary path, so Properties follows it; it keeps only
 the objects the view's selection filters allow, while framing covers them all. It never
-changes the project, its revision or Undo history. Each row is a live target named
+changes the project, its revision or Undo history. **Waive…** below a focused finding
+[accepts it with a reason](pcb/waivers.md), so it no longer counts. Each row is a live target named
 `board_drc:{view}:finding:{index}`, where `index` is the finding's position in the
 whole report, counted from 0, so the same name means the same finding on every page. The
 status bar shows the result, and an edit marks it out of date until **Run again**.

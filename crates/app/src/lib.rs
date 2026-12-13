@@ -41,6 +41,7 @@ mod board_setup;
 mod board_tracks;
 mod board_update;
 mod board_voltage_drop;
+mod board_waivers;
 mod board_workspace;
 mod board_zones;
 mod bus;
@@ -392,6 +393,8 @@ enum Dialog {
     ViaZoneNet(Box<board_net_choice::ZoneChoice>),
     /// Custom tool dimensions and optional reusable presets, independent of board setup.
     RoutingSize(board_presets::Edit),
+    /// The reason for accepting one design check finding.
+    Waive(Box<board_waivers::Draft>),
     /// Board outline corner chamfer preview and commit dialog.
     OutlineCorners(Box<board_outline_corners::Edit>),
     /// Disposable layer/stackup edits retain their originating board and revision.
@@ -3523,6 +3526,7 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
+            Dialog::Waive(draft) => self.waive_dialog(ctx, draft),
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
