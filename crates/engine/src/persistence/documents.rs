@@ -3737,7 +3737,8 @@ impl DocumentsEncoder {
                     if !p.model_storage.is_default() {
                         writeln!(self.bytes, "  \"model_storage\": {},", p.model_storage.encode()?).map_err(|e| e.to_string())?;
                     }
-                    if p.net_classes.has_thermal() && !p.simulation_setups.is_empty() {
+                    // /75 and /76 own the setup document only through this flag; /74 owns it implicitly.
+                    if (p.net_classes.has_thermal() || self.header.has_alternates) && !p.simulation_setups.is_empty() {
                         self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
                     }
                     write_parameters(&mut self.bytes, &p.parameters)?;

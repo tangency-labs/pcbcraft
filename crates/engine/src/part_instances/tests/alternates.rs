@@ -138,3 +138,23 @@ fn saved_alternates_need_their_project_format() {
     };
     refused(&saved, later, "saved by a newer PCBCraft in format pcbcraft-project/77; this version reads formats up to pcbcraft-project/76");
 }
+
+/// Alternates on a project with a saved Simulation setup and no class thermal settings select
+/// their format, and save and reopen keep the setup.
+#[test]
+fn alternates_keep_a_saved_simulation_setup() {
+    let mut s = fixture();
+    let [r1, _] = resistors(&s);
+    let sheet = s.project().unwrap().sheet_target().id();
+    let params = json!({"sheet":sheet,"configuration":{"playback_speed":2.0},"expected_revision":s.revision()});
+    s.execute(crate::simulation_setup::SET_SETUP, &params).unwrap();
+    run(&mut s, json!([{"component":r1,"alternates":[vishay()]}]), false).unwrap();
+
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(entry(&saved)["format"], FORMAT);
+    assert_eq!(entry(&saved)["simulation_setup"], true);
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(listed(&mut reopened, &r1), json!([vishay()]));
+    assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved, "a save after reopening changes nothing");
+}
