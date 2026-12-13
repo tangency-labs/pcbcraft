@@ -343,6 +343,19 @@ fn native_lettering_stays_upright_in_the_scene() {
         assert!(scene.obstacles.iter().any(|o| o.kind == Kind::Symbol && o.extent.min.y_nm > GRID_NM / 4), "{rotation}");
         assert!(!scene.obstacles.iter().any(|o| o.kind == Kind::Symbol && o.extent.max.y_nm < -GRID_NM / 4), "{rotation}");
     }
+
+    // The box reaches the edge of the stroke, and text that only touches it is clear.
+    let project = s.project().unwrap();
+    let Shape::Graphic(dot) = &project.symbols()[0].unit_definition().graphics()[0] else { panic!("native lettering") };
+    let line = bound(dot.paths().into_iter().flatten()).unwrap();
+    let scene = Scene::new(project);
+    let beside = |gap: i64| Extent {
+        min: Point { x_nm: line.max.x_nm + gap, y_nm: line.min.y_nm },
+        max: Point { x_nm: line.max.x_nm + gap + GRID_NM, y_nm: line.max.y_nm + 1 },
+    };
+    let covers = |gap: i64| scene.obstacles.iter().any(|o| o.kind == Kind::Symbol && o.covered_by(&beside(gap)));
+    assert!(covers(40_000));
+    assert!(!covers(60_000));
 }
 
 /// Pin leads count with their drawn width, and a bus entry is avoided along its diagonal.

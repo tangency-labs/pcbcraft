@@ -195,6 +195,17 @@ fn crosses(area: &Extent, a: Point, b: Point) -> bool {
     !(sides.iter().all(|side| *side >= 0) || sides.iter().all(|side| *side <= 0))
 }
 
+/// Half a stroke's width, rounded up so an odd width never measures narrower than it is drawn.
+fn half_stroke(width_nm: i64) -> i64 {
+    width_nm / 2 + width_nm % 2
+}
+
+/// `extent` with `by_nm` more on every side.
+fn grown(extent: Extent, by_nm: i64) -> Extent {
+    let moved = |point: Point, by: i64| Point { x_nm: point.x_nm.saturating_add(by), y_nm: point.y_nm.saturating_add(by) };
+    Extent { min: moved(extent.min, -by_nm), max: moved(extent.max, by_nm) }
+}
+
 /// The sheet's obstacles, bucketed by cell so each candidate spot is tested only against what is
 /// near it.
 #[derive(Default)]
@@ -229,13 +240,10 @@ impl<'a> Scene<'a> {
     /// Add each straight leg of a path drawn `width_nm` wide.
     fn add_path(&mut self, kind: Kind, id: &str, path: &[Point], width_nm: i64) {
         let id = id.into();
-        // Rounded up, so an odd width never measures narrower than it is drawn.
-        let half_nm = width_nm / 2 + width_nm % 2;
+        let half_nm = half_stroke(width_nm);
         for leg in path.windows(2) {
             if let Some(line) = bound(leg.iter().copied()) {
-                let grow = |point: Point, by: i64| Point { x_nm: point.x_nm.saturating_add(by), y_nm: point.y_nm.saturating_add(by) };
-                let extent = Extent { min: grow(line.min, -half_nm), max: grow(line.max, half_nm) };
-                self.add(kind, &id, extent, Some(Leg { ends: [leg[0], leg[1]], half_nm }), None);
+                self.add(kind, &id, grown(line, half_nm), Some(Leg { ends: [leg[0], leg[1]], half_nm }), None);
             }
         }
     }
@@ -252,11 +260,12 @@ impl<'a> Scene<'a> {
                 let (x, y) = place(point.x_nm, point.y_nm, symbol.turns(), symbol.is_mirrored());
                 Point { x_nm: symbol.position.x_nm.saturating_add(x), y_nm: symbol.position.y_nm.saturating_add(y) }
             };
+            // The box around the drawn strokes, not only their centre lines.
             let lettering = |graphic: &Graphic| {
                 let upright = graphic.in_pose(symbol.turns(), symbol.is_mirrored());
                 let at = symbol.position;
                 let moved = |point: Point| Point { x_nm: at.x_nm.saturating_add(point.x_nm), y_nm: at.y_nm.saturating_add(point.y_nm) };
-                upright.paths().into_iter().flatten().map(moved).collect::<Vec<_>>()
+                Some(grown(bound(upright.paths().into_iter().flatten().map(moved))?, half_stroke(graphic.stroke_nm)))
             };
             let unit = symbol.unit_definition();
             for shape in &unit.drawing {
@@ -267,7 +276,7 @@ impl<'a> Scene<'a> {
                         scene.add(Kind::Symbol, &id, text_box(posed(*at), text, GRID_NM, 0, align, VerticalAlign::Center), None, None);
                     }
                     Shape::Graphic(graphic) if matches!(graphic.geometry, Geometry::Text { .. }) => {
-                        if let Some(extent) = bound(lettering(graphic)) {
+                        if let Some(extent) = lettering(graphic) {
                             scene.add(Kind::Symbol, &id, extent, None, None);
                         }
                     }
@@ -278,7 +287,7 @@ impl<'a> Scene<'a> {
             for shape in sheet.symbol_graphics(symbol).into_iter().skip(unit.drawing.len()) {
                 let Shape::Graphic(graphic) = shape else { continue };
                 if matches!(graphic.geometry, Geometry::Text { .. }) {
-                    if let Some(extent) = bound(lettering(&graphic)) {
+                    if let Some(extent) = lettering(&graphic) {
                         scene.add(Kind::Pin, &id, extent, None, None);
                     }
                 } else {
