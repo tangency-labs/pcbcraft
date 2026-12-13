@@ -409,7 +409,7 @@ impl PcbApp {
                 let checking = table.checking();
                 // A problem is a sentence; the other cells of the list are short.
                 let columns: Vec<_> =
-                    header_refs.iter().map(|header| (*header, if checking && *header == PROBLEM_HEADER { 4. } else { 1. })).collect();
+                    header_refs.iter().map(|header| (*header, if checking && *header == PROBLEM_HEADER { 6. } else { 1. })).collect();
                 chosen =
                     tables::weighted_sortable_table(ui, "bom_table", &columns, &mut table.sort, &entries, empty, height).filter(|_| table.checking());
                 properties::named_choice(ui, "Format", "bom_format", &mut table.format, &format_options, crate::dialog_target!("bom", "format"));
