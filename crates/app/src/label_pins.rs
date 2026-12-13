@@ -334,7 +334,13 @@ fn pin_table(ui: &mut egui::Ui, edit: &mut Edit, scope: &str) {
         for row in &mut edit.rows {
             let free = row.fixed.is_none();
             let handle = format!("{scope}:pin:{}", row.pin);
-            ui.add_enabled_ui(free, |ui| {
+            // As tall as the name field, so that the row's cells share one center line.
+            let cell = egui::vec2(0.0, pcbcraft_chrome::Tokens::get().control_height);
+            ui.allocate_ui_with_layout(cell, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_height(cell.y);
+                if !free {
+                    ui.disable();
+                }
                 changed |= controls::named_checkbox(ui, &mut row.chosen, &row.pin, format!("{handle}:use")).changed();
             });
             ui.label(&row.own);

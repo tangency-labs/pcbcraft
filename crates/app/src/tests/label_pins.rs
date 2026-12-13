@@ -25,9 +25,11 @@ fn open(h: &mut Harness<'_, PcbApp>) {
     assert!(matches!(h.state().dialog, Dialog::LabelPins(_)));
 }
 
-/// Put `text` into the list and read it into the pins.
+/// Put `text` into the list and read it into the pins. The list stays open for the next form.
 fn fill(h: &mut Harness<'_, PcbApp>, text: &str) {
-    click(h, "Names from a list");
+    if h.query_by_label("Label names").is_none() {
+        click(h, "Names from a list");
+    }
     h.get_by_label("Label names").focus();
     h.run();
     h.get_by_label("Label names").type_text(text);
