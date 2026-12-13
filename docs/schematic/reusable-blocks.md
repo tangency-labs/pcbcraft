@@ -44,6 +44,10 @@ and package choice.
   references a project-owned packaged footprint asset (`storage: "packaged"`) is
   refused because `.pcblock` is a standalone UTF-8 JSON document without binary
   asset payloads.
+- Capturing a component whose assigned footprint or selected native part carries
+  a footprint body model `source_path` is refused, and `.pcblock` decoding
+  rejects any block containing a body model `source_path`, so local host paths
+  never enter a saved block.
 - Capturing never mutates the source project, revision or undo history, and is
   available in `--read-only` headless sessions.
 

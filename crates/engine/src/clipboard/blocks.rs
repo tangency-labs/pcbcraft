@@ -44,6 +44,9 @@ fn unique_documents<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
             f.write_str("a map of unique document paths")
         }
 
+        /// Read a JSON object mapping document path strings to document text strings into a
+        /// `BTreeMap`. Returns a deserialization error if any entry fails to deserialize or if a
+        /// document path appears more than once (`"duplicate document path"`).
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             use serde::de::Error as _;
             let mut documents = BTreeMap::new();
@@ -72,6 +75,12 @@ impl<'de> Deserialize<'de> for BlockDocument {
                 f.write_str("a .pcblock JSON object")
             }
 
+            /// Read the `.pcblock` envelope JSON object, accepting exactly the seven fields
+            /// `"format"`, `"id"`, `"revision"`, `"name"`, `"root_sheet"`, `"anchor"`, and
+            /// `"documents"` (each once, with `"documents"` checked for duplicate paths).
+            /// Returns a deserialization error if any key or value fails to deserialize, if a
+            /// field is unknown or duplicated (`"unknown or duplicate reusable block field"`), or
+            /// if any of the seven required fields is absent.
             fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 use serde::de::Error as _;
                 let mut format = None;
@@ -138,7 +147,8 @@ fn wrap(fragment: &mut Fragment) -> Result<(), CommandError> {
 /// Narrow a schematic capture to what a portable block may carry. Only the block path applies
 /// this: plain Copy keeps its own fragment scope. Project records, binary asset payloads and
 /// source layout state stay with the source project, and a captured footprint that needs a
-/// packaged asset is refused rather than inserted with a missing payload.
+/// packaged asset or carries a local body-model `source_path` is refused rather than inserted
+/// with a missing payload or disclosing a host path.
 fn block_scope(fragment: &mut Fragment) -> Result<(), CommandError> {
     let project = Arc::make_mut(&mut fragment.project);
     project.net_classes = Arc::default();
@@ -157,6 +167,9 @@ fn block_scope(fragment: &mut Fragment) -> Result<(), CommandError> {
         .any(|definition| definition.assets.iter().any(|asset| asset.storage == crate::board::footprint_assets::Storage::Packaged))
     {
         return Err(invalid("Reusable blocks cannot carry packaged footprint assets. Keep them in the project archive."));
+    }
+    if super::fragment_footprints(project).any(|definition| definition.imported_body_models.iter().any(|model| model.source_path.is_some())) {
+        return Err(invalid("Reusable blocks cannot carry footprint body model source paths."));
     }
     Ok(())
 }
@@ -253,6 +266,12 @@ impl BlockDocument {
         {
             return Err(invalid("reusable block cannot carry board, project metadata, project assets, net registry or lifecycle state"));
         }
+        if super::fragment_footprints(&root)
+            .chain(root.board.definitions.values().map(Arc::as_ref))
+            .any(|definition| definition.imported_body_models.iter().any(|model| model.source_path.is_some()))
+        {
+            return Err(invalid("reusable block cannot carry footprint body model source paths"));
+        }
         let fragment = Fragment { project: Arc::new(root), anchor: block.anchor, cut_sheets: false };
         fragment.validate_scope(fragment.has_hierarchy())?;
         Ok((block.id, block.revision, block.name, fragment))
@@ -268,68 +287,98 @@ fn find_root(parents: &mut [usize], mut index: usize) -> usize {
     index
 }
 
-/// Reserve authored names before allocating new ones. Keep a local name when it joins a
-/// copied global label, power terminal or hierarchical port by name on the same sheet.
-/// Vector bus labels without anchored members isolate their prefix (`D[0..7]` -> `D~1_[0..7]`)
-/// together with their same-sheet local member labels (`D0` -> `D~1_0`) so bus grammar and
-/// member lookup stay intact across insertions. Buses sharing any member with an anchored bus
-/// keep their authored bus and member names while disjoint purely local buses still isolate.
-fn isolate_local_names(fragment: &mut Fragment, destination: &Project) {
-    let project = Arc::make_mut(&mut fragment.project);
-    let mut reserved: HashSet<String> = destination
-        .sheets
+/// Collect authored and resolved electrical names for every net label, vector bus member,
+/// hierarchical label and power terminal in `context`, resolving each marker in its own sheet's
+/// insertion context so local-name allocation never collides with a destination marker's resolved
+/// electrical name on the same sheet.
+fn reserved_electrical_names(context: &Project) -> HashSet<String> {
+    let mut reserved = HashSet::new();
+    for info in context.sheets() {
+        let Some(view) = context.for_sheet(info.target) else {
+            continue;
+        };
+        for label in view.net_labels() {
+            reserved.insert(label.name.clone());
+            if label.style.contact() {
+                reserved.insert(view.resolved_net_name(&label.name).into_owned());
+            } else if label.style == crate::net_labels::Style::Bus
+                && let Ok(members) = crate::net_labels::bus::members(&label.name)
+            {
+                for member in members {
+                    if let std::borrow::Cow::Owned(resolved) = view.resolved_net_name(&member) {
+                        reserved.insert(resolved);
+                    }
+                    reserved.insert(member);
+                }
+            }
+        }
+        for label in view.hierarchical_labels() {
+            reserved.insert(label.name.clone());
+            reserved.insert(view.resolved_net_name(&label.name).into_owned());
+        }
+        for (_, value, _) in view.power_terminals() {
+            reserved.insert(value.to_owned());
+            reserved.insert(view.resolved_net_name(value).into_owned());
+        }
+    }
+    for part in context.components.values().filter(|part| part.definition.power_terminal().is_some()) {
+        reserved.insert(part.value.clone());
+    }
+    reserved
+}
+
+/// Collect the resolved electrical names of copied same-sheet anchors (global labels,
+/// hierarchical labels and power terminals) added after `original` on `view`'s sheet.
+fn copied_sheet_anchors(context: &Project, view: &Project, original: Option<&SchematicSheet>) -> HashSet<String> {
+    let old_net_labels = original.map_or(0, |sheet| sheet.net_labels.len());
+    let old_labels = original.map_or(0, |sheet| sheet.labels.len());
+    let old_symbols = original.map_or(0, |sheet| sheet.symbols.len());
+    view.net_labels()
+        .get(old_net_labels..)
+        .unwrap_or_default()
         .iter()
-        .chain(project.sheets.iter())
-        .flat_map(|sheet| {
-            sheet
-                .net_labels
-                .iter()
-                .flat_map(|label| {
-                    let members = (label.style == crate::net_labels::Style::Bus)
-                        .then(|| crate::net_labels::bus::members(&label.name).ok())
-                        .flatten()
-                        .unwrap_or_default();
-                    std::iter::once(label.name.clone()).chain(members)
-                })
-                .chain(sheet.labels.iter().map(|label| label.name.clone()))
-        })
-        .chain(
-            destination
-                .components
-                .values()
-                .chain(project.components.values())
-                .filter(|part| part.definition.power_terminal().is_some())
-                .map(|part| part.value.clone()),
-        )
-        .collect();
-    let retained: Vec<HashSet<String>> = project
-        .sheets
-        .iter()
-        .map(|sheet| {
-            sheet
-                .net_labels
-                .iter()
-                .filter(|label| label.style.global())
-                .map(|label| label.name.clone())
-                .chain(sheet.labels.iter().map(|label| label.name.clone()))
-                .chain(sheet.symbols.iter().filter_map(|symbol| {
-                    let number = symbol.definition.power_terminal()?;
-                    symbol.unit_definition().pin_index(number)?;
-                    project.components.get(&symbol.component).map(|component| component.value().to_owned())
-                }))
-                .collect()
-        })
-        .collect();
+        .filter(|label| label.style.global())
+        .map(|label| view.resolved_net_name(&label.name).into_owned())
+        .chain(view.hierarchical_labels().get(old_labels..).unwrap_or_default().iter().map(|label| view.resolved_net_name(&label.name).into_owned()))
+        .chain(view.symbols().get(old_symbols..).unwrap_or_default().iter().filter_map(|symbol| {
+            let number = symbol.definition.power_terminal()?;
+            symbol.unit_definition().pin_index(number)?;
+            let component = context.components.get(&symbol.component)?;
+            Some(view.resolved_net_name(component.value()).into_owned())
+        }))
+        .collect()
+}
+
+/// Reserve authored and resolved electrical names across `next` before allocating local suffixes.
+/// Group copied same-sheet local labels by resolved electrical name, keeping any group whose
+/// resolved name matches a copied global label, power terminal or hierarchical port on that
+/// sheet while isolating unanchored local groups. Vector bus labels without anchored members
+/// isolate their prefix (`D[0..7]` -> `D~1_[0..7]`) together with their same-sheet local member
+/// labels (`D0` -> `D~1_0`), checking generated bus and member names against the reserved set.
+/// Buses sharing any member with an anchored bus keep their authored bus and member names while
+/// disjoint purely local buses still isolate.
+fn isolate_local_names(next: &mut Project, originals: &HashMap<Uuid, &SchematicSheet>) {
+    let context = next.clone();
+    let mut reserved = reserved_electrical_names(&context);
     let mut next_suffix: HashMap<String, usize> = HashMap::new();
     let mut next_bus_suffix: HashMap<String, usize> = HashMap::new();
-    for (sheet, mut anchors) in Arc::make_mut(&mut project.sheets).iter_mut().zip(retained) {
+    for sheet in Arc::make_mut(&mut next.sheets).iter_mut() {
+        let original = originals.get(&sheet.sheet_id).copied();
+        let old_net_labels = original.map_or(0, |original| original.net_labels.len());
+        if old_net_labels >= sheet.net_labels.len() {
+            continue;
+        }
+        let Some(view) = context.for_sheet(SheetTarget { project: context.id(), sheet: sheet.sheet_id }) else {
+            continue;
+        };
+        let mut anchors = copied_sheet_anchors(&context, &view, original);
         let mut renamed: HashMap<String, String> = HashMap::new();
         let mut bus_groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (index, label) in sheet.net_labels.iter().enumerate() {
+        for (offset, label) in sheet.net_labels[old_net_labels..].iter().enumerate() {
             if label.style == crate::net_labels::Style::Bus
                 && let Some((prefix, _)) = label.name.split_once('[')
             {
-                bus_groups.entry(prefix.to_owned()).or_default().push(index);
+                bus_groups.entry(prefix.to_owned()).or_default().push(old_net_labels + offset);
             }
         }
         let labels = Arc::make_mut(&mut sheet.net_labels);
@@ -383,9 +432,22 @@ fn isolate_local_names(fragment: &mut Fragment, destination: &Project) {
                 *counter += 1;
                 let bus_names: Vec<String> = local_indices.iter().map(|&i| format!("{candidate}{}", &labels[i].name[prefix.len()..])).collect();
                 let member_names: Vec<String> = local_members.iter().map(|member| format!("{candidate}{}", &member[prefix.len()..])).collect();
-                if bus_names.iter().chain(member_names.iter()).all(|name| !reserved.contains(name)) {
+                let available = bus_names.iter().all(|name| !reserved.contains(name))
+                    && member_names.iter().all(|name| {
+                        !reserved.contains(name)
+                            && match view.resolved_net_name(name) {
+                                std::borrow::Cow::Borrowed(_) => true,
+                                std::borrow::Cow::Owned(resolved) => !reserved.contains(&resolved),
+                            }
+                    });
+                if available {
                     reserved.extend(bus_names);
-                    reserved.extend(member_names);
+                    for name in member_names {
+                        if let std::borrow::Cow::Owned(resolved) = view.resolved_net_name(&name) {
+                            reserved.insert(resolved);
+                        }
+                        reserved.insert(name);
+                    }
                     break candidate;
                 }
             };
@@ -398,15 +460,29 @@ fn isolate_local_names(fragment: &mut Fragment, destination: &Project) {
                 renamed.insert(member, target);
             }
         }
-        for label in labels.iter_mut().filter(|label| label.style == crate::net_labels::Style::Local && !anchors.contains(&label.name)) {
-            let name = renamed.entry(label.name.clone()).or_insert_with(|| {
-                let counter = next_suffix.entry(label.name.clone()).or_insert(1);
+        for label in labels[old_net_labels..].iter_mut().filter(|label| label.style == crate::net_labels::Style::Local) {
+            let resolved = view.resolved_net_name(&label.name).into_owned();
+            if anchors.contains(&resolved) {
+                continue;
+            }
+            let name = renamed.entry(resolved.clone()).or_insert_with(|| {
+                let counter = next_suffix.entry(resolved.clone()).or_insert(1);
                 loop {
                     let suffix = format!("~{counter}");
-                    let stem: String = label.name.chars().take(crate::MAX_NAME.saturating_sub(suffix.len())).collect();
+                    let stem: String = resolved.chars().take(crate::MAX_NAME.saturating_sub(suffix.len())).collect();
                     let candidate = stem + &suffix;
                     *counter += 1;
-                    if reserved.insert(candidate.clone()) {
+                    let candidate_resolved = view.resolved_net_name(&candidate);
+                    let free = !reserved.contains(&candidate)
+                        && match &candidate_resolved {
+                            std::borrow::Cow::Borrowed(_) => true,
+                            std::borrow::Cow::Owned(text) => !reserved.contains(text),
+                        };
+                    if free {
+                        if let std::borrow::Cow::Owned(text) = candidate_resolved {
+                            reserved.insert(text);
+                        }
+                        reserved.insert(candidate.clone());
                         break candidate;
                     }
                 }
@@ -415,7 +491,7 @@ fn isolate_local_names(fragment: &mut Fragment, destination: &Project) {
         }
         sheet.connectivity = Arc::default();
     }
-    project.named_graph = Arc::default();
+    next.named_graph = Arc::default();
 }
 
 impl Session {
@@ -437,17 +513,17 @@ impl Session {
         let destination = self.open_project()?;
         let destination =
             destination.for_sheet(destination.resolve_sheet(params["sheet"].as_str())?).ok_or_else(|| invalid("missing destination sheet"))?;
-        let (id, version, name, mut fragment) = BlockDocument::decode(params["text"].as_str().ok_or_else(|| invalid("block text is required"))?)?;
-        isolate_local_names(&mut fragment, &destination);
+        let (id, version, name, fragment) = BlockDocument::decode(params["text"].as_str().ok_or_else(|| invalid("block text is required"))?)?;
         let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
-        let (next, _) = fragment.placed(&destination, at, self.next_object_id()?, &PasteOptions::default())?;
-        let mut next = if fragment.has_hierarchy() { next } else { validate_candidate(next)? };
+        let (mut next, _) = fragment.placed(&destination, at, self.next_object_id()?, &PasteOptions::default())?;
+        let originals: HashMap<Uuid, &SchematicSheet> = destination.sheets.iter().map(|sheet| (sheet.sheet_id, sheet)).collect();
+        isolate_local_names(&mut next, &originals);
+        let mut next = validate_candidate(next)?;
         next.sheet_index = 0;
         let prepared = self.prepare_change(next)?;
         let next = &prepared.snapshot;
         let references: Vec<_> =
             next.components.iter().filter(|(key, _)| !destination.components.contains_key(key)).map(|(_, part)| part.reference()).collect();
-        let originals: HashMap<Uuid, &SchematicSheet> = destination.sheets.iter().map(|sheet| (sheet.sheet_id, sheet)).collect();
         let mut labels = Vec::new();
         let mut ports = Vec::new();
         let mut sheets = Vec::new();

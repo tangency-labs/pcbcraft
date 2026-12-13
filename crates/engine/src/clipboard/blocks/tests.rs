@@ -1250,3 +1250,449 @@ fn plain_copy_paste_keeps_packaged_assets_and_project_records() {
     let err = source.execute(CAPTURE, &json!({"name":"Packaged","sheet":root.id(),"items":items,"expected_revision":source.revision()})).unwrap_err();
     assert!(matches!(&err, CommandError::InvalidParams(reason) if reason.contains("packaged footprint assets")), "{err:?}");
 }
+
+/// Destination net labels, hierarchical labels, and power terminals that use text variables
+/// reserve their resolved electrical names in their own sheet context so local and bus-member
+/// suffix allocation never collides with them on insertion.
+#[test]
+fn flat_block_reserves_resolved_destination_names_before_allocating_suffix() {
+    let mut source = Session::default();
+    source.apply("project.new", &json!({"name":"Flat source"})).unwrap();
+    let src_root = source.project().unwrap().sheet_target();
+    for index in 0..5 {
+        apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":src_root.id(),"definition":"resistor","x_nm":index*20*GRID_NM,"y_nm":0}));
+    }
+    apply(&mut source, net_labels::ADD, json!({"sheet":src_root.id(),"name":"SIGNAL","style":"local","x_nm":0,"y_nm":-6*GRID_NM}));
+    apply(&mut source, net_labels::ADD, json!({"sheet":src_root.id(),"name":"PORT","style":"local","x_nm":20*GRID_NM,"y_nm":-6*GRID_NM}));
+    apply(&mut source, net_labels::ADD, json!({"sheet":src_root.id(),"name":"PWR","style":"local","x_nm":40*GRID_NM,"y_nm":-6*GRID_NM}));
+    apply(&mut source, net_labels::ADD, json!({"sheet":src_root.id(),"name":"D[0..1]","style":"bus","x_nm":60*GRID_NM,"y_nm":-12*GRID_NM}));
+    apply(&mut source, net_labels::ADD, json!({"sheet":src_root.id(),"name":"D0","style":"local","x_nm":60*GRID_NM,"y_nm":-6*GRID_NM}));
+    apply(&mut source, net_labels::ADD, json!({"sheet":src_root.id(),"name":"D1","style":"local","x_nm":80*GRID_NM,"y_nm":-6*GRID_NM}));
+
+    let view = source.project().unwrap().for_sheet(src_root).unwrap();
+    let pins: Vec<_> = view.symbols().iter().map(|symbol| symbol.terminals()).collect();
+    let label_id = |name: &str| view.net_labels().iter().find(|label| label.name == name).unwrap().id;
+    connect(&mut source, src_root, WireEndpoint::Terminal(pins[0][0]), WireEndpoint::NetLabel(label_id("SIGNAL")));
+    connect(&mut source, src_root, WireEndpoint::Terminal(pins[1][0]), WireEndpoint::NetLabel(label_id("PORT")));
+    connect(&mut source, src_root, WireEndpoint::Terminal(pins[2][0]), WireEndpoint::NetLabel(label_id("PWR")));
+    connect(&mut source, src_root, WireEndpoint::Terminal(pins[3][0]), WireEndpoint::NetLabel(label_id("D0")));
+    connect(&mut source, src_root, WireEndpoint::Terminal(pins[4][0]), WireEndpoint::NetLabel(label_id("D1")));
+
+    let view = source.project().unwrap().for_sheet(src_root).unwrap();
+    let items = json!({
+        "symbols": view.symbols().iter().map(|s| s.id()).collect::<Vec<_>>(),
+        "wires": view.wires().iter().map(|w| w.id()).collect::<Vec<_>>(),
+        "net_labels": view.net_labels().iter().map(|l| l.object_id()).collect::<Vec<_>>(),
+    });
+    let block_text = source
+        .execute(CAPTURE, &json!({"name":"Flat templated collision","sheet":src_root.id(),"items":items,"expected_revision":source.revision()}))
+        .unwrap()["block"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Destination resolves templated net label, hierarchical label, power terminal and bus-member
+    // label to the first candidate suffixes (`SIGNAL~1`, `PORT~1`, `PWR~1`, `D~1_0`).
+    let mut target = Session::default();
+    target.apply("project.new", &json!({"name":"SIGNAL~1"})).unwrap();
+    let dest_root = target.project().unwrap().sheet_target();
+    apply(&mut target, hierarchy::CREATE_CHILD, json!({"sheet":dest_root.id(),"name":"DestSheet","x_nm":0,"y_nm":0}));
+    let dest_sheet = target.project().unwrap().sheets().find(|sheet| sheet.name == "DestSheet").unwrap().target;
+    apply(&mut target, crate::parameters::SET, json!({"scope":"sheet","sheet":dest_sheet.id(),"name":"Title","value":"PORT~1"}));
+    apply(&mut target, crate::parameters::SET, json!({"scope":"project","name":"PWR_NAME","value":"PWR~1"}));
+    apply(&mut target, crate::parameters::SET, json!({"scope":"project","name":"BUS_HIT","value":"D~1_0"}));
+
+    for index in 0..3 {
+        apply(&mut target, crate::PLACE_SYMBOL, json!({"sheet":dest_sheet.id(),"definition":"resistor","x_nm":index*20*GRID_NM,"y_nm":40*GRID_NM}));
+    }
+    let gnd = target.libraries.latest_symbol("power", "gnd").unwrap();
+    apply(
+        &mut target,
+        crate::PLACE_SYMBOL,
+        json!({
+            "sheet":dest_sheet.id(),
+            "library":"power",
+            "definition":"gnd",
+            "definition_revision":gnd.revision(),
+            "definition_digest":crate::library::sources::symbol_digest(&gnd).unwrap(),
+            "value":"${PWR_NAME}",
+            "x_nm":60*GRID_NM,
+            "y_nm":40*GRID_NM,
+        }),
+    );
+    apply(&mut target, net_labels::ADD, json!({"sheet":dest_sheet.id(),"name":"${PROJECTNAME}","style":"local","x_nm":0,"y_nm":34*GRID_NM}));
+    apply(
+        &mut target,
+        hierarchy::ADD_LABEL,
+        json!({"sheet":dest_sheet.id(),"name":"${TITLE}","direction":"input","x_nm":20*GRID_NM,"y_nm":34*GRID_NM}),
+    );
+    apply(&mut target, net_labels::ADD, json!({"sheet":dest_sheet.id(),"name":"${BUS_HIT}","style":"local","x_nm":40*GRID_NM,"y_nm":34*GRID_NM}));
+
+    let view = target.project().unwrap().for_sheet(dest_sheet).unwrap();
+    let dest_pins: Vec<_> = view.symbols().iter().map(|symbol| symbol.terminals()).collect();
+    let dest_proj_label = view.net_labels().iter().find(|label| label.name == "${PROJECTNAME}").unwrap().id;
+    let dest_bus_label = view.net_labels().iter().find(|label| label.name == "${BUS_HIT}").unwrap().id;
+    let dest_port = view.labels[0].id;
+    connect(&mut target, dest_sheet, WireEndpoint::Terminal(dest_pins[0][0]), WireEndpoint::NetLabel(dest_proj_label));
+    connect(&mut target, dest_sheet, WireEndpoint::Terminal(dest_pins[1][0]), WireEndpoint::Label(dest_port));
+    connect(&mut target, dest_sheet, WireEndpoint::Terminal(dest_pins[2][0]), WireEndpoint::NetLabel(dest_bus_label));
+
+    let preview = target
+        .execute(INSERT, &json!({"sheet":dest_sheet.id(),"text":block_text,"x_nm":0,"y_nm":0,"dry_run":true,"expected_revision":target.revision()}))
+        .unwrap();
+    let preview_names: Vec<&str> =
+        preview["block_preview"]["labels"].as_array().unwrap().iter().map(|entry| entry["name"].as_str().unwrap()).collect();
+    assert_eq!(preview_names, vec!["SIGNAL~2", "PORT~2", "PWR~2", "D~2_[0..1]", "D~2_0", "D~2_1"]);
+
+    apply(&mut target, INSERT, json!({"sheet":dest_sheet.id(),"text":block_text,"x_nm":0,"y_nm":0}));
+    let project = target.project().unwrap();
+    let sheet = project.for_sheet(dest_sheet).unwrap();
+    let added_names: Vec<&str> = sheet.net_labels().iter().skip(2).map(|label| label.name.as_str()).collect();
+    assert_eq!(added_names, vec!["SIGNAL~2", "PORT~2", "PWR~2", "D~2_[0..1]", "D~2_0", "D~2_1"]);
+
+    let electrical = project.electrical_connectivity();
+    let all_pins: Vec<_> = sheet.symbols().iter().map(|symbol| symbol.terminals()).collect();
+    // Pre-existing destination symbols occupy indices 0..4; inserted block resistors occupy 4..9.
+    assert_ne!(electrical.net_index_for(all_pins[0][0]).unwrap(), electrical.net_index_for(all_pins[4][0]).unwrap());
+    assert_ne!(electrical.net_index_for(all_pins[1][0]).unwrap(), electrical.net_index_for(all_pins[5][0]).unwrap());
+    assert_ne!(electrical.net_index_for(all_pins[3][0]).unwrap(), electrical.net_index_for(all_pins[6][0]).unwrap());
+    assert_ne!(electrical.net_index_for(all_pins[2][0]).unwrap(), electrical.net_index_for(all_pins[7][0]).unwrap());
+
+    let bus = sheet.net_labels().iter().find(|label| label.style == net_labels::Style::Bus).unwrap();
+    let inspected = target.execute(net_labels::bus::INSPECT, &json!({"sheet":dest_sheet.id(),"id":bus.object_id()})).unwrap();
+    assert_eq!(inspected["members"][0]["name"], "D~2_0");
+    assert_eq!(inspected["members"][1]["name"], "D~2_1");
+    assert!(inspected["members"][0]["net"].is_string());
+    assert!(inspected["members"][1]["net"].is_string());
+}
+
+/// Copied same-sheet anchors and local labels are grouped by resolved electrical name: a local
+/// label matching a templated global label, power terminal or hierarchical port keeps its
+/// connection, the authored global label stays intact, and unanchored local groups sharing a
+/// resolved name isolate together.
+#[test]
+fn copied_same_sheet_anchors_match_by_resolved_electrical_name() {
+    let mut source = Session::default();
+    source.apply("project.new", &json!({"name":"SIGNAL"})).unwrap();
+    let src_root = source.project().unwrap().sheet_target();
+    apply(&mut source, crate::parameters::SET, json!({"scope":"project","name":"LOCAL_ALIAS","value":"UNANCHORED"}));
+    for index in 0..4 {
+        apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":src_root.id(),"definition":"resistor","x_nm":index*20*GRID_NM,"y_nm":0}));
+    }
+    apply(&mut source, net_labels::ADD, json!({"sheet":src_root.id(),"name":"SIGNAL","style":"local","x_nm":0,"y_nm":-6*GRID_NM}));
+    apply(&mut source, net_labels::ADD, json!({"sheet":src_root.id(),"name":"${PROJECTNAME}","style":"global","x_nm":20*GRID_NM,"y_nm":-6*GRID_NM}));
+    apply(&mut source, net_labels::ADD, json!({"sheet":src_root.id(),"name":"UNANCHORED","style":"local","x_nm":40*GRID_NM,"y_nm":-6*GRID_NM}));
+    apply(&mut source, net_labels::ADD, json!({"sheet":src_root.id(),"name":"${LOCAL_ALIAS}","style":"local","x_nm":60*GRID_NM,"y_nm":-6*GRID_NM}));
+
+    let view = source.project().unwrap().for_sheet(src_root).unwrap();
+    let pins: Vec<_> = view.symbols().iter().map(|symbol| symbol.terminals()).collect();
+    let label_id = |name: &str| view.net_labels().iter().find(|label| label.name == name).unwrap().id;
+    connect(&mut source, src_root, WireEndpoint::Terminal(pins[0][0]), WireEndpoint::NetLabel(label_id("SIGNAL")));
+    connect(&mut source, src_root, WireEndpoint::Terminal(pins[1][0]), WireEndpoint::NetLabel(label_id("${PROJECTNAME}")));
+    connect(&mut source, src_root, WireEndpoint::Terminal(pins[2][0]), WireEndpoint::NetLabel(label_id("UNANCHORED")));
+    connect(&mut source, src_root, WireEndpoint::Terminal(pins[3][0]), WireEndpoint::NetLabel(label_id("${LOCAL_ALIAS}")));
+
+    // Confirm both pairs share nets in the source project.
+    let src_project = source.project().unwrap();
+    let src_electrical = src_project.electrical_connectivity();
+    assert_eq!(src_electrical.net_index_for(pins[0][0]).unwrap(), src_electrical.net_index_for(pins[1][0]).unwrap());
+    assert_eq!(src_electrical.net_index_for(pins[2][0]).unwrap(), src_electrical.net_index_for(pins[3][0]).unwrap());
+
+    let view = source.project().unwrap().for_sheet(src_root).unwrap();
+    let items = json!({
+        "symbols": view.symbols().iter().map(|s| s.id()).collect::<Vec<_>>(),
+        "wires": view.wires().iter().map(|w| w.id()).collect::<Vec<_>>(),
+        "net_labels": view.net_labels().iter().map(|l| l.object_id()).collect::<Vec<_>>(),
+    });
+    let flat_block = source
+        .execute(CAPTURE, &json!({"name":"SIGNAL","sheet":src_root.id(),"items":items,"expected_revision":source.revision()}))
+        .unwrap()["block"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Flat insertion into destination named `SIGNAL` with matching `LOCAL_ALIAS`.
+    let mut flat_target = Session::default();
+    flat_target.apply("project.new", &json!({"name":"SIGNAL"})).unwrap();
+    apply(&mut flat_target, crate::parameters::SET, json!({"scope":"project","name":"LOCAL_ALIAS","value":"UNANCHORED"}));
+    let dest_root = flat_target.project().unwrap().sheet_target();
+    apply(&mut flat_target, INSERT, json!({"sheet":dest_root.id(),"text":flat_block,"x_nm":0,"y_nm":0}));
+    apply(&mut flat_target, INSERT, json!({"sheet":dest_root.id(),"text":flat_block,"x_nm":0,"y_nm":40*GRID_NM}));
+
+    let project = flat_target.project().unwrap();
+    let sheet = project.for_sheet(dest_root).unwrap();
+    let names: Vec<&str> = sheet.net_labels().iter().map(|label| label.name.as_str()).collect();
+    assert_eq!(names, vec!["SIGNAL", "${PROJECTNAME}", "UNANCHORED~1", "UNANCHORED~1", "SIGNAL", "${PROJECTNAME}", "UNANCHORED~2", "UNANCHORED~2"]);
+    let electrical = project.electrical_connectivity();
+    let dest_pins: Vec<_> = sheet.symbols().iter().map(|symbol| symbol.terminals()).collect();
+    // Anchored pair stays connected to each other (and across insertions via the global label).
+    assert_eq!(electrical.net_index_for(dest_pins[0][0]).unwrap(), electrical.net_index_for(dest_pins[1][0]).unwrap());
+    assert_eq!(electrical.net_index_for(dest_pins[4][0]).unwrap(), electrical.net_index_for(dest_pins[5][0]).unwrap());
+    assert_eq!(electrical.net_index_for(dest_pins[0][0]).unwrap(), electrical.net_index_for(dest_pins[4][0]).unwrap());
+    // Unanchored resolved group stays internally connected inside each insertion, isolated across insertions.
+    assert_eq!(electrical.net_index_for(dest_pins[2][0]).unwrap(), electrical.net_index_for(dest_pins[3][0]).unwrap());
+    assert_eq!(electrical.net_index_for(dest_pins[6][0]).unwrap(), electrical.net_index_for(dest_pins[7][0]).unwrap());
+    assert_ne!(electrical.net_index_for(dest_pins[2][0]).unwrap(), electrical.net_index_for(dest_pins[6][0]).unwrap());
+
+    // Wrapped sheet insertion into destination named `SIGNAL` also preserves the anchored connection,
+    // including templated power terminals and hierarchical ports on the same copied sheet.
+    let mut wrapped_src = Session::default();
+    wrapped_src.apply("project.new", &json!({"name":"SIGNAL"})).unwrap();
+    let ws_root = wrapped_src.project().unwrap().sheet_target();
+    apply(&mut wrapped_src, hierarchy::CREATE_CHILD, json!({"sheet":ws_root.id(),"name":"AnchoredChild","x_nm":0,"y_nm":0}));
+    let ws_child = wrapped_src.project().unwrap().sheets().find(|sheet| sheet.name == "AnchoredChild").unwrap().target;
+    apply(&mut wrapped_src, crate::parameters::SET, json!({"scope":"project","name":"LOCAL_ALIAS","value":"UNANCHORED"}));
+    apply(&mut wrapped_src, crate::parameters::SET, json!({"scope":"project","name":"PWR_ANCHOR","value":"VDD_RAIL"}));
+    apply(&mut wrapped_src, crate::parameters::SET, json!({"scope":"project","name":"PORT_ANCHOR","value":"PORT_SIG"}));
+    for index in 0..6 {
+        apply(&mut wrapped_src, crate::PLACE_SYMBOL, json!({"sheet":ws_child.id(),"definition":"resistor","x_nm":index*20*GRID_NM,"y_nm":0}));
+    }
+    let gnd = wrapped_src.libraries.latest_symbol("power", "gnd").unwrap();
+    apply(
+        &mut wrapped_src,
+        crate::PLACE_SYMBOL,
+        json!({
+            "sheet":ws_child.id(),
+            "library":"power",
+            "definition":"gnd",
+            "definition_revision":gnd.revision(),
+            "definition_digest":crate::library::sources::symbol_digest(&gnd).unwrap(),
+            "value":"${PWR_ANCHOR}",
+            "x_nm":120*GRID_NM,
+            "y_nm":0,
+        }),
+    );
+    apply(&mut wrapped_src, net_labels::ADD, json!({"sheet":ws_child.id(),"name":"SIGNAL","style":"local","x_nm":0,"y_nm":-6*GRID_NM}));
+    apply(
+        &mut wrapped_src,
+        net_labels::ADD,
+        json!({"sheet":ws_child.id(),"name":"${PROJECTNAME}","style":"global","x_nm":20*GRID_NM,"y_nm":-6*GRID_NM}),
+    );
+    apply(&mut wrapped_src, net_labels::ADD, json!({"sheet":ws_child.id(),"name":"UNANCHORED","style":"local","x_nm":40*GRID_NM,"y_nm":-6*GRID_NM}));
+    apply(
+        &mut wrapped_src,
+        net_labels::ADD,
+        json!({"sheet":ws_child.id(),"name":"${LOCAL_ALIAS}","style":"local","x_nm":60*GRID_NM,"y_nm":-6*GRID_NM}),
+    );
+    apply(&mut wrapped_src, net_labels::ADD, json!({"sheet":ws_child.id(),"name":"VDD_RAIL","style":"local","x_nm":80*GRID_NM,"y_nm":-6*GRID_NM}));
+    apply(&mut wrapped_src, net_labels::ADD, json!({"sheet":ws_child.id(),"name":"PORT_SIG","style":"local","x_nm":100*GRID_NM,"y_nm":-6*GRID_NM}));
+    apply(
+        &mut wrapped_src,
+        hierarchy::ADD_LABEL,
+        json!({"sheet":ws_child.id(),"name":"${PORT_ANCHOR}","direction":"input","x_nm":100*GRID_NM,"y_nm":12*GRID_NM}),
+    );
+
+    let ws_view = wrapped_src.project().unwrap().for_sheet(ws_child).unwrap();
+    let ws_pins: Vec<_> = ws_view.symbols().iter().map(|symbol| symbol.terminals()).collect();
+    let ws_label = |name: &str| ws_view.net_labels().iter().find(|label| label.name == name).unwrap().id;
+    let ws_port = ws_view.labels[0].id;
+    connect(&mut wrapped_src, ws_child, WireEndpoint::Terminal(ws_pins[0][0]), WireEndpoint::NetLabel(ws_label("SIGNAL")));
+    connect(&mut wrapped_src, ws_child, WireEndpoint::Terminal(ws_pins[1][0]), WireEndpoint::NetLabel(ws_label("${PROJECTNAME}")));
+    connect(&mut wrapped_src, ws_child, WireEndpoint::Terminal(ws_pins[2][0]), WireEndpoint::NetLabel(ws_label("UNANCHORED")));
+    connect(&mut wrapped_src, ws_child, WireEndpoint::Terminal(ws_pins[3][0]), WireEndpoint::NetLabel(ws_label("${LOCAL_ALIAS}")));
+    connect(&mut wrapped_src, ws_child, WireEndpoint::Terminal(ws_pins[4][0]), WireEndpoint::NetLabel(ws_label("VDD_RAIL")));
+    connect(&mut wrapped_src, ws_child, WireEndpoint::Terminal(ws_pins[5][0]), WireEndpoint::NetLabel(ws_label("PORT_SIG")));
+    connect(&mut wrapped_src, ws_child, WireEndpoint::Terminal(ws_pins[5][1]), WireEndpoint::Label(ws_port));
+    let wrapped_block =
+        wrapped_src.execute(CAPTURE, &json!({"name":"SIGNAL","sheet":ws_child.id(),"expected_revision":wrapped_src.revision()})).unwrap()["block"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+    let mut wrapped_target = Session::default();
+    wrapped_target.apply("project.new", &json!({"name":"SIGNAL"})).unwrap();
+    apply(&mut wrapped_target, crate::parameters::SET, json!({"scope":"project","name":"LOCAL_ALIAS","value":"UNANCHORED"}));
+    apply(&mut wrapped_target, crate::parameters::SET, json!({"scope":"project","name":"PWR_ANCHOR","value":"VDD_RAIL"}));
+    apply(&mut wrapped_target, crate::parameters::SET, json!({"scope":"project","name":"PORT_ANCHOR","value":"PORT_SIG"}));
+    let w_root = wrapped_target.project().unwrap().sheet_target();
+    apply(&mut wrapped_target, INSERT, json!({"sheet":w_root.id(),"text":wrapped_block,"x_nm":0,"y_nm":0}));
+    let w_project = wrapped_target.project().unwrap();
+    let child = w_project.sheets().find(|sheet| sheet.target != w_root).unwrap().target;
+    let child_sheet = w_project.for_sheet(child).unwrap();
+    let child_names: Vec<&str> = child_sheet.net_labels().iter().map(|label| label.name.as_str()).collect();
+    assert_eq!(child_names, vec!["SIGNAL", "${PROJECTNAME}", "UNANCHORED~1", "UNANCHORED~1", "VDD_RAIL", "PORT_SIG"]);
+    let w_electrical = w_project.electrical_connectivity();
+    let child_pins: Vec<_> = child_sheet.symbols().iter().map(|symbol| symbol.terminals()).collect();
+    assert_eq!(w_electrical.net_index_for(child_pins[0][0]).unwrap(), w_electrical.net_index_for(child_pins[1][0]).unwrap());
+    assert_eq!(w_electrical.net_index_for(child_pins[2][0]).unwrap(), w_electrical.net_index_for(child_pins[3][0]).unwrap());
+    assert_eq!(w_electrical.net_index_for(child_pins[4][0]).unwrap(), w_electrical.net_index_for(child_pins[6][0]).unwrap());
+    assert_eq!(w_electrical.net_index_for(child_pins[5][0]).unwrap(), w_electrical.net_index_for(child_pins[5][1]).unwrap());
+}
+
+/// Capturing a component whose assigned footprint or native part variant carries a body-model
+/// `source_path` is refused without mutating state, decoding rejects hand-edited blocks that
+/// embed `source_path`, and plain schematic Copy/Paste of the same component remains unchanged.
+#[test]
+fn capture_and_decode_reject_footprint_body_model_source_paths() {
+    use crate::board::{assignment::Assignment, footprint_assets::BodyModel};
+
+    let mut source = Session::default();
+    source.apply("project.new", &json!({"name":"Body model source","create_board":false})).unwrap();
+    let root = source.project().unwrap().sheet_target();
+    apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":0,"y_nm":0}));
+    apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":24*GRID_NM,"y_nm":0}));
+
+    let symbols: Vec<_> = source.project().unwrap().symbols().iter().map(|s| (s.id(), s.component)).collect();
+    let mapping = BTreeMap::from([("1".into(), vec!["1".into()].into()), ("2".into(), vec!["2".into()].into())]);
+
+    let clean_fp = crate::board::definition::basic_components("resistor-0402").unwrap();
+    source
+        .assign_native_footprint(
+            Assignment {
+                component: symbols[0].1,
+                library: clean_fp.library.clone(),
+                definition: clean_fp.id.clone(),
+                definition_revision: clean_fp.revision,
+                mapping: mapping.clone(),
+                unconnected_pads: Vec::new(),
+            },
+            clean_fp.clone(),
+        )
+        .unwrap();
+
+    let mut leaked_fp = (*clean_fp).clone();
+    leaked_fp.format = crate::board::definition::USER_ARTWORK_FORMAT.into();
+    leaked_fp.library = "local-lib".into();
+    leaked_fp.id = "r-local-model".into();
+    leaked_fp.imported_body_models = vec![BodyModel {
+        asset: None,
+        source_path: Some("/home/alice/private/body.step".into()),
+        offset: None,
+        rotation_mdeg: None,
+        scale_ppm: None,
+        opacity_ppm: None,
+        visible: None,
+    }];
+    let leaked_fp = Arc::new(leaked_fp);
+    source
+        .assign_native_footprint(
+            Assignment {
+                component: symbols[1].1,
+                library: leaked_fp.library.clone(),
+                definition: leaked_fp.id.clone(),
+                definition_revision: leaked_fp.revision,
+                mapping,
+                unconnected_pads: Vec::new(),
+            },
+            leaked_fp.clone(),
+        )
+        .unwrap();
+
+    // Unrelated clean component R1 captures cleanly with no `source_path` in the output.
+    let clean_block = source
+        .execute(
+            CAPTURE,
+            &json!({"name":"Clean R1","sheet":root.id(),"items":{"symbols":[symbols[0].0],"wires":[]},"expected_revision":source.revision()}),
+        )
+        .unwrap()["block"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!clean_block.contains("source_path"));
+
+    // Capturing R2 (selection or whole sheet) is refused cleanly without mutating state or history.
+    let before = source.snapshot().unwrap();
+    let revision = source.revision();
+    let history = (source.undo.len(), source.redo.len());
+    for params in [
+        json!({"name":"Leaked R2","sheet":root.id(),"items":{"symbols":[symbols[1].0],"wires":[]},"expected_revision":revision}),
+        json!({"name":"Leaked sheet","sheet":root.id(),"expected_revision":revision}),
+    ] {
+        let err = source.execute(CAPTURE, &params).unwrap_err();
+        assert!(matches!(&err, CommandError::InvalidParams(reason) if reason.contains("source paths")), "{err:?}");
+        assert!(Arc::ptr_eq(&before, &source.snapshot().unwrap()));
+        assert_eq!(source.revision(), revision);
+        assert_eq!((source.undo.len(), source.redo.len()), history);
+    }
+
+    // Hand-edited `.pcblock` injecting a footprint `source_path` is rejected on decode (dry_run and commit).
+    let mut tampered: Value = serde_json::from_str(&clean_block).unwrap();
+    let fp_path = tampered["documents"].as_object().unwrap().keys().find(|path| path.starts_with("library/footprints/")).unwrap().clone();
+    let mut fp_doc: Value = serde_json::from_str(tampered["documents"][&fp_path].as_str().unwrap()).unwrap();
+    fp_doc["format"] = json!(crate::board::definition::USER_ARTWORK_FORMAT);
+    fp_doc["imported_body_models"] = json!([{"source_path":"/home/alice/private/body.step"}]);
+    tampered["documents"][&fp_path] = json!(serde_json::to_string(&fp_doc).unwrap());
+    let tampered_text = serde_json::to_string(&tampered).unwrap();
+
+    let mut target = Session::default();
+    target.apply("project.new", &json!({"name":"Target"})).unwrap();
+    let dest_root = target.project().unwrap().sheet_target();
+    let dest_before = target.snapshot().unwrap();
+    for dry_run in [true, false] {
+        let err = target
+            .execute(
+                INSERT,
+                &json!({"sheet":dest_root.id(),"text":tampered_text,"x_nm":0,"y_nm":0,"dry_run":dry_run,"expected_revision":target.revision()}),
+            )
+            .unwrap_err();
+        assert!(matches!(&err, CommandError::InvalidParams(reason) if reason.contains("source paths")), "{err:?}");
+        assert!(Arc::ptr_eq(&dest_before, &target.snapshot().unwrap()));
+    }
+
+    // Plain schematic Copy and Paste of R2 (with its `source_path`) remain completely unchanged.
+    let copied = source
+        .execute(
+            crate::clipboard::COPY,
+            &json!({"sheet":root.id(),"items":{"symbols":[symbols[1].0],"wires":[]},"expected_revision":source.revision()}),
+        )
+        .unwrap();
+    let clip_text = copied["clipboard"].as_str().unwrap().to_owned();
+    let before_count = source.project().unwrap().all_symbols().count();
+    apply(&mut source, crate::clipboard::PASTE, json!({"sheet":root.id(),"text":clip_text,"x_nm":48*GRID_NM,"y_nm":0}));
+    assert_eq!(source.project().unwrap().all_symbols().count(), before_count + 1);
+
+    // Selected native part whose resolved footprint variant carries a `source_path` is also refused.
+    let part_docs: crate::library::sources::Documents = [
+        ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+        ("manufacturer-parts/test-resistor.json", include_str!("../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")),
+    ]
+    .into_iter()
+    .map(|(path, text)| (path.into(), text.into()))
+    .collect();
+    let mut part_source = Session::default();
+    part_source.apply("project.new", &json!({"name":"Variant source path","create_board":false})).unwrap();
+    part_source.execute(crate::library::sources::LOAD, &json!({"source":"native-parts","documents":part_docs})).unwrap();
+    let reference = crate::library::parts::Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let digest = crate::library::sources::part_digest(part_source.libraries.resolve_part(&reference).unwrap());
+    apply(
+        &mut part_source,
+        crate::part_instances::PLACE_PART,
+        json!({
+            "library": "parts-demo",
+            "definition": "resistor",
+            "definition_revision": 1,
+            "definition_digest": digest,
+            "x_nm": 0,
+            "y_nm": 0,
+        }),
+    );
+    let mut part_project = Project::clone(&part_source.snapshot().unwrap());
+    let comp_id = *part_project.components.keys().next().unwrap();
+    let part_comp = Arc::make_mut(&mut part_project.components).get_mut(&comp_id).unwrap();
+    let selection = part_comp.part.as_mut().unwrap();
+    selection.package = None;
+    let resolved_mut = Arc::make_mut(&mut selection.resolved);
+    let variant = resolved_mut.footprints.get_mut("0603").unwrap();
+    let mut updated_fp = (**variant).clone();
+    updated_fp.format = crate::board::definition::USER_ARTWORK_FORMAT.into();
+    updated_fp.imported_body_models = vec![BodyModel {
+        asset: None,
+        source_path: Some("/home/alice/private/variant.step".into()),
+        offset: None,
+        rotation_mdeg: None,
+        scale_ppm: None,
+        opacity_ppm: None,
+        visible: None,
+    }];
+    *variant = Arc::new(updated_fp);
+    Arc::make_mut(&mut part_project.schematic_packages).remove_component(comp_id);
+    assert!(crate::persistence::encode_documents(Arc::new(part_project.clone())).is_ok());
+    part_source.open_snapshot(Arc::new(part_project));
+
+    let err = part_source.execute(CAPTURE, &json!({"name":"Leaked variant","expected_revision":part_source.revision()})).unwrap_err();
+    assert!(matches!(&err, CommandError::InvalidParams(reason) if reason.contains("source paths")), "{err:?}");
+}
