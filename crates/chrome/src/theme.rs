@@ -449,6 +449,11 @@ impl Tokens {
         self
     }
 
+    /// Keep the active tab underline visible against its fill across app bar palettes.
+    pub(crate) fn tab_indicator(&self) -> Color32 {
+        legible_on(self.accent, &[self.app_bar_tab], 3.0)
+    }
+
     /// The palette for a widget drawn in `ui`: [`Self::on_app_bar`] inside the app bar's own
     /// `Ui` tree ([`crate::shell::in_app_bar`]), else [`Self::get`]. Menus, dropdown lists and
     /// tooltips opened from the bar are separate root `Ui`s, so they get the body palette.
@@ -872,6 +877,7 @@ mod tests {
             for surface in [t.panel, t.panel_header, t.field, t.app_bar, t.app_bar_tab] {
                 assert!(contrast(t.text, surface) >= 4.5);
             }
+            assert!(contrast(t.tab_indicator(), t.app_bar_tab) >= 3.0);
             assert!(contrast(t.text, t.accent_soft) >= 4.5);
             assert!(contrast(t.ribbon_tab_text, t.accent_soft) >= 4.5);
             assert!(contrast(t.text_dim, t.panel) >= 4.5);

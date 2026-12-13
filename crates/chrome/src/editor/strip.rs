@@ -78,7 +78,7 @@ pub fn view_strip(ui: &mut Ui, views: &[ViewChip], entries: &[Workspace<'_>], sp
         p.rect_filled(rect, t.control_radius, fill);
         p.rect_stroke(rect, t.control_radius, Stroke::new(1., if r.has_focus() { t.accent } else { t.border }), egui::StrokeKind::Inside);
         if v.active {
-            p.line_segment([rect.left_bottom() + vec2(gap, -1.), rect.right_bottom() - vec2(gap, 1.)], Stroke::new(2., t.accent));
+            p.line_segment([rect.left_bottom() + vec2(gap, -1.), rect.right_bottom() - vec2(gap, 1.)], Stroke::new(2., t.tab_indicator()));
         }
         crate::workspace::paint_workspace_glyph(&p, v.icon, rect.left_center() + vec2(size / 2., 0.), t.space_16, t, true);
         if body.width() > size + gap * 5. {

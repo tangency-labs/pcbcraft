@@ -1041,6 +1041,8 @@ impl PcbApp {
             }
         }
         for intent in intents.into_inner() {
+            // A strip action or an earlier Documents choice may have changed focus this frame.
+            let active = self.library_editors.active;
             // Every intent is a user's menu choice or shortcut; it replaces older messages.
             self.message = None;
             self.library_editors.notice = None;
@@ -1095,7 +1097,7 @@ impl PcbApp {
             .add_enabled_ui(enabled, |ui| {
                 // Messages live in the painted status bar, as in the schematic and board; the band
                 // under the ribbon has no surface of its own.
-                let publication = active.and_then(|id| self.library_publication_status(id));
+                let publication = self.library_editors.active.and_then(|id| self.library_publication_status(id));
                 let (message, notice) = (self.message.as_deref(), self.library_editors.notice.as_deref());
                 if publication.is_some() || message.is_some() || notice.is_some() {
                     shell::status_bar(

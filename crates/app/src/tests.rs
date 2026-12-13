@@ -920,7 +920,9 @@ fn project_title_uses_available_space_without_covering_controls() {
             .filter_map(|label| h.query_by_label(label))
             .map(|node| node.rect().left())
             .fold(width, f32::min);
-        assert!(title.right() < controls_left);
+        let layout = h.get_by_label("View layout").rect();
+        assert!(title.right() < layout.left());
+        assert!(layout.right() <= controls_left);
         assert!(h.get_by_label("Unsaved changes").rect().right() < controls_left);
         assert!(h.get_by_label("Close window").rect().right() <= width);
     }

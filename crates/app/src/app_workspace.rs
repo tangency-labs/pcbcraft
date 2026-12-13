@@ -101,7 +101,7 @@ impl PcbApp {
     /// Snapshot only this window's panes. Cached sheets stay in their owning pane.
     pub(super) fn view_chips(&self) -> Vec<pcbcraft_chrome::editor::ViewChip> {
         use workspace::WorkspaceIcon;
-        if self.home || self.session.project().is_none() {
+        if self.home && self.views.host == self.views.main {
             return Vec::new();
         }
         let Some(host) = self.views.hosts.get(&self.views.host) else { return Vec::new() };
@@ -111,6 +111,9 @@ impl PcbApp {
         let mut suffixes = std::collections::HashMap::new();
         for id in host.layout.visible_views() {
             let Some(view) = self.views.view(id) else { continue };
+            if !view.auxiliary() && self.session.project().is_none() {
+                continue;
+            }
             let path = self.view_title(id);
             let icon = if view.is_simulation() {
                 WorkspaceIcon::Simulate

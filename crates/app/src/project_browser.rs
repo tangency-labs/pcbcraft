@@ -41,6 +41,7 @@ enum Node {
 }
 
 impl Node {
+    /// Stable expansion key scoped to the owning sheet or board and its object IDs.
     fn key(self) -> String {
         match self {
             Self::Project => "project".into(),
@@ -91,10 +92,12 @@ pub(crate) enum Action {
         at: Point,
         zoom: bool,
     },
+    /// Highlight a board net using the membership index from this project snapshot.
     HighlightNet {
         board: BoardTarget,
         membership: usize,
     },
+    /// Make a layer active without changing its visibility.
     ActivateLayer {
         board: BoardTarget,
         id: String,
