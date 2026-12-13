@@ -117,7 +117,9 @@ fn a_netlist_that_could_approve_the_wrong_board_is_refused() {
 /// of that plating could not be checked: with one drill file gone, and with all of them gone.
 #[test]
 fn holes_without_a_drill_file_are_reported() {
-    let s = drill_fixture(&[]);
+    let hole =
+        crate::board::definition::CircularNpth { center: Point { x_nm: 5_000_000, y_nm: 3_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() };
+    let s = drill_fixture(&[hole]);
     let mut configuration = full_recipe(&s, "kit");
     configuration["test_netlist"] = json!(true);
     let files = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
