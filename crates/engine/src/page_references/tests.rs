@@ -170,3 +170,18 @@ fn the_query_lists_labels_and_places() {
     assert_eq!(labels[0]["places"], json!([{"sheet":pages[1].id(),"page":2,"zone":"C4"}]));
     assert_eq!(s.revision(), revision);
 }
+
+/// A copied label carries no project setting, so the clipboard text is the same either way.
+#[test]
+fn copying_leaves_the_setting_behind() {
+    let (mut s, pages) = project(2);
+    let WireEndpoint::NetLabel(id) = label(&mut s, pages[0], "CLK", "global", 0, 0) else { panic!("a net label") };
+    let copy = |s: &mut Session| {
+        let items = json!({"net_labels":[format!("net-label-{id}")]});
+        let revision = s.revision();
+        s.execute(crate::clipboard::COPY, &json!({"items":items,"expected_revision":revision})).unwrap()["clipboard"].clone()
+    };
+    let plain = copy(&mut s);
+    apply(&mut s, SET, json!({"show":true}));
+    assert_eq!(copy(&mut s), plain);
+}
