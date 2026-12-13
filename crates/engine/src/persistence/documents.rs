@@ -1775,7 +1775,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         output_recipes: Arc::default(),
         simulation_setups: Arc::default(),
         review_comments: Arc::default(),
-        owns_comments: comment_format,
+        owns_comments: false,
         assembly_variants: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),
@@ -2765,6 +2765,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     project_data.lifecycle = Arc::new(lifecycle);
     project_data.simulation_setups = Arc::new(simulation_setups);
     project_data.review_comments = Arc::new(review_comments);
+    project_data.owns_comments = comment_format;
     project_data.layout = storage_layout;
     project_data.prefer_compact_part_groups = compact_part_groups;
     let wires_by_id: BTreeMap<u64, &Wire> = if layouts.iter().any(|(_, _, _, _, generated, _)| !generated.is_empty()) {
