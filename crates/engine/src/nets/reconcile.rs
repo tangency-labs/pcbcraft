@@ -49,13 +49,24 @@ pub(super) fn requalify(records: &mut Registry, scope: Scope) {
     }
 }
 
-/// Choose only unique persisted anchor evidence, never largest membership or traversal order.
-fn continuation(record: &Record, targets: &[usize], after: &Graph, relocated: &BTreeMap<Anchor, Anchor>) -> Option<usize> {
+/// Choose only unique persisted anchor or name evidence, never largest membership or traversal order.
+///
+/// A sole target continues the net, and so does the branch holding the stored primary. When the
+/// primary is lost, the one branch that still carries the net's authored name (its surviving
+/// same-name labels, ports or power symbols) continues it, even if a stored fallback terminal went
+/// to an unnamed branch: fallbacks are not refreshed when labels join, so a lone fallback can be a
+/// pin that left with the deleted label. Otherwise the one branch holding every surviving fallback
+/// continues the net, and anything else stays ambiguous.
+fn continuation(record: &Record, names: &BTreeSet<String>, targets: &[usize], after: &Graph, relocated: &BTreeMap<Anchor, Anchor>) -> Option<usize> {
     if targets.len() == 1 {
         return targets.first().copied();
     }
     let lookup = |anchor: &Anchor| after.network(anchor).or_else(|| relocated.get(anchor).and_then(|mapped| after.network(mapped)));
     if let Some(index) = lookup(&record.primary).filter(|index| targets.contains(index)) {
+        return Some(index);
+    }
+    let mut named = targets.iter().copied().filter(|index| !after.networks[*index].names.is_disjoint(names));
+    if let (Some(index), None) = (named.next(), named.next()) {
         return Some(index);
     }
     let fallbacks: BTreeSet<_> = record.fallbacks.iter().filter_map(lookup).filter(|index| targets.contains(index)).collect();
@@ -501,7 +512,8 @@ impl Project {
                 sources[*branch].push(index);
             }
         }
-        let chosen: BTreeMap<_, _> = by_source.iter().map(|(index, r)| (r.id, continuation(r, &targets[*index], &after, relocated))).collect();
+        let chosen: BTreeMap<_, _> =
+            by_source.iter().map(|(index, r)| (r.id, continuation(r, &old.networks[*index].names, &targets[*index], &after, relocated))).collect();
         let mut result: BTreeMap<_, _> = registry.records.iter().map(|r| (r.id, r.clone())).collect();
         let mut ids = registry.reserved_ids();
         let mut assigned = vec![None; after.networks.len()];
