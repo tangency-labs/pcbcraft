@@ -572,11 +572,15 @@ fn show_reference(
         Method::ProjectedTrackCapsuleZoneFill => "Uses current retained zone fill",
     }));
     let mut foreign_ranges = BTreeMap::<Uuid, (usize, usize)>::new();
+    let mut edge_margin_total = 0usize;
     for finding in &geometry.findings {
-        if let FindingKind::WrongNet { net, .. } = finding.kind {
-            foreign_ranges.entry(net).or_default().1 += 1;
+        match finding.kind {
+            FindingKind::WrongNet { net, .. } => foreign_ranges.entry(net).or_default().1 += 1,
+            FindingKind::InsufficientEdgeMargin { .. } => edge_margin_total += 1,
+            _ => {}
         }
     }
+    let mut edge_margin_index = 0usize;
     for (index, finding) in geometry.findings.iter().enumerate() {
         let (label, zone) = match &finding.kind {
             FindingKind::MissingExpected => ("Show missing-fill range".into(), None),
@@ -589,7 +593,14 @@ fn show_reference(
                 (label, Some(*zone))
             }
             FindingKind::InsufficientEdgeMargin { measured_nm, minimum_nm, .. } => {
-                (format!("Show edge-margin site ({} < {})", units::label(*measured_nm, unit), units::label(*minimum_nm, unit)), None)
+                edge_margin_index += 1;
+                let detail = format!("{} < {}", units::label(*measured_nm, unit), units::label(*minimum_nm, unit));
+                let label = if edge_margin_total == 1 {
+                    format!("Show edge-margin site ({detail})")
+                } else {
+                    format!("Show edge-margin site {edge_margin_index} of {edge_margin_total} ({detail})")
+                };
+                (label, None)
             }
         };
         let handle = format!("reference_copper:locate:{layer}:{index}");

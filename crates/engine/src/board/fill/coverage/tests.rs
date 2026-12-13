@@ -416,9 +416,26 @@ fn edge_margin_findings_cover_long_stretch_and_multiple_separate_sites() {
     let mut findings = report.findings.clone();
     findings.sort_by(|a, b| a.bounds_nm[0].total_cmp(&b.bounds_nm[0]));
     assert_eq!(findings.len(), 2, "{report:?}");
-    for finding in &findings {
-        assert!(matches!(finding.kind, FindingKind::InsufficientEdgeMargin { measured_nm: 100_000, minimum_nm: 200_000, .. }));
-    }
+    assert_eq!(
+        findings[0].kind,
+        FindingKind::InsufficientEdgeMargin {
+            measured_nm: 100_000,
+            minimum_nm: 200_000,
+            centerline_offset_nm: 3_275_000,
+            centerline_point: Point { x_nm: 6_000_000, y_nm: 6_000_000 },
+            boundary_point: Point { x_nm: 6_000_000, y_nm: 6_225_000 },
+        }
+    );
+    assert_eq!(
+        findings[1].kind,
+        FindingKind::InsufficientEdgeMargin {
+            measured_nm: 140_000,
+            minimum_nm: 200_000,
+            centerline_offset_nm: 11_275_000,
+            centerline_point: Point { x_nm: 14_000_000, y_nm: 6_000_000 },
+            boundary_point: Point { x_nm: 14_000_000, y_nm: 5_735_000 },
+        }
+    );
     assert!(findings[0].bounds_nm[0] < 6_000_000. && findings[0].bounds_nm[2] > 6_000_000., "{:?}", findings[0]);
     assert!(findings[0].bounds_nm[1] >= 6_224_999. && findings[0].bounds_nm[3] <= 6_325_001., "{:?}", findings[0]);
     assert!(findings[1].bounds_nm[0] < 14_000_000. && findings[1].bounds_nm[2] > 14_000_000., "{:?}", findings[1]);
@@ -520,4 +537,66 @@ fn edge_margin_window_and_union_charge_boolean_budget_and_sample_cancellation() 
     let mut zero = Budget::new(0, None);
     assert!(matches!(local_window(&plane(), &window, &mut zero), Err(Stop::WorkLimit)));
     assert!(matches!(local_window(&plane(), &window, &mut canceled_budget), Err(Stop::Canceled)));
+}
+
+/// If emitting per-region edge-margin findings fails partway, partial findings and
+/// truncation flags are rolled back so the report never mixes partial findings with an
+/// `Incomplete` or `Unavailable` edge-margin status.
+#[test]
+fn edge_margin_findings_roll_back_atomically_on_midway_failure() {
+    let t = track();
+    let start = [t.start.x_nm, t.start.y_nm];
+    let end = [t.end.x_nm, t.end.y_nm];
+    let radius_nm = t.width_nm as f64 / 2.;
+    let minimum_nm = 200_000;
+    let upper_void = Regions::circle([6_000_000, 6_500_000], 550_000).unwrap();
+    let lower_void = Regions::circle([14_000_000, 5_460_000], 550_000).unwrap();
+    let copper = clip(&clip(&plane(), &upper_void, Operation::Difference).unwrap(), &lower_void, Operation::Difference).unwrap();
+    let widened = widened_track_capsule(&t, minimum_nm).unwrap();
+    let deficit = clip(&widened, &copper, Operation::Difference).unwrap();
+    assert_eq!(deficit.region_count(), 2);
+
+    let first_island = deficit.islands().next().unwrap();
+    let SegmentBoundaryDistance::Measured(first_site) =
+        first_island.boundary_distance_to_segment_nm(start, end, MAX_EDGE_MARGIN_BOUNDARY_EDGES).unwrap()
+    else {
+        panic!("expected measured first deficit island");
+    };
+    let SegmentBoundaryDistance::Measured(witness) = copper.boundary_distance_to_segment_nm(start, end, MAX_EDGE_MARGIN_BOUNDARY_EDGES).unwrap()
+    else {
+        panic!("expected measured row witness");
+    };
+    let row_fields = below_minimum_fields(witness, radius_nm, minimum_nm).unwrap();
+    let query = EdgeMarginSiteQuery { start, end, radius_nm, minimum_nm, witness, row_fields };
+    let budget = Budget::new(MAX_EDGE_MARGIN_BOOLEANS, None);
+    let (_, mut report) = project(&t, &budget, Method::ProjectedTrackCapsuleZoneFill).unwrap();
+    report.state = State::Covered;
+
+    // Allow enough edges for island 1 to push a finding, then exhaust on island 2.
+    let result = append_edge_margin_findings(&mut report, &budget, &deficit, &query, first_site.edges_scanned + 1);
+    assert!(matches!(result, Err(Stop::SizeLimit(_))));
+    assert!(report.findings.is_empty(), "partial findings must be rolled back: {:?}", report.findings);
+    assert!(!report.evidence_truncated);
+}
+
+/// Foreign-net islands visited during the edge-margin scan are bounded by
+/// `MAX_EDGE_MARGIN_VISITED_ISLANDS` so adversarial layers report `Incomplete` in bounded time.
+#[test]
+fn edge_margin_foreign_island_scan_is_bounded() {
+    let board_fill = fill(vec![zone(10, L2, VCC, plane(), vec![]), zone(11, L2, GND, plane(), vec![])], &[]);
+    let mut islands = on_layer(&board_fill, L2);
+    let foreign = islands.next().unwrap();
+    let expected = islands.next().unwrap();
+    let t = track();
+    let budget = Budget::new(MAX_EDGE_MARGIN_BOOLEANS, None);
+    let (_, mut report) = project(&t, &budget, Method::ProjectedTrackCapsuleZoneFill).unwrap();
+    report.state = State::Covered;
+
+    let within = std::iter::repeat_n(foreign, MAX_EDGE_MARGIN_VISITED_ISLANDS - 1).chain(std::iter::once(expected));
+    let pass = edge_margin_evidence(within, GND, &t, 200_000, &mut report, None).unwrap();
+    assert_eq!(pass, EdgeMargin::Pass { minimum_nm: 200_000 });
+
+    let exceeded = std::iter::repeat_n(foreign, MAX_EDGE_MARGIN_VISITED_ISLANDS).chain(std::iter::once(expected));
+    let incomplete = edge_margin_evidence(exceeded, GND, &t, 200_000, &mut report, None).unwrap();
+    assert!(matches!(incomplete, EdgeMargin::Incomplete { minimum_nm: 200_000, .. }), "{incomplete:?}");
 }

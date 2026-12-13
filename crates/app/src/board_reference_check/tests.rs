@@ -413,4 +413,54 @@ fn edge_margin_finding_renders_summary_and_locator() {
     row_h.get_by_label("Show edge-margin site (0.1 mm < 0.2 mm)").click();
     row_h.run();
     assert_eq!(*row_h.state(), Some(Location { bounds_nm: bounds, layer, zone: None, marker: Marker::Finding }));
+
+    let second_bounds = [13_800_000., 5_675_000., 14_200_000., 5_735_000.];
+    let multi = ResultRow {
+        side: Side::Below,
+        reference: ReferenceTarget { layer, net: Uuid::from_u128(1) },
+        evidence: Evidence::Evaluated {
+            geometry: Coverage {
+                method: Method::ProjectedTrackCapsuleZoneFill,
+                state: CoverageState::Covered,
+                projected_bounds_nm: [2_600_000., 5_875_000., 18_400_000., 6_125_000.],
+                findings: vec![
+                    Finding {
+                        kind: FindingKind::InsufficientEdgeMargin {
+                            measured_nm: 100_000,
+                            minimum_nm: 200_000,
+                            centerline_offset_nm: 3_275_000,
+                            centerline_point: Point { x_nm: 6_000_000, y_nm: 6_000_000 },
+                            boundary_point: Point { x_nm: 6_000_000, y_nm: 6_225_000 },
+                        },
+                        bounds_nm: bounds,
+                    },
+                    Finding {
+                        kind: FindingKind::InsufficientEdgeMargin {
+                            measured_nm: 140_000,
+                            minimum_nm: 200_000,
+                            centerline_offset_nm: 11_275_000,
+                            centerline_point: Point { x_nm: 14_000_000, y_nm: 6_000_000 },
+                            boundary_point: Point { x_nm: 14_000_000, y_nm: 5_735_000 },
+                        },
+                        bounds_nm: second_bounds,
+                    },
+                ],
+                matching: vec![],
+                evidence_truncated: false,
+                edge_margin: Some(EdgeMargin::BelowMinimum {
+                    minimum_nm: 200_000,
+                    measured_nm: 100_000,
+                    centerline_offset_nm: 3_275_000,
+                    centerline_point: Point { x_nm: 6_000_000, y_nm: 6_000_000 },
+                    boundary_point: Point { x_nm: 6_000_000, y_nm: 6_225_000 },
+                }),
+            },
+        },
+    };
+    let mut multi_h = Harness::new_ui_state(|ui, focus| show_reference(ui, board, &multi, units::Unit::Mm, &|_| "GND".into(), focus), None);
+    multi_h.run();
+    multi_h.get_by_label("Show edge-margin site 1 of 2 (0.1 mm < 0.2 mm)");
+    multi_h.get_by_label("Show edge-margin site 2 of 2 (0.14 mm < 0.2 mm)").click();
+    multi_h.run();
+    assert_eq!(*multi_h.state(), Some(Location { bounds_nm: second_bounds, layer, zone: None, marker: Marker::Finding }));
 }

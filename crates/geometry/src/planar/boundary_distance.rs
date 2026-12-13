@@ -14,6 +14,7 @@ pub struct SegmentBoundaryWitness {
     pub offset_nm: f64,
     pub segment_point_nm: [f64; 2],
     pub boundary_point_nm: [f64; 2],
+    pub edges_scanned: usize,
 }
 
 /// Outcome of a bounded straight-segment-to-boundary distance query.
@@ -179,6 +180,7 @@ impl Regions {
                     offset_nm: best.offset * NM_PER_MM as f64,
                     segment_point_nm: nm(world(Vec2::new(best.offset, 0.))),
                     boundary_point_nm: nm(world(best.boundary)),
+                    edges_scanned: scanned,
                 })
             } else {
                 SegmentBoundaryDistance::Empty
@@ -245,6 +247,7 @@ mod tests {
         };
         assert!((witness.distance_nm - 200_000.).abs() < 0.1, "{witness:?}");
         assert!(witness.boundary_point_nm[0].abs() < 0.1, "{witness:?}");
+        assert_eq!(witness.edges_scanned, 4);
         assert_eq!(
             rect.boundary_distance_to_segment_nm([200_000, 1_000_000], [200_000, 3_000_000], 3).unwrap(),
             SegmentBoundaryDistance::ExceededEdgeLimit
