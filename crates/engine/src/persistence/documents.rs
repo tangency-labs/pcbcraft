@@ -444,6 +444,7 @@ fn substitutes_pin_models(project: &Project) -> bool {
 }
 
 /// Select the oldest current envelope that represents all authored data.
+#[allow(clippy::too_many_arguments)]
 fn project_write_format_for(
     has_variants: bool,
     has_pinned_models: bool,
