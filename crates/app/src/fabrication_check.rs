@@ -67,20 +67,16 @@ impl Edit {
     fn add(&mut self, profile: Arc<FabricationProfile>) {
         let opened = Opened { profile, check: Check::Waiting };
         let same = self.profiles.iter().position(|other| other.profile.id == opened.profile.id);
-        self.shown = match same.and_then(|index| Some((index, self.profiles.get_mut(index)?))) {
-            Some((index, place)) => {
-                *place = opened;
-                index
-            }
-            None if self.profiles.len() >= MAX_PROFILES => {
-                self.error = Some(format!("Up to {MAX_PROFILES} profiles can be open. Close one first."));
-                return;
-            }
-            None => {
-                self.profiles.push(opened);
-                self.profiles.len() - 1
-            }
-        };
+        if let Some(index) = same {
+            self.profiles[index] = opened;
+            self.shown = index;
+        } else if self.profiles.len() >= MAX_PROFILES {
+            self.error = Some(format!("Up to {MAX_PROFILES} profiles can be open. Close one first."));
+            return;
+        } else {
+            self.profiles.push(opened);
+            self.shown = self.profiles.len() - 1;
+        }
         self.limit = None;
     }
 
