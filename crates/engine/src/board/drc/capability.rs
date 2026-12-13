@@ -343,6 +343,9 @@ impl BoardView<'_> {
         self.check_dimensions(rules, None, &mut found);
         if rules.min_annular_ring_nm > 0 {
             self.check_plated_rings(&geometry.lands, rules, None, &mut found);
+        }
+        if get(Limit::AnnularRing).is_some() {
+            // A limit of zero still needs a ring to compare with.
             self.find_unmeasured_rings(outcome);
         }
         if rules.clearance_nm > 0 {
