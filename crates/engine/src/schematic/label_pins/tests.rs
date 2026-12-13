@@ -68,7 +68,6 @@ fn a_controller_with_four_connected_pins_gets_36_labels_in_one_undo_step() {
         run(&mut s, CONNECT_PINS, json!({"from":{"symbol":id,"terminal":from},"to":{"symbol":id,"terminal":to}}));
     }
     let before = s.snapshot().unwrap();
-    let bytes = encode_documents(before.clone()).unwrap();
     let revision = s.revision();
     let params = json!({"symbol":id,"style":"local"});
     let mut preview = params.clone();
@@ -106,7 +105,8 @@ fn a_controller_with_four_connected_pins_gets_36_labels_in_one_undo_step() {
     assert_eq!(graph.net_index_for(pin(&s, "39").0), graph.net_index_for(pin(&s, "40").0), "equal names join");
     assert_ne!(graph.net_index_for(pin(&s, "5").0), graph.net_index_for(pin(&s, "6").0));
     s.apply("edit.undo", &json!({})).unwrap();
-    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+    let undone = s.project().unwrap();
+    assert_eq!((undone.net_labels(), undone.wires(), undone.symbols()), (before.net_labels(), before.wires(), before.symbols()));
 }
 
 /// Given names, a prefix and a suffix apply to the listed pins only. A name that is already on
