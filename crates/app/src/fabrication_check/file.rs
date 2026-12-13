@@ -41,12 +41,17 @@ pub(super) fn pick(ctx: &egui::Context, directory: Option<PathBuf>) -> Result<Re
 #[cfg(not(target_arch = "wasm32"))]
 fn read(path: &std::path::Path) -> Result<Box<FabricationProfile>, String> {
     use std::io::Read;
-    // Checked before opening: opening a pipe would wait for a writer.
-    if !std::fs::metadata(path).map_err(|error| error.to_string())?.is_file() {
+    // Without blocking, because opening a pipe would wait for a writer. The opened file is checked,
+    // not its path, which may have been replaced since.
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    let file = options.open(path).map_err(|error| error.to_string())?;
+    if !file.metadata().map_err(|error| error.to_string())?.is_file() {
         return Err("Choose a regular fabrication profile file.".into());
     }
     let mut bytes = Vec::new();
-    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     file.take(MAX_PROFILE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
     FabricationProfile::decode(&bytes).map(Box::new).map_err(|error| format!("This profile cannot be used: {error}"))
 }
@@ -98,6 +103,13 @@ mod tests {
     fn files_that_hold_no_profile_are_refused() {
         let directory = tempfile::tempdir().unwrap();
         assert!(read(directory.path()).unwrap_err().contains("regular"));
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{CWD, Mode, mkfifoat};
+            let pipe = directory.path().join("pipe.json");
+            mkfifoat(CWD, &pipe, Mode::RUSR | Mode::WUSR).unwrap();
+            assert!(read(&pipe).unwrap_err().contains("regular"), "a pipe without a writer is refused at once");
+        }
         let path = directory.path().join("profile.json");
         std::fs::write(&path, "{}").unwrap();
         assert!(read(&path).unwrap_err().starts_with("This profile cannot be used: "));

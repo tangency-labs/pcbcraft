@@ -20,7 +20,7 @@ use pcbcraft_engine::{
     },
 };
 use std::sync::{
-    Arc,
+    Arc, Weak,
     mpsc::{self, Receiver, TryRecvError},
 };
 
@@ -34,8 +34,8 @@ const MAX_ROWS: usize = 200;
 /// Where one profile's check stands.
 #[derive(Debug)]
 enum Check {
+    /// Not finished; its worker may have started.
     Waiting,
-    Running(Receiver<CapabilityReport>),
     Done(Box<CapabilityReport>),
     Failed(String),
 }
@@ -44,6 +44,16 @@ enum Check {
 struct Opened {
     profile: Arc<FabricationProfile>,
     check: Check,
+}
+
+/// The one check on its worker. The app keeps it until the worker ends, also when its profile or
+/// the window is closed, so that a second check never runs beside it.
+#[derive(Debug)]
+pub(super) struct Run {
+    project: Weak<Project>,
+    board: BoardTarget,
+    profile: Arc<FabricationProfile>,
+    receive: Receiver<CapabilityReport>,
 }
 
 /// The open window. It is modal, so the project cannot change under its results.
@@ -80,8 +90,9 @@ impl Edit {
         self.limit = None;
     }
 
-    /// Adopt finished work without waiting, and start the next check. Checks run one at a time.
-    fn poll(&mut self, ctx: &egui::Context) {
+    /// Adopt finished work without waiting, and start the next check once the worker in `run` has
+    /// ended. A result for a closed profile or an earlier project is dropped.
+    fn poll(&mut self, ctx: &egui::Context, run: &mut Option<Run>) {
         if let Some(receive) = &self.picker {
             match receive.try_recv() {
                 Ok(picked) => {
@@ -99,36 +110,47 @@ impl Edit {
                 }
             }
         }
-        for opened in &mut self.profiles {
-            let Check::Running(receive) = &opened.check else { continue };
-            opened.check = match receive.try_recv() {
+        if let Some(current) = run {
+            let check = match current.receive.try_recv() {
                 Ok(report) => Check::Done(Box::new(report)),
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => Check::Failed("The check stopped before it finished.".into()),
             };
+            if current.board == self.board
+                && Weak::ptr_eq(&current.project, &Arc::downgrade(&self.project))
+                && let Some(opened) = self.profiles.iter_mut().find(|opened| Arc::ptr_eq(&opened.profile, &current.profile))
+            {
+                opened.check = check;
+            }
+            *run = None;
         }
         if let Some(opened) = self.profiles.iter_mut().find(|opened| matches!(opened.check, Check::Waiting)) {
-            opened.check = start(ctx, self.project.clone(), self.board, opened.profile.clone()).unwrap_or_else(Check::Failed);
+            match start(ctx, &self.project, self.board, &opened.profile) {
+                Ok(started) => *run = Some(started),
+                Err(error) => opened.check = Check::Failed(error),
+            }
         }
     }
 }
 
 /// Check the captured project on a worker, which keeps its own hold on it and never blocks a
 /// closed window. The browser has no threads and checks at once.
-fn start(ctx: &egui::Context, project: Arc<Project>, board: BoardTarget, profile: Arc<FabricationProfile>) -> Result<Check, String> {
+fn start(ctx: &egui::Context, project: &Arc<Project>, board: BoardTarget, profile: &Arc<FabricationProfile>) -> Result<Run, String> {
     let (send, receive) = mpsc::sync_channel(1);
-    let ctx = ctx.clone();
+    let started = Run { project: Arc::downgrade(project), board, profile: profile.clone(), receive };
+    let (ctx, project, profile) = (ctx.clone(), project.clone(), profile.clone());
     let run = move || {
         if let Some(view) = project.board_view(board) {
             let _ = send.send(view.check_capability(&profile));
         }
+        drop((send, project));
         ctx.request_repaint();
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new().name("fabrication-profile-check".into()).spawn(run).map_err(|error| format!("The check could not start: {error}"))?;
     #[cfg(target_arch = "wasm32")]
     run();
-    Ok(Check::Running(receive))
+    Ok(started)
 }
 
 /// A count of places in words.
@@ -139,7 +161,7 @@ fn places(count: usize) -> String {
 /// One profile's outcome in a few words, for the profile choice.
 fn outcome(check: &Check) -> String {
     match check {
-        Check::Waiting | Check::Running(_) => "checking".into(),
+        Check::Waiting => "checking".into(),
         Check::Failed(_) => "not checked".into(),
         Check::Done(report) => match report.passed {
             Some(true) => "fits".into(),
@@ -176,6 +198,15 @@ fn result(verdict: &Verdict) -> String {
 fn ordered(report: &CapabilityReport) -> Vec<&Row> {
     let (stated, left_out): (Vec<_>, Vec<_>) = report.rows.iter().partition(|row| row.value.is_some());
     stated.into_iter().chain(left_out).collect()
+}
+
+/// What the list leaves out when the report counts more places than the list has rows.
+fn left_out(total: usize, listed: usize) -> Option<String> {
+    match listed {
+        0 if total > 0 => Some(format!("{} not listed: the report's list is full of places past other limits.", places(total))),
+        _ if total > listed => Some(format!("The first {listed} of {total} places are listed.")),
+        _ => None,
+    }
 }
 
 /// A table row with these cells.
@@ -215,7 +246,22 @@ fn report(ui: &mut egui::Ui, report: &CapabilityReport, limit: Option<Limit>, he
         ui.label(reason);
     }
     let found: Vec<_> = report.findings.iter().enumerate().filter(|(_, finding)| limit.is_none_or(|limit| finding.limit == limit)).collect();
+    let total: usize = match limit {
+        None => report.total,
+        Some(limit) => report
+            .rows
+            .iter()
+            .filter(|row| row.limit == limit)
+            .map(|row| match row.verdict {
+                Verdict::Failed { count } | Verdict::Incomplete { count, .. } => count,
+                _ => 0,
+            })
+            .sum(),
+    };
     if found.is_empty() {
+        if let Some(note) = left_out(total, 0) {
+            ui.label(note);
+        }
         return asked;
     }
     let position = |finding: &Finding| {
@@ -232,20 +278,8 @@ fn report(ui: &mut egui::Ui, report: &CapabilityReport, limit: Option<Limit>, he
             });
         });
     });
-    let total: usize = match limit {
-        None => report.total,
-        Some(limit) => report
-            .rows
-            .iter()
-            .filter(|row| row.limit == limit)
-            .map(|row| match row.verdict {
-                Verdict::Failed { count } | Verdict::Incomplete { count, .. } => count,
-                _ => 0,
-            })
-            .sum(),
-    };
-    if total > listed.len() {
-        ui.label(format!("The first {} of {total} places are listed.", listed.len()));
+    if let Some(note) = left_out(total, listed.len()) {
+        ui.label(note);
     }
     asked
 }
@@ -274,9 +308,9 @@ impl PcbApp {
     }
 
     /// Draw the window. A click on a place closes it and frames the objects there in the view
-    /// the window opened from; closing it drops a running check's result.
+    /// the window opened from. A check that still runs then is left to finish.
     pub(super) fn fabrication_check_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
-        edit.poll(ctx);
+        edit.poll(ctx, &mut self.fabrication_run);
         let unit = self.preferences.units;
         let (mut asked, mut open, mut remove, mut close) = (Asked::default(), false, false, false);
         let closing = shell::dialog_width(ctx, "fabrication_check", "Fabrication check", 680., |ui| {
@@ -297,7 +331,7 @@ impl PcbApp {
                 }
             }
             match edit.profiles.get(edit.shown).map(|opened| &opened.check) {
-                Some(Check::Waiting | Check::Running(_)) => {
+                Some(Check::Waiting) => {
                     ui.label("Checking the board…");
                 }
                 Some(Check::Failed(error)) => {
@@ -386,5 +420,46 @@ mod tests {
         assert_eq!(result(&Verdict::Incomplete { count: 0, reason: String::new() }), "Incomplete");
         assert_eq!(result(&Verdict::Incomplete { count: 3, reason: String::new() }), "3 places, incomplete");
         assert_eq!(result(&Verdict::NotChecked), "Not checked");
+        assert_eq!(left_out(0, 0), None);
+        assert_eq!(left_out(3, 3), None);
+        assert_eq!(left_out(1_000, 200).unwrap(), "The first 200 of 1000 places are listed.");
+        assert_eq!(left_out(1, 0).unwrap(), "1 place not listed: the report's list is full of places past other limits.");
+    }
+
+    /// A running check keeps the next one waiting after its profile is closed, its late result is
+    /// dropped, and a result for a profile that is still open is shown.
+    #[test]
+    fn one_check_runs_at_a_time() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &serde_json::json!({"create_board":true})).unwrap();
+        let project = session.snapshot().unwrap();
+        let board = project.board_target().unwrap();
+        let profile = |id: u128| {
+            let document = serde_json::json!({"format":"pcbcraft-fabrication-profile/1","id":uuid::Uuid::from_u128(id),"revision":1,"name":"Limits",
+                "version_date":"2026-12-13","provenance":{"document":"Synthetic"},"units":{"length":"nm","ratio":"1"},"constraints":{}});
+            Arc::new(FabricationProfile::decode(&serde_json::to_vec(&document).unwrap()).unwrap())
+        };
+        let report = |profile: &FabricationProfile| project.board_view(board).unwrap().check_capability(profile);
+        let mut edit =
+            Edit { view: ViewId::default(), board, project: project.clone(), profiles: Vec::new(), shown: 0, limit: None, picker: None, error: None };
+        let running = |profile: &Arc<FabricationProfile>| {
+            let (send, receive) = mpsc::sync_channel(1);
+            (send, Some(Run { project: Arc::downgrade(&project), board, profile: profile.clone(), receive }))
+        };
+        let ctx = egui::Context::default();
+        let (closed, open) = (profile(1), profile(2));
+        let (send, mut run) = running(&closed);
+        edit.add(open.clone());
+        edit.poll(&ctx, &mut run);
+        assert!(Arc::ptr_eq(&run.as_ref().unwrap().profile, &closed), "the closed profile's worker still has the slot");
+        send.send(report(&closed)).unwrap();
+        edit.poll(&ctx, &mut run);
+        assert!(Arc::ptr_eq(&run.as_ref().unwrap().profile, &open), "the next check starts");
+        assert!(matches!(edit.profiles[0].check, Check::Waiting), "the late result is dropped");
+
+        let (send, mut run) = running(&open);
+        send.send(report(&open)).unwrap();
+        edit.poll(&ctx, &mut run);
+        assert!(run.is_none() && matches!(edit.profiles[0].check, Check::Done(_)));
     }
 }

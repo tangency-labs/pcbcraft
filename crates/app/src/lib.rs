@@ -538,6 +538,8 @@ pub struct PcbApp {
     fabrication_exports: board_outputs::Exports,
     /// Fabrication profiles the fabrication check window last had open, kept until the app closes.
     fabrication_profiles: Vec<Arc<pcbcraft_engine::board::fabrication_profile::FabricationProfile>>,
+    /// The one profile check that may be running at a time.
+    fabrication_run: Option<fabrication_check::Run>,
     net_inspector: net_inspector::NetInspector,
     parts: parts_browser::PartsBrowser,
     library_preferences: placement_filters::Settings,
