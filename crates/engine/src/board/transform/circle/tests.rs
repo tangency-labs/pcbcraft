@@ -1,5 +1,5 @@
 use super::*;
-use crate::{PLACE_FOOTPRINT, PLACE_RESISTOR, board::setup::LayerPurpose, error_codes::ErrorCode, persistence::encode_documents};
+use crate::{PLACE_FOOTPRINT, PLACE_RESISTOR, error_codes::ErrorCode, persistence::encode_documents};
 
 const MM: i64 = 1_000_000;
 
@@ -155,10 +155,7 @@ fn track_ends_follow_the_arranged_pads() {
         let view = s.project().unwrap().board_view(target).unwrap();
         view.footprint(&ids[0]).unwrap().pads[0].center
     };
-    let layer = {
-        let view = s.project().unwrap().board_view(target).unwrap();
-        view.layers().iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id
-    };
+    let layer = s.project().unwrap().board.setup.as_ref().unwrap().copper_stack().next().unwrap().layer;
     let from = pad(&s);
     let params = json!({"board":target.board,"layer":layer,"width_nm":200_000,"points":[from, {"x_nm":from.x_nm,"y_nm":from.y_nm - 10 * MM}]});
     run(&mut s, crate::ADD_TRACKS, params).unwrap();
@@ -179,7 +176,8 @@ fn an_arrangement_that_loses_a_gap_can_be_previewed() {
     let (a, b) = (relations::pick(&mut s, 1, "pad.edge", Some("1")), relations::pick(&mut s, 2, "pad.edge", Some("1")));
     let gap = relations::add(&mut s, "gap", a, b);
     let parts: Vec<_> = s.project().unwrap().board.footprints()[..2].iter().map(|f| format!("footprint-{}", f.id)).collect();
-    let params = json!({"footprints":parts,"center":{"x_nm":30_000_000,"y_nm":30_000_000},"radius_nm":8_000_000,"facing":"center"});
+    let params =
+        json!({"footprints":parts,"center":{"x_nm":30_000_000,"y_nm":30_000_000},"radius_nm":8_000_000,"step_mdeg":90_000,"facing":"center"});
     let refused = relations::unchanged(&mut s, |s| relations::run(s, ARRANGE_ON_CIRCLE, params.clone()));
     assert_eq!(refused.details()["reason"], "would_lose", "{refused}");
     let intent = json!({"intent":{"command":ARRANGE_ON_CIRCLE,"params":params}});
