@@ -220,7 +220,8 @@ fn named_fields_get_columns_and_cells_are_escaped() {
 }
 
 /// A cell a spreadsheet would read as a formula (CWE-1236) starts with a single quote; plain
-/// numbers, such as negative placement coordinates, are left as numbers.
+/// numbers, such as negative placement coordinates, are left as numbers. Text that already has
+/// the quote gets another one, unless a number follows it.
 #[test]
 fn formula_like_cells_are_neutralized() {
     for (text, written) in [

@@ -34,7 +34,7 @@ fn own(entries: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
 
 /// Two per-part CSV texts compared without a project.
 fn texts(before: &str, after: &str) -> Vec<(String, String, String)> {
-    let side = |text| Side::new(read(text).unwrap()).unwrap();
+    let side = |text| Side::new(read(text).unwrap(), None).unwrap();
     brief(&json!({"changes": compare(side(before), side(after)).unwrap().reply().1}))
 }
 
@@ -120,7 +120,7 @@ fn renumbered_designators_are_told_apart() {
     // Two swapped designators on equal parts changed nothing else.
     let swapped = format!("{head}R2,10k,component-1,1\nR1,10k,component-2,1\nC1,1u,component-3,1\n");
     assert_eq!(texts(&before, &swapped), own(&[("renumbered", "R1,R2", "R1,R2")]));
-    let side = |text: &str| Side::new(read(text).unwrap()).unwrap();
+    let side = |text: &str| Side::new(read(text).unwrap(), None).unwrap();
     let comparison = compare(side(&before), side(&swapped)).unwrap();
     assert_eq!(comparison.reply().1[0]["renamed"], json!([{"before":"R1","after":"R2"},{"before":"R2","after":"R1"}]));
     assert_eq!(comparison.table().1[0][3], "R1 -> R2; R2 -> R1");
@@ -151,7 +151,7 @@ fn moved_parts_pair_with_the_line_most_of_them_joined() {
 fn a_file_saved_again_by_a_spreadsheet_still_reads() {
     let before = "\u{feff}References;Value;MPN;Quantity\r\n\"R1,R2\";'=1+1;\"a\"\"b;c\";2\r\n";
     let after = "Reference,value,MPN,Rating,Quantity\nR1,'=1+1,\"a\"\"b;c\",,1\nR2,'=1+1,\"a\"\"b;c\",1%,1\n";
-    let side = |text| Side::new(read(text).unwrap()).unwrap();
+    let side = |text| Side::new(read(text).unwrap(), None).unwrap();
     let comparison = compare(side(before), side(after)).unwrap();
     assert_eq!(brief(&json!({"changes": comparison.reply().1})), own(&[("quantity", "R1,R2", "R1"), ("added", "", "R2")]));
     assert_eq!(comparison.columns, ["value", "MPN", "Rating"]);
@@ -186,6 +186,32 @@ fn only_generated_substitution_notes_are_left_out() {
     assert_eq!(texts(&both("", ""), &both("by hand", "not verified")), own(&[("changed", "R1", "R1")]));
 }
 
+/// Two custom fields with the names and even the notes of the substitution columns are still
+/// compared, with another build and with a file this project saved.
+#[test]
+fn fields_that_read_like_substitution_notes_are_compared() {
+    let Schematic { mut s, .. } = schematic();
+    let before = saved(&mut s, "csv", false);
+    let symbol = s.project().unwrap().symbols()[2].id();
+    let fields = json!({"8d1e3a2c-0000-4000-8000-000000000011":{"name":"Substitution","value":"mapping-compatible"},
+        "8d1e3a2c-0000-4000-8000-000000000012":{"name":"Electrical suitability","value":"not verified"}});
+    crate::board::assembly::tests::metadata(&mut s, &symbol, fields, &[]);
+    assert_eq!(brief(&changes(&mut s, json!({"before_bom":before}))), own(&[("changed", "R3", "R3")]));
+    let after = saved(&mut s, "csv", false);
+    let fields = json!({"8d1e3a2c-0000-4000-8000-000000000011":{"name":"Substitution","value":"mapping-compatible"},
+        "8d1e3a2c-0000-4000-8000-000000000012":{"name":"Electrical suitability","value":"x"}});
+    crate::board::assembly::tests::metadata(&mut s, &symbol, fields, &[]);
+    assert_eq!(brief(&changes(&mut s, json!({"before_bom":after}))), own(&[("changed", "R3", "R3")]));
+}
+
+/// A designator may hold a comma. With a quantity of 1 the cell names one part.
+#[test]
+fn a_designator_with_a_comma_is_one_part() {
+    let before = "References,Value,Quantity\n\"R1,A\",1k,1\n\"R2,R3\",2k,2\n";
+    let side = Side::new(read(before).unwrap(), None).unwrap();
+    assert_eq!(side.parts.iter().map(|part| part.reference.as_str()).collect::<Vec<_>>(), ["R1,A", "R2", "R3"]);
+}
+
 /// Text that looks like a guarded formula keeps its own quote through a saved file.
 #[test]
 fn an_authored_leading_quote_survives_a_saved_file() {
@@ -203,14 +229,14 @@ fn a_file_that_expands_too_far_is_refused() {
     let wide = format!("Reference,Value,Quantity{}\n{}", (0..200_000).map(|index| format!(",c{index}")).collect::<String>(), "R1,1k,1\n".repeat(100));
     for text in [row, wide] {
         assert!(text.len() < MAX_TEXT_BYTES);
-        assert_eq!(Side::new(read(&text).unwrap()).unwrap_err(), TOO_LARGE);
+        assert_eq!(Side::new(read(&text).unwrap(), None).unwrap_err(), TOO_LARGE);
     }
     // Parts that are not fitted need no cells, however many there are.
     let columns = (0..12_000).map(|index| format!(",c{index}")).collect::<String>();
     let left_out = format!("Reference,Value,DNP,Quantity{columns}\n{}", "R1,1k,DNP,1\n".repeat(1_000));
-    assert!(Side::new(read(&left_out).unwrap()).unwrap().parts.is_empty());
+    assert!(Side::new(read(&left_out).unwrap(), None).unwrap().parts.is_empty());
     let many = (1..=20_000).map(|index| format!("R{index}")).collect::<Vec<_>>().join(",");
-    assert_eq!(Side::new(read(&format!("References,Value,Quantity\n\"{many}\",1k,20000\n")).unwrap()).unwrap().parts.len(), 20_000);
+    assert_eq!(Side::new(read(&format!("References,Value,Quantity\n\"{many}\",1k,20000\n")).unwrap(), None).unwrap().parts.len(), 20_000);
     let side = |header: &str, rows: usize| Side {
         columns: vec![header.into()],
         parts: vec![Part { reference: "R1".into(), component: String::new(), cells: vec![String::new()] }; rows],
