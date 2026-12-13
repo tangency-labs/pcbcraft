@@ -1475,6 +1475,9 @@ fn neighbours_cross(edge: ContourEdge, next: ContourEdge, corners: &[Point]) -> 
     /// Circles whose centres and radii differ by less than this are one circle: an arc's ends may
     /// lie a nanometre apart in radius.
     const SAME_CIRCLE_NM: f64 = 2.;
+    /// An edge that passes a circle by less than this touches it. Rounding in the calculation is
+    /// far smaller, and coordinates are whole nanometres.
+    const TOUCH_NM: f64 = 1e-3;
     let corner = next.start();
     let resolve = super::arc::geometry::ArcGeometry::from_edge;
     let apart = |(x, y): (f64, f64)| corners.iter().all(|at| (x - at.x_nm as f64).hypot(y - at.y_nm as f64) > CORNER_TOLERANCE_NM);
@@ -1487,9 +1490,12 @@ fn neighbours_cross(edge: ContourEdge, next: ContourEdge, corners: &[Point]) -> 
         let (dx, dy) = ((far.x_nm - corner.x_nm) as f64, (far.y_nm - corner.y_nm) as f64);
         let (squared, half) = (dx * dx + dy * dy, (x - cx) * dx + (y - cy) * dy);
         let from_center = (x - cx).hypot(y - cy);
-        let root = (half * half - squared * (from_center - arc.radius()) * (from_center + arc.radius())).sqrt();
-        // No real root, so no meeting point, when the line passes the circle.
-        [-root, root].into_iter().filter(|root| !root.is_nan()).any(|root| {
+        let discriminant = half * half - squared * (from_center - arc.radius()) * (from_center + arc.radius());
+        if discriminant < -2. * squared * arc.radius() * TOUCH_NM {
+            return false; // The line passes the circle.
+        }
+        let root = discriminant.max(0.).sqrt();
+        [-root, root].into_iter().any(|root| {
             let along = (root - half) / squared;
             let at = (x + along * dx, y + along * dy);
             (0. ..=1.).contains(&along) && apart(at) && on_arc(&arc, at)
@@ -1512,10 +1518,13 @@ fn neighbours_cross(edge: ContourEdge, next: ContourEdge, corners: &[Point]) -> 
                 // Both run on one circle: on from the corner until a full turn, or straight back.
                 return first.direction() != second.direction() || first.sweep() + second.sweep() > std::f64::consts::TAU + 1e-6;
             }
-            // The circles meet at two points mirrored over the line of centres, or not at all.
-            let along = (distance + (r - s) * (r + s) / distance) / 2.;
+            if distance > r + s + TOUCH_NM || distance < (r - s).abs() - TOUCH_NM {
+                return false; // The circles lie apart, or one inside the other.
+            }
+            // They meet at two points mirrored over the line of centres, or touch on it.
+            let along = ((distance + (r - s) * (r + s) / distance) / 2.).clamp(-r, r);
             let aside = ((r - along) * (r + along)).sqrt();
-            [-aside, aside].into_iter().filter(|aside| !aside.is_nan()).any(|aside| {
+            [-aside, aside].into_iter().any(|aside| {
                 let at = (ax + (along * dx - aside * dy) / distance, ay + (along * dy + aside * dx) / distance);
                 apart(at) && on_arc(&first, at) && on_arc(&second, at)
             })

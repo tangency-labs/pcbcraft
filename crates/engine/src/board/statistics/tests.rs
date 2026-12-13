@@ -227,6 +227,13 @@ fn crossing_neighbours_have_no_area() {
     };
     assert!(beside(MM + 1)["value"].is_number(), "{}", beside(MM + 1));
     assert_eq!(beside(MM)["unavailable"], "A curved Board Outline drawing crosses itself.");
+    // Edges that run back from the corner and touch the arc 10 µm before it, without crossing.
+    let r = 100 * MM;
+    let line = area(&[nm(0, -r), nm(r, 10_000), nm(r, -2 * r), nm(0, -2 * r)], json!([arc(0, p(0, 0), "clockwise")]));
+    assert_eq!(line["unavailable"], "A curved Board Outline drawing crosses itself.", "{line}");
+    let wider = json!([arc(0, p(0, 0), "clockwise"), arc(1, nm(-r, 0), "counterclockwise")]);
+    let touching = area(&[nm(0, -r), nm(r, 10_000), nm(-r, -2 * r)], wider);
+    assert_eq!(touching["unavailable"], "A curved Board Outline drawing crosses itself.", "{touching}");
     // Two arcs on nearly the same circle that meet only at their corners.
     let sliver = area(&[nm(0, -MM), nm(0, MM)], json!([arc(0, p(0, 0), "clockwise"), arc(1, nm(500, 0), "counterclockwise")]));
     assert!(sliver["value"].is_number(), "{sliver}");
