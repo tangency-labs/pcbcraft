@@ -229,6 +229,24 @@ fn parallel(a: Vec2, b: Vec2) -> bool {
     cross(a, b).abs() < PARALLEL_SINE && dot(a, b) > 0.
 }
 
+/// Whether two of `selected` meet end to end at an angle on one layer. This only looks at the
+/// selected tracks: a joint that [`ROUND_CORNERS`] would skip, such as one with a via or a third
+/// track on it, still counts, and the command then reports why it stays sharp.
+pub fn has_sharp_joint(selected: &[&Track]) -> bool {
+    let mut ends: BTreeMap<(Uuid, i64, i64), Vec<Point>> = BTreeMap::new();
+    for track in selected {
+        for (end, far) in [(track.start, track.end), (track.end, track.start)] {
+            ends.entry((track.layer, end.x_nm, end.y_nm)).or_default().push(far);
+        }
+    }
+    ends.iter().any(|(&(_, x_nm, y_nm), fars)| {
+        let delta = |far: &Point| (i128::from(far.x_nm) - i128::from(x_nm), i128::from(far.y_nm) - i128::from(y_nm));
+        // Every pair is at an angle unless all of them lie on the first one's line.
+        let Some((x, y)) = fars.first().map(delta) else { return false };
+        fars[1..].iter().map(delta).any(|(u, v)| x * v != y * u)
+    })
+}
+
 /// Find the corners between selected segments. A joint counts when exactly two board tracks end
 /// at one point of one layer and both are selected; it is skipped, with its reason, when an arc
 /// or a third track also ends there, a via sits on it, the widths differ or the path doubles

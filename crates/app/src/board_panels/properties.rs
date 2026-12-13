@@ -146,8 +146,8 @@ pub(super) enum CopperAction {
 /// Committed numeric fields take priority over a simultaneous net-chooser request.
 /// Mixed track widths show the first width and set all of them; vias
 /// of different sizes show "Mixed" and stay read-only, since each via field sends both sizes.
-/// With two or more unlocked tracks selected, a committed "Corner radius" sends
-/// `pcb.round_track_corners` for the selected tracks at that radius.
+/// While selected tracks meet at a sharp corner, "Corner radius" shows 0, and a committed radius
+/// sends `pcb.round_track_corners` for the selected tracks. Without such a corner it is hidden.
 pub(super) fn copper_properties(
     ui: &mut Ui,
     target: pcbcraft_engine::board::view::BoardView<'_>,
@@ -227,9 +227,10 @@ pub(super) fn copper_properties(
             ));
         }
         ui.end_row();
-        // Rounding needs two segments meeting at a corner. The field shows 0 (sharp) and commits
-        // any radius typed into it; the engine refuses, unchanged, a radius that does not fit.
-        if tracks.len() >= 2 {
+        // The field shows 0 (sharp) and commits any radius typed into it; the engine refuses,
+        // unchanged, a radius that does not fit. Once every corner is an arc there is nothing
+        // left to round, and a 0 here would contradict the canvas.
+        if pcbcraft_engine::board::round_corners::has_sharp_joint(&tracks) {
             ui.label("Corner radius");
             if let Some(radius) = ui
                 .add_enabled_ui(!any_locked, |ui| {

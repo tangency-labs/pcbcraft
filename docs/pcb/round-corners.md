@@ -7,8 +7,9 @@ available yet.
 
 ## In PCB Layout
 
-Select two or more tracks. The Properties panel shows **Corner radius** as
-`0` (sharp). Type a radius and press Enter: each corner where two selected
+Select tracks that meet at a corner. The Properties panel shows
+**Corner radius** as `0` (sharp); it is hidden when the selected tracks have no
+sharp corner between them, such as after rounding. Type a radius and press Enter: each corner where two selected
 segments meet becomes an arc of that radius, in one undo step. If any
 selected track or via is locked, the field is read-only. A refused radius
 leaves the board unchanged, and the status names the corner.

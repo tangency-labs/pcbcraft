@@ -1,7 +1,7 @@
 //! Round track corners through the shared command path. All copper, vias, nets and pairs enter
 //! through ordinary commands on the routed fixture, in free space left of its footprints.
 
-use super::{ROUND_CORNERS, arc_end};
+use super::{ROUND_CORNERS, arc_end, has_sharp_joint};
 use crate::{
     ADD_VIA, CommandError, Session,
     board::{
@@ -340,4 +340,23 @@ fn integer_arc_ends_stay_on_their_circle() {
         arc.validate().unwrap();
         assert!(((end.x_nm as f64 - ideal.0).hypot(end.y_nm as f64 - ideal.1)) < 3.);
     }
+}
+
+/// Only an angle between two selected segments on one layer is a sharp joint; parallel tracks,
+/// a straight continuation, one segment alone and an already rounded corner are not.
+#[test]
+fn a_sharp_joint_needs_an_angle_between_selected_segments() {
+    let mut session = routed_fixture();
+    let layers = copper_layers(&session);
+    let path = add(&mut session, layers[0], &[p(-40., 0.), p(-30., 0.), p(-30., 10.)]);
+    let apart = add(&mut session, layers[0], &[p(-40., 20.), p(-30., 20.)]);
+    let sharp = |session: &Session, ids: &[Uuid]| {
+        let board = view(session);
+        has_sharp_joint(&board.tracks().iter().filter(|track| ids.contains(&track.id)).collect::<Vec<_>>())
+    };
+    assert!(sharp(&session, &path));
+    assert!(!sharp(&session, &path[..1]));
+    assert!(!sharp(&session, &[path[0], apart[0]]));
+    run(&mut session, ROUND_CORNERS, json!({"tracks":path,"radius_nm":MM})).unwrap();
+    assert!(!sharp(&session, &path));
 }
