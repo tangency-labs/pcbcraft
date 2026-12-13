@@ -3,8 +3,12 @@ use super::CHECK_BOM;
 use crate::{
     Session,
     board::assembly::{
-        tests::{apply, metadata},
+        tests::{apply, component_of, metadata},
         variants::{CREATE_VARIANT, SET_VARIANT_POPULATION},
+    },
+    board::{
+        assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
+        definition::basic_components,
     },
 };
 use serde_json::{Value, json};
@@ -107,4 +111,40 @@ fn required_fields_must_be_filled() {
     ] {
         assert!(s.execute(CHECK_BOM, &params).is_err(), "{params}");
     }
+}
+
+/// A part whose footprint choice changed after it was placed is a finding until the board is
+/// updated. A part that is not placed is counted as unknown.
+#[test]
+fn a_board_with_the_previous_footprint_is_a_finding() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let assign = |s: &mut Session, component: &str, id: &str| {
+        let footprint = basic_components(id).unwrap();
+        let request = json!({"component":component,"library":footprint.library,"definition":footprint.id,
+            "definition_revision":footprint.revision,"mapping":{"1":"1","2":"2"}});
+        apply(s, ASSIGN_FOOTPRINT, request);
+        footprint.name
+    };
+    let mut parts = Vec::new();
+    let mut first = String::new();
+    for x in [0, 10_000_000] {
+        apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
+        let placed = s.project().unwrap().symbols().last().unwrap().id();
+        let component = component_of(&s, &placed);
+        first = assign(&mut s, &component, "resistor-0603");
+        parts.push(component);
+    }
+    apply(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component":parts[0],"x_nm":0,"y_nm":0}));
+    apply(&mut s, crate::INITIALIZE_UPDATE_BASELINE, json!({}));
+    let only = json!({"severity":{"part_number.missing":"off"}});
+    let reply = check(&mut s, only.clone());
+    assert_eq!((brief(&reply), &reply["unknown"]), (Vec::new(), &json!({"package.mismatch":1})));
+    let second = assign(&mut s, &parts[0], "resistor-0402");
+    let reply = check(&mut s, only);
+    let message = format!("The board has footprint {first}, but {second} is assigned. Run Update PCB.");
+    assert_eq!(brief(&reply), [["package.mismatch", "error", "R1", &message].map(str::to_owned)]);
+    assert_eq!(reply["findings"][0]["components"], json!([parts[0]]));
+    let off = check(&mut s, json!({"severity":{"package.mismatch":"off","part_number.missing":"off"}}));
+    assert_eq!((brief(&off), &off["unknown"]), (Vec::new(), &json!({"package.mismatch":0})));
 }

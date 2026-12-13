@@ -576,7 +576,7 @@ fn bom_table_lists_problems_and_goes_to_their_parts() {
     live_click(&mut h, "dialog:bom:rows");
     live_click(&mut h, "dialog:bom:rows:problems");
     assert!(h.query_by_label("No manufacturer part number.").is_some());
-    assert!(h.query_by_label_contains("3 parts have no library package to compare").is_some());
+    assert!(h.query_by_label_contains("3 parts have no footprint on the board to compare").is_some());
     assert!(h.get_by_label("Export file").accesskit_node().is_disabled(), "the list of problems is not a BOM");
 
     live_click(&mut h, "dialog:bom:missing_number");

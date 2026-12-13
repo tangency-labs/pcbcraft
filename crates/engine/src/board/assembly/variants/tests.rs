@@ -871,34 +871,6 @@ mod substitution {
         assert_eq!(listed, ["TEST-R100M-0603", "1%", "2%"]);
     }
 
-    /// The BOM check compares the package of the chosen library part with the assigned footprint:
-    /// equal at first, one finding once another footprint is assigned, and unknown for a part
-    /// without a library part.
-    #[test]
-    fn the_bom_check_reports_a_footprint_the_chosen_package_does_not_use() {
-        let (mut s, component) = placed_with("resistor", Some("test-resistor-100m"));
-        let checked = |s: &mut Session| s.execute(crate::CHECK_BOM, &json!({})).unwrap();
-        let clean = checked(&mut s);
-        assert_eq!((&clean["findings"], &clean["unknown"]), (&json!([]), &json!({"package.mismatch":0})), "{clean}");
-        let other = crate::board::definition::basic_components("resistor-0402").unwrap();
-        let assignment = json!({"component":component,"library":other.library,"definition":other.id,
-            "definition_revision":other.revision,"mapping":{"1":"1","2":"2"}});
-        apply(&mut s, crate::board::assignment::ASSIGN_FOOTPRINT, assignment);
-        let reply = checked(&mut s);
-        let finding = &reply["findings"][0];
-        assert_eq!(reply["findings"].as_array().unwrap().len(), 1, "{reply}");
-        assert_eq!((&finding["rule"], &finding["severity"]), (&json!("package.mismatch"), &json!("error")));
-        assert_eq!(finding["components"], json!([component]));
-        let message = finding["message"].as_str().unwrap();
-        assert!(message.starts_with("Package 0603 uses footprint ") && message.contains(&format!("but {} is assigned", other.name)), "{message}");
-
-        apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":30_000_000,"y_nm":0}));
-        let reply = checked(&mut s);
-        assert_eq!(reply["unknown"], json!({"package.mismatch":1}), "{reply}");
-        let off = s.execute(crate::CHECK_BOM, &json!({"severity":{"package.mismatch":"off"}})).unwrap();
-        assert_eq!((&off["unknown"], &off["counts"]), (&json!({"package.mismatch":0}), &json!({"error":0,"warning":1})), "{off}");
-    }
-
     /// Another pinned library part with the same package, terminals and pad map is accepted;
     /// explicit overrides take precedence over the substitute's own fields, also when set first.
     #[test]

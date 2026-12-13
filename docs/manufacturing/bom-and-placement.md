@@ -275,7 +275,7 @@ or the board are left out.
 | --- | --- | --- |
 | **No part number** | Warning | Parts without a manufacturer part number |
 | **Conflicting data** | Error | One part number used with different values, footprints or manufacturers. An empty cell is unknown, not different |
-| **Wrong footprint** | Error | A part whose chosen library package uses another footprint than the one assigned. Another revision of the same footprint is accepted |
+| **Wrong footprint** | Error | A part whose footprint on the board is not the one assigned to it, because the choice changed and **Update PCB** has not run since. Another revision of the same footprint is accepted |
 | **Empty field** | Error | Parts that leave one of the **Required fields** empty |
 
 Each check can be **Error**, **Warning** or **Off**. **Required fields** takes BOM column names
@@ -283,9 +283,9 @@ separated by commas, such as `Datasheet, LCSC`, in upper or lower case. A name t
 is reported for every part. The levels and names last until the editor closes; they are not
 saved in the project yet.
 
-Parts that share a line of the grouped BOM share their problems. Parts without a chosen
-library package or an assigned footprint cannot be compared, and the table says how many there
-are. The checks don't stop an export.
+Parts that share a line of the grouped BOM share their problems. Parts without an
+assigned footprint or not yet placed on the board cannot be compared, and the table says how
+many there are. The checks don't stop an export.
 
 ## When the export is refused
 
@@ -313,8 +313,8 @@ commands, so read-only sessions may run them and `inspect: false` keeps the resu
 `required_fields` lists column names, and `severity` maps `part_number.missing`,
 `part_number.conflict`, `package.mismatch` or `field.required` to `error`, `warning` or `off`.
 The reply has `findings`, each with its `rule`, `severity`, `message`, `references` and
-`components`, the `counts` per severity, and `unknown`, the number of parts whose package could
-not be compared. It is a read command too.
+`components`, the `counts` per severity, and `unknown`, the number of parts whose footprints
+could not be compared. It is a read command too.
 
 `project.compare_bom` returns [the changes](#compare-two-boms) between an earlier build and
 `variant`. The earlier build is `before_variant` (absent or `null` is Base) or, with

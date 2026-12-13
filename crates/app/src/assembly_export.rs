@@ -178,7 +178,7 @@ impl Table {
         let mut summary = problem_count(rows.len());
         if let Some(unknown @ 1..) = report["unknown"][Rule::PackageMismatch.id()].as_u64() {
             let parts = if unknown == 1 { "part has" } else { "parts have" };
-            summary += &format!(" · {unknown} {parts} no library package to compare with the footprint");
+            summary += &format!(" · {unknown} {parts} no footprint on the board to compare");
         }
         Ok((["Severity", "Problem", "References"].map(str::to_owned).to_vec(), rows, summary))
     }

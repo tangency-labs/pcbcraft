@@ -1,5 +1,5 @@
 //! Problems in the BOM of one build that would stop someone from ordering it: no manufacturer
-//! part number, one number used for different parts, a footprint other than the chosen package's,
+//! part number, one number used for different parts, a board footprint other than the assigned one,
 //! and empty required fields. Nothing is edited.
 //!
 //! Only fitted parts count, so do-not-populate parts and parts kept off the BOM or the board are
@@ -8,7 +8,11 @@ use super::{
     super::{Part, reference_order},
     Tables, VARIANT,
 };
-use crate::{Command, CommandError, Param, ParamKind, Project, Session, board::assignment::Assignment, schematic::PartInstance};
+use crate::{
+    Command, CommandError, Param, ParamKind, Project, Session,
+    board::{assignment::Assignment, definition::Key},
+    schematic::PartInstance,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
@@ -26,7 +30,7 @@ const NUMBER: usize = 3;
 pub(crate) const COMMAND: Command = Command {
     id: CHECK_BOM,
     title: "Check BOM",
-    summary: "List the parts of a build that cannot be ordered as the BOM states. Rules and their default severities: part_number.missing (warning) is a part without a manufacturer part number; part_number.conflict (error) is one number used with different values, footprints or manufacturers; package.mismatch (error) is a part whose chosen library package names another footprint than the assigned one; field.required (error) is an empty cell in a column named by required_fields. severity replaces a rule's default, and off skips the rule. Do-not-populate parts and parts excluded from the BOM or the board are left out. Each finding has its rule, severity, message, and the references and component IDs of its parts; parts that share a grouped BOM line share their findings. unknown counts the fitted parts whose package could not be compared because the part has no chosen package or no assigned footprint. Edits nothing.",
+    summary: "List the parts of a build that cannot be ordered as the BOM states. Rules and their default severities: part_number.missing (warning) is a part without a manufacturer part number; part_number.conflict (error) is one number used with different values, footprints or manufacturers; package.mismatch (error) is a part whose footprint on the board is another one than the footprint assigned to it, because the board was not updated after the choice changed; field.required (error) is an empty cell in a column named by required_fields. severity replaces a rule's default, and off skips the rule. Do-not-populate parts and parts excluded from the BOM or the board are left out. Each finding has its rule, severity, message, and the references and component IDs of its parts; parts that share a grouped BOM line share their findings. unknown counts the fitted parts whose footprints could not be compared because the part has no assigned footprint or is not placed on the board. Edits nothing.",
     params: &[
         VARIANT,
         Param {
@@ -106,7 +110,7 @@ pub struct Finding {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
     pub findings: Vec<Finding>,
-    /// Fitted parts whose package could not be compared with the assigned footprint.
+    /// Fitted parts with no assigned footprint or none on the board, so that they cannot be compared.
     pub unknown_packages: usize,
 }
 
@@ -150,26 +154,22 @@ struct Line<'a> {
     parts: Vec<&'a PartInstance>,
 }
 
-/// How the footprint of a part's chosen package differs from the assigned one, if it does. `None`
-/// when the part has no chosen package or no assigned footprint to compare.
+/// How the footprint a part has on the board differs from the one assigned to it, if it does. It
+/// does when the choice changed after the part was placed and the board is not updated yet.
+/// `None` when the part has no assigned footprint or none on the board.
 fn package_mismatch(project: &Project, assigned: &BTreeMap<u64, Assignment>, part: &PartInstance) -> Option<Option<String>> {
-    let selection = part.part.as_ref()?;
-    let id = selection.package.as_deref().or_else(|| selection.manufacturer.as_ref().map(|record| record.package.as_str()))?;
-    let package = selection.resolved.definition.packages.get(id)?;
-    let assigned = assigned.get(&part.ordinal)?;
-    let wanted = &package.footprint;
+    let assigned = assigned.get(&part.ordinal)?.key();
+    let placed = project.board.by_component.get(&part.ordinal).and_then(|index| project.board.footprints().get(*index))?.key()?;
     // Another revision of the same footprint is still the same package.
-    if (&wanted.library, &wanted.id) == (&assigned.library, &assigned.definition) {
+    if (&assigned.0, &assigned.1) == (&placed.0, &placed.1) {
         return Some(None);
     }
-    let expected = selection.resolved.footprints.get(id).map_or(wanted.id.as_str(), |footprint| &footprint.name);
-    let actual = project.assignment_definition(&assigned.key()).map_or(assigned.definition.as_str(), |footprint| &footprint.name);
+    let name = |key: &Key| project.assignment_definition(key).map_or_else(|| key.1.clone(), |footprint| footprint.name.clone());
+    let (wanted, actual) = (name(&assigned), name(&placed));
     // Two libraries can use one name; say which is meant then.
-    Some(Some(if expected == actual {
-        format!("Package {} uses footprint {expected} of {}, but the one of {} is assigned.", package.name, wanted.library, assigned.library)
-    } else {
-        format!("Package {} uses footprint {expected}, but {actual} is assigned.", package.name)
-    }))
+    let (wanted, actual) =
+        if wanted == actual { (format!("{wanted} of {}", assigned.0), format!("{actual} of {}", placed.0)) } else { (wanted, actual) };
+    Some(Some(format!("The board has footprint {actual}, but {wanted} is assigned. Run Update PCB.")))
 }
 
 /// Check the fitted parts of `tables` at the given levels.
