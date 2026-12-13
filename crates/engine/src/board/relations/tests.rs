@@ -2030,6 +2030,20 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::SET_SYMBOL_FIELDS => {
                 assert_eq!(props.remove("simulation_source"), Some(crate::schematic::source::schema()));
             }
+            // Optional zone connection settings of a net class (#304).
+            crate::net_classes::CREATE | crate::net_classes::UPDATE => {
+                let length = json!({"type": "integer", "minimum": 10_000, "maximum": 10_000_000});
+                let thermal = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "connection": {"enum": ["thermal", "solid", "none"]},
+                        "thermal_gap_nm": length.clone(),
+                        "spoke_width_nm": length,
+                    },
+                });
+                assert_eq!(props.remove("thermal"), Some(thermal), "{name}");
+            }
             // Optional percent text for the standard tolerance requirement (#889).
             crate::part_instances::SET_FIELDS => {
                 let row = props["edits"]["items"]["properties"].as_object_mut().unwrap();

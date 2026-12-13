@@ -469,6 +469,8 @@ enum ParamKind {
     /// Per-model storage choices, each an exact model record and link, embed or null.
     ModelStorageChoices,
     ClassRules,
+    /// Sparse class thermal settings: connection, thermal gap and spoke width.
+    ClassThermal,
     ClassSet,
     ClassId,
     PairId,
@@ -830,6 +832,7 @@ impl ParamKind {
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
             Self::AnnotationOptions => annotation::options::schema(),
             Self::ClassRules => net_classes::rules_schema(),
+            Self::ClassThermal => net_classes::thermal_schema(),
             Self::ClassSet => net_classes::set_schema(),
             Self::ClassTarget => nets::class_target_schema(),
             Self::IntentVersion => json!({"type":"integer","const":nets::intent::CONTRACT_VERSION}),
@@ -1493,6 +1496,9 @@ impl ParamKind {
             Self::ClassRules => serde_json::from_value::<net_classes::Rules>(value.clone())
                 .map_err(|_| "must contain supported integer-nanometre class rules")
                 .and_then(|rules| net_classes::validate_rules(&rules).map_err(|_| "class dimensions are invalid or contradictory")),
+            Self::ClassThermal => {
+                net_classes::parse_thermal(value).map(|_| ()).map_err(|_| "must contain a connection and thermal lengths a zone accepts")
+            }
             Self::ClassSet => net_classes::parse_set(value).map(|_| ()).map_err(|_| "must contain a bounded set of unique non-nil class UUIDs"),
             Self::IntentVersion if value.as_u64() == Some(u64::from(nets::intent::CONTRACT_VERSION)) => Ok(()),
             Self::IntentVersion => Err("requires authored electrical intent version 1"),
@@ -5584,6 +5590,12 @@ const CATALOG: &[Command] = &[
                 required: true,
                 summary: "Sparse dimensional requirements/preferences in integer nanometres",
             },
+            Param {
+                name: "thermal",
+                kind: ParamKind::ClassThermal,
+                required: false,
+                summary: "Sparse zone connection, thermal gap and spoke width for pads of the class's nets",
+            },
         ],
     },
     Command {
@@ -5599,6 +5611,12 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::ClassRules,
                 required: true,
                 summary: "Complete replacement sparse dimensions; omitted properties have no class opinion",
+            },
+            Param {
+                name: "thermal",
+                kind: ParamKind::ClassThermal,
+                required: false,
+                summary: "Complete replacement sparse thermal settings; omit to keep them, {} clears them",
             },
         ],
     },
