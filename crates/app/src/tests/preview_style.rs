@@ -758,8 +758,10 @@ fn pcb_board_move_hatches_follower_footprint_and_carried_track_when_enabled() {
     // Add a driving horizontal dimension from fp0 pad 1 to fp1 pad 1 so moving fp0 makes fp1 follow.
     click_ribbon(&mut h, "Add a dimension between two features", "Place", "Dimension");
     click_ribbon(&mut h, "Add dimensions as driving", "Place", "Driving");
-    click_canvas_at(&mut h, board_at(&h, fp0_pad));
-    click_canvas_at(&mut h, board_at(&h, fp1_pad));
+    let fp0_pad_screen = board_at(&h, fp0_pad);
+    let fp1_pad_screen = board_at(&h, fp1_pad);
+    click_canvas_at(&mut h, fp0_pad_screen);
+    click_canvas_at(&mut h, fp1_pad_screen);
     assert_eq!(h.state().message, None, "driving dimension should succeed");
     h.key_press(Key::Escape);
     h.run();
