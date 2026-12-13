@@ -781,6 +781,9 @@ fn mixed_pane_close_buttons_preserve_the_surviving_view() {
                 let camera = h.state().views.view(remaining).unwrap().camera.screen(origin, egui::Rect::ZERO);
                 let before = h.state().session.inspect();
                 let path = h.state().views.view(closed).unwrap().sheet_path(&h.state().session).unwrap();
+                let header = h.get_by_label(&path).rect();
+                h.hover_at(header.center());
+                h.run();
                 click(&mut h, &format!("Close view {path}"));
                 assert!(h.state().views.view(closed).is_none(), "size={size:?} focused={focused:?} closed={closed:?}");
                 assert_eq!(h.state().views.active.id(), remaining);

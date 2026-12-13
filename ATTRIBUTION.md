@@ -2,6 +2,13 @@
 
 PCBCraft's own code is MIT OR Apache-2.0. This file lists what came from elsewhere. Add to it in the same PR whenever you bring something in: source, revision, license, and what changed.
 
+## Split view presentation
+
+The focused canvas, compact view label and inset peer cards adapt the layout
+in SolidCraft's `crates/ui-egui/src/view_tiles.rs` at `dd93d97dabb9425838c3523bcd2a2a827ea37c09`
+(MIT OR Apache-2.0). PCBcraft uses its existing view identities, canvas grids,
+panel placement and window transfer logic with the shared toolkit's panel surfaces.
+
 ## SolidCraft v0.62.0 library consolidation
 
 The shared UI, viewport/rendering, vendored egui/winit patches and six direct

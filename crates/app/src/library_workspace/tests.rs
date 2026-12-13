@@ -1070,6 +1070,7 @@ fn split_library_keeps_shared_headers_visible_and_usable() {
     let id = h.state().views.active.id();
     h.state_mut().views.open_beside(id).unwrap();
     h.run();
+    crate::tests::hover_focused_header(&mut h);
     let headers: Vec<_> = h.query_all_by_label("Close view Parts Library").map(|n| n.rect()).collect();
     assert_eq!(headers.len(), 2);
     for header in headers {

@@ -110,6 +110,16 @@ pub(crate) fn assert_same_content(expected: &Arc<pcbcraft_engine::Project>, actu
     assert_eq!(actual, expected);
 }
 
+/// Reveal the focused pane's actions before inspecting or clicking a header button.
+pub(super) fn hover_focused_header(h: &mut Harness<'_, PcbApp>) {
+    let app = h.state();
+    let id = app.views.active.id();
+    let pane = app.views.hosts[&app.views.host].rects.iter().find(|(key, _)| *key == id).unwrap().1;
+    let header = h.get_all_by_label(&app.view_title(id)).find(|node| pane.contains(node.rect().center())).unwrap().rect();
+    h.hover_at(header.center());
+    h.run();
+}
+
 /// Start editor-control fixtures in explicit one-shot placement without the filter overlay.
 /// Tool-mode tests exercise shipped repeating defaults separately.
 /// Filter tests opt in explicitly; startup tests exercise the real constructor and visible defaults.
@@ -2701,6 +2711,8 @@ mod live_mcp {
     #[test]
     fn window_commands_match_the_gui_and_leave_the_project_alone() {
         let mut harness = harness();
+        // Keep the reference camera geometry for the exact document-coordinate checks.
+        harness.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
         wiring_project(&mut harness);
         let (port, token) = connect(&mut harness);
         let connection = (port, token.as_str());

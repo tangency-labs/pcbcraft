@@ -109,7 +109,7 @@ pub fn app_bar(
                         let drag_room = if integrated { (room - marker_room).clamp(0.0, t.space_12) } else { 0.0 };
                         let title_room = (room - drag_room - if compact { 0.0 } else { t.space_8 }).max(0.0);
                         if !compact && title_room > t.space_24 {
-                            let title = project_title(ui, name, dirty, project.is_some(), title_room, ink);
+                            let title = project_title(ui, name, dirty, project.is_some(), title_room.min((title_room * 0.5).max(120.)), ink);
                             if integrated {
                                 titlebar::drag_area(ui, title, "project");
                             }

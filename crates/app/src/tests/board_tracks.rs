@@ -3795,6 +3795,8 @@ fn drc_narrow_pane_defers_framing_until_space_clears() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     {
         use pcbcraft_chrome::editor::DockSide;
@@ -3897,6 +3899,8 @@ fn drc_closing_card_cancels_deferred_narrow_pane_frame() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     {
         use pcbcraft_chrome::editor::DockSide;
@@ -3973,6 +3977,8 @@ fn drc_page_turn_cancels_deferred_narrow_pane_frame() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     {
         use pcbcraft_chrome::editor::DockSide;
@@ -4061,6 +4067,8 @@ fn drc_browser_zoom_pick_survives_closing_drc_card() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     {
         use pcbcraft_chrome::editor::DockSide;
@@ -4133,6 +4141,8 @@ fn drc_stale_deferred_frame_cancelled_before_uncovering_layout() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     {
         use pcbcraft_chrome::editor::DockSide;
@@ -4207,6 +4217,8 @@ fn drc_stale_deferred_frame_cancelled_across_schematic_workspace_switch() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     let pcb = {
         use pcbcraft_chrome::editor::DockSide;
@@ -4303,6 +4315,8 @@ fn drc_schematic_browser_zoom_pick_preserves_parked_board_drc_ownership() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     let pcb = {
         use pcbcraft_chrome::editor::DockSide;
@@ -4405,6 +4419,8 @@ fn drc_escape_cancel_clears_focus_cue_and_cancels_deferred_frame() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":bottom,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     {
         use pcbcraft_chrome::editor::DockSide;

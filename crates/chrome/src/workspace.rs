@@ -856,9 +856,9 @@ fn workspace_row(ui: &mut Ui, entry: &Workspace<'_>, width: f32, native: bool) -
     }
     let mut actions = Vec::new();
     if available {
-        for (index, (placement, icon, label)) in [
-            (Placement::Beside, ToolIcon::SplitView, format!("Open {} beside current view", entry.title)),
-            (Placement::Window, ToolIcon::EditorWindow, format!("Open {} in new window", entry.title)),
+        for (index, (placement, label)) in [
+            (Placement::Beside, format!("Open {} beside current view", entry.title)),
+            (Placement::Window, format!("Open {} in new window", entry.title)),
         ]
         .into_iter()
         .take(action_count)
@@ -873,7 +873,7 @@ fn workspace_row(ui: &mut Ui, entry: &Workspace<'_>, width: f32, native: bool) -
             if action.hovered() || action.has_focus() {
                 painter.rect_filled(target, t.control_radius, t.hover);
             }
-            paint_icon(&painter, icon, target.center(), t.space_16, t, true);
+            paint_placement(&painter, target, placement, t, action.hovered() || action.has_focus());
             egui::Tooltip::for_enabled(&action).gap(t.space_24 + t.space_8).show(|ui| {
                 ui.label(&label);
             });
@@ -881,6 +881,36 @@ fn workspace_row(ui: &mut Ui, entry: &Workspace<'_>, width: f32, native: bool) -
         }
     }
     (response, actions)
+}
+
+/// The shared external-link glyph does not distinguish a new window from a link.
+/// In both picker icons the accent marks where the new view will appear.
+fn paint_placement(p: &egui::Painter, target: Rect, placement: Placement, t: Tokens, hot: bool) {
+    let center = target.center();
+    let ink = if hot { t.text } else { t.text_dim.lerp_to_gamma(t.text, 0.45) };
+    let accent = t.accent.lerp_to_gamma(t.text, if hot { 0.35 } else { 0.16 });
+    let frame = |rect, color| {
+        p.rect_stroke(rect, 2, Stroke::new(1.5, color), egui::StrokeKind::Inside);
+    };
+    match placement {
+        Placement::Beside => {
+            let window = Rect::from_center_size(center, vec2(18., 14.));
+            let (_, right) = window.shrink(1.).split_left_right_at_x(center.x);
+            p.rect_filled(right, 1, t.panel.lerp_to_gamma(accent, if hot { 0.8 } else { 0.6 }));
+            frame(window, ink);
+            p.vline(center.x, window.y_range().shrink(1.), Stroke::new(1.5, ink));
+        }
+        Placement::Window => {
+            let window = Rect::from_center_size(center, vec2(13., 11.));
+            frame(window.translate(vec2(-2.5, -2.5)), ink);
+            let front = window.translate(vec2(2.5, 2.5));
+            p.rect_filled(front.expand(1.), 3, if hot { t.hover } else { t.panel });
+            p.rect_filled(front, 2, t.panel.lerp_to_gamma(accent, if hot { 0.38 } else { 0.22 }));
+            frame(front, accent);
+            p.hline(front.x_range().shrink(1.), front.top() + 3.5, Stroke::new(1., accent));
+        }
+        Placement::Here => {}
+    }
 }
 
 /// Draw one ribbon tab as PCBcraft Next does, a quiet button, with the selected one marked as in
@@ -1768,7 +1798,7 @@ fn card(ctx: &egui::Context, inset: f32) -> Frame {
 /// workspaces (`available` false) keep their colours at about a third of their strength, as
 /// PCBcraft Next fades them. Geometry follows the 64-unit artwork: SolidCraft's schematic
 /// sheet and render sphere, and PCBcraft Next's original board and simulation glyphs.
-fn paint_workspace_glyph(p: &egui::Painter, icon: WorkspaceIcon, center: Pos2, size: f32, t: Tokens, available: bool) {
+pub(crate) fn paint_workspace_glyph(p: &egui::Painter, icon: WorkspaceIcon, center: Pos2, size: f32, t: Tokens, available: bool) {
     let fade = |color: Color32| if available { color } else { color.gamma_multiply(0.35) };
     let [ink, face_1, face_2, face_3, active_1, active_2, active_3] =
         [t.icon_ink, t.icon_face_1, t.icon_face_2, t.icon_face_3, t.icon_active_1, t.icon_active_2, t.icon_active_3].map(fade);
