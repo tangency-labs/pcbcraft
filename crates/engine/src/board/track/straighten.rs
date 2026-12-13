@@ -15,6 +15,7 @@ use crate::board::{
     drc::Outline,
     footprint_rule_area::Restriction,
     route::elbow,
+    view::BoardTarget,
     work::yield_unit,
 };
 use crate::nets::ClassTarget;
