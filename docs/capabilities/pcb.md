@@ -159,6 +159,10 @@
   It is read-only and bounded by `limit`. A net filter limits the report to one net; a region
   filter keeps only findings located inside it, while net rows and their per-net finding counts
   still cover the whole net. See [Route quality report](../pcb/route-quality.md).
+- `pcb.export_specctra_dsn` writes the board as a Specctra `.dsn` design for an external
+  autorouter, with net-class rules as `(class ...)` blocks; content it cannot write is listed in
+  its findings. Reading routes back from `.ses` and a GUI entry are not available yet. See
+  [Specctra DSN export](../formats/specctra-dsn-export.md).
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced
