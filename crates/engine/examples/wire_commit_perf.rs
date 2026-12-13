@@ -241,9 +241,31 @@ fn timed_connect(session: &mut Session, pair: [Terminal; 2]) -> Result<Sample> {
     Ok(Sample { total_ms, phases })
 }
 
+/// Whether `current` saves the same documents as `source`, apart from the record of the highest
+/// ID ever used, which Undo keeps so that IDs aren't reused.
+fn same_content(source: &Arc<Project>, current: &Arc<Project>) -> Result<bool> {
+    let documents = |project: &Arc<Project>| -> Result<_> {
+        let mut documents = persistence::encode_documents(Arc::clone(project))?;
+        let mut entry: Value = serde_json::from_slice(documents.get("project.json").ok_or("missing project.json")?)?;
+        entry.as_object_mut().ok_or("project.json isn't an object")?.remove("numeric_id_high_water");
+        documents.insert("project.json".into(), serde_json::to_vec(&entry)?);
+        Ok(documents)
+    };
+    Ok(Arc::ptr_eq(source, current) || documents(source)? == documents(current)?)
+}
+
+/// Build the sheet connectivity and the project graph of the session's current snapshot. Undo
+/// may publish a new snapshot, so the warm conditions do this before every sample.
+fn warm(session: &Session) -> Result<Arc<Project>> {
+    let project = session.snapshot().ok_or("missing project")?;
+    project.borrowed_electrical_connectivity();
+    project.connectivity();
+    Ok(project)
+}
+
 /// Check the commit outside the timed boundary: a newer revision, exactly one more wire joining
 /// `pair` without bends, and (when `deep`) one net holding both terminals. Then Undo must restore
-/// the exact source snapshot.
+/// the source's content.
 fn check_and_undo(session: &mut Session, source: &Arc<Project>, revision: u64, pair: [Terminal; 2], deep: bool) -> Result<()> {
     let after = session.snapshot().ok_or("missing edited project")?;
     let newest = after.wires().iter().max_by_key(|wire| wire.ordinal()).ok_or("no wire")?;
@@ -261,8 +283,8 @@ fn check_and_undo(session: &mut Session, source: &Arc<Project>, revision: u64, p
         }
     }
     session.apply("edit.undo", &Value::Null)?;
-    if !session.snapshot().is_some_and(|current| Arc::ptr_eq(&current, source)) {
-        return Err("Undo did not restore the exact source snapshot".into());
+    if !same_content(source, &session.snapshot().ok_or("missing restored project")?)? {
+        return Err("Undo did not restore the source's content".into());
     }
     Ok(())
 }
@@ -278,11 +300,8 @@ fn measure(bytes: &[u8], source: &Arc<Project>, case: Case, condition: Condition
         Condition::Warm | Condition::AfterEdit => {
             let mut session = Session::default();
             session.open_snapshot(Arc::clone(source));
-            // Opening may adopt an allocation watermark into a new snapshot; warm and compare that one.
-            let base = session.snapshot().ok_or("missing opened project")?;
-            base.borrowed_electrical_connectivity();
-            base.connectivity();
             for index in 0..iterations + WARMUP {
+                let base = warm(&session)?;
                 let start = if matches!(condition, Condition::AfterEdit) {
                     let revision = session.revision();
                     connect(&mut session, prior)?;
@@ -300,8 +319,8 @@ fn measure(bytes: &[u8], source: &Arc<Project>, case: Case, condition: Condition
                 check_and_undo(&mut session, &start, revision, target, index == 0)?;
                 if matches!(condition, Condition::AfterEdit) {
                     session.apply("edit.undo", &Value::Null)?;
-                    if !session.snapshot().is_some_and(|current| Arc::ptr_eq(&current, &base)) {
-                        return Err("Undo did not restore the warm source snapshot".into());
+                    if !same_content(&base, &session.snapshot().ok_or("missing restored project")?)? {
+                        return Err("Undo did not restore the warm source's content".into());
                     }
                 }
                 if index >= WARMUP {
