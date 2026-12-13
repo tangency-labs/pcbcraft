@@ -40,8 +40,9 @@ Select a source on the schematic and open **Properties → Simulation source**:
 | **SPICE parameters** | The same settings typed as a SPICE source clause, such as `DC 5 AC 1` |
 
 The form displays voltage in volts, current in milliamps and time in the units beside each field.
-The SPICE parameters use volts, amps and seconds. For example, enter `DC 2m` for 2 mA or `2m`
-for a 2 ms pulse width.
+The SPICE parameters use volts, amps and seconds. Enter `DC 2m` on a current source for 2 mA.
+On a voltage source, `PULSE(0 5 0 1u 1u 2m 10m)` sets a 2 ms pulse width.
+Choose **Apply source parameters** to transfer the clause to the form.
 
 With a fresh setup, the first enabled source gets the default stimulus. If it is a voltage
 source, its transient waveform is a 0–5 V pulse that is high for 2 ms of every 10 ms. Other
