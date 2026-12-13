@@ -1,6 +1,6 @@
 //! Read-only output recipe capture and generation, independent of any destination.
 
-use super::{Archive, DrillChart, Manifest, OriginSource, OutlineView, Output, Selection};
+use super::{Archive, DrillChart, Manifest, OutlineView, Output, Selection};
 use crate::{
     CommandError, Project, Session,
     board::{drc::CompletedCheck, fill::CapturedZoneFill, origin::Resolved, output_recipe::Units, rules, view::BoardTarget},
@@ -29,29 +29,36 @@ pub struct CapturedRun {
     zone_fill: CapturedZoneFill,
 }
 
-/// Relationship of the last supplied completed DRC to the captured board, not a pass/fail
-/// verdict. An override is diagnostic even when its source revision is current.
+/// Freshness and pass/fail summary of the last supplied completed DRC relative to the
+/// captured board. A check for the captured snapshot is `Clean` (zero violations) or
+/// `Failed` (one or more violations), and turns `Stale` once the board, opening, revision
+/// or fill authority diverges. Diagnostic rule overrides remain visible on every recorded status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DrcFreshness {
     NotRecorded,
-    Current { checked_revision: u64, uses_rule_overrides: bool },
-    Stale { checked_revision: u64, uses_rule_overrides: bool },
+    Clean { checked_revision: u64, uses_rule_overrides: bool },
+    Failed { checked_revision: u64, violation_count: usize, uses_rule_overrides: bool },
+    Stale { checked_revision: u64, violation_count: usize, uses_rule_overrides: bool },
 }
 
 impl DrcFreshness {
-    /// Record only a completed check for this physical board. Use the checker’s authority
+    /// Record only a completed check for this physical board. Use the checker's authority
     /// so that equal revision numbers from a different opening cannot imply freshness.
     fn at_capture(check: Option<&CompletedCheck>, session: &Session, target: BoardTarget) -> Self {
-        let Some(source) = check.map(CompletedCheck::source).filter(|source| source.target() == target) else {
+        let Some(check) = check.filter(|check| check.source().target() == target) else {
             return Self::NotRecorded;
         };
+        let source = check.source();
         let checked_revision = source.revision();
+        let violation_count = check.violation_count();
         let uses_rule_overrides = source.effective.sources.values().any(|source| matches!(source, rules::Source::Request));
-        if source.is_current(session) {
-            Self::Current { checked_revision, uses_rule_overrides }
+        if !source.is_current(session) {
+            Self::Stale { checked_revision, violation_count, uses_rule_overrides }
+        } else if violation_count == 0 {
+            Self::Clean { checked_revision, uses_rule_overrides }
         } else {
-            Self::Stale { checked_revision, uses_rule_overrides }
+            Self::Failed { checked_revision, violation_count, uses_rule_overrides }
         }
     }
 }
@@ -78,7 +85,8 @@ pub struct RunRecord {
     pub recipe_sha256: String,
     /// The resolved frame used by both the Gerber and drill writers.
     pub origin: Resolved,
-    /// Whether the supplied DRC applies to the capture; never a claim that DRC passed.
+    /// Freshness and clean/failed/stale summary of the supplied completed DRC for this capture;
+    /// never a release authorization or ERC verdict.
     pub drc: DrcFreshness,
     /// Generator version and integrity of exactly the delivered members, as in the default ZIP.
     #[serde(flatten)]
@@ -217,6 +225,21 @@ impl CapturedRun {
         &self.source_revision
     }
 
+    /// Deterministic fingerprint of the captured logical project digest and runtime revision.
+    pub fn snapshot_id(&self) -> &str {
+        &self.snapshot_id
+    }
+
+    /// SHA-256 of the captured logical native documents in sorted path order.
+    pub fn snapshot_sha256(&self) -> &str {
+        &self.snapshot_sha256
+    }
+
+    /// DRC freshness captured for this run (`Clean`, `Failed`, `Stale`, or `NotRecorded`).
+    pub fn drc(&self) -> DrcFreshness {
+        self.drc
+    }
+
     /// Generate files and provenance from this capture only. Refuse unresolved layers or
     /// unsupported settings (including non-millimeter units and assembly profile
     /// selections) rather than silently substituting defaults. The synchronous call
@@ -237,14 +260,8 @@ impl CapturedRun {
         } else {
             super::file_attributes::snapshot_header(&self.project.name, self.project_guid(), self.captured_at_utc(), self.source_revision())?
         };
-        let fabrication =
-            view.fabrication_selection(Selection(Some(&recipe.content)), OriginSource::Recipe { recipe: recipe.id }, &header, Some(&self.zone_fill))?;
-        let archive = if recipe.content.assembly_layers {
-            let bytes = super::zip_selection(&fabrication.files, true)?;
-            Some(Archive::reviewed(bytes).map_err(|error| format!("Manufacturing cannot open this package, so no files were generated: {error}"))?)
-        } else {
-            None
-        };
+        let fabrication = view.fabrication_selection(Selection::recipe(recipe, &header, &self.zone_fill))?;
+        let archive = if recipe.content.assembly_layers { Some(super::review_assembly_archive(&fabrication.files, true)?) } else { None };
         let recipe_bytes = serde_json::to_vec(recipe).map_err(|error| error.to_string())?;
         let record = RunRecord {
             target: self.target,

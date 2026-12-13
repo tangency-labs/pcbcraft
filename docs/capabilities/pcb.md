@@ -17,6 +17,8 @@
   assigns supported current nets and inspects effective values and conflicts without requiring a
   board. [Net-name pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
   preview matches for an explicit bulk assignment.
+- [Class thermal settings](../formats/net-classes.md#class-thermal-settings) set the zone connection,
+  thermal gap and spoke width for pads of a class's nets; pad and footprint overrides still win.
 ### Remaining scope
 
 - Advanced electrical and manufacturing analyses remain under #77.
@@ -84,6 +86,9 @@
   Highlight collisions to new routes, D and held drags on a single track with its neighbors
   attached (`pcb.reshape_tracks`). Properties edits track width and via size. Footprint moves,
   rotations, flips and alignments carry attached track ends and refuse new shorts.
+- On a board with placement dimensions, footprint moves, turns and alignments keep the driving
+  and edge-to-edge dimensions: the [connected parts follow](../pcb/placement-dimensions.md#turn-and-move-that-keep-dimensions),
+  and a part held to the board origin refuses the edit with that dimension named.
 - Modify › Merge Tracks and `pcb.merge_tracks` merge collinear and stacked duplicate segments with
   free shared ends in one undo step.
 - `pcb.replace_track_path` replaces one connected run of segments with a new path between the
@@ -95,8 +100,9 @@
   cannot be used with `replacements` or `via_moves`.
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
   clearance to resolved pad contours, width, annular ring, optional hole-to-hole and
-  hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), unrouted
-  connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
+  hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), an optional
+  minimum [solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) between same-side mask
+  openings, unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
   per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
   nets, from the accepted ratsnest, read-only, so
@@ -125,6 +131,11 @@
   series parts: each segment, each part's pad-centre span and the total. Two candidate chains of any length,
   a branching `through` list or a part with more than two pads are statuses with reasons. See
   [Signal paths](../pcb/route-length.md#signal-paths-through-series-parts).
+- `pcb.estimate_impedance` estimates one outer-layer trace's impedance, effective Dk and delay per
+  millimetre, bare or under solder mask, with Hammerstad–Jensen and a stated mask-to-cover rule.
+  Inputs come from a track or a width and the stackup, each with its source. Inner layers and
+  sections outside the validated scope are `unsupported`, never extrapolated. A band decision
+  needs an explicit error bound. See [Impedance estimate](../pcb/impedance.md).
 - `pcb.tune_track_length` replaces one straight segment with a 45° meander that adds a length
   or reaches a net or pad-to-pad target, in one undo step, refusing bumps that would break
   clearance. No canvas tool or differential-pair tuning yet. See [Length tuning](../pcb/length-tuning.md).
@@ -167,6 +178,9 @@
   layers. Board format 14 stores the side.
 - The view-only ruler (Inspect › Measure, Ctrl+Shift+M) snaps to pads, track ends and vias.
   Design › Flip view and `view.set_board_flipped` give a mirrored bottom view.
+- Place › Dimension picks the board origin or a feature of a part, then a feature of another part,
+  and adds a [placement dimension](../pcb/placement-dimensions.md#dimension-tool) through
+  `pcb.add_relation`, as a driving one when Driving is on.
 - Copper supports click selection and deletion. Completing a connection clears its airwire.
   A route is one Undo step. Board formats 12 and 13 added track and via persistence.
 - PCB workspace with the shared project Browser, grouped Layers, placement Properties and Board
@@ -202,7 +216,7 @@
 
 ### Remaining scope
 
-- Manufacturing-profile editors, impedance calculations and general layer bindings
+- Manufacturing-profile editors, stripline and differential-pair impedance and general layer bindings
   [#76](https://github.com/tangency-labs/pcbcraft/issues/76), shared nets/rules
   [#77](https://github.com/tangency-labs/pcbcraft/issues/77), editable board canvas
   [#54](https://github.com/tangency-labs/pcbcraft/issues/54) and the rest of basic track/via editing

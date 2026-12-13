@@ -91,14 +91,17 @@ clearance (including openings it could not measure) and the optional
 hole-to-hole and hole-to-copper rules. After every update its findings equal
 the findings of those kinds in a full design check of the same snapshot and
 rules. Each update captures the courtyards, legend ink, mask openings and holes
-of the whole board again, which takes time linear in the board. The pair and
-gap decisions are made again only where one of their inputs changed:
+of the whole board again, which takes time at least linear in the board
+(index builds are n log n); each changed courtyard is compared with every
+courtyard, and any copper change repeats every hole's copper window query,
+though not its measurements. The pair and gap decisions are made again only
+where one of their inputs changed:
 
 - A pair of courtyards is decided again only if one of them changed, appeared
   or moved.
 - A legend object keeps its findings while its strokes, face and the clearance
   stay the same and no mask opening that changed, before or after, lies within
-  the clearance of a stroke.
+  the clearance of a stroke's bounds.
 - A pair of holes is decided again only if one of them changed.
 - A hole keeps its hole-to-copper findings while no copper in its window, of its
   own object or named by those findings changed. A change to copper counts for
