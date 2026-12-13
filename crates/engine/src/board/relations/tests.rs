@@ -1974,6 +1974,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("remove_vias").is_some());
                 assert!(props.remove("dry_run").is_some());
             }
+            board::track::RESHAPE_TRACKS => {
+                assert!(props.remove("remove_loops").is_some());
+                assert!(props.remove("remove_vias").is_some());
+            }
             crate::ADD_DRAWING | crate::SET_DRAWING => {
                 assert!(props.remove("arcs").is_some());
             }

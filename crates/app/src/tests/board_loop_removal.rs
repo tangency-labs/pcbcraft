@@ -50,10 +50,25 @@ fn click_route_with_modifiers(h: &mut Harness<'_, PcbApp>, point: Point, modifie
 fn right_click_route(h: &mut Harness<'_, PcbApp>, point: Point) {
     let pos = at(h, point);
     h.hover_at(pos);
-    h.run();
+    h.run_steps(4);
     for pressed in [true, false] {
         h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
-        h.run();
+        h.run_steps(4);
+    }
+}
+
+fn click_menu_item(h: &mut Harness<'_, PcbApp>, label: &str) {
+    h.get_by_label(label).click();
+    h.run_steps(6);
+}
+
+fn wait_for_loop_preview(h: &mut Harness<'_, PcbApp>) {
+    for _ in 0..300 {
+        h.step();
+        if h.state().views.active.board.tracks.loop_removal_preview_for_test().is_some() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
 }
 
@@ -895,10 +910,10 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
     h.hover_at(at(&h, drag_mid));
     h.run();
     h.key_press(Key::D);
-    h.run();
+    h.run_steps(6);
     assert!(h.state().views.active.board.tracks.dragging(), "D starts track shaping");
     h.hover_at(at(&h, target_mid));
-    h.run_steps(200);
+    wait_for_loop_preview(&mut h);
     let preview = h
         .state()
         .views
@@ -912,23 +927,23 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
     // Right-click while shaping opens the menu without leaving the edit and toggles Auto-clean up tracks.
     right_click_route(&mut h, target_mid);
     assert!(h.state().views.active.board.tracks.dragging(), "right-click menu must not exit track shaping");
-    click(&mut h, "Auto-clean up tracks");
+    click_menu_item(&mut h, "Auto-clean up tracks");
     assert!(!h.state().preferences.routing.auto_remove_loops);
     assert!(h.state().views.active.board.tracks.dragging(), "toggling Auto-clean up tracks stays in track shaping");
     h.hover_at(at(&h, target_mid));
-    h.run_steps(200);
+    h.run_steps(40);
     assert!(h.state().views.active.board.tracks.loop_removal_preview_for_test().is_none());
 
     // Toggle back on via right-click menu, then Cancel via right-click menu -> board unchanged.
     right_click_route(&mut h, target_mid);
-    click(&mut h, "Auto-clean up tracks");
+    click_menu_item(&mut h, "Auto-clean up tracks");
     assert!(h.state().preferences.routing.auto_remove_loops);
     assert!(h.state().views.active.board.tracks.dragging());
     h.hover_at(at(&h, target_mid));
-    h.run_steps(200);
+    wait_for_loop_preview(&mut h);
     assert!(h.state().views.active.board.tracks.loop_removal_preview_for_test().is_some());
     right_click_route(&mut h, target_mid);
-    click(&mut h, "Cancel");
+    click_menu_item(&mut h, "Cancel");
     h.run();
     assert!(!h.state().views.active.board.tracks.dragging());
     assert_eq!(h.state().session.revision(), rev0);
@@ -938,9 +953,9 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
     h.hover_at(at(&h, drag_mid));
     h.run();
     h.key_press(Key::D);
-    h.run();
+    h.run_steps(6);
     h.hover_at(at(&h, target_mid));
-    h.run_steps(200);
+    wait_for_loop_preview(&mut h);
     click_route(&mut h, target_mid);
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().session.revision(), rev0 + 1);
@@ -957,9 +972,9 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
     h.hover_at(at(&h, drag_mid));
     h.run();
     h.key_press(Key::D);
-    h.run();
+    h.run_steps(6);
     h.hover_at(at(&h, target_mid));
-    h.run_steps(200);
+    h.run_steps(40);
     click_route(&mut h, target_mid);
     assert_eq!(h.state().message, None);
     let kept_ids: std::collections::BTreeSet<_> = tracks(&h).into_iter().map(|t| t.id).collect();
@@ -982,9 +997,9 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
     h.hover_at(at(&h, drag_mid));
     h.run();
     h.key_press(Key::D);
-    h.run();
+    h.run_steps(6);
     h.hover_at(at(&h, target_mid));
-    h.run_steps(200);
+    h.run_steps(60);
     click_route(&mut h, target_mid);
     assert_eq!(h.state().message, None);
     let locked_after: std::collections::BTreeSet<_> = tracks(&h).into_iter().map(|t| t.id).collect();

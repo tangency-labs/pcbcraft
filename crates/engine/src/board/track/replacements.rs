@@ -445,7 +445,7 @@ impl Validation {
                     || (other.kind == ObjectKind::Via && self.final_displaced[decision.second]);
                 let non_joint_displaced = (self.final_displaced[index] && !self.final_joint[index])
                     || (self.final_displaced[decision.second] && !self.final_joint[decision.second]);
-                let drag_loop_merge = self.track_drag
+                let drag_loop_merge = !self.drag_ends.is_empty()
                     && self.remove_loops
                     && !self.allow_overlap
                     && (self.final_joint[index] || self.final_joint[decision.second])
