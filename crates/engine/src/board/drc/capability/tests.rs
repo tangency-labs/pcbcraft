@@ -131,9 +131,11 @@ fn rings_of_ordinary_plated_pads_are_measured() {
     )
     .unwrap();
     s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":10 * MM,"y_nm":10 * MM,"expected_revision":s.revision()})).unwrap();
-    let check = |least: i64| view(&s).check_capability(&read(json!({"holes":{"min_annular_ring_nm":least}})));
-    assert_eq!(verdict(&check(350_000), Limit::AnnularRing), &Verdict::Passed);
-    let report = check(400_000);
+    let check = |s: &Session, least: i64| view(s).check_capability(&read(json!({"holes":{"min_annular_ring_nm":least}})));
+    for least in [0, 350_000] {
+        assert_eq!(verdict(&check(&s, least), Limit::AnnularRing), &Verdict::Passed);
+    }
+    let report = check(&s, 400_000);
     assert_eq!(verdict(&report, Limit::AnnularRing), &Verdict::Failed { count: 2 });
     assert_eq!(report.findings[0].message, "Plated pad annular ring is 0.350 mm, below the 0.400 mm minimum");
 
@@ -144,9 +146,13 @@ fn rings_of_ordinary_plated_pads_are_measured() {
     properties.pad_stack = Some(Box::new(PadStack { copper: copper.into(), ..PadStack::default() }));
     let request = json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":s.revision()});
     s.apply(SET_PAD_PROPERTIES, &request).unwrap();
-    let report = view(&s).check_capability(&read(json!({"holes":{"min_annular_ring_nm":350_000}})));
-    assert!(matches!(verdict(&report, Limit::AnnularRing), Verdict::Incomplete { count: 0, reason } if reason.contains(&format!("{footprint}:1"))));
-    assert_eq!(report.passed, None);
+    for least in [0, 350_000] {
+        let report = check(&s, least);
+        assert!(
+            matches!(verdict(&report, Limit::AnnularRing), Verdict::Incomplete { count: 0, reason } if reason.contains(&format!("{footprint}:1")))
+        );
+        assert_eq!(report.passed, None);
+    }
 }
 
 /// The distance from silkscreen to a mask opening is compared with the profile's value, not with
