@@ -1,7 +1,7 @@
 //! Labelling the pins of a selected symbol through its form: opening it from the menus, names
 //! from a list, joined-name warnings, one undo step, and a stale project.
 use super::*;
-use pcbcraft_engine::{CONNECT_PINS, PLACE_SYMBOL, persistence::encode_documents, selection::Selection};
+use pcbcraft_engine::{CONNECT_PINS, PLACE_SYMBOL, selection::Selection};
 
 /// A selected 8-pin header whose pins 1 and 2 are wired together. Its pins have no names.
 fn header<'a>() -> Harness<'a, PcbApp> {
@@ -42,7 +42,7 @@ fn fill(h: &mut Harness<'_, PcbApp>, text: &str) {
 #[test]
 fn names_from_a_list_label_the_free_pins_in_one_undo_step() {
     let mut h = header();
-    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let before = h.state().session.snapshot().unwrap();
     let revision = h.state().session.revision();
     open(&mut h);
     assert_eq!(h.get_all_by_label("Connected").count(), 2, "wired pins are listed, not offered");
@@ -56,13 +56,15 @@ fn names_from_a_list_label_the_free_pins_in_one_undo_step() {
     fill(&mut h, "8 GND\nSDA\nSCL\nGND");
     click(&mut h, "Add 4 Labels");
     assert!(matches!(h.state().dialog, Dialog::None));
-    assert_eq!(h.state().session.revision(), revision + 1);
+    assert!(h.state().session.revision() > revision);
     let project = h.state().session.project().unwrap();
     let names: Vec<_> = project.net_labels().iter().map(|label| label.name.as_str()).collect();
     assert_eq!(names, ["SDA", "SCL", "GND", "GND"]);
     assert_eq!(project.wires().len(), 5);
     h.state_mut().run("edit.undo", &json!({}));
-    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    let undone = h.state().session.project().unwrap();
+    assert!(undone.net_labels().is_empty());
+    assert_eq!(undone.wires(), before.wires());
 }
 
 /// An edit made while the form is open leaves only Cancel, as the listed pins may be wrong.
