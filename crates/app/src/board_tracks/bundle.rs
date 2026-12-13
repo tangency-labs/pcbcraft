@@ -136,6 +136,7 @@ fn joint_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, lay
 /// cases have no tracks to show, so the panel says what to change.
 fn explain(refusal: &Refusal) -> &'static str {
     match refusal {
+        Refusal::Count(_) => "Choose from 2 to 32 nets.",
         Refusal::Centerline(_) => "Keep turns at 90° or less, and do not cross the route over itself.",
         Refusal::Cross(_) => "Two of these nets would have to cross.",
         Refusal::Tight { .. } => "This corner is too tight for all the tracks. Make the segment longer.",
