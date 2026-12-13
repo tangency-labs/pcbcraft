@@ -166,7 +166,7 @@ pub(super) fn placed(view: BoardView<'_>, includes: impl Fn(&RuleArea) -> bool) 
 pub(super) struct PlacedArea {
     pub area: PourKeepout,
     pub owner: String,
-    disallow: Vec<Restriction>,
+    pub(super) disallow: Vec<Restriction>,
 }
 
 /// Prebuild only the non-pour areas needed by the design checker or a route search.

@@ -5774,6 +5774,12 @@ const CATALOG: &[Command] = &[
         params: &[BOARD],
     },
     Command {
+        id: board::idf::EXPORT_IDF,
+        title: "Export IDF",
+        summary: "Generate IDF 3.0 board and library files for mechanical tools, in millimetres from the placement origin: outline with cutouts and thickness, drilled holes, keepouts from footprint rule areas, and each part's placement with side and rotation, outline from its courtyard and height from the courtyard's recorded height band. Parts without a recorded height are listed in findings and left out, never given an invented height. Edits nothing; execute returns both files' names and text.",
+        params: &[BOARD],
+    },
+    Command {
         id: SET_TEST_POINT,
         title: "Set Test Point",
         summary: "Mark a placed pad or via on the top, bottom or both faces for one test purpose, or clear it, in one undo step.",
@@ -7429,6 +7435,7 @@ impl Session {
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
             | netlist::EXPORT_BOARD_NETLIST
             | board::specctra::EXPORT_SPECCTRA_DSN
+            | board::idf::EXPORT_IDF
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | ADD_TRACKS
             | ADD_VIA
@@ -7849,6 +7856,10 @@ impl Session {
         if id == board::specctra::EXPORT_SPECCTRA_DSN {
             self.validate_project_command(id, params)?;
             return self.specctra_dsn_report(params);
+        }
+        if id == board::idf::EXPORT_IDF {
+            self.validate_project_command(id, params)?;
+            return self.idf_report(params);
         }
         if id == board::fabrication::review::connectivity::CHECK_CONNECTIVITY {
             self.validate_project_command(id, params)?;
@@ -8568,6 +8579,7 @@ impl Session {
                     | EXPORT_ASSEMBLY
                     | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
                     | board::specctra::EXPORT_SPECCTRA_DSN
+                    | board::idf::EXPORT_IDF
                     | PREVIEW_REFERENCE_RENAME
                     | board::reference_check::CHECK
                     | board::via_nets::INSPECT_VIA_CONTACTS
@@ -8709,6 +8721,7 @@ impl Session {
                 | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
                 | netlist::EXPORT_BOARD_NETLIST
                 | board::specctra::EXPORT_SPECCTRA_DSN
+                | board::idf::EXPORT_IDF
                 | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                 | ADD_TRACKS
                 | ADD_VIA
@@ -9285,6 +9298,9 @@ impl Session {
             }
             board::specctra::EXPORT_SPECCTRA_DSN => {
                 self.specctra_dsn_report(params)?;
+            }
+            board::idf::EXPORT_IDF => {
+                self.idf_report(params)?;
             }
             netlist::EXPORT_BOARD_NETLIST => {
                 if params["dry_run"].as_bool() == Some(true) {
