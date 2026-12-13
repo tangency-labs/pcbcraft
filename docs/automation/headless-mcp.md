@@ -226,6 +226,10 @@ it. `project.boards[].vias[]` report `protection` and `effective_protection`, an
 `project.boards[].via_protection.default` the default. See
 [via protection](../pcb/via-protection.md).
 
+`pcb.find_matching_objects` lists the tracks, arcs, vias or footprints that share chosen
+properties with one `object`, without changing anything. See
+[Select objects that match](../pcb/select-matching.md#from-an-agent).
+
 `pcb.merge_tracks` takes an explicit `board`, `expected_revision` and `tracks` (unique
 UUIDs) and merges the listed unlocked segments that share a layer and width and lie on
 one line: a segment that lies wholly within another (a stacked duplicate, or a shorter

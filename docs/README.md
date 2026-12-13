@@ -63,6 +63,7 @@ before treating an older plan as implemented behavior.
 | Outer-layer trace impedance, effective Dk and delay | [Impedance estimate](pcb/impedance.md) · [Solder mask entries](pcb/board-materials.md#solder-mask-entries) |
 | Review routed copper for detours, loops and avoidable vias | [Route quality report](pcb/route-quality.md) |
 | Round track and differential-pair corners into arcs | [Round track corners](pcb/round-corners.md) |
+| Select every object like one, such as vias of one size | [Select objects that match](pcb/select-matching.md) |
 | Remove one routed arm | [Unroute one connection](pcb/unroute.md#unroute-one-connection) |
 | Connect pads to inner-layer planes | [Fan out pads to planes](pcb/fanout.md#fan-out-pads-to-planes) |
 | Switch between saved layer views of a board | [View presets](pcb/view-presets.md) |

@@ -432,6 +432,8 @@ pub(super) struct BoardState {
     pub(super) context_menu_allowed: bool,
     pub(super) vertex_menu: Option<crate::board_drawing::VertexMenu>,
     pub(super) properties_menu: Option<(ViewInput, crate::board_canvas::PropertiesTarget)>,
+    /// The track, arc, via or footprint the context menu was opened on, for Select matching.
+    pub(super) matching_menu: Option<(ViewInput, String)>,
     /// The net under the last right click, offered by the context menu's ratsnest rows.
     pub(super) ratsnest_menu: Option<(ViewInput, crate::board_canvas::RatsnestTarget)>,
     pub(super) move_requested: bool,
