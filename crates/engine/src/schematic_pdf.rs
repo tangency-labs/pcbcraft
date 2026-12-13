@@ -474,12 +474,15 @@ fn draw_shape(page: &mut Drawing, symbol: &SymbolPlacement, shape: &Shape, knock
 /// Draw saved net names and hierarchy interfaces on this sheet only, including turned name
 /// offsets and directional child-side markers at their wire contacts. In project exports,
 /// attach only resolved destinations; hidden global label text does not remove the drawn
-/// linkable symbol. Page references follow the labels and pins when the project shows them.
+/// linkable symbol. Page references follow the labels and pins when the project shows them,
+/// with the export's own page numbers in a project export.
 fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Navigation, usize)>) -> Result<(), PdfError> {
-    let references = sheet.page_reference_settings().map(|settings| (sheet.page_references(), settings.limit));
-    let refer = |page: &mut Drawing, end: WireEndpoint, at: Point, (degrees, align): (u16, TextAlign)| match &references {
+    let browser = sheet.page_reference_settings().filter(|_| nav.is_none()).map(|_| sheet.page_references());
+    let references = nav.and_then(|(nav, _)| nav.references.as_ref()).or(browser.as_deref());
+    let references = references.zip(sheet.page_reference_settings().map(|settings| settings.limit));
+    let refer = |page: &mut Drawing, end: WireEndpoint, at: Point, (degrees, align): (u16, TextAlign)| match references {
         Some((references, limit)) => {
-            references.at(end, *limit).map_or(Ok(()), |shown| draw_references(page, &shown, at, degrees, align, nav.map(|(nav, _)| nav)))
+            references.at(end, limit).map_or(Ok(()), |shown| draw_references(page, &shown, at, degrees, align, nav.map(|(nav, _)| nav)))
         }
         None => Ok(()),
     };

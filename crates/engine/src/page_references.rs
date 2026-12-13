@@ -6,7 +6,7 @@
 //! and its sheet pin refer to each other.
 
 use crate::{
-    CommandError, Project, Session, WireEndpoint,
+    CommandError, Project, Session, SheetTarget, WireEndpoint,
     hierarchy::PinEdge,
     schematic::{GRID_NM, Point, TextAlign},
     sheets::template::Zone,
@@ -46,7 +46,8 @@ impl Settings {
 /// One page, and its frame zone when the sheet's frame has zones, where a signal appears.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Place {
-    /// Page number, as `@instance.Page` shows it.
+    /// Page number, as `@instance.Page` shows it: in Browser order, or in a project PDF the
+    /// number of the exported page.
     pub page: usize,
     /// Zone of the sheet's frame that holds the label; none outside the frame or without zones.
     pub zone: Option<Zone>,
@@ -65,6 +66,7 @@ impl std::fmt::Display for Place {
 }
 
 impl Place {
+    /// The place in command replies: `sheet` and `page` always, `zone` only when there is one.
     fn inspect(&self) -> Value {
         let mut place = json!({"sheet":self.sheet,"page":self.page});
         if let Some(zone) = &self.zone {
@@ -114,15 +116,16 @@ impl References {
         Some(Shown { places: &places[..listed], more: places.len() - listed })
     }
 
-    /// Read the places from every sheet of `project`.
-    fn collect(project: &Project) -> Self {
+    /// Read the places from the sheets in `pages`, which gives each sheet's page number and lists
+    /// a sheet once. Places are listed by page number.
+    pub(crate) fn collect(project: &Project, pages: impl IntoIterator<Item = (usize, SheetTarget)>) -> Self {
         let mut named = BTreeMap::<String, Vec<(Option<WireEndpoint>, Place)>>::new();
         let mut ports = BTreeMap::<u64, Place>::new();
         let mut pins = BTreeMap::<u64, Place>::new();
-        for (index, target) in project.page_order().into_iter().enumerate() {
+        for (number, target) in pages {
             let Some(sheet) = project.for_sheet(target) else { continue };
             let page = sheet.page();
-            let place = |at: Point| Place { page: index + 1, zone: page.and_then(|page| page.zone(at)), sheet: target.id() };
+            let place = |at: Point| Place { page: number, zone: page.and_then(|page| page.zone(at)), sheet: target.id() };
             for label in sheet.net_labels().iter().filter(|label| label.style.global()) {
                 let name = sheet.resolved_net_name(&label.name).into_owned();
                 named.entry(name).or_default().push((Some(WireEndpoint::NetLabel(label.id)), place(label.at)));
@@ -201,7 +204,7 @@ impl Project {
         {
             return cached.references.clone();
         }
-        let references = Arc::new(References::collect(self));
+        let references = Arc::new(References::collect(self, (1..).zip(self.page_order())));
         *cached = Some(Cached {
             sheets: Arc::downgrade(&self.sheets),
             components: Arc::downgrade(&self.components),

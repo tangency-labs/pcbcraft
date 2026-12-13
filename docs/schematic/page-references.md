@@ -20,7 +20,8 @@ sheet without frame zones shows only its page number.
 The text follows the sheets: move a label, reorder the pages or change a frame
 and it shows the new place. It is not stored, cannot be edited and connects
 nothing. In a [project PDF](../manufacturing/schematic-pdf.md) each place links
-to its page.
+to its page. That PDF can order the sheets differently from the Browser; its
+references then use the PDF's page numbers.
 
 ## Commands
 
