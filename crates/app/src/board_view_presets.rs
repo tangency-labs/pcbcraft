@@ -135,7 +135,8 @@ impl Role {
     /// The index in `roles` of the layer this role means. Inner copper matches by position.
     /// Other layers match by purpose and side, and by name when several share them. User and
     /// mechanical layers always match by name, as their purpose says nothing about their content;
-    /// one of that name on the same side is preferred to one elsewhere.
+    /// one of that name with the same purpose and side is preferred, then one with the same
+    /// purpose, then either kind.
     fn find(&self, roles: &[Self]) -> Option<usize> {
         if self.inner.is_some() {
             return roles.iter().position(|role| role.inner == self.inner);
@@ -147,8 +148,10 @@ impl Role {
         if let Some((index, _)) = same.clone().find(named) {
             return Some(index);
         }
-        if matches!(self.purpose, LayerPurpose::User | LayerPurpose::Mechanical) {
-            return alike.clone().find(named).map(|(index, _)| index);
+        let free = |purpose| matches!(purpose, LayerPurpose::User | LayerPurpose::Mechanical);
+        if free(self.purpose) {
+            let either = roles.iter().enumerate().filter(|(_, role)| free(role.purpose));
+            return alike.clone().chain(either).find(named).map(|(index, _)| index);
         }
         same.next().filter(|_| same.next().is_none()).map(|(index, _)| index)
     }
@@ -730,7 +733,8 @@ mod tests {
         assert_eq!(role("Silk C").find(&roles[..1]), Some(0));
     }
 
-    /// A user or mechanical layer is found by name on either side, its own side first.
+    /// A user or mechanical layer is found by name on either side and as either kind, its own
+    /// kind and side first.
     #[test]
     fn named_layers_match_across_sides() {
         for purpose in [LayerPurpose::User, LayerPurpose::Mechanical] {
@@ -740,6 +744,11 @@ mod tests {
             assert_eq!(saved.find(&Role::all(std::slice::from_ref(&back))), Some(0));
             assert_eq!(saved.find(&Role::all(&[back, front])), Some(1));
             assert_eq!(saved.find(&Role::all(&[layer(3, "Glue", purpose, Some(Side::Front))])), None);
+            for other in [LayerPurpose::User, LayerPurpose::Mechanical] {
+                let either = [layer(4, "Notes", other, Some(Side::Front)), layer(5, "Notes", purpose, None)];
+                assert_eq!(saved.find(&Role::all(&either[..1])), Some(0));
+                assert_eq!(saved.find(&Role::all(&either)), Some(usize::from(other != purpose)));
+            }
         }
     }
 
