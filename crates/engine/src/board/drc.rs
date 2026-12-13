@@ -821,16 +821,18 @@ impl BoardView<'_> {
         found.finish(self, effective, class_rules)
     }
 
+    /// Report each copper item in a footprint rule area that forbids its kind, unless the item is
+    /// on exactly one net and the area lets that net through.
     fn check_copper_keepouts(keepouts: &CopperKeepouts, items: &[Item], found: &mut Findings) {
         for item in items {
             let Some(restriction) = Restriction::for_copper(item.kind) else { continue };
-            for hit in keepouts.matches(&item.contour, &item.layers, restriction, None) {
+            for hit in keepouts.matches(&item.contour, &item.layers, restriction, &item.intended_nets, None) {
                 match hit {
-                    Ok((owner, name)) => found.push(Violation {
+                    Ok(hit) => found.push(Violation {
                         kind: Kind::RuleArea,
-                        message: format!("Restricted copper overlaps {name}."),
+                        message: format!("Restricted copper overlaps {}.", hit.text()),
                         at: item.at,
-                        items: vec![owner.into(), item.name.clone()],
+                        items: vec![hit.owner.into(), item.name.clone()],
                         nets: Vec::new(),
                     }),
                     Err(message) => Self::rule_area_error(message, found),
