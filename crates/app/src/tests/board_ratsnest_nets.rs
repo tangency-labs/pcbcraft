@@ -893,21 +893,15 @@ fn ratsnest_class_filters_net_inspector_all_and_deleted_class_cleanup() {
     let red = egui::Color32::from_rgb(0xFF, 0x00, 0x00);
 
     // F6: hiding GND class updates both the Net Inspector hidden-nets summary and NB's eye icon.
-    h.state_mut()
-        .run_window_command(&ctx, "view.set_ratsnest_class_color", &json!({"view":view_id,"class":signal_class,"color":"#FF0000"}))
-        .unwrap();
-    h.state_mut()
-        .run_window_command(&ctx, "view.set_ratsnest_class", &json!({"view":view_id,"action":"hide","class":gnd_class}))
-        .unwrap();
+    h.state_mut().run_window_command(&ctx, "view.set_ratsnest_class_color", &json!({"view":view_id,"class":signal_class,"color":"#FF0000"})).unwrap();
+    h.state_mut().run_window_command(&ctx, "view.set_ratsnest_class", &json!({"view":view_id,"action":"hide","class":gnd_class})).unwrap();
     h.run();
     h.get_by_label("Ratsnest hidden for 1 of 2 nets");
     assert_eq!(h.get_by_label("Show ratsnest for NA").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
     assert_eq!(h.get_by_label("Show ratsnest for NB").accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
 
     // Also hide NA via per-net filter: combined count becomes 2 of 2 and both eyes show hidden.
-    h.state_mut()
-        .run_window_command(&ctx, "view.set_ratsnest_net", &json!({"view":view_id,"action":"hide","net":na}))
-        .unwrap();
+    h.state_mut().run_window_command(&ctx, "view.set_ratsnest_net", &json!({"view":view_id,"action":"hide","net":na})).unwrap();
     h.run();
     h.get_by_label("Ratsnest hidden for 2 of 2 nets");
     assert_eq!(h.get_by_label("Show ratsnest for NA").accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
@@ -915,9 +909,7 @@ fn ratsnest_class_filters_net_inspector_all_and_deleted_class_cleanup() {
 
     // F4: `view.set_ratsnest_net` with `action: "all"` clears both per-net AND class filters,
     // while keeping the custom class colour intact.
-    h.state_mut()
-        .run_window_command(&ctx, "view.set_ratsnest_net", &json!({"view":view_id,"action":"all"}))
-        .unwrap();
+    h.state_mut().run_window_command(&ctx, "view.set_ratsnest_net", &json!({"view":view_id,"action":"all"})).unwrap();
     h.run();
     assert_eq!(airwires_with_color(&h, Some(red)).len(), 1, "custom Signal class colour kept");
     assert_eq!(airwires(&h).len(), 1, "GND airwire returns after set_ratsnest_net all");
@@ -937,9 +929,7 @@ fn ratsnest_class_filters_net_inspector_all_and_deleted_class_cleanup() {
             .is_err(),
         "setting a new colour on a deleted class is still refused"
     );
-    h.state_mut()
-        .run_window_command(&ctx, "view.set_ratsnest_class_color", &json!({"view":view_id,"class":ephemeral_class,"color":null}))
-        .unwrap();
+    h.state_mut().run_window_command(&ctx, "view.set_ratsnest_class_color", &json!({"view":view_id,"class":ephemeral_class,"color":null})).unwrap();
     assert!(
         h.state_mut()
             .run_window_command(&ctx, "view.set_ratsnest_class_color", &json!({"view":view_id,"class":ephemeral_class,"color":null}))

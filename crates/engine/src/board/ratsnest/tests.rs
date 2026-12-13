@@ -547,12 +547,8 @@ fn live_footprint_move_preview_matches_commit_carry_rules() {
                 .id
         };
         let _ = front;
-        session
-            .apply(crate::ADD_VIA, &json!({"at":{"x_nm":0,"y_nm":0},"expected_revision":session.revision()}))
-            .unwrap();
-        session
-            .apply(crate::ADD_VIA, &json!({"at":{"x_nm":0,"y_nm":10_000_000},"expected_revision":session.revision()}))
-            .unwrap();
+        session.apply(crate::ADD_VIA, &json!({"at":{"x_nm":0,"y_nm":0},"expected_revision":session.revision()})).unwrap();
+        session.apply(crate::ADD_VIA, &json!({"at":{"x_nm":0,"y_nm":10_000_000},"expected_revision":session.revision()})).unwrap();
         session
             .apply(
                 super::super::track::ADD_TRACKS,
