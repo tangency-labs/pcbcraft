@@ -720,7 +720,7 @@ fn stitch_groups_coexist_with_curved_drawings() {
 /// the via member. Every earlier header refuses the member (including the reference-intent
 /// headers 83 and 84; the curved-drawing header 85 is checked with a drawing arc in
 /// `stitch_groups_coexist_with_curved_drawings`), format 86 refuses a board without a group,
-/// format 87 refuses a grouped board without a slanted dimension witness, and a header above 87
+/// format 87 refuses a grouped board without a slanted dimension witness, and a header above 88
 /// is reported as newer.
 #[test]
 fn grouped_boards_use_a_header_above_format_85() {
@@ -754,11 +754,15 @@ fn grouped_boards_use_a_header_above_format_85() {
     ));
     assert!(matches!(
         relabel(&grouped, "pcbcraft-board/88"),
-        Err(error) if error.contains("board format pcbcraft-board/88 requires a non-default silkscreen text_readability")
+        Err(error) if error.contains("solder mask rules require board format pcbcraft-board/88")
     ));
     assert!(matches!(
         relabel(&grouped, "pcbcraft-board/89"),
-        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/89; this version reads formats up to pcbcraft-board/88")
+        Err(error) if error.contains("board format pcbcraft-board/89 requires a non-default silkscreen text_readability")
+    ));
+    assert!(matches!(
+        relabel(&grouped, "pcbcraft-board/90"),
+        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/90; this version reads formats up to pcbcraft-board/89")
     ));
 }
 

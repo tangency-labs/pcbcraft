@@ -57,6 +57,64 @@ pub(super) fn footprint_transform(
     })
 }
 
+/// Edit one closed drawing's dimensions in place: width and height, then each edge length and
+/// corner position when it has at most [`crate::board_outline_dimensions::MAX_DIMENSION_ROWS`]
+/// corners. Each field submits `pcb.set_outline_dimension` once, on release or confirmation, and only when the value changed;
+/// the caller adds the board and `revision`. Width and height keep the smaller-coordinate side and
+/// an edge length keeps the edge's first corner, matching the command's default anchors. Length
+/// drafts belong to `view`, the drawing and `revision`. Publishes
+/// `outline_dimension:<view>:<drawing>:{width|height|edge:<i>|corner:<i>:x|corner:<i>:y}`.
+pub(super) fn outline_dimensions(
+    ui: &mut Ui,
+    drawing: &pcbcraft_engine::board::drawing::Drawing,
+    unit: units::Unit,
+    view: crate::editor_view::ViewId,
+    revision: u64,
+) -> Option<(&'static str, serde_json::Value)> {
+    use pcbcraft_engine::board::drawing::dimensions::{MAX_DIMENSION_NM, extent, segment_length_nm};
+    let handle = format!("outline_dimension:{}:{}", view.0, drawing.id);
+    let salt = (view, drawing.id);
+    let points = &drawing.points;
+    let mut edit = None;
+    for (axis, label, name) in [(0, "Width", "width"), (1, "Height", "height")] {
+        let Some((low, high)) = extent(points, axis) else { continue };
+        ui.label(label);
+        let accessible = if axis == 0 { "Outline width" } else { "Outline height" };
+        let target = format!("{handle}:{name}");
+        if let Some(value) = committed_length(ui, (accessible, salt, Some(&target)), high - low, 1..=MAX_DIMENSION_NM, unit, revision, false) {
+            edit = Some(serde_json::json!({"drawing":drawing.id,"dimension":name,"value_nm":value}));
+        }
+        ui.end_row();
+    }
+    let n = points.len();
+    if n > crate::board_outline_dimensions::MAX_DIMENSION_ROWS {
+        property(ui, "Corner fields", &format!("Up to {} corners", crate::board_outline_dimensions::MAX_DIMENSION_ROWS));
+        return edit.map(|params| (pcbcraft_engine::SET_OUTLINE_DIMENSION, params));
+    }
+    let limit = pcbcraft_engine::schematic::MAX_CENTER_NM;
+    for (index, point) in points.iter().enumerate() {
+        for (axis, value) in [("x", point.x_nm), ("y", point.y_nm)] {
+            ui.label(format!("Corner {index} {}", axis.to_uppercase()));
+            let accessible = format!("Outline corner {index} {}", axis.to_uppercase());
+            let target = format!("{handle}:corner:{index}:{axis}");
+            if let Some(moved) = committed_length(ui, (&accessible, salt, Some(&target)), value, -limit..=limit, unit, revision, false) {
+                let (x_nm, y_nm) = if axis == "x" { (moved, point.y_nm) } else { (point.x_nm, moved) };
+                edit = Some(serde_json::json!({"drawing":drawing.id,"dimension":"corner","vertex":index,"x_nm":x_nm,"y_nm":y_nm}));
+            }
+            ui.end_row();
+        }
+        ui.label(format!("Edge {index}"));
+        let accessible = format!("Outline edge {index} length");
+        let target = format!("{handle}:edge:{index}");
+        let length = segment_length_nm(*point, points[(index + 1) % n]);
+        if let Some(value) = committed_length(ui, (&accessible, salt, Some(&target)), length, 1..=MAX_DIMENSION_NM, unit, revision, false) {
+            edit = Some(serde_json::json!({"drawing":drawing.id,"dimension":"edge_length","edge":index,"value_nm":value}));
+        }
+        ui.end_row();
+    }
+    edit.map(|params| (pcbcraft_engine::SET_OUTLINE_DIMENSION, params))
+}
+
 /// A whole-degree rotation field, 0 through 359 with wrap-around, that keeps its draft while
 /// dragged or typed into and returns once on release or confirmation, only when it changed.
 fn committed_degrees(ui: &mut Ui, salt: (&str, impl std::hash::Hash + std::fmt::Debug), model: u16, handle: &str) -> Option<u16> {

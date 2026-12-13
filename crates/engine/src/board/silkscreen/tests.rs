@@ -477,11 +477,11 @@ fn text_readability_flips_view_and_gerber_without_changing_part_rotation() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), baseline_docs);
 }
 
-/// Non-default `text_readability` advances `board.json` to format 88, round-trips through folder
-/// and packed `.pc` storage, refuses earlier headers and explicit `"off"`, and round-trips through
-/// `SetupProfile` (`pcbcraft-setup-profile/6`).
+/// Non-default `text_readability` advances `board.json` to format 89, round-trips through folder
+/// and packed `.pc` storage (including alongside format 88 solder mask rules), refuses earlier
+/// headers and explicit `"off"`, and round-trips through `SetupProfile` (`pcbcraft-setup-profile/6`).
 #[test]
-fn text_readability_persistence_uses_format_88_and_round_trips() {
+fn text_readability_persistence_uses_format_89_and_round_trips() {
     use crate::board::setup::{BoardSetup, profile::SetupProfile};
 
     let mut s = session();
@@ -503,7 +503,7 @@ fn text_readability_persistence_uses_format_88_and_round_trips() {
     let packed = encode_packed(s.snapshot().unwrap()).unwrap();
     assert_eq!(encode_documents(decode_packed(&packed).unwrap().project).unwrap(), saved);
 
-    // Format refusals: earlier header with text_readability, explicit "off" in 88, and 88 without non-default readability.
+    // Format refusals: earlier headers with text_readability, explicit "off" in 89, and 89 without non-default readability.
     let mutate = |edit: &dyn Fn(&mut serde_json::Value)| -> String {
         let mut doc = saved.clone();
         let mut value: serde_json::Value = serde_json::from_slice(&saved[&path]).unwrap();
@@ -511,7 +511,8 @@ fn text_readability_persistence_uses_format_88_and_round_trips() {
         doc.insert(path.clone(), serde_json::to_vec(&value).unwrap());
         decode_documents(&doc).err().unwrap()
     };
-    assert!(mutate(&|v| v["format"] = json!("pcbcraft-board/87")).contains("pcbcraft-board/88"));
+    assert!(mutate(&|v| v["format"] = json!("pcbcraft-board/87")).contains("pcbcraft-board/89"));
+    assert!(mutate(&|v| v["format"] = json!("pcbcraft-board/88")).contains("pcbcraft-board/89"));
     assert!(mutate(&|v| v["silkscreen"]["text_readability"] = json!("off")).contains("omitted when off"));
     assert!(
         mutate(&|v| {
@@ -519,6 +520,36 @@ fn text_readability_persistence_uses_format_88_and_round_trips() {
         })
         .contains("requires a non-default silkscreen text_readability")
     );
+
+    // Coexistence with format 88 solder mask rules: format 89 carries both and turning
+    // readability back off steps down to format 88 with the mask rule intact.
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let mask_params = json!({
+        "board": board,
+        "rules": crate::board::rules::Values::default(),
+        "solder_mask": {"min_mask_sliver_nm": 100_000},
+        "expected_revision": s.revision(),
+    });
+    s.apply(crate::SET_RULES, &mask_params).unwrap();
+    let combined = encode_documents(s.snapshot().unwrap()).unwrap();
+    let combined_json: serde_json::Value = serde_json::from_slice(&combined[&path]).unwrap();
+    assert_eq!(combined_json["format"], crate::persistence::READABLE_TEXT_BOARD_FORMAT);
+    let reopened_combined = decode_documents(&combined).unwrap();
+    assert_eq!(reopened_combined.board.silkscreen, Some(readable));
+    assert_eq!(reopened_combined.board.rules.as_ref().and_then(|r| r.solder_mask).and_then(|m| m.min_mask_sliver_nm), Some(100_000));
+    assert_eq!(encode_documents(reopened_combined).unwrap(), combined);
+    let mut combined_as_88 = combined.clone();
+    let mut combined_val = combined_json.clone();
+    combined_val["format"] = json!("pcbcraft-board/88");
+    combined_as_88.insert(path.clone(), serde_json::to_vec(&combined_val).unwrap());
+    assert!(decode_documents(&combined_as_88).unwrap_err().contains("silkscreen text_readability requires board format pcbcraft-board/89"));
+    s.apply(SET_SILKSCREEN, &json!({"settings": Settings::default(), "expected_revision": s.revision()})).unwrap();
+    let mask_only = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mask_only_json: serde_json::Value = serde_json::from_slice(&mask_only[&path]).unwrap();
+    assert_eq!(mask_only_json["format"], "pcbcraft-board/88");
+    s.apply("edit.undo", &json!(null)).unwrap();
+    s.apply("edit.undo", &json!(null)).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
 
     // Undo restores exact baseline bytes and earlier format header.
     s.apply("edit.undo", &json!(null)).unwrap();

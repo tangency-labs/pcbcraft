@@ -40,13 +40,16 @@ pub(crate) const WINDOWED_PASTE_FORMAT: &str = "pcbcraft-footprint/15";
 /// Historical format 15 content, with paste openings optional and per-layer pad stacks in
 /// place of legacy opposite copper, plus optional assembly label settings.
 pub(crate) const ASSEMBLY_LABEL_FORMAT: &str = "pcbcraft-footprint/21";
-/// The sole write format: format 21 plus optional courtyard height bands and the courtyard
-/// requirement flag.
+/// The write format for every definition without filled artwork: format 21 plus optional
+/// courtyard height bands and the courtyard requirement flag.
 pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/22";
+/// Format 22 plus solid fill on closed silkscreen artwork, which it requires. It is written only
+/// for a definition with such a fill, so every other definition keeps format 22 and its bytes.
+pub(crate) const FILLED_SILK_FORMAT: &str = "pcbcraft-footprint/23";
 /// Highest courtyard height above the board surface that a footprint may record: 100 mm.
 pub(crate) const MAX_HEIGHT_NM: i64 = MAX_OFFSET_NM;
 /// Every native footprint format this build reads, oldest first.
-pub(crate) const FORMATS: [&str; 12] = [
+pub(crate) const FORMATS: [&str; 13] = [
     LEGACY_FORMAT,
     NPTH_FORMAT,
     SLOT_FORMAT,
@@ -59,6 +62,7 @@ pub(crate) const FORMATS: [&str; 12] = [
     WINDOWED_PASTE_FORMAT,
     ASSEMBLY_LABEL_FORMAT,
     CURRENT_FORMAT,
+    FILLED_SILK_FORMAT,
 ];
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
@@ -522,6 +526,89 @@ fn millimeters(nm: i64) -> String {
     }
 }
 
+/// Refusal for fill on artwork other than a closed silkscreen shape.
+pub const FILL_REFUSAL: &str = "Only closed silkscreen artwork can be filled";
+
+impl Artwork {
+    /// Whether this artwork asks for any fill. Only a closed silkscreen shape may be solid-filled,
+    /// and only in [`FILLED_SILK_FORMAT`].
+    pub fn filled(&self) -> bool {
+        self.graphic.fill != crate::library_graphics::Fill::None
+    }
+
+    /// Whether this artwork's purpose and shape can carry a solid fill: a silkscreen rectangle,
+    /// circle or closed polyline. Its outline must still triangulate (see [`Self::validate_fill`]).
+    pub fn can_fill(&self) -> bool {
+        use crate::library_graphics::Geometry;
+        self.purpose == GraphicPurpose::Silkscreen
+            && matches!(self.graphic.geometry, Geometry::Rectangle { .. } | Geometry::Circle { .. } | Geometry::Polyline { closed: true, .. })
+    }
+
+    /// Triangles filling one of this artwork's [`paths`](crate::library_graphics::Graphic::paths),
+    /// as indices into `points`. A repeated closing point is ignored, so the indices also hold for
+    /// the path with that point. Unfilled artwork, and an outline that does not triangulate (one
+    /// that crosses itself or has no area), give no triangles.
+    pub fn fill_triangles(&self, points: &[Point]) -> Vec<[u32; 3]> {
+        if self.graphic.fill != crate::library_graphics::Fill::Solid {
+            return Vec::new();
+        }
+        let distinct = match points {
+            [first, .., last] if first == last => &points[..points.len() - 1],
+            _ => points,
+        };
+        super::user_artwork::fill_triangles(distinct).unwrap_or_default()
+    }
+
+    /// Check a fill against what a footprint can hold. Unfilled artwork needs a stroke, or
+    /// nothing of it would be drawn; its geometry is checked with the rest of the definition.
+    /// A solid fill needs a closed silkscreen shape within the footprint bounds whose outline
+    /// does not cross itself; its stroke may be zero.
+    /// Other layers, open shapes and non-solid fills are refused with [`FILL_REFUSAL`] and the
+    /// artwork's actual purpose and shape.
+    pub(crate) fn validate_fill(&self) -> Result<(), String> {
+        use crate::library_graphics::Fill;
+        match self.graphic.fill {
+            Fill::None if self.graphic.stroke_nm == 0 => Err("Artwork without a fill needs a stroke width above zero".into()),
+            Fill::None => Ok(()),
+            Fill::Background => Err(format!("{FILL_REFUSAL}, and only with solid fill")),
+            Fill::Solid if !self.can_fill() => Err(format!("{FILL_REFUSAL}; this is {}", self.describe())),
+            Fill::Solid => {
+                self.graphic.validate_geometry(MAX_OFFSET_NM, 0)?;
+                if self.graphic.paths().iter().any(|path| self.fill_triangles(path).is_empty()) {
+                    return Err("Filled silkscreen artwork needs an outline that does not cross itself".into());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Name the purpose and shape for a fill refusal, such as "an open silkscreen polyline".
+    fn describe(&self) -> String {
+        use crate::library_graphics::Geometry;
+        let purpose = match self.purpose {
+            GraphicPurpose::Fabrication => "fabrication",
+            GraphicPurpose::Silkscreen => "silkscreen",
+            GraphicPurpose::Courtyard => "courtyard",
+        };
+        match &self.graphic.geometry {
+            Geometry::Line { .. } => format!("a {purpose} line"),
+            Geometry::Rectangle { .. } => format!("a {purpose} rectangle"),
+            Geometry::Circle { .. } => format!("a {purpose} circle"),
+            Geometry::Arc { .. } => format!("an open {purpose} arc"),
+            Geometry::Polyline { closed: true, .. } => format!("a closed {purpose} polyline"),
+            Geometry::Polyline { closed: false, .. } => format!("an open {purpose} polyline"),
+            Geometry::Text { .. } => format!("{purpose} text"),
+        }
+    }
+}
+
+/// The oldest write format that holds a definition with this artwork: [`FILLED_SILK_FORMAT`]
+/// when any of it is filled, otherwise [`CURRENT_FORMAT`], so a definition without a fill keeps
+/// writing format 22 byte for byte.
+pub(crate) fn write_format(artwork: &[Artwork]) -> &'static str {
+    if artwork.iter().any(Artwork::filled) { FILLED_SILK_FORMAT } else { CURRENT_FORMAT }
+}
+
 /// One unfilled rectangle with physical dimensions and local orientation.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -771,11 +858,11 @@ pub struct FootprintDefinition {
     /// Optional local displacement of the default reference from the automatic anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_offset: Option<Point>,
-    /// Optional assembly label defaults; formats 21 and 22 carry them.
+    /// Optional assembly label defaults; formats 21 through 23 carry them.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::reference::present")]
     pub assembly_label: Option<AssemblyLabel>,
-    /// Optional assembly orientation statement. Formats 7 through 10, 14, 15, 21 and 22 can carry it;
-    /// earlier formats read without one keep their format and bytes.
+    /// Optional assembly orientation statement. Formats 7 through 10, 14, 15 and 21 through 23 can
+    /// carry it; earlier formats read without one keep their format and bytes.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "orientation_object")]
     pub orientation: Option<Orientation>,
     /// The library check reports this footprint when it has pads but no courtyard.
@@ -914,7 +1001,7 @@ impl RectPad {
             || self.pad_stack.as_ref().is_some_and(|stack| stack.has_concave_polygon())
     }
 
-    /// Whether a face carries separate paste openings, which need footprint format 15, 21 or 22.
+    /// Whether a face carries separate paste openings, which need footprint format 15 or 21 through 23.
     pub(crate) fn has_paste_openings(&self) -> bool {
         self.pad_stack.as_ref().is_some_and(|stack| stack.has_paste_openings())
     }
@@ -1331,13 +1418,14 @@ impl FootprintDefinition {
     }
 
     /// Keep historical feature requirements while allowing any supported mix in formats 6 and
-    /// later. Formats 7 through 10, 14, 15, 21 and 22 allow orientation; format 8 requires legacy
-    /// opposite copper; format 9 requires a per-layer pad stack; format 10 requires convex polygon
+    /// later. Formats 7 through 10, 14, 15 and 21 through 23 allow orientation; format 8 requires
+    /// legacy opposite copper; format 9 requires a per-layer pad stack; format 10 requires convex polygon
     /// geometry; format 14 accepts the extended records and either land representation; format 15
     /// is format 14 that requires separate paste openings on a pad face; format 21 is format 15
     /// content, with paste openings optional and per-layer pad stacks in place of legacy opposite
-    /// copper, plus optional assembly label settings. Format 22 is the current write format: format
-    /// 21 plus optional courtyard height bands and courtyard requirements.
+    /// copper, plus optional assembly label settings. Format 22 is the write format: format 21
+    /// plus optional courtyard height bands and courtyard requirements. Format 23 is format 22
+    /// that requires filled artwork, and only format 23 may hold it.
     pub(crate) fn validate_format(&self) -> Result<(), String> {
         self.validate_format_with(false)
     }
@@ -1348,10 +1436,21 @@ impl FootprintDefinition {
         if !FORMATS.contains(&self.format.as_str()) {
             return Err(format!("unsupported footprint format {}", self.format));
         }
-        if (self.has_height_content() || null_height_present) && self.format != CURRENT_FORMAT {
+        let has_fill = self.artwork.iter().any(Artwork::filled);
+        if has_fill != (self.format == FILLED_SILK_FORMAT) {
+            return Err(if has_fill {
+                format!("filled silkscreen artwork requires footprint format {FILLED_SILK_FORMAT}")
+            } else {
+                format!("footprint format {FILLED_SILK_FORMAT} requires filled silkscreen artwork; write {CURRENT_FORMAT} without it")
+            });
+        }
+        // Each later format holds everything the one before it does.
+        let with_heights = matches!(self.format.as_str(), CURRENT_FORMAT | FILLED_SILK_FORMAT);
+        let with_labels = with_heights || self.format == ASSEMBLY_LABEL_FORMAT;
+        if (self.has_height_content() || null_height_present) && !with_heights {
             return Err(format!("courtyard height bands and courtyard requirements require {CURRENT_FORMAT}"));
         }
-        if self.assembly_label.is_some() && !matches!(self.format.as_str(), ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT) {
+        if self.assembly_label.is_some() && !with_labels {
             return Err("assembly label settings require footprint format 21 or 22".into());
         }
         let has_format_14_content = !self.user_layers.is_empty()
@@ -1374,7 +1473,7 @@ impl FootprintDefinition {
             || !self.mechanical_slots.is_empty();
         let has_paste_openings = self.pads.iter().any(RectPad::has_paste_openings);
         if (self.format == WINDOWED_PASTE_FORMAT && !has_paste_openings)
-            || (has_paste_openings && !matches!(self.format.as_str(), WINDOWED_PASTE_FORMAT | ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT))
+            || (has_paste_openings && self.format != WINDOWED_PASTE_FORMAT && !with_labels)
         {
             return Err(format!(
                 "separate paste openings require {WINDOWED_PASTE_FORMAT}, {ASSEMBLY_LABEL_FORMAT} or {CURRENT_FORMAT}, and {WINDOWED_PASTE_FORMAT} requires a pad with separate paste openings"
@@ -1383,7 +1482,7 @@ impl FootprintDefinition {
         if matches!(self.format.as_str(), USER_ARTWORK_FORMAT | WINDOWED_PASTE_FORMAT) {
             return Ok(());
         }
-        if has_format_14_content && !matches!(self.format.as_str(), ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT) {
+        if has_format_14_content && !with_labels {
             return Err(format!(
                 "extended footprint artwork, concave pads, outline paths, slots, machining and process rules require {USER_ARTWORK_FORMAT}, {ASSEMBLY_LABEL_FORMAT} or {CURRENT_FORMAT}"
             ));
@@ -1393,13 +1492,13 @@ impl FootprintDefinition {
             // Historical polygon definitions also permit either representation of the other lands.
             return if has_polygon { Ok(()) } else { Err("footprint format does not match its polygon pad geometry".into()) };
         }
-        if has_polygon && !matches!(self.format.as_str(), ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT) {
+        if has_polygon && !with_labels {
             return Err("footprint format does not match its polygon pad geometry".into());
         }
         let has_legacy_stack = self.pads.iter().any(|pad| pad.opposite_copper.is_some());
         let has_layer_stack = self.pads.iter().any(|pad| pad.pad_stack.is_some());
         if (self.format == PADSTACK_FORMAT) != has_legacy_stack
-            || (has_layer_stack && !matches!(self.format.as_str(), LAYER_PADSTACK_FORMAT | ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT))
+            || (has_layer_stack && self.format != LAYER_PADSTACK_FORMAT && !with_labels)
             || (self.format == LAYER_PADSTACK_FORMAT && !has_layer_stack)
         {
             return Err("footprint format does not match its authored pad stack".into());
@@ -1408,7 +1507,8 @@ impl FootprintDefinition {
             LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT if self.orientation.is_some() => {
                 return Err(format!("footprint format must be {ORIENTATION_FORMAT} or later for a definition with an orientation statement"));
             }
-            MIXED_HOLES_FORMAT | ORIENTATION_FORMAT | PADSTACK_FORMAT | LAYER_PADSTACK_FORMAT | ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT => true,
+            MIXED_HOLES_FORMAT | ORIENTATION_FORMAT | PADSTACK_FORMAT | LAYER_PADSTACK_FORMAT => true,
+            ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT | FILLED_SILK_FORMAT => true,
             LEGACY_FORMAT => self.non_plated_holes.is_empty() && !self.has_plated_slots(),
             NPTH_FORMAT => !self.non_plated_holes.is_empty() && !self.has_plated_slots(),
             SLOT_FORMAT => self.has_plated_slots(),
@@ -1431,14 +1531,18 @@ impl FootprintDefinition {
     }
     /// Check shared constraints before accepting either an editable draft or a published package.
     /// Exceeding the pad or artwork limit is refused with a message that names the limit and the count.
-    /// A format that does not match the authored features and a `pin_1` naming no pad are
-    /// also refused with their own reasons.
+    /// Fill on anything but a closed silkscreen shape, a format that does not match the authored
+    /// features and a `pin_1` naming no pad are also refused with their own reasons.
     fn validate_mode(&self, draft: bool, null_height_present: bool) -> Result<(), String> {
         if self.pads.len() > MAX_PADS {
             return Err(format!("a footprint has at most {MAX_PADS} pads, not {}", self.pads.len()));
         }
         if self.artwork.len() > MAX_ARTWORK {
             return Err(format!("a footprint has at most {MAX_ARTWORK} artwork objects, not {}", self.artwork.len()));
+        }
+        // An unsupported fill names its own reason before the format that would hold it.
+        for artwork in &self.artwork {
+            artwork.validate_fill()?;
         }
         self.validate_format_with(null_height_present)?;
         for artwork in &self.artwork {
@@ -1493,11 +1597,16 @@ impl FootprintDefinition {
                     && !self.fields.iter().any(|field| field.visible && field.layer.is_some())
                     && (!matches!(
                         self.format.as_str(),
-                        ORIENTATION_FORMAT | USER_ARTWORK_FORMAT | WINDOWED_PASTE_FORMAT | ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT
+                        ORIENTATION_FORMAT
+                            | USER_ARTWORK_FORMAT
+                            | WINDOWED_PASTE_FORMAT
+                            | ASSEMBLY_LABEL_FORMAT
+                            | CURRENT_FORMAT
+                            | FILLED_SILK_FORMAT
                     ) || (self.artwork.is_empty() && self.silkscreen.is_empty()))))
             || numbers.len() != self.pads.len()
             || self.pads.iter().any(|p| crate::schematic::PinNumber::new(&p.number).is_none())
-            || self.artwork.iter().any(|a| a.graphic.fill != crate::library_graphics::Fill::None || a.graphic.validate(MAX_OFFSET_NM).is_err())
+            || self.artwork.iter().any(|a| !a.filled() && a.graphic.validate(MAX_OFFSET_NM).is_err())
             || self.graphics.len() > 64
             || self.silkscreen.len() > 64
             || self.reference.as_deref().is_some_and(|font| !matches!(font, "pcbcraft-stroke-1" | "pcbcraft-technical-1"))
