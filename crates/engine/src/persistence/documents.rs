@@ -453,9 +453,9 @@ fn project_write_format_for(
     has_variable_names: bool,
     has_simulation_setup: bool,
     has_class_thermal: bool,
-    has_comments: bool,
+    owns_comments: bool,
 ) -> &'static str {
-    if has_comments {
+    if owns_comments {
         COMMENT_PROJECT_FORMAT
     } else if has_class_thermal {
         CLASS_THERMAL_PROJECT_FORMAT
@@ -496,7 +496,7 @@ fn project_write_format(project: &Project) -> &'static str {
         has_variable_net_names(project),
         !project.simulation_setups.is_empty(),
         project.net_classes.has_thermal(),
-        !project.review_comments.is_empty(),
+        project.owns_comments,
     )
 }
 
@@ -960,10 +960,10 @@ pub fn is_document_path(path: &str) -> bool {
 }
 
 /// Read the project's comment documents. Only the comment header owns them; another header with
-/// one is refused rather than opened without it.
+/// one is refused rather than opened without it. A board layout stored below `comments` is not one.
 fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_comments::Comments, String> {
     let mut comments = crate::review_comments::Comments::new();
-    for (path, bytes) in documents.iter().filter(|(path, _)| path.starts_with("comments/")) {
+    for (path, bytes) in documents.iter().filter(|(path, _)| path.strip_prefix("comments/").is_some_and(|name| !name.contains('/'))) {
         if !owned {
             return Err(format!("{path}: review comments require {COMMENT_PROJECT_FORMAT}."));
         }
@@ -1010,7 +1010,8 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// `library/lifecycle.json`; older headers refuse that document.
 /// Project/79 accepts every project/75 record, class thermal settings included, each optional, and
 /// reads each `comments/<id>.json` as one review comment. A header without any comment document is
-/// accepted as a project without comments: branches that each delete one can merge to that.
+/// accepted as a project without comments. It is also written after the last comment is deleted,
+/// so a comment that another branch adds is still read after a merge.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
 /// and assembly profile adoptions. Earlier headers refuse via intent.
 /// Board format 25 requires a thermal/insulation material report and accepts assigned vias,
@@ -1774,6 +1775,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         output_recipes: Arc::default(),
         simulation_setups: Arc::default(),
         review_comments: Arc::default(),
+        owns_comments: comment_format,
         assembly_variants: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),
@@ -3679,7 +3681,7 @@ impl DocumentsEncoder {
                         self.header.has_variable_names,
                         !p.simulation_setups.is_empty(),
                         p.net_classes.has_thermal(),
-                        !p.review_comments.is_empty(),
+                        p.owns_comments,
                     );
                     crate::review_comments::check_totals(p.review_comments())?;
                     for comment in p.review_comments().values() {
@@ -3754,7 +3756,7 @@ impl DocumentsEncoder {
                     if !p.model_storage.is_default() {
                         writeln!(self.bytes, "  \"model_storage\": {},", p.model_storage.encode()?).map_err(|e| e.to_string())?;
                     }
-                    if (p.net_classes.has_thermal() || !p.review_comments.is_empty()) && !p.simulation_setups.is_empty() {
+                    if (p.net_classes.has_thermal() || p.owns_comments) && !p.simulation_setups.is_empty() {
                         self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
                     }
                     write_parameters(&mut self.bytes, &p.parameters)?;

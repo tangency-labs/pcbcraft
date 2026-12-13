@@ -508,6 +508,7 @@ impl Session {
         check_totals(&comments).map_err(CommandError::Unavailable)?;
         let mut next = project.clone();
         next.review_comments = Arc::new(comments);
+        next.owns_comments = true;
         self.publish_prepared_change(next, 0);
         Ok(json!({"comment":comment,"revision":self.revision()}))
     }
@@ -558,7 +559,8 @@ fn written(params: &Value) -> Result<(Uuid, String, String, String), CommandErro
     Ok((crate::fresh_id()?, text("author")?, created, text("text")?))
 }
 
-/// Build a comment on an existing object or spot. Without `at`, it takes the object's position.
+/// Build a comment on an existing object or spot. Without `at`, it takes the object's position,
+/// which must be inside the drawing area too.
 fn new_comment(project: &Project, params: &Value) -> Result<Comment, CommandError> {
     let invalid = CommandError::InvalidParams;
     if params.get("sheet").is_some() && params.get("board").is_some() {
@@ -587,6 +589,7 @@ fn new_comment(project: &Project, params: &Value) -> Result<Comment, CommandErro
     }
     if at.is_none() {
         anchor.at = location.at;
+        anchor.validate().map_err(CommandError::Unavailable)?;
     }
     let (id, author, created, text) = written(params)?;
     Ok(Comment { id, anchor, resolved: false, author, created, text, replies: Vec::new() })

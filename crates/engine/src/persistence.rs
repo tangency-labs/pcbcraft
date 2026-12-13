@@ -548,7 +548,7 @@ impl Encoder {
         if !project.simulation_setups.is_empty() {
             return Err("Simulation setups require split documents or a packed archive.".into());
         }
-        if !project.review_comments.is_empty() {
+        if project.owns_comments {
             return Err("Review comments require split documents or a packed archive.".into());
         }
         if !project.asset_payloads.is_empty() {
@@ -1197,6 +1197,7 @@ fn validate_with_hierarchy(
         output_recipes: Arc::default(),
         simulation_setups: Arc::default(),
         review_comments: Arc::default(),
+        owns_comments: false,
         assembly_variants: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),

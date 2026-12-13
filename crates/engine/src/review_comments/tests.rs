@@ -34,6 +34,10 @@ fn listed(session: &mut Session, id: &str) -> Value {
     reply["comments"].as_array().unwrap().iter().find(|comment| comment["id"] == id).cloned().unwrap()
 }
 
+fn undo(session: &mut Session) {
+    session.apply("edit.undo", &json!({})).unwrap();
+}
+
 fn documents(session: &Session) -> Documents {
     encode_documents(session.snapshot().unwrap()).unwrap()
 }
@@ -137,7 +141,6 @@ fn a_comment_follows_its_symbol_to_another_sheet() {
 #[test]
 fn a_comment_is_answered_resolved_and_deleted() {
     let mut session = fixture();
-    let clean = documents(&session);
     let id = add(&mut session, json!({"at":{"x_nm":0,"y_nm":0}}));
     run(&mut session, REPLY, json!({"comment":id,"text":"Done","author":"Lin"})).unwrap();
     run(&mut session, SET_RESOLVED, json!({"comment":id,"resolved":true})).unwrap();
@@ -155,7 +158,7 @@ fn a_comment_is_answered_resolved_and_deleted() {
     assert_eq!((count(&mut session, true), count(&mut session, false)), (1, 0));
 
     run(&mut session, DELETE, json!({"comment":id})).unwrap();
-    assert_eq!(documents(&session), clean, "deleting the last comment restores the saved files");
+    assert!(!documents(&session).contains_key(&format!("comments/{id}.json")));
     for _ in 0..4 {
         session.apply("edit.undo", &json!({})).unwrap();
     }
@@ -165,7 +168,8 @@ fn a_comment_is_answered_resolved_and_deleted() {
 }
 
 /// A comment adds its own file and changes only the header of the entry point, so comments from
-/// two branches merge as two files. Removing both again leaves a project that still opens.
+/// two branches merge as two files. The header stays when the last comment goes, also by Undo after
+/// a save, so a comment that another branch adds is still read.
 #[test]
 fn comments_from_two_branches_merge_as_files() {
     let session = fixture();
@@ -187,10 +191,59 @@ fn comments_from_two_branches_merge_as_files() {
     assert_eq!(opened.project().unwrap().review_comments().len(), 2);
     assert_eq!(documents(&opened), merged);
 
-    merged.retain(|path, _| !path.starts_with("comments/"));
-    let emptied = reopened(&merged);
-    assert!(emptied.project().unwrap().review_comments().is_empty());
-    assert_eq!(documents(&emptied), base, "the next save returns to the earlier header");
+    let mut emptied = reopened(&ours);
+    run(&mut emptied, DELETE, json!({"comment":first})).unwrap();
+    let mut deleted = documents(&emptied);
+    assert!(!deleted.contains_key(&format!("comments/{first}.json")));
+    assert_eq!(deleted[ENTRY_POINT], ours[ENTRY_POINT]);
+    assert_eq!(documents(&reopened(&deleted)), deleted);
+    let path = format!("comments/{second}.json");
+    deleted.insert(path.clone(), theirs[&path].clone());
+    assert_eq!(reopened(&deleted).project().unwrap().review_comments().len(), 1);
+
+    let mut undone = reopened(&base);
+    add(&mut undone, json!({"at":{"x_nm":0,"y_nm":0}}));
+    let saved = undone.snapshot().unwrap();
+    undo(&mut undone);
+    assert_eq!(documents(&undone), base, "undo before a save leaves no trace");
+    undone.apply("edit.redo", &json!({})).unwrap();
+    undone.adopt_saved_metadata(&saved, &saved);
+    undo(&mut undone);
+    assert!(undone.project().unwrap().review_comments().is_empty());
+    assert_eq!(documents(&undone)[ENTRY_POINT], ours[ENTRY_POINT]);
+}
+
+/// A board stored below `comments` is not mistaken for a comment, with or without comments.
+#[test]
+fn a_comments_layout_root_holds_the_board_and_the_comments() {
+    let session = fixture();
+    let rooted = session.snapshot().unwrap().with_board_folders("comments").unwrap();
+    let before = encode_documents(Arc::new(rooted)).unwrap();
+    assert!(before.keys().any(|path| path.starts_with("comments/boards/")), "{:?}", before.keys());
+    let mut session = reopened(&before);
+    let id = add(&mut session, json!({"at":{"x_nm":0,"y_nm":0}}));
+    let after = documents(&session);
+    assert!(after.contains_key(&format!("comments/{id}.json")));
+    assert_eq!(documents(&reopened(&after)), after);
+}
+
+/// A part in the corner of the drawing area has a pin outside it. A comment there would not open
+/// again, so it is refused.
+#[test]
+fn a_comment_on_a_pin_outside_the_drawing_area_is_refused() {
+    use crate::schematic::{GRID_NM, MAX_CENTER_NM};
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let corner = MAX_CENTER_NM / GRID_NM * GRID_NM;
+    run(&mut session, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":corner,"y_nm":corner})).unwrap();
+    let symbol = session.project().unwrap().symbols()[0].id();
+    let results = ["1", "2"].map(|pin| {
+        let object = json!({"pin":{"symbol":symbol,"terminal":pin}});
+        run(&mut session, ADD, json!({"object":object,"text":"Check","author":"Ada"}))
+    });
+    let errors: Vec<_> = results.iter().filter_map(|result| result.as_ref().err()).map(ToString::to_string).collect();
+    assert!(matches!(errors.as_slice(), [error] if error.contains("drawing area")), "{errors:?}");
+    reopened(&documents(&session));
 }
 
 /// Nothing exported from the board changes when it has comments.

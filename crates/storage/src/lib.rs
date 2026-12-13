@@ -395,7 +395,7 @@ mod tests {
 
     /// A folder save writes each review comment to its own file and removes that file, and the
     /// emptied folder, with the comment. A comment file merged in from another branch opens with
-    /// the rest. Before a project has comments, files in `comments/` are the user's: they stay
+    /// the rest, also after this branch deleted its last comment. Before a project has comments, files in `comments/` are the user's: they stay
     /// untouched, and a first comment is not saved over one with a comment's name.
     #[test]
     fn review_comments_save_as_one_file_each() {
@@ -441,7 +441,9 @@ mod tests {
         save(&root, Some(&authored), &deleted, &mut |_| Ok(())).unwrap();
         assert!(!file.exists());
         assert_eq!(fs::read(comments.join("README.md")).unwrap(), b"notes");
-        assert_eq!(load(&root).unwrap(), empty);
+        assert_eq!(load(&root).unwrap(), deleted);
+        fs::write(root.join(&path), &encode_documents(other.snapshot().unwrap()).unwrap()[&path]).unwrap();
+        assert_eq!(open(&root).unwrap().review_comments().len(), 1);
     }
 
     /// Older entry points keep the variants namespace unowned. A first variant save may
@@ -486,6 +488,8 @@ mod tests {
 
     /// An older project whose layout root is named `variants` keeps unrelated files in it and
     /// beside its board: only the variant documents directly in `variants/` are read.
+    ///
+    /// A `comments` layout root holds its board beside the review comments in the same way.
     #[test]
     fn a_variants_layout_root_keeps_registry_only_reads() {
         use serde_json::json;
@@ -502,6 +506,18 @@ mod tests {
         fs::write(root.join("variants/README.md"), "notes").unwrap();
         open(&root).unwrap();
         preview(&root).unwrap();
+
+        let root = dir.path().join("reviewed");
+        let project = std::sync::Arc::new(session.snapshot().unwrap().with_board_folders("comments").unwrap());
+        session.open_snapshot(project);
+        let before = encode_documents(session.snapshot().unwrap()).unwrap();
+        save(&root, None, &before, &mut |_| Ok(())).unwrap();
+        let params = json!({"at":{"x_nm":0,"y_nm":0},"text":"Check this","author":"Ada","expected_revision":session.revision()});
+        session.execute(pcbcraft_engine::review_comments::ADD, &params).unwrap();
+        let after = encode_documents(session.snapshot().unwrap()).unwrap();
+        save(&root, Some(&before), &after, &mut |_| Ok(())).unwrap();
+        assert_eq!(load(&root).unwrap(), after);
+        assert_eq!(open(&root).unwrap().review_comments().len(), 1);
     }
 
     /// Capture every name and file byte so previews cannot silently create locks or recover data.

@@ -75,14 +75,14 @@ Each comment is a file of its own, `comments/<comment-uuid>.json`, with its repl
 `format` is `pcbcraft-comment/1`. Adding a comment changes no sheet or board file, and
 moving an object changes no comment.
 
-`project.json` uses `pcbcraft-project/79` while the project has comments, and does not list
-them. Two branches that each add a comment therefore change `project.json` in the same way
+`project.json` uses `pcbcraft-project/79` from the first saved comment on, and does not list the
+comments. Two branches that each add a comment therefore change `project.json` in the same way
 and add two different files, so Git merges them. Two branches that reply to the same comment
-can still conflict in that comment's file. If branches delete different comments and none is
-left, the project opens without comments and the next save restores the earlier format.
+can still conflict in that comment's file. Deleting the last comment keeps the format, so a
+comment that another branch adds is still there after a merge.
 
 Builds that do not know the format report a newer project instead of dropping the comments.
-In a project without comments, a `comments` folder belongs to you: its files are left alone,
+In a project that never had comments, a `comments` folder belongs to you: its files are left alone,
 and the first comment is not saved while a file there has a comment's name.
 
 A project holds at most 1000 comments, 100 replies each and 4 MiB together.
