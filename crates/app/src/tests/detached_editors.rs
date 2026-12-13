@@ -2931,7 +2931,7 @@ fn statistics_jump_in_the_window_they_opened_from() {
     h.run_steps(4);
     assert_eq!(center(&h, main), before, "the schematic stays");
     let board = &h.state().views.view(child).unwrap().board;
-    assert_eq!(board.selection.iter().cloned().collect::<Vec<_>>(), [via]);
+    assert_eq!(board.tracks.selected.iter().map(ToString::to_string).collect::<Vec<_>>(), [via]);
 }
 
 /// A Via tool click inside zones of two nets in a detached PCB window opens the net menu in that
