@@ -5804,6 +5804,7 @@ fn modify_menu_merges_selected_straight_run_in_one_undo_step() {
 #[test]
 fn modify_menu_reviews_and_straightens_a_selected_detour() {
     let mut h = routable();
+    h.state_mut().preferences.units = pcbcraft_chrome::units::Unit::Mm;
     let top = layer_named(&h, "Top");
     let p = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
     let revision = h.state().session.revision();
@@ -5828,6 +5829,7 @@ fn modify_menu_reviews_and_straightens_a_selected_detour() {
                 break;
             }
             h.step();
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(h.query_by_label("8.6721 mm → 7.62 mm").is_some(), "the length of the net before and after");
         assert!(h.query_by_label("3 → 0").is_some(), "its corners before and after");
@@ -5872,6 +5874,7 @@ fn straighten_review_names_a_locked_track() {
             break;
         }
         h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(h.query_by_label("1 track stays unchanged: locked.").is_some());
     assert!(h.get_by_label("Straighten").accesskit_node().is_disabled());
