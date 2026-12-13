@@ -1041,7 +1041,7 @@ fn tied_plane_refuses_curved_board_outline_atomically() {
 /// multi-exterior promotion, or curved-outline promotion atomically.
 #[test]
 fn tied_plane_syncs_and_refuses_on_board_setup_outline_layer_changes() {
-    use crate::{SET_BOARD_SETUP, board::setup::preview::PREVIEW_BOARD_SETUP};
+    use crate::board::setup::preview::PREVIEW_BOARD_SETUP;
 
     let (mut s, layer, _, _) = fixture();
     let board = view(&s).target.board;
@@ -1133,49 +1133,38 @@ fn tied_plane_syncs_and_refuses_on_board_setup_outline_layer_changes() {
 
     // 1. Reclassifying the Outline layer to Mechanical leaves no Board Outline -> preview + apply refuse.
     let no_outline = setup_with_purposes(&s, "mechanical", "mechanical", "mechanical");
-    let preview_reply =
-        s.apply(PREVIEW_BOARD_SETUP, &json!({"board":board,"expected_revision":s.revision(),"setup":no_outline})).unwrap();
+    let rev = s.revision();
+    let preview_reply = s.execute(PREVIEW_BOARD_SETUP, &json!({"board":board,"expected_revision":rev,"setup":no_outline})).unwrap();
     assert_eq!(preview_reply["board_setup_preview"]["can_apply"], json!(false));
-    assert!(
-        preview_reply["board_setup_preview"]["refusal"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Cannot update outline-tied plane zone")
-    );
-    let err = refuses(&mut s, SET_BOARD_SETUP, &json!({"board":board,"expected_revision":s.revision(),"setup":no_outline})).to_string();
+    assert!(preview_reply["board_setup_preview"]["refusal"]["message"].as_str().unwrap().contains("Cannot update outline-tied plane zone"));
+    let err = refuses(&mut s, SET_BOARD_SETUP, &json!({"board":board,"expected_revision":rev,"setup":no_outline})).to_string();
     assert!(err.contains("Cannot update outline-tied plane zone"), "{err}");
     assert_eq!(view(&s).zones()[0].points, initial_points);
 
     // 2. Promoting mech_layer to Outline alongside the existing Outline creates two exteriors -> refuses.
     let multi_outline = setup_with_purposes(&s, "outline", "outline", "mechanical");
-    let preview_reply =
-        s.apply(PREVIEW_BOARD_SETUP, &json!({"board":board,"expected_revision":s.revision(),"setup":multi_outline})).unwrap();
+    let rev = s.revision();
+    let preview_reply = s.execute(PREVIEW_BOARD_SETUP, &json!({"board":board,"expected_revision":rev,"setup":multi_outline})).unwrap();
     assert_eq!(preview_reply["board_setup_preview"]["can_apply"], json!(false));
-    let err = refuses(&mut s, SET_BOARD_SETUP, &json!({"board":board,"expected_revision":s.revision(),"setup":multi_outline})).to_string();
+    let err = refuses(&mut s, SET_BOARD_SETUP, &json!({"board":board,"expected_revision":rev,"setup":multi_outline})).to_string();
     assert!(err.contains("Cannot update outline-tied plane zone"), "{err}");
     assert_eq!(view(&s).zones()[0].points, initial_points);
 
     // 3. Swapping curved_mech_layer to Outline -> refuses curved outline atomically.
     let curved_outline = setup_with_purposes(&s, "mechanical", "mechanical", "outline");
-    let preview_reply =
-        s.apply(PREVIEW_BOARD_SETUP, &json!({"board":board,"expected_revision":s.revision(),"setup":curved_outline})).unwrap();
+    let rev = s.revision();
+    let preview_reply = s.execute(PREVIEW_BOARD_SETUP, &json!({"board":board,"expected_revision":rev,"setup":curved_outline})).unwrap();
     assert_eq!(preview_reply["board_setup_preview"]["can_apply"], json!(false));
-    assert!(
-        preview_reply["board_setup_preview"]["refusal"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("needs a Board Outline of straight edges")
-    );
-    let err = refuses(&mut s, SET_BOARD_SETUP, &json!({"board":board,"expected_revision":s.revision(),"setup":curved_outline})).to_string();
+    assert!(preview_reply["board_setup_preview"]["refusal"]["message"].as_str().unwrap().contains("needs a Board Outline of straight edges"));
+    let err = refuses(&mut s, SET_BOARD_SETUP, &json!({"board":board,"expected_revision":rev,"setup":curved_outline})).to_string();
     assert!(err.contains("needs a Board Outline of straight edges"), "{err}");
     assert_eq!(view(&s).zones()[0].points, initial_points);
 
     // 4. Swapping Outline <-> mech_layer switches to [0..40, 0..20] and regenerates tied zone in one undo step.
     let swapped = setup_with_purposes(&s, "mechanical", "outline", "mechanical");
-    let preview_reply =
-        s.apply(PREVIEW_BOARD_SETUP, &json!({"board":board,"expected_revision":s.revision(),"setup":swapped})).unwrap();
-    assert_eq!(preview_reply["board_setup_preview"]["can_apply"], json!(true));
     let before_rev = s.revision();
+    let preview_reply = s.execute(PREVIEW_BOARD_SETUP, &json!({"board":board,"expected_revision":before_rev,"setup":swapped})).unwrap();
+    assert_eq!(preview_reply["board_setup_preview"]["can_apply"], json!(true));
     s.apply(SET_BOARD_SETUP, &json!({"board":board,"expected_revision":before_rev,"setup":swapped})).unwrap();
     assert_eq!(s.revision(), before_rev + 1);
     let swapped_points = vec![
@@ -1189,16 +1178,10 @@ fn tied_plane_syncs_and_refuses_on_board_setup_outline_layer_changes() {
     // One undo restores both board setup and tied plane geometry; redo restores both again.
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(view(&s).zones()[0].points, initial_points);
-    assert_eq!(
-        view(&s).setup().unwrap().layers().iter().find(|l| l.id == outline_layer).unwrap().purpose,
-        LayerPurpose::Outline
-    );
+    assert_eq!(view(&s).setup().unwrap().layers().iter().find(|l| l.id == outline_layer).unwrap().purpose, LayerPurpose::Outline);
     s.apply("edit.redo", &Value::Null).unwrap();
     assert_eq!(view(&s).zones()[0].points, swapped_points);
-    assert_eq!(
-        view(&s).setup().unwrap().layers().iter().find(|l| l.id == mech_layer).unwrap().purpose,
-        LayerPurpose::Outline
-    );
+    assert_eq!(view(&s).setup().unwrap().layers().iter().find(|l| l.id == mech_layer).unwrap().purpose, LayerPurpose::Outline);
 }
 
 /// `pcb.set_outline_dimension` regenerates outline-tied planes in the same undo step and runs
@@ -1220,12 +1203,13 @@ fn tied_plane_syncs_and_refuses_on_outline_dimension_edits() {
 
     // Shrinking width to 0.8 mm collapses a 0.5 mm pullback: both dry_run and apply refuse atomically.
     for dry_run in [true, false] {
+        let rev = s.revision();
         let err = refuses(
             &mut s,
             SET_OUTLINE_DIMENSION,
             &json!({
                 "board": board,
-                "expected_revision": s.revision(),
+                "expected_revision": rev,
                 "drawing": outline_id,
                 "dimension": "width",
                 "value_nm": 800_000,
