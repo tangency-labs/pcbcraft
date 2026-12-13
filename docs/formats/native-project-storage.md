@@ -112,8 +112,8 @@ has simulation source settings, `pcbcraft-project/72` while the
 [3D model storage](#3d-model-storage) setting is not all Link, `pcbcraft-project/73`
 when scalar electrical names contain the reserved `${` prefix, `pcbcraft-project/74`
 when a sheet has a saved Simulation setup, `pcbcraft-project/75` while a net class has
-[thermal settings](net-classes.md#class-thermal-settings), or `pcbcraft-project/79` while the
-project has [review comments](../review-comments.md#storage), with every earlier record optional),
+[thermal settings](net-classes.md#class-thermal-settings), or `pcbcraft-project/79` once the
+project has had [review comments](../review-comments.md#storage), with every earlier record optional),
 and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/20 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the

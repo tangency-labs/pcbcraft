@@ -6591,6 +6591,9 @@ pub struct Project {
     simulation_setups: Arc<simulation_setup::Configurations>,
     /// Review comments pinned to sheets and the board, each stored as its own document.
     review_comments: Arc<review_comments::Comments>,
+    /// Whether the stored project owns its `comments` folder. It stays set after the last comment
+    /// is deleted, so a comment merged in from another branch is still read.
+    owns_comments: bool,
     /// Authored assembly variants of the board, sorted by stable variant ID and shared by Undo.
     assembly_variants: Arc<Vec<board::assembly::variants::Variant>>,
     /// Authored part groups, independent of membership.
@@ -7197,6 +7200,7 @@ impl Session {
     /// captured name. Storage adoption remains across Undo, preserves each snapshot's board
     /// identity/absence and retains a later root/folder choice made since the save began.
     /// Later created sheets retain their inspected compatibility IDs through occurrence adoption.
+    /// A saved claim on the `comments` folder also remains across Undo.
     /// The captured snapshot is replaced by the saved Arc so dirty-state comparisons stay valid.
     /// When both Arcs are already the same, only other history snapshots may need adoption.
     /// If anything changes, the edit observer is told the current project as a new root.
@@ -7244,7 +7248,9 @@ impl Session {
                 }
                 next.numeric_id_high_water = Some(next.allocation_high_water().max(saved.allocation_high_water()));
             }
+            next.owns_comments |= saved.owns_comments;
             if occurrences_adopted
+                || next.owns_comments != project.owns_comments
                 || next.name != project.name
                 || next.layout != project.layout
                 || next.numeric_id_high_water != project.numeric_id_high_water
@@ -9037,6 +9043,7 @@ impl Session {
                     output_recipes: Arc::default(),
                     simulation_setups: Arc::default(),
                     review_comments: Arc::default(),
+                    owns_comments: false,
                     assembly_variants: Arc::default(),
                     part_groups: Arc::default(),
                     part_group_memberships: Arc::default(),
