@@ -104,18 +104,6 @@ impl Route {
         }
         (!route.legs.is_empty()).then_some(route)
     }
-
-    /// The length of the whole route in nanometres.
-    fn length(&self) -> f64 {
-        length(&self.points)
-    }
-
-    /// Points where the route changes direction without a contact. A bend at a contact stays
-    /// anyway, and whether a route passes it or ends there can change with the route.
-    fn corners(&self) -> usize {
-        let inner = self.points.windows(3).zip(self.fixed.iter().skip(1));
-        inner.filter(|(p, fixed)| !**fixed && cross(p[0], p[1], p[2]) != 0).count()
-    }
 }
 
 /// Twice the signed area of `a`, `b`, `c`; zero when they lie on one line.
@@ -426,25 +414,28 @@ fn addressed(
     }
 }
 
-/// Length, corners and segments of one net's straightened routes.
+/// The segments of one net's straightened routes. They are measured as they are stored, so one
+/// run's result reads the same as the next run's start.
 #[derive(Default)]
-struct Totals {
-    length_nm: f64,
-    corners: usize,
-    segments: usize,
-}
+struct Totals(Vec<Track>);
 
 impl Totals {
-    /// Add one route in its current shape.
-    fn add(&mut self, route: &Route, segments: usize) {
-        self.length_nm += route.length();
-        self.corners += route.corners();
-        self.segments += segments;
+    /// Points where exactly two segments of one layer end and the direction changes. A point
+    /// with more segments is a branch, not a corner.
+    fn corners(&self) -> usize {
+        let mut ends: BTreeMap<(Uuid, i64, i64), Vec<Point>> = BTreeMap::new();
+        for track in &self.0 {
+            for (at, away) in [(track.start, track.end), (track.end, track.start)] {
+                ends.entry((track.layer, at.x_nm, at.y_nm)).or_default().push(away);
+            }
+        }
+        ends.iter().filter(|&(&(_, x_nm, y_nm), away)| matches!(away[..], [a, b] if cross(a, Point { x_nm, y_nm }, b) != 0)).count()
     }
 
     /// The report's `before` or `after` object.
     fn value(&self) -> Value {
-        json!({"length_nm": self.length_nm.round() as i64, "corners": self.corners, "segments": self.segments})
+        let length_nm: f64 = self.0.iter().map(|track| length(&[track.start, track.end])).sum();
+        json!({"length_nm": length_nm.round() as i64, "corners": self.corners(), "segments": self.0.len()})
     }
 }
 
@@ -524,9 +515,10 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, query: &Clea
     let scene = Scene { query, chains: &chains, outline: view.outline_edges(), edge_clearance_nm, zones, view };
 
     let net_of = |route: &Route| query.objects()[route.unit].net.clone();
+    let stored = |route: &Route| chains.units[&route.unit].members.iter().map(|member| chains.tracks[&member.0].clone());
     let mut nets: BTreeMap<Option<String>, (Totals, Totals)> = BTreeMap::new();
     for route in &routes {
-        nets.entry(net_of(route)).or_default().0.add(route, chains.units[&route.unit].members.len());
+        nets.entry(net_of(route)).or_default().0.0.extend(stored(route));
     }
     let mut changed = BTreeMap::new();
     for _ in 0..MAX_ROUNDS {
@@ -545,11 +537,11 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, query: &Clea
         yield_unit().await;
         let members = &chains.units[&route.unit].members;
         if !route.changed {
-            nets.entry(net_of(route)).or_default().1.add(route, members.len());
+            nets.entry(net_of(route)).or_default().1.0.extend(stored(route));
             continue;
         }
         let records = records(&chains, route)?;
-        nets.entry(net_of(route)).or_default().1.add(route, records.kept.len() + records.fresh.len());
+        nets.entry(net_of(route)).or_default().1.0.extend(records.kept.iter().chain(records.fresh.iter().map(|(track, _)| track)).cloned());
         removed.extend(members.iter().map(|member| chains.tracks[&member.0].id));
         for track in records.kept {
             removed.remove(&track.id);
