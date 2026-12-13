@@ -4092,6 +4092,7 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_model_previews(&ctx);
         let before = self.frame_state();
+        self.end_library_pin_highlight();
         self.sync_style(&ctx);
         // The window showing open command search draws it in place of its ribbon control.
         pcbcraft_chrome::controls::set_command_search_window(

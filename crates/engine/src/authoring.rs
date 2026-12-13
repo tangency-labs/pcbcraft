@@ -602,6 +602,14 @@ pub enum Action {
 }
 
 impl Item {
+    /// Exchange the active unit's objects for those of the other unit `unit`. Returns false and
+    /// changes nothing when no other unit has that name.
+    pub fn show_unit(&mut self, unit: &str) -> bool {
+        let Some((unit, objects)) = self.other_units.remove_entry(unit) else { return false };
+        self.other_units.insert(std::mem::replace(&mut self.unit, unit), std::mem::replace(&mut self.objects, objects));
+        true
+    }
+
     /// The library-item document format this draft carries (read by tests outside this module).
     #[cfg(test)]
     pub(crate) fn format(&self) -> &str {
@@ -1585,8 +1593,9 @@ impl Session {
                 let mut ball_grid_spec: Option<(u16, u16)> = None;
                 match action {
                     Action::SelectUnit { unit } => {
-                        let objects = next.other_units.remove(&unit).ok_or("Unknown symbol unit.")?;
-                        next.other_units.insert(std::mem::replace(&mut next.unit, unit), std::mem::replace(&mut next.objects, objects));
+                        if !next.show_unit(&unit) {
+                            return Err("Unknown symbol unit.".into());
+                        }
                     }
                     Action::AddUnit { unit } => {
                         if next.kind != Kind::Symbol || !footprint::valid_id(&unit) || unit == next.unit || next.other_units.contains_key(&unit) {
