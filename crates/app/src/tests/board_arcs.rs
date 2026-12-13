@@ -33,11 +33,18 @@ fn arc_board<'a>() -> (Harness<'a, PcbApp>, ArcTrack) {
     let arc = arcs(&h)[0].clone();
     let geometry = ArcGeometry::from_track(&arc).unwrap();
     for point in [arc.start, arc.end, geometry.midpoint()] {
-        let pos = at(&h, point);
-        assert!(h.get_by_label("PCB canvas").rect().contains(pos), "{point:?} projects off the canvas");
-        assert!(!h.state().views.active.canvas_cards.iter().any(|card| card.contains(pos)), "{point:?} is under a card");
+        assert_reachable(&h, point);
     }
     (h, arc)
+}
+
+/// Check that the pointer can reach a board point: it is on the canvas and under no floating card.
+#[track_caller]
+fn assert_reachable(h: &Harness<'_, PcbApp>, point: Point) {
+    let (pos, canvas) = (at(h, point), h.get_by_label("PCB canvas").rect());
+    assert!(canvas.contains(pos), "{point:?} projects to {pos:?}, off the canvas {canvas:?}");
+    let cards = &h.state().views.active.canvas_cards;
+    assert!(!cards.iter().any(|card| card.contains(pos)), "{point:?} at {pos:?} is under one of the cards {cards:?}");
 }
 
 /// The board's stored arcs in ID order.
@@ -143,13 +150,16 @@ fn circular_tracks_move_with_m_and_drag_in_one_step() {
     assert_ne!(dragged.center, moved.center, "the drag moved the arc");
 
     // Shift adds the straight track; M moves both through one mixed edit.
+    assert_reachable(&h, Point { x_nm: 2_540_000, y_nm: 5_080_000 });
     let track_pick = at(&h, Point { x_nm: 2_540_000, y_nm: 5_080_000 });
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
     h.hover_at(track_pick);
     h.run();
     for pressed in [true, false] {
         h.event(egui::Event::PointerButton { pos: track_pick, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::SHIFT });
         h.run();
     }
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
     assert_eq!(h.state().views.active.board.tracks.selected, BTreeSet::from([arc.id, track]));
     let revision = h.state().session.revision();
     h.key_press(egui::Key::M);
@@ -263,10 +273,17 @@ fn a_via_is_not_detached_from_its_track_on_an_arc_board() {
     let revision = h.state().session.revision();
     h.state_mut().views.active.board.tracks.selected = BTreeSet::from([via]);
     h.run();
-    drag_between(&mut h, joint, Point { x_nm: joint.x_nm - 1_270_000, y_nm: joint.y_nm });
+    let aside = Point { x_nm: joint.x_nm - 1_270_000, y_nm: joint.y_nm };
+    assert_reachable(&h, joint);
+    assert_reachable(&h, aside);
+    drag_between(&mut h, joint, aside);
     assert_eq!(h.state().message.as_deref(), Some(crate::board_canvas::ARC_VIA_NOTICE));
     assert_eq!(h.state().session.revision(), revision);
     h.state_mut().message = None;
+    // Dropping removed the pointer, and arrows nudge only while it is over the board.
+    let over = at(&h, aside);
+    h.hover_at(over);
+    h.run();
     h.key_press(egui::Key::ArrowLeft);
     h.run();
     assert_eq!(h.state().message.as_deref(), Some(crate::board_canvas::ARC_VIA_NOTICE));

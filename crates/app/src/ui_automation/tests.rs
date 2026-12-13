@@ -3181,11 +3181,12 @@ fn named_arc_properties_edit_width_and_layer() {
         let board = session.project().unwrap().boards().next().unwrap();
         let copper: Vec<_> = board.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
         let (top, bottom) = (copper[0], copper[1]);
+        let target = session.project().unwrap().board_target().unwrap().board;
         let id = uuid::Uuid::from_u128(1);
         session
             .apply(
                 SET_ARCS,
-                &json!({"arcs":[{"id":id,"layer":top,"width_nm":250_000,"center":{"x_nm":0,"y_nm":20_000_000},
+                &json!({"board":target,"arcs":[{"id":id,"layer":top,"width_nm":250_000,"center":{"x_nm":0,"y_nm":20_000_000},
                 "start":{"x_nm":2_540_000,"y_nm":20_000_000},"end":{"x_nm":0,"y_nm":22_540_000},"direction":"clockwise"}],
                 "expected_revision":session.revision()}),
             )
