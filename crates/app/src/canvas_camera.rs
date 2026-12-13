@@ -1038,12 +1038,12 @@ impl Camera {
     }
 
     /// Frame `region` at the largest scale that shows all of it in `rect`, or the whole sheet as
-    /// Fit does, for a picture without an editor. A small sheet is enlarged up to `zoom_limit`.
+    /// Fit does, for a picture without an editor. The caller keeps the region within the sheet's
+    /// coordinate range. A small sheet is enlarged up to `zoom_limit`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn frame_sheet(&mut self, project: &Project, region: Option<[Point; 2]>, rect: Rect, zoom_limit: f32) {
         let Some([min, max]) = region else { return self.fit_within(project, rect, PICTURE_MIN_ZOOM..=zoom_limit) };
-        // A region may span the whole coordinate range, which is wider than its type.
-        let points = |from: i64, to: i64| (i128::from(to) - i128::from(from)) as f32 / GRID_NM as f32 * theme::SCHEMATIC_GRID_SPACING;
+        let points = |from: i64, to: i64| (to - from) as f32 / GRID_NM as f32 * theme::SCHEMATIC_GRID_SPACING;
         let size = vec2(points(min.x_nm, max.x_nm), points(min.y_nm, max.y_nm));
         self.zoom = (rect.width() / size.x).min(rect.height() / size.y).clamp(PICTURE_MIN_ZOOM, MAX_ZOOM);
         self.center_on(Point { x_nm: min.x_nm.midpoint(max.x_nm), y_nm: min.y_nm.midpoint(max.y_nm) });
