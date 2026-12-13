@@ -545,3 +545,244 @@ fn preview_and_apply_scale_linearly_with_board_copper() {
     eprintln!("local footprint 8192/1024 track cost ratio {ratio:.2}");
     assert!(ratio < 24.0, "8x the copper cost {ratio:.1}x; a nested pad-by-track scan would cost about 64x");
 }
+
+/// A native footprint placed directly with `pcb.place_footprint` (no explicit `board.assignments`
+/// entry) can be previewed, applied, saved/reopened offline, and undone; explicit assignment
+/// mismatches are still refused.
+#[test]
+fn placed_native_footprint_without_explicit_assignment_previews_and_applies() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let (id, symbol_id) = {
+        let project = session.project().unwrap();
+        (project.components().next().unwrap().id(), project.symbols().first().unwrap().id())
+    };
+    session
+        .apply(
+            crate::PLACE_FOOTPRINT,
+            &json!({
+                "symbol": symbol_id,
+                "definition": "resistor-0603",
+                "x_nm": 0,
+                "y_nm": 0,
+                "mapping": {"1": "1", "2": "2"},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    assert!(session.project().unwrap().package_assignments().is_empty(), "pcb.place_footprint leaves board.assignments empty");
+
+    let before = session.snapshot().unwrap();
+    let before_bytes = encode_documents(before.clone()).unwrap();
+    let before_rev = session.revision();
+    let ordinal = part_instance_key(&id).unwrap();
+    let placement = before.board.footprint_for_part_instance(ordinal).unwrap();
+    let pinned = before.board.definition_for(placement).unwrap();
+    let mut draft = Draft::from_footprint(pinned).unwrap();
+    for primitive in draft.objects.values_mut() {
+        if let Primitive::Pad { pad } = primitive
+            && pad.number == "1"
+        {
+            pad.width_nm += 250_000;
+        }
+    }
+    let draft_json = serde_json::to_value(&draft).unwrap();
+
+    let preview = session.execute(PREVIEW_LOCAL_FOOTPRINT, &json!({"part_instance":id,"item":draft_json,"expected_revision":before_rev})).unwrap();
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["revision"], before_rev);
+    assert!(preview["delta"].is_object());
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+
+    let applied = session.execute(APPLY_LOCAL_FOOTPRINT, &json!({"part_instance":id,"item":draft_json,"expected_revision":before_rev})).unwrap();
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["revision"], before_rev + 1);
+    assert!(applied["local_footprint"]["library"].as_str().unwrap().starts_with("project-"));
+
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
+
+    // An explicit assignment entry still takes precedence and triggers the mismatch refusal.
+    Arc::make_mut(&mut Arc::make_mut(session.project.as_mut().unwrap()).board).assignments.insert(
+        ordinal,
+        crate::board::assignment::Assignment {
+            component: ordinal,
+            library: "basic-components".into(),
+            definition: "resistor-0402".into(),
+            definition_revision: 1,
+            mapping: crate::board::parse_mapping(&json!({"1":"1","2":"2"})).unwrap(),
+            unconnected_pads: Vec::new(),
+        },
+    );
+    let rev = session.revision();
+    for command in [PREVIEW_LOCAL_FOOTPRINT, APPLY_LOCAL_FOOTPRINT] {
+        let err = session.execute(command, &json!({"part_instance":id,"item":draft_json,"expected_revision":rev})).unwrap_err();
+        assert!(
+            matches!(&err, CommandError::InvalidParams(msg) if msg.contains("Placed footprint and current package choice differ")),
+            "{command}: {err:?}"
+        );
+    }
+}
+
+/// Footprints carrying project-embedded packaged assets (such as KiCad-imported reference images)
+/// can be previewed, applied, and roundtripped while their payloads exist in the project;
+/// standalone `export_native()` still refuses packaged assets and missing payloads are rejected.
+#[test]
+fn packaged_reference_image_footprint_previews_and_applies_while_standalone_export_refuses() {
+    use crate::{
+        board::footprint_assets::{Asset, MediaType, ReferenceImage, Storage},
+        persistence::assets,
+        schematic::Point,
+    };
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let id = session.project().unwrap().components().next().unwrap().id();
+    session
+        .apply(
+            ASSIGN_FOOTPRINT,
+            &json!({
+                "component": id,
+                "library": "basic-components",
+                "definition": "resistor-0603",
+                "definition_revision": 4,
+                "mapping": {"1": "1", "2": "2"},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    session.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":id,"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+
+    // Attach a valid packaged reference-image asset to the pinned footprint and store its payload.
+    let ordinal = part_instance_key(&id).unwrap();
+    let (path, sha256) = {
+        let project = Arc::make_mut(session.project.as_mut().unwrap());
+        let (path, sha256) = assets::store(Arc::make_mut(&mut project.asset_payloads), b"\x89PNG\r\n\x1a\npackaged-image".to_vec()).unwrap();
+        let key = project.package_assignments()[&ordinal].key();
+        let mut with_asset = (**project.board.definitions.get(&key).unwrap()).clone();
+        with_asset.format = crate::board::definition::CURRENT_FORMAT.into();
+        with_asset.assets.push(Asset {
+            id: "image-1".into(),
+            sha256: sha256.clone(),
+            media_type: MediaType::Png,
+            storage: Storage::Packaged,
+            path: path.clone(),
+        });
+        with_asset.reference_images.push(ReferenceImage {
+            asset: "image-1".into(),
+            source_layer: Some("F.Fab".into()),
+            center: Point { x_nm: 0, y_nm: 0 },
+            width_nm: 2_000_000,
+            height_nm: 1_000_000,
+            rotation_mdeg: Some(0),
+            opacity_ppm: None,
+            visible: None,
+        });
+        with_asset.validate().unwrap();
+        Arc::make_mut(&mut project.board).definitions.insert(key, Arc::new(with_asset));
+        (path, sha256)
+    };
+
+    let before = session.snapshot().unwrap();
+    let before_bytes = encode_documents(before.clone()).unwrap();
+    let before_rev = session.revision();
+    let draft = forked_widened_footprint(&session, &id, 200_000);
+    assert!(draft.export_native().is_err(), "standalone export_native must still reject packaged assets");
+
+    let draft_json = serde_json::to_value(&draft).unwrap();
+    let preview = session.execute(PREVIEW_LOCAL_FOOTPRINT, &json!({"part_instance":id,"item":draft_json,"expected_revision":before_rev})).unwrap();
+    assert_eq!(preview["applied"], false);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+
+    let applied = session.execute(APPLY_LOCAL_FOOTPRINT, &json!({"part_instance":id,"item":draft_json,"expected_revision":before_rev})).unwrap();
+    assert_eq!(applied["applied"], true);
+    let after = session.snapshot().unwrap();
+    let local_def = after.board.definition_for(after.board.footprint_for_part_instance(ordinal).unwrap()).unwrap();
+    assert_eq!(local_def.assets.len(), 1);
+    assert_eq!(local_def.assets[0].storage, Storage::Packaged);
+    assert_eq!(local_def.assets[0].path, path);
+    assert_eq!(local_def.assets[0].sha256, sha256);
+    assert_eq!(local_def.reference_images.len(), 1);
+
+    let saved = encode_documents(after).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
+
+    // A packaged asset referencing a payload absent from the project must be refused on preview and apply.
+    let mut missing = draft;
+    let unknown_digest = "f".repeat(64);
+    missing.assets[0].sha256 = unknown_digest.clone();
+    missing.assets[0].path = format!("assets/{unknown_digest}");
+    let missing_json = serde_json::to_value(&missing).unwrap();
+    let rev = session.revision();
+    let snap = session.snapshot().unwrap();
+    for command in [PREVIEW_LOCAL_FOOTPRINT, APPLY_LOCAL_FOOTPRINT] {
+        let err = session.execute(command, &json!({"part_instance":id,"item":missing_json,"expected_revision":rev})).unwrap_err();
+        assert!(
+            matches!(&err, CommandError::InvalidParams(msg) if msg.contains("missing or mismatched packaged footprint asset")),
+            "{command}: {err:?}"
+        );
+        assert_eq!(session.revision(), rev);
+        assert!(Arc::ptr_eq(&snap, &session.snapshot().unwrap()));
+    }
+}
+
+/// Preview runs the same non-publishing candidate preparation checks as Apply, so a board with a
+/// circular track refuses the footprint change on both Preview and Apply without mutating state.
+#[test]
+fn preview_and_apply_both_refuse_footprint_change_beside_unchanged_arc() {
+    use crate::{
+        board::arc::{ArcTrack, Direction, SET_ARCS, UNSUPPORTED},
+        schematic::Point,
+    };
+
+    let (mut session, _, first, _) = two_connector_board(false);
+    if session.project().unwrap().boards().next().unwrap().setup().is_none() {
+        session
+            .apply(
+                crate::INITIALIZE_BOARD_SETUP,
+                &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    let (board_id, front) = {
+        let project = session.project().unwrap();
+        let board = project.boards().next().unwrap();
+        let front = board
+            .setup()
+            .unwrap()
+            .layers()
+            .iter()
+            .find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper && layer.side == Some(crate::board::setup::Side::Front))
+            .unwrap()
+            .id;
+        (project.board_target().unwrap().board, front)
+    };
+    let arc = ArcTrack {
+        id: uuid::Uuid::from_u128(0xa11c),
+        layer: front,
+        width_nm: 250_000,
+        center: Point { x_nm: 0, y_nm: 20_000_000 },
+        start: Point { x_nm: 5_000_000, y_nm: 20_000_000 },
+        end: Point { x_nm: 0, y_nm: 25_000_000 },
+        direction: Direction::Clockwise,
+    };
+    session.apply(SET_ARCS, &json!({"board":board_id,"expected_revision":session.revision(),"arcs":[arc]})).unwrap();
+
+    let draft_json = serde_json::to_value(forked_widened_footprint(&session, &first, 250_000)).unwrap();
+    let before = session.snapshot().unwrap();
+    let rev = session.revision();
+    for command in [PREVIEW_LOCAL_FOOTPRINT, APPLY_LOCAL_FOOTPRINT] {
+        let err = session.execute(command, &json!({"part_instance":first,"item":draft_json,"expected_revision":rev})).unwrap_err();
+        assert!(matches!(&err, CommandError::Unavailable(msg) if msg.contains(UNSUPPORTED)), "{command}: {err:?}");
+        assert_eq!(session.revision(), rev);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+}

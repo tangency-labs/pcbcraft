@@ -62,6 +62,7 @@ struct LocalTarget {
     project: uuid::Uuid,
     part_instance: String,
     reference: String,
+    source_footprint: pcbcraft_engine::library::sources::Key,
     return_view: crate::ViewId,
 }
 #[derive(Debug)]
@@ -861,6 +862,12 @@ impl PcbApp {
                         project: project.id(),
                         part_instance: footprint.component,
                         reference: footprint.reference.into_owned(),
+                        source_footprint: pcbcraft_engine::library::sources::Key {
+                            library: definition.library.clone(),
+                            kind: pcbcraft_engine::library::sources::Kind::Footprint,
+                            id: definition.id.clone(),
+                            revision: definition.revision,
+                        },
                         return_view,
                     })
                 });
@@ -875,6 +882,56 @@ impl PcbApp {
         }
         self.place_library_document(&Context::default(), id, pcbcraft_chrome::workspace::Placement::Here)
     }
+    /// Resolve the Layout destination for applying a forked footprint draft before committing.
+    /// Keeps the original pane and its camera when it still exists; otherwise falls back to a
+    /// surviving Layout pane, a surviving pane showing this draft, or a surviving focused pane.
+    fn local_footprint_return_destination(&self, document: u64, return_view: crate::ViewId) -> Option<(crate::editor_layout::HostId, crate::ViewId)> {
+        if let Some(host) = self.views.owner(return_view) {
+            return Some((host, return_view));
+        }
+        let mut host_order = Vec::with_capacity(self.views.hosts.len());
+        for host in [self.views.host, self.views.main].into_iter().chain(self.views.hosts.keys().copied()) {
+            if !host_order.contains(&host) && self.views.hosts.contains_key(&host) {
+                host_order.push(host);
+            }
+        }
+        let views_in = |host: crate::editor_layout::HostId| {
+            let layout = &self.views.hosts[&host].layout;
+            let mut views = layout.visible_views();
+            for view in layout.views() {
+                if !views.contains(&view) {
+                    views.push(view);
+                }
+            }
+            views
+        };
+        for &host in &host_order {
+            if let Some(view) = views_in(host)
+                .into_iter()
+                .find(|&view| self.views.view(view).is_some_and(|editor| editor.workspace == crate::Workspace::Board && !editor.auxiliary()))
+            {
+                return Some((host, view));
+            }
+        }
+        for &host in &host_order {
+            if let Some(view) =
+                views_in(host).into_iter().find(|&view| self.views.view(view).is_some_and(|editor| editor.definition == Some(document)))
+            {
+                return Some((host, view));
+            }
+        }
+        for &host in &host_order {
+            let focused = self.views.hosts[&host].focused;
+            if self.views.owner(focused) == Some(host) {
+                return Some((host, focused));
+            }
+            if let Some(first) = views_in(host).into_iter().next() {
+                return Some((host, first));
+            }
+        }
+        None
+    }
+
     /// Apply a layout-forked footprint draft to its part instance in one project undo step and return to the layout.
     pub(super) fn apply_local_footprint_document(&mut self, ctx: &Context, id: u64, expected_revision: Option<u64>) -> Result<(), String> {
         if !matches!(self.dialog, Dialog::None) {
@@ -905,6 +962,23 @@ impl PcbApp {
         if project.id() != target.project {
             return Err("Open the original project before applying this local footprint variant.".into());
         }
+        let current_footprint = project.footprint_assignments().into_iter().find_map(|assignment| {
+            if assignment["component"].as_str() != Some(target.part_instance.as_str()) {
+                return None;
+            }
+            Some(pcbcraft_engine::library::sources::Key {
+                library: assignment["library"].as_str()?.to_owned(),
+                kind: pcbcraft_engine::library::sources::Kind::Footprint,
+                id: assignment["definition"].as_str()?.to_owned(),
+                revision: u32::try_from(assignment["definition_revision"].as_u64()?).ok()?,
+            })
+        });
+        if current_footprint.as_ref() != Some(&target.source_footprint) {
+            return Err("This footprint draft is stale because the part instance's footprint changed; fork the current footprint again.".into());
+        }
+        let (host, return_view) = self
+            .local_footprint_return_destination(id, target.return_view)
+            .ok_or("No open editor pane is available to return to the board layout.")?;
         let item = serde_json::to_value(doc.session.snapshot().as_ref()).map_err(|error| error.to_string())?;
         let params = json!({
             "part_instance": target.part_instance,
@@ -915,21 +989,19 @@ impl PcbApp {
         let reference = applied["reference"].as_str().unwrap_or(&target.reference);
         let _ = self.library_editors.close(id, true);
         self.library_editors.notice = None;
-        if let Some(host) = self.views.owner(target.return_view) {
-            let previous = self.views.host;
-            self.bind_editor_host(host);
-            self.activate_editor(ctx, target.return_view);
-            if self.views.active.id() == target.return_view {
-                self.views.active.switch(crate::Workspace::Board, &self.session);
-                self.views.active.release_input();
-            }
-            if host == self.views.main {
-                self.home = false;
-            }
-            self.bind_editor_host(previous);
-            if host != previous {
-                ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
-            }
+        let previous = self.views.host;
+        self.bind_editor_host(host);
+        self.activate_editor(ctx, return_view);
+        if self.views.active.id() == return_view {
+            self.views.active.switch(crate::Workspace::Board, &self.session);
+            self.views.active.release_input();
+        }
+        if host == self.views.main {
+            self.home = false;
+        }
+        self.bind_editor_host(previous);
+        if host != previous {
+            ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
         }
         self.views.sync(&self.session);
         self.sync_library_focus();

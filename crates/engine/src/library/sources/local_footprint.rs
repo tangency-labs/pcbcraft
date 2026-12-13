@@ -1,11 +1,6 @@
 //! Fork and apply project-local footprint variants to one part instance without editing any external library.
 use super::{Key, Kind, Reference, ResolvedPart, inventory::Inventory};
-use crate::{
-    CommandError, Session,
-    board::{definition::FootprintDefinition, footprint_delta},
-    part_groups::part_instance_key,
-    part_instances::Selection,
-};
+use crate::{CommandError, Session, board::footprint_delta, part_groups::part_instance_key, part_instances::Selection};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -30,11 +25,11 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     if item.kind != crate::authoring::Kind::Footprint {
         return Err(CommandError::InvalidParams("Project-only variants apply only to footprint items.".into()));
     }
-    let native = item.export_native().map_err(CommandError::InvalidParams)?;
-    let mut derived: FootprintDefinition = serde_json::from_value(native).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+    let mut derived = item.export_project_footprint(&project.asset_payloads).map_err(CommandError::InvalidParams)?;
 
     let placement = project.board.footprint_for_part_instance(instance.ordinal);
-    let assignment = project.package_assignments().get(&instance.ordinal);
+    let effective_assignments = project.effective_package_assignments();
+    let assignment = effective_assignments.get(&instance.ordinal);
     if let Some(placement) = placement {
         if placement.library.is_none() || placement.mapping.is_none() {
             return Err(CommandError::InvalidParams(
@@ -210,6 +205,8 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
 
     if apply {
         session.change(candidate)?;
+    } else {
+        session.prepare_change_with_relocated_anchors(candidate, &std::collections::BTreeMap::new())?;
     }
 
     Ok(json!({

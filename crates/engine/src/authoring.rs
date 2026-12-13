@@ -1422,6 +1422,16 @@ impl Item {
         }
         Ok(value)
     }
+
+    /// Export a native footprint definition for pinning inside a project, retaining packaged
+    /// footprint assets only when their content-addressed payloads exist in `payloads`.
+    /// Standalone external exports still go through [`Self::export_native`].
+    pub(crate) fn export_project_footprint(&self, payloads: &crate::persistence::assets::Payloads) -> Result<footprint::FootprintDefinition, String> {
+        self.encode()?;
+        let definition = self.footprint()?;
+        crate::persistence::assets::check_references(&definition, payloads)?;
+        Ok(definition)
+    }
 }
 
 /// One definition's history has monotonic runtime revisions and allocation counters outside undo.
