@@ -16,6 +16,11 @@ fn apply(session: &mut Session, command: &str, mut params: Value) {
 /// Two 0402 resistors placed on a two-layer board, their first terminals joined in net LINK,
 /// with an accepted baseline and a closed outline from (-5, -5) mm to (25, 35) mm.
 fn two_resistors() -> Session {
+    resistors(false)
+}
+
+/// [`two_resistors`], with the second terminals joined in net SIG too when `second_net` is set.
+fn resistors(second_net: bool) -> Session {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     for index in 0..2 {
@@ -40,6 +45,11 @@ fn two_resistors() -> Session {
     let project = s.project().unwrap();
     let at = project.terminal_position(project.symbols[0].terminals()[0]).unwrap();
     apply(&mut s, crate::net_labels::ADD, json!({"name":"LINK","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    for index in 0..if second_net { 2 } else { 0 } {
+        let project = s.project().unwrap();
+        let at = project.terminal_position(project.symbols[index].terminals()[1]).unwrap();
+        apply(&mut s, crate::net_labels::ADD, json!({"name":"SIG","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    }
     apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
     apply(&mut s, INITIALIZE_BASELINE, json!({}));
     outline(&mut s);
@@ -202,6 +212,111 @@ fn a_classed_net_gets_its_own_class_block_and_via() {
     let structure_vias = dsn.lines().find(|line| line.starts_with("    (via ")).unwrap();
     assert!(structure_vias.ends_with(" Via_900_400)"), "{structure_vias}");
     assert!(!dsn.contains("    (class default LINK"), "a classed net is not also in the default class: {dsn}");
+}
+
+/// Findings of one kind.
+fn findings<'a>(report: &'a Value, kind: &str) -> Vec<&'a Value> {
+    report["findings"].as_array().unwrap().iter().filter(|finding| finding["kind"] == kind).collect()
+}
+
+/// Two classes that write the same rules share one block named after both. A spacing rule that
+/// differs between them is not written, so it does not split the block, and is reported with
+/// its nets.
+#[test]
+fn classes_with_equal_written_rules_share_a_block() {
+    let mut s = resistors(true);
+    let edge = view(&s).effective_rules().values.edge_clearance_nm + 100_000;
+    for (name, extra) in [("Alpha", None), ("Beta", Some(edge))] {
+        let mut rules = json!({"preferred_track_width_nm":400_000,"clearance_nm":300_000});
+        if let Some(edge) = extra {
+            rules["edge_clearance_nm"] = json!(edge);
+        }
+        apply(&mut s, crate::net_classes::CREATE, json!({"name":name,"rules":rules}));
+    }
+    for (terminal, name) in [("1", "Alpha"), ("2", "Beta")] {
+        let project = s.project().unwrap();
+        let class = project.net_classes().definitions.iter().find(|class| class.name == name).unwrap().id;
+        let anchor = Anchor {
+            kind: AnchorKind::Terminal,
+            project: project.id,
+            scope: project.net_scope(),
+            occurrence: Uuid::nil(),
+            object: *project.components.keys().next().unwrap(),
+            terminal: terminal.into(),
+        };
+        apply(&mut s, crate::nets::SET_CLASSES, json!({"target":ClassTarget::Derived{anchor},"classes":[class]}));
+    }
+    let report = export(&mut s);
+    let dsn = text(&report);
+    assert_eq!(report["counts"]["classes"], 1, "{dsn}");
+    assert_eq!(dsn.matches("    (class ").count(), 1, "{dsn}");
+    let block = dsn.lines().find(|line| line.starts_with("    (class ")).unwrap();
+    assert!(block.starts_with("    (class Alpha+Beta ") && block.contains(" LINK") && block.contains(" SIG"), "{block}");
+    let own: Vec<_> = findings(&report, "rule_left_out").into_iter().filter(|finding| finding.get("nets").is_some()).collect();
+    assert_eq!(own.len(), 1);
+    assert_eq!((&own[0]["rule"], &own[0]["value_nm"], &own[0]["nets"]), (&json!("edge_clearance_nm"), &json!(edge), &json!(["SIG"])));
+}
+
+/// Spacing rules the file has no place for are reported with their values, and change nothing
+/// in the text.
+#[test]
+fn unwritten_spacing_rules_are_reported() {
+    let mut s = two_resistors();
+    let before = text(&export(&mut s));
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let mut rules = view(&s).effective_rules().values;
+    rules.edge_clearance_nm = 450_000;
+    apply(
+        &mut s,
+        crate::board::rules::SET_RULES,
+        json!({"board":board,"rules":rules,"hole_spacing":{"hole_to_hole_nm":250_000,"hole_to_copper_nm":200_000}}),
+    );
+    let report = export(&mut s);
+    let reported: Vec<_> =
+        findings(&report, "rule_left_out").into_iter().map(|finding| (finding["rule"].clone(), finding["value_nm"].clone())).collect();
+    let expected = [("edge_clearance_nm", 450_000), ("hole_to_hole_nm", 250_000), ("hole_to_copper_nm", 200_000)];
+    assert_eq!(reported, expected.map(|(rule, value)| (json!(rule), json!(value))));
+    assert_eq!(text(&report), before);
+
+    rules.edge_clearance_nm = 0;
+    apply(&mut s, crate::board::rules::SET_RULES, json!({"board":board,"rules":rules}));
+    assert!(findings(&export(&mut s), "rule_left_out").iter().all(|finding| finding["rule"] != "edge_clearance_nm"));
+}
+
+/// The copper bridge of a net tie belongs to no pad, so it is not in the padstacks and is
+/// reported once for each placed footprint that has it.
+#[test]
+fn net_tie_copper_is_reported() {
+    use crate::{
+        board::{
+            definition::USER_ARTWORK_FORMAT,
+            pad_groups::Group,
+            user_artwork::{Artwork, LayerRef, LocalSide},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    use std::sync::Arc;
+    let mut s = two_resistors();
+    assert!(findings(&export(&mut s), "net_tie").is_empty());
+    let mut project = s.snapshot().unwrap();
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = USER_ARTWORK_FORMAT.to_owned();
+    definition.net_ties = vec![Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::NetTie { id: "bridge".into() } },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: Point { x_nm: -500_000, y_nm: -100_000 }, max: Point { x_nm: 500_000, y_nm: 100_000 } },
+            stroke_nm: 0,
+            fill: Fill::Solid,
+        },
+    });
+    s.open_snapshot(project);
+    let report = export(&mut s);
+    let ties = findings(&report, "net_tie");
+    assert_eq!(ties.len(), 1);
+    assert_eq!(ties[0]["count"], 2, "both placements use the edited footprint");
 }
 
 /// Without a closed Board Outline there is no boundary to write, so the export is refused

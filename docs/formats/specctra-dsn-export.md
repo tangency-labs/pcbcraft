@@ -78,8 +78,8 @@ board-local nets. Each net's rules are resolved from its
 
 - Nets without a class go in the `default` class, with the board's preferred
   track width, clearance and via.
-- Nets whose classes resolve to the same rules share one class, named after
-  those classes (joined with `+` when a net has several). Its `rule` gives the
+- Nets whose classes give the same width, clearance and via share one class,
+  named after all those classes, joined with `+`. Its `rule` gives the
   preferred track width and clearance, and `use_via` names a via padstack with
   the preferred via diameter.
 - A net whose class rules conflict is written in the `default` class and
@@ -105,6 +105,8 @@ Nothing is dropped silently. A Board Outline with arc edges is refused. These ar
 | `track`, `arc`, `via`, `teardrop` | Existing copper; the `wiring` section is empty, so locked copper is not written as fixed wiring yet |
 | `zone`, `pour_keepout`, `footprint_rule_area` | Zones and keepouts; Specctra keepouts are a follow-up |
 | `outline_contour`, `open_outline` | Further closed outline contours (cut-outs or separate pieces) and open outline paths |
+| `net_tie` | Copper bridges of net ties inside footprints, which belong to no pad |
+| `rule_left_out` | Copper-to-edge clearance and hole spacing, with `rule` and `value_nm`; `nets` when a net class sets its own value |
 | `non_plated_hole`, `mechanical_slot` | Footprint holes without copper |
 | `single_pad_net` | Nets with one pad on the board; the pad is written without a net, since there is nothing to connect |
 | `plane_layer` | A copper layer with the plane role, written as a signal layer |
@@ -116,4 +118,4 @@ Nothing is dropped silently. A Board Outline with arc edges is refused. These ar
 The text depends only on the board: the same board gives byte-identical
 output, including after saving and reopening it. Layers follow the stack order,
 placements and images follow the board's footprint order, nets follow the
-board's net order, and classes follow their class identities.
+board's net order, and classes follow their rule values.

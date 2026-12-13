@@ -13,6 +13,7 @@ use super::{
     definition::PadShape,
     fabrication::{Output, file_part},
     setup::{CopperRole, LayerPurpose, Stratum},
+    user_artwork::CopperOwner,
     view::{BoardView, CopperLayers, PadLand},
 };
 use crate::{CommandError, Session, net_classes::Property, schematic::Point};
@@ -239,10 +240,25 @@ fn left_out(findings: &mut Vec<Value>, kind: &str, count: usize, what: &str) {
     }
 }
 
-/// Routing dimensions of one Specctra class, with the PCBcraft classes it stands for.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Report one spacing rule the file cannot state. `nets` limits it to those nets; without any it
+/// is the board's own rule.
+fn rule_left_out(findings: &mut Vec<Value>, rule: &str, value_nm: i64, what: &str, nets: &[String]) {
+    if value_nm <= 0 {
+        return;
+    }
+    let mut finding = json!({"kind":"rule_left_out","rule":rule,"value_nm":value_nm});
+    let scope = if nets.is_empty() { String::new() } else { format!(" for {}", nets.join(", ")) };
+    finding["message"] = json!(format!("The router does not receive the {what} of {} µm{scope}.", um(value_nm)));
+    if !nets.is_empty() {
+        finding["nets"] = json!(nets);
+    }
+    findings.push(finding);
+}
+
+/// The routing rules written for one Specctra class. Nets with equal rules share a class,
+/// whichever PCBcraft classes the rules came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ClassRules {
-    classes: Vec<Uuid>,
     width_nm: i64,
     clearance_nm: i64,
     via: (i64, i64),
@@ -341,12 +357,17 @@ impl BoardView<'_> {
         let mut image_by_body: BTreeMap<String, usize> = BTreeMap::new();
         let mut places: Vec<Vec<String>> = Vec::new();
         let mut nets: BTreeMap<usize, (Option<String>, Vec<String>)> = BTreeMap::new();
-        let (mut placed, mut holes, mut slots, mut rule_areas) = (0, 0, 0, 0);
+        let (mut placed, mut holes, mut slots, mut rule_areas, mut net_ties) = (0, 0, 0, 0, 0);
         for footprint in self.footprints() {
             placed += 1;
             holes += footprint.non_plated_holes.len();
             slots += footprint.mechanical_slots.len();
             rule_areas += self.footprint_definition(&footprint.id).map_or(0, |definition| definition.rule_areas.len());
+            let ties = footprint.user_graphics.iter().filter_map(|graphic| match &graphic.copper_owner {
+                Some(CopperOwner::NetTie { id }) => Some(id),
+                _ => None,
+            });
+            net_ties += ties.collect::<BTreeSet<_>>().len();
             // A `-` in a component name would make the `component-pin` references ambiguous.
             let component = component_names.allocate(&footprint.reference.replace('-', "_"), &footprint.id.replace('-', "_"));
             renamed(&mut findings, "component", &footprint.reference, &component);
@@ -411,6 +432,7 @@ impl BoardView<'_> {
         left_out(&mut findings, "non_plated_hole", holes, "non-plated footprint holes");
         left_out(&mut findings, "mechanical_slot", slots, "mechanical footprint slots");
         left_out(&mut findings, "footprint_rule_area", rule_areas, "footprint rule areas");
+        left_out(&mut findings, "net_tie", net_ties, "net-tie copper bridges inside footprints");
         left_out(&mut findings, "track", self.tracks().len(), "existing tracks");
         left_out(&mut findings, "arc", self.arc_tracks().len(), "existing circular tracks");
         left_out(&mut findings, "via", self.vias().len(), "existing vias");
@@ -426,7 +448,10 @@ impl BoardView<'_> {
         let net_rules = NetRules::new(self, self.effective_rules()).map_err(|error| error.to_string())?;
         let mut net_names = Names::default();
         let mut network = String::new();
-        let mut classes: BTreeMap<ClassRules, Vec<String>> = BTreeMap::new();
+        // The source class names and the nets of each distinct rule set.
+        let mut classes: BTreeMap<ClassRules, (BTreeSet<String>, Vec<String>)> = BTreeMap::new();
+        // Nets whose class sets its own copper-to-edge spacing.
+        let mut edges: BTreeMap<i64, Vec<String>> = BTreeMap::new();
         let mut unclassified = Vec::new();
         for (membership, (name, pins)) in &nets {
             let wanted = name.as_deref().unwrap_or_default();
@@ -442,17 +467,26 @@ impl BoardView<'_> {
             let resolved = policy.and_then(|policy| {
                 policy
                     .map(|applied| {
-                        Ok::<_, CommandError>(ClassRules {
-                            classes: applied.resolution.classes.clone(),
+                        let rules = ClassRules {
                             width_nm: applied.value(Property::PreferredTrackWidthNm)?,
                             clearance_nm: applied.value(Property::ClearanceNm)?,
                             via: (applied.value(Property::PreferredViaDiameterNm)?, applied.value(Property::PreferredViaDrillNm)?),
-                        })
+                        };
+                        let name = |id: &Uuid| project.net_classes().get(*id).map_or_else(|| id.to_string(), |definition| definition.name.clone());
+                        let names: Vec<_> = applied.resolution.classes.iter().map(name).collect();
+                        Ok::<_, CommandError>((rules, names, applied.value(Property::EdgeClearanceNm)?))
                     })
                     .transpose()
             });
             match resolved {
-                Ok(Some(class)) => classes.entry(class).or_default().push(net),
+                Ok(Some((class, names, edge))) => {
+                    if edge != rules.edge_clearance_nm {
+                        edges.entry(edge).or_default().push(net.clone());
+                    }
+                    let (sources, members) = classes.entry(class).or_default();
+                    sources.extend(names);
+                    members.push(net);
+                }
                 Ok(None) => unclassified.push(net),
                 Err(error) => {
                     findings.push(json!({"kind":"class_rules","net":net,
@@ -461,6 +495,14 @@ impl BoardView<'_> {
                 }
             }
         }
+        let edge = ("edge_clearance_nm", "copper-to-edge clearance");
+        rule_left_out(&mut findings, edge.0, rules.edge_clearance_nm, edge.1, &[]);
+        for (value, nets) in &edges {
+            rule_left_out(&mut findings, edge.0, *value, edge.1, nets);
+        }
+        let hole_spacing = self.effective_rules().hole_spacing;
+        rule_left_out(&mut findings, "hole_to_hole_nm", hole_spacing.hole_to_hole_nm.unwrap_or(0), "hole-to-hole spacing", &[]);
+        rule_left_out(&mut findings, "hole_to_copper_nm", hole_spacing.hole_to_copper_nm.unwrap_or(0), "hole-to-copper spacing", &[]);
         let mut class_names = Names::default();
         class_names.reserve(DEFAULT_CLASS);
         let mut vias = vec![default_via_name.clone()];
@@ -477,13 +519,8 @@ impl BoardView<'_> {
         if !unclassified.is_empty() {
             network.push_str(&class_block(DEFAULT_CLASS, &unclassified, &default_via_name, rules.preferred_track_width_nm, rules.clearance_nm));
         }
-        for (class, members) in &classes {
-            let wanted: Vec<_> = class
-                .classes
-                .iter()
-                .map(|id| project.net_classes().get(*id).map_or_else(|| id.to_string(), |definition| definition.name.clone()))
-                .collect();
-            let wanted = wanted.join("+");
+        for (class, (sources, members)) in &classes {
+            let wanted = sources.iter().map(String::as_str).collect::<Vec<_>>().join("+");
             let name = class_names.allocate(&wanted, "Class");
             renamed(&mut findings, "net class", &wanted, &name);
             let via = if class.via == default_via { default_via_name.clone() } else { via_name(&mut padstacks, class.via) };
