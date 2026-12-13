@@ -306,6 +306,8 @@ impl State {
         }
         if self.tool.take().is_some() {
             self.reshape = None;
+            // The prepared code belongs to the tool; keeping it would go on showing its preview.
+            self.code = None;
             return true;
         }
         let had = !self.selection().is_empty();
