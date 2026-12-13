@@ -70,6 +70,23 @@ pub(super) struct Options {
     error: Option<String>,
 }
 
+/// The IDs of all selected copper: straight tracks, vias and circular arcs.
+pub(super) fn copper(items: &BoardSelection) -> BTreeSet<Uuid> {
+    items.tracks.iter().chain(&items.vias).chain(&items.arcs).copied().collect()
+}
+
+/// What Paste Options says the copied `fragment` holds.
+fn summary(fragment: &BoardFragment) -> String {
+    let (footprints, drawings, tracks, vias) = fragment.counts();
+    let arcs = fragment.arc_count();
+    let count = |count: usize, what: &str| format!("{count} {what}{}", if count == 1 { "" } else { "s" });
+    let mut parts = vec![count(footprints, "footprint"), count(drawings, "graphic"), count(tracks, "track"), count(vias, "via")];
+    if arcs > 0 {
+        parts.insert(3, count(arcs, "circular track"));
+    }
+    parts.join(" · ")
+}
+
 /// Collect editing selections, never correspondence highlights. Unknown copper identities remain
 /// in the request so validation fails rather than silently omitting a stale selected object.
 pub(super) fn selection(state: &BoardState, project: &Project) -> BoardSelection {
@@ -359,14 +376,7 @@ impl PcbApp {
         let mut apply = false;
         let mut cancel = false;
         let dismissed = shell::scrolling_dialog_width(ctx, "board_paste_options", "PCB Paste Options", 520., |ui| {
-            let (fp, drawings, tracks, vias) = draft.fragment.counts();
-            ui.label(format!(
-                "{fp} footprint{} · {drawings} graphic{} · {tracks} track{} · {vias} via{}",
-                if fp == 1 { "" } else { "s" },
-                if drawings == 1 { "" } else { "s" },
-                if tracks == 1 { "" } else { "s" },
-                if vias == 1 { "" } else { "s" }
-            ));
+            ui.label(summary(&draft.fragment));
             if !draft.fragment.circuits().is_empty() {
                 let original = draft.fragment.source_project() == project.id();
                 ui.add_enabled(original, egui::Checkbox::new(&mut draft.options.reuse_components, "Reuse original unplaced components"));

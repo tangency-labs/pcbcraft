@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// board with circular tracks; the canvas refuses the gesture before it starts a preview.
 pub(super) const ARC_FOOTPRINT_NOTICE: &str =
     "Footprints can't be moved, rotated or flipped on a board with circular tracks yet. Arcs, tracks and vias can still be moved.";
-/// Contact-preserving moves cover straight copper only, so on an arc board a via leaves its track.
-pub(super) const ARC_VIA_NOTICE: &str = "On a board with circular tracks, a moved via can't carry the track attached to it. Select the attached track as well, or select the connected copper with U.";
+/// Contact-preserving moves cover straight copper only, so on an arc board a via leaves what is attached.
+pub(super) const ARC_VIA_NOTICE: &str = "On a board with circular tracks, a moved via can't carry the track or arc attached to it. Select the attached copper as well, or select the connected copper with U.";
 /// Drag Track reshapes straight tracks; a circular arc moves as a whole instead.
 pub(super) const ARC_DRAG_NOTICE: &str = "Drag Track works on straight tracks. Press M to move a circular track.";
 
@@ -614,8 +614,9 @@ pub(super) fn show(
     }
     // Selected circular arcs turn in place through the engine's exact quarter-turn transform when
     // no footprint is selected; a mixed copper selection or Flip is refused with a notice.
+    let others = state.drawing.any_selected() || state.zones.any_selected();
     let arc_turn = (enabled && !cancelled && !lost_focus && state.draft.is_none() && state.selection.is_empty() && (rotating || flipping))
-        .then(|| source.and_then(|source| crate::board_tracks::arc_turn(project, &state.tracks.selected, rotation, flipping, source)))
+        .then(|| source.and_then(|source| crate::board_tracks::arc_turn(project, &state.tracks.selected, others, rotation, flipping, source)))
         .flatten();
     let (rotating, flipping) = if let Some(turn) = arc_turn {
         match turn {
@@ -2362,8 +2363,8 @@ fn segment_in_box(a: egui::Pos2, b: egui::Pos2, window: egui::Rect) -> bool {
     true
 }
 
-/// Copper, zone and graphic marquee hits follow physical strokes (sampled along circular arcs) and via circles, respecting hidden layers
-/// and category filters. A containment box requires the complete object; crossing needs one contact.
+/// Copper, zone and graphic marquee hits follow physical strokes, exact circular arcs and via circles,
+/// respecting hidden layers and category filters. A containment box requires the complete object; crossing needs one contact.
 #[allow(clippy::too_many_arguments)]
 fn geometry_for_box(
     project: BoardView<'_>,
@@ -2412,7 +2413,7 @@ fn geometry_for_box(
         .arc_tracks()
         .iter()
         .filter(|a| filters.tracks && !state.hidden_layers.contains(&a.layer.to_string()))
-        .filter(|a| crate::board_tracks::arc_screen_points(a, camera, rect).is_some_and(|points| stroke(points, false, radius(a.width_nm))))
+        .filter(|a| crate::board_tracks::arc_in_box(a, camera, rect, window, crossing))
         .map(|a| a.id)
         .collect();
     let zones = project

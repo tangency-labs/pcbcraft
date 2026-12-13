@@ -204,7 +204,7 @@ fn circular_tracks_rotate_and_refuse_flip() {
     let revision = h.state().session.revision();
     h.key_press(egui::Key::R);
     h.run();
-    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("no straight tracks")), "{:?}", h.state().message);
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("nothing else is selected")), "{:?}", h.state().message);
     assert_eq!(h.state().session.revision(), revision);
     h.state_mut().run("edit.undo", &json!({}));
     h.state_mut().run("edit.undo", &json!({}));
@@ -298,4 +298,71 @@ fn a_via_is_not_detached_from_its_track_on_an_arc_board() {
     assert_eq!(h.state().session.revision(), revision + 1);
     let board = h.state().session.project().unwrap().boards().next().unwrap();
     assert_eq!(board.vias()[0].at, board.tracks().iter().find(|t| t.id == track).unwrap().start, "the pair stays joined");
+}
+
+/// A via on the end of an unselected arc isn't nudged away from it; with the arc selected too,
+/// both move.
+#[test]
+fn a_via_is_not_detached_from_an_arc_end() {
+    let (mut h, arc) = arc_board();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at":arc.start,"expected_revision":revision}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    let via = h.state().session.project().unwrap().boards().next().unwrap().vias()[0].id;
+    let revision = h.state().session.revision();
+    h.state_mut().views.active.board.tracks.selected = BTreeSet::from([via]);
+    let over = at(&h, arc.center);
+    h.hover_at(over);
+    h.run();
+    h.key_press(egui::Key::ArrowLeft);
+    h.run();
+    assert_eq!(h.state().message.as_deref(), Some(crate::board_canvas::ARC_VIA_NOTICE));
+    assert_eq!(h.state().session.revision(), revision);
+
+    h.state_mut().message = None;
+    h.state_mut().views.active.board.tracks.selected = BTreeSet::from([via, arc.id]);
+    h.run();
+    h.key_press(egui::Key::ArrowLeft);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    assert_eq!(board.vias()[0].at, board.arc_tracks()[0].start, "the pair stays joined");
+}
+
+/// Two arrow presses in one frame are checked one by one: the first puts the via on a track's
+/// end, so the second is refused like a press in a later frame.
+#[test]
+fn each_nudge_in_a_frame_checks_the_board_it_starts_from() {
+    let (mut h, _) = arc_board();
+    let step = h.state().views.active.camera.snap_nm();
+    let end = Point { x_nm: 2_540_000, y_nm: 2_540_000 };
+    add_track(&mut h, end, Point { x_nm: 2_540_000, y_nm: 7_620_000 });
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at":{"x_nm":end.x_nm - step,"y_nm":end.y_nm},"expected_revision":revision}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    let via = h.state().session.project().unwrap().boards().next().unwrap().vias()[0].id;
+    let revision = h.state().session.revision();
+    h.state_mut().views.active.board.tracks.selected = BTreeSet::from([via]);
+    let over = at(&h, end);
+    h.hover_at(over);
+    h.run();
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            h.input_mut().events.push(egui::Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+    }
+    h.run_steps(1);
+    h.run();
+    assert_eq!(h.state().message.as_deref(), Some(crate::board_canvas::ARC_VIA_NOTICE));
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().vias()[0].at, end);
 }

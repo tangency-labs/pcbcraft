@@ -160,9 +160,9 @@ arcs are selected and edited on the canvas through the same commands as MCP:
 - **Move.** **M**, a held drag on an arc, and the arrow-key nudge move the
   copper selection (arcs, straight tracks and vias, with any graphics or zones
   selected alongside them) rigidly in one
-  `pcb.move_items` edit. On a board with arcs, moving a via without the track
+  `pcb.move_items` edit. On a board with arcs, moving a via without the track or arc
   attached to it is refused, because contact-preserving moves cover straight
-  copper only; select the track as well.
+  copper only; select what is attached as well.
 - **Rotate.** **R** and **Shift+R** (or Layout › Modify › Rotate) turn a
   selection of arcs alone a quarter turn about the centre of their bounds in
   one `pcb.transform_arc_tracks` edit.
@@ -188,8 +188,8 @@ on a board with arcs:
 
 - moving, rotating or flipping footprints, alone or in a group, and the
   footprint transform fields in Properties;
-- Flip of arcs, and Rotate of a selection that mixes arcs with straight
-  tracks or vias;
+- Flip of arcs, and Rotate of a selection that mixes arcs with anything
+  else;
 - copper lock and via protection in Properties, which are disabled;
 - merging tracks, moving footprint reference text, and drawing
   or editing graphics and zones, which the engine refuses with its

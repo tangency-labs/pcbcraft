@@ -274,6 +274,13 @@ fn arc_canvas_clipboard_edits_are_single_undoable_steps() {
     let curved = app.session.snapshot().unwrap();
     let external = BoardFragment::capture(&curved, &BoardSelection { arcs: [arc].into(), ..Default::default() }, false).unwrap().to_text().unwrap();
     let ctx = Context::default();
+    assert_eq!(summary(&BoardFragment::from_text(&external).unwrap()), "0 footprints · 0 graphics · 0 tracks · 1 circular track · 0 vias");
+    // Rotate turns an arc by itself, not while graphics or zones are selected with it.
+    let turn = |others: bool| {
+        let source = app.views.active.input(&app.session).unwrap();
+        crate::board_tracks::arc_turn(curved.board_view(target).unwrap(), &BTreeSet::from([arc]), others, 90, false, source).unwrap()
+    };
+    assert!(turn(false).is_ok() && turn(true).is_err());
 
     app.message = None;
     app.select_all_board();

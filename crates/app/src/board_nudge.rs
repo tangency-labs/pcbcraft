@@ -84,7 +84,7 @@ impl PcbApp {
         let items = crate::board_clipboard::selection(&view.board, project);
         let board = project.board_view(target);
         let linear = board.is_none_or(|board| board.arc_tracks().is_empty());
-        let detaches = board.is_some_and(|board| crate::board_tracks::detaches_via_track(board, &items.tracks.union(&items.vias).copied().collect()));
+        let copper = crate::board_clipboard::copper(&items);
         let selection = if !items.is_empty() {
             Selection::Items(items)
         } else if let Some(reference) = &view.board.reference.selected {
@@ -127,7 +127,9 @@ impl PcbApp {
             } else {
                 state = State::default();
             }
-            if detaches {
+            // One frame can hold several presses, so check the board each one starts from.
+            let board = self.session.project().and_then(|project| project.board_view(target));
+            if board.is_some_and(|board| crate::board_tracks::detaches_via_track(board, &copper)) {
                 self.message = Some(crate::board_canvas::ARC_VIA_NOTICE.into());
                 break;
             }

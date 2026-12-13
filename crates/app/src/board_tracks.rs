@@ -1114,29 +1114,23 @@ pub(super) fn arc_snap_points(arc: &ArcTrack) -> impl Iterator<Item = Point> {
     [arc.start, arc.end].into_iter().chain(midpoint)
 }
 
-/// Screen-space centerline samples of a circular arc from its start to its end, dense enough
-/// that each chord spans at most a few screen points (at most 64 chords). Used for marquee
-/// tests, which compare the chords against the box at the arc's copper width. `None` when the
-/// arc's geometry does not resolve.
-pub(super) fn arc_screen_points(arc: &ArcTrack, camera: &Camera, rect: Rect) -> Option<Vec<Pos2>> {
-    let geometry = ArcGeometry::from_track(arc).ok()?;
-    let radius_px = geometry.radius() * f64::from(width_px(camera, rect, 1_000_000)) / 1e6;
-    let pieces = ((geometry.sweep() * radius_px / 6.).ceil() as usize).clamp(2, 64);
-    let signed = match geometry.direction() {
-        Direction::Clockwise => geometry.sweep(),
-        Direction::Counterclockwise => -geometry.sweep(),
-    };
-    let points = (0..=pieces).map(|i| {
-        if i == 0 {
-            camera.screen(arc.start, rect)
-        } else if i == pieces {
-            camera.screen(arc.end, rect)
-        } else {
-            let (x, y) = geometry.point_at_angle(geometry.start_angle() + signed * i as f64 / pieces as f64);
-            camera.screen(Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }, rect)
-        }
-    });
-    Some(points.collect())
+/// Whether a selection box picks a circular arc by its exact copper: `crossing` needs one
+/// contact with the box, otherwise the box must contain the whole arc. Never true for an arc
+/// whose geometry does not resolve.
+pub(super) fn arc_in_box(arc: &ArcTrack, camera: &Camera, rect: Rect, window: Rect, crossing: bool) -> bool {
+    let Ok(geometry) = ArcGeometry::from_track(arc) else { return false };
+    let [left, top, right, bottom] = geometry.bounds();
+    let screen = |x: f64, y: f64| camera.screen(Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }, rect);
+    let bounds = Rect::from_two_pos(screen(left, top), screen(right, bottom));
+    if !crossing {
+        return window.contains_rect(bounds);
+    }
+    if !window.intersects(bounds) {
+        return false;
+    }
+    let corners = [window.left_top(), window.right_top(), window.right_bottom(), window.left_bottom()].map(|corner| camera.unsnapped(corner, rect));
+    // Copper that meets the box either crosses its edge or lies wholly inside it.
+    window.contains(camera.screen(arc.start, rect)) || (0..4).any(|i| geometry.touches_segment_radius(corners[i], corners[(i + 1) % 4], 0.))
 }
 
 /// The point a canvas Rotate turns selected circular arcs about: the centre of their combined
@@ -1154,10 +1148,12 @@ pub(super) fn arc_rotation_anchor<'a>(arcs: impl IntoIterator<Item = &'a ArcTrac
 /// is selected, leaving the request to the footprint handler. An arcs-only selection rotates by
 /// `rotation` degrees counterclockwise (a multiple of 90) about [`arc_rotation_anchor`] through
 /// `pcb.transform_arc_tracks`, as one revision-checked edit. Flip, and a selection that also
-/// holds straight tracks or vias, are refused with a notice because no engine command turns them together.
+/// holds straight tracks or vias, or graphics or zones (`others`), are refused with a notice
+/// because no engine command turns them together.
 pub(super) fn arc_turn(
     view: BoardView<'_>,
     selected: &BTreeSet<Uuid>,
+    others: bool,
     rotation: u16,
     flipping: bool,
     source: ViewInput,
@@ -1169,8 +1165,8 @@ pub(super) fn arc_turn(
     if flipping {
         return Some(Err("Flip moves footprints to the other side; circular tracks can't be flipped yet."));
     }
-    if arcs.len() != selected.len() {
-        return Some(Err("Rotate turns circular tracks only when no straight tracks or vias are selected."));
+    if others || arcs.len() != selected.len() {
+        return Some(Err("Rotate turns circular tracks only when nothing else is selected: no straight tracks, vias, graphics or zones."));
     }
     let anchor = arc_rotation_anchor(arcs.iter().copied())?;
     let ids: Vec<_> = arcs.iter().map(|arc| arc.id).collect();
@@ -2140,10 +2136,16 @@ pub(super) fn holds_track_end(anchors: &BTreeSet<(i64, i64)>, tracks: &[Track], 
 }
 
 /// Whether moving `moving` copper on a board with circular arcs would leave an unselected track
-/// behind on a moved via. The contact-preserving move refuses such boards, so callers refuse the
+/// or arc end behind on a moved via. `moving` holds the IDs of all moved copper, arcs too. The contact-preserving move refuses such boards, so callers refuse the
 /// gesture with [`crate::board_canvas::ARC_VIA_NOTICE`] instead of detaching the track.
 pub(super) fn detaches_via_track(board: BoardView<'_>, moving: &BTreeSet<Uuid>) -> bool {
-    !board.arc_tracks().is_empty() && holds_track_end(&via_anchors(moving, board.vias()), board.tracks(), moving)
+    if board.arc_tracks().is_empty() {
+        return false;
+    }
+    let anchors = via_anchors(moving, board.vias());
+    let on_via = |end: Point| anchors.contains(&(end.x_nm, end.y_nm));
+    holds_track_end(&anchors, board.tracks(), moving)
+        || board.arc_tracks().iter().any(|arc| !moving.contains(&arc.id) && (on_via(arc.start) || on_via(arc.end)))
 }
 
 /// Resolve the layer's personal or default color, falling back to board ink for unknown IDs.
@@ -2766,6 +2768,30 @@ mod tests {
             assert!(end - start < 0.001);
         }
         assert!(visible_arc_ranges(center, 1_000_000., FRAC_PI_2, PI, rect).is_empty());
+    }
+
+    /// At high zoom a small crossing box still meets the curve itself, and nothing beside it.
+    #[test]
+    fn a_small_box_on_a_large_zoomed_arc_picks_it() {
+        const RADIUS: f64 = 100_000_000.;
+        let arc: ArcTrack = serde_json::from_value(json!({"id":Uuid::from_u128(1),"layer":Uuid::from_u128(2),"width_nm":100_000,
+            "center":{"x_nm":0,"y_nm":0},"start":{"x_nm":100_000_000,"y_nm":0},"end":{"x_nm":0,"y_nm":-100_000_000},"direction":"clockwise"}))
+        .unwrap();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let at = |radius: f64| {
+            let angle = 1.58_f64;
+            Point { x_nm: (radius * angle.cos()) as i64, y_nm: (radius * angle.sin()) as i64 }
+        };
+        let mut camera = Camera::default();
+        camera.center_on(at(RADIUS));
+        camera.set_zoom(128.);
+        let boxed = |radius: f64, crossing: bool| {
+            arc_in_box(&arc, &camera, rect, Rect::from_center_size(camera.screen(at(radius), rect), egui::vec2(10., 10.)), crossing)
+        };
+        assert!(boxed(RADIUS, true));
+        assert!(!boxed(RADIUS, false), "a window box must contain the whole arc");
+        assert!(!boxed(RADIUS * 0.99, true) && !boxed(RADIUS * 1.01, true));
+        assert!(arc_in_box(&arc, &camera, rect, Rect::EVERYTHING, false));
     }
 
     /// The frame keeper must not probe a disabled kind or scan an enabled kind's sorted slice.
