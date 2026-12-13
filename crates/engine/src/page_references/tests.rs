@@ -177,7 +177,7 @@ fn copying_leaves_the_setting_behind() {
     let (mut s, pages) = project(2);
     let WireEndpoint::NetLabel(id) = label(&mut s, pages[0], "CLK", "global", 0, 0) else { panic!("a net label") };
     let copy = |s: &mut Session| {
-        let items = json!({"net_labels":[format!("net-label-{id}")]});
+        let items = json!({"symbols":[],"wires":[],"net_labels":[format!("net-label-{id}")]});
         let revision = s.revision();
         s.execute(crate::clipboard::COPY, &json!({"items":items,"expected_revision":revision})).unwrap()["clipboard"].clone()
     };
