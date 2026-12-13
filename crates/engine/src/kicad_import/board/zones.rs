@@ -19,7 +19,9 @@ use std::{
 use uuid::Uuid;
 
 /// Transfer eligible zones as native outlines. Promote their net identities in a single graph
-/// pass. An unsupported record leaves no partial layer expansion or persistent net.
+/// pass. An unsupported record leaves no partial layer expansion or persistent net. `record_ids` names
+/// zones without a KiCad UUID and every layer after a zone's first.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn import(
     project: &mut Project,
     source: &[SourceZone],
@@ -27,6 +29,7 @@ pub(super) fn import(
     copper: &[String],
     source_nets: &BTreeMap<SourceNet<'_>, BTreeSet<TerminalRef>>,
     source_count: usize,
+    record_ids: &mut super::record_ids::RecordIds,
     report: &mut Report,
 ) -> Result<(), CommandError> {
     if source.is_empty() {
@@ -87,7 +90,7 @@ pub(super) fn import(
         let first_id = match record.uuid.as_deref() {
             Some(raw) if seen_source_ids.insert(raw) => match Uuid::parse_str(raw) {
                 Ok(id) if !id.is_nil() => id,
-                Err(_) if raw.len() == 8 && raw.bytes().all(|digit| digit.is_ascii_hexdigit()) => crate::fresh_id()?,
+                Err(_) if raw.len() == 8 && raw.bytes().all(|digit| digit.is_ascii_hexdigit()) => record_ids.timestamp("zone", raw)?,
                 _ => {
                     omit(report, record, "invalid zone identifier");
                     continue;
@@ -97,7 +100,7 @@ pub(super) fn import(
                 omit(report, record, "duplicate zone identifier");
                 continue;
             }
-            None => crate::fresh_id()?,
+            None => record_ids.id("zone", &(&record.layers, &points, &holes, net, &options))?,
         };
         if !ids.insert(first_id) {
             omit(report, record, "duplicate zone identifier");
@@ -122,7 +125,7 @@ pub(super) fn import(
         };
         imported_records += 1;
         for (index, layer) in layers.into_iter().enumerate() {
-            let id = if index == 0 { first } else { crate::fresh_id()? };
+            let id = if index == 0 { first } else { record_ids.id("zone-layer", &(first, layer_names[&layer]))? };
             references.insert(id, (record, layer_names[&layer]));
             imported.push(Zone { id, layers: vec![layer], net, points: points.clone(), holes: holes.clone(), options: options.clone() });
         }

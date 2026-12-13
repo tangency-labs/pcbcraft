@@ -171,6 +171,8 @@ impl PcbApp {
                 menu_check: None,
             },
         ];
+        let keeps_layout =
+            self.session.project().and_then(|p| p.board_target().and_then(|target| p.board_view(target))).is_some_and(|b| b.keeps_layout());
         // Menu-only rows keep the Layout row's width, so no other group folds.
         let dimension = [
             RibbonTool {
@@ -191,6 +193,15 @@ impl PcbApp {
                 active: self.views.active.board.dimension.driving,
                 menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
             },
+            RibbonTool {
+                icon: ToolIcon::Rotate,
+                label: "Keep layout",
+                description: "Turn parts with their dimension-connected group",
+                shortcut: "",
+                enabled,
+                active: keeps_layout,
+                menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
+            },
         ];
         match workspace::ribbon_group_with_menu(ui, "Place", &place, &dimension) {
             Some(0) => {
@@ -202,6 +213,12 @@ impl PcbApp {
             Some(1) => self.begin_zone(),
             Some(2) => self.start_dimension(),
             Some(3) => self.views.active.board.dimension.driving ^= true,
+            // A board setting, set through the command MCP clients use, so it is one undo step.
+            Some(4) => {
+                let mode = if keeps_layout { "least_movement" } else { "keep_layout" };
+                let revision = self.session.revision();
+                self.run("pcb.set_dimension_follow", &serde_json::json!({"mode":mode,"expected_revision":revision}));
+            }
             _ => {}
         }
         workspace::ribbon_separator(ui);
@@ -249,6 +266,12 @@ impl PcbApp {
         let reference = enabled && self.views.active.board.reference.selected.is_some();
         // Move also starts a copper move when tracks or vias are selected and no footprint is.
         let copper = enabled && self.views.active.board.selection.is_empty() && !self.views.active.board.tracks.selected.is_empty();
+        // Rotate also turns a selection of circular arcs alone about its centre.
+        let arcs = copper
+            && self.session.project().and_then(|p| p.board_view(self.views.active.board.target?)).is_some_and(|board| {
+                let arcs = board.arc_tracks();
+                self.views.active.board.tracks.selected.iter().all(|id| arcs.binary_search_by_key(id, |arc| arc.id).is_ok())
+            });
         let move_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_MOVE);
         let rotate_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROTATE_CCW);
         let flip_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_FLIP);
@@ -266,9 +289,9 @@ impl PcbApp {
             RibbonTool {
                 icon: ToolIcon::Rotate,
                 label: "Rotate",
-                description: "Rotate selected footprint or text counterclockwise",
+                description: "Rotate selected footprint, text or circular tracks counterclockwise",
                 shortcut: &rotate_shortcut,
-                enabled: !group_moving && (selected || reference || editing),
+                enabled: !group_moving && (selected || reference || editing || arcs),
                 active: false,
                 menu_check: None,
             },
@@ -1389,9 +1412,14 @@ impl PcbApp {
                 && let Some(target) = self.views.active.board.target
             {
                 edit.params["board"] = serde_json::json!(target.board);
-                // Every canvas copper edit, including a contact-preserving `pcb.move_items`, is
-                // validated on the copper worker and published only if its source is still current.
-                self.prepare_canvas_copper(edit);
+                // Copper edits, including a contact-preserving `pcb.move_items`, are validated on
+                // the copper worker and published only if their source is still current. The arc
+                // commands and the rigid mixed move or delete used on arc boards run directly.
+                if pcbcraft_engine::board::track::preparation::can_prepare_copper_edit(edit.id, &edit.params) {
+                    self.prepare_canvas_copper(edit);
+                } else {
+                    self.run(edit.id, &edit.params);
+                }
             }
             if let Some(click) = pick.dimension
                 && self.views.active.accepts(click.source, &self.session)
