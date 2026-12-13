@@ -155,12 +155,13 @@ fn overlapping_copper_is_joined() {
     let before: f64 = only(&s, json!({"layers":[copper],"holes":false})).iter().map(Entity::area).sum();
     let at = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
     let mut free = routed_fixture();
+    let copper_again = copper_layers(&free)[0];
     edit(
         &mut free,
         ADD_TRACKS,
-        json!({"layer":copper,"width_nm":200_000,"points":[at(20_000_000,20_000_000),at(22_000_000,20_000_000),at(22_000_000,22_000_000)]}),
+        json!({"layer":copper_again,"width_nm":200_000,"points":[at(20_000_000,20_000_000),at(22_000_000,20_000_000),at(22_000_000,22_000_000)]}),
     );
-    let found = only(&free, json!({"layers":[copper],"holes":false}));
+    let found = only(&free, json!({"layers":[copper_again],"holes":false}));
     let after: f64 = found.iter().map(Entity::area).sum();
     // Two 2 mm strokes of 0.2 mm share a corner square; their round ends add a disc and, outside
     // the corner, a quarter of one.
@@ -212,6 +213,7 @@ fn units_origin_and_separate_files_follow_the_request() {
     assert!(ys.iter().all(|y| y.abs() < 1e-6 || (y - 10.).abs() < 1e-6), "{ys:?}");
     assert_eq!(export(&s, params)["files"], reply["files"], "the same board gives the same text");
 
+    edit(&mut s, ADD_VIA, json!({"at":{"x_nm":4_000_000,"y_nm":3_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000}));
     let copper = copper_layers(&s)[0];
     let reply = export(&s, json!({"layers":[outline.id, copper],"separate_files":true}));
     let names: Vec<_> = reply["files"].as_array().unwrap().iter().map(|file| file["name"].as_str().unwrap().to_owned()).collect();
