@@ -56,6 +56,9 @@
 - Modify menu and canvas context menu Align and Distribute line up or space selected symbols on the grid in one undo step,
   moving ground stubs with their symbols, sliding T-junctions along rails and refusing connectivity
   changes unless MCP allows them. See [align and distribute symbols](../schematic/align-distribute.md).
+- **Find and Replace…** and `schematic.replace_text` change text in labels, notes, values and
+  fields on one sheet or all of them, after a review that names nets the new text joins or
+  splits. See [find and replace text](../schematic/find-and-replace.md).
 - `schematic.place_fields` (MCP) moves reference and value text that covers parts, pins, wires,
   labels or other text to a clear spot around its symbol in one undo step, and reports text with no
   clear spot; `dry_run` previews it. See [place symbol fields](../schematic/place-fields.md).
