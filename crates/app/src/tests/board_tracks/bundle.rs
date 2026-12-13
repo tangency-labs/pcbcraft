@@ -30,9 +30,10 @@ fn pick(h: &mut Harness<'_, PcbApp>) {
 }
 
 /// Double-click `point` and wait for the copper worker. The harness clock moves a quarter second
-/// per frame, so the double-click window is widened for these two clicks.
+/// per frame, so the double-click window is widened for these two clicks, though not so far that
+/// the click before them makes it a triple-click.
 fn double_click_route(h: &mut Harness<'_, PcbApp>, point: Point) {
-    let delay = h.ctx.options_mut(|options| std::mem::replace(&mut options.input_options.max_double_click_delay, 5.0));
+    let delay = h.ctx.options_mut(|options| std::mem::replace(&mut options.input_options.max_double_click_delay, 1.0));
     for _ in 0..2 {
         click_route_with_modifiers(h, point, Modifiers::NONE);
     }
