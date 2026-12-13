@@ -9,6 +9,8 @@ use super::occurrences::Visit;
 pub(super) struct Navigation {
     children: BTreeMap<(usize, u64), usize>,
     next_pages: BTreeMap<WireEndpoint, usize>,
+    /// The first page of each sheet.
+    pages: BTreeMap<uuid::Uuid, usize>,
 }
 
 impl Navigation {
@@ -17,7 +19,16 @@ impl Navigation {
     pub(super) fn new(project: &Project, visits: &[Visit<'_>], sheets: &[Project]) -> Self {
         let children = visits.iter().enumerate().filter_map(|(page, visit)| Some((visit.parent?, page))).collect();
         let next_pages = net_destinations(project, sheets);
-        Self { children, next_pages }
+        let mut pages = BTreeMap::new();
+        for (page, visit) in visits.iter().enumerate() {
+            pages.entry(visit.sheet.target.id()).or_insert(page);
+        }
+        Self { children, next_pages, pages }
+    }
+
+    /// The page that shows the sheet with this UUID.
+    pub(super) fn sheet(&self, sheet: uuid::Uuid) -> Option<usize> {
+        self.pages.get(&sheet).copied()
     }
 
     /// Look up an authored sheet symbol on this page, not its display name or definition ID.

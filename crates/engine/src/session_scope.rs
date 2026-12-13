@@ -133,6 +133,7 @@ pub fn is_read_command(id: &str) -> bool {
             | nets::FIND_CLASS_CANDIDATES
             | nets::intent::INSPECT
             | nets::SHEET_OVERVIEW
+            | crate::page_references::LIST
             | crate::net_labels::bus::INSPECT
             | crate::buses::INSPECT
             | crate::schematic::sheet_inspect::INSPECT_SHEET

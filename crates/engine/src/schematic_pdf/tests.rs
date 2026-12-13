@@ -802,6 +802,29 @@ fn connects_sheet_symbols_and_cycles_net_pages_without_name_matching() {
     assert!(annotations(&self::objects(&single), 3).is_empty());
 }
 
+/// Page references print beside labels once the project shows them, each place linking to its page.
+#[test]
+fn page_references_print_and_link_to_their_pages() {
+    let (mut session, root) = navigation_fixture();
+    apply(&mut session, crate::page_references::SET, json!({"show":true}));
+    let bytes = export_project(session.project().unwrap()).unwrap();
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    let project = session.project().unwrap();
+    let main = project.for_sheet(root).unwrap();
+    let shown = project.page_references();
+    let shown = shown.at(WireEndpoint::NetLabel(main.net_labels()[0].id), 5).unwrap();
+    assert_eq!(shown.places.iter().map(|place| place.page).collect::<Vec<_>>(), [2, 4]);
+    let runs = runs(&objects, pages[0]);
+    let (_, [x, _]) = runs.iter().find(|(text, _)| *text == shown.text()).unwrap();
+    // The net link of BUS, its two places, the sheet symbol and the place of its pin.
+    let links = annotations(&objects, pages[0]);
+    assert_eq!(links.iter().map(|(page, _)| *page).collect::<Vec<_>>(), [pages[1], pages[1], pages[3], pages[1], pages[1]]);
+    assert!(links[0].1[2] <= *x && links[1].1[0] > *x && links[1].1[2] < links[2].1[0], "{links:?} {x}");
+    let single = export(project, root).unwrap();
+    assert!(self::runs(&self::objects(&single), 3).iter().any(|(text, _)| *text == shown.text()));
+}
+
 /// A partly visible annotation is clipped to the media box; a wholly invisible one is omitted.
 #[test]
 fn link_rectangles_are_clipped_to_paper() {
