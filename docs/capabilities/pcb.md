@@ -53,7 +53,8 @@
   It can displace through vias, preserves spacing by default and can merge same-net copper.
 - A route retains its starting net through vertices and vias and refuses foreign-net adoption
   from unconnected pads. Routes, `pcb.add_tracks` and `pcb.add_via` refuse new tracks and vias
-  inside a footprint rule area that forbids them on that layer. Layer-colored previews remain stable during background preparation and
+  inside a footprint rule area that forbids them on that layer. An area can
+  [allow the nets of some pads](../libraries/footprint-schema-v14.md#allow-the-nets-of-some-pads). Layer-colored previews remain stable during background preparation and
   show a clearance halo and pointer-following crosshair. Held Ctrl overrides proximity-based grid
   snapping, which also recognizes pads, track ends and vias.
 - V places a through via with an explicit diameter and drill and switches the routing layer.

@@ -360,7 +360,8 @@ found, the layer and a contact point; `details` stays empty when the join cannot
 traced to one touch or lies in a very large copper island; see
 [the error codes](command-api.md#error-codes)). A route is also refused when a
 new track or via enters a footprint rule area that forbids it on that layer; the error
-names the area and its footprint, such as `(owner footprint-27)`. Only copper the new route
+names the area and its footprint, such as `(owner footprint-27)`. An area can
+[allow the nets of some pads](../libraries/footprint-schema-v14.md#allow-the-nets-of-some-pads). Only copper the new route
 touches is checked, so a short left by an earlier edit does not block unrelated routes.
 Copper connects where it overlaps on a shared layer, a via joins the copper it overlaps
 on every layer, and the board ratsnest drops airwires between terminals already joined

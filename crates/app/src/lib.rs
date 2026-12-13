@@ -534,6 +534,9 @@ pub struct PcbApp {
     /// The ribbon's stable saved slot, mapped to the active workspace's visual tab order.
     ribbon_tab: usize,
     dialog: Dialog,
+    /// What Cancel would restore while Preferences was open last frame: another dialog that took
+    /// its place meanwhile cancels its draft instead of leaving it applied.
+    preferences_cancel: Option<(Preferences, Preferences)>,
     /// The BOM table's last choices, restored when it opens again in this session.
     bom_table: assembly_export::Table,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1237,7 +1240,7 @@ impl PcbApp {
             self.open_preferences();
         }
         if MenuItem::new("Keyboard Shortcuts…").named("file:keyboard_shortcuts").icon(MenuIcon::Keyboard).show(ui) {
-            self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences.clone()));
+            self.open_preferences_with(preferences::PreferencesWindow::at_shortcuts);
         }
         // The browser keeps its own Ctrl+K, so this row and the ribbon control open command search there.
         let search_shortcut = self.command_search_shortcut();
@@ -1443,14 +1446,28 @@ impl PcbApp {
 
     /// Open Preferences on its first page, remembering the current settings for Cancel.
     fn open_preferences(&mut self) {
-        self.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(self.preferences.clone()));
+        self.open_preferences_with(preferences::PreferencesWindow::new);
+    }
+
+    /// Open Preferences as `open` does, or, when it is already open, show that page in the open
+    /// window so its draft and what Cancel restores survive. A window another dialog displaced
+    /// this frame is cancelled first, so the new one does not start from its draft.
+    pub(crate) fn open_preferences_with(&mut self, open: fn(Preferences) -> preferences::PreferencesWindow) {
+        if let Dialog::Preferences(window) = &mut self.dialog {
+            window.turn_to(open(self.preferences.clone()));
+            return;
+        }
+        if let Some((kept, seen)) = self.preferences_cancel.take() {
+            preferences::cancel_replaced(kept, &seen, &mut self.preferences);
+        }
+        self.dialog = Dialog::Preferences(open(self.preferences.clone()));
     }
 
     /// Run a Help row: a dialog, Preferences on its Shortcuts page, or the local report draft.
     fn help_action(&mut self, pick: Help) {
         match pick {
             Help::About => self.dialog = Dialog::About,
-            Help::Shortcuts => self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences.clone())),
+            Help::Shortcuts => self.open_preferences_with(preferences::PreferencesWindow::at_shortcuts),
             Help::Report => self.open_report(),
             #[cfg(not(target_arch = "wasm32"))]
             Help::CheckUpdates => {
@@ -1652,10 +1669,10 @@ impl PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn open_assistant_settings(&mut self, request: assistant::SettingsRequest) {
         self.dismiss_library_pin_remap();
-        self.dialog = match request {
-            assistant::SettingsRequest::Settings => Dialog::Preferences(preferences::PreferencesWindow::at_ai(self.preferences.clone())),
-            assistant::SettingsRequest::Add(form) => Dialog::Agent { form, return_to: None },
-        };
+        match request {
+            assistant::SettingsRequest::Settings => self.open_preferences_with(preferences::PreferencesWindow::at_ai),
+            assistant::SettingsRequest::Add(form) => self.dialog = Dialog::Agent { form, return_to: None },
+        }
     }
 
     /// Route the Assistant toggle and report whether its chat owns the canvas keys. Exact
@@ -1955,7 +1972,7 @@ impl PcbApp {
         }
         match workspace::ribbon_group(ui, "Editors", &editors) {
             Some(0) => self.split_editors(ui.ctx(), !self.views.is_split()),
-            Some(1) => self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_views(self.preferences.clone())),
+            Some(1) => self.open_preferences_with(preferences::PreferencesWindow::at_views),
             Some(2) => self.toggle_editor_window(ui.ctx()),
             Some(3) => self.open_editor_window(ui.ctx()),
             _ => {}
@@ -3487,6 +3504,17 @@ impl PcbApp {
 
     /// Draw the open dialog and retain it until the person finishes or dismisses it.
     fn dialogs(&mut self, ctx: &egui::Context) {
+        let preferences_open = match &self.dialog {
+            Dialog::Preferences(_) => true,
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::Agent { return_to, .. } => return_to.is_some(),
+            _ => false,
+        };
+        if let Some((kept, seen)) = self.preferences_cancel.take()
+            && !preferences_open
+        {
+            preferences::cancel_replaced(kept, &seen, &mut self.preferences);
+        }
         match std::mem::take(&mut self.dialog) {
             Dialog::NoConnects(inspection) => self.no_connect_dialog(ctx, inspection),
             #[cfg(not(target_arch = "wasm32"))]
@@ -3656,7 +3684,10 @@ impl PcbApp {
                     self.start_canvas_scheme_file(ctx, window.session(), request);
                 }
                 match outcome {
-                    preferences::Outcome::Open => self.dialog = Dialog::Preferences(window),
+                    preferences::Outcome::Open => {
+                        self.preferences_cancel = Some(window.rollback());
+                        self.dialog = Dialog::Preferences(window);
+                    }
                     preferences::Outcome::Closed => {
                         if window.return_to_catalog {
                             self.parts.open = true;
@@ -3665,6 +3696,7 @@ impl PcbApp {
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     preferences::Outcome::AddAgent(form) => {
+                        self.preferences_cancel = Some(window.rollback());
                         self.dialog = Dialog::Agent { form, return_to: Some(window) };
                         ctx.request_repaint();
                     }
@@ -3672,6 +3704,7 @@ impl PcbApp {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::Agent { mut form, return_to } => {
+                self.preferences_cancel = return_to.as_ref().map(|window| window.rollback());
                 if self.assistant.agent_dialog(ctx, &mut form) {
                     if let Some(window) = return_to {
                         self.dialog = Dialog::Preferences(window);
@@ -3773,6 +3806,7 @@ impl PcbApp {
                         // Cancel in the open window keeps the file and undoes only later edits.
                         if let Ok(id) = &imported {
                             window.keep_scheme_for_cancel(&self.preferences, id);
+                            self.preferences_cancel = Some(window.rollback());
                         }
                         imported
                     }
