@@ -103,6 +103,8 @@ impl ParallelRuns {
             for (index, row) in self.rows.iter_mut().enumerate() {
                 let handle = format!("{scope}:parallel_runs:{index}");
                 ui.push_id(index, |ui| {
+                    // Rows start at the height of their fields, so the words between them line up.
+                    ui.spacing_mut().interact_size.y = pcbcraft_chrome::Tokens::get().control_height;
                     ui.add_enabled_ui(enabled, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             for (side, class) in row.classes.iter_mut().enumerate() {
