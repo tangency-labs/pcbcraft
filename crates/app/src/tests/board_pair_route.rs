@@ -410,16 +410,17 @@ fn arming_pair_keeps_a_finished_route_and_drops_the_dimension_tool() {
     let end = pad_center(&h, &right, "1");
     hover_until_previewed(&mut h, end);
     let pos = at(&h, end);
+    h.state_mut().views.active.board.tracks.pause_publication(true);
     click_canvas_at(&mut h, pos);
+    h.run_steps(5);
+    assert!(h.state().views.active.board.tracks.committing());
+    h.state_mut().start_route_pair();
+    h.run_steps(5);
+    assert!(h.state().views.active.board.tracks.committing(), "choosing Pair again leaves the finished route in place");
+    assert_eq!(h.state().session.revision(), revision);
+
+    h.state_mut().views.active.board.tracks.pause_publication(false);
     for _ in 0..300 {
-        if h.state().views.active.board.tracks.committing() || h.state().session.revision() != revision {
-            break;
-        }
-        h.step();
-    }
-    for _ in 0..300 {
-        // Every attempt before the edit is published must leave it in place.
-        h.state_mut().start_route_pair();
         if h.state().session.revision() != revision {
             break;
         }

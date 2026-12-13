@@ -244,6 +244,36 @@ impl PadLand {
     pub fn contains_point(&self, point: Point) -> bool {
         crate::wire::valid_point(&point) && self.contour().overlaps_segment(point, point, 0.)
     }
+
+    /// Where a track can end on this land: its centre, or the middle of the outline's largest
+    /// triangle when a notch or an opening leaves the centre bare. `None` when the outline cannot
+    /// be divided into triangles.
+    fn contact_point(&self) -> Option<Point> {
+        let polygon = match &self.shape {
+            super::definition::PadShape::Polygon { points, .. } => Some(points),
+            _ => None,
+        };
+        // Every plain shape covers its own centre.
+        if (polygon.is_none() && self.analytic.is_none()) || self.contains_point(self.center) {
+            return Some(self.center);
+        }
+        let exact = |point: &Point| [point.x_nm as f64, point.y_nm as f64];
+        let (vertices, triangles) = if self.analytic.is_some() {
+            let mesh = self.analytic_layout_mesh()?;
+            (mesh.vertices_nm.clone(), mesh.triangles.clone())
+        } else {
+            let points = polygon?;
+            (points.iter().map(exact).collect(), super::user_artwork::fill_triangles(points).ok()?)
+        };
+        let corners = triangles.iter().filter_map(|triangle| {
+            let [a, b, c] = triangle.map(|index| vertices.get(index as usize).copied());
+            Some([a?, b?, c?])
+        });
+        let area = |[a, b, c]: &[[f64; 2]; 3]| ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
+        let largest = corners.max_by(|a, b| area(a).total_cmp(&area(b)))?;
+        let middle = |axis: usize| (largest.iter().map(|corner| corner[axis]).sum::<f64>() / 3.).round() as i64;
+        Some(Point { x_nm: middle(0), y_nm: middle(1) }).filter(|&point| self.contains_point(point))
+    }
 }
 
 impl PadView {
@@ -269,12 +299,12 @@ impl PadView {
         self.default_copper_land()
     }
 
-    /// Where a track on `layer` meets this pad: the hole of a through-hole pad, otherwise the middle
-    /// of the pad's copper there, which an override can place away from [`Self::center`]. `None`
-    /// when the pad has no copper on the layer.
+    /// Where a track on `layer` meets this pad: the hole of a through-hole pad, otherwise a point
+    /// on the pad's copper there, its centre where that is covered. An override can place the
+    /// copper away from [`Self::center`]. `None` when the pad has no copper on the layer.
     pub fn contact_on(&self, layer: Uuid) -> Option<Point> {
         let land = self.copper_land_on(layer)?;
-        Some(if self.through_hole { self.center } else { land.center })
+        if self.through_hole { Some(self.center) } else { land.contact_point() }
     }
 
     /// Resolve inherited mask or paste from the pad land before separate copper artwork.

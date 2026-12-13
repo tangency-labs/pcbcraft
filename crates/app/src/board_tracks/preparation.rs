@@ -68,6 +68,9 @@ pub(super) struct Preparation {
     /// synchronous one even when the worker finishes within the same frame.
     #[cfg(test)]
     pub(super) requests: usize,
+    /// Keeps finished work from being published, so tests can act while a commit waits.
+    #[cfg(test)]
+    pub(super) paused: bool,
 }
 impl std::fmt::Debug for Preparation {
     /// Diagnostics expose lifecycle state, without formatting captured project contents.
@@ -260,6 +263,10 @@ impl Preparation {
         layer: Option<&str>,
         sizes: (i64, i64, i64),
     ) -> Option<Result<Completion, String>> {
+        #[cfg(test)]
+        if self.paused {
+            return None;
+        }
         let obsolete = self.wanted.as_ref().is_some_and(|w| Some(w.key.source) != source || w.key.layer.as_deref() != layer || w.key.sizes != sizes)
             || self.context.as_ref().is_some_and(|c| !c.source().is_current(session));
         if obsolete {

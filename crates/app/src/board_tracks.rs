@@ -822,6 +822,11 @@ impl State {
     pub(super) fn committing(&self) -> bool {
         self.preparation.committing() || self.planning.committing()
     }
+    /// Hold back or release the publication of finished copper edits.
+    #[cfg(test)]
+    pub(crate) fn pause_publication(&mut self, paused: bool) {
+        self.preparation.paused = paused;
+    }
     /// New copper edits this view has handed to its preparation worker.
     #[cfg(test)]
     pub(crate) fn copper_requests(&self) -> usize {
