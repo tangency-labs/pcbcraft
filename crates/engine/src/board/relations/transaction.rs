@@ -49,7 +49,7 @@ enum RemapChoice {
     },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 struct Loss {
     id: Uuid,
     refs: [Reference; 2],
@@ -67,6 +67,20 @@ struct Remap {
     after: Witness,
     #[serde(skip_serializing_if = "Option::is_none")]
     binding_change: Option<catalog::PadBindingChange>,
+}
+
+impl Remap {
+    /// True when two disclosed remaps describe the exact same reference change,
+    /// independent of their preview-local confirmation IDs.
+    fn same_effect(&self, other: &Self) -> bool {
+        self.relation == other.relation
+            && self.pick == other.pick
+            && self.old == other.old
+            && self.new == other.new
+            && self.before == other.before
+            && self.after == other.after
+            && self.binding_change == other.binding_change
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -99,6 +113,30 @@ impl Disclosure {
         let may_omit = legacy && self.losses.is_empty() && self.remaps.is_empty();
         check_set(params.get("accept_loss"), self.losses.iter().map(|r| r.id), may_omit)?;
         check_set(params.get("confirm_remaps"), self.remaps.iter().map(|r| r.id), may_omit)
+    }
+
+    /// Check consent for a derived subset disclosure against what the current preview
+    /// already disclosed. Every loss and remap in `self` must have been disclosed in
+    /// `preview` with identical effect; otherwise refuse so the caller previews the subset.
+    pub(crate) fn consent_from_preview(&self, preview: Option<&Disclosure>, params: &Value) -> Result<(), CommandError> {
+        if self.losses.is_empty() && self.remaps.is_empty() {
+            return self.consent(params, true);
+        }
+        let Some(preview) = preview else {
+            return self.require_no_decisions();
+        };
+        if !self.losses.iter().all(|loss| preview.losses.contains(loss)) {
+            return self.require_no_decisions();
+        }
+        let mut expected_remaps = Vec::with_capacity(self.remaps.len());
+        for remap in &self.remaps {
+            let Some(disclosed) = preview.remaps.iter().find(|prior| prior.same_effect(remap)) else {
+                return self.require_no_decisions();
+            };
+            expected_remaps.push(disclosed.id);
+        }
+        check_set(params.get("accept_loss"), self.losses.iter().map(|r| r.id), false)?;
+        check_set(params.get("confirm_remaps"), expected_remaps.into_iter(), false)
     }
 
     /// Direct callers never get a token and cannot resubmit bare approvals.

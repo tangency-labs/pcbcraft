@@ -1,12 +1,12 @@
 //! Session-owned authority for bounded, nonpersistent board-update previews.
 
 use super::{
-    Baseline, ChangeChoice, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, apply_selected_candidate, preview_for_board,
-    selection::Selection,
+    Baseline, ChangeChoice, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, apply_candidate_for_preview,
+    apply_selected_candidate, apply_selected_candidate_for_preview, preview_for_board, require_unlocked_removals, selection::Selection,
 };
 use crate::{
     CommandError, Session,
-    board::relations::{self, Base, Disclosure, Prepared, RelationInput, ReviewSlot},
+    board::relations::{self, Base, Choice, Disclosure, Prepared, RelationInput, ReviewSlot},
 };
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value, json};
@@ -34,6 +34,8 @@ pub(crate) struct CachedPlan {
     proposed: Baseline,
     changes: Preview,
     selection: Selection,
+    target: Option<Baseline>,
+    remap_choices: Vec<Choice>,
     payload: Payload,
 }
 
@@ -170,6 +172,14 @@ impl CachedPlan {
         }
         report
     }
+
+    /// Return the checked relation disclosure shown by this preview, when present.
+    fn preview_disclosure(&self) -> Option<&Disclosure> {
+        match &self.payload {
+            Payload::Checked { prepared, .. } => Some(&prepared.disclosure),
+            _ => None,
+        }
+    }
 }
 
 impl Session {
@@ -218,6 +228,7 @@ impl Session {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let target = snapshot.resolve_board(params.get("board").and_then(Value::as_str))?;
         let choices = relations::choices(params.get("remap_choices"))?;
+        let previewed_excluded = params.get("exclude_changes").map(parse_exclude_changes).transpose()?;
         let source = super::capture_source(&snapshot)?;
         let accepted = if let Some(baseline) = &snapshot.board.baseline {
             Arc::clone(baseline)
@@ -238,24 +249,50 @@ impl Session {
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::NativeReportBound);
         BoardUpdatePreview::native(&base, &accepted, &proposed, &changes, &selection.choices).check_bound()?;
-        let payload = if !changes.blockers.is_empty() {
-            Payload::Blocked
+        let (target_baseline, payload) = if let Some(excluded) = previewed_excluded {
+            let selected = selection.baseline(&accepted, &proposed, &changes, &excluded).map_err(CommandError::InvalidParams)?;
+            let payload = match &selected {
+                None => {
+                    if !choices.is_empty() {
+                        return Err(CommandError::InvalidParams("a no-op board update cannot stage remaps".into()));
+                    }
+                    Payload::NoOp
+                }
+                Some(_) if snapshot.board.relations.is_none() && choices.is_empty() => Payload::LegacyLazy,
+                Some(selected) => {
+                    use sha2::{Digest, Sha256};
+                    let intent = serde_json::to_vec(
+                        &json!({"project":target.project,"board":target.board,"source":proposed.source,"choices":&choices,"exclude_changes":excluded}),
+                    )
+                    .map_err(relations::commands::invalid)?;
+                    let next = if selected == &proposed {
+                        apply_candidate_for_preview(&snapshot, &accepted, &proposed).map_err(CommandError::InvalidParams)?
+                    } else {
+                        apply_selected_candidate_for_preview(&snapshot, &accepted, selected).map_err(CommandError::InvalidParams)?
+                    };
+                    let prepared = self.prepare_with(next, &RelationInput { review: true, choices: choices.clone(), ..RelationInput::default() })?;
+                    Payload::Checked { prepared, intent_digest: format!("{:x}", Sha256::digest(intent)) }
+                }
+            };
+            (selected, payload)
+        } else if !changes.blockers.is_empty() {
+            (Some(proposed.clone()), Payload::Blocked)
         } else if changes.is_noop() {
             if !choices.is_empty() {
                 return Err(CommandError::InvalidParams("a no-op board update cannot stage remaps".into()));
             }
-            Payload::NoOp
+            (None, Payload::NoOp)
         } else if snapshot.board.relations.is_none() && choices.is_empty() {
-            Payload::LegacyLazy
+            (Some(proposed.clone()), Payload::LegacyLazy)
         } else {
             use sha2::{Digest, Sha256};
-            let intent = serde_json::to_vec(&json!({"project":target.project,"board":target.board,"source":proposed.source,"choices":choices}))
+            let intent = serde_json::to_vec(&json!({"project":target.project,"board":target.board,"source":proposed.source,"choices":&choices}))
                 .map_err(relations::commands::invalid)?;
-            let (next, _) = apply_candidate(&snapshot, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
-            let prepared = self.prepare_with(next, &RelationInput { review: true, choices, ..RelationInput::default() })?;
-            Payload::Checked { prepared, intent_digest: format!("{:x}", Sha256::digest(intent)) }
+            let next = apply_candidate_for_preview(&snapshot, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
+            let prepared = self.prepare_with(next, &RelationInput { review: true, choices: choices.clone(), ..RelationInput::default() })?;
+            (Some(proposed.clone()), Payload::Checked { prepared, intent_digest: format!("{:x}", Sha256::digest(intent)) })
         };
-        let plan = CachedPlan { base, accepted, proposed, changes, selection, payload };
+        let plan = CachedPlan { base, accepted, proposed, changes, selection, target: target_baseline, remap_choices: choices, payload };
         if matches!(&plan.payload, Payload::Checked { .. }) {
             #[cfg(test)]
             relations::probes::hit(relations::probes::Op::CheckedReportBound);
@@ -284,32 +321,39 @@ impl Session {
             return Err(CommandError::Unavailable("board update preview is stale; preview again".into()));
         }
         if let Some(ids) = params.get("exclude_changes") {
-            let ids = ids.as_array().ok_or_else(|| CommandError::InvalidParams("expected a board update exclusion list".into()))?;
-            let excluded = ids.iter().filter_map(|id| u32::try_from(id.as_u64()?).ok()).collect::<BTreeSet<_>>();
-            if excluded.len() != ids.len() {
-                return Err(CommandError::InvalidParams("excluded change IDs must be unique positive integers".into()));
-            }
+            let excluded = parse_exclude_changes(ids)?;
             let selected = plan.selection.baseline(&plan.accepted, &plan.proposed, &plan.changes, &excluded).map_err(CommandError::InvalidParams)?;
-            match selected {
-                None => {
-                    Disclosure::default().consent(params, true)?;
-                    self.update_plan = None;
-                    return Ok(());
-                }
-                Some(selected) if selected != plan.proposed => {
-                    Disclosure::default().consent(params, true)?;
-                    let next = apply_selected_candidate(&plan.base.snapshot, &plan.accepted, &selected).map_err(CommandError::InvalidParams)?;
-                    let prepared = self.prepare_with_board_check(next, &RelationInput::default(), false)?;
-                    prepared.disclosure.require_no_decisions()?;
-                    if prepared.digest.is_none() {
-                        #[cfg(test)]
-                        relations::probes::hit(relations::probes::Op::CandidateEncode);
-                        crate::persistence::encode_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
+            if matches!(plan.payload, Payload::Blocked) || selected != plan.target {
+                match selected {
+                    None => {
+                        Disclosure::default().consent(params, true)?;
+                        self.update_plan = None;
+                        return Ok(());
                     }
-                    self.publish(prepared);
-                    return Ok(());
+                    Some(selected) => {
+                        if plan.base.snapshot.board.relations.is_none() {
+                            Disclosure::default().consent(params, true)?;
+                        }
+                        let next = if selected == plan.proposed {
+                            apply_candidate(&plan.base.snapshot, &plan.accepted, &plan.proposed).map_err(CommandError::InvalidParams)?.0
+                        } else {
+                            apply_selected_candidate(&plan.base.snapshot, &plan.accepted, &selected).map_err(CommandError::InvalidParams)?
+                        };
+                        let prepared = self.prepare_with_board_check(
+                            next,
+                            &RelationInput { choices: plan.remap_choices.clone(), ..RelationInput::default() },
+                            false,
+                        )?;
+                        prepared.disclosure.consent_from_preview(plan.preview_disclosure(), params)?;
+                        if prepared.digest.is_none() {
+                            #[cfg(test)]
+                            relations::probes::hit(relations::probes::Op::CandidateEncode);
+                            crate::persistence::encode_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
+                        }
+                        self.publish(prepared);
+                        return Ok(());
+                    }
                 }
-                Some(_) => {}
             }
         }
         match &plan.payload {
@@ -321,6 +365,10 @@ impl Session {
                 return Err(CommandError::Unavailable(refusal));
             }
             Payload::Checked { prepared, .. } => {
+                let Some(target) = &plan.target else {
+                    return Err(relations::commands::stale());
+                };
+                require_unlocked_removals(&plan.base.snapshot, &plan.accepted, target).map_err(CommandError::InvalidParams)?;
                 prepared.disclosure.consent(params, true)?;
                 let Some(ReviewSlot::Eco(CachedPlan { payload: Payload::Checked { prepared, .. }, .. })) = self.update_plan.take() else {
                     return Err(relations::commands::stale());
@@ -332,11 +380,26 @@ impl Session {
                 if plan.base.snapshot.board.relations.is_some() {
                     return Err(relations::commands::stale());
                 }
-                let (next, _) = apply_candidate(&plan.base.snapshot, &plan.accepted, &plan.proposed).map_err(CommandError::InvalidParams)?;
-                #[cfg(test)]
-                relations::probes::hit(relations::probes::Op::CandidateEncode);
-                crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
-                self.change(next)?;
+                let Some(target) = &plan.target else {
+                    return Err(relations::commands::stale());
+                };
+                if target == &plan.proposed {
+                    let (next, _) = apply_candidate(&plan.base.snapshot, &plan.accepted, &plan.proposed).map_err(CommandError::InvalidParams)?;
+                    #[cfg(test)]
+                    relations::probes::hit(relations::probes::Op::CandidateEncode);
+                    crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
+                    self.change(next)?;
+                } else {
+                    let next = apply_selected_candidate(&plan.base.snapshot, &plan.accepted, target).map_err(CommandError::InvalidParams)?;
+                    let prepared = self.prepare_with_board_check(next, &RelationInput::default(), false)?;
+                    prepared.disclosure.require_no_decisions()?;
+                    if prepared.digest.is_none() {
+                        #[cfg(test)]
+                        relations::probes::hit(relations::probes::Op::CandidateEncode);
+                        crate::persistence::encode_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
+                    }
+                    self.publish(prepared);
+                }
             }
             Payload::NoOp => {
                 Disclosure::default().consent(params, true)?;
@@ -365,6 +428,16 @@ fn plan_token(params: &Value) -> Result<Uuid, CommandError> {
         .and_then(|token| Uuid::parse_str(token).ok())
         .filter(|token| !token.is_nil())
         .ok_or_else(|| CommandError::InvalidParams("invalid board update plan token".into()))
+}
+
+/// Validate an explicit list of unique positive preview-local choice IDs.
+fn parse_exclude_changes(value: &Value) -> Result<BTreeSet<u32>, CommandError> {
+    let ids = value.as_array().ok_or_else(|| CommandError::InvalidParams("expected a board update exclusion list".into()))?;
+    let excluded = ids.iter().filter_map(|id| id.as_u64().filter(|&n| n > 0).and_then(|n| u32::try_from(n).ok())).collect::<BTreeSet<_>>();
+    if excluded.len() != ids.len() {
+        return Err(CommandError::InvalidParams("excluded change IDs must be unique positive integers".into()));
+    }
+    Ok(excluded)
 }
 
 /// Count serialized output without retaining an oversized intermediate report.

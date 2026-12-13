@@ -852,6 +852,16 @@ fn shown_nets(baseline: &Baseline) -> Vec<ShownNet<'_>> {
 /// placements are refused without a partial candidate. A compatible revision
 /// keeps its board-local pad overrides, and an incompatible one is refused.
 pub fn apply_candidate(project: &Project, accepted: &Baseline, proposed: &Baseline) -> Result<(Project, Baseline), String> {
+    build_full_candidate(project, accepted, proposed, true)
+}
+
+/// Build a complete physical candidate for previewing relation effects without refusing
+/// locked removals, so the caller can still review choices and exclude locked removals.
+pub(super) fn apply_candidate_for_preview(project: &Project, accepted: &Baseline, proposed: &Baseline) -> Result<Project, String> {
+    build_full_candidate(project, accepted, proposed, false).map(|(next, _)| next)
+}
+
+fn build_full_candidate(project: &Project, accepted: &Baseline, proposed: &Baseline, check_locks: bool) -> Result<(Project, Baseline), String> {
     #[cfg(test)]
     super::relations::probes::hit(super::relations::probes::Op::BuildEco);
     let target = project.boards().next().map(|board| board.target).ok_or("no physical board is available")?;
@@ -871,33 +881,48 @@ pub fn apply_candidate(project: &Project, accepted: &Baseline, proposed: &Baseli
     if plan.is_noop() {
         return Ok((project.clone(), accepted.clone()));
     }
-    let removed_placements = plan.components.iter().filter_map(|change| {
-        let ComponentChange::Removed { component } = change else { return None };
-        #[cfg(test)]
-        REMOVAL_PLACEMENT_LOOKUPS.set(REMOVAL_PLACEMENT_LOOKUPS.get() + 1);
-        project.board.footprints().get(*project.board.by_component.get(component)?)
-    });
-    super::transform::require_unlocked_placements(project, removed_placements.map(Some)).map_err(|error| error.to_string())?;
+    if check_locks {
+        require_unlocked_removals(project, accepted, proposed)?;
+    }
     Ok((install_candidate(project, proposed, false)?, proposed.clone()))
 }
 
 /// Build a detached subset of a current, session-owned plan and check its pinned assets.
 /// The Apply command checks the bounded native encoding before publishing the candidate.
 fn apply_selected_candidate(project: &Project, accepted: &Baseline, selected: &Baseline) -> Result<Project, String> {
+    build_selected_candidate(project, accepted, selected, true)
+}
+
+/// Build a detached subset candidate for previewing relation effects without refusing
+/// locked removals; Apply still enforces locks before publishing.
+pub(super) fn apply_selected_candidate_for_preview(project: &Project, accepted: &Baseline, selected: &Baseline) -> Result<Project, String> {
+    build_selected_candidate(project, accepted, selected, false)
+}
+
+fn build_selected_candidate(project: &Project, accepted: &Baseline, selected: &Baseline, check_locks: bool) -> Result<Project, String> {
+    #[cfg(test)]
+    super::relations::probes::hit(super::relations::probes::Op::BuildEco);
     let plan = preview_for_board(&project.board, accepted, selected)?;
     if let Some(blocker) = plan.blockers.first() {
         return Err(blocker.refusal("board update has unresolved package assignments"));
     }
     validate_predecessor(project, accepted)?;
     selected.validate_assets(project)?;
-    // Selected removals follow the same Apply-time lock rule as a complete update.
-    let removed_placements = project
-        .board
-        .footprints()
-        .iter()
-        .filter(|footprint| footprint.schematic_owner().is_some_and(|owner| !selected.components.contains_key(&owner)));
-    super::transform::require_unlocked_placements(project, removed_placements.map(Some)).map_err(|error| error.to_string())?;
+    if check_locks {
+        require_unlocked_removals(project, accepted, selected)?;
+    }
     install_candidate(project, selected, true)
+}
+
+/// Refuse removal of any locked schematic-owned placement present in `accepted` and
+/// absent from `target`. Looks up only proposed removals via `by_component`.
+pub(super) fn require_unlocked_removals(project: &Project, accepted: &Baseline, target: &Baseline) -> Result<(), String> {
+    let removed_placements = accepted.components.keys().filter(|id| !target.components.contains_key(id)).filter_map(|component| {
+        #[cfg(test)]
+        REMOVAL_PLACEMENT_LOOKUPS.set(REMOVAL_PLACEMENT_LOOKUPS.get() + 1);
+        project.board.footprints().get(*project.board.by_component.get(component)?)
+    });
+    super::transform::require_unlocked_placements(project, removed_placements.map(Some)).map_err(|error| error.to_string())
 }
 
 /// An update must not overwrite geometry whose package contradicts its predecessor.

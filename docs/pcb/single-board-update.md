@@ -80,7 +80,8 @@ altering history or consuming an update preview token.
 
 ## Preview and Apply
 
-`pcb.preview_update` takes `board` and `expected_revision`. It freezes the
+`pcb.preview_update` takes `board`, `expected_revision`, and optional
+`remap_choices` and `exclude_changes`. It freezes the
 current authored input and returns `board_update_preview` with an opaque
 `plan_token`, captured source identity, complete component/connectivity changes,
 and package or pad-override blockers. It changes no project bytes, revision,
@@ -92,6 +93,10 @@ Ordinary project inspection includes a smaller cached-preview summary.
 `changes.added_nets`. Each entry has a positive `id` valid only within this plan;
 rows with the same ID are one choice. A `blocked_by` component ID links to a
 blocker in the report, such as a missing package or pad-override conflict.
+When `exclude_changes` is passed to `pcb.preview_update` with unique choice IDs,
+the preview still reports the full `changes` and `change_choices`, while
+preparing relation disclosures (`relation_detail`), `candidate_digest`, and
+`intent_digest` for the unblocked subset that omits those choices.
 Nets compare by membership, authored names, origin and the name the board shows.
 A baseline saved before `/4` shows each net under its smallest authored name, so a
 named net whose membership is unchanged is not proposed again after reopening.
@@ -102,14 +107,24 @@ physical candidate, checks native document budgets and publishes the candidate
 with its matching baseline in one undo step. Unchanged footprint IDs, positions,
 rotations, setup and board graphics survive. Added parts remain unplaced with
 accepted assignments. With no `exclude_changes`, Apply accepts the entire plan
-or refuses it if there are blockers. Pass `exclude_changes`
+(or the subset bound when `pcb.preview_update` was called with `exclude_changes`)
+and refuses an unexcluded plan if there are blockers. Pass `exclude_changes`
 with unique choice IDs to omit those choices and skip blocked groups;
-`[]` explicitly accepts all unblocked choices. Unknown IDs are
-refused. Any accepted removal of a locked footprint refuses the whole Apply
-with the footprint named, without partial changes. Skipped package choices remain pending and skipped connectivity remains
-unchanged. A fresh preview shows what is still pending. A partial acceptance
-records the source of the proposal, not an assertion that the entire proposal
-was accepted. A no-op consumes the token without changing bytes, history,
+`[]` explicitly accepts all unblocked choices. If no unblocked choice remains
+included, including `[]` when every choice is blocked, Apply succeeds as a
+no-op: it consumes the token and changes nothing. Unknown IDs are
+refused. On a board with relations, a partial Apply requires `accept_loss` and
+`confirm_remaps` matching the subset's losses and remaps when that subset has
+relation effects; it accepts matching IDs already disclosed by the current
+preview (including any `remap_choices` staged on that preview), and refuses if
+the subset introduces undisclosed relation losses or remaps so the caller can
+preview that subset with `pcb.preview_update` (`exclude_changes` and any
+`remap_choices`) and apply with its disclosed consent IDs. Any accepted removal
+of a locked footprint refuses the whole Apply with the footprint named, without
+partial changes. Skipped package choices remain pending and skipped connectivity
+remains unchanged. A fresh preview shows what is still pending. A partial
+acceptance records the source of the proposal, not an assertion that the entire
+proposal was accepted. A no-op consumes the token without changing bytes, history,
 accepted capture identity or revision.
 
 A partial Apply can be refused on an older board if it would mix net records
@@ -124,9 +139,9 @@ footprint leaves the pad definition, its terminal assignment, and footprint
 process defaults unchanged. The preview lists overrides that cannot carry
 forward as blockers, marks only the affected component's choice group as
 blocked, and skips it during selective Apply while keeping **Update PCB**
-enabled for any independent checked changes; **Update PCB** is disabled only
-when no unblocked checked choices remain, and a full `pcb.apply_update` without
-`exclude_changes` is refused. Reset the listed overrides in **Pad Properties**
+enabled for any independent checked changes. A pad-override conflict disables
+**Update PCB** only when no unblocked checked choices remain, and a full
+`pcb.apply_update` without `exclude_changes` is refused. Reset the listed overrides in **Pad Properties**
 and preview again to apply the affected replacement. MCP clients receive the
 same conflicts in `changes.blockers` as `pad_override_conflict` entries with the
 component and footprint IDs and the affected pad numbers.

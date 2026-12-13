@@ -3501,7 +3501,17 @@ const CATALOG: &[Command] = &[
         id: PREVIEW_UPDATE,
         title: "Preview Board Update",
         summary: "Freeze a complete schematic-to-board change list and issue a session-local Apply token without changing the design or history.",
-        params: &[BOARD, EXPECTED_REVISION, board::relations::commands::REMAP_CHOICES],
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            board::relations::commands::REMAP_CHOICES,
+            Param {
+                required: false,
+                name: "exclude_changes",
+                summary: "Preview-local change IDs to omit; when supplied, blocked changes are skipped when preparing relation details",
+                kind: ParamKind::BoardUpdateChangeIds,
+            },
+        ],
     },
     Command {
         id: PREVIEW_REFERENCE_RENAME,

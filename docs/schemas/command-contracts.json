@@ -18559,6 +18559,15 @@
             "format": "uuid",
             "type": "string"
           },
+          "exclude_changes": {
+            "items": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
