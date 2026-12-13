@@ -485,7 +485,8 @@ fn arming_pair_keeps_a_finished_route_and_drops_the_dimension_tool() {
     assert!(h.state().views.active.board.tracks.pair.tool);
 
     let left = footprint_at(&h, 0);
-    click_board(&mut h, pad_center(&h, &left, "2"));
+    let start = pad_center(&h, &left, "2");
+    click_board(&mut h, start);
     for (x, y) in VERTICES {
         click_board(&mut h, p(x, y));
     }
