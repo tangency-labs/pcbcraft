@@ -1211,7 +1211,7 @@ pub(super) fn show(
             {
                 match action {
                     crate::board_zones::MenuAction::Run(command) => {
-                        out.zone_edit = Some(command);
+                        out.zone_edit = Some(*command);
                         out.vertex_menu_edit = true;
                     }
                     crate::board_zones::MenuAction::Draw(zone, reshape) => {

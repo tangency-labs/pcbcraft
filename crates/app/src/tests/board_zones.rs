@@ -1069,7 +1069,7 @@ fn merge_zones_asks_only_when_settings_differ() {
         let mut h = two_zones();
         let [one, two] = [zones(&h)[0].clone(), zones(&h)[1].clone()];
         // Two rectangles that share an edge: one spans 0–10.16 mm, the other ends where it starts.
-        let (left, right) = if one.points.iter().any(|p| p.x_nm < 0) { (one, two) } else { (two, one) };
+        let left = if one.points.iter().any(|p| p.x_nm < 0) { one } else { two };
         let points: Vec<_> = left.points.iter().map(|p| Point { x_nm: p.x_nm + 10_160_000, y_nm: p.y_nm }).collect();
         run(&mut h, pcbcraft_engine::board::zones::SET_ZONE, json!({"zone":left.id,"points":points}));
         if differing {

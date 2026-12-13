@@ -88,7 +88,7 @@ impl PcbApp {
 
 /// What a row of the zone menu does: run a command, or draw on the canvas first.
 pub(super) enum MenuAction {
-    Run(Command),
+    Run(Box<Command>),
     Draw(uuid::Uuid, Reshape),
 }
 
@@ -111,7 +111,7 @@ pub(super) fn menu(
         .collect();
     let run = |command, mut params: Value| {
         params["expected_revision"] = json!(source.revision);
-        Some(MenuAction::Run(Command::new(source, command, params)))
+        Some(MenuAction::Run(Box::new(Command::new(source, command, params))))
     };
     let mut action = None;
     match zones.as_slice() {
