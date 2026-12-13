@@ -50,6 +50,7 @@ std::thread_local! {
 }
 pub mod matching_groups;
 pub mod materials;
+pub mod model_states;
 pub mod movement;
 pub mod near;
 pub mod orientation;

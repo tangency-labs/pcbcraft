@@ -1201,6 +1201,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.fanout_pads",
             "pcb.feature_catalog",
             "pcb.inspect_layer_groups",
+            "pcb.inspect_model_states",
             "pcb.inspect_region",
             "pcb.inspect_zone_fill",
             "pcb.measure_routes",

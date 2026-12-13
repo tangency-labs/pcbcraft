@@ -1703,6 +1703,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         named_graph: Arc::default(),
         asset_payloads: Arc::default(),
         model_storage: Arc::default(),
+        rejected_model_assets: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
         via_contacts: Arc::default(),
@@ -2677,6 +2678,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         })
         .map(|(path, bytes)| (path.clone(), Arc::from(bytes.as_slice())))
         .collect();
+    // An embedded record's asset that is present but was not adopted has bytes that differ
+    // from the record: its components report `hash_mismatch`, not `geometry_unavailable`.
+    let rejected_model_assets: BTreeSet<String> = documents
+        .keys()
+        .filter(|path| super::assets::is_model_asset_path(path) && !payloads.contains_key(*path) && embedded.iter().any(|(named, _)| named == *path))
+        .cloned()
+        .collect();
     if !payloads.is_empty() && !current_format {
         return Err(format!("project assets require {CURRENT_PROJECT_FORMAT}."));
     }
@@ -2693,6 +2701,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     project_data.asset_payloads = Arc::new(payloads);
     project_data.model_storage = Arc::new(model_storage);
+    project_data.rejected_model_assets = Arc::new(rejected_model_assets);
     project_data.lifecycle = Arc::new(lifecycle);
     project_data.simulation_setups = Arc::new(simulation_setups);
     project_data.layout = storage_layout;

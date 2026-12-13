@@ -394,7 +394,9 @@ offline with them. The project default and a mode for single models are saved in
   An asset that is empty, whose bytes differ from its name, or that no embedded
   record uses, never blocks the open and is left out of the next save. Its model
   keeps its Embed setting without bytes until `project.set_model_storage` embeds it
-  again. An asset over 64 MiB, or files over the folder or archive totals, still
+  again. Until the project is opened again, `pcb.inspect_model_states` reports a
+  model whose embedded asset was present with different bytes as `hash_mismatch`,
+  and one whose asset is absent as `geometry_unavailable`. An asset over 64 MiB, or files over the folder or archive totals, still
   fail the open.
 - **Limits.** One model asset is at most 64 MiB, the model record's own limit, and
   all model assets of a project at most 256 MiB. They count apart from the 48 MiB
