@@ -56,6 +56,7 @@ before treating an older plan as implemented behavior.
 | Group stitching vias and remove them together | [Stitch groups](pcb/stitch-groups.md) |
 | Tented, plugged or filled vias | [Via protection](pcb/via-protection.md): Properties, `pcb.set_via_protection`, mask openings and the fabrication schedule |
 | Routed length per net, between two pads or through series parts | [Route length](pcb/route-length.md) · [Signal paths](pcb/route-length.md#signal-paths-through-series-parts) |
+| Remove detours and needless corners from routes | [Straighten tracks](pcb/straighten-tracks.md) |
 | Lengthen a net with a meander on one segment | [Length tuning](pcb/length-tuning.md) |
 | Route both tracks of a differential pair along one centerline | [Differential pairs](pcb/route-planning.md#differential-pairs) |
 | Outer-layer trace impedance, effective Dk and delay | [Impedance estimate](pcb/impedance.md) · [Solder mask entries](pcb/board-materials.md#solder-mask-entries) |

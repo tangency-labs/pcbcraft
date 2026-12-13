@@ -300,6 +300,15 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
+        let straighten = RibbonTool {
+            icon: ToolIcon::Track,
+            label: "Straighten Tracks…",
+            description: "Remove detours and needless corners from the selected tracks",
+            shortcut: "",
+            enabled: idle && !editing && !self.views.active.board.tracks.committing() && self.selected_track_ids().next().is_some(),
+            active: matches!(self.dialog, Dialog::StraightenTracks(_)),
+            menu_check: None,
+        };
         let count = self.views.active.board.selection.len();
         let aligns: Vec<RibbonTool> = ALIGNMENTS
             .iter()
@@ -322,15 +331,16 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
-        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).chain([tidy]).collect();
+        let menu: Vec<_> = [delete, merge, straighten].into_iter().chain(aligns).chain([tidy]).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
             Some(2) => self.views.active.board.flip_requested = true,
             Some(3) => self.delete_board_items(),
             Some(4) => self.merge_selected_tracks(),
-            Some(index) if (5..5 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 5].1),
-            Some(index) if index == 5 + ALIGNMENTS.len() => self.tidy_reference_text(),
+            Some(5) => self.begin_straighten_tracks(),
+            Some(index) if (6..6 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 6].1),
+            Some(index) if index == 6 + ALIGNMENTS.len() => self.tidy_reference_text(),
             _ => {}
         }
     }
@@ -1260,6 +1270,10 @@ impl PcbApp {
                 .reference_check
                 .location(&self.session, project.target, Self::reference_check_selection(view, project))
                 .filter(|location| !view.board.hidden_layers.contains(&location.layer.to_string())),
+            straighten: match &self.dialog {
+                Dialog::StraightenTracks(edit) if source.is_some_and(|source| edit.source == source) => Some(edit),
+                _ => None,
+            },
         };
         let pick = ui
             .push_id(view.widget_id(), |ui| {

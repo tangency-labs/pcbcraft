@@ -6,8 +6,10 @@
 //! merged copper outline is the same as before, so connectivity does not change. The segment
 //! with the lowest UUID survives with the merged ends; the others are deleted. The whole edit
 //! is one undo step, and merging an already merged selection changes nothing.
+//!
+//! [`Planner`] also runs [`super::straighten`], whose result has the same shape.
 use super::*;
-use crate::board::{geometry::continues_straight, view::BoardTarget, work::yield_unit};
+use crate::board::{clearance, geometry::continues_straight, view::BoardTarget, work::yield_unit};
 use std::{
     future::Future,
     pin::Pin,
@@ -42,6 +44,12 @@ impl Planner {
     /// Capture only owned inputs; the first planning unit runs when polled.
     pub(super) fn new(snapshot: Arc<Project>, target: BoardTarget, revision: u64, params: Arc<Value>, report_budget: usize) -> Self {
         Self { work: Box::pin(async move { prepare(&snapshot, target, revision, &params, report_budget).await }), completed: 0 }
+    }
+
+    /// Plan [`super::STRAIGHTEN_TRACKS`] over the prepared board query with the same budget,
+    /// cancellation and result.
+    pub(super) fn straighten(snapshot: Arc<Project>, target: BoardTarget, query: Arc<clearance::ClearanceQuery>, params: Arc<Value>) -> Self {
+        Self { work: Box::pin(async move { super::straighten::prepare(&snapshot, target, &query, &params).await }), completed: 0 }
     }
 
     /// Consume at most `budget` units, retaining planning state between polls.

@@ -42,6 +42,14 @@ pub(crate) struct Chain {
     protected_spans: Vec<[Point; 2]>,
 }
 
+impl Chain {
+    /// Whether a protected contact lies between whole nanometres on this leg, so that only a leg
+    /// on the same line keeps it.
+    pub(super) fn pins_leg(&self, a: Point, b: Point) -> bool {
+        self.protected_spans.iter().any(|[from, to]| on_leg(*from, a, b) && on_leg(*to, a, b))
+    }
+}
+
 /// Query indices remain snapshot-local; saved track UUIDs are retained independently.
 pub(crate) struct Chains {
     pub owner: Vec<usize>,
@@ -567,7 +575,7 @@ impl Chains {
 
     /// Shared exact topology/self-spacing oracle for a proposed whole-chain path.
     /// Ordinary non-returning corners form one stroke; separated return runs keep spacing.
-    async fn legal_path(&self, query: &ClearanceQuery, chain: &Chain, points: &[Point], merge: bool) -> bool {
+    pub(super) async fn legal_path(&self, query: &ClearanceQuery, chain: &Chain, points: &[Point], merge: bool) -> bool {
         let mut work = Work::default();
         let (Some(first), Some(last)) = (chain.anchors.first(), chain.anchors.last()) else {
             return false;

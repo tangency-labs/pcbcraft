@@ -39,6 +39,7 @@ mod board_reference;
 mod board_reference_check;
 mod board_rules;
 mod board_setup;
+mod board_straighten;
 mod board_tracks;
 mod board_update;
 mod board_voltage_drop;
@@ -395,6 +396,8 @@ enum Dialog {
     RoutingSize(board_presets::Edit),
     /// Board outline corner chamfer preview and commit dialog.
     OutlineCorners(Box<board_outline_corners::Edit>),
+    /// The length and corner change of each net before Straighten Tracks is applied.
+    StraightenTracks(Box<board_straighten::Edit>),
     /// SVG or DXF artwork import onto a board layer, previewed by the engine before commit.
     ArtworkImport(Box<board_artwork_import::Edit>),
     /// Disposable layer/stackup edits retain their originating board and revision.
@@ -1488,6 +1491,7 @@ impl PcbApp {
             .or_else(|| match &self.dialog {
                 Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
                 Dialog::OutlineCorners(edit) => self.views.owner(edit.source.view()),
+                Dialog::StraightenTracks(edit) => self.views.owner(edit.source.view()),
                 _ => None,
             })
             .or_else(|| self.copper_pour_host())
@@ -3533,6 +3537,7 @@ impl PcbApp {
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
+            Dialog::StraightenTracks(edit) => self.straighten_tracks_dialog(ctx, edit),
             Dialog::ArtworkImport(edit) => self.artwork_import_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),

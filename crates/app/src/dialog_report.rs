@@ -209,6 +209,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::ViaNet(_) => ("via_net", Some("Choose via net"), fixed("via_net_picker:cancel")),
         Dialog::RoutingSize(edit) => ("routing_size", None, owned(edit.dismiss_target())),
         Dialog::OutlineCorners(edit) => ("outline_corners", Some("Chamfer Outline Corners"), owned(edit.dismiss_target())),
+        Dialog::StraightenTracks(edit) => ("straighten_tracks", Some("Straighten Tracks"), owned(edit.dismiss_target())),
         Dialog::ArtworkImport(edit) => ("artwork_import", Some("Import Artwork"), owned(edit.dismiss_target())),
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
@@ -397,6 +398,7 @@ mod tests {
             | Dialog::ViaNet(_)
             | Dialog::RoutingSize(_)
             | Dialog::OutlineCorners(_)
+            | Dialog::StraightenTracks(_)
             | Dialog::ArtworkImport(_)
             | Dialog::OutputSetup(_)
             | Dialog::BoardProperties(_)

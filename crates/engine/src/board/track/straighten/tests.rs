@@ -1,0 +1,208 @@
+//! Straightening through the shared command, on boards built with production commands.
+use super::*;
+use crate::{
+    board::{
+        power::tests::command::drop_command::net_pads,
+        track::tests::{copper_layers, routed_fixture, view},
+    },
+    persistence::{decode_documents, encode_documents},
+};
+
+const MM: i64 = 1_000_000;
+
+/// A point in whole millimetres.
+fn p(x_mm: i64, y_mm: i64) -> Point {
+    Point { x_nm: x_mm * MM, y_nm: y_mm * MM }
+}
+
+/// Run one command at the current revision.
+fn run(s: &mut Session, command: &str, mut params: Value) -> Value {
+    params["expected_revision"] = json!(s.revision());
+    s.execute(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"))
+}
+
+/// Route a path on front copper and return its new segments in path order.
+fn route(s: &mut Session, points: &[Point]) -> Vec<Uuid> {
+    let before: BTreeSet<Uuid> = view(s).tracks().iter().map(|track| track.id).collect();
+    let layer = copper_layers(s)[0];
+    run(s, ADD_TRACKS, json!({"layer":layer,"width_nm":DEFAULT_WIDTH_NM,"points":points}));
+    let order = |track: &Track| points.windows(2).position(|leg| [track.start, track.end] == leg || [track.end, track.start] == leg);
+    let mut added: Vec<Track> = view(s).tracks().iter().filter(|track| !before.contains(&track.id)).cloned().collect();
+    added.sort_by_key(order);
+    added.into_iter().map(|track| track.id).collect()
+}
+
+/// Straighten these tracks and return the report.
+fn straighten(s: &mut Session, tracks: &[Uuid]) -> Value {
+    run(s, STRAIGHTEN_TRACKS, json!({"tracks":tracks}))["straighten_tracks"].clone()
+}
+
+/// The ends of every segment, each in coordinate order.
+fn segments(s: &Session) -> BTreeSet<[(i64, i64); 2]> {
+    let ends = |track: &Track| {
+        let mut ends = [(track.start.x_nm, track.start.y_nm), (track.end.x_nm, track.end.y_nm)];
+        ends.sort_unstable();
+        ends
+    };
+    view(s).tracks().iter().map(ends).collect()
+}
+
+/// Whether any two pieces of copper break the board's clearance or join two nets.
+fn conflicts(s: &Session) -> bool {
+    let project = s.project().unwrap();
+    let query = s.clearance_query_with_rules(project.board_target().unwrap(), &json!({})).unwrap();
+    query.pairs().decisions.iter().any(|decision| decision.clearance_violation || decision.conflicting_nets)
+}
+
+/// A detour around nothing becomes one straight segment that keeps a track ID. A preview gives
+/// the same numbers and changes nothing, a repeat is not an edit, and one Undo restores the bytes.
+#[test]
+fn a_detour_becomes_one_segment_in_one_undo_step() {
+    let mut s = routed_fixture();
+    let tracks = route(&mut s, &[p(0, 40), p(5, 40), p(5, 46), p(12, 46), p(12, 40), p(20, 40)]);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+
+    let preview = run(&mut s, STRAIGHTEN_TRACKS, json!({"tracks":tracks,"dry_run":true}))["straighten_tracks"].clone();
+    assert_eq!((s.revision(), &preview["changed"], &preview["dry_run"]), (revision, &json!(true), &json!(true)));
+    let report = straighten(&mut s, &tracks);
+    assert_eq!(s.revision(), revision + 1, "one run is one edit");
+    assert_eq!(report["nets"], preview["nets"]);
+    assert_eq!(report["nets"].as_array().unwrap().len(), 1);
+    assert_eq!(report["nets"][0]["before"], json!({"length_nm":32 * MM,"corners":4,"segments":5}));
+    assert_eq!(report["nets"][0]["after"], json!({"length_nm":20 * MM,"corners":0,"segments":1}));
+    assert_eq!(report["skipped"], json!([]));
+    assert_eq!(segments(&s), [[(0, 40 * MM), (20 * MM, 40 * MM)]].into());
+    assert!(tracks.contains(&view(&s).tracks()[0].id), "the segment keeps one of the original IDs");
+    assert_eq!(report["removed"].as_array().unwrap().len(), 4);
+
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    let left = [view(&s).tracks()[0].id];
+    let again = straighten(&mut s, &left);
+    assert_eq!((&again["changed"], s.revision()), (&json!(false), revision + 1), "a repeat changes nothing");
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A via of other copper under the straight line keeps a detour, which still gets shorter,
+/// turns by 45° at most and keeps its clearance. A second run finds nothing more.
+#[test]
+fn a_shorter_path_keeps_clear_of_other_copper() {
+    let mut s = routed_fixture();
+    run(&mut s, crate::ADD_VIA, json!({"at":p(10, 40),"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let via = view(&s).vias().to_vec();
+    let tracks = route(&mut s, &[p(0, 40), p(6, 40), p(6, 48), p(14, 48), p(14, 40), p(24, 40)]);
+    assert!(!conflicts(&s));
+    let report = straighten(&mut s, &tracks);
+    let length = |side: &str| report["nets"][0][side]["length_nm"].as_i64().unwrap();
+    assert!(24 * MM < length("after") && length("after") < length("before"), "{report}");
+    assert!(!conflicts(&s));
+    assert_eq!(view(&s).vias(), via);
+    for track in view(&s).tracks() {
+        let (dx, dy) = ((track.end.x_nm - track.start.x_nm).abs(), (track.end.y_nm - track.start.y_nm).abs());
+        assert!(dx == 0 || dy == 0 || dx == dy, "{track:?}");
+    }
+    let tracks: Vec<Uuid> = view(&s).tracks().iter().map(|track| track.id).collect();
+    assert_eq!(straighten(&mut s, &tracks)["changed"], false);
+}
+
+/// A branch that meets a segment partway along stays connected at the same point, and the
+/// route is straightened on both sides of it.
+#[test]
+fn a_branch_partway_along_a_segment_survives() {
+    let mut s = routed_fixture();
+    let tracks = route(&mut s, &[p(0, 40), p(4, 40), p(4, 44), p(16, 44), p(16, 40), p(20, 40)]);
+    let branch = route(&mut s, &[p(10, 44), p(10, 50)])[0];
+    let kept = view(&s).tracks().iter().find(|track| track.id == branch).unwrap().clone();
+    let report = straighten(&mut s, &tracks);
+    assert_eq!(report["changed"], true);
+    assert_eq!(view(&s).tracks().iter().find(|track| track.id == branch), Some(&kept));
+    let copper = view(&s).copper().unwrap();
+    let islands: BTreeSet<usize> = view(&s).tracks().iter().map(|track| copper.tracks[&track.id]).collect();
+    assert_eq!(islands.len(), 1, "every segment is still joined: {:?}", segments(&s));
+    let on_route = view(&s)
+        .tracks()
+        .iter()
+        .any(|track| track.id != branch && cross(track.start, track.end, p(10, 44)) == 0 && dot(p(10, 44), track.start, p(10, 44), track.end) <= 0.);
+    assert!(on_route, "{:?}", segments(&s));
+}
+
+/// Two detours that could both take the same free corridor end up clear of each other.
+#[test]
+fn routes_straightened_together_keep_clear_of_each_other() {
+    let mut s = routed_fixture();
+    let mut tracks = route(&mut s, &[p(0, 40), p(0, 36), p(20, 36), p(20, 40)]);
+    let near = |x: i64, y: i64| Point { x_nm: x * MM, y_nm: y * MM + 450_000 };
+    tracks.extend(route(&mut s, &[near(1, 40), near(1, 44), near(19, 44), near(19, 40)]));
+    assert!(!conflicts(&s));
+    let report = straighten(&mut s, &tracks);
+    assert_eq!(report["changed"], true);
+    assert!(!conflicts(&s), "{:?}", segments(&s));
+}
+
+/// A locked segment keeps its record and is listed with the reason, while the rest of its
+/// route is straightened up to it. A segment that is not selected stays too.
+#[test]
+fn locked_and_unselected_segments_stay() {
+    let mut s = routed_fixture();
+    let tracks = route(&mut s, &[p(0, 40), p(0, 44), p(6, 44), p(6, 40), p(10, 40), p(10, 44), p(16, 44), p(16, 40)]);
+    run(&mut s, crate::SET_COPPER_LOCKED, json!({"tracks":[tracks[3]],"vias":[],"locked":true}));
+    let record = |s: &Session, id: Uuid| view(s).tracks().iter().find(|track| track.id == id).cloned();
+    let (locked, unselected) = (record(&s, tracks[3]), record(&s, tracks[5]));
+    let selected: Vec<Uuid> = tracks.iter().copied().filter(|&id| id != tracks[5]).collect();
+    let report = straighten(&mut s, &selected);
+    assert_eq!(report["skipped"], json!([{"reason":"locked","tracks":[tracks[3]]}]));
+    assert_eq!((record(&s, tracks[3]), record(&s, tracks[5])), (locked, unselected));
+    assert!(segments(&s).contains(&[(0, 40 * MM), (6 * MM, 40 * MM)]), "{:?}", segments(&s));
+}
+
+/// `target` takes every track of one net, reports the net's name and leaves others alone. A
+/// route is not moved out of a zone of its own net, which it can be the only link to.
+#[test]
+fn a_whole_net_is_addressed_by_target_and_stays_in_its_zone() {
+    let mut s = routed_fixture();
+    let (_, pads, target) = net_pads(&s);
+    let (a, b) = (pads[0].2, pads[1].2);
+    let y_nm = a.y_nm.max(b.y_nm) + 4 * MM;
+    let detour = [a, Point { x_nm: a.x_nm, y_nm }, Point { x_nm: b.x_nm, y_nm }, b];
+    route(&mut s, &detour);
+    let other = route(&mut s, &[p(0, 60), p(4, 60), p(4, 64), p(8, 64)]);
+    let params = json!({"target":target,"dry_run":true});
+    let report = run(&mut s, STRAIGHTEN_TRACKS, params.clone())["straighten_tracks"].clone();
+    assert_eq!(report["changed"], true, "{report}");
+    assert!(report["nets"][0]["name"].is_string());
+    assert!(!report["removed"].as_array().unwrap().iter().any(|id| other.iter().any(|track| id == &json!(track))));
+
+    // The zone lies around the far part of the detour only.
+    let layer = copper_layers(&s)[0];
+    let (left, right, middle) = (a.x_nm.min(b.x_nm), a.x_nm.max(b.x_nm), y_nm);
+    let corner = |x_nm, y_nm| json!({"x_nm":x_nm,"y_nm":y_nm});
+    let outline =
+        [corner(left - MM, middle - MM / 2), corner(right + MM, middle - MM / 2), corner(right + MM, middle + MM), corner(left - MM, middle + MM)];
+    run(&mut s, crate::board::zones::ADD_ZONE, json!({"layer":layer,"target":target,"points":outline}));
+    let report = run(&mut s, STRAIGHTEN_TRACKS, params)["straighten_tracks"].clone();
+    for track in report["after"].as_array().unwrap() {
+        let inside = |end: &str| track[end]["y_nm"].as_i64().unwrap() > middle - MM;
+        assert!(inside("start") || inside("end"), "{report}");
+    }
+}
+
+/// A request names tracks or one net, not both, and unknown tracks are refused unchanged.
+#[test]
+fn the_selection_is_checked() {
+    let mut s = routed_fixture();
+    let tracks = route(&mut s, &[p(0, 40), p(5, 40)]);
+    let (_, _, target) = net_pads(&s);
+    let revision = s.revision();
+    for params in [
+        json!({}),
+        json!({"tracks":tracks,"target":target}),
+        json!({"tracks":[]}),
+        json!({"tracks":[Uuid::from_u128(7)]}),
+        json!({"tracks":tracks,"dry_run":"yes"}),
+    ] {
+        assert!(s.execute(STRAIGHTEN_TRACKS, &params).is_err(), "{params}");
+    }
+    assert_eq!(s.revision(), revision);
+}

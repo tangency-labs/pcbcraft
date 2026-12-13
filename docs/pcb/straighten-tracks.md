@@ -1,0 +1,42 @@
+# Straighten tracks
+
+**Straighten Tracks** removes the detours and corners a route no longer needs,
+for example after a part has moved. In the editor, select tracks and choose
+**Layout → Modify → Straighten Tracks…**. Agents use `pcb.straighten_tracks`; see
+the [command's parameters](../automation/headless-mcp.md).
+
+## What changes
+
+A route is a run of segments with one width on one layer. Straightening joins two
+of the route's own corners with at most one straight and one 45° piece. It keeps
+the result when the route gets shorter, or stays as long with fewer corners, and
+the new copper passes the same checks as a new track. It repeats until nothing
+improves, so running it again changes nothing.
+
+These points stay where they are:
+
+- both ends of the route;
+- every contact with a pad, via, branch or locked track.
+
+A route that reaches a copper zone of its own net still reaches it afterwards.
+Widths, layers and nets stay the same. Other nets and parts never move, so a route
+that another net holds in place stays as it is. Vias are not removed.
+
+## What is left alone
+
+| Reason | Tracks |
+| --- | --- |
+| `locked` | Locked tracks |
+| `differential_pair` | Tracks of a net in a differential pair |
+| `length_matched` | Tracks of a net in a matching group, also as part of a signal path |
+| `unsupported_route` | Tracks in a loop, or in a route too long to check |
+
+A net tuned by hand without a matching group has nothing that says its length
+matters. Lock its tracks, or put it in a matching group, before straightening.
+
+## Review first
+
+The dialog lists each net with its length and corners before and after, and the
+canvas shows the new routes in the accent colour. Nothing changes until you press
+**Straighten**, which is one undo step. If the project changes while the dialog is
+open, only **Cancel** is left. Agents get the same report with `dry_run: true`.

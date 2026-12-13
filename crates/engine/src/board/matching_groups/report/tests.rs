@@ -561,3 +561,21 @@ fn a_path_member_outlives_its_removed_footprint() {
         assert_eq!(row(&ends[1])["status"], "measured");
     }
 }
+
+/// Straightening leaves the nets of a group's signal path alone on both sides of its series part.
+#[test]
+fn straightening_leaves_length_matched_paths_alone() {
+    let (mut session, ends, _) = two_paths(0);
+    let params = json!({"expected_revision":session.revision(),"name":"TX","members":[path(&ends[0]),path(&ends[1])],
+        "reference":null,"tolerance":{"kind":"absolute","length_nm":1_000_000}});
+    let tracks: Vec<_> = view(&session).tracks().iter().map(|track| track.id).collect();
+    let straighten = |session: &mut Session| {
+        let params = json!({"tracks":tracks,"dry_run":true,"expected_revision":session.revision()});
+        session.execute(crate::STRAIGHTEN_TRACKS, &params).unwrap()["straighten_tracks"].clone()
+    };
+    assert_eq!(straighten(&mut session)["changed"], true, "the U-shaped routes are detours without a group");
+    session.execute(CREATE, &params).unwrap();
+    let report = straighten(&mut session);
+    assert_eq!(report["changed"], false);
+    assert_eq!(report["skipped"], json!([{"reason":"length_matched","tracks":tracks}]));
+}

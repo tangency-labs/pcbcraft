@@ -179,6 +179,8 @@ pub(super) struct Overlays<'a> {
     pub(super) counterparts: &'a [pcbcraft_engine::board::correspondence::Source],
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) reference: Option<crate::board_reference_check::Location>,
+    /// The new routes of an open Straighten Tracks review.
+    pub(super) straighten: Option<&'a crate::board_straighten::Edit>,
 }
 
 /// Project the engine's outward-rounded AABB through the shared camera. Sorting the projected
@@ -1054,6 +1056,9 @@ pub(super) fn show(
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(location) = overlays.reference {
         paint_reference_location(&p, camera, rect, project, location);
+    }
+    if let Some(review) = overlays.straighten {
+        review.paint_canvas(&p, rect, camera);
     }
     if let Some((window, crossing, hits, released)) = marquee
         && let Some(drag) = &state.box_drag
