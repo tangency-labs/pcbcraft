@@ -572,3 +572,112 @@ fn a_shared_symbol_contact_warns_the_branch_stays_connected() {
     assert!(edit(&h).preview.as_ref().unwrap().still_connected);
     h.get_by_label("This branch still reaches the junction through another route.");
 }
+
+/// When another unit of the same multi-unit part on a second sheet bridges the branch's pin back
+/// to the trunk's pin, the dialog warns that the branch stays connected instead of claiming it
+/// separates.
+#[test]
+fn a_cross_sheet_unit_alias_warns_the_branch_stays_connected() {
+    let mut app = PcbApp::default();
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    app.session.apply("project.new", &json!({"name":"CrossSheetDialog"})).unwrap();
+    app.session
+        .execute(
+            "library.load_source",
+            &json!({"source":"junction-fixture","documents":{
+                "library.json":include_str!("../../../../examples/native-parts/library.json"),
+                "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+            }}),
+        )
+        .unwrap();
+    let definition = app.session.libraries().symbol("parts-demo", "dual-amplifier", 1).unwrap();
+    let digest = pcbcraft_engine::library::sources::symbol_digest(&definition).unwrap();
+    let rev = app.session.revision();
+    app.session
+        .apply(
+            pcbcraft_engine::PLACE_SYMBOL,
+            &json!({
+                "library":"parts-demo",
+                "definition":"dual-amplifier",
+                "definition_revision":1,
+                "definition_digest":digest,
+                "unit":"a",
+                "x_nm":0,
+                "y_nm":0,
+                "expected_revision":rev,
+            }),
+        )
+        .unwrap();
+    let part = app.session.project().unwrap().symbols()[0].component_id();
+    let rev = app.session.revision();
+    app.session.apply(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":rev})).unwrap();
+    let sheet1 = app.session.project().unwrap().sheets().next().unwrap().target;
+    let sheet2 = app.session.project().unwrap().sheets().nth(1).unwrap().target;
+    let rev = app.session.revision();
+    app.session
+        .apply(
+            pcbcraft_engine::PLACE_UNIT,
+            &json!({"sheet":sheet2.id(),"component":part,"unit":"b","x_nm":0,"y_nm":0,"expected_revision":rev}),
+        )
+        .unwrap();
+
+    let s1 = app.session.project().unwrap().for_sheet(sheet1).unwrap();
+    let u1a_pin3 = s1.symbols()[0].terminals().into_iter().find(|t| t.number() == "3").unwrap();
+    let u1a_pin4 = s1.symbols()[0].terminals().into_iter().find(|t| t.number() == "4").unwrap();
+    let (at_a3, at_a4) = (s1.terminal_position(u1a_pin3).unwrap(), s1.terminal_position(u1a_pin4).unwrap());
+    let j_at = grid(-8, 0);
+    draw(
+        &mut app,
+        json!({
+            "sheet":sheet1.id(),
+            "from":j_at,
+            "to":WireEndpoint::Terminal(u1a_pin3).inspect(),
+            "bends":[Point { x_nm: j_at.x_nm, y_nm: at_a3.y_nm }],
+            "auto_heal":false,
+        }),
+    );
+    let junction = app.session.project().unwrap().for_sheet(sheet1).unwrap().junctions().find(|(_, at)| *at == j_at).unwrap().0;
+    draw(
+        &mut app,
+        json!({
+            "sheet":sheet1.id(),
+            "from":{"junction":format!("junction-{junction}")},
+            "to":WireEndpoint::Terminal(u1a_pin4).inspect(),
+            "bends":[Point { x_nm: j_at.x_nm, y_nm: at_a4.y_nm }],
+            "auto_heal":false,
+        }),
+    );
+    let s2 = app.session.project().unwrap().for_sheet(sheet2).unwrap();
+    let u1b_pin3 = s2.symbols()[0].terminals().into_iter().find(|t| t.number() == "3").unwrap();
+    let u1b_pin4 = s2.symbols()[0].terminals().into_iter().find(|t| t.number() == "4").unwrap();
+    let (at_b3, at_b4) = (s2.terminal_position(u1b_pin3).unwrap(), s2.terminal_position(u1b_pin4).unwrap());
+    draw(
+        &mut app,
+        json!({
+            "sheet":sheet2.id(),
+            "from":WireEndpoint::Terminal(u1b_pin3).inspect(),
+            "to":WireEndpoint::Terminal(u1b_pin4).inspect(),
+            "bends":[Point { x_nm: j_at.x_nm, y_nm: at_b3.y_nm }, Point { x_nm: j_at.x_nm, y_nm: at_b4.y_nm }],
+            "auto_heal":false,
+        }),
+    );
+
+    let mut h = harness_on(app);
+    let branch_wire = {
+        let project = h.state().session.project().unwrap().for_sheet(sheet1).unwrap();
+        project.wires().iter().find(|w| w.endpoints().contains(&WireEndpoint::Terminal(u1a_pin3))).unwrap().id()
+    };
+    let leg = {
+        let state = h.state();
+        let project = state.session.project().unwrap().for_sheet(sheet1).unwrap();
+        crate::schematic_canvas::LegTarget::at_junction(&project, &branch_wire, junction, state.session.revision()).unwrap()
+    };
+    h.state_mut().begin_detach_branch(&leg);
+    h.run();
+
+    assert_eq!(chosen(&h), branch_wire);
+    assert!(edit(&h).preview.as_ref().unwrap().still_connected);
+    h.get_by_label("This branch still reaches the junction through another route.");
+}

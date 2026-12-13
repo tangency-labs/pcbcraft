@@ -884,3 +884,118 @@ fn a_terminal_repeated_across_units_keeps_the_branch_connected_like_the_committe
     assert_side_matches_committed_net(after, &preview.stays, stay_net);
     assert_side_matches_committed_net(after, &preview.separates, sep_net);
 }
+
+/// When a multi-unit part's units sit on different sheets and the other sheet bridges two
+/// repeated supply terminals, detaching a branch on the first sheet leaves it connected through
+/// the second sheet. The preview must report `still_connected = true` and match committed
+/// connectivity on the inspected sheet, while keeping the unwired second-sheet case separate.
+#[test]
+fn cross_sheet_unit_aliases_keep_the_branch_connected_like_the_committed_result() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"CrossSheetAlias"})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"junction-fixture","documents":{
+            "library.json":include_str!("../../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let definition = s.libraries.symbol("parts-demo", "dual-amplifier", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    run(
+        &mut s,
+        PLACE_SYMBOL,
+        json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"unit":"a","x_nm":0,"y_nm":0}),
+    );
+    let part = s.project().unwrap().symbols()[0].component_id();
+    run(&mut s, crate::sheets::CREATE_SHEET, json!({"name":"Second"}));
+    let sheet1 = s.project().unwrap().sheets().next().unwrap().target;
+    let sheet2 = s.project().unwrap().sheets().nth(1).unwrap().target;
+    run(&mut s, crate::PLACE_UNIT, json!({"sheet":sheet2.id(),"component":part,"unit":"b","x_nm":0,"y_nm":0}));
+
+    let s1 = s.project().unwrap().for_sheet(sheet1).unwrap();
+    let pin = |project: &Project, number: &str| project.symbols()[0].terminals().into_iter().find(|t| t.number() == number).unwrap();
+    let (u1a_pin3, u1a_pin4) = (pin(&s1, "3"), pin(&s1, "4"));
+    let (at_a3, at_a4) = (s1.terminal_position(u1a_pin3).unwrap(), s1.terminal_position(u1a_pin4).unwrap());
+    let j_at = p(-8, 0);
+    run(
+        &mut s,
+        DRAW_WIRE,
+        json!({
+            "sheet":sheet1.id(),
+            "from":j_at,
+            "to":WireEndpoint::Terminal(u1a_pin3).inspect(),
+            "bends":[Point { x_nm: j_at.x_nm, y_nm: at_a3.y_nm }],
+            "auto_heal":false,
+        }),
+    );
+    let junction = s.project().unwrap().for_sheet(sheet1).unwrap().junctions().find(|(_, at)| *at == j_at).unwrap().0;
+    run(
+        &mut s,
+        DRAW_WIRE,
+        json!({
+            "sheet":sheet1.id(),
+            "from":{"junction":format!("junction-{junction}")},
+            "to":WireEndpoint::Terminal(u1a_pin4).inspect(),
+            "bends":[Point { x_nm: j_at.x_nm, y_nm: at_a4.y_nm }],
+            "auto_heal":false,
+        }),
+    );
+
+    let s1 = s.project().unwrap().for_sheet(sheet1).unwrap();
+    let branch = s1.wires().iter().find(|w| w.endpoints.contains(&WireEndpoint::Terminal(u1a_pin3))).unwrap().id();
+    let trunk = s1.wires().iter().find(|w| w.endpoints.contains(&WireEndpoint::Terminal(u1a_pin4))).unwrap().id();
+    let inspect_params = |rev: u64| json!({"sheet":sheet1.id(),"junction":format!("junction-{junction}"),"wire":branch,"expected_revision":rev});
+
+    // Before sheet 2 bridges U1B.3 and U1B.4, detaching the branch separates U1A.3 from U1A.4.
+    let before_bridge = s.inspect_junction(&inspect_params(s.revision())).unwrap().detach.unwrap();
+    assert!(!before_bridge.still_connected);
+    assert_eq!(before_bridge.separates.terminals, vec![u1a_pin3]);
+    assert_eq!(before_bridge.stays.terminals, vec![u1a_pin4]);
+    assert!(before_bridge.separates.interfaces.is_empty());
+
+    // Bridge U1B.3 and U1B.4 on sheet 2 so the two pins stay joined across sheets.
+    let s2 = s.project().unwrap().for_sheet(sheet2).unwrap();
+    let (u1b_pin3, u1b_pin4) = (pin(&s2, "3"), pin(&s2, "4"));
+    let (at_b3, at_b4) = (s2.terminal_position(u1b_pin3).unwrap(), s2.terminal_position(u1b_pin4).unwrap());
+    run(
+        &mut s,
+        DRAW_WIRE,
+        json!({
+            "sheet":sheet2.id(),
+            "from":WireEndpoint::Terminal(u1b_pin3).inspect(),
+            "to":WireEndpoint::Terminal(u1b_pin4).inspect(),
+            "bends":[Point { x_nm: j_at.x_nm, y_nm: at_b3.y_nm }, Point { x_nm: j_at.x_nm, y_nm: at_b4.y_nm }],
+            "auto_heal":false,
+        }),
+    );
+
+    let nets_before = s.project().unwrap().for_sheet(sheet1).unwrap().connectivity().nets.len();
+    let params = inspect_params(s.revision());
+    let preview = s.inspect_junction(&params).unwrap().detach.unwrap();
+    assert!(preview.still_connected, "unit B on sheet 2 bridges U1A.3 to U1A.4 across sheets");
+    assert_eq!(preview.stays, preview.separates);
+    assert_eq!(preview.stays.wires.len(), 2);
+    assert!(preview.stays.wires.contains(&branch));
+    assert!(preview.stays.wires.contains(&trunk));
+    let mut sheet1_pins = vec![u1a_pin3, u1a_pin4];
+    sheet1_pins.sort_unstable();
+    assert_eq!(preview.stays.terminals, sheet1_pins);
+
+    s.apply(DETACH_JUNCTION_BRANCH, &params).unwrap();
+    let after = s.project().unwrap().for_sheet(sheet1).unwrap();
+    let conn = after.connectivity();
+    assert_eq!(conn.nets.len(), nets_before);
+    let stay_net = conn.net_index_for_endpoint(WireEndpoint::Junction(junction)).unwrap();
+    let sep_net = conn.net_index_for_endpoint(WireEndpoint::Junction(preview.new_end)).unwrap();
+    assert_eq!(stay_net, sep_net);
+    assert_side_matches_committed_net(&after, &preview.stays, stay_net);
+    assert_side_matches_committed_net(&after, &preview.separates, sep_net);
+    assert_eq!(after.side_from(WireEndpoint::Junction(junction)), preview.stays);
+    assert_eq!(after.side_from(WireEndpoint::Junction(preview.new_end)), preview.separates);
+    let whole = after.electrical_connectivity();
+    assert_eq!(whole.net_index_for(u1a_pin3), whole.net_index_for(u1a_pin4));
+    assert_eq!(whole.net_index_for(u1a_pin3), whole.net_index_for(u1b_pin3));
+    assert_eq!(whole.net_index_for(u1a_pin3), whole.net_index_for(u1b_pin4));
+}

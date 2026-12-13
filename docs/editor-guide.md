@@ -557,7 +557,7 @@ Right-click a junction dot, or a wire leg that ends at a junction where two or m
 ends meet, for **Detach Branch…** (if both ends of the leg qualify, the nearer junction is
 used). Hovering the row highlights the leg and marks the end that will come free. The
 dialog lists every branch at that junction by direction and far end, such as “Down to R1
-pin 1”, starting with the wire you clicked; the canvas highlights the chosen branch and
+pin 1”, with the wire you clicked chosen; the canvas highlights the chosen branch and
 marks its end that will come free. Choosing a branch previews what stays connected at the
 junction and what the branch separates; if the branch still reaches the junction through
 another route, the dialog says so. Long pin and label lists show the first five names and a

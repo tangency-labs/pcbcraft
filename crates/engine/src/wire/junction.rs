@@ -5,19 +5,13 @@
 //! every other branch. The read-only inspection builds the same candidate as the edit, so its
 //! preview of the resulting connections is exactly what the edit commits.
 
-use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Arc,
-};
+use std::{collections::BTreeSet, sync::Arc};
 
 use serde_json::{Value, json};
 
 use crate::{
     CommandError, INSPECT_JUNCTION, MAX_OBJECT_ID, Project, Session,
-    schematic::{
-        Point, Terminal, WireEndpoint,
-        wiring::{parse_id, symbol_contact_links, terminal_alias_links},
-    },
+    schematic::{Point, Terminal, WireEndpoint, wiring::parse_id},
 };
 
 /// The fewest wire ends that make a junction from which a branch can be detached. With two, a
@@ -74,16 +68,16 @@ pub struct Branch {
     pub far_label: String,
 }
 
-/// What one side of a detach reaches through wires on this sheet.
+/// What one side of a detach reaches on this sheet.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Side {
-    /// Wire IDs reached, in ID order.
+    /// Wire IDs reached on this sheet, in ID order.
     pub wires: Vec<String>,
-    /// Part pins reached.
+    /// Part pins reached on this sheet.
     pub terminals: Vec<Terminal>,
-    /// Net labels, hierarchical labels and sheet pins reached; these may join further by name.
+    /// Net labels, hierarchical labels and sheet pins reached on this sheet.
     pub interfaces: Vec<WireEndpoint>,
-    /// Junction and free-end IDs reached.
+    /// Junction and free-end IDs reached on this sheet.
     pub junctions: Vec<u64>,
     /// Short descriptions of the pins and labels reached, for display.
     pub names: Vec<String>,
@@ -113,7 +107,7 @@ pub struct DetachPreview {
     pub stays: Side,
     /// What the detached branch carries away.
     pub separates: Side,
-    /// Whether the detached branch still reaches the junction through another wire route.
+    /// Whether the detached branch still reaches the junction through another route.
     pub still_connected: bool,
 }
 
@@ -260,51 +254,35 @@ impl Project {
         Ok(candidate)
     }
 
-    /// Adjacency on this sheet for detach preview: wire edges plus the committed builder's
-    /// authored point-contact edges (contact-style net labels and power terminals) and
-    /// symbol-declared joins: shared contacts inside a unit and the aliases between repeated
-    /// appearances of one terminal across the units of a part placed on this sheet. Ordinary
-    /// coincident endpoints and crossings without a contact marker stay separate.
-    fn sheet_adjacency(&self) -> BTreeMap<WireEndpoint, Vec<(Option<u64>, WireEndpoint)>> {
-        let mut adjacent: BTreeMap<WireEndpoint, Vec<(Option<u64>, WireEndpoint)>> = BTreeMap::new();
-        for wire in self.wires.iter() {
-            let [a, b] = wire.endpoints;
-            adjacent.entry(a).or_default().push((Some(wire.ordinal), b));
-            adjacent.entry(b).or_default().push((Some(wire.ordinal), a));
-        }
-        for [a, b] in self.authored_contact_links().into_iter().chain(symbol_contact_links(&self.symbols)) {
-            adjacent.entry(a).or_default().push((None, b));
-            adjacent.entry(b).or_default().push((None, a));
-        }
-        // Added last, as the committed builder does, so an appearance counts as wired when any
-        // edge above reaches it.
-        for [a, b] in terminal_alias_links(&self.symbols, |end| adjacent.contains_key(&end)) {
-            adjacent.entry(a).or_default().push((None, b));
-            adjacent.entry(b).or_default().push((None, a));
-        }
-        adjacent
-    }
-
-    /// What `start` reaches through wires, authored point contacts and symbol-declared shared
-    /// contacts on this sheet. Pins, labels and sheet pins are listed; labels may still join
-    /// further by name.
-    fn side_from_graph(&self, adjacent: &BTreeMap<WireEndpoint, Vec<(Option<u64>, WireEndpoint)>>, start: WireEndpoint) -> Side {
-        let mut seen = BTreeSet::from([start]);
-        let mut wires = BTreeSet::new();
-        let mut queue = VecDeque::from([start]);
-        while let Some(node) = queue.pop_front() {
-            for (wire, next) in adjacent.get(&node).map(Vec::as_slice).unwrap_or_default() {
-                if let Some(wire) = wire {
-                    wires.insert(*wire);
-                }
-                if seen.insert(*next) {
-                    queue.push_back(*next);
+    /// What `start` reaches in the committed connectivity graph, projected onto this sheet.
+    /// Follows wires, authored point contacts, symbol-declared shared contacts, multi-unit
+    /// terminal aliases and named or hierarchical links across sheets, while reporting this
+    /// sheet's own wires, terminals, interfaces and junctions.
+    fn side_from(&self, start: WireEndpoint) -> Side {
+        let conn = self.connectivity();
+        let mut side = Side::default();
+        if let Some(net) = conn.net_index_for_endpoint(start) {
+            let mut members = BTreeSet::new();
+            for end in conn.endpoints(net) {
+                members.insert(end);
+                match end {
+                    WireEndpoint::Terminal(pin) => side.terminals.push(pin),
+                    WireEndpoint::Junction(id) => side.junctions.push(id),
+                    other => side.interfaces.push(other),
                 }
             }
-        }
-        let mut side = Side { wires: wires.iter().map(|w| format!("wire-{w}")).collect(), ..Side::default() };
-        for node in seen {
-            match node {
+            side.terminals.sort_unstable();
+            side.junctions.sort_unstable();
+            side.interfaces.sort_unstable();
+            let mut wires = BTreeSet::new();
+            for wire in self.wires.iter() {
+                if wire.endpoints.iter().any(|end| members.contains(end)) {
+                    wires.insert(wire.ordinal);
+                }
+            }
+            side.wires = wires.iter().map(|w| format!("wire-{w}")).collect();
+        } else {
+            match start {
                 WireEndpoint::Terminal(pin) => side.terminals.push(pin),
                 WireEndpoint::Junction(id) => side.junctions.push(id),
                 other => side.interfaces.push(other),
@@ -320,20 +298,11 @@ impl Project {
         side
     }
 
-    /// What `start` reaches through wires, authored point contacts and symbol-declared shared
-    /// contacts on this sheet.
-    #[cfg(test)]
-    fn side_from(&self, start: WireEndpoint) -> Side {
-        let adjacent = self.sheet_adjacency();
-        self.side_from_graph(&adjacent, start)
-    }
-
     /// Describe a detach already applied in this candidate: what stays at `junction` and what
     /// the wire's new end `fresh` carries away.
     fn detach_preview(&self, junction: u64, wire: u64, fresh: u64) -> DetachPreview {
-        let adjacent = self.sheet_adjacency();
-        let stays = self.side_from_graph(&adjacent, WireEndpoint::Junction(junction));
-        let separates = self.side_from_graph(&adjacent, WireEndpoint::Junction(fresh));
+        let stays = self.side_from(WireEndpoint::Junction(junction));
+        let separates = self.side_from(WireEndpoint::Junction(fresh));
         let still_connected = separates.junctions.contains(&junction);
         DetachPreview { wire: format!("wire-{wire}"), new_end: fresh, stays, separates, still_connected }
     }
