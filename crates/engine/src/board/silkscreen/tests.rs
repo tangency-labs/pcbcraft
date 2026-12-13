@@ -576,3 +576,35 @@ fn text_readability_persistence_uses_format_89_and_round_trips() {
     let default_profile = SetupProfile::new("Default".into(), setup, Settings::default()).unwrap();
     assert!(!std::str::from_utf8(&default_profile.encode().unwrap()).unwrap().contains("text_readability"));
 }
+
+/// A board whose pad overrides were all reset keeps format 60. Enabling text_readability
+/// advances to format 89 while recording pad_override_format, so turning readability back off
+/// after a reopen restores the exact format-60 bytes.
+#[test]
+fn text_readability_keeps_the_pad_override_marker_across_a_reopen() {
+    let mut s = session();
+    let style = Settings { text_height_nm: 1_200_000, ..Settings::default() };
+    s.apply(SET_SILKSCREEN, &json!({"settings": style, "expected_revision": s.revision()})).unwrap();
+    let mut project = (*s.snapshot().unwrap()).clone();
+    std::sync::Arc::make_mut(&mut project.board).pad_override_format = true;
+    s.open_snapshot(std::sync::Arc::new(project));
+    let flagged = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = crate::persistence::test_board_path(&flagged);
+    assert!(String::from_utf8_lossy(&flagged[&path]).contains("pcbcraft-board/60"));
+
+    let readable = Settings { text_readability: TextReadability::BottomOrRight, ..style };
+    s.apply(SET_SILKSCREEN, &json!({"settings": readable, "expected_revision": s.revision()})).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let saved_json: serde_json::Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(saved_json["format"], crate::persistence::READABLE_TEXT_BOARD_FORMAT);
+    assert_eq!(saved_json["pad_override_format"], json!(true));
+
+    let reopened = decode_documents(&saved).unwrap();
+    assert!(reopened.board.pad_override_format);
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
+
+    let mut s = Session::default();
+    s.open_snapshot(reopened);
+    s.apply(SET_SILKSCREEN, &json!({"settings": style, "expected_revision": s.revision()})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), flagged);
+}
