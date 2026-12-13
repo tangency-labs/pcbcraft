@@ -209,8 +209,8 @@ fn fields_that_read_like_substitution_notes_are_compared() {
 fn notes_beside_marked_fields_are_left_out() {
     let Schematic { mut s, .. } = schematic();
     let symbol = s.project().unwrap().symbols()[2].id();
-    let fields = json!({"8d1e3a2c-0000-4000-8000-000000000011":{"name":"Substitution","value":""},
-        "8d1e3a2c-0000-4000-8000-000000000012":{"name":"Electrical suitability","value":""}});
+    let fields = json!({"8d1e3a2c-0000-4000-8000-000000000011":{"name":"Substitution","value":"A"},
+        "8d1e3a2c-0000-4000-8000-000000000012":{"name":"Electrical suitability","value":"B"}});
     crate::board::assembly::tests::metadata(&mut s, &symbol, fields, &[]);
     let plain = saved(&mut s, "csv", false);
     let substituted: String = plain

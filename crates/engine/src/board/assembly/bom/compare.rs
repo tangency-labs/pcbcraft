@@ -251,7 +251,18 @@ impl Side {
         let kept: Vec<_> = (0..grid.header.len())
             .filter(|column| ![Some(reference), Some(quantity), dnp, component].contains(&Some(*column)) && !substitution.contains(&Some(*column)))
             .collect();
-        let columns = kept.iter().map(|column| grid.header[*column].trim().to_owned()).collect();
+        // A build with notes marks the custom fields that have the names of its note columns, and a
+        // build without notes does not. Such a field is compared under its own name, unless another
+        // field was marked twice, as then the project uses the marked name as well.
+        let field_name = |header: &str| {
+            let name = SUBSTITUTION_COLUMNS.into_iter().find(|name| header.eq_ignore_ascii_case(&format!("{name}{CUSTOM_FIELD_MARK}")));
+            let twice = format!("{header}{CUSTOM_FIELD_MARK}").to_lowercase();
+            match name {
+                Some(name) if substitution != [None, None] && !index.contains_key(&twice) => name.to_owned(),
+                _ => header.to_owned(),
+            }
+        };
+        let columns = kept.iter().map(|column| field_name(grid.header[*column].trim())).collect();
         let mut parts = Vec::new();
         let mut bytes = 0_usize;
         for mut row in grid.rows {
