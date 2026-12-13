@@ -200,6 +200,43 @@ fn the_widest_region_is_framed_whole() {
     }
 }
 
+/// A name moved far from its label or symbol is in the picture, whichever way its owner is turned.
+#[test]
+fn names_far_from_their_owner_are_framed() {
+    let offset = json!({"x_nm": 900 * MM, "y_nm": 300 * MM});
+    let text = json!({"offset": offset, "visible": true, "show_name": false, "rotation": 0, "align": "start", "height_nm": 5 * MM});
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.));
+    let framed = |session: &Session| {
+        let project = session.snapshot().unwrap();
+        let mut camera = Camera::default();
+        camera.frame_sheet(&project, None, rect, 4.0);
+        (project, camera)
+    };
+    for rotation in [0, 90, 180, 270] {
+        let mut session = sheet();
+        let label = json!({"name": "FAR_AWAY", "x_nm": 0, "y_nm": 20 * GRID_NM, "style": "local", "rotation": rotation, "text": text});
+        run(&mut session, "schematic.place_net_label", label);
+        let (project, camera) = framed(&session);
+        let label = project.net_labels().iter().find(|label| label.name == "FAR_AWAY").unwrap();
+        let ctx = egui::Context::default();
+        let mut name = None;
+        let _ = ctx.run_ui(begin(&ctx), |ui| {
+            let (at, step) = (camera.screen(label.at, rect), camera.unit_step());
+            let (style, text) = (crate::net_labels::visual(label), crate::net_labels::visual_text(label, step));
+            name = pcbcraft_chrome::net_label::name_ink(ui.painter(), at, &label.name, style, rotation, step, text.as_ref());
+        });
+        let bounds = name.unwrap().bounds;
+        assert!(rect.contains_rect(bounds), "label turned {rotation}: {bounds:?}");
+    }
+    let mut session = sheet();
+    let symbol = session.project().unwrap().symbols()[0].id();
+    run(&mut session, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol": symbol, "field_layout": {"reference": text}}));
+    let (project, camera) = framed(&session);
+    let at = project.symbols()[0].position;
+    let moved = camera.screen(Point { x_nm: at.x_nm + 900 * MM, y_nm: at.y_nm + 300 * MM }, rect);
+    assert!(rect.contains(moved), "{moved:?}");
+}
+
 /// A region that reaches past where anything can be placed is refused on either axis.
 #[test]
 fn a_region_off_the_sheet_is_refused() {
