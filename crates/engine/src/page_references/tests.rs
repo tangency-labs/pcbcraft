@@ -179,7 +179,7 @@ fn copying_leaves_the_setting_behind() {
     let copy = |s: &mut Session| {
         let items = json!({"symbols":[],"wires":[],"net_labels":[format!("net-label-{id}")]});
         let revision = s.revision();
-        s.execute(crate::clipboard::COPY, &json!({"items":items,"expected_revision":revision})).unwrap()["clipboard"].clone()
+        s.execute(crate::clipboard::COPY, &json!({"sheet":pages[0].id(),"items":items,"expected_revision":revision})).unwrap()["clipboard"].clone()
     };
     let plain = copy(&mut s);
     apply(&mut s, SET, json!({"show":true}));
