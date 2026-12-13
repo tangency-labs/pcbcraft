@@ -140,7 +140,10 @@ fn pad_on_net(
         let on = object.net.as_deref().map_or_else(|| "no net".to_owned(), |net| format!("net {net}"));
         return Err(CommandError::InvalidParams(format!("{key}: pad {number} of {reference} is on {on}, not the pair's {role} net {net_name}")));
     }
-    Ok((pad.contact_on(layer).unwrap_or(pad.center), params[key].clone()))
+    let at = pad
+        .contact_on(layer)
+        .ok_or_else(|| CommandError::InvalidParams(format!("{key}: pad {number} of {reference} has no copper a track can end on")))?;
+    Ok((at, params[key].clone()))
 }
 
 /// Concatenate polyline pieces, dropping a point equal to the one before it.
