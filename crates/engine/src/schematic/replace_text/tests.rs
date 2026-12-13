@@ -144,7 +144,7 @@ fn part_values_and_fields_are_replaced() {
     done(
         &mut s,
         SET_SYMBOL_FIELDS,
-        json!({"symbol":symbol,"value":"R-OLD","metadata":{"fields":{"manufacturer":{"name":"Manufacturer","value":"OLD Corp"}},"attributes":attributes}}),
+        json!({"sheet":sheets[0].id(),"symbol":symbol,"value":"R-OLD","metadata":{"fields":{"manufacturer":{"name":"Manufacturer","value":"OLD Corp"}},"attributes":attributes}}),
     );
     let reply = done(&mut s, REPLACE_TEXT, json!({"find":"OLD","replace":"NEW","kinds":["fields"]}));
     let changes = &reply["text_replacement"]["changes"];
