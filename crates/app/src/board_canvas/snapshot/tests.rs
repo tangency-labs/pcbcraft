@@ -190,11 +190,11 @@ fn small_pictures_show_everything() {
 /// Without an outline around it, copper at the edge of the board is shown with its whole width.
 #[test]
 fn copper_at_the_edge_is_not_cut() {
-    let session = board_with(r#"(segment (start -40 -60) (end 90 -60) (width 12) (layer "F.Cu"))"#, false);
+    let session = board_with(r#"(segment (start -40 -60) (end 90 -60) (width 10) (layer "F.Cu"))"#, false);
     for size in [[400, 400], [64, 256]] {
         let [min, max] = render_layout(view(&session), &LayoutView::default(), size).unwrap().region;
         let slack = (max.x_nm - min.x_nm) / 1000;
-        assert!(min.x_nm <= -46 * MM + slack && min.y_nm <= -66 * MM + slack && max.x_nm >= 96 * MM - slack, "{size:?} {min:?} {max:?}");
+        assert!(min.x_nm <= -45 * MM + slack && min.y_nm <= -65 * MM + slack && max.x_nm >= 95 * MM - slack, "{size:?} {min:?} {max:?}");
     }
 }
 
