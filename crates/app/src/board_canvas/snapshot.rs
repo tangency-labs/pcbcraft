@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     board_snapshot::{Image, Pours},
+    canvas_camera::REGION_LIMIT_NM,
     editor_view,
 };
 use pcbcraft_engine::board::setup::Layer;
@@ -46,10 +47,15 @@ pub struct LayoutSnapshot {
 ///
 /// # Errors
 /// Refuses an image size outside [`crate::board_snapshot::check_size`]'s limits, a region without
-/// width or height, a layer that is not on the board, and a board that the canvas cannot show.
+/// width or height or with a corner more than [`REGION_LIMIT_NM`] from the origin, a layer that is
+/// not on the board, and a board that the canvas cannot show.
 pub fn render_layout(board: BoardView<'_>, view: &LayoutView, size: [u32; 2]) -> Result<LayoutSnapshot, String> {
     if view.region.is_some_and(|[min, max]| min.x_nm >= max.x_nm || min.y_nm >= max.y_nm) {
         return Err("the region's `max` must be greater than its `min` on both axes".to_owned());
+    }
+    let within = |corner: Point| [corner.x_nm, corner.y_nm].iter().all(|nm| (-REGION_LIMIT_NM..=REGION_LIMIT_NM).contains(nm));
+    if view.region.is_some_and(|corners| !corners.into_iter().all(within)) {
+        return Err("the region's corners must lie within 1000 mm of the board's origin".to_owned());
     }
     board.require_no_teardrops()?;
     let mut state = state(board, view)?;

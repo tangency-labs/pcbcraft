@@ -1,7 +1,7 @@
 //! Pictures of a schematic sheet made without a window, through the editor's own painters.
 
 use super::*;
-use crate::board_snapshot::Image;
+use crate::{board_snapshot::Image, canvas_camera::REGION_LIMIT_NM};
 
 /// Default size in pixels: an A4 sheet at a scale where the editor draws reference and value text.
 pub const DEFAULT_SIZE: [u32; 2] = [1600, 1131];
@@ -27,11 +27,15 @@ pub struct SheetSnapshot {
 /// The theme is set for the calling thread, so do not call this on an editor's thread.
 ///
 /// # Errors
-/// Refuses an image size outside [`crate::board_snapshot::check_size`]'s limits and a region
-/// without width or height.
+/// Refuses an image size outside [`crate::board_snapshot::check_size`]'s limits, and a region
+/// without width or height or with a corner more than [`REGION_LIMIT_NM`] from the origin.
 pub fn render_sheet(project: &Project, region: Option<[Point; 2]>, size: [u32; 2], dark: bool) -> Result<SheetSnapshot, String> {
     if region.is_some_and(|[min, max]| min.x_nm >= max.x_nm || min.y_nm >= max.y_nm) {
         return Err("the region's `max` must be right of and below its `min`".to_owned());
+    }
+    let within = |corner: Point| [corner.x_nm, corner.y_nm].iter().all(|nm| (-REGION_LIMIT_NM..=REGION_LIMIT_NM).contains(nm));
+    if region.is_some_and(|corners| !corners.into_iter().all(within)) {
+        return Err("the region's corners must lie within 1000 mm of the sheet's origin".to_owned());
     }
     let mut camera = Camera::default();
     let mut shown = [Point { x_nm: 0, y_nm: 0 }; 2];

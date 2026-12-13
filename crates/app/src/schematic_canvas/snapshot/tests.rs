@@ -193,9 +193,22 @@ fn the_widest_region_is_framed_whole() {
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(400., 400.));
     let corner = |nm| Point { x_nm: nm, y_nm: nm };
     let mut camera = Camera::default();
-    camera.frame_sheet(&project, Some([corner(i64::MIN), corner(i64::MAX)]), rect, 4.0);
-    for (nm, edge) in [(i64::MIN, 0.), (i64::MAX, 400.)] {
+    camera.frame_sheet(&project, Some([corner(-REGION_LIMIT_NM), corner(REGION_LIMIT_NM)]), rect, 4.0);
+    for (nm, edge) in [(-REGION_LIMIT_NM, 0.), (REGION_LIMIT_NM, 400.)] {
         let at = camera.screen(corner(nm), rect);
         assert!((at.x - edge).abs() < 1. && (at.y - edge).abs() < 1., "{at:?}");
+    }
+}
+
+/// A region that reaches past where anything can be placed is refused on either axis.
+#[test]
+fn a_region_off_the_sheet_is_refused() {
+    let session = sheet();
+    let project = session.snapshot().unwrap();
+    let at = |x_nm, y_nm| Point { x_nm, y_nm };
+    let past = REGION_LIMIT_NM + 1;
+    for region in [[at(0, 0), at(past, 1)], [at(0, -past), at(1, 0)], [at(i64::MAX - 1_000_000, 0), at(i64::MAX, 1)], [at(i64::MIN, 0), at(0, 1)]] {
+        let refused = render_sheet(&project, Some(region), [40, 40], false).unwrap_err();
+        assert!(refused.contains("within 1000 mm"), "{refused}");
     }
 }

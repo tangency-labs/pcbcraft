@@ -112,6 +112,8 @@ fn a_region_can_be_seen_from_below() {
         let choice = LayoutView { region: Some(region), ..Default::default() };
         assert!(render_layout(view(&session), &choice, [400, 300]).is_err());
     }
+    let far = LayoutView { region: Some([region[0], Point { x_nm: REGION_LIMIT_NM + 1, y_nm: 1 }]), ..Default::default() };
+    assert!(render_layout(view(&session), &far, [400, 300]).unwrap_err().contains("within 1000 mm"));
 }
 
 /// For one view, the picture has the same shapes, text and arcs in the same order as a live

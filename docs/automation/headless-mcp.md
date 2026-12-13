@@ -788,7 +788,7 @@ changes the project. All parameters are optional:
 | Parameter | Meaning |
 | --- | --- |
 | `sheet` | Sheet UUID. Required when the project has several sheets. |
-| `region` | `{"min": {"x_nm", "y_nm"}, "max": {"x_nm", "y_nm"}}` in sheet coordinates, y downward. The whole sheet by default. |
+| `region` | `{"min": {"x_nm", "y_nm"}, "max": {"x_nm", "y_nm"}}` in sheet coordinates, y downward, at most 1000 mm from the origin. The whole sheet by default. |
 | `theme` | `light` (default) or `dark`. |
 | `width`, `height` | 1 to 4096 pixels, 1600 × 1131 by default. |
 

@@ -12,6 +12,10 @@ use crate::preferences::{Navigation, ScrollAction, ZoomAround};
 use crate::schematic_canvas::grid_bounds;
 
 const MIN_ZOOM: f32 = 0.005;
+/// The farthest a corner of a picture's region may lie from the origin along either axis. Nothing
+/// on a sheet or a board reaches farther, and the camera keeps its precision up to there.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const REGION_LIMIT_NM: i64 = MAX_CENTER_NM + MAX_PIN_OFFSET_NM;
 /// The smallest zoom of a picture, which shows all that was asked for however small the image is.
 #[cfg(not(target_arch = "wasm32"))]
 const PICTURE_MIN_ZOOM: f32 = f32::MIN_POSITIVE;
@@ -1062,7 +1066,8 @@ impl Camera {
     }
 
     /// Frame `region` at the largest scale that shows all of it in `rect`, or the whole sheet as
-    /// Fit does, for a picture without an editor. A small sheet is enlarged up to `zoom_limit`.
+    /// Fit does, for a picture without an editor. The caller keeps the region within the sheet's
+    /// coordinate range. A small sheet is enlarged up to `zoom_limit`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn frame_sheet(&mut self, project: &Project, region: Option<[Point; 2]>, rect: Rect, zoom_limit: f32) {
         match region {
@@ -1072,11 +1077,10 @@ impl Camera {
     }
 
     /// Frame `region`, whose sides must not be empty, at the largest scale that shows all of it in
-    /// `rect`.
+    /// `rect`. The caller keeps its corners within [`REGION_LIMIT_NM`].
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn frame_region(&mut self, [min, max]: [Point; 2], rect: Rect) {
-        // A region may span the whole coordinate range, which is wider than its type.
-        let points = |from: i64, to: i64| (i128::from(to) - i128::from(from)) as f32 / GRID_NM as f32 * theme::SCHEMATIC_GRID_SPACING;
+        let points = |from: i64, to: i64| (to - from) as f32 / GRID_NM as f32 * theme::SCHEMATIC_GRID_SPACING;
         let size = vec2(points(min.x_nm, max.x_nm), points(min.y_nm, max.y_nm));
         self.zoom = (rect.width() / size.x).min(rect.height() / size.y).clamp(PICTURE_MIN_ZOOM, MAX_ZOOM);
         self.center_on(Point { x_nm: min.x_nm.midpoint(max.x_nm), y_nm: min.y_nm.midpoint(max.y_nm) });
