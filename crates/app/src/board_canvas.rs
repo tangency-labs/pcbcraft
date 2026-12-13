@@ -262,6 +262,9 @@ fn paint_reference_location(
 /// selects them and hands the group to the group move; when a tied part is not visible it stays
 /// the ordinary drag, whose native move keeps the dimensions where it can. A tied part that the
 /// selection filters leave out as locked refuses the drag with that part named.
+/// A choice in the zone menu that edits the board is returned in [`Interaction::zone_edit`] for the
+/// owner to run. One that draws a shape first starts in `state` at once, held to the board
+/// revision the menu was opened on and the layer active then; it returns no command until drawn.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     ui: &mut Ui,
