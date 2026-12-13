@@ -88,7 +88,7 @@ pub fn execute(root: &Path, plan: &Plan) -> Result<NativeSource, String> {
 /// behavior for real operations, including a partial/uncertain platform outcome.
 fn execute_with(root: &Path, plan: &Plan, trash: impl FnOnce(&Path) -> Result<(), String>) -> Result<NativeSource, String> {
     let lock = plan.directory.lock_file(".library-publish.pcbcraft-lock").map_err(|e| e.to_string())?;
-    lock.try_lock().map_err(|e| format!("Another publisher is using this library: {e}"))?;
+    crate::try_lock(&lock).map_err(|e| format!("Another publisher is using this library: {e}"))?;
     let _lock = super::publishing::Lock(lock);
     verify(root, plan)?;
     let recovery = tempfile::Builder::new().prefix(RECOVERY_PREFIX).tempdir_in(root).map_err(|e| e.to_string())?.keep();
@@ -333,7 +333,7 @@ mod tests {
         assert!(prepare(&root, &key).unwrap_err().contains("diagnostics"));
         std::fs::rename(recovery, root.parent().unwrap().join("retained-recovery")).unwrap();
         let lock = plan.directory.lock_file(".library-publish.pcbcraft-lock").unwrap();
-        lock.try_lock().unwrap();
+        crate::try_lock(&lock).unwrap();
         assert!(execute_with(&root, &plan, |_| panic!("must not trash")).unwrap_err().contains("publisher"));
         drop(lock);
         let path = &plan.removal.files[0];
