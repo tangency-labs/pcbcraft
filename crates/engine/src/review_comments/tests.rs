@@ -1,0 +1,258 @@
+//! Review comment commands, storage and how comments follow the objects they are pinned to.
+
+use super::*;
+use crate::{
+    error_codes::ErrorCode,
+    persistence::{Documents, ENTRY_POINT, decode_documents, document_format, encode_documents, project_owns_comments},
+};
+
+/// A board project with two placed and connected parts, routed on the board.
+fn fixture() -> Session {
+    use crate::board::track::tests::{copper_layers, route, routed_fixture};
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    route(&mut session, layer, &[Point { x_nm: 40_000_000, y_nm: 40_000_000 }, Point { x_nm: 50_000_000, y_nm: 40_000_000 }]).unwrap();
+    session
+}
+
+/// Run a comment command at the current revision.
+fn run(session: &mut Session, id: &str, mut params: Value) -> Result<Value, CommandError> {
+    params["expected_revision"] = json!(session.revision());
+    session.execute(id, &params)
+}
+
+/// Add a comment and return its ID.
+fn add(session: &mut Session, mut params: Value) -> String {
+    params["text"] = json!("Move this closer to U1.\nIt is far from its supply pin.");
+    params["author"] = json!("Ada");
+    run(session, ADD, params).unwrap()["comment"].as_str().unwrap().to_owned()
+}
+
+/// The listed comment with this ID.
+fn listed(session: &mut Session, id: &str) -> Value {
+    let reply = session.execute(LIST, &json!({})).unwrap();
+    reply["comments"].as_array().unwrap().iter().find(|comment| comment["id"] == id).cloned().unwrap()
+}
+
+fn documents(session: &Session) -> Documents {
+    encode_documents(session.snapshot().unwrap()).unwrap()
+}
+
+/// Every kind of object a comment can follow resolves to a position on its own drawing.
+#[test]
+fn comments_can_follow_each_kind_of_object() {
+    let mut session = fixture();
+    let project = session.snapshot().unwrap();
+    let board = project.board_target().unwrap().board;
+    let view = project.boards().next().unwrap();
+    let symbol = project.symbols()[0].id();
+    let footprint = view.footprint_ids().next().unwrap();
+    let pad = view.footprint(&footprint).unwrap().pads[0].clone();
+    let net = project.net_registry.records.iter().find(|record| matches!(record.state, crate::nets::State::Active {})).unwrap().id;
+    let spot = json!({"x_nm":1_000_000,"y_nm":2_000_000});
+    for (place, object, at) in [
+        ("sheet", json!({"symbol":symbol}), None),
+        ("sheet", json!({"pin":{"symbol":symbol,"terminal":"1"}}), None),
+        ("sheet", json!({"net":net}), Some(&spot)),
+        ("board", json!({"net":net}), Some(&spot)),
+        ("board", json!({"footprint":footprint}), None),
+        ("board", json!({"pad":{"footprint":footprint,"pad":"1"}}), None),
+        ("board", json!({"track":view.tracks()[0].id}), None),
+    ] {
+        let mut params = json!({"object":object});
+        params[place] = if place == "board" { json!(board) } else { json!(project.sheet_target().sheet) };
+        if let Some(at) = at {
+            params["at"] = at.clone();
+        }
+        let id = add(&mut session, params);
+        let comment = listed(&mut session, &id);
+        assert_eq!(comment["object"], object);
+        assert_eq!(comment["exists"], true, "{object}");
+        if let Some(at) = at {
+            assert_eq!(&comment["at"], at);
+        }
+        if object.get("pad").is_some() {
+            assert_eq!(comment["at"], json!(pad.center));
+        }
+    }
+    let before = documents(&session);
+    assert_eq!(documents(&reopened(&before)), before, "every anchor kind reopens and saves byte for byte");
+}
+
+fn reopened(documents: &Documents) -> Session {
+    let mut session = Session::default();
+    session.open_snapshot(decode_documents(documents).unwrap());
+    session
+}
+
+/// A comment stays with a moved part without being edited, and outlives a deleted one: it keeps
+/// the place it was written at and says its object is gone.
+#[test]
+fn a_comment_follows_its_part_and_outlives_it() {
+    let mut session = fixture();
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let footprint = session.snapshot().unwrap().boards().next().unwrap().footprint_ids().next().unwrap();
+    let id = add(&mut session, json!({"board":board,"object":{"footprint":footprint}}));
+    let written = listed(&mut session, &id)["at"].clone();
+    let path = format!("comments/{id}.json");
+    let file = documents(&session)[&path].clone();
+
+    let moved = json!({"x_nm":written["x_nm"].as_i64().unwrap() + 5_000_000,"y_nm":written["y_nm"].as_i64().unwrap() + 5_000_000});
+    let items = json!({"footprints":[footprint]});
+    run(&mut session, crate::board::movement::MOVE_ITEMS, json!({"items":items,"dx_nm":5_000_000,"dy_nm":5_000_000})).unwrap();
+    assert_eq!(listed(&mut session, &id)["at"], moved);
+    assert_eq!(documents(&session)[&path], file, "moving a part does not touch its comments");
+
+    run(&mut session, crate::board::clipboard::DELETE, json!({"items":items})).unwrap();
+    let mut session = reopened(&documents(&session));
+    let comment = listed(&mut session, &id);
+    assert_eq!((&comment["exists"], &comment["at"]), (&json!(false), &written));
+}
+
+/// Replies, the resolved state and deletion each take one undo step, and a state that already
+/// holds takes none.
+#[test]
+fn a_comment_is_answered_resolved_and_deleted() {
+    let mut session = fixture();
+    let clean = documents(&session);
+    let id = add(&mut session, json!({"at":{"x_nm":0,"y_nm":0}}));
+    run(&mut session, REPLY, json!({"comment":id,"text":"Done","author":"Lin"})).unwrap();
+    run(&mut session, SET_RESOLVED, json!({"comment":id,"resolved":true})).unwrap();
+    let revision = session.revision();
+    run(&mut session, SET_RESOLVED, json!({"comment":id,"resolved":true})).unwrap();
+    assert_eq!(session.revision(), revision);
+    assert_eq!(session.inspect()["project"]["review_comments"], json!({"open":0,"resolved":1}));
+    let comment = listed(&mut session, &id);
+    assert_eq!(
+        (&comment["resolved"], &comment["replies"][0]["text"], &comment["replies"][0]["author"]),
+        (&json!(true), &json!("Done"), &json!("Lin"))
+    );
+    let count =
+        |session: &mut Session, resolved: bool| session.execute(LIST, &json!({"resolved":resolved})).unwrap()["comments"].as_array().unwrap().len();
+    assert_eq!((count(&mut session, true), count(&mut session, false)), (1, 0));
+
+    run(&mut session, DELETE, json!({"comment":id})).unwrap();
+    assert_eq!(documents(&session), clean, "deleting the last comment restores the saved files");
+    for _ in 0..4 {
+        session.apply("edit.undo", &json!({})).unwrap();
+    }
+    assert!(session.project().unwrap().review_comments().is_empty());
+    session.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(listed(&mut session, &id)["resolved"], false);
+}
+
+/// A comment adds its own file and changes only the header of the entry point, so comments from
+/// two branches merge as two files. Removing both again leaves a project that still opens.
+#[test]
+fn comments_from_two_branches_merge_as_files() {
+    let session = fixture();
+    let base = documents(&session);
+    let (mut ours, mut theirs) = (reopened(&base), reopened(&base));
+    let at = json!({"at":{"x_nm":0,"y_nm":0}});
+    let (first, second) = (add(&mut ours, at.clone()), add(&mut theirs, at));
+    let (ours, theirs) = (documents(&ours), documents(&theirs));
+    for (files, id) in [(&ours, &first), (&theirs, &second)] {
+        let changed: Vec<_> = files.iter().filter(|(path, bytes)| base.get(*path) != Some(*bytes)).map(|(path, _)| path.clone()).collect();
+        assert_eq!(changed, [format!("comments/{id}.json"), ENTRY_POINT.to_owned()]);
+        assert!(project_owns_comments(&files[ENTRY_POINT]) && !project_owns_comments(&base[ENTRY_POINT]));
+    }
+    assert_eq!(ours[ENTRY_POINT], theirs[ENTRY_POINT], "both branches change the entry point the same way");
+
+    let mut merged = ours.clone();
+    merged.extend(theirs.clone());
+    let opened = reopened(&merged);
+    assert_eq!(opened.project().unwrap().review_comments().len(), 2);
+    assert_eq!(documents(&opened), merged);
+
+    merged.retain(|path, _| !path.starts_with("comments/"));
+    let emptied = reopened(&merged);
+    assert!(emptied.project().unwrap().review_comments().is_empty());
+    assert_eq!(documents(&emptied), base, "the next save returns to the earlier header");
+}
+
+/// Nothing exported from the board changes when it has comments.
+#[test]
+fn fabrication_output_ignores_comments() {
+    let mut session = fixture();
+    let export = |session: &mut Session| {
+        let mut reply = session.execute(crate::netlist::EXPORT_NETLIST, &json!({})).unwrap();
+        reply.as_object_mut().unwrap().remove("revision");
+        reply
+    };
+    let files = |session: &Session| session.snapshot().unwrap().boards().next().unwrap().fabrication_outputs();
+    let before = (export(&mut session), files(&session));
+    assert!(before.1.is_ok(), "{:?}", before.1);
+    let board = session.project().unwrap().board_target().unwrap().board;
+    add(&mut session, json!({"board":board,"at":{"x_nm":0,"y_nm":0}}));
+    assert_eq!((export(&mut session), files(&session)), before);
+}
+
+/// Requests that name nothing, the wrong drawing or too much text are refused and change nothing.
+#[test]
+fn bad_requests_change_nothing() {
+    let mut session = fixture();
+    let before = documents(&session);
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let sheet = session.project().unwrap().sheet_target().sheet;
+    let at = json!({"x_nm":0,"y_nm":0});
+    let missing = Uuid::from_u128(5);
+    for (params, code) in [
+        (json!({}), ErrorCode::InvalidParams),
+        (json!({"sheet":sheet,"board":board,"at":at}), ErrorCode::InvalidParams),
+        (json!({"board":board,"object":{"symbol":"symbol-1"}}), ErrorCode::InvalidParams),
+        (json!({"object":{"footprint":"footprint-1"}}), ErrorCode::InvalidParams),
+        (json!({"object":{"symbol":"symbol-999"}}), ErrorCode::NotFound),
+        (json!({"object":{"symbol":"symbol-01"}}), ErrorCode::InvalidParams),
+        (json!({"board":board,"object":{"track":missing}}), ErrorCode::NotFound),
+        (json!({"board":missing,"at":at}), ErrorCode::NotFound),
+        (json!({"at":at,"text":"  "}), ErrorCode::InvalidParams),
+        (json!({"at":at,"text":"x".repeat(MAX_TEXT + 1)}), ErrorCode::InvalidParams),
+        (json!({"at":at,"author":"two\nlines"}), ErrorCode::InvalidParams),
+    ] {
+        let mut request = json!({"text":"Check","author":"Ada"});
+        request.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+        let error = run(&mut session, ADD, request).unwrap_err();
+        assert_eq!(error.code(), code, "{params}: {error}");
+    }
+    for id in [REPLY, DELETE, SET_RESOLVED] {
+        let mut request = json!({"comment":missing});
+        if id == REPLY {
+            request = json!({"comment":missing,"text":"Done","author":"Ada"});
+        } else if id == SET_RESOLVED {
+            request["resolved"] = json!(true);
+        }
+        assert_eq!(run(&mut session, id, request).unwrap_err().code(), ErrorCode::NotFound, "{id}");
+    }
+    assert_eq!(documents(&session), before);
+}
+
+/// Damaged, misplaced and unowned comment files are refused by name instead of being dropped.
+#[test]
+fn invalid_comment_files_are_refused() {
+    let mut session = fixture();
+    let base = documents(&session);
+    let id = add(&mut session, json!({"at":{"x_nm":0,"y_nm":0}}));
+    let files = documents(&session);
+    let path = format!("comments/{id}.json");
+    assert_eq!(document_format(&files[&path]).as_deref(), Some(FORMAT));
+    let stored: Value = serde_json::from_slice(&files[&path]).unwrap();
+    let refused = |change: &dyn Fn(&mut Value)| {
+        let mut value = stored.clone();
+        change(&mut value);
+        let mut files = files.clone();
+        files.insert(path.clone(), serde_json::to_vec(&value).unwrap());
+        let error = decode_documents(&files).err().unwrap_or_else(|| panic!("accepted {value}"));
+        assert!(error.contains(&path), "{error}");
+    };
+    refused(&|value| value["text"] = json!(""));
+    refused(&|value| value["created"] = json!("yesterday"));
+    refused(&|value| value["extra"] = json!(1));
+    refused(&|value| value["anchor"]["object"] = Value::Null);
+    refused(&|value| value["anchor"]["object"] = json!({"track":Uuid::from_u128(5)}));
+    refused(&|value| value["id"] = json!(Uuid::from_u128(5)));
+    refused(&|value| value["replies"] = json!([{"id":id,"author":"Lin","created":"2026-01-31T12:00:00Z","text":"Same ID"}]));
+
+    let mut unowned = base;
+    unowned.insert(path.clone(), files[&path].clone());
+    assert!(decode_documents(&unowned).err().unwrap().contains(&path));
+}

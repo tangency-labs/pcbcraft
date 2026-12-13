@@ -754,6 +754,10 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::library::sources::WHERE_USED
                 | pcbcraft_engine::library::sources::PREVIEW_FOOTPRINT_REVISION
                 | pcbcraft_engine::library::sources::lifecycle::ADOPT
+                | pcbcraft_engine::review_comments::ADD
+                | pcbcraft_engine::review_comments::REPLY
+                | pcbcraft_engine::review_comments::SET_RESOLVED
+                | pcbcraft_engine::review_comments::DELETE
                 | pcbcraft_engine::library::sources::RESOLVE_PART
                 | pcbcraft_engine::library::sources::REVIEW_PACKAGE_MAP
                 | pcbcraft_engine::library::sources::PARSE_QUANTITY

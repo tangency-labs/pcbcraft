@@ -45,6 +45,7 @@ pub mod pin_functions;
 #[cfg(feature = "plugins")]
 pub mod plugin_host;
 pub mod query;
+pub mod review_comments;
 pub mod schematic;
 pub mod schematic_pdf;
 pub mod selection;
@@ -236,6 +237,14 @@ enum ParamKind {
     PartMetadata,
     SimulationSource,
     SimulationSetup,
+    /// A review comment by UUID.
+    CommentId,
+    /// What a review comment or reply says.
+    CommentText,
+    /// The name shown with a review comment or reply.
+    CommentAuthor,
+    /// The object a review comment follows.
+    CommentObject,
     /// Bulk component edit rows, one per `component-N`.
     PartFieldEdits,
     OptionalNativeId,
@@ -642,6 +651,10 @@ impl ParamKind {
             Self::PartMetadata => schematic::fields::metadata_schema(),
             Self::SimulationSource => schematic::source::schema(),
             Self::SimulationSetup => simulation_setup::configuration_schema(),
+            Self::CommentId => json!({"type":"string","format":"uuid"}),
+            Self::CommentText => json!({"type":"string","minLength":1,"maxLength":review_comments::MAX_TEXT}),
+            Self::CommentAuthor => json!({"type":"string","minLength":1,"maxLength":review_comments::MAX_AUTHOR}),
+            Self::CommentObject => review_comments::Object::schema(),
             Self::PartFieldEdits => part_instances::fields::edits_schema(),
             Self::UnconnectedPads => {
                 json!({"type":"array","maxItems":board::definition::MAX_PADS,"uniqueItems":true,"items":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}})
@@ -1218,6 +1231,12 @@ impl ParamKind {
                 .ok_or("must contain valid component fields and attributes"),
             Self::SimulationSetup if value.is_object() => Ok(()),
             Self::SimulationSetup => Err("must be a Simulation configuration object"),
+            Self::CommentId if value.as_str().is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()) => Ok(()),
+            Self::CommentId => Err("must identify a review comment by UUID"),
+            Self::CommentText => value.as_str().ok_or("must be a string").and_then(review_comments::check_text),
+            Self::CommentAuthor => value.as_str().ok_or("must be a string").and_then(review_comments::check_author),
+            Self::CommentObject if serde_json::from_value::<review_comments::Object>(value.clone()).is_ok() => Ok(()),
+            Self::CommentObject => Err("must name one object, such as {\"symbol\":\"symbol-4\"} or {\"track\":\"<uuid>\"}"),
             Self::SimulationSource => serde_json::from_value::<Option<schematic::source::SourceSettings>>(value.clone())
                 .map(|_| ())
                 .map_err(|_| "must contain valid independent source settings or null"),
@@ -4040,6 +4059,11 @@ const CATALOG: &[Command] = &[
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
+    review_comments::COMMANDS[0],
+    review_comments::COMMANDS[1],
+    review_comments::COMMANDS[2],
+    review_comments::COMMANDS[3],
+    review_comments::COMMANDS[4],
     part_instances::commands::COMMANDS[0],
     part_instances::commands::COMMANDS[1],
     part_instances::fields::COMMAND,
@@ -6565,6 +6589,8 @@ pub struct Project {
     output_recipes: Arc<Vec<board::output_recipe::Recipe>>,
     /// Sheet-owned analysis settings and probes. Solver output is transient.
     simulation_setups: Arc<simulation_setup::Configurations>,
+    /// Review comments pinned to sheets and the board, each stored as its own document.
+    review_comments: Arc<review_comments::Comments>,
     /// Authored assembly variants of the board, sorted by stable variant ID and shared by Undo.
     assembly_variants: Arc<Vec<board::assembly::variants::Variant>>,
     /// Authored part groups, independent of membership.
@@ -7349,6 +7375,11 @@ impl Session {
             | library::sources::PREVIEW_FOOTPRINT_REVISION
             | library::sources::lifecycle::ADOPT
             | library::sources::lifecycle::INSPECT
+            | review_comments::ADD
+            | review_comments::REPLY
+            | review_comments::SET_RESOLVED
+            | review_comments::DELETE
+            | review_comments::LIST
             | pin_functions::SET
             | no_connect::SET
             | no_connect::CHECK
@@ -7642,6 +7673,10 @@ impl Session {
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
             if !p.simulation_setups.is_empty() { inspected["simulation_setups"] = json!(p.simulation_setups.as_ref()); }
+            if !p.review_comments.is_empty() {
+                let resolved = p.review_comments.values().filter(|comment| comment.resolved).count();
+                inspected["review_comments"] = json!({"open":p.review_comments.len() - resolved,"resolved":resolved});
+            }
             if !p.net_registry.records.is_empty() {
                 inspected["net_registry"]=match p.inspect_net_registry() {
                     Ok(registry)=>registry,
@@ -7842,6 +7877,14 @@ impl Session {
         }
         if id == library::sources::lifecycle::INSPECT {
             return self.inspect_lifecycle(params);
+        }
+        if review_comments::is_command(id) {
+            let before = self.revision();
+            let result = self.comment_command(id, params)?;
+            if self.revision() != before {
+                self.report_committed(id, params);
+            }
+            return Ok(result);
         }
         if id == kicad_import::IMPORT {
             let report = self.import_kicad(params)?;
@@ -8579,6 +8622,10 @@ impl Session {
             self.adopt_lifecycle(params)?;
             return Ok(self.revision);
         }
+        if review_comments::is_command(id) {
+            self.comment_command(id, params)?;
+            return Ok(self.revision);
+        }
         if id == library::sources::lifecycle::INSPECT {
             self.inspect_lifecycle(params)?;
             return Ok(self.revision);
@@ -8989,6 +9036,7 @@ impl Session {
                     lifecycle: Arc::default(),
                     output_recipes: Arc::default(),
                     simulation_setups: Arc::default(),
+                    review_comments: Arc::default(),
                     assembly_variants: Arc::default(),
                     part_groups: Arc::default(),
                     part_group_memberships: Arc::default(),

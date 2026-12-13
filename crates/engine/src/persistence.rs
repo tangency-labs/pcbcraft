@@ -35,7 +35,8 @@ pub use documents::{
     MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MAX_STORED_BYTES, MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT,
     SIMULATION_PROJECT_FORMAT, SIMULATION_SETUP_PATH, STORAGE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents,
     document_format, document_limit, encode_documents, has_current_write_formats, is_document_path, migrate_board_layout, project_board_path,
-    project_instances_path, project_layout_root, project_owns_simulation_setup, project_owns_variants, project_registered_board_id,
+    project_instances_path, project_layout_root, project_owns_comments, project_owns_simulation_setup, project_owns_variants,
+    project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -391,7 +392,7 @@ pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(des
 
 /// Accept a flag that is written only when set: `true` reads as set, and an explicit `false`
 /// is malformed, so an older format cannot carry the member by spelling it as unset.
-fn only_true<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+pub(crate) fn only_true<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     if bool::deserialize(deserializer)? { Ok(true) } else { Err(serde::de::Error::custom("an unset flag is omitted, not written as false")) }
 }
 
@@ -546,6 +547,9 @@ impl Encoder {
         }
         if !project.simulation_setups.is_empty() {
             return Err("Simulation setups require split documents or a packed archive.".into());
+        }
+        if !project.review_comments.is_empty() {
+            return Err("Review comments require split documents or a packed archive.".into());
         }
         if !project.asset_payloads.is_empty() {
             return Err("Binary project assets require split documents or a packed archive.".into());
@@ -1192,6 +1196,7 @@ fn validate_with_hierarchy(
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
         simulation_setups: Arc::default(),
+        review_comments: Arc::default(),
         assembly_variants: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),

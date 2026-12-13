@@ -74,6 +74,10 @@ pub(super) const SIMULATION_SETUP_PROJECT_FORMAT: &str = "pcbcraft-project/74";
 /// settings, which it requires. Written only while a class has them, so earlier readers report a
 /// newer file instead of an unknown class field, and other projects keep their header.
 pub(crate) const CLASS_THERMAL_PROJECT_FORMAT: &str = "pcbcraft-project/75";
+/// Project/75 (each of its optional records still optional, class thermal settings included) plus
+/// review comments. Written only while the project has comments, so earlier readers report a newer
+/// file instead of dropping them.
+pub(crate) const COMMENT_PROJECT_FORMAT: &str = "pcbcraft-project/79";
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
 const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
@@ -401,12 +405,14 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | VARIABLE_NET_PROJECT_FORMAT
                     | SIMULATION_SETUP_PROJECT_FORMAT
                     | CLASS_THERMAL_PROJECT_FORMAT
+                    | COMMENT_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75` does when its `simulation_setup` field is true.
+/// `pcbcraft-project/74` always does, and `/75` and `/79` do when their `simulation_setup` field
+/// is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
     struct Header {
@@ -415,8 +421,15 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
         simulation_setup: Option<bool>,
     }
     serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
-        header.format == SIMULATION_SETUP_PROJECT_FORMAT || (header.format == CLASS_THERMAL_PROJECT_FORMAT && header.simulation_setup == Some(true))
+        header.format == SIMULATION_SETUP_PROJECT_FORMAT
+            || (matches!(header.format.as_str(), CLASS_THERMAL_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT) && header.simulation_setup == Some(true))
     })
+}
+
+/// Whether this entry point owns the top-level `comments` folder, as every `pcbcraft-project/79`
+/// does. In other projects that folder belongs to the user.
+pub fn project_owns_comments(entry: &[u8]) -> bool {
+    document_format(entry).as_deref() == Some(COMMENT_PROJECT_FORMAT)
 }
 
 /// Whether any placed part in the project pins a 3D model record.
@@ -439,8 +452,11 @@ fn project_write_format_for(
     has_variable_names: bool,
     has_simulation_setup: bool,
     has_class_thermal: bool,
+    has_comments: bool,
 ) -> &'static str {
-    if has_class_thermal {
+    if has_comments {
+        COMMENT_PROJECT_FORMAT
+    } else if has_class_thermal {
         CLASS_THERMAL_PROJECT_FORMAT
     } else if has_simulation_setup {
         SIMULATION_SETUP_PROJECT_FORMAT
@@ -479,7 +495,13 @@ fn project_write_format(project: &Project) -> &'static str {
         has_variable_net_names(project),
         !project.simulation_setups.is_empty(),
         project.net_classes.has_thermal(),
+        !project.review_comments.is_empty(),
     )
+}
+
+/// The document of one review comment, in the project's `comments` folder.
+fn comment_path(id: Uuid) -> String {
+    format!("comments/{id}.json")
 }
 
 /// The registered document of one variant, in the project's `variants` folder.
@@ -573,7 +595,7 @@ struct ProjectDocument {
     assembly_variants: Option<Vec<Uuid>>,
     #[serde(default, deserialize_with = "present")]
     model_storage: Option<crate::part_instances::model_storage::Stored>,
-    /// Project/75 only: true when the Simulation setup document exists, otherwise omitted.
+    /// Project/75 and /79: true when the Simulation setup document exists, otherwise omitted.
     #[serde(default, deserialize_with = "present")]
     simulation_setup: Option<bool>,
     sheets: Vec<SheetReference>,
@@ -674,7 +696,8 @@ impl ProjectDocument {
             | STORAGE_PROJECT_FORMAT
             | VARIABLE_NET_PROJECT_FORMAT
             | SIMULATION_SETUP_PROJECT_FORMAT
-            | CLASS_THERMAL_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | CLASS_THERMAL_PROJECT_FORMAT
+            | COMMENT_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -917,7 +940,7 @@ pub fn is_document_path(path: &str) -> bool {
     }
     let pieces: Vec<_> = path.split('/').collect();
     match pieces.as_slice() {
-        ["sheets", name] => name.strip_suffix(".json").and_then(|name| Uuid::parse_str(name).ok()).is_some(),
+        ["sheets" | "comments", name] => name.strip_suffix(".json").and_then(|name| Uuid::parse_str(name).ok()).is_some(),
         ["library", "symbols" | "footprints" | "parts" | "categories" | "manufacturer-parts" | "models", library, name] => {
             let id = |text: &str| {
                 (1..=64).contains(&text.len())
@@ -933,6 +956,25 @@ pub fn is_document_path(path: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// Read the project's comment documents. Only the comment header owns them; another header with
+/// one is refused rather than opened without it.
+fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_comments::Comments, String> {
+    let mut comments = crate::review_comments::Comments::new();
+    for (path, bytes) in documents.iter().filter(|(path, _)| path.starts_with("comments/")) {
+        if !owned {
+            return Err(format!("{path}: review comments require {COMMENT_PROJECT_FORMAT}."));
+        }
+        refuse_newer_tag(path, bytes, crate::review_comments::FORMAT)?;
+        let comment = crate::review_comments::Comment::decode(bytes).map_err(|error| format!("{path}: {error}"))?;
+        if *path != comment_path(comment.id) {
+            return Err(format!("{path}: the comment's ID does not match its file name."));
+        }
+        comments.insert(comment.id, Arc::new(comment));
+    }
+    crate::review_comments::check_totals(&comments)?;
+    Ok(comments)
 }
 
 /// Bound and validate every part before returning a project. A failed decode returns no partial project.
@@ -965,6 +1007,9 @@ pub fn is_document_path(path: &str) -> bool {
 /// with optional designator locks.
 /// Only the current project header accepts optional lifecycle assessments in
 /// `library/lifecycle.json`; older headers refuse that document.
+/// Project/79 accepts every project/75 record, class thermal settings included, each optional, and
+/// reads each `comments/<id>.json` as one review comment. A header without any comment document is
+/// accepted as a project without comments: branches that each delete one can merge to that.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
 /// and assembly profile adoptions. Earlier headers refuse via intent.
 /// Board format 25 requires a thermal/insulation material report and accepts assigned vias,
@@ -999,16 +1044,18 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Project/73 adds variable electrical names. Project/74 adds sheet Simulation setups.
     // Project/75 accepts every project/74 record, each of them optional, and requires a class
     // with thermal settings; its `simulation_setup` field says whether the setup document exists.
-    let class_thermal_format = project.format == CLASS_THERMAL_PROJECT_FORMAT;
+    let comment_format = project.format == COMMENT_PROJECT_FORMAT;
+    let class_thermal_format = comment_format || project.format == CLASS_THERMAL_PROJECT_FORMAT;
     let variable_format = class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
     let setup_format = match (project.format.as_str(), project.simulation_setup) {
-        (SIMULATION_SETUP_PROJECT_FORMAT, None) | (CLASS_THERMAL_PROJECT_FORMAT, Some(true)) => true,
-        (CLASS_THERMAL_PROJECT_FORMAT, Some(false)) => {
+        (SIMULATION_SETUP_PROJECT_FORMAT, None) | (CLASS_THERMAL_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT, Some(true)) => true,
+        (CLASS_THERMAL_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT, Some(false)) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
         }
         (format, Some(_)) => return Err(format!("{ENTRY_POINT}: simulation_setup not allowed in {format}.")),
         (_, None) => false,
     };
+    let review_comments = decode_comments(documents, comment_format)?;
     let storage_format = project.format == STORAGE_PROJECT_FORMAT || ((variable_format || setup_format) && project.model_storage.is_some());
     let simulation_format = variable_format || setup_format || storage_format || project.format == SIMULATION_PROJECT_FORMAT;
     let simulation_setups = match (setup_format, documents.contains_key(SIMULATION_SETUP_PATH)) {
@@ -1023,7 +1070,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT} or {COMMENT_PROJECT_FORMAT}, require each other."
             ));
         }
         (false, false) => Default::default(),
@@ -1337,6 +1384,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if !lifecycle.is_empty() {
         used.insert(LIFECYCLE_PATH.to_owned());
     }
+    used.extend(review_comments.keys().map(|id| comment_path(*id)));
     let mut assembly_variants = Vec::with_capacity(variant_ids.len());
     // Substitutes by variant index, resolved once the pinned library records are read.
     let mut substitute_records = Vec::new();
@@ -1453,7 +1501,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if !current_format && (net_intent || class_intent) {
         return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
     }
-    if class_thermal_format != net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal) {
+    let has_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
+    if !comment_format && class_thermal_format != has_thermal {
         return Err(format!("Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, and that format requires them."));
     }
     let has_numbers = stored_registry.is_some_and(crate::nets::Registry::has_generated_numbers);
@@ -1723,6 +1772,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
         simulation_setups: Arc::default(),
+        review_comments: Arc::default(),
         assembly_variants: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),
@@ -2711,6 +2761,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     project_data.model_storage = Arc::new(model_storage);
     project_data.lifecycle = Arc::new(lifecycle);
     project_data.simulation_setups = Arc::new(simulation_setups);
+    project_data.review_comments = Arc::new(review_comments);
     project_data.layout = storage_layout;
     project_data.prefer_compact_part_groups = compact_part_groups;
     let wires_by_id: BTreeMap<u64, &Wire> = if layouts.iter().any(|(_, _, _, _, generated, _)| !generated.is_empty()) {
@@ -3058,7 +3109,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = CLASS_THERMAL_PROJECT_FORMAT;
+    const NEWEST: &'static str = COMMENT_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3627,7 +3678,12 @@ impl DocumentsEncoder {
                         self.header.has_variable_names,
                         !p.simulation_setups.is_empty(),
                         p.net_classes.has_thermal(),
+                        !p.review_comments.is_empty(),
                     );
+                    crate::review_comments::check_totals(p.review_comments())?;
+                    for comment in p.review_comments().values() {
+                        self.documents.insert(comment_path(comment.id), comment.encode()?);
+                    }
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
                     let high_water = p.numeric_id_high_water.ok_or("missing numeric ID watermark")?;
@@ -3697,7 +3753,7 @@ impl DocumentsEncoder {
                     if !p.model_storage.is_default() {
                         writeln!(self.bytes, "  \"model_storage\": {},", p.model_storage.encode()?).map_err(|e| e.to_string())?;
                     }
-                    if p.net_classes.has_thermal() && !p.simulation_setups.is_empty() {
+                    if matches!(format, CLASS_THERMAL_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT) && !p.simulation_setups.is_empty() {
                         self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
                     }
                     write_parameters(&mut self.bytes, &p.parameters)?;

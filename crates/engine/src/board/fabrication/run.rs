@@ -13,6 +13,7 @@ use uuid::Uuid;
 use web_time::SystemTime;
 
 mod capture_time;
+pub(super) use capture_time::format_utc;
 
 /// An immutable input for one fabrication run. It holds the source alive even if the
 /// session is edited or closed; dropping it without running produces no output.

@@ -74,6 +74,7 @@ reported.
 | Board drawing item | `board.json` `graphics.items[]` | UUID |
 | Layer | `board.json` `setup.layers[]` | UUID |
 | Rule set | `board.json` `rules` (one per board; its values have no id of their own) | UUID |
+| Review comment, reply | `comments/<uuid>.json` and its `replies[]` | UUID; the object a comment points at is a reference, not identity |
 | Library item | library definition documents | Name |
 | Arc track, pour, keepout, text, dimension | none yet | Not stored |
 

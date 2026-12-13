@@ -1,0 +1,76 @@
+# Review comments
+
+A review comment is a note pinned to an object or a spot on a sheet or the board, with
+replies and an open or resolved state. This page covers the commands and the storage from
+the first slice of [#1459](https://github.com/tangency-labs/pcbcraft/issues/1459). There is
+no marker on the canvas and no comment list in the editor yet.
+
+## Commands
+
+The commands work in headless and live MCP sessions. Each edit takes `expected_revision`
+and is one undo step.
+
+| Command | What it does |
+| --- | --- |
+| `comment.add` | Pin a comment and return its ID in `comment` |
+| `comment.reply` | Add a reply to `comment` |
+| `comment.set_resolved` | Set `resolved` to true, or to false to reopen |
+| `comment.delete` | Delete a comment with its replies |
+| `comment.list` | List comments, oldest first, all or by `resolved`. Also runs in read-only sessions |
+
+```json
+{"command": "comment.add", "params": {
+  "expected_revision": 42,
+  "board": "<board uuid>",
+  "object": {"footprint": "footprint-3"},
+  "text": "Move this closer to U1.",
+  "author": "Ada"}}
+```
+
+`board` or `sheet` says where the comment is. With neither, it goes on the active sheet, and
+a project with several sheets needs `sheet`. `text` is 1 to 4000 characters and may have line
+breaks. `author` is a name of up to 100 characters. It is stored as given and not checked
+against any account.
+
+`object` names one object:
+
+| On a sheet | On the board |
+| --- | --- |
+| `{"symbol": "symbol-4"}` | `{"footprint": "footprint-3"}` |
+| `{"pin": {"symbol": "symbol-4", "terminal": "1"}}` | `{"pad": {"footprint": "footprint-3", "pad": "1"}}` |
+| `{"net": "<uuid>"}` | `{"net": "<uuid>"}` |
+| | `{"track": "<uuid>"}`, or `arc`, `via` or `zone` |
+
+Leave `object` out to comment on a spot. A spot or a net needs `at`, a point in sheet or
+board coordinates. For other objects `at` is optional.
+
+`comment.list` gives each comment's `text`, `author`, `created`, `resolved` state, `replies`,
+`place` and `object`, and:
+
+- `at`: where the object is now. A track is marked at its middle and a zone at its first
+  corner;
+- `exists`: false when the object, or its sheet or board, has been deleted. The comment
+  stays, and `at` is then the point where it was written.
+
+`project.inspect` gives the number of open and resolved comments in `review_comments`.
+
+## Storage
+
+Each comment is a file of its own, `comments/<comment-uuid>.json`, with its replies. Its
+`format` is `pcbcraft-comment/1`. Adding a comment changes no sheet or board file, and
+moving an object changes no comment.
+
+`project.json` uses `pcbcraft-project/79` while the project has comments, and does not list
+them. Two branches that each add a comment therefore change `project.json` in the same way
+and add two different files, so Git merges them. Two branches that reply to the same comment
+can still conflict in that comment's file. If branches delete different comments and none is
+left, the project opens without comments and the next save restores the earlier format.
+
+Builds that do not know the format report a newer project instead of dropping the comments.
+In a project without comments, a `comments` folder belongs to you: its files are left alone,
+and the first comment is not saved while a file there has a comment's name.
+
+A project holds at most 1000 comments, 100 replies each and 4 MiB together.
+
+Comments are never part of fabrication, assembly, netlist or PDF output. Copying or pasting
+objects does not copy their comments.
