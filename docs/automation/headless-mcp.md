@@ -290,10 +290,14 @@ those IDs listed in `kept_locked` and nothing listed in `kept_narrower`. When
 `remove_vias` is false, old loop chains that would require deleting an internal
 old via are kept and those internal via IDs are listed in `kept_vias`. If
 removing the planned paths would disconnect any surviving pad, via or
-segment (for example an old spur that touched only a removed end cap), the
-island keeps all its old copper and still lists the reasons above. Overly dense
-contact clusters that exceed the loop-removal contact or expansion bound are
-refused with `cap_exceeded` without mutating the board.
+segment (for example an old spur that touched only a removed end cap), if a
+materialized split tail would touch copper outside the island (including a
+split tail already accepted on an earlier island), or if that split-tail
+external-copper check reaches its narrow-phase pair cap, the island keeps all
+its old copper and still lists the reasons above (without returning
+`cap_exceeded`). Overly dense contact clusters that exceed the loop-removal
+contact or expansion bound are refused with `cap_exceeded` without mutating the
+board.
 When `remove_loops` is true without `dry_run`, the response is `revision`,
 `loop_removal` (`board`, `added_tracks`, `added_vias`, `removed_tracks`,
 `removed_vias`, `removed_teardrops`, `split_tracks`, `kept_narrower`,

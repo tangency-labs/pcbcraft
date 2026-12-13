@@ -5066,11 +5066,29 @@ fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
             let start = at(orig_start.x_nm, orig_start.y_nm + dy);
             let end = at(orig_end.x_nm, orig_end.y_nm + dy);
             add(&mut s, front, w, &[start, end]);
-            if i > 0 {
-                let prev_end = at(orig_end.x_nm, orig_end.y_nm - ((i - 1) as i64) * pitch);
-                add(&mut s, front, w, &[prev_end, end]);
-            }
         }
+        let orig_ids = all_tracks(&s);
+        // One continuous U-route starting at the rounded cut on row 0, crossing all 10 rows down
+        // the left leg, turning below the last row, and crossing all 10 rows back up at
+        // x = 9_600_000 (s = 0.8). Both outer ends of every row are free, so all 10 rows keep
+        // 2 surviving tails (20 tails >= TAIL_INDEX_THRESHOLD = 16).
+        let bottom_dy = -(rows as i64) * pitch;
+        let pts = vec![
+            rounded_route[0],
+            at(rounded_route[0].x_nm, rounded_route[0].y_nm + bottom_dy),
+            at(9_600_000, 4_000_000 + bottom_dy),
+            at(9_600_000, 4_000_000),
+        ];
+        // Confirm via dry_run before placing the external via that this exact board and route
+        // send 20 (>= TAIL_INDEX_THRESHOLD) split tails into the external-copper check.
+        let baseline = reroute(&mut s, front, w, &pts, true);
+        assert_eq!(baseline["changed"], true, "baseline without via must split all rows: {baseline}");
+        let baseline_splits = baseline["split_tracks"].as_array().unwrap();
+        assert_eq!(baseline_splits.len(), rows, "{baseline}");
+        let baseline_tails: usize = baseline_splits.iter().map(|entry| entry["kept_tracks"].as_array().unwrap().len()).sum();
+        assert_eq!(baseline_tails, rows * 2, "expected 2 surviving tails per row: {baseline}");
+        assert!(baseline_tails >= loops::TAIL_INDEX_THRESHOLD, "expected >= {} tails, got {baseline_tails}", loops::TAIL_INDEX_THRESHOLD);
+
         s.apply(
             ADD_VIA,
             &json!({
@@ -5083,19 +5101,10 @@ fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
         )
         .unwrap();
         let via_id = all_vias(&s)[0];
-        // One continuous route stepping downward in -Y away from the via at row 0, crossing all
-        // 10 sloped rows at the rounded cut (s ~= 0.215) and again at x = 9_600_000 (s = 0.8),
-        // producing 20 surviving tails (>= 16).
-        let mut pts = Vec::with_capacity(rows * 2);
-        pts.push(rounded_route[0]);
-        for i in 1..rows {
-            let dy = -(i as i64) * pitch;
-            pts.push(at(2_650_001, 914_586 + dy));
-        }
-        for i in (0..rows).rev() {
-            let dy = -(i as i64) * pitch;
-            pts.push(at(9_600_000, 4_000_000 + dy));
-        }
+        let copper_before = tests::view(&s).copper().unwrap();
+        let via_island_before = copper_before.vias[&via_id];
+        assert!(copper_before.tracks.values().all(|&isl| isl != via_island_before), "external via must start isolated (shift_y={shift_y})");
+
         let params = json!({
             "board": board(&s),
             "layer": front,
@@ -5105,18 +5114,272 @@ fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
             "expected_revision": s.revision(),
         });
         let mut job = s.prepare_copper_edit(ADD_TRACKS, &params).unwrap();
-        while !job.step(1) {}
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            if job.step(1) {
+                break;
+            }
+        }
+        assert!(steps > 1, "indexed split-tail check must yield cooperatively under budget = 1 (shift_y={shift_y}), got {steps} step(s)");
         let prepared = job.take_result().unwrap().unwrap();
         let report = prepared.loop_removal().unwrap().report(board(&s), false);
         assert_eq!(report["changed"], expect_changed, "indexed tails shift_y={shift_y}: {report}");
         if expect_changed {
-            assert_eq!(report["split_tracks"].as_array().unwrap().len(), rows, "{report}");
+            let splits = report["split_tracks"].as_array().unwrap();
+            assert_eq!(splits.len(), rows, "{report}");
+            let kept_tails: usize = splits.iter().map(|entry| entry["kept_tracks"].as_array().unwrap().len()).sum();
+            assert_eq!(kept_tails, rows * 2, "expected 2 surviving tails per row: {report}");
+            assert!(kept_tails >= loops::TAIL_INDEX_THRESHOLD, "{report}");
         } else {
             assert_eq!(report["split_tracks"], json!([]));
+            assert_eq!(report["removed_tracks"], json!([]));
         }
         s.commit_copper_edit(prepared).unwrap();
+        if !expect_changed {
+            let after_tracks = all_tracks(&s);
+            for orig_id in &orig_ids {
+                assert!(after_tracks.contains(orig_id), "cancelled indexed run must keep original track {orig_id}");
+            }
+        }
         let copper_after = tests::view(&s).copper().unwrap();
         let via_island = copper_after.vias[&via_id];
         assert!(copper_after.tracks.values().all(|&isl| isl != via_island), "via must stay isolated for shift_y={shift_y}");
+    }
+}
+
+/// Regression: when two separate islands both plan mid-segment splits in one planner pass and
+/// an earlier island's accepted rounded split tail touches a later island's rounded split tail,
+/// the earlier island's split is kept and the later island's removals are cancelled so the two
+/// islands never short. Tested at the `loops::Planner` level because `pcb.add_tracks` adds one
+/// continuous polyline (with through-vias at layer changes) and therefore touches at most one
+/// affected island per call.
+#[test]
+fn rounded_split_tail_earlier_island_accepted_tail_cancels_later_island() {
+    let w = 250_000i64;
+    let orig_start = at(0, 0);
+    let orig_end = at(12_000_000, 5_000_000);
+    let rounded_route = [at(2_650_001, 914_586), at(3_150_001, -285_414), orig_end];
+    // 180-degree rotation around (px, py) places island 2 parallel to island 1 at perpendicular
+    // separation (12 * py - 5 * px) / 13 = 250_000 + 9/13 nm (+0.692 nm gap between originals):
+    // - each rounded tail shifts +6/13 nm (+0.462 nm) toward the other island, so either rounded
+    //   tail alone clears the other island's original track by +3/13 nm (+0.231 nm);
+    // - both rounded tails together overlap by -3/13 nm (-0.231 nm) at shift_y = 0, and clear
+    //   each other by +0.692 nm when island 2 is shifted +1 nm in Y.
+    for (shift_y, expect_second_split) in [(0i64, false), (1i64, true)] {
+        let (s, front, _) = blank_two_layer_board();
+        let px = 5_069_239i64;
+        let py = 2_383_017i64 + shift_y;
+        let rot = |p: Point| at(px - p.x_nm, py - p.y_nm);
+
+        let mut project = s.project().unwrap().clone();
+        let board_data = std::sync::Arc::make_mut(&mut project.board);
+        let mk_id = |n: u128| Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | n);
+        let t1_id = mk_id(1);
+        let r1_a = mk_id(2);
+        let r1_b = mk_id(3);
+        let t2_id = mk_id(4);
+        let r2_a = mk_id(5);
+        let r2_b = mk_id(6);
+        let mk_track = |id: Uuid, start: Point, end: Point| Track { id, layer: front, width_nm: w, start, end, locked: false };
+        board_data.tracks = vec![
+            mk_track(t1_id, orig_start, orig_end),
+            mk_track(r1_a, rounded_route[0], rounded_route[1]),
+            mk_track(r1_b, rounded_route[1], rounded_route[2]),
+            mk_track(t2_id, rot(orig_start), rot(orig_end)),
+            mk_track(r2_a, rot(rounded_route[0]), rot(rounded_route[1])),
+            mk_track(r2_b, rot(rounded_route[1]), rot(rounded_route[2])),
+        ];
+        board_data.tracks.sort_by_key(|track| track.id);
+        let candidate = std::sync::Arc::new(project);
+        let target = candidate.board_target().unwrap();
+        let view = candidate.board_view(target).unwrap();
+        let lands = super::lands(view);
+        let mut builder = super::IslandBuilder::new(&lands, view.tracks(), view.vias());
+        while !builder.step(1024) {}
+        let (copper_before, members) = builder.finish(&lands, view.tracks(), view.vias());
+        assert_eq!(members.len(), 2, "both islands must start electrically separate (shift_y={shift_y})");
+        assert_ne!(copper_before.tracks[&t1_id], copper_before.tracks[&t2_id]);
+        // Ensure island 1 (t1_id) is processed before island 2 (t2_id).
+        let t1_idx = view.tracks().iter().position(|t| t.id == t1_id).unwrap();
+        assert!(members[0].contains(&(lands.len() + t1_idx)), "island 1 must come first in members");
+
+        let added: BTreeSet<Uuid> = [r1_a, r1_b, r2_a, r2_b].into_iter().collect();
+        let mut planner = loops::Planner::new(candidate, std::sync::Arc::new(lands), members, added, BTreeSet::new(), true);
+        let (updated, report) = loop {
+            if let Some(res) = planner.step(1) {
+                break res.unwrap();
+            }
+        };
+
+        assert!(report.split_tracks.iter().any(|st| st.original == t1_id), "island 1 must split (shift_y={shift_y}): {report:?}");
+        assert!(report.removed_tracks.contains(&t1_id));
+        if expect_second_split {
+            assert_eq!(report.split_tracks.len(), 2, "both islands must split at +1 nm shift: {report:?}");
+            assert!(report.removed_tracks.contains(&t2_id));
+        } else {
+            assert_eq!(report.split_tracks.len(), 1, "island 2 must cancel on prior accepted tail contact: {report:?}");
+            assert!(!report.removed_tracks.contains(&t2_id));
+            assert!(updated.board.tracks.iter().any(|track| track.id == t2_id), "island 2 original track must remain on board");
+        }
+
+        // Verify the two islands stay electrically separate after applying the planner output.
+        let view_after = updated.board_view(target).unwrap();
+        let lands_after = super::lands(view_after);
+        let mut builder_after = super::IslandBuilder::new(&lands_after, view_after.tracks(), view_after.vias());
+        while !builder_after.step(1024) {}
+        let (copper_after, members_after) = builder_after.finish(&lands_after, view_after.tracks(), view_after.vias());
+        assert_eq!(members_after.len(), 2, "surviving islands must not short (shift_y={shift_y})");
+        let t1_tail = report.split_tracks.iter().find(|st| st.original == t1_id).unwrap().kept_tracks[0];
+        let t2_surviving = report.split_tracks.iter().find(|st| st.original == t2_id).map_or(t2_id, |st| st.kept_tracks[0]);
+        assert_ne!(copper_after.tracks[&t1_tail], copper_after.tracks[&t2_surviving], "surviving copper of both islands must stay separate");
+    }
+}
+
+/// Regression: when the split-tail external-copper check reaches its narrow-phase pair cap
+/// (`MAX_CONTACT_PAIRS`), the island cancels its removals silently (keeps all old copper and
+/// returns `Ok`, not `cap_exceeded`) in both `dry_run` and apply.
+#[test]
+fn split_tail_external_copper_pair_cap_cancels_removal_without_cap_exceeded() {
+    let w = 100_000i64;
+    let pitch = 200_000i64;
+    let rows = 260usize; // 2 surviving tails per row -> 520 tails
+    let tails = rows * 2;
+    let under_cap_ext = loops::MAX_CONTACT_PAIRS / tails; // 504 -> 262,080 <= 262,144
+    let over_cap_ext = under_cap_ext + 1; // 505 -> 262,600 > 262,144
+    assert!(tails >= loops::TAIL_INDEX_THRESHOLD);
+    assert!(tails * under_cap_ext <= loops::MAX_CONTACT_PAIRS);
+    assert!(tails * over_cap_ext > loops::MAX_CONTACT_PAIRS);
+
+    let (mut s, front, _) = blank_two_layer_board();
+    let mut project = s.project().unwrap().clone();
+    let board_data = std::sync::Arc::make_mut(&mut project.board);
+    let mut next_id = 1u128;
+    let mut mk_track = |start: Point, end: Point| -> Track {
+        let id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | next_id);
+        next_id += 1;
+        Track { id, layer: front, width_nm: w, start, end, locked: false }
+    };
+    // 260 parallel sloped (1:2) old tracks: y - x/2 <= 0.
+    let mut orig_ids = Vec::with_capacity(rows);
+    for i in 0..rows {
+        let y0 = -(i as i64) * pitch;
+        let track = mk_track(at(0, y0), at(600 * MM, y0 + 300 * MM));
+        orig_ids.push(track.id);
+        board_data.tracks.push(track);
+    }
+    // External parallel sloped (1:2) tracks: y - x/2 >= +2 mm (perpendicular gap >= 1.78 mm,
+    // so zero touches), sized so every external track overlaps all 520 tails on all 4 axes of
+    // PairIndex (X, Y, X+Y, X-Y).
+    let ext_track = |j: usize| -> (Point, Point) {
+        let ye = 2 * MM + (j as i64) * pitch;
+        (at(-200 * MM, ye - 100 * MM), at(800 * MM, ye + 400 * MM))
+    };
+    for j in 0..under_cap_ext {
+        let (start, end) = ext_track(j);
+        board_data.tracks.push(mk_track(start, end));
+    }
+    board_data.tracks.sort_by_key(|track| track.id);
+    s.open_snapshot(std::sync::Arc::new(project));
+
+    // U-route crossing all 260 rows at x = 290 mm and x = 310 mm, turning below row 259.
+    let pts = [at(290 * MM, 145 * MM), at(290 * MM, 90 * MM), at(310 * MM, 100 * MM), at(310 * MM, 155 * MM)];
+
+    // Control: at 504 external tracks (262,080 narrow checks <= MAX_CONTACT_PAIRS), zero touches
+    // exist and all 260 rows split into 520 tails.
+    let under_preview = reroute(&mut s, front, w, &pts, true);
+    assert_eq!(under_preview["changed"], true, "under-cap control must split all rows: {under_preview}");
+    let splits = under_preview["split_tracks"].as_array().unwrap();
+    assert_eq!(splits.len(), rows, "{under_preview}");
+    let kept_tails: usize = splits.iter().map(|entry| entry["kept_tracks"].as_array().unwrap().len()).sum();
+    assert_eq!(kept_tails, tails, "{under_preview}");
+
+    // Add 1 more external track (505 total -> 262,600 > MAX_CONTACT_PAIRS): both dry_run and
+    // apply must succeed (no cap_exceeded) and cancel removals, keeping every original track.
+    let (extra_start, extra_end) = ext_track(under_cap_ext);
+    add(&mut s, front, w, &[extra_start, extra_end]);
+
+    let over_preview = reroute(&mut s, front, w, &pts, true);
+    assert_eq!(over_preview["changed"], false, "pair-cap dry_run must cancel removals: {over_preview}");
+    assert_eq!(over_preview["removed_tracks"], json!([]));
+    assert_eq!(over_preview["split_tracks"], json!([]));
+
+    let over_apply = reroute(&mut s, front, w, &pts, false);
+    assert_eq!(over_apply["changed"], false, "pair-cap apply must cancel removals without cap_exceeded: {over_apply}");
+    assert_eq!(over_apply["removed_tracks"], json!([]));
+    assert_eq!(over_apply["split_tracks"], json!([]));
+    let after_tracks = all_tracks(&s);
+    for orig_id in &orig_ids {
+        assert!(after_tracks.contains(orig_id), "pair-cap cancellation must keep original track {orig_id}");
+    }
+
+    // 2) Unindexed path (< TAIL_INDEX_THRESHOLD = 16): 15 surviving tails x 17,477 disjoint
+    //    external stubs inside the tails' shared bounding box (262,155 > MAX_CONTACT_PAIRS).
+    {
+        let u_rows = 15usize;
+        assert!(u_rows < loops::TAIL_INDEX_THRESHOLD);
+        let u_under = loops::MAX_CONTACT_PAIRS / u_rows; // 17,476 -> 262,140 <= 262,144
+        let u_over = u_under + 1; // 17,477 -> 262,155 > 262,144
+        assert!(u_rows * u_under <= loops::MAX_CONTACT_PAIRS);
+        assert!(u_rows * u_over > loops::MAX_CONTACT_PAIRS);
+
+        let (mut s, front, _) = blank_two_layer_board();
+        let mut project = s.project().unwrap().clone();
+        let board_data = std::sync::Arc::make_mut(&mut project.board);
+        let mut next_id = 1u128;
+        let mut mk_track = |start: Point, end: Point| -> Track {
+            let id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | next_id);
+            next_id += 1;
+            Track { id, layer: front, width_nm: w, start, end, locked: false }
+        };
+        let mut u_orig_ids = Vec::with_capacity(u_rows);
+        for i in 0..u_rows {
+            let y0 = -(i as i64) * pitch;
+            let end = at(240 * MM, y0 + 110 * MM);
+            let track = mk_track(at(-200 * MM, y0), end);
+            u_orig_ids.push(track.id);
+            board_data.tracks.push(track);
+            if i > 0 {
+                let prev_end = at(240 * MM, -((i - 1) as i64) * pitch + 110 * MM);
+                board_data.tracks.push(mk_track(prev_end, end));
+            }
+        }
+        // Disjoint 0.2 mm stubs in [-190mm, -70mm] x [65mm, 91.4mm]: strictly inside every
+        // left tail's AABB ([-200mm, 200mm] x [0, 97.2mm]) and > 30 mm away from all tails.
+        let stub = |j: usize| -> (Point, Point) {
+            let col = (j % 200) as i64;
+            let row = (j / 200) as i64;
+            let x = -190 * MM + col * 600_000;
+            let y = 65 * MM + row * 300_000;
+            (at(x, y), at(x + 200_000, y))
+        };
+        for j in 0..u_under {
+            let (start, end) = stub(j);
+            board_data.tracks.push(mk_track(start, end));
+        }
+        board_data.tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(std::sync::Arc::new(project));
+
+        let drop_y = (u_rows as i64) * pitch;
+        let u_pts = [at(200 * MM, 100 * MM), at(200 * MM, 100 * MM - drop_y), at(220 * MM, 105 * MM - drop_y), at(220 * MM, 105 * MM)];
+
+        let under = reroute(&mut s, front, w, &u_pts, true);
+        assert_eq!(under["changed"], true, "unindexed under-cap control must split all 15 rows: {under}");
+        let splits = under["split_tracks"].as_array().unwrap();
+        assert_eq!(splits.len(), u_rows, "{under}");
+        let kept_tails: usize = splits.iter().map(|entry| entry["kept_tracks"].as_array().unwrap().len()).sum();
+        assert_eq!(kept_tails, u_rows, "{under}");
+
+        let (extra_start, extra_end) = stub(u_under);
+        add(&mut s, front, w, &[extra_start, extra_end]);
+
+        let over = reroute(&mut s, front, w, &u_pts, false);
+        assert_eq!(over["changed"], false, "unindexed pair-cap apply must cancel removals without cap_exceeded: {over}");
+        assert_eq!(over["removed_tracks"], json!([]));
+        assert_eq!(over["split_tracks"], json!([]));
+        let after_tracks = all_tracks(&s);
+        for orig_id in &u_orig_ids {
+            assert!(after_tracks.contains(orig_id), "unindexed pair-cap cancellation must keep original track {orig_id}");
+        }
     }
 }

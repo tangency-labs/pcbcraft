@@ -1520,7 +1520,11 @@ so the island never loses that net; a segment that is only split keeps the
 assignment on its surviving tails), touch a copper pour of the same net (or
 of a net that cannot be confirmed), since the pour may connect them to other
 pads, or (when `remove_vias: false`) contain an internal old via. Locked copper is
-reported in place of the wider-path reason when a path has both. Previewing loop
+reported in place of the wider-path reason when a path has both. If removing the
+planned paths would disconnect surviving copper, if a materialized split tail
+would touch copper outside the island, or if that split-tail external-copper
+check reaches its narrow-phase pair cap, the island keeps all of its old copper
+instead of failing with `cap_exceeded`. Previewing loop
 removals without changing the board requires both `remove_loops: true` and
 `dry_run: true`; the preview returns the same `loop_removal` diff (including
 `split_tracks` and `kept_vias`). On a board that stores circular arcs, loop
