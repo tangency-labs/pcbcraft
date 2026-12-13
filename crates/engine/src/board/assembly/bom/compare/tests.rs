@@ -256,6 +256,26 @@ fn fields_with_plain_and_marked_names_are_all_compared() {
     }
 }
 
+/// A build with notes marks a field only when its name clashes with them. A field whose own name
+/// ends in the mark is the same field in a build without notes.
+#[test]
+fn only_the_marks_a_build_added_are_taken_off() {
+    let side = |fields: &str, cells: &str, notes: bool| {
+        let (header, row) = if notes { (",Substitution,Electrical suitability", ",mapping-compatible,not verified") } else { ("", "") };
+        Side::new(read(&format!("Reference,Value{header}{fields},Quantity\nR3,1k{row}{cells},1\n")).unwrap(), None).unwrap()
+    };
+    let (plain, marked, twice) = (",Substitution", ",Substitution (custom field)", ",Substitution (custom field) (custom field)");
+    for (without, with) in
+        [(plain.to_owned(), marked.to_owned()), (marked.to_owned(), marked.to_owned()), (format!("{plain}{marked}"), format!("{marked}{twice}"))]
+    {
+        let cells = if without.matches(',').count() == 2 { ",A,B" } else { ",A" };
+        let same = |before: Side, after: Side| compare(before, after).unwrap().same();
+        assert!(same(side(&without, cells, false), side(&with, cells, true)), "{without} and {with}");
+        assert!(same(side(&with, cells, true), side(&without, cells, false)), "{with} and {without}");
+        assert!(!same(side(&without, cells, false), side(&with, &cells.replace('A', "C"), true)), "{without} and {with}");
+    }
+}
+
 /// A grouped file keeps a designator with a comma apart, so the file can be compared again.
 #[test]
 fn a_grouped_file_with_a_comma_in_a_designator_reads_back() {
@@ -302,9 +322,10 @@ fn a_file_that_expands_too_far_is_refused() {
     assert_eq!(Side::new(read(&format!("References,Value,Quantity\n\"{many}\",1k,20000\n")).unwrap(), None).unwrap().parts.len(), 20_000);
     let side = |header: &str, rows: usize| Side {
         columns: vec![header.into()],
+        notes: false,
         parts: vec![Part { reference: "R1".into(), component: String::new(), cells: vec![String::new()] }; rows],
     };
-    let wide = Side { columns: (0..200_000).map(|index| format!("c{index}")).collect(), parts: Vec::new() };
+    let wide = Side { columns: (0..200_000).map(|index| format!("c{index}")).collect(), notes: false, parts: Vec::new() };
     assert_eq!(compare(wide, side("Value", 1_000)).unwrap_err(), TOO_LARGE);
 }
 

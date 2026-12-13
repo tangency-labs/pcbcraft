@@ -221,6 +221,8 @@ struct Part {
 #[derive(Debug)]
 struct Side {
     columns: Vec<String>,
+    /// Whether the build wrote substitution notes, and so marked the fields named like them.
+    notes: bool,
     parts: Vec<Part>,
 }
 
@@ -251,18 +253,7 @@ impl Side {
         let kept: Vec<_> = (0..grid.header.len())
             .filter(|column| ![Some(reference), Some(quantity), dnp, component].contains(&Some(*column)) && !substitution.contains(&Some(*column)))
             .collect();
-        // A build with notes marks the custom fields that have the names of its note columns, and a
-        // build without notes does not. Such a field is compared under its own name, unless another
-        // field was marked twice, as then the project uses the marked name as well.
-        let field_name = |header: &str| {
-            let name = SUBSTITUTION_COLUMNS.into_iter().find(|name| header.eq_ignore_ascii_case(&format!("{name}{CUSTOM_FIELD_MARK}")));
-            let twice = format!("{header}{CUSTOM_FIELD_MARK}").to_lowercase();
-            match name {
-                Some(name) if substitution != [None, None] && !index.contains_key(&twice) => name.to_owned(),
-                _ => header.to_owned(),
-            }
-        };
-        let columns = kept.iter().map(|column| field_name(grid.header[*column].trim())).collect();
+        let columns = kept.iter().map(|column| grid.header[*column].trim().to_owned()).collect();
         let mut parts = Vec::new();
         let mut bytes = 0_usize;
         for mut row in grid.rows {
@@ -292,7 +283,27 @@ impl Side {
                 cells: cells.clone(),
             }));
         }
-        Ok(Self { columns, parts })
+        Ok(Self { columns, notes: substitution != [None, None], parts })
+    }
+
+    /// Give the custom fields this side marked because of its notes the names they have in `other`,
+    /// a build without notes. A field is only known to be marked when `other` has the plain name;
+    /// then each further mark in that name is one too many as well. A field whose own name ends in
+    /// the mark keeps it.
+    fn unmark(&mut self, other: &Self) {
+        if !self.notes || other.notes {
+            return;
+        }
+        let has = |name: &str| other.columns.iter().any(|column| column.eq_ignore_ascii_case(name));
+        for name in SUBSTITUTION_COLUMNS.into_iter().filter(|name| has(name)) {
+            let mut plain = name.to_owned();
+            // Ends at the first name this side lacks, so after at most one turn for each column.
+            loop {
+                let marked = format!("{plain}{CUSTOM_FIELD_MARK}");
+                let Some(column) = self.columns.iter_mut().find(|column| column.eq_ignore_ascii_case(&marked)) else { break };
+                plain = std::mem::replace(column, plain);
+            }
+        }
     }
 
     /// Put every part's cells under `columns`; a column this side lacks is blank. Fails when that
@@ -385,6 +396,8 @@ fn partners(before: &Side, after: &Side) -> Vec<Option<usize>> {
 /// Compare two BOMs as the module documentation describes. Fails when their columns together
 /// need too much memory.
 fn compare(mut before: Side, mut after: Side) -> Result<Comparison, String> {
+    before.unmark(&after);
+    after.unmark(&before);
     let mut columns = after.columns.clone();
     let known: BTreeSet<_> = columns.iter().map(|column| column.to_lowercase()).collect();
     columns.extend(before.columns.iter().filter(|column| !known.contains(&column.to_lowercase())).cloned());
