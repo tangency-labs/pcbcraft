@@ -65,7 +65,7 @@ pub fn render_layout(board: BoardView<'_>, view: &LayoutView, size: [u32; 2]) ->
         let rect = ui.max_rect();
         match view.region {
             Some(region) => camera.frame_region(region, rect),
-            None => camera.request_fit(),
+            None => camera.request_picture_fit(),
         }
         failed = paint(ui, board, &mut camera, &mut state);
         corners = [rect.min, rect.max].map(|corner| camera.unsnapped(corner, rect));

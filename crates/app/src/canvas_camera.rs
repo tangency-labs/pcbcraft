@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+
 use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Response, Vec2, pos2, vec2};
 use pcbcraft_chrome::{grid, theme};
 use pcbcraft_engine::{
@@ -10,6 +12,9 @@ use crate::preferences::{Navigation, ScrollAction, ZoomAround};
 use crate::schematic_canvas::grid_bounds;
 
 const MIN_ZOOM: f32 = 0.005;
+/// The smallest zoom of a picture, which shows all that was asked for however small the image is.
+#[cfg(not(target_arch = "wasm32"))]
+const PICTURE_MIN_ZOOM: f32 = f32::MIN_POSITIVE;
 /// One manual navigation range for project and definition editors.
 pub(super) const MAX_ZOOM: f32 = 1024.0;
 /// Whole-board automatic framing retains its useful overview scale.
@@ -106,6 +111,20 @@ impl CameraState {
 enum FitRequest {
     Initial,
     Explicit,
+    /// For a picture, which shows the whole board however small the image is.
+    #[cfg(not(target_arch = "wasm32"))]
+    Picture,
+}
+
+impl FitRequest {
+    /// The smallest zoom this fit may choose.
+    fn min_zoom(self) -> f32 {
+        match self {
+            Self::Initial | Self::Explicit => MIN_ZOOM,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Picture => PICTURE_MIN_ZOOM,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -607,6 +626,13 @@ impl Camera {
         self.fit_requested = Some(FitRequest::Explicit);
     }
 
+    /// Fit the whole board into a picture, at any scale that takes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn request_picture_fit(&mut self) {
+        self.request_fit();
+        self.fit_requested = Some(FitRequest::Picture);
+    }
+
     /// Fit a freshly opened document when its canvas is shown, even after switching or splitting.
     pub(super) fn request_initial_fit(&mut self) {
         self.request_fit();
@@ -773,7 +799,7 @@ impl Camera {
         {
             self.performance_rect = Some(rect);
         }
-        if self.fit_requested.take().is_some() {
+        if let Some(request) = self.fit_requested.take() {
             *self = Self {
                 uncovered: self.uncovered,
                 snap_nm: self.snap_nm,
@@ -801,7 +827,7 @@ impl Camera {
                     bounds.union(Rect::from_pos((self.screen(point, rect) - rect.center()).to_pos2()).expand(theme::SCHEMATIC_FIT_MARGIN))
                 });
             if bounds.is_finite() {
-                self.fit_bounds(bounds, rect, BOARD_FIT_MAX_ZOOM);
+                self.fit_bounds(bounds, rect, request.min_zoom()..=BOARD_FIT_MAX_ZOOM);
             } else {
                 self.zoom = INITIAL_BOARD_ZOOM;
                 self.offset = self.uncovered_center();
@@ -838,7 +864,7 @@ impl Camera {
             };
             let bounds =
                 points.fold(Rect::NOTHING, |bounds, point| bounds.union(Rect::from_pos((self.screen(point, rect) - rect.center()).to_pos2())));
-            self.fit_bounds(bounds, rect, MAX_ZOOM);
+            self.fit_bounds(bounds, rect, MIN_ZOOM..=MAX_ZOOM);
         }
         // After Fit, which resets the camera.
         #[cfg(not(target_arch = "wasm32"))]
@@ -1029,7 +1055,7 @@ impl Camera {
     /// floating cards.
     /// Drawing that lies off the paper stays in view too.
     fn fit(&mut self, project: &Project, rect: Rect) {
-        self.fit_within(project, rect, 1.0);
+        self.fit_within(project, rect, MIN_ZOOM..=1.0);
     }
 
     /// Frame `region` at the largest scale that shows all of it in `rect`, or the whole sheet as
@@ -1038,7 +1064,7 @@ impl Camera {
     pub(crate) fn frame_sheet(&mut self, project: &Project, region: Option<[Point; 2]>, rect: Rect, zoom_limit: f32) {
         match region {
             Some(region) => self.frame_region(region, rect),
-            None => self.fit_within(project, rect, zoom_limit),
+            None => self.fit_within(project, rect, PICTURE_MIN_ZOOM..=zoom_limit),
         }
     }
 
@@ -1048,12 +1074,12 @@ impl Camera {
     pub(crate) fn frame_region(&mut self, [min, max]: [Point; 2], rect: Rect) {
         let points = |nm: i64| nm as f32 / GRID_NM as f32 * theme::SCHEMATIC_GRID_SPACING;
         let size = vec2(points(max.x_nm.saturating_sub(min.x_nm)), points(max.y_nm.saturating_sub(min.y_nm)));
-        self.zoom = (rect.width() / size.x).min(rect.height() / size.y).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.zoom = (rect.width() / size.x).min(rect.height() / size.y).clamp(PICTURE_MIN_ZOOM, MAX_ZOOM);
         self.center_on(Point { x_nm: min.x_nm.midpoint(max.x_nm), y_nm: min.y_nm.midpoint(max.y_nm) });
     }
 
-    /// [`Self::fit`] with the largest zoom it may choose.
-    fn fit_within(&mut self, project: &Project, rect: Rect, zoom_limit: f32) {
+    /// [`Self::fit`] with the range of zoom it may choose from.
+    fn fit_within(&mut self, project: &Project, rect: Rect, zooms: RangeInclusive<f32>) {
         *self =
             Self { uncovered: self.uncovered, snap_nm: self.snap_nm, snap_enabled: self.snap_enabled, mirrored: self.mirrored, ..Self::default() };
         let mut bounds = Rect::NOTHING;
@@ -1091,15 +1117,16 @@ impl Camera {
             let drawn = Rect::from_two_pos(self.screen(min, rect), self.screen(max, rect)).translate(-rect.center().to_vec2());
             bounds = bounds.union(drawn.expand(theme::SCHEMATIC_FIT_MARGIN));
         }
-        self.fit_bounds(bounds, rect, zoom_limit);
+        self.fit_bounds(bounds, rect, zooms);
     }
 
-    /// Fit resolved document bounds in the unobscured viewport, retaining the grid spacing.
-    fn fit_bounds(&mut self, bounds: Rect, rect: Rect, zoom_limit: f32) {
+    /// Fit resolved document bounds in the unobscured viewport at a zoom within `zooms`, retaining
+    /// the grid spacing.
+    fn fit_bounds(&mut self, bounds: Rect, rect: Rect, zooms: RangeInclusive<f32>) {
         if bounds.is_finite() {
             let size = self.uncovered.map_or(rect.size(), |clear| clear.size());
             let available = (size - Vec2::splat(2.0 * theme::SCHEMATIC_FIT_MARGIN)).max(Vec2::splat(1.0));
-            self.zoom = (available.x / bounds.width()).min(available.y / bounds.height()).clamp(MIN_ZOOM, zoom_limit);
+            self.zoom = (available.x / bounds.width()).min(available.y / bounds.height()).clamp(*zooms.start(), *zooms.end());
             self.offset = self.uncovered_center() - bounds.center().to_vec2() * self.zoom;
         }
     }

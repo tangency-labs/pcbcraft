@@ -297,6 +297,8 @@ impl CliHeadless {
         })
     }
 
+    /// Render one 3D view of the open project's board. Parameters are checked before anything is
+    /// drawn.
     fn execute_render_snapshot(&self, request: &Value) -> Result<Value, Failure> {
         let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
         let params = picture_params(RENDER_SNAPSHOT_COMMAND, request, &["view", "board", "width", "height"])?;
@@ -442,6 +444,7 @@ impl CliHeadless {
         }
     }
 
+    /// Add the picture commands to a command list. Anything but a list is returned as it is.
     fn append_descriptors(mut commands: Value) -> Value {
         if let Some(list) = commands.as_array_mut() {
             list.extend([Self::render_snapshot_descriptor(), Self::render_sheet_descriptor(), Self::render_layout_descriptor()]);
@@ -451,6 +454,8 @@ impl CliHeadless {
 }
 
 impl Backend for CliHeadless {
+    /// Answer picture commands here and list them with the engine's; everything else goes to the
+    /// headless engine.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
         match method {
             "engine.commands" => self.inner.call(method, params).map(Self::append_descriptors),
@@ -480,6 +485,7 @@ impl Backend for CliHeadless {
         Ok((Self::append_descriptors(commands), metadata))
     }
 
+    /// Answer a picture command without notifications, or run the request on the headless engine.
     fn execute(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
         if let Some(reply) = self.picture(&request["command"], &request) {
             return reply.map(|reply| (reply, Vec::new()));

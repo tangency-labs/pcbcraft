@@ -134,6 +134,45 @@ fn a_region_is_framed_exactly_and_reported() {
     }
 }
 
+/// However small the image is, it shows all of the requested area.
+#[test]
+fn small_pictures_show_everything() {
+    let project = sheet().snapshot().unwrap();
+    let page = project.page().unwrap().corners();
+    let large = [Point { x_nm: -900 * MM, y_nm: -900 * MM }, Point { x_nm: 900 * MM, y_nm: 900 * MM }];
+    for size in [[64, 64], [8, 8], [1, 1]] {
+        for (region, all) in [(Some(large), large), (None, page)] {
+            let [min, max] = render_sheet(&project, region, size, false).unwrap().region;
+            // Single precision leaves the edges within a thousandth of the area.
+            let slack = (max.x_nm - min.x_nm) / 1000;
+            assert!(min.x_nm <= all[0].x_nm + slack && min.y_nm <= all[0].y_nm + slack, "{size:?} {min:?} {all:?}");
+            assert!(max.x_nm >= all[1].x_nm - slack && max.y_nm >= all[1].y_nm - slack, "{size:?} {max:?} {all:?}");
+        }
+    }
+}
+
+/// A source's value is drawn beside it, as in an editor without simulation settings.
+#[test]
+fn source_values_are_drawn() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name": "Source"})).unwrap();
+    let source = s.libraries().latest_symbol("simulation", "voltage-source").unwrap();
+    let digest = pcbcraft_engine::library::sources::symbol_digest(&source).unwrap();
+    run(
+        &mut s,
+        "schematic.place_symbol",
+        json!({"library": "simulation", "definition": "voltage-source", "definition_revision": source.revision(),
+            "definition_digest": digest, "x_nm": 0, "y_nm": 0}),
+    );
+    let project = s.snapshot().unwrap();
+    let ctx = egui::Context::default();
+    ctx.begin_pass(begin(&ctx));
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(400., 400.));
+    paint(&ctx.layer_painter(egui::LayerId::background()), &project, &Camera::default(), rect);
+    let drawn = shapes(ctx.end_pass());
+    assert!(drawn.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().contains("Pulse 0–5 V"))));
+}
+
 /// Both themes draw ink on their own paper, and the same input gives the same pixels.
 #[test]
 fn pictures_are_repeatable_in_both_themes() {

@@ -158,6 +158,25 @@ fn a_picture_paints_what_the_editor_paints() {
     assert!(picture == editor);
 }
 
+/// However small the image is, it shows all of the board or the requested area.
+#[test]
+fn small_pictures_show_everything() {
+    let session = board();
+    let large = [Point { x_nm: -900 * MM, y_nm: -900 * MM }, Point { x_nm: 900 * MM, y_nm: 900 * MM }];
+    let outline = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 40 * MM, y_nm: 20 * MM }];
+    for size in [[64, 64], [8, 8], [1, 1]] {
+        for bottom in [false, true] {
+            for (region, all) in [(Some(large), large), (None, outline)] {
+                let [min, max] = render_layout(view(&session), &LayoutView { region, bottom, ..Default::default() }, size).unwrap().region;
+                // Single precision leaves the edges within a thousandth of the area.
+                let slack = (max.x_nm - min.x_nm) / 1000;
+                assert!(min.x_nm <= all[0].x_nm + slack && min.y_nm <= all[0].y_nm + slack, "{size:?} {min:?} {all:?}");
+                assert!(max.x_nm >= all[1].x_nm - slack && max.y_nm >= all[1].y_nm - slack, "{size:?} {max:?} {all:?}");
+            }
+        }
+    }
+}
+
 /// A zone is filled for its picture, and the project's documents and revision stay the same.
 #[test]
 fn zones_are_filled_without_changing_the_project() {
