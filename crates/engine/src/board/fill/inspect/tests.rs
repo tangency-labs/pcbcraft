@@ -292,8 +292,7 @@ fn inspect_zone_fill_reports_coverage_and_stitching_vias_for_two_pours_and_three
     assert!((actual_cov_b - 100.0).abs() <= 0.1, "expected ~100.0%, got {actual_cov_b:.3}%");
 }
 
-/// Oversized outlines that strictly enclose the board normalize coverage against board area,
-/// partially overlapping outlines normalize against the exact on-board intersection area, and a
+/// Oversized outlines that strictly enclose the board normalize coverage against board area, and a
 /// zone with all islands dropped reports 0% coverage and 0 stitching vias without NaN or errors.
 #[test]
 fn coverage_normalizes_oversized_outline_to_board_area_and_handles_empty_fill() {
