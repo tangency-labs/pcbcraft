@@ -238,7 +238,7 @@ A board where a dimension stores a slanted edge saves as `pcbcraft-board/87`,
 even when it also has a driving dimension, via stitch groups, drawing arcs,
 reference intent or exact lineage. A board whose rules set a minimum solder mask
 sliver saves as `pcbcraft-board/88` instead, which accepts all of these. A board set to
-[Keep layout](#keep-layout) saves as `pcbcraft-board/89`, which accepts all of these too; a
+[Keep layout](#keep-layout) saves as `pcbcraft-board/90`, which accepts all of these too; a
 board with Least movement does not store the setting and keeps its format and bytes. Without either, via stitch groups save
 as `pcbcraft-board/86`, then drawing arcs as `pcbcraft-board/85`, then
 reference intent as `pcbcraft-board/83` (or `pcbcraft-board/84` with exact

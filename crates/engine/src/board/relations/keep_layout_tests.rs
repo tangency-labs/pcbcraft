@@ -168,12 +168,12 @@ fn the_follow_mode_is_a_board_setting_saved_only_for_keep_layout() {
     assert_eq!(s.inspect()["project"]["boards"][0]["dimension_follow"], "keep_layout");
     let saved = bytes(&s);
     let text = String::from_utf8(saved[&test_board_path(&saved)].clone()).unwrap();
-    assert_eq!(board_format(&s), "pcbcraft-board/89");
+    assert_eq!(board_format(&s), "pcbcraft-board/90");
     assert!(text.contains("\"dimension_follow\": \"keep_layout\""), "{text}");
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
-    let error = decode_documents(&relabel(&saved, "pcbcraft-board/89", &plain_format)).err().unwrap();
+    let error = decode_documents(&relabel(&saved, "pcbcraft-board/90", &plain_format)).err().unwrap();
     assert!(error.contains("dimension_follow"), "{error}");
-    let error = decode_documents(&relabel(&plain, &plain_format, "pcbcraft-board/89")).err().unwrap();
+    let error = decode_documents(&relabel(&plain, &plain_format, "pcbcraft-board/90")).err().unwrap();
     assert!(error.contains("dimension_follow"), "{error}");
 
     s.execute("edit.undo", &Value::Null).unwrap();
