@@ -1251,7 +1251,7 @@ impl CopperEditJob {
             return false;
         };
         let members = self.loop_members.take().unwrap_or_default();
-        if self.allows_copper_overlap() {
+        if self.allows_copper_collisions() {
             let items = CopperItems { lands: &lands, tracks: &candidate.board.tracks, vias: &candidate.board.vias, arcs: &[] };
             if short_from_members(&candidate, items, &members, &self.added, &BTreeSet::new(), None, self.pad_ties.as_ref(), &self.route).is_some() {
                 self.candidate = Some(candidate);
