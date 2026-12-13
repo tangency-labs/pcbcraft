@@ -72,8 +72,8 @@ pub use board::rules::SET_RULES;
 pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, ROUTE_PAIR,
-    SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
+    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, ROUTE_BUNDLE,
+    ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -390,6 +390,8 @@ enum ParamKind {
     CircularGuide,
     CircularRoutePrefix,
     TrackPath,
+    /// The pads, vias or track ends a bundle route starts from or ends at, one per net.
+    BundleJoints,
     PreviousRoute,
     TrackWidth,
     TrackSegmentWidths,
@@ -785,6 +787,7 @@ impl ParamKind {
             }),
             Self::TrackId => non_nil_uuid_schema(),
             Self::TrackPath => board::track::path_schema(),
+            Self::BundleJoints => board::track::bundle_route::joints_schema(),
             Self::ArcTracks => board::arc::schema(),
             Self::ArcIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::arc::MAX_ARCS,"uniqueItems":true,"items":canonical_non_nil_uuid_schema()})
@@ -1382,6 +1385,7 @@ impl ParamKind {
             {
                 Ok(())
             }
+            Self::BundleJoints if board::track::bundle_route::valid_joints(value) => Ok(()),
             Self::PreviousRoute
                 if value
                     .as_array()
@@ -1762,6 +1766,7 @@ impl ParamKind {
             Self::ViaArrayRadius if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::ViaArrayRadius => Err("must be a positive whole number of nanometers within the board coordinate range"),
             Self::TrackPath => Err("must contain 2–256 bounded vertices"),
+            Self::BundleJoints => Err("must list 2 to 32 different pads, vias or track ends"),
             Self::PreviousRoute => Err("must contain at most 256 bounded vertices"),
             Self::TrackWidth => Err("must be a track width from 10000 to 10000000 nanometers"),
             Self::TrackSegmentWidths => Err("must contain 1–255 track widths from 10000 to 10000000 nanometers"),
@@ -4843,6 +4848,52 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: ROUTE_BUNDLE,
+        title: "Route Nets Side by Side",
+        summary: "Route 2 to 32 nets side by side along one centerline in one undo step, such as a memory or display bus. The centerline runs at multiples of 45 degrees with turns of at most 90 degrees; every net gets one track beside it, mitred at bends so neighbouring tracks stay gap_nm apart, and joins its start (and optional end) in at most two 45-degree or straight segments. Tracks keep the order their starts lie in across the first segment. Refused with the board unchanged if two nets would have to cross, two starts share a net, an end is on another net than its start, gap_nm is below the clearance between two neighbours, a bend is too tight, or a track would come within clearance of another, of other copper or of the board edge (named). Reports each net's lane, points, lengths and tracks; dry_run changes nothing.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "layer", required: true, summary: "Copper layer UUID for all tracks", kind: ParamKind::DrawingId },
+            Param {
+                name: "starts",
+                required: true,
+                summary: "Where each net's track starts, one per net: {footprint, pad}, {via} or {track, at: start or end}",
+                kind: ParamKind::BundleJoints,
+            },
+            Param {
+                name: "ends",
+                required: false,
+                summary: "Where each track ends, in the order of starts and on the same nets; omit to stop beside the centerline's last point",
+                kind: ParamKind::BundleJoints,
+            },
+            Param {
+                name: "centerline",
+                required: true,
+                summary: "Ordered vertices of the middle of the bundle in integer nanometers; segments horizontal, vertical or at 45 degrees",
+                kind: ParamKind::TrackPath,
+            },
+            Param {
+                name: "gap_nm",
+                required: true,
+                summary: "Edge-to-edge gap between neighbouring tracks in integer nanometers; at least the clearance between their nets",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "width_nm",
+                required: false,
+                summary: "Width of every track in integer nanometers; omit to use each net's preferred width",
+                kind: ParamKind::TrackWidth,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Plan, check and report the tracks without changing revision or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
         id: MERGE_TRACKS,
         title: "Merge Tracks",
         summary: "Merge addressed collinear segments sharing a free end, and stacked duplicates, of one layer and width in one undo step. The lowest UUID survives with the merged ends. Locked segments and ends at a junction, via or pad stay unchanged. Returns the full diff; dry_run changes nothing.",
@@ -7414,6 +7465,7 @@ impl Session {
             | REPLACE_TRACK_PATH
             | TUNE_TRACK_LENGTH
             | ROUTE_PAIR
+            | ROUTE_BUNDLE
             | board::radius_route::ROUTE_RADIUS
             | board::circular_guide::ROUTE_GUIDE
             | MERGE_TRACKS
@@ -8013,6 +8065,10 @@ impl Session {
         if id == ROUTE_PAIR {
             self.validate_project_command(id, params)?;
             return self.route_pair(params);
+        }
+        if id == ROUTE_BUNDLE {
+            self.validate_project_command(id, params)?;
+            return self.route_bundle(params);
         }
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
@@ -8687,6 +8743,7 @@ impl Session {
                 | REPLACE_TRACK_PATH
                 | TUNE_TRACK_LENGTH
                 | ROUTE_PAIR
+                | ROUTE_BUNDLE
                 | board::radius_route::ROUTE_RADIUS
                 | board::circular_guide::ROUTE_GUIDE
                 | MERGE_TRACKS
@@ -9284,6 +9341,10 @@ impl Session {
             ROUTE_PAIR => {
                 self.validate_project_command(id, params)?;
                 self.route_pair(params)?;
+            }
+            ROUTE_BUNDLE => {
+                self.validate_project_command(id, params)?;
+                self.route_bundle(params)?;
             }
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;

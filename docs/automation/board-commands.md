@@ -295,7 +295,9 @@ one Undo step, and none alters
 connectivity or copper. See the
 [native relationship contract](../formats/net-registry-storage.md#differential-pair-records).
 To route both tracks of a saved pair, pass its UUID to `pcb.route_pair`; see
-[Differential pairs](../pcb/route-planning.md#differential-pairs).
+[Differential pairs](../pcb/route-planning.md#differential-pairs). To route up to 32 nets next
+to each other along one centerline, use `pcb.route_bundle`; see
+[Several nets side by side](../pcb/route-planning.md#several-nets-side-by-side).
 
 ## Explicit net-class rules
 

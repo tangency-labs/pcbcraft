@@ -32,6 +32,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | REPLACE_TRACK_PATH
             | super::tune::TUNE_TRACK_LENGTH
             | super::pair_route::ROUTE_PAIR
+            | super::bundle_route::ROUTE_BUNDLE
             | crate::board::radius_route::ROUTE_RADIUS
             | crate::board::circular_guide::ROUTE_GUIDE
             | SET_TRACK_WIDTH
@@ -601,12 +602,16 @@ impl Session {
     }
 }
 impl CopperEditJob {
-    /// Whether this replacement, pair-route or radius-route job is a dry run, whose validated candidate is dropped
+    /// Whether this replacement, pair, bundle or radius route job is a dry run, whose validated candidate is dropped
     /// before the result so committing it changes no board, revision or history.
     fn is_replacement_dry_run(&self) -> bool {
         matches!(
             self.command,
-            REPLACE_TRACK_PATH | super::pair_route::ROUTE_PAIR | crate::board::radius_route::ROUTE_RADIUS | crate::board::circular_guide::ROUTE_GUIDE
+            REPLACE_TRACK_PATH
+                | super::pair_route::ROUTE_PAIR
+                | super::bundle_route::ROUTE_BUNDLE
+                | crate::board::radius_route::ROUTE_RADIUS
+                | crate::board::circular_guide::ROUTE_GUIDE
         ) && self.params["dry_run"].as_bool() == Some(true)
     }
 
@@ -1411,10 +1416,12 @@ impl CopperEditJob {
                     refuse_loop_flags_with_displacements(self.command, &self.params)?;
                     self.displacements = replacements::Changes::from_params(&self.params)?;
                 }
-                // A pair route plans and builds its candidate here, on the worker, from the snapshot.
+                // A pair or bundle route plans and builds its candidate here, on the worker, from the snapshot.
                 let CandidateEdit { candidate, added, route, replacements, report, first_segment_width_nm, contact_check, created } =
                     if self.command == super::pair_route::ROUTE_PAIR {
                         super::pair_route::candidate(&self.context.source, &self.params)?
+                    } else if self.command == super::bundle_route::ROUTE_BUNDLE {
+                        super::bundle_route::candidate(&self.context.source, &self.params)?
                     } else {
                         edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?
                     };
@@ -1426,8 +1433,10 @@ impl CopperEditJob {
                 self.replacement_origins = replacements;
                 self.first_segment_width_nm = first_segment_width_nm;
                 self.candidate = candidate.map(Arc::new);
-                if matches!(self.command, ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | REPLACE_TRACK_PATH | super::pair_route::ROUTE_PAIR)
-                    && let Some(candidate) = &self.candidate
+                if matches!(
+                    self.command,
+                    ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | REPLACE_TRACK_PATH | super::pair_route::ROUTE_PAIR | super::bundle_route::ROUTE_BUNDLE
+                ) && let Some(candidate) = &self.candidate
                 {
                     let view =
                         candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;

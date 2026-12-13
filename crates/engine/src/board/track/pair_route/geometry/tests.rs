@@ -99,3 +99,49 @@ fn fans_join_their_track_with_the_smallest_turn() {
     assert_eq!(fan(p(7, 7), p(7, 7), east), Some(vec![p(7, 7)]));
     assert_eq!(fan(p(2_000_000, 0), p(0, 0), east), None);
 }
+
+/// Lanes around two corners stay at least their own pitch from each neighbour on every segment,
+/// with unequal pitches, and never drift more than rounding from it.
+#[test]
+fn lanes_keep_every_pitch_around_corners() {
+    let line = [p(0, 0), p(10_000_000, 0), p(14_000_000, 4_000_000), p(14_000_000, 12_000_000)];
+    let pitches = [400_001., 350_000., 525_500., 400_000.];
+    let lanes = lanes(&line, &pitches).unwrap();
+    assert_eq!(lanes.len(), pitches.len() + 1);
+    for (pair, pitch) in lanes.windows(2).zip(pitches) {
+        for segment in 0..line.len() - 1 {
+            for vertex in [segment, segment + 1] {
+                let apart =
+                    -from_line(line[segment], line[segment + 1], pair[1][vertex]) + from_line(line[segment], line[segment + 1], pair[0][vertex]);
+                assert!((pitch - 1e-3..pitch + 2.).contains(&apart), "segment {segment}: {apart} nm apart, not {pitch}");
+            }
+        }
+    }
+    let (left, right) = (from_line(line[0], line[1], lanes[0][0]), from_line(line[0], line[1], lanes[4][0]));
+    assert!((left + right).abs() < 10., "the bundle is centred on the line: {left} and {right}");
+}
+
+/// A bend that one pair fits can be too tight for a wider bundle; the refusal names the segment
+/// and a length that then works.
+#[test]
+fn lanes_refuse_a_bend_too_tight_for_the_outermost_track() {
+    let corner = |step: i64| [p(0, 0), p(10_000_000, 0), p(10_000_000 + step, step), p(10_000_000 + step, 10_000_000)];
+    let pitches = [400_000.; 7];
+    let tight = lanes(&corner(500_000), &pitches).unwrap_err();
+    assert_eq!(tight.segment, 1);
+    assert!(matches!(offset(&corner(500_000), Side::Left, 200_000.), Offset::Track(_)));
+    let step = (tight.needed_nm as f64 / std::f64::consts::SQRT_2).ceil() as i64;
+    assert!(lanes(&corner(step), &pitches).is_ok());
+    assert!(lanes(&corner(step - 2), &pitches).is_err());
+}
+
+/// The late fan leaves the pad straight and puts its 45° leg at the track; a single leg has
+/// only one form.
+#[test]
+fn a_late_fan_swaps_the_two_legs() {
+    let onward = (1., 0.);
+    assert_eq!(fan_with(p(0, 0), p(5_000, 1_000), onward, false).unwrap(), [p(0, 0), p(1_000, 1_000), p(5_000, 1_000)]);
+    assert_eq!(fan_with(p(0, 0), p(5_000, 1_000), onward, true).unwrap(), [p(0, 0), p(4_000, 0), p(5_000, 1_000)]);
+    assert_eq!(fan_with(p(0, 0), p(5_000, 0), onward, true).unwrap(), [p(0, 0), p(5_000, 0)]);
+    assert!(fan_with(p(0, 0), p(-5_000, 0), onward, true).is_none());
+}
