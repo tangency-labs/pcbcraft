@@ -814,10 +814,12 @@ impl PcbApp {
             self.views.reveal_highlight(id, &self.session, self.preferences.selection_follow);
         }
         workspace::ribbon_separator(ui);
-        match workspace::ribbon_group(ui, "Reports", &[self.bom_tool(), self.variants_tool(), self.statistics_tool()]) {
+        match workspace::ribbon_group(ui, "Reports", &[self.bom_tool(), self.variants_tool(), self.statistics_tool(), self.fabrication_check_tool()])
+        {
             Some(0) => self.open_bom(),
             Some(1) => self.open_variants(),
-            Some(_) => self.open_statistics(),
+            Some(2) => self.open_statistics(),
+            Some(_) => self.open_fabrication_check(),
             None => {}
         }
     }
