@@ -337,6 +337,13 @@ fn footprint_curves_stay_curves() {
     assert!((from.bulge - (PI / 8.).tan()).abs() < 1e-9, "{from:?}");
     assert!((to.at[0] - 1e6).abs() < 1. && (to.at[1] + 5e5).abs() < 1., "{to:?}");
     assert_eq!(curve_ink(curve, &points, false, 200_000).map(|ink| ink.len()), Some(1));
+
+    // The first points of a tiny arc round to one place, which says nothing about its direction.
+    let tiny = graphic(Geometry::Arc { center, radius_nm: 1_000, start_degrees: 0, sweep_degrees: -1 });
+    let (curve, points) = (tiny.curve().unwrap(), tiny.paths().remove(0));
+    assert_eq!(points[0], points[1]);
+    assert_eq!(curve_sweep(curve, &points), Some(-1f64.to_radians()));
+    assert_eq!(curve_sweep(curve, &points[..2]), None);
 }
 
 /// A long project name is shortened, and the layer's name and number stay.

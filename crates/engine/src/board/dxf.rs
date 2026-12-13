@@ -223,12 +223,18 @@ impl Placer {
 }
 
 /// The signed sweep of `curve` in board coordinates. The placed path shows which way it runs,
-/// also on a mirrored part.
+/// also on a mirrored part. `None` when the path is too short to turn.
 fn curve_sweep(curve: Curve, points: &[Point]) -> Option<f64> {
-    let [first, second, ..] = points else { return None };
     let from = |point: &Point| [(point.x_nm - curve.center.x_nm) as f64, (point.y_nm - curve.center.y_nm) as f64];
-    let (a, b) = (from(first), from(second));
-    Some(f64::from(curve.sweep_degrees).to_radians().copysign(a[0] * b[1] - a[1] * b[0]))
+    // Over the whole path, as neighboring points of a small arc can round to the same place.
+    let turn: f64 = points
+        .windows(2)
+        .map(|pair| {
+            let (a, b) = (from(&pair[0]), from(&pair[1]));
+            a[0] * b[1] - a[1] * b[0]
+        })
+        .sum();
+    (turn != 0.).then(|| f64::from(curve.sweep_degrees).to_radians().copysign(turn))
 }
 
 /// The ink of a printed circle or arc with its exact edge. `None` when the rounded ends of an
@@ -319,10 +325,7 @@ fn footprint_lines(placer: Placer, placement: &Footprint, definition: &Footprint
         let curve = artwork.graphic.curve().map(|curve| Curve { center: placement.point(curve.center), ..curve });
         shapes.extend(artwork.graphic.paths().iter().filter_map(|points| {
             let placed: Vec<_> = points.iter().map(|&point| placement.point(point)).collect();
-            match curve {
-                Some(curve) => placer.curve(curve, &placed),
-                None => placer.path(&placed, closed, &[]),
-            }
+            curve.and_then(|curve| placer.curve(curve, &placed)).or_else(|| placer.path(&placed, closed, &[]))
         }));
     }
 }
@@ -445,10 +448,8 @@ impl Sources<'_> {
             }
         }
         for graphic in self.footprints.iter().flat_map(|footprint| &footprint.user_graphics).filter(|graphic| graphic.layer == layer.id) {
-            shapes.extend(match graphic.curve {
-                Some(curve) => self.placer.curve(curve, &graphic.points),
-                None => self.placer.path(&graphic.points, graphic.closed, &[]),
-            });
+            let curve = graphic.curve.and_then(|curve| self.placer.curve(curve, &graphic.points));
+            shapes.extend(curve.or_else(|| self.placer.path(&graphic.points, graphic.closed, &[])));
         }
         for drawing in self.drawings.iter().filter(|drawing| drawing.layer == layer.id) {
             if drawing.text.is_some() {
