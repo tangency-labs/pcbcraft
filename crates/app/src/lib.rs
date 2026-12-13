@@ -1496,6 +1496,7 @@ impl PcbApp {
                 Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
                 Dialog::OutlineCorners(edit) => self.views.owner(edit.source.view()),
                 Dialog::Code(edit) => self.views.owner(edit.source.view()),
+                Dialog::LabelPins(edit) => self.views.owner(edit.source.view()),
                 _ => None,
             })
             .or_else(|| self.copper_pour_host())
