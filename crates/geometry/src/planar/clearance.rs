@@ -36,7 +36,7 @@ impl Regions {
             let a = self.boundary_edges()?;
             let b = other.boundary_edges()?;
             if a.len().saturating_mul(b.len()) > MAX_PAIR_COMPARISONS {
-                return Err(GeometryError::new(ErrorCode::OperationFailed, "planar material gap exceeds its boundary comparison budget"));
+                return Err(GeometryError::size_limit(ErrorCode::OperationFailed, "planar material gap exceeds its boundary comparison budget"));
             }
             let tolerance = roundoff(a, b);
             let mut gap = f64::INFINITY;

@@ -378,9 +378,146 @@ fn edge_margin_window_drops_far_voids_and_cut_sides_only_pass() {
     let search = [x0 - 200_000., y0 - 200_000., x1 + 200_000., y1 + 200_000.];
     let (start, end) = ([2_725_000, 6_000_000], [18_275_000, 6_000_000]);
     assert_eq!(holed.boundary_distance_to_segment_nm(start, end, 32).unwrap(), SegmentBoundaryDistance::ExceededEdgeLimit);
-    let windowed = local_window(&holed, search).unwrap();
+    let window = local_window_box(search).unwrap();
+    let mut budget = Budget::new(MAX_EDGE_MARGIN_BOOLEANS, None);
+    let windowed = local_window(&holed, &window, &mut budget).unwrap();
+    assert_eq!(budget.remaining_booleans, MAX_EDGE_MARGIN_BOOLEANS - 1);
     let SegmentBoundaryDistance::Measured(side) = windowed.boundary_distance_to_segment_nm(start, end, 32).unwrap() else {
         panic!("the clipped window should keep only its own sides");
     };
     assert!(side.distance_nm >= 125_000. + 200_000., "{side:?}");
+}
+
+/// Edge-margin findings report every connected deficit piece of the widened track capsule,
+/// spanning a whole long stretch along an edge and reporting each separate site independently.
+#[test]
+fn edge_margin_findings_cover_long_stretch_and_multiple_separate_sites() {
+    // Long stretch: top edge at y = 6_225_000 is 100 µm from the track edge along the entire
+    // 15.55 mm straight span (plus round cap chords out to +/- sqrt(325_000^2 - 225_000^2) ~= 234_521 nm).
+    let tight = fill(vec![zone(10, L2, GND, rect([300_002, 300_002, 20_699_998, 6_225_000]), vec![])], &[]);
+    let long = check_with_margin(&tight, 200_000);
+    assert_eq!(long.state, State::Covered);
+    assert_eq!(long.findings.len(), 1, "{long:?}");
+    assert!(matches!(long.findings[0].kind, FindingKind::InsufficientEdgeMargin { measured_nm: 100_000, minimum_nm: 200_000, .. }));
+    near(long.findings[0].bounds_nm, [2_490_479, 6_225_000, 18_509_521, 6_325_000]);
+
+    // Two separate sites: one circular void above the track (100 µm margin, nearest witness)
+    // and a second circular void below the track (140 µm margin, still below 200 µm).
+    let upper_void = Regions::circle([6_000_000, 6_500_000], 550_000).unwrap();
+    let lower_void = Regions::circle([14_000_000, 5_460_000], 550_000).unwrap();
+    let two_voids = clip(&clip(&plane(), &upper_void, Operation::Difference).unwrap(), &lower_void, Operation::Difference).unwrap();
+    let report = check_with_margin(&fill(vec![zone(10, L2, GND, two_voids, vec![])], &[]), 200_000);
+    assert_eq!(report.state, State::Covered);
+    let Some(EdgeMargin::BelowMinimum { measured_nm: 100_000, centerline_point, boundary_point, .. }) = report.edge_margin else {
+        panic!("expected nearest witness from upper void: {report:?}");
+    };
+    assert_eq!(centerline_point, Point { x_nm: 6_000_000, y_nm: 6_000_000 });
+    assert_eq!(boundary_point, Point { x_nm: 6_000_000, y_nm: 6_225_000 });
+    let mut findings = report.findings.clone();
+    findings.sort_by(|a, b| a.bounds_nm[0].total_cmp(&b.bounds_nm[0]));
+    assert_eq!(findings.len(), 2, "{report:?}");
+    for finding in &findings {
+        assert!(matches!(finding.kind, FindingKind::InsufficientEdgeMargin { measured_nm: 100_000, minimum_nm: 200_000, .. }));
+    }
+    assert!(findings[0].bounds_nm[0] < 6_000_000. && findings[0].bounds_nm[2] > 6_000_000., "{:?}", findings[0]);
+    assert!(findings[0].bounds_nm[1] >= 6_224_999. && findings[0].bounds_nm[3] <= 6_325_001., "{:?}", findings[0]);
+    assert!(findings[1].bounds_nm[0] < 14_000_000. && findings[1].bounds_nm[2] > 14_000_000., "{:?}", findings[1]);
+    assert!(findings[1].bounds_nm[1] >= 5_674_999. && findings[1].bounds_nm[3] <= 5_735_001., "{:?}", findings[1]);
+    assert!(findings[0].bounds_nm[2] < findings[1].bounds_nm[0]);
+}
+
+/// Comparing the unrounded margin prevents sub-0.5 nm deficits (such as an odd track width
+/// against a whole-nm copper edge) from rounding up into a false pass.
+#[test]
+fn edge_margin_odd_track_width_does_not_round_sub_half_nm_deficit_to_pass() {
+    let mut odd = track();
+    odd.width_nm = 250_001; // radius = 125_000.5 nm
+    // Edge at y = 6_225_000 gives true margin 225_000 - 125_000.5 = 99_999.5 nm.
+    let tight = fill(vec![zone(10, L2, GND, rect([300_002, 300_002, 20_699_998, 6_225_000]), vec![])], &[]);
+    let below = analyze_cancellable(&tight, &odd, L2, GND, Some(100_000), None).unwrap();
+    assert_eq!(below.state, State::Covered);
+    assert!(
+        matches!(below.edge_margin, Some(EdgeMargin::BelowMinimum { minimum_nm: 100_000, measured_nm: 99_999, .. })),
+        "expected sub-0.5 nm deficit to report BelowMinimum: {below:?}"
+    );
+    assert_eq!(below.findings.len(), 1, "{below:?}");
+    assert!(matches!(below.findings[0].kind, FindingKind::InsufficientEdgeMargin { measured_nm: 99_999, minimum_nm: 100_000, .. }));
+
+    let pass = analyze_cancellable(&tight, &odd, L2, GND, Some(99_999), None).unwrap();
+    assert_eq!(pass.edge_margin, Some(EdgeMargin::Pass { minimum_nm: 99_999 }));
+    assert!(pass.findings.is_empty());
+}
+
+/// Build an `n`-sided regular polygon centered at `center` with `radius` in nanometres.
+fn regular_polygon(center: [i64; 2], radius: f64, sides: usize) -> Regions {
+    let points: Vec<_> = (0..sides)
+        .map(|i| {
+            let angle = std::f64::consts::TAU * i as f64 / sides as f64;
+            [center[0] + (angle.cos() * radius).round() as i64, center[1] + (angle.sin() * radius).round() as i64]
+        })
+        .collect();
+    Regions::polygon(&points).unwrap()
+}
+
+/// Clipping each candidate island to the local window before uniting keeps a large plane
+/// (>8,192 segments) plus a second nearby same-net island within profile limits; a true
+/// size-limit refusal inside the window reports `Incomplete`, never `Unavailable`.
+#[test]
+fn edge_margin_clips_large_plane_before_union_and_maps_size_limit_to_incomplete() {
+    // 100 non-overlapping 100-sided holes in the upper half of the left plane give 10,004
+    // boundary segments (> profile::MAX_SEGMENTS = 8,192) on one valid assembled fill island.
+    let holes: Vec<_> = (0..100)
+        .map(|i| {
+            let cx = 1_000_000 + (i % 10) as i64 * 800_000;
+            let cy = 8_000_000 + (i / 10) as i64 * 320_000;
+            regular_polygon([cx, cy], 100_000., 100)
+        })
+        .collect();
+    let left_stock = rect([300_002, 300_002, 10_000_000, 11_699_998]);
+    let large_left = left_stock.subtract_independent_enclosed(&holes).unwrap().unwrap();
+    let right_island = rect([10_000_000, 300_002, 20_699_998, 11_699_998]);
+    let board_fill = fill(vec![zone(10, L2, GND, large_left, vec![]), zone(11, L2, GND, right_island, vec![])], &[]);
+
+    // With a 200 µm window (y in ~[5.675, 6.325] mm), all 100 far holes drop out before union.
+    let pass = check_with_margin(&board_fill, 200_000);
+    assert_eq!(pass.state, State::Covered);
+    assert_eq!(pass.edge_margin, Some(EdgeMargin::Pass { minimum_nm: 200_000 }));
+    assert!(pass.findings.is_empty());
+
+    // With a 5.5 mm margin, the window encloses all 100 holes (>8,192 segments inside the window),
+    // which hits the profile segment limit and must report Incomplete rather than Unavailable.
+    let limited = check_with_margin(&board_fill, 5_500_000);
+    assert_eq!(limited.state, State::Covered);
+    assert!(
+        matches!(limited.edge_margin, Some(EdgeMargin::Incomplete { minimum_nm: 5_500_000, .. })),
+        "expected size-limit refusal to map to Incomplete: {limited:?}"
+    );
+}
+
+/// Edge-margin window clipping and pairwise uniting spend the stage's Boolean budget and
+/// sample cancellation before each Boolean operation.
+#[test]
+fn edge_margin_window_and_union_charge_boolean_budget_and_sample_cancellation() {
+    let parts: Vec<_> = (0..4)
+        .map(|i| {
+            let x0 = 2_500_000 + i * 4_000_000;
+            rect([x0, 5_500_000, x0 + 4_500_000, 6_500_000])
+        })
+        .collect();
+    let mut budget = Budget::new(3, None);
+    let united = unite_regions(parts.clone(), &mut budget).unwrap().unwrap();
+    assert_eq!(budget.remaining_booleans, 0);
+    assert!(!united.is_empty());
+
+    let mut short = Budget::new(2, None);
+    assert!(matches!(unite_regions(parts.clone(), &mut short), Err(Stop::WorkLimit)));
+
+    let canceled = AtomicBool::new(true);
+    let mut canceled_budget = Budget::new(10, Some(&canceled));
+    assert!(matches!(unite_regions(parts, &mut canceled_budget), Err(Stop::Canceled)));
+
+    let window = local_window_box([2_500_000., 5_500_000., 6_500_000., 6_500_000.]).unwrap();
+    let mut zero = Budget::new(0, None);
+    assert!(matches!(local_window(&plane(), &window, &mut zero), Err(Stop::WorkLimit)));
+    assert!(matches!(local_window(&plane(), &window, &mut canceled_budget), Err(Stop::Canceled)));
 }

@@ -3,10 +3,13 @@
 
 use super::{Fill, IslandComponent, cuts};
 use crate::{
-    board::{geometry::Contour, track::Track},
+    board::{arc::geometry::CONTACT_TOLERANCE_NM, geometry::Contour, track::Track},
     schematic::Point,
 };
-use pcbcraft_geometry::planar::{Operation, Regions, SegmentBoundaryDistance};
+use pcbcraft_geometry::{
+    GeometryError,
+    planar::{Operation, Regions, SegmentBoundaryDistance},
+};
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
@@ -16,6 +19,8 @@ const MAX_SCANNED_ISLANDS: usize = 4_096;
 const MAX_PROOF_BOOLEANS: usize = 96;
 const MAX_EVIDENCE_BOOLEANS: usize = 32;
 const MAX_EDGE_MARGIN_ISLANDS: usize = 32;
+// Up to 32 window clips, 31 pairwise unions, and 1 widened-capsule subtraction.
+const MAX_EDGE_MARGIN_BOOLEANS: usize = 64;
 const MAX_EDGE_MARGIN_BOUNDARY_EDGES: usize = 16_384;
 const MAX_FINDINGS: usize = 64;
 const MAX_COMPONENTS: usize = 32;
@@ -42,7 +47,8 @@ pub enum State {
     Incomplete,
 }
 
-/// Why a portion of the projection lacks proven matching material or sufficient edge margin.
+/// Why a portion of the projection lacks proven matching material, or why a connected region
+/// within the requested edge margin around it lacks expected-net zone fill.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FindingKind {
@@ -64,7 +70,7 @@ pub enum EdgeMargin {
     /// The track edge stays at least `minimum_nm` inside the united expected-net copper boundary.
     Pass { minimum_nm: i64 },
     /// The track edge is strictly closer than `minimum_nm` to an outer or void boundary;
-    /// a matching `insufficient_edge_margin` finding carries the witness bounds.
+    /// `insufficient_edge_margin` findings carry each affected region's bounds and the nearest witness.
     BelowMinimum { minimum_nm: i64, measured_nm: i64, centerline_offset_nm: i64, centerline_point: Point, boundary_point: Point },
     /// Coverage had a deficit, so edge margin is not reported as passing.
     CoverageGap { minimum_nm: i64 },
@@ -79,7 +85,10 @@ pub enum EdgeMargin {
 pub struct Finding {
     #[serde(flatten)]
     pub kind: FindingKind,
-    /// A conservative board-coordinate envelope, not an exact contour or a centerline length.
+    /// Conservative board-coordinate envelope of the affected region (for `InsufficientEdgeMargin`,
+    /// each connected piece of the widened margin envelope outside united copper, or the nearest
+    /// witness box if that difference collapses below kernel tolerance), not an exact contour or
+    /// a centerline length.
     pub bounds_nm: [f64; 4],
 }
 
@@ -236,6 +245,8 @@ fn project(track: &Track, budget: &Budget<'_>, method: Method) -> Result<(Region
 
 enum Stop {
     WorkLimit,
+    Canceled,
+    SizeLimit(String),
     Unavailable(String),
 }
 
@@ -245,7 +256,8 @@ impl Stop {
     /// Keep geometry failures and cancellation separate from the report's bounded-work state.
     fn message(self) -> String {
         match self {
-            Self::Unavailable(message) => message,
+            Self::Canceled => "Reference copper coverage canceled.".into(),
+            Self::SizeLimit(message) | Self::Unavailable(message) => message,
             Self::WorkLimit => "Reference copper coverage exceeded its work bound.".into(),
         }
     }
@@ -276,7 +288,7 @@ impl<'a> Budget<'a> {
     /// Check cancellation independently of whether any candidate or exact operation was needed.
     fn sample(&self) -> Checked<()> {
         if self.canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return Err(Stop::Unavailable("Reference copper coverage canceled.".into()));
+            return Err(Stop::Canceled);
         }
         Ok(())
     }
@@ -285,8 +297,15 @@ impl<'a> Budget<'a> {
     fn boolean(&mut self, a: &Regions, b: &Regions, op: Operation) -> Checked<Regions> {
         self.sample()?;
         self.remaining_booleans = self.remaining_booleans.checked_sub(1).ok_or(Stop::WorkLimit)?;
-        a.boolean_from_profiles(b, op).map_err(|error| Stop::Unavailable(format!("Reference copper coverage {op:?}: {error}")))
+        a.boolean_from_profiles(b, op).map_err(|error| classify_geometry_error(op, error))
     }
+}
+
+/// Separate kernel size-limit refusals from other geometry failures so edge-margin work can
+/// report them as `Incomplete` rather than `Unavailable`.
+fn classify_geometry_error(op: Operation, error: GeometryError) -> Stop {
+    let message = format!("Reference copper coverage {op:?}: {error}");
+    if error.is_size_limit() { Stop::SizeLimit(message) } else { Stop::Unavailable(message) }
 }
 
 /// An empty material result is valid for a Boolean, but never for a region expected to exist.
@@ -446,7 +465,7 @@ fn edge_margin_evidence<'a>(
     report: &mut Coverage,
     canceled: Option<&AtomicBool>,
 ) -> Result<EdgeMargin, String> {
-    let mut budget = Budget::new(0, canceled);
+    let mut budget = Budget::new(MAX_EDGE_MARGIN_BOOLEANS, canceled);
     budget.sample().map_err(Stop::message)?;
     if minimum_nm == 0 {
         return Ok(EdgeMargin::Pass { minimum_nm });
@@ -475,7 +494,7 @@ fn edge_margin_evidence<'a>(
             match island.region.covers_box(search) {
                 Ok(true) => return Ok(EdgeMargin::Pass { minimum_nm }),
                 Ok(false) => {}
-                Err(error) => return Ok(EdgeMargin::Unavailable { minimum_nm, reason: error.to_string() }),
+                Err(error) => return Ok(geometry_edge_margin(minimum_nm, error)),
             }
         }
         if regions.len() < MAX_EDGE_MARGIN_ISLANDS {
@@ -487,23 +506,35 @@ fn edge_margin_evidence<'a>(
     if union_overflow {
         return Ok(EdgeMargin::Incomplete { minimum_nm, reason: "Reference edge margin exceeded the local island union limit.".into() });
     }
-    budget.sample().map_err(Stop::message)?;
-    let united;
-    let copper = match regions.as_slice() {
-        [] => return Ok(EdgeMargin::Unavailable { minimum_nm, reason: "No reference copper boundary is available.".into() }),
-        [single] => *single,
-        many => {
-            let owned: Vec<_> = many.iter().map(|region| (*region).clone()).collect();
-            united = match Regions::union_all(&owned) {
-                Ok(material) => material,
-                Err(error) => return Ok(EdgeMargin::Unavailable { minimum_nm, reason: error.to_string() }),
-            };
-            &united
+    if regions.is_empty() {
+        return Ok(EdgeMargin::Unavailable { minimum_nm, reason: "No reference copper boundary is available.".into() });
+    }
+    // Clip each candidate island to the local search window through the Boolean budget before
+    // uniting so a large plane with far voids does not exceed the single-profile segment limit.
+    let window = local_window_box(search);
+    let mut clipped = Vec::with_capacity(regions.len());
+    for region in regions {
+        let piece = match &window {
+            Some(window) => match local_window(region, window, &mut budget) {
+                Ok(piece) => piece,
+                Err(Stop::Canceled) => return Err(Stop::Canceled.message()),
+                Err(Stop::WorkLimit) => {
+                    return Ok(EdgeMargin::Incomplete { minimum_nm, reason: "Reference edge margin exceeded the Boolean work limit.".into() });
+                }
+                Err(Stop::SizeLimit(reason)) => return Ok(EdgeMargin::Incomplete { minimum_nm, reason }),
+                Err(Stop::Unavailable(_)) => region.clone(),
+            },
+            None => region.clone(),
+        };
+        if !piece.is_empty() {
+            clipped.push(piece);
         }
+    }
+    let copper = match unite_regions(clipped, &mut budget) {
+        Ok(Some(material)) => material,
+        Ok(None) => return Ok(EdgeMargin::Unavailable { minimum_nm, reason: "No reference copper boundary is available.".into() }),
+        Err(error) => return edge_margin_stop(minimum_nm, error),
     };
-    budget.sample().map_err(Stop::message)?;
-    let windowed = local_window(copper, search);
-    let copper = windowed.as_ref().unwrap_or(copper);
     budget.sample().map_err(Stop::message)?;
     let start = [track.start.x_nm, track.start.y_nm];
     let end = [track.end.x_nm, track.end.y_nm];
@@ -515,41 +546,104 @@ fn edge_margin_evidence<'a>(
         Ok(SegmentBoundaryDistance::ExceededEdgeLimit) => {
             return Ok(EdgeMargin::Incomplete { minimum_nm, reason: "Reference edge margin exceeded the boundary edge scan limit.".into() });
         }
-        Err(error) => return Ok(EdgeMargin::Unavailable { minimum_nm, reason: error.to_string() }),
+        Err(error) => return Ok(geometry_edge_margin(minimum_nm, error)),
     };
     budget.sample().map_err(Stop::message)?;
     let radius_nm = track.width_nm as f64 / 2.;
-    let measured_nm = (witness.distance_nm - radius_nm).max(0.).round() as i64;
-    if measured_nm >= minimum_nm {
+    let margin_nm = witness.distance_nm - radius_nm;
+    if margin_nm + CONTACT_TOLERANCE_NM >= minimum_nm as f64 {
         return Ok(EdgeMargin::Pass { minimum_nm });
     }
+    // Round only for display, clamping sub-0.5 nm deficits below `minimum_nm` so a
+    // `BelowMinimum` report never displays `measured_nm == minimum_nm`.
+    let measured_nm = (margin_nm.max(0.).round() as i64).min(minimum_nm - 1);
     let centerline_offset_nm = witness.offset_nm.round() as i64;
     let centerline_point = Point { x_nm: witness.segment_point_nm[0].round() as i64, y_nm: witness.segment_point_nm[1].round() as i64 };
     let boundary_point = Point { x_nm: witness.boundary_point_nm[0].round() as i64, y_nm: witness.boundary_point_nm[1].round() as i64 };
-    let [sx, sy] = witness.segment_point_nm;
-    let [bx, by] = witness.boundary_point_nm;
-    let bounds_nm = [(sx - radius_nm).min(bx), (sy - radius_nm).min(by), (sx + radius_nm).max(bx), (sy + radius_nm).max(by)];
-    if report.findings.len() < MAX_FINDINGS {
-        report.findings.push(Finding {
-            kind: FindingKind::InsufficientEdgeMargin { measured_nm, minimum_nm, centerline_offset_nm, centerline_point, boundary_point },
-            bounds_nm,
-        });
-    } else {
-        report.evidence_truncated = true;
+    let kind = FindingKind::InsufficientEdgeMargin { measured_nm, minimum_nm, centerline_offset_nm, centerline_point, boundary_point };
+    let widened = match widened_track_capsule(track, minimum_nm) {
+        Ok(region) => region,
+        Err(reason) => return Ok(EdgeMargin::Unavailable { minimum_nm, reason }),
+    };
+    let deficit = match budget.boolean(&widened, &copper, Operation::Difference) {
+        Ok(deficit) => deficit,
+        Err(error) => return edge_margin_stop(minimum_nm, error),
+    };
+    if deficit.is_empty() {
+        let [sx, sy] = witness.segment_point_nm;
+        let [bx, by] = witness.boundary_point_nm;
+        let bounds_nm = [(sx - radius_nm).min(bx), (sy - radius_nm).min(by), (sx + radius_nm).max(bx), (sy + radius_nm).max(by)];
+        if report.findings.len() < MAX_FINDINGS {
+            report.findings.push(Finding { kind, bounds_nm });
+        } else {
+            report.evidence_truncated = true;
+        }
+    } else if let Err(error) = append_findings(report, &budget, kind, &deficit) {
+        return edge_margin_stop(minimum_nm, error);
     }
     Ok(EdgeMargin::BelowMinimum { minimum_nm, measured_nm, centerline_offset_nm, centerline_point, boundary_point })
+}
+
+/// Convert a stage stop during edge-margin work into a row cancellation error or a local
+/// `EdgeMargin` status so the proved coverage state stays intact.
+fn edge_margin_stop(minimum_nm: i64, error: Stop) -> Result<EdgeMargin, String> {
+    match error {
+        Stop::Canceled => Err(error.message()),
+        Stop::WorkLimit => Ok(EdgeMargin::Incomplete { minimum_nm, reason: "Reference edge margin exceeded the Boolean work limit.".into() }),
+        Stop::SizeLimit(reason) => Ok(EdgeMargin::Incomplete { minimum_nm, reason }),
+        Stop::Unavailable(reason) => Ok(EdgeMargin::Unavailable { minimum_nm, reason }),
+    }
+}
+
+/// Map a planar geometry error to `Incomplete` when it stems from a size limit, otherwise `Unavailable`.
+fn geometry_edge_margin(minimum_nm: i64, error: GeometryError) -> EdgeMargin {
+    if error.is_size_limit() {
+        EdgeMargin::Incomplete { minimum_nm, reason: error.to_string() }
+    } else {
+        EdgeMargin::Unavailable { minimum_nm, reason: error.to_string() }
+    }
+}
+
+/// Build the exact straight-track capsule widened by `minimum_nm` for edge-margin deficit regions.
+fn widened_track_capsule(track: &Track, minimum_nm: i64) -> Result<Regions, String> {
+    let contour = Contour::segment(track.start, track.end, track.width_nm).map_err(|e| e.to_string())?;
+    super::region(&contour, minimum_nm).map_err(|error| format!("Could not widen the straight track capsule: {error}"))
+}
+
+/// Unite clipped same-net islands in balanced rounds through the stage's Boolean budget so
+/// every combine samples cancellation and charges work.
+fn unite_regions(mut parts: Vec<Regions>, budget: &mut Budget<'_>) -> Checked<Option<Regions>> {
+    budget.sample()?;
+    while parts.len() > 1 {
+        let mut next = Vec::with_capacity(parts.len().div_ceil(2));
+        let mut iter = parts.into_iter();
+        while let Some(a) = iter.next() {
+            match iter.next() {
+                Some(b) => next.push(budget.boolean(&a, &b, Operation::Union)?),
+                None => next.push(a),
+            }
+        }
+        parts = next;
+    }
+    Ok(parts.pop())
+}
+
+/// Build the local search-window rectangle one nanometre outside `search`, or `None` if it
+/// falls outside the kernel coordinate range.
+fn local_window_box(search: [f64; 4]) -> Option<Regions> {
+    let [x0, y0, x1, y1] = search;
+    let [x0, y0, x1, y1] = [x0.floor() - 1., y0.floor() - 1., x1.ceil() + 1., y1.ceil() + 1.].map(|value| value as i64);
+    Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).ok()
 }
 
 /// Clip expected copper to the search window so the boundary scan sees only nearby contours,
 /// not every void of a whole plane. Each side of the window lies at least the requested margin
 /// (plus one nanometre) from the track capsule, so a cut side can only measure as a pass and
 /// every below-minimum witness is a real outer or void boundary. A window outside the kernel
-/// range or a refused Boolean keeps the unclipped copper, which gives the same answer.
-fn local_window(copper: &Regions, search: [f64; 4]) -> Option<Regions> {
-    let [x0, y0, x1, y1] = search;
-    let [x0, y0, x1, y1] = [x0.floor() - 1., y0.floor() - 1., x1.ceil() + 1., y1.ceil() + 1.].map(|value| value as i64);
-    let window = Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).ok()?;
-    copper.boolean_from_profiles(&window, Operation::Intersection).ok()
+/// range or a refused Boolean keeps the unclipped copper, which gives the same distance or
+/// reports `Incomplete`.
+fn local_window(copper: &Regions, window: &Regions, budget: &mut Budget<'_>) -> Checked<Regions> {
+    budget.boolean(copper, window, Operation::Intersection)
 }
 
 /// Only advisory exhaustion preserves the proved verdict; cancellation and checked failures
