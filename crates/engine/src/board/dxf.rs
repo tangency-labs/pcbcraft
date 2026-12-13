@@ -11,19 +11,20 @@ mod writer;
 
 use super::{
     Footprint,
+    arc::{Direction, geometry::ArcGeometry},
     clearance::{BoardGeometry, index::Tree},
     definition::{FootprintDefinition, GraphicPurpose},
     drawing::{Drawing, DrawingArc},
     drc::silkscreen::{artwork_with_arcs, mask_openings},
     fabrication::{DEFAULT_SILK_NM, OUTLINE_NM, Output, file_part, zip},
     fill::{CapturedZoneFill, ProblemKind, region},
-    geometry::Contour,
+    geometry::{ArcEdge, Contour},
     origin::{Anchor, Frame, Resolved, Source},
     setup::{Layer, LayerPurpose, Side},
     slot::ResolvedPlatedSlot,
     view::{BoardView, FootprintView, rectangle_points},
 };
-use crate::{CommandError, Session, library_graphics::Geometry, schematic::Point};
+use crate::{CommandError, Session, library_graphics::Curve, schematic::Point};
 use pcbcraft_geometry::planar::{Boundary, Edge, Regions};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -88,6 +89,14 @@ impl Export {
         }
         Ok((format!("{}-DXF.zip", self.stem), zip(&self.files)?))
     }
+}
+
+/// Join the parts of a file name, both ASCII, shortening `stem` where a file system would refuse
+/// the whole name.
+fn file_name(stem: &str, tail: &str) -> String {
+    const MAX_BYTES: usize = 255;
+    let room = MAX_BYTES.saturating_sub(tail.len()).min(stem.len());
+    format!("{}{tail}", stem.get(..room).unwrap_or(stem))
 }
 
 /// Whether a DXF can hold this layer. Paste and adhesive are process layers without a use in
@@ -193,6 +202,53 @@ impl Placer {
         }
         Some(Shape::Path { vertices, closed })
     }
+
+    /// The circle or arc that the placed path `points` samples.
+    fn curve(self, curve: Curve, points: &[Point]) -> Option<Shape> {
+        let nm = |point: Point| [point.x_nm as f64, point.y_nm as f64];
+        let center = nm(curve.center);
+        if curve.sweep_degrees >= 360 {
+            return Some(Shape::Circle { center: self.0.to_output_nm(center), radius: curve.radius_nm as f64 });
+        }
+        let sweep = curve_sweep(curve, points)?;
+        let start = nm(*points.first()?);
+        let mut vertices = Vec::new();
+        self.arc(&mut vertices, start, center, sweep);
+        let (sin, cos) = sweep.sin_cos();
+        let [x, y] = [start[0] - center[0], start[1] - center[1]];
+        let end = [center[0] + x * cos - y * sin, center[1] + x * sin + y * cos];
+        vertices.push(Vertex { at: self.0.to_output_nm(end), bulge: 0. });
+        Some(Shape::Path { vertices, closed: false })
+    }
+}
+
+/// The signed sweep of `curve` in board coordinates. The placed path shows which way it runs,
+/// also on a mirrored part.
+fn curve_sweep(curve: Curve, points: &[Point]) -> Option<f64> {
+    let [first, second, ..] = points else { return None };
+    let from = |point: &Point| [(point.x_nm - curve.center.x_nm) as f64, (point.y_nm - curve.center.y_nm) as f64];
+    let (a, b) = (from(first), from(second));
+    Some(f64::from(curve.sweep_degrees).to_radians().copysign(a[0] * b[1] - a[1] * b[0]))
+}
+
+/// The ink of a printed circle or arc with its exact edge. `None` when the rounded ends of an
+/// arc do not lie on one circle; its sampled path is printed then.
+fn curve_ink(curve: Curve, points: &[Point], filled: bool, stroke_nm: i64) -> Option<Vec<Contour>> {
+    let Curve { center, radius_nm, sweep_degrees } = curve;
+    let half = stroke_nm as f64 / 2.;
+    if sweep_degrees >= 360 && filled {
+        return Some(vec![Contour::capsule(center, center, radius_nm as f64 + half)]);
+    }
+    let edge = |start: Point, end: Point, direction: Direction| {
+        ArcGeometry::from_edge_with_radius(ArcEdge { center, start, end, direction }, half).ok().map(Contour::from_arc)
+    };
+    if sweep_degrees >= 360 {
+        let [east, west] = [radius_nm, -radius_nm].map(|x| Point { x_nm: center.x_nm + x, ..center });
+        return Some(vec![edge(east, west, Direction::Clockwise)?, edge(west, east, Direction::Clockwise)?]);
+    }
+    // Y points down: increasing angles run clockwise on screen.
+    let direction = if curve_sweep(curve, points)? > 0. { Direction::Clockwise } else { Direction::Counterclockwise };
+    Some(vec![edge(*points.first()?, *points.last()?, direction)?])
 }
 
 /// The signed sweep of a drawn arc in board coordinates, positive from +X towards +Y.
@@ -201,8 +257,8 @@ fn arc_sweep(arc: &DrawingArc, start: Point, end: Point) -> f64 {
     let turn = (angle(end) - angle(start)).rem_euclid(2. * PI);
     // Y points down: increasing angles run clockwise on screen.
     match arc.direction {
-        super::arc::Direction::Clockwise => turn,
-        super::arc::Direction::Counterclockwise => turn - 2. * PI,
+        Direction::Clockwise => turn,
+        Direction::Counterclockwise => turn - 2. * PI,
     }
 }
 
@@ -259,34 +315,15 @@ fn footprint_lines(placer: Placer, placement: &Footprint, definition: &Footprint
         shapes.extend(placer.path(&rectangle_points(placement, rect.center, rect.width_nm, rect.height_nm, rect.rotation), true, &[]));
     }
     for artwork in definition.artwork.iter().filter(|artwork| artwork.purpose == purpose) {
-        let paths = artwork.graphic.paths();
-        match artwork.graphic.geometry {
-            Geometry::Circle { center, radius_nm } | Geometry::Arc { center, radius_nm, sweep_degrees: -360 | 360, .. } => {
-                shapes.push(Shape::Circle { center: placer.at(placement.point(center)), radius: radius_nm as f64 });
+        let closed = artwork.graphic.closed();
+        let curve = artwork.graphic.curve().map(|curve| Curve { center: placement.point(curve.center), ..curve });
+        shapes.extend(artwork.graphic.paths().iter().filter_map(|points| {
+            let placed: Vec<_> = points.iter().map(|&point| placement.point(point)).collect();
+            match curve {
+                Some(curve) => placer.curve(curve, &placed),
+                None => placer.path(&placed, closed, &[]),
             }
-            Geometry::Arc { center, sweep_degrees, .. } => {
-                let Some([first, second, ..]) = paths.first().map(Vec::as_slice) else { continue };
-                let [center, first, second] = [center, *first, *second].map(|point| placement.point(point));
-                let [a, b] = [first, second].map(|point| [(point.x_nm - center.x_nm) as f64, (point.y_nm - center.y_nm) as f64]);
-                // The placed path shows which way the arc runs, also on a mirrored part.
-                let sweep = f64::from(sweep_degrees.unsigned_abs()).to_radians().copysign(a[0] * b[1] - a[1] * b[0]);
-                let center = [center.x_nm as f64, center.y_nm as f64];
-                let start = [center[0] + a[0], center[1] + a[1]];
-                let mut vertices = Vec::new();
-                placer.arc(&mut vertices, start, center, sweep);
-                let (sin, cos) = sweep.sin_cos();
-                let end = [center[0] + a[0] * cos - a[1] * sin, center[1] + a[0] * sin + a[1] * cos];
-                vertices.push(Vertex { at: placer.0.to_output_nm(end), bulge: 0. });
-                shapes.push(Shape::Path { vertices, closed: false });
-            }
-            _ => {
-                let closed = artwork.graphic.closed();
-                shapes.extend(paths.iter().filter_map(|points| {
-                    let placed: Vec<_> = points.iter().map(|&point| placement.point(point)).collect();
-                    placer.path(&placed, closed, &[])
-                }));
-            }
-        }
+        }));
     }
 }
 
@@ -303,19 +340,16 @@ impl Sources<'_> {
         match (layer.purpose, layer.side) {
             (LayerPurpose::Copper, _) => self.copper(layer.id),
             (LayerPurpose::Mask, Some(side)) => {
-                let openings = mask_openings(self.view, side)?;
+                let openings = mask_openings(self.view, side, layer.id)?;
                 merged(self.placer, openings.iter().map(material).collect::<Result<_, _>>()?)
             }
             (LayerPurpose::Silkscreen, Some(side)) => self.silkscreen(layer.id, side),
             (LayerPurpose::Outline, _) => {
                 let profile = self.view.profile_drawings()?;
-                Ok(profile
-                    .iter()
-                    .filter(|drawing| drawing.closed)
-                    .filter_map(|drawing| self.placer.path(&drawing.points, true, &drawing.arcs))
-                    .collect())
+                let owned = profile.iter().filter(|drawing| drawing.layer == layer.id);
+                Ok(owned.filter_map(|drawing| self.placer.path(&drawing.points, drawing.closed, &drawing.arcs)).collect())
             }
-            _ => Ok(self.lines(layer)),
+            _ => self.lines(layer),
         }
     }
 
@@ -344,8 +378,11 @@ impl Sources<'_> {
                     );
                 }
             };
-            if let Some(problem) = fill.problems.iter().find(|problem| matches!(problem.kind, ProblemKind::NetUnavailable | ProblemKind::Unavailable))
-            {
+            let unfilled = fill.problems.iter().find(|problem| {
+                matches!(problem.kind, ProblemKind::NetUnavailable | ProblemKind::Unavailable)
+                    && self.view.zones().iter().any(|zone| zone.id == problem.zone && zone.layers.contains(&layer))
+            });
+            if let Some(problem) = unfilled {
                 return Err(format!("A copper zone has no fill: {}", problem.message));
             }
             parts.extend(fill.zones.iter().filter(|zone| zone.layer == layer).flat_map(|zone| &zone.islands).map(|island| island.region.clone()));
@@ -365,13 +402,19 @@ impl Sources<'_> {
                 [first, .., last] if filled && first == last => &graphic.points[..graphic.points.len() - 1],
                 points => points,
             };
-            artwork_with_arcs(&mut ink, points, graphic.closed, filled, Some(graphic.stroke_nm.unwrap_or(DEFAULT_SILK_NM)), &[]);
+            let stroke = graphic.stroke_nm.unwrap_or(DEFAULT_SILK_NM);
+            match graphic.curve.and_then(|curve| curve_ink(curve, points, filled, stroke)) {
+                Some(curve) => ink.extend(curve),
+                None => artwork_with_arcs(&mut ink, points, graphic.closed, filled, Some(stroke), &[]),
+            }
         }
         for drawing in self.drawings.iter().filter(|drawing| drawing.layer == layer) {
             if drawing.text.is_some() {
                 for path in self.view.drawing_text_paths(drawing) {
                     artwork_with_arcs(&mut ink, &path, false, false, drawing.stroke_nm, &[]);
                 }
+            } else if drawing.code.is_some() {
+                ink.extend(self.code(drawing));
             } else {
                 let stroke = if drawing.filled { drawing.stroke_nm } else { drawing.stroke_nm.or(Some(OUTLINE_NM)) };
                 artwork_with_arcs(&mut ink, &drawing.points, drawing.closed, drawing.filled, stroke, &drawing.arcs);
@@ -380,8 +423,14 @@ impl Sources<'_> {
         merged(self.placer, ink.iter().map(material).collect::<Result<_, _>>()?)
     }
 
-    /// The lines drawn on a courtyard, fabrication, mechanical or user layer.
-    fn lines(&self, layer: &Layer) -> Vec<Shape> {
+    /// The printed squares of a QR code or barcode.
+    fn code(&self, drawing: &Drawing) -> impl Iterator<Item = Contour> {
+        self.view.drawing_code_ink(drawing).into_iter().map(|rect| Contour::polygon(rect.corners().into(), 0))
+    }
+
+    /// The lines drawn on a courtyard, fabrication, mechanical or user layer. A code has no
+    /// lines, so the outline of its printed squares is written.
+    fn lines(&self, layer: &Layer) -> Result<Vec<Shape>, String> {
         let mut shapes = Vec::new();
         let purpose = match layer.purpose {
             LayerPurpose::Courtyard => Some(GraphicPurpose::Courtyard),
@@ -396,16 +445,21 @@ impl Sources<'_> {
             }
         }
         for graphic in self.footprints.iter().flat_map(|footprint| &footprint.user_graphics).filter(|graphic| graphic.layer == layer.id) {
-            shapes.extend(self.placer.path(&graphic.points, graphic.closed, &[]));
+            shapes.extend(match graphic.curve {
+                Some(curve) => self.placer.curve(curve, &graphic.points),
+                None => self.placer.path(&graphic.points, graphic.closed, &[]),
+            });
         }
         for drawing in self.drawings.iter().filter(|drawing| drawing.layer == layer.id) {
             if drawing.text.is_some() {
                 shapes.extend(self.view.drawing_text_paths(drawing).iter().filter_map(|path| self.placer.path(path, false, &[])));
+            } else if drawing.code.is_some() {
+                shapes.extend(merged(self.placer, self.code(drawing).map(|square| material(&square)).collect::<Result<_, _>>()?)?);
             } else {
                 shapes.extend(self.placer.path(&drawing.points, drawing.closed, &drawing.arcs));
             }
         }
-        shapes
+        Ok(shapes)
     }
 
     /// Plated holes, then the others, at their finished size.
@@ -439,7 +493,7 @@ impl BoardView<'_> {
     /// drawing; a hole layer is left out when the board has no such holes.
     ///
     /// # Errors
-    /// Refuses a choice without layers and holes, an unknown or unsupported layer, a missing
+    /// Refuses a choice without layers and holes, only holes on a board that has none, an unknown or unsupported layer, a missing
     /// origin, copper with teardrops or without a current fill, and shapes the geometry kernel
     /// cannot join. Nothing is returned then.
     pub fn dxf(self, options: &Options) -> Result<Export, String> {
@@ -471,6 +525,9 @@ impl BoardView<'_> {
             let holes = [PLATED_HOLES, OTHER_HOLES].into_iter().zip(sources.holes()?).filter(|(_, shapes)| !shapes.is_empty());
             let written: Vec<_> =
                 holes.map(|(name, shapes)| (None, writer::Layer { name: writer::layer_name(name, &mut taken), color: 4, shapes })).collect();
+            if written.is_empty() && options.layers.is_empty() {
+                return Err("This board has no holes. Choose at least one layer to export.".into());
+            }
             if !written.is_empty() {
                 groups.push(written);
             }
@@ -482,15 +539,15 @@ impl BoardView<'_> {
             groups = vec![groups.into_iter().flatten().collect()];
         }
         for group in groups {
-            let stem = match group.first() {
-                Some((Some(_), layer)) if options.separate_files => format!("{base}-{}", file_part(&layer.name)),
-                _ if options.separate_files => format!("{base}-Holes"),
-                _ => base.clone(),
+            let tail = match group.first() {
+                Some((Some(_), layer)) if options.separate_files => format!("-{}", file_part(&layer.name)),
+                _ if options.separate_files => "-Holes".to_owned(),
+                _ => String::new(),
             };
-            let mut file = format!("{stem}.dxf");
+            let mut file = file_name(&base, &format!("{tail}.dxf"));
             let mut number = 2;
             while !names.insert(file.to_lowercase()) {
-                file = format!("{stem}_{number}.dxf");
+                file = file_name(&base, &format!("{tail}_{number}.dxf"));
                 number += 1;
             }
             export.layers.extend(group.iter().map(|(layer, written)| LayerReport {

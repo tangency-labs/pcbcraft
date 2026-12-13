@@ -839,7 +839,7 @@ impl ParamKind {
             Self::SolderMask => board::rules::solder_mask_schema(),
             Self::PlacementOrigin => board::origin::schema(),
             Self::DxfLayers => {
-                json!({"type":"array","maxItems":board::setup::MAX_LAYERS,"uniqueItems":true,"items":non_nil_uuid_schema()})
+                json!({"type":"array","maxItems":board::setup::MAX_LAYERS,"uniqueItems":true,"items":canonical_non_nil_uuid_schema()})
             }
             Self::DxfUnits => json!({"type":"string","enum":["mm","inch"]}),
             Self::TestPointTarget => board::test_points::target_schema(),
@@ -1613,12 +1613,13 @@ impl ParamKind {
             Self::SolderMask => Err("must be an object with an optional min_mask_sliver_nm length"),
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
             Self::DxfLayers => {
-                let ids = serde_json::from_value::<Vec<uuid::Uuid>>(value.clone()).unwrap_or_else(|_| vec![uuid::Uuid::nil()]);
-                let distinct = ids.iter().collect::<std::collections::BTreeSet<_>>().len() == ids.len();
-                if distinct && ids.len() <= board::setup::MAX_LAYERS && !ids.iter().any(uuid::Uuid::is_nil) {
+                let layers = value.as_array().filter(|layers| layers.len() <= board::setup::MAX_LAYERS);
+                let canonical = |layer: &Value| layer.as_str().and_then(board::arc::parse_canonical_id);
+                let ids = layers.and_then(|layers| layers.iter().map(canonical).collect::<Option<std::collections::BTreeSet<_>>>());
+                if ids.zip(layers).is_some_and(|(ids, layers)| ids.len() == layers.len()) {
                     Ok(())
                 } else {
-                    Err("must be a list of distinct layer UUIDs")
+                    Err("must be a list of distinct layer UUIDs in lowercase")
                 }
             }
             Self::DxfUnits if serde_json::from_value::<board::dxf::Unit>(value.clone()).is_ok() => Ok(()),

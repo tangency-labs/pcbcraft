@@ -42,6 +42,8 @@ struct Ink {
 
 /// Collect the resolved openings and physical legend paths, grouped by face and object.
 pub(super) struct Capture {
+    /// Leaves out artwork drawn on any other mask layer. Pads, slots and vias open both faces.
+    mask_layer: Option<Uuid>,
     layers: Vec<Layer>,
     copper: [Option<Uuid>; 2],
     unresolved_pad: Option<Point>,
@@ -103,7 +105,16 @@ impl Capture {
     pub(super) fn new(view: BoardView<'_>) -> Self {
         let layers = view.layers();
         let copper = view.setup().map_or([None; 2], aperture_copper_faces);
-        Self { layers, copper, unresolved_pad: None, openings: [Vec::new(), Vec::new()], owners: 0, ink: Vec::new(), errors: Vec::new() }
+        Self {
+            mask_layer: None,
+            layers,
+            copper,
+            unresolved_pad: None,
+            openings: [Vec::new(), Vec::new()],
+            owners: 0,
+            ink: Vec::new(),
+            errors: Vec::new(),
+        }
     }
 
     /// Allocate a fresh owner identity for the next opening-producing object.
@@ -146,6 +157,9 @@ impl Capture {
             }
         }
         for graphic in &footprint.user_graphics {
+            if self.mask_layer.is_some_and(|only| only != graphic.layer) {
+                continue;
+            }
             let Some(side) =
                 self.layers.iter().find(|layer| layer.id == graphic.layer && layer.purpose == LayerPurpose::Mask).and_then(|layer| layer.side)
             else {
@@ -212,6 +226,9 @@ impl Capture {
             if !matches!(layer.purpose, LayerPurpose::Silkscreen | LayerPurpose::Mask) {
                 continue;
             }
+            if layer.purpose == LayerPurpose::Mask && self.mask_layer.is_some_and(|only| only != layer.id) {
+                continue;
+            }
             let mut shapes = Vec::new();
             if drawing.text.is_some() {
                 for path in view.drawing_text_paths(&drawing) {
@@ -259,10 +276,10 @@ impl Capture {
     }
 }
 
-/// The openings fabrication plots to one solder mask face: pad apertures, mechanical slots, open
-/// vias and mask artwork. Returns why when an opening cannot be resolved.
-pub(in crate::board) fn mask_openings(view: BoardView<'_>, side: Side) -> Result<Vec<Contour>, String> {
-    let mut capture = Capture::new(view);
+/// The openings of the solder mask layer `layer` on `side`: the pad apertures, mechanical slots
+/// and open vias of that face, and the artwork drawn on this layer. Returns why when an opening cannot be resolved.
+pub(in crate::board) fn mask_openings(view: BoardView<'_>, side: Side, layer: Uuid) -> Result<Vec<Contour>, String> {
+    let mut capture = Capture { mask_layer: Some(layer), ..Capture::new(view) };
     for footprint in view.footprints() {
         capture.footprint(view, &footprint);
     }

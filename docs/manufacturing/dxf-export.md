@@ -41,13 +41,14 @@ right and Y up, seen from the top, also for bottom layers.
 | Courtyards, User, Mechanical and other drawing layers | Centre lines as drawn, without the line width |
 | Holes | A circle at the finished diameter, or the closed outline of a slot, on **Holes plated** and **Holes non-plated** |
 
-Straight and curved edges that meet form one polyline, and arcs are stored as arcs. Curves in a
-footprint's own silkscreen and drawing graphics are the short straight lines the editor draws.
+Straight and curved edges that meet within one drawn path form one polyline, and arcs are stored as
+arcs. Paths drawn separately stay separate, also when they meet. Curves in a footprint's own solder
+mask graphics are the short straight lines the editor draws.
 
 Paste and adhesive layers are not offered.
 
 ## Refusals
 
-Nothing is written when no layer or hole is chosen, a layer is not on the board, or the origin
+Nothing is written when no layer is chosen and the holes are left out or the board has none, a layer is not on the board, or the origin
 cannot be resolved. A copper layer is refused while its zones are not poured for the current board
 (use **Pour copper** first; a read-only session pours in memory) or when it has teardrops.

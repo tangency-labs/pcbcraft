@@ -136,6 +136,9 @@ fn outline_holes_and_copper_are_exact_and_apart() {
     let [edge] = edge.as_slice() else { panic!("{edge:?}") };
     assert_eq!((edge.kind.as_str(), edge.values(70)), ("LWPOLYLINE", vec![1.]));
     assert!((edge.area() - (100. + PI * 25.)).abs() < 1e-6, "{}", edge.area());
+    // The drawing's extent reaches the far side of both arcs.
+    let text = export(&s, json!({"layers":[outline.id],"holes":false}))["files"][0]["contents"].as_str().unwrap().to_owned();
+    assert!(text.contains("$EXTMIN\n 10\n-10.0\n 20\n-5.0\n") && text.contains("$EXTMAX\n 10\n10.0\n 20\n5.0\n"), "{}", &text[..400]);
     // The drawing's Y points up: the arc on the right side bows out to +X.
     assert!(edge.vertices().iter().any(|[x, _, bulge]| *x == 5. && bulge.abs() == 1.));
 
@@ -237,14 +240,117 @@ fn layers_are_checked_before_anything_is_written() {
     assert!(refusal(json!({"layers":[Uuid::from_u128(5)]})).contains("not on this board"));
     assert!(refusal(json!({"layers":[],"holes":false})).contains("Choose at least one layer"));
     assert!(refusal(json!({"units":"mil"})).contains("mm or inch"));
+    let id = paste.id.to_string();
+    assert!(refusal(json!({"layers":[id.to_uppercase()]})).contains("lowercase"));
+
+    let mut empty = Session::default();
+    empty.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut empty, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    for apart in [false, true] {
+        let refused = empty.execute(EXPORT_DXF, &json!({"layers":[],"separate_files":apart})).unwrap_err().to_string();
+        assert!(refused.contains("no holes"), "{refused}");
+    }
+}
+
+/// Add a layer like `like` with another name, and return its ID.
+fn add_layer(s: &mut Session, like: &Layer) -> Uuid {
+    let mut setup = serde_json::to_value(view(s).setup().unwrap()).unwrap();
+    let id = Uuid::from_u128(0x1315);
+    setup["layers"].as_array_mut().unwrap().push(json!(Layer { id, name: "Second".into(), ..like.clone() }));
+    edit(s, crate::SET_BOARD_SETUP, json!({"setup":setup}));
+    id
+}
+
+/// Two layers with one purpose each export what is drawn on them, and an outline made of
+/// separate lines is written as drawn.
+#[test]
+fn layers_with_one_purpose_stay_apart() {
+    let at = |x: i64, y: i64| json!({"x_nm":x * 1_000_000,"y_nm":y * 1_000_000});
+    let mut s = routed_fixture();
+    rounded_outline(&mut s);
+    let outline = layer(&s, LayerPurpose::Outline);
+    let second = add_layer(&mut s, &outline);
+    let corners = [at(30, 0), at(40, 0), at(40, 10), at(30, 10)];
+    for index in 0..4 {
+        edit(&mut s, ADD_DRAWING, json!({"layer":second,"closed":false,"points":[corners[index], corners[(index + 1) % 4]]}));
+    }
+    assert_eq!(only(&s, json!({"layers":[outline.id],"holes":false})).len(), 1);
+    let lines = only(&s, json!({"layers":[second],"holes":false}));
+    assert_eq!((lines.len(), lines.iter().all(|line| line.values(70) == [0.])), (4, true));
+
+    let mut s = routed_fixture();
+    let mask = layer(&s, LayerPurpose::Mask);
+    let before = only(&s, json!({"layers":[mask.id],"holes":false})).len();
+    assert!(before > 0);
+    let second = add_layer(&mut s, &mask);
+    edit(&mut s, ADD_DRAWING, json!({"layer":second,"closed":false,"stroke_nm":200_000,"points":[at(30, 30), at(35, 30)]}));
+    assert_eq!(only(&s, json!({"layers":[mask.id],"holes":false})).len(), before);
+    assert_eq!(only(&s, json!({"layers":[second],"holes":false})).len(), before + 1);
+}
+
+/// A QR code is written as its printed squares, not as the dot of its anchor.
+#[test]
+fn a_code_is_written_as_printed() {
+    let mut s = routed_fixture();
+    let silk = layer(&s, LayerPurpose::Silkscreen).id;
+    let area = |s: &Session| only(s, json!({"layers":[silk],"holes":false})).iter().map(Entity::area).fold(0., f64::max);
+    let before = only(&s, json!({"layers":[silk],"holes":false})).len();
+    edit(
+        &mut s,
+        ADD_DRAWING,
+        json!({"layer":silk,"closed":false,"points":[{"x_nm":60_000_000,"y_nm":60_000_000}],
+            "code":{"symbology":"qr","content":"A1","module_nm":300_000}}),
+    );
+    assert!(only(&s, json!({"layers":[silk],"holes":false})).len() > before + 10);
+    // The outside of a finder pattern is 7 × 7 modules.
+    assert!(area(&s) >= 2.1 * 2.1 - 1e-6, "{}", area(&s));
+}
+
+/// Circles and arcs of a footprint keep their exact radius, as lines and as printed ink.
+#[test]
+fn footprint_curves_stay_curves() {
+    use crate::library_graphics::{Fill, Geometry, Graphic};
+    let placer = Placer(Frame::BOARD_ZERO);
+    let center = Point { x_nm: 1_000_000, y_nm: 2_000_000 };
+    let graphic = |geometry| Graphic { geometry, stroke_nm: 200_000, fill: Fill::None };
+    let circle = graphic(Geometry::Circle { center, radius_nm: 1_500_000 });
+    let (curve, points) = (circle.curve().unwrap(), circle.paths().remove(0));
+    let disc = |radius| Shape::Circle { center: [1e6, -2e6], radius };
+    assert_eq!(placer.curve(curve, &points), Some(disc(1.5e6)));
+    let ink = |filled| {
+        let contours = curve_ink(curve, &points, filled, 200_000).unwrap();
+        merged(placer, contours.iter().map(material).collect::<Result<_, _>>().unwrap()).unwrap()
+    };
+    assert_eq!(ink(true), [disc(1.6e6)]);
+    let ring = ink(false);
+    let radii: Vec<_> = ring.iter().map(|shape| if let Shape::Circle { radius, .. } = shape { *radius } else { 0. }).collect();
+    assert!(ring.len() == 2 && (radii[0] - 1.6e6).abs() < 0.5 && (radii[1] - 1.4e6).abs() < 0.5, "{ring:?}");
+
+    let arc = graphic(Geometry::Arc { center, radius_nm: 1_500_000, start_degrees: 0, sweep_degrees: -90 });
+    let (curve, points) = (arc.curve().unwrap(), arc.paths().remove(0));
+    let Some(Shape::Path { vertices, closed: false }) = placer.curve(curve, &points) else { panic!("{points:?}") };
+    let [from, to] = vertices.as_slice() else { panic!("{vertices:?}") };
+    // Y points up in the drawing, so the quarter turn runs counterclockwise there.
+    assert!((from.bulge - (PI / 8.).tan()).abs() < 1e-9, "{from:?}");
+    assert!((to.at[0] - 1e6).abs() < 1. && (to.at[1] + 5e5).abs() < 1., "{to:?}");
+    assert_eq!(curve_ink(curve, &points, false, 200_000).map(|ink| ink.len()), Some(1));
+}
+
+/// A long project name is shortened, and the layer's name and number stay.
+#[test]
+fn file_names_fit_a_file_system() {
+    let tail = format!("-{}_2.dxf", "b".repeat(80));
+    let name = file_name(&"a".repeat(200), &tail);
+    assert!(name.len() == 255 && name.starts_with("aaa") && name.ends_with(&tail), "{name}");
+    assert_eq!(file_name("board", ".dxf"), "board.dxf");
 }
 
 /// Names keep to what a DXF layer may hold and stay apart ignoring case.
 #[test]
 fn layer_names_are_valid_and_distinct() {
     let mut taken = vec!["0".to_owned()];
-    let names = ["Top", "top", "a/b:c", "0", "", "Översida"].map(|name| writer::layer_name(name, &mut taken));
-    assert_eq!(names, ["Top", "top_2", "a_b_c", "Layer", "Layer_2", "Översida"]);
+    let names = ["Top", "top", "a/b:c", "0", "", "Översida", "a😀", "a_"].map(|name| writer::layer_name(name, &mut taken));
+    assert_eq!(names, ["Top", "top_2", "a_b_c", "Layer", "Layer_2", "Översida", "a_", "a__2"]);
     let text = writer::write(&[writer::Layer { name: "Översida".into(), color: 1, shapes: Vec::new() }], Unit::Mm);
     assert!(text.contains("\n\\U+00D6versida\n") && text.is_ascii());
 }

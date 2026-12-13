@@ -59,13 +59,34 @@ pub(super) enum Shape {
 }
 
 impl Shape {
-    /// Points whose box holds the shape, up to the bow of arcs between its vertices.
+    /// Points whose box holds the shape, with the far side of every arc between its vertices.
     fn extent(&self) -> Vec<[f64; 2]> {
         match self {
             Self::Circle { center: [x, y], radius } => vec![[x - radius, y - radius], [x + radius, y + radius]],
-            Self::Path { vertices, .. } => vertices.iter().map(|vertex| vertex.at).collect(),
+            Self::Path { vertices, closed } => {
+                let mut points: Vec<_> = vertices.iter().map(|vertex| vertex.at).collect();
+                let next = vertices.iter().skip(1).chain(vertices.first().filter(|_| *closed));
+                for (vertex, end) in vertices.iter().zip(next).filter(|(vertex, _)| vertex.bulge != 0.) {
+                    points.extend(bow(*vertex, end.at));
+                }
+                points
+            }
         }
     }
+}
+
+/// The points of the arc from `start` to `end` that lie furthest along an axis.
+fn bow(start: Vertex, end: [f64; 2]) -> impl Iterator<Item = [f64; 2]> {
+    let Vertex { at: [x, y], bulge } = start;
+    let (dx, dy) = (end[0] - x, end[1] - y);
+    let lift = (1. - bulge * bulge) / (4. * bulge);
+    let center = [(x + end[0]) / 2. - dy * lift, (y + end[1]) / 2. + dx * lift];
+    let (radius, sweep) = ((x - center[0]).hypot(y - center[1]), 4. * bulge.atan());
+    let from = (y - center[1]).atan2(x - center[0]);
+    [(0., [1., 0.]), (0.5, [0., 1.]), (1., [-1., 0.]), (1.5, [0., -1.])].into_iter().filter_map(move |(turn, axis): (f64, [f64; 2])| {
+        let ahead = ((turn * std::f64::consts::PI - from) * sweep.signum()).rem_euclid(std::f64::consts::TAU);
+        (ahead <= sweep.abs()).then_some([center[0] + radius * axis[0], center[1] + radius * axis[1]])
+    })
 }
 
 /// A drawing layer: a valid, unique name, a colour index and its objects.
@@ -77,9 +98,15 @@ pub(super) struct Layer {
 }
 
 /// Make `name` a valid DXF layer name that no entry of `taken` uses, ignoring case, and record it.
-/// Reserved and control characters become `_`; a name in use gets a number.
+/// Reserved and control characters, and those [`ascii`] cannot write, become `_`; a name in use
+/// gets a number.
 pub(super) fn layer_name(name: &str, taken: &mut Vec<String>) -> String {
-    let cleaned: String = name.trim().chars().take(200).map(|c| if c.is_control() || "<>/\\\":;?*|=,`".contains(c) { '_' } else { c }).collect();
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .take(200)
+        .map(|c| if c.is_control() || u32::from(c) > 0xFFFF || "<>/\\\":;?*|=,`".contains(c) { '_' } else { c })
+        .collect();
     // "0" is the layer every drawing has; nothing is drawn on it.
     let base = if cleaned.is_empty() || cleaned == "0" { "Layer".to_owned() } else { cleaned };
     let mut unique = base.clone();
