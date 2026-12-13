@@ -13,12 +13,18 @@ fn starts(h: &Harness<'_, PcbApp>) -> [(serde_json::Value, Point); 2] {
     })
 }
 
+/// Navigation steps that at least halve the zoom.
+const ZOOM_OUT_STEPS: i32 = 4;
+
 /// The two-net board with the tool armed and the first resistor in view.
 fn armed<'a>() -> Harness<'a, PcbApp> {
     let mut h = routable_two_nets();
     h.state_mut().preferences.units = pcbcraft_chrome::units::Unit::Mm;
     h.state_mut().start_bundle_route();
-    h.state_mut().views.active.camera.center_on(Point { x_nm: 0, y_nm: -3_810_000 });
+    // Zoomed out, so that no panel covers the pads or the corners the tests click.
+    let camera = &mut h.state_mut().views.active.camera;
+    camera.zoom_step(-ZOOM_OUT_STEPS);
+    camera.center_on(Point { x_nm: 0, y_nm: -5_080_000 });
     h.run();
     h
 }
