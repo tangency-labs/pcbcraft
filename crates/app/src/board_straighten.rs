@@ -201,18 +201,20 @@ impl PcbApp {
             self.repaint_editors(ctx);
             return;
         }
-        if submit && current && edit.can_apply() {
-            if let Some(Ok(review)) = edit.review.take() {
-                match self.session.commit_copper_edit(review.edit) {
-                    Ok(_) => {
-                        self.views.sync(&self.session);
-                        self.message = None;
-                        self.file_notice = None;
-                        self.repaint_editors(ctx);
-                        return;
-                    }
-                    Err(error) => edit.review = Some(Err(error.to_string())),
+        if submit
+            && current
+            && edit.can_apply()
+            && let Some(Ok(review)) = edit.review.take()
+        {
+            match self.session.commit_copper_edit(review.edit) {
+                Ok(_) => {
+                    self.views.sync(&self.session);
+                    self.message = None;
+                    self.file_notice = None;
+                    self.repaint_editors(ctx);
+                    return;
                 }
+                Err(error) => edit.review = Some(Err(error.to_string())),
             }
         }
         if edit.queue.busy() {
