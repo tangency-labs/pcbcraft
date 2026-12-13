@@ -203,7 +203,7 @@ fn classes_choose_the_nets() {
     }
     let both = [limit([Some(noisy), Some(quiet)], "same", 300, 20), limit([Some(quiet), Some(noisy)], "same", 300, 20)];
     let params = json!({"board":view(&s).target.board,"rules":Values::default(),"parallel_runs":both,"expected_revision":s.revision()});
-    assert!(s.apply(SET_RULES, &params).unwrap_err().to_string().contains("are the same"), "the order of the classes does not matter");
+    assert!(s.apply(SET_RULES, &params).unwrap_err().to_string().contains("different limits"), "the order of the classes does not matter");
     let error = s.apply(net_classes::REMOVE, &json!({"class":spare,"expected_revision":s.revision()})).unwrap_err().to_string();
     assert!(error.contains("parallel run limit"), "{error}");
     apply(&mut s, net_classes::REMOVE, json!({"class":spare,"rebind":noisy}));

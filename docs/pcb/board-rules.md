@@ -124,6 +124,9 @@ limit names cannot be removed until the limit changes; rebinding the class to an
 changes the limit too. A `parallel_run_unavailable` finding says that a limit was not checked
 because its class is missing.
 
+On a board with arc tracks or teardrops the other board defaults cannot change yet, but these
+limits can.
+
 This is a limit on geometry. It does not estimate crosstalk, and routing does not enforce it.
 
 ## Resolution and commands

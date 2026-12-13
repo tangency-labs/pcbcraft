@@ -8630,6 +8630,8 @@ impl Session {
                     | DELETE_TRACKS
                     | board::matching_groups::report::REPORT
                     | board::route_length::MEASURE_SIGNAL_PATH
+                    // Preparation refuses rules that could affect copper and accepts the others.
+                    | SET_RULES
             )
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
@@ -8641,7 +8643,7 @@ impl Session {
             });
         }
         if check_copper_geometry
-            && id != board::teardrop::EDIT_TEARDROPS
+            && !matches!(id, board::teardrop::EDIT_TEARDROPS | SET_RULES)
             // Unroute cannot regenerate teardrops, and merge can absorb a track referenced by
             // an intent without reporting its loss in preview. Refuse both before planning.
             // The plane-zone commands carry their own restriction: an exact-match confirmation
