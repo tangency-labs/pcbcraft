@@ -213,6 +213,11 @@ takes) across `axis` as one revision-checked undo step. The pivot is the center 
 the selected symbol origins, net-label anchors and wire vertices, snapped so grid
 points stay on the grid; mirroring twice on the same axis restores the group. An
 empty selection, an unknown ID or an item on another sheet is refused unchanged.
+`schematic.move_symbol`, `schematic.rotate_symbol`, `schematic.mirror_symbol`,
+`schematic.move_items` and `schematic.mirror_items` add a `net_changes` report of
+the nets they split, join or rename and the persistent net IDs they retire or add, at most
+64 KiB with total counts and a `truncated` flag. `dry_run: true` returns that report without changing the project.
+See [net changes from schematic moves](automation/headless-mcp.md#net-changes-from-schematic-moves).
 `schematic.align_symbols` lines `symbols` up on one coordinate (`anchor` or `at_nm`) and
 `schematic.distribute_symbols` spaces them along `axis` by `pitch_nm` or `span_nm`, in one
 undo step. Targets are on the grid (`grid_nm`, default 1.27 mm; the editor's menu sends
@@ -223,6 +228,15 @@ along their rail and other wires stretch. `dry_run: true` reports planned positi
 landings and connectivity changes; a move that joins, splits or renames a net needs
 `allow_connectivity_change: true`. See
 [align and distribute symbols](schematic/align-distribute.md).
+
+`schematic.place_fields` moves reference and value text that covers something to the first
+clear spot around its symbol, for the given `symbols` or the whole sheet, and lists text it
+cannot clear. `dry_run: true` previews it. See [place symbol fields](schematic/place-fields.md).
+
+`schematic.route_wire` joins two pins with a new wire routed on the grid around symbol
+bodies, labels, other pins and wires, and reports every crossing and whether two named nets
+join; `dry_run` previews it. See
+[headless MCP](automation/headless-mcp.md) for the reply and refusals.
 
 `schematic.preview_wire_cleanup` and `schematic.clean_up_wires` redraw selected wires
 between their endpoints; see [wire cleanup](schematic/wire-cleanup.md). Cleanup never
@@ -275,6 +289,17 @@ it; each inspected sheet reports its `page`.
 `sheet.set_template` gives a sheet a frame template (`template`
 `{library, name, revision}` from `template.list`) or a plain border (`template:
 null`); the paper stays put. `template.list` needs no open project.
+`simulation.set_setup` replaces one sheet’s saved Simulation settings in both
+desktop and headless sessions. Pass the sheet UUID, the current
+`expected_revision` and a `configuration` object containing `setup`, `probes`
+and `playback_speed` as needed. Omitted fields use defaults. For example,
+`"configuration": {"playback_speed": 2.0}` stores double-speed playback with
+the default analysis and no probes. An empty configuration clears the saved setup.
+To change one field while keeping the others, read the sheet's entry from
+`project.inspect` at `project.simulation_setups[<sheet UUID>]`, edit the returned
+configuration, and send it back with the revision from that inspection. Sheets
+with default settings have no entry.
+
 `parameter.set` sets, renames or removes (`value: null`) a project or sheet
 parameter, with `scope` `project` or `sheet`; a `rename` keeps the value unless
 `value` gives a new one, and refuses `value: null`; `parameter.list` returns a list's own
@@ -287,7 +312,10 @@ Inspection includes each sheet's own schematic, while the legacy top-level
 The live connection runs every project command in `list_commands`, such as
 `schematic.delete_wire` or `edit.undo`, in the window's own session, so the
 editor and the agent share one undo history and the status bar names each edit
-(for example **Delete Wire through MCP**). `project.new` waits until the open
+(for example **Delete Wire through MCP**). An edit whose reply carries
+`net_names_lost` also shows the editor's
+[last-label warning](schematic/net-labels.md#removing-the-last-label) there.
+`project.new` waits until the open
 project's unsaved changes are saved or discarded in the editor. Headless-only
 commands, such as the [KiCad schematic import](schematic/kicad-import.md), are not in the
 live `list_commands` and fail with `unavailable` there. Commands normally
@@ -548,10 +576,17 @@ Parallel routes and pads joined through a pour are `ambiguous`, unrouted pads
 `not_connected`. The read-only report is identical headless and live and kept
 with `inspect: false`; see [Route length](pcb/route-length.md).
 
+`pcb.round_track_corners` replaces corners between selected straight segments
+with tangent arcs of `radius_nm` or `radius_widths`, concentric for both
+conductors of a differential pair, in one undo step. It is refused unchanged,
+naming the corner, when the radius does not fit or clearance would break, and
+`dry_run: true` previews the report. The report is kept with `inspect: false`;
+see [Round track corners](pcb/round-corners.md).
+
 `pcb.matching_group_report` evaluates a board's
 [length-matching groups](formats/matching-groups.md#evaluating-groups), or one
 `group`, against routed lengths: each member net's routed length between its
-two pads, the target (the longest member, or the reference), each member's
+two pads, or a path member's length through its series parts, the target (the longest member, or the reference), each member's
 deviation and whether it is within tolerance, and the group's `pass`, `fail` or
 `incomplete` status. Members that cannot be measured keep a status and reasons.
 The read-only report is identical headless and live for the same board and
@@ -568,6 +603,17 @@ end nets; a second chain of any length, or a found chain crossing a net that
 joins other pads (a possible shunt), is `ambiguous`, and a branching `through` list `unsupported`. See
 [Signal paths](pcb/route-length.md#signal-paths-through-series-parts).
 
+`pcb.estimate_impedance` estimates one outer-layer trace's characteristic
+impedance, effective Dk and delay per millimetre, bare or under solder mask. The
+trace is a `track` or a `side` with `width_nm`; height, Dk and copper thickness
+come from the stackup unless `section` overrides them, and the cover from
+`cover` or the stackup mask by a stated rule. Each input reports its source.
+Unknown inputs are `missing_input`, and inner layers and sections outside the
+validated scope `unsupported`, each with reasons and no impedance. With `target`
+and an explicit `error_bound_millionths`, `band.decision` is `keep`, `change` or
+`too_close_to_call`. The read-only report is identical headless and live and
+kept with `inspect: false`; see [Impedance estimate](pcb/impedance.md).
+
 `pcb.tune_track_length` replaces one straight track segment with a meander of
 45° corners that adds `add_length_nm`, or brings the net or a pad-to-pad path
 to `target_length_nm`, in one undo step through `pcb.replace_track_path`.
@@ -579,6 +625,25 @@ refused, naming what the bump would reach; [Length tuning](pcb/length-tuning.md)
 lists each refusal and what it reports. A segment or range too short and a length outside the amplitude
 limits are refused with a reason too. The reply reports the bumps, the
 length added and the error; see [Length tuning](pcb/length-tuning.md).
+
+`pcb.export_specctra_dsn` writes the board as a Specctra `.dsn` design for an
+external autorouter: copper layers, the outline as the boundary, placed
+footprints with their pads as padstacks, nets, the default rules and one
+`(class ...)` block per distinct set of net-class rules, in micrometres with Y
+flipped up. Existing copper, zones, holes and pads it cannot write are listed in
+`findings`, never dropped silently. It edits nothing, gives the same bytes for
+the same board, and keeps its reply with `inspect: false`; see
+[Specctra DSN export](formats/specctra-dsn-export.md).
+
+`pcb.route_pair` routes both tracks of a saved differential pair along one
+centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
+fanning each in from `start_positive`/`start_negative` and optionally out to
+`end_positive`/`end_negative`, in one undo step. Bends are mitred so the gap
+stays constant. Pads off the pair's nets, a gap below the clearance between the
+nets, a bend too tight for the pitch and copper or board edge within clearance
+are refused, naming the cause. The reply reports both paths, coupled and fan-in
+lengths and each net's routed length; see
+[Differential pairs](pcb/route-planning.md#differential-pairs).
 
 ## Board regions
 
@@ -595,8 +660,8 @@ its result with `inspect: false`. See
 ## Sheet inspection
 
 `schematic.inspect_sheet` lists one schematic sheet's symbols, wires,
-junctions, net labels, hierarchical labels, sheet symbols, buses, bus entries
-and texts, optionally only those meeting a rectangle and of chosen kinds. Each
+junctions, net labels, hierarchical labels, sheet symbols, buses, bus entries,
+texts and drawings, optionally only those meeting a rectangle and of chosen kinds. Each
 object carries, unchanged as `record`, the record project inspection reports
 for that sheet, beside its `kind` and, with `bounds`, its `relation`. Use it to work on one sheet without reading
 every sheet's schematic. Pages and continuations follow the same rules as
@@ -681,6 +746,7 @@ pcbcraft-cli timing-summary mcp-timing.jsonl
 - [Generate fabrication files and review a ZIP](manufacturing/fabrication-mcp.md)
 - [Check a fabrication package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
 - [Generate BOM and placement files](manufacturing/bom-and-placement.md)
+- [Export a Specctra design for an external autorouter](formats/specctra-dsn-export.md)
 
 `pcb.add_drawing` and `pcb.set_drawing` accept `arcs`, an optional array of
 exact circular-arc edges with `edge`, `center` and `direction`. MCP rejects

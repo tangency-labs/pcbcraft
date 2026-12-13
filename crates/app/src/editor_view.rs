@@ -19,11 +19,15 @@ pub(super) const NET_COLORS_KEY: &str = "net_colors";
 /// Present when this view dims copper off the active layer. Unlike the other keys it records an
 /// enabled setting, so views saved before the option existed keep full-strength copper.
 pub(super) const DIM_INACTIVE_KEY: &str = "dim_inactive";
+/// Present when this view hides the board's placement dimensions.
+const DIMENSIONS_KEY: &str = "dimensions";
+/// Present when this view hides the board's alignment relations.
+const RELATIONS_KEY: &str = "relations";
 
 /// Whether a saved presentation key is a view overlay setting rather than a physical layer ID.
 /// Layer actions and layer-list refreshes keep these keys while replacing layer visibility.
-fn view_overlay(id: &str) -> bool {
-    matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY)
+pub(super) fn view_overlay(id: &str) -> bool {
+    matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY | DIMENSIONS_KEY | RELATIONS_KEY)
 }
 
 /// Most persistent nets one view can list in its ratsnest filter, so a saved arrangement stays bounded.
@@ -415,6 +419,8 @@ pub(super) struct BoardState {
     pub(super) voltage_drop: crate::board_voltage_drop::Card,
     /// The view-only ruler and whether its tool is armed.
     pub(super) measure: crate::board_measure::Measure,
+    /// The Dimension tool, its Driving choice and a refused driving add offered as a reference.
+    pub(super) dimension: crate::board_dimension::Dimension,
     pub(super) draft: Option<crate::board_canvas::Draft>,
     pub(super) reference_drag: Option<crate::board_canvas::ReferenceDrag>,
     pub(super) reference: crate::board_reference::State,
@@ -426,6 +432,8 @@ pub(super) struct BoardState {
     pub(super) context_menu_allowed: bool,
     pub(super) vertex_menu: Option<crate::board_drawing::VertexMenu>,
     pub(super) properties_menu: Option<(ViewInput, crate::board_canvas::PropertiesTarget)>,
+    /// The track, arc, via or footprint the context menu was opened on, for Select matching.
+    pub(super) matching_menu: Option<(ViewInput, String)>,
     /// The net under the last right click, offered by the context menu's ratsnest rows.
     pub(super) ratsnest_menu: Option<(ViewInput, crate::board_canvas::RatsnestTarget)>,
     pub(super) move_requested: bool,
@@ -441,6 +449,8 @@ pub(super) struct BoardState {
     pub(super) airwire_nets: AirwireNets,
     pub(super) selection: std::collections::BTreeSet<String>,
     pub(super) hidden_layers: std::collections::BTreeSet<String>,
+    /// The view preset last applied here, for the menu's check mark. Not saved with the view.
+    pub(super) view_preset: Option<crate::board_view_presets::Applied>,
     /// Nets whose airwires this view hides, by persistent net ID; saved with the view.
     pub(super) ratsnest_nets: RatsnestNets,
     /// The Layers panel's pending offer to finish hiding or showing one copper layer's side.
@@ -577,16 +587,50 @@ impl BoardState {
         }
     }
 
+    /// Whether this view draws the board's placement dimensions. On by default.
+    pub(super) fn dimensions_visible(&self) -> bool {
+        !self.hidden_layers.contains(DIMENSIONS_KEY)
+    }
+
+    /// Whether this view draws the board's alignment relations. On by default.
+    pub(super) fn relations_visible(&self) -> bool {
+        !self.hidden_layers.contains(RELATIONS_KEY)
+    }
+
+    /// Show or hide placement dimensions in this view only, saved with its other overlay keys.
+    pub(super) fn set_dimensions_visible(&mut self, visible: bool) {
+        if visible {
+            self.hidden_layers.remove(DIMENSIONS_KEY);
+        } else {
+            self.hidden_layers.insert(DIMENSIONS_KEY.into());
+        }
+    }
+
+    /// Show or hide alignment relations in this view only, saved with its other overlay keys.
+    pub(super) fn set_relations_visible(&mut self, visible: bool) {
+        if visible {
+            self.hidden_layers.remove(RELATIONS_KEY);
+        } else {
+            self.hidden_layers.insert(RELATIONS_KEY.into());
+        }
+    }
+
     /// Replace the view's layer visibility in one action; isolation always reveals the active layer.
     /// Ratsnest visibility is independent of physical layer actions. Neither document revision
     /// nor saved files change, and unfinished drawing gestures expire.
     pub(super) fn set_layer_visibility(&mut self, layers: impl IntoIterator<Item = String>, active_only: bool) {
+        let mut hidden: std::collections::BTreeSet<_> = self.hidden_layers.iter().filter(|id| view_overlay(id)).cloned().collect();
+        hidden.extend(layers.into_iter().filter(|id| active_only && self.active_layer.as_ref() != Some(id)));
+        self.replace_hidden_layers(hidden);
+    }
+
+    /// Replace the whole hidden set, overlay keys included. Unfinished drawing gestures are
+    /// cancelled, and pending side offers end because their sets no longer describe the view.
+    pub(super) fn replace_hidden_layers(&mut self, hidden: std::collections::BTreeSet<String>) {
         self.drawing.cancel();
         self.zones.cancel();
         self.tracks.cancel();
-        let overlays: Vec<_> = self.hidden_layers.iter().filter(|id| view_overlay(id)).cloned().collect();
-        self.hidden_layers = layers.into_iter().filter(|id| active_only && self.active_layer.as_ref() != Some(id)).collect();
-        self.hidden_layers.extend(overlays);
+        self.hidden_layers = hidden;
         self.side_offer = None;
         self.side_hidden.clear();
     }
@@ -818,6 +862,7 @@ impl EditorView {
                             || !drawing.hierarchical_labels().is_empty()
                             || !drawing.sheet_symbols().is_empty()
                             || !drawing.texts().is_empty()
+                            || !drawing.graphics().is_empty()
                             || !drawing.buses().is_empty()
                             || !drawing.bus_entries().is_empty()
                     })
@@ -1215,6 +1260,7 @@ impl EditorView {
         self.board.zones.cancel();
         self.board.tracks.cancel();
         self.board.measure.cancel();
+        self.board.dimension.cancel();
         self.board.draft = None;
         self.board.reference_drag = None;
         self.board.placement = None;

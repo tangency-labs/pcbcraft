@@ -102,6 +102,17 @@ pub(super) fn visit(
             for artwork in footprints.iter().flat_map(|footprint| footprint.graphics.iter()).filter(|graphic| {
                 graphic.purpose == GraphicPurpose::Silkscreen && graphic.side == side && (footprint_references || !graphic.reference)
             }) {
+                if !artwork.triangles.is_empty() {
+                    let outline = match artwork.points.as_slice() {
+                        [first, .., last] if first == last => &artwork.points[..artwork.points.len() - 1],
+                        points => points,
+                    };
+                    let ink = SilkInk { stock: &stock, drills: &drills, max_drill, z: silk_z, side, layer: silk.id, chord_nm };
+                    visit_filled_silk(outline, &ink, FillOwner::Footprint, &mut emit)?;
+                    if artwork.stroke_nm.is_some_and(|width| width <= 0) {
+                        continue;
+                    }
+                }
                 for stroke in strokes(&artwork.points, artwork.closed, artwork.stroke_nm.unwrap_or(120_000))? {
                     let ink = clip_ink(stroke, &stock, &drills, max_drill).map_err(|error| explain(error, "clip footprint silkscreen"))?;
                     visit_region(&ink, silk_z, side, Material::Silkscreen, silk.id, chord_nm, &mut emit)
@@ -113,7 +124,7 @@ pub(super) fn visit(
                     && selected.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side))
             }) {
                 if let Some(width) = drawing.stroke_nm.filter(|_| drawing.text.is_some()) {
-                    for path in drawing.text_paths() {
+                    for path in board.drawing_text_paths(drawing) {
                         for stroke in strokes(&path, false, width)? {
                             let ink = clip_ink(stroke, &stock, &drills, max_drill).map_err(|error| explain(error, "clip board text"))?;
                             visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, chord_nm, &mut emit)
@@ -122,17 +133,16 @@ pub(super) fn visit(
                     }
                     continue;
                 }
-                if drawing.filled {
-                    let points: Vec<_> = drawing.points.iter().copied().map(|point| BoardPoint(board1_xy(point))).collect();
-                    if let Some(mesh) = contained_polygon_mesh(&points, &stock, &drills, max_drill)? {
-                        visit_mesh(mesh, silk_z, side, Material::Silkscreen, drawing.layer, &mut emit);
-                    } else {
-                        let path = OutlinePath { points, closed: true };
-                        let ink = clip_ink(planar_outline(&[path])?, &stock, &drills, max_drill)
-                            .map_err(|error| explain(error, "clip filled board silkscreen"))?;
-                        visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, chord_nm, &mut emit)
-                            .map_err(|error| explain(error, "mesh filled board silkscreen"))?;
+                if drawing.code.is_some() {
+                    let ink = SilkInk { stock: &stock, drills: &drills, max_drill, z: silk_z, side, layer: drawing.layer, chord_nm };
+                    for square in board.drawing_code_ink(drawing) {
+                        visit_filled_silk(&square.corners(), &ink, FillOwner::Board, &mut emit)?;
                     }
+                    continue;
+                }
+                if drawing.filled {
+                    let ink = SilkInk { stock: &stock, drills: &drills, max_drill, z: silk_z, side, layer: drawing.layer, chord_nm };
+                    visit_filled_silk(&drawing.points, &ink, FillOwner::Board, &mut emit)?;
                     if drawing.stroke_nm.is_none() {
                         continue;
                     }
@@ -146,6 +156,91 @@ pub(super) fn visit(
         }
     }
     Ok(())
+}
+
+/// Where filled silkscreen ink lands on one board face: the outline and drills that clip it,
+/// its height and side, and the layer and chord tolerance its triangles carry.
+struct SilkInk<'a> {
+    stock: &'a Regions,
+    drills: &'a BTreeSet<([i64; 2], i64)>,
+    max_drill: i64,
+    z: f64,
+    side: Side,
+    layer: uuid::Uuid,
+    chord_nm: i64,
+}
+
+/// A footprint fill that cannot be clipped is left out of the 3D face when it is narrower than
+/// this on average. Rounding a turned placement to whole nanometres can fold an outline this
+/// thin, and no ink of that width prints.
+const MIN_FILL_WIDTH_NM: f64 = 1_000.;
+
+/// Who drew a filled silkscreen polygon.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FillOwner {
+    /// A board drawing, whose points are exactly as authored and validated.
+    Board,
+    /// Footprint artwork, whose points were rounded after placement.
+    Footprint,
+}
+
+impl FillOwner {
+    /// The owner's name in a geometry error.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Board => "board",
+            Self::Footprint => "footprint",
+        }
+    }
+}
+
+/// Emit one filled silkscreen polygon. A polygon wholly on the board and clear of drills uses its
+/// display triangulation directly; any other is clipped to the board and its drills first.
+/// Repeated points are dropped. A footprint fill that placement rounding folded or flattened
+/// emits nothing instead of failing the whole board face; every other footprint fill is drawn,
+/// however narrow. A board drawing still reports its geometry error.
+fn visit_filled_silk(points: &[Point], ink: &SilkInk<'_>, owner: FillOwner, emit: &mut impl FnMut(Material, uuid::Uuid, [Vec3; 3])) -> Result<()> {
+    let mut outline: Vec<_> = points.iter().copied().map(board1_xy).collect();
+    outline.dedup();
+    while outline.len() > 1 && outline.first() == outline.last() {
+        outline.pop();
+    }
+    if owner == FillOwner::Footprint && doubled_area(&outline) == 0 {
+        return Ok(());
+    }
+    let thin = owner == FillOwner::Footprint && thin(&outline);
+    let points: Vec<_> = outline.into_iter().map(BoardPoint).collect();
+    if let Some(mesh) = contained_polygon_mesh(&points, ink.stock, ink.drills, ink.max_drill)? {
+        visit_mesh(mesh, ink.z, ink.side, Material::Silkscreen, ink.layer, emit);
+        return Ok(());
+    }
+    // The authored shape was checked before placement, so only rounding can have folded it.
+    if owner == FillOwner::Footprint && polygon_triangles(&points).is_err() {
+        return Ok(());
+    }
+    let path = OutlinePath { points, closed: true };
+    let clipped = match planar_outline(&[path]).and_then(|fill| clip_ink(fill, ink.stock, ink.drills, ink.max_drill)) {
+        Ok(clipped) => clipped,
+        Err(_) if thin => return Ok(()),
+        Err(error) => return Err(explain(error, &format!("clip filled {} silkscreen", owner.label()))),
+    };
+    visit_region(&clipped, ink.z, ink.side, Material::Silkscreen, ink.layer, ink.chord_nm, emit)
+        .map_err(|error| explain(error, &format!("mesh filled {} silkscreen", owner.label())))
+}
+
+/// Twice an outline's signed area in square nanometres; zero for fewer than three points.
+fn doubled_area(outline: &[[i64; 2]]) -> i128 {
+    let wide = |point: &[i64; 2]| point.map(i128::from);
+    outline.iter().zip(outline.iter().cycle().skip(1)).map(|(a, b)| (wide(a), wide(b))).map(|(a, b)| a[0] * b[1] - a[1] * b[0]).sum()
+}
+
+/// Whether an outline's area is below [`MIN_FILL_WIDTH_NM`] times the longer side of its bounds.
+fn thin(outline: &[[i64; 2]]) -> bool {
+    let extent = |axis: usize| {
+        let values = outline.iter().map(|point| point[axis]);
+        values.clone().max().zip(values.min()).map_or(0, |(high, low)| high - low)
+    };
+    doubled_area(outline).unsigned_abs() as f64 * 0.5 < MIN_FILL_WIDTH_NM * extent(0).max(extent(1)) as f64
 }
 
 /// Identify which visual operation failed while preserving the geometry error code.
@@ -568,5 +663,51 @@ mod tests {
             mask_triangles.iter().any(|tri| point_in_triangle(chord_mid.0, chord_mid.1, tri)),
             "curved mask opening should keep solder mask intact at the chord midpoint {chord_mid:?}"
         );
+    }
+
+    /// Fill one polygon on a 10 mm square face with a drill at (5, 5) mm and return its triangles.
+    fn fill_triangles(points: &[(i64, i64)], owner: FillOwner) -> Result<usize> {
+        let stock = Regions::polygon(&[[-1_000_000, -1_000_000], [9_000_000, -1_000_000], [9_000_000, 9_000_000], [-1_000_000, 9_000_000]])?;
+        let drills = BTreeSet::from([([5_000_000, 5_000_000], 1_000_000)]);
+        let ink = SilkInk {
+            stock: &stock,
+            drills: &drills,
+            max_drill: 1_000_000,
+            z: 1.,
+            side: Side::Front,
+            layer: uuid::Uuid::from_u128(1),
+            chord_nm: 10_000,
+        };
+        // Points are given in the face frame, whose Y axis is the reverse of the board's.
+        let points: Vec<_> = points.iter().map(|&(x_nm, y_nm)| Point { x_nm, y_nm: -y_nm }).collect();
+        let mut count = 0;
+        visit_filled_silk(&points, &ink, owner, &mut |material, _, _| {
+            assert!(material == Material::Silkscreen);
+            count += 1;
+        })?;
+        Ok(count)
+    }
+
+    /// Footprint fills folded or flattened by placement rounding are left out, and one a few
+    /// nanometres wide never fails the face, both clear of the drill and across it. Repeated points
+    /// do not stop a printable fill.
+    #[test]
+    fn collapsed_footprint_fills_leave_the_face_intact() {
+        for at in [0, 4_700_000] {
+            let sliver = [(1, 1), (1, 1), (707_108, 707_105), (707_107, 707_106)].map(|(x, y)| (x + at, y + at));
+            assert!(fill_triangles(&sliver, FillOwner::Footprint).is_ok(), "sliver at {at}");
+            assert!(matches!(fill_triangles(&sliver[..3], FillOwner::Footprint), Ok(0)), "two points at {at}");
+            // A bow tie with area left on one side stands in for an outline that rounding folded.
+            let folded = [(0, 0), (600_000, 600_000), (600_000, 0), (0, 300_000)].map(|(x, y)| (x + at, y + at));
+            assert!(matches!(fill_triangles(&folded, FillOwner::Footprint), Ok(0)), "folded at {at}");
+            let square = [(0, 0), (0, 0), (2_000_000, 0), (2_000_000, 2_000_000), (0, 2_000_000), (0, 0)].map(|(x, y)| (x + at, y + at));
+            for owner in [FillOwner::Footprint, FillOwner::Board] {
+                assert!(matches!(fill_triangles(&square, owner), Ok(count) if count >= 2), "square at {at}");
+            }
+        }
+        // A printable head with a 100 nm wide tail is thin on average but still drawn.
+        let tailed = [(0, 0), (50_000, 0), (50_000, 49_900), (3_000_000, 49_900), (3_000_000, 50_000), (0, 50_000)];
+        assert!(thin(&tailed.map(|(x, y)| [x, y])));
+        assert!(matches!(fill_triangles(&tailed, FillOwner::Footprint), Ok(count) if count > 0), "the head is kept");
     }
 }

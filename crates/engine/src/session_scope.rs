@@ -104,6 +104,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::circular_guide::INSPECT_GUIDES
             | board::replication::MATCH_BLOCK_TARGETS
             | board::region::INSPECT_REGION
+            | board::matching_objects::FIND_MATCHING
             | board::via_nets::INSPECT_VIA_CONTACTS
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
@@ -111,6 +112,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::placement_report::PLACEMENT_REPORT
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
+            | board::impedance::ESTIMATE_IMPEDANCE
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | board::fill::INSPECT_FILL
@@ -121,6 +123,7 @@ pub fn is_read_command(id: &str) -> bool {
             | EXPORT_FABRICATION
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
+            | board::specctra::EXPORT_SPECCTRA_DSN
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | crate::INSPECT_VARIANTS
             | crate::BOM
@@ -153,6 +156,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::PREVIEW_PIN_REMAP
             | sources::PREVIEW_PIN_TABLE
             | sources::CHECK_LAND_PATTERN_DEVIATION
+            | sources::GENERATE_LAND_PATTERN_FOOTPRINT
             | sources::PREVIEW_FOOTPRINT_REVISION
             | sources::PREPARE_PART_PUBLICATION
             | sources::PREPARE_PUBLICATION

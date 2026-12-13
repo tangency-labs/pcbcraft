@@ -17,8 +17,12 @@ mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
 mod autosave;
 mod board_appearance;
+mod board_artwork_import;
 mod board_canvas;
 mod board_clipboard;
+mod board_code;
+mod board_dimension;
+mod board_dimensions;
 mod board_drawing;
 mod board_drc;
 mod board_fills;
@@ -26,6 +30,7 @@ mod board_measure;
 mod board_move;
 mod board_nudge;
 mod board_outline_corners;
+mod board_outline_dimensions;
 mod board_outputs;
 mod board_panels;
 mod board_presets;
@@ -34,9 +39,11 @@ mod board_reference;
 #[cfg(not(target_arch = "wasm32"))]
 mod board_reference_check;
 mod board_rules;
+mod board_select_matching;
 mod board_setup;
 mod board_tracks;
 mod board_update;
+mod board_view_presets;
 mod board_voltage_drop;
 mod board_workspace;
 mod board_zones;
@@ -46,13 +53,11 @@ mod canvas_scheme_files;
 #[cfg(not(target_arch = "wasm32"))]
 mod circuit_flow;
 mod clipboard;
-#[cfg(not(target_arch = "wasm32"))]
 mod command_search;
 mod component_table;
 mod definition_graphics;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop_update;
-#[cfg(not(target_arch = "wasm32"))]
 mod dialog_report;
 mod editor_layout;
 mod editor_view;
@@ -76,6 +81,7 @@ mod library_preview;
 mod library_workspace;
 #[cfg(not(target_arch = "wasm32"))]
 mod live_control;
+mod live_editor;
 mod manufacturing;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_preview;
@@ -116,6 +122,7 @@ mod rule_diagram;
 mod schematic_canvas;
 mod selection_filters;
 mod sheet_editing;
+mod sheet_graphics;
 mod sheet_parameters;
 mod sheet_split;
 mod sheet_text;
@@ -389,8 +396,15 @@ enum Dialog {
     ViaZoneNet(Box<board_net_choice::ZoneChoice>),
     /// Custom tool dimensions and optional reusable presets, independent of board setup.
     RoutingSize(board_presets::Edit),
+    ViewPreset(board_view_presets::Edit),
     /// Board outline corner chamfer preview and commit dialog.
     OutlineCorners(Box<board_outline_corners::Edit>),
+    /// Choice of the properties other board objects must share to be selected.
+    SelectMatching(Box<board_select_matching::Edit>),
+    /// Settings of a new QR code, before the click that places it.
+    Code(Box<board_code::Edit>),
+    /// SVG or DXF artwork import onto a board layer, previewed by the engine before commit.
+    ArtworkImport(Box<board_artwork_import::Edit>),
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
@@ -435,7 +449,6 @@ enum Dialog {
     },
     Preferences(preferences::PreferencesWindow),
     /// Finds a command of the live catalog by name and runs it.
-    #[cfg(not(target_arch = "wasm32"))]
     CommandSearch(Box<command_search::Search>),
     /// Add an agent. `return_to` is the Preferences window to go back to, when it opened from there.
     #[cfg(not(target_arch = "wasm32"))]
@@ -477,6 +490,7 @@ pub struct PcbApp {
     library_checks: library_workspace::checks::Checks,
     library_inventory: std::cell::RefCell<library_workspace::project::Cache>,
     manufacturing_files: manufacturing::Files,
+    manufacturing_checks: manufacturing::Checks,
     #[cfg(not(target_arch = "wasm32"))]
     render_worker: render_workspace::Worker,
     #[cfg(not(target_arch = "wasm32"))]
@@ -512,6 +526,7 @@ pub struct PcbApp {
     board_appearance: board_appearance::Appearance,
     board_profile_files: board_setup::profile_io::Files,
     routing_presets: board_presets::Presets,
+    view_presets: board_view_presets::Presets,
     outline_corner_memory: board_outline_corners::Memory,
     /// The one fabrication export that may be saving at a time.
     fabrication_exports: board_outputs::Exports,
@@ -522,6 +537,9 @@ pub struct PcbApp {
     /// The ribbon's stable saved slot, mapped to the active workspace's visual tab order.
     ribbon_tab: usize,
     dialog: Dialog,
+    /// What Cancel would restore while Preferences was open last frame: another dialog that took
+    /// its place meanwhile cancels its draft instead of leaving it applied.
+    preferences_cancel: Option<(Preferences, Preferences)>,
     /// The BOM table's last choices, restored when it opens again in this session.
     bom_table: assembly_export::Table,
     #[cfg(not(target_arch = "wasm32"))]
@@ -548,6 +566,11 @@ pub struct PcbApp {
     startup_reports: Vec<String>,
     /// Why the last command failed, until the next one runs.
     message: Option<String>,
+    /// The revision an edit left a named net without any label or power symbol, and the
+    /// warning to show for it while that revision is current. See [`PcbApp::note_net_names_lost`].
+    net_warning: Option<(u64, String)>,
+    /// The revision whose model warnings the message line has shown.
+    model_notice_revision: u64,
     /// Selection inspector visibility belongs to this native host.
     properties_open: bool,
     /// Set once closing the window has been answered for, so the next close request passes.
@@ -730,6 +753,9 @@ impl PcbApp {
                 cc.storage.and_then(|storage| storage.get_string(board_appearance::STORAGE_KEY)),
             ),
             routing_presets: board_presets::Presets::from_storage(cc.storage.and_then(|storage| storage.get_string(board_presets::STORAGE_KEY))),
+            view_presets: board_view_presets::Presets::from_storage(
+                cc.storage.and_then(|storage| storage.get_string(board_view_presets::STORAGE_KEY)),
+            ),
             outline_corner_memory: board_outline_corners::Memory::from_storage(
                 cc.storage.and_then(|storage| storage.get_string(board_outline_corners::STORAGE_KEY)),
             ),
@@ -825,22 +851,25 @@ impl PcbApp {
         &mut self.keymap
     }
 
-    /// Shortcut hint for the ribbon's Search commands control on desktop; `None` in the browser.
-    pub(crate) fn command_search_shortcut(&self) -> Option<String> {
+    /// The key shown on the ribbon's Search commands control and the File menu row: the keymap's
+    /// key on desktop, none in the browser, which keeps Ctrl+K for itself. The control is shown in
+    /// both, so the browser keeps a pointer and keyboard-reachable way to open command search.
+    pub(crate) fn command_search_shortcut(&self) -> String {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            Some(self.keymap.display_or_empty(keymap::FILE_COMMAND_SEARCH))
+            self.keymap.display_or_empty(keymap::FILE_COMMAND_SEARCH)
         }
         #[cfg(target_arch = "wasm32")]
         {
-            None
+            String::new()
         }
     }
 
     /// Run a command through the shared session, then discard view state invalidated by it.
     /// A failure shows in the status bar and leaves the document and surviving view state intact.
     /// Commands that support automatic wire cleanup default to the person's current preference;
-    /// the explicit Heal command always cleans up, without changing that preference. On the
+    /// the explicit Heal command always cleans up, without changing that preference. Schematic
+    /// deletes likewise take the keep-wires preference unless `keep_wires` is given. On the
     /// desktop, a command that changes the session and ran for a long time requests a recovery
     /// snapshot on the next frame.
     fn run(&mut self, id: &str, params: &Value) {
@@ -848,12 +877,19 @@ impl PcbApp {
     }
 
     /// Share command errors, recovery and view synchronization with immediate canvas nudges.
-    fn run_project_command(&mut self, id: &str, params: &Value, nudge: Option<&mut Option<pcbcraft_engine::board::movement::NudgeBurst>>) {
+    /// Returns the refusal, if any, for callers that act on its reason.
+    fn run_project_command(
+        &mut self,
+        id: &str,
+        params: &Value,
+        nudge: Option<&mut Option<pcbcraft_engine::board::movement::NudgeBurst>>,
+    ) -> Option<pcbcraft_engine::CommandError> {
         self.file_notice = None;
         let mut params = params.clone();
         self.window_defaults(id, &mut params);
         #[cfg(not(target_arch = "wasm32"))]
         let (started, revision) = (std::time::Instant::now(), self.session.revision());
+        let revision_before = self.session.revision();
         let selected_pad = if id == pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES
             && let [source @ pcbcraft_engine::board::correspondence::Source::Pad(pad)] = self.views.active.inspection.as_slice()
         {
@@ -870,7 +906,12 @@ impl PcbApp {
         } else {
             self.session.apply(id, &params)
         };
-        self.message = result.err().map(|e| e.to_string());
+        let error = result.err();
+        self.message = error.as_ref().map(ToString::to_string);
+        let lost: Vec<_> = self.session.take_net_names_lost().iter().map(pcbcraft_engine::net_labels::name_loss::NetNameLoss::message).collect();
+        if self.session.revision() != revision_before {
+            self.note_net_names_lost(lost);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.session.revision() != revision {
             self.autosave.command_took(started.elapsed());
@@ -884,17 +925,59 @@ impl PcbApp {
         {
             let _ = self.select_inspection(view, vec![pad], "replace");
         }
+        error
+    }
+
+    /// Keep the warning for nets the latest edit left without any label or power symbol: the
+    /// first message, with a count of any others. It shows in the status bar only while the
+    /// current revision is the one the edit produced, so any later edit, Undo or Redo hides it.
+    /// An empty list keeps the warning of the current revision, since Copy and an edit that
+    /// changed nothing report no loss either, and drops one of an earlier revision.
+    fn note_net_names_lost(&mut self, messages: Vec<String>) {
+        if messages.is_empty() && self.current_net_warning().is_some() {
+            return;
+        }
+        self.net_warning = messages.first().map(|first| {
+            let more = match messages.len() - 1 {
+                0 => String::new(),
+                1 => " (1 more net)".to_owned(),
+                count => format!(" ({count} more nets)"),
+            };
+            (self.session.revision(), format!("{first}{more}"))
+        });
+    }
+
+    /// Note the `net_names_lost` messages of an `execute` reply; see [`Self::note_net_names_lost`].
+    /// Live MCP and Assistant edits pass their reply here too, so they warn as editor edits do;
+    /// a reply without the field, or a failure, counts as an empty list.
+    fn note_reply_net_names_lost(&mut self, reply: &Value) {
+        let messages = reply["net_names_lost"]
+            .as_array()
+            .map(|lost| lost.iter().filter_map(|entry| entry["message"].as_str().map(str::to_owned)).collect())
+            .unwrap_or_default();
+        self.note_net_names_lost(messages);
+    }
+
+    /// The net-name warning for the current revision, if the latest edit left one.
+    fn current_net_warning(&self) -> Option<&str> {
+        self.net_warning.as_ref().filter(|(revision, _)| *revision == self.session.revision()).map(|(_, text)| text.as_str())
     }
 
     /// Add the values the window's own controls give a project command in an object of
-    /// parameters, keeping any already given: the wire auto-heal preference for a command that
-    /// takes one, and the focused view's sheet for a sheet-scoped command. Other values and
-    /// non-object parameters are left as they are.
+    /// parameters, keeping any already given: the wire auto-heal and keep-wires-on-delete
+    /// preferences for a command that takes them, and the focused view's sheet for a
+    /// sheet-scoped command. Other values and non-object parameters are left as they are.
     fn window_defaults(&self, id: &str, params: &mut Value) {
-        if pcbcraft_engine::command(id).is_some_and(|c| c.params.iter().any(|p| p.name == "auto_heal"))
+        let takes = |name: &str| pcbcraft_engine::command(id).is_some_and(|c| c.params.iter().any(|p| p.name == name));
+        if takes("auto_heal")
             && let Some(params) = params.as_object_mut()
         {
             params.entry("auto_heal").or_insert(json!(self.preferences.auto_heal_wires));
+        }
+        if takes("keep_wires")
+            && let Some(params) = params.as_object_mut()
+        {
+            params.entry("keep_wires").or_insert(json!(self.preferences.keep_wires_on_delete));
         }
         if pcbcraft_engine::sheets::scoped_command(id)
             && let Some(object) = params.as_object_mut()
@@ -1110,6 +1193,10 @@ impl PcbApp {
         if MenuItem::new("Import…").named("file:import").enabled(file_ready).show(ui) {
             self.request_kicad_import(ui.ctx());
         }
+        let can_import_artwork = self.can_import_artwork();
+        if MenuItem::new("Import Artwork…").named("file:import_artwork").enabled(can_import_artwork).show(ui) {
+            self.open_artwork_import();
+        }
 
         menu::separator(ui);
         let can_save = self.can_save_project();
@@ -1159,14 +1246,12 @@ impl PcbApp {
             self.open_preferences();
         }
         if MenuItem::new("Keyboard Shortcuts…").named("file:keyboard_shortcuts").icon(MenuIcon::Keyboard).show(ui) {
-            self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences.clone()));
+            self.open_preferences_with(preferences::PreferencesWindow::at_shortcuts);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let search_shortcut = self.keymap.display_or_empty(keymap::FILE_COMMAND_SEARCH);
-            if MenuItem::new("Search Commands…").icon(MenuIcon::Search).shortcut(&search_shortcut).show(ui) {
-                self.open_command_search(ui.ctx());
-            }
+        // The browser keeps its own Ctrl+K, so this row and the ribbon control open command search there.
+        let search_shortcut = self.command_search_shortcut();
+        if MenuItem::new("Search Commands…").icon(MenuIcon::Search).shortcut(&search_shortcut).show(ui) {
+            self.open_command_search(ui.ctx());
         }
         if !IN_BROWSER {
             let quit_shortcut = self.keymap.display_or_empty(keymap::FILE_QUIT);
@@ -1338,7 +1423,8 @@ impl PcbApp {
         if self.views.active.workspace != Workspace::Schematic {
             return;
         }
-        if self.views.active.schematic.selection.len() > 1 || self.views.active.schematic.selection.single_text().is_some() {
+        let selection = &self.views.active.schematic.selection;
+        if selection.len() > 1 || selection.single_text().is_some() || selection.single_graphic().is_some() {
             self.run(
                 pcbcraft_engine::MIRROR_ITEMS,
                 &json!({"items":self.views.active.schematic.selection,"axis":axis.as_str(),"expected_revision":self.session.revision()}),
@@ -1366,14 +1452,28 @@ impl PcbApp {
 
     /// Open Preferences on its first page, remembering the current settings for Cancel.
     fn open_preferences(&mut self) {
-        self.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(self.preferences.clone()));
+        self.open_preferences_with(preferences::PreferencesWindow::new);
+    }
+
+    /// Open Preferences as `open` does, or, when it is already open, show that page in the open
+    /// window so its draft and what Cancel restores survive. A window another dialog displaced
+    /// this frame is cancelled first, so the new one does not start from its draft.
+    pub(crate) fn open_preferences_with(&mut self, open: fn(Preferences) -> preferences::PreferencesWindow) {
+        if let Dialog::Preferences(window) = &mut self.dialog {
+            window.turn_to(open(self.preferences.clone()));
+            return;
+        }
+        if let Some((kept, seen)) = self.preferences_cancel.take() {
+            preferences::cancel_replaced(kept, &seen, &mut self.preferences);
+        }
+        self.dialog = Dialog::Preferences(open(self.preferences.clone()));
     }
 
     /// Run a Help row: a dialog, Preferences on its Shortcuts page, or the local report draft.
     fn help_action(&mut self, pick: Help) {
         match pick {
             Help::About => self.dialog = Dialog::About,
-            Help::Shortcuts => self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences.clone())),
+            Help::Shortcuts => self.open_preferences_with(preferences::PreferencesWindow::at_shortcuts),
             Help::Report => self.open_report(),
             #[cfg(not(target_arch = "wasm32"))]
             Help::CheckUpdates => {
@@ -1394,13 +1494,14 @@ impl PcbApp {
         self.dialog = Dialog::Report(Box::new(draft));
     }
 
-    /// The editor window that owns the open reporter or command search: the one that opened it.
+    /// The editor window that owns the open reporter, artwork import or command search: the one
+    /// that opened it. Other windows' app bars stay disabled meanwhile, so they can't replace it.
     /// Command search falls back to the main window once its originating editor is closed.
     fn window_dialog_host(&self) -> Option<editor_layout::HostId> {
         match &self.dialog {
             Dialog::Report(draft) => Some(draft.host),
             Dialog::LibrarySimulationModel(draft) => self.views.owner(draft.view),
-            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
         }
@@ -1416,6 +1517,9 @@ impl PcbApp {
             .or_else(|| match &self.dialog {
                 Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
                 Dialog::OutlineCorners(edit) => self.views.owner(edit.source.view()),
+                Dialog::SelectMatching(edit) => self.views.owner(edit.source.view()),
+                Dialog::Code(edit) => self.views.owner(edit.source.view()),
+                Dialog::ViewPreset(edit) => self.views.owner(edit.view),
                 _ => None,
             })
             .or_else(|| self.copper_pour_host())
@@ -1472,6 +1576,8 @@ impl PcbApp {
         let update = self.update_version_owned();
         let preferences_shortcut = self.keymap.display_or_empty(keymap::FILE_PREFERENCES);
         let assistant_shortcut = self.keymap.display_or_empty(keymap::ASSISTANT_TOGGLE);
+        let draw_views = self.view_controls();
+        let mut strip = None;
         shell::app_bar(
             ui,
             title,
@@ -1498,9 +1604,12 @@ impl PcbApp {
                     }
                 }
             },
-            |_| {},
+            |ui| strip = draw_views(ui),
             |ui, width| picked = utilities(ui, width, assistant, update.as_deref(), &preferences_shortcut, &assistant_shortcut),
         );
+        if let Some(action) = strip {
+            self.strip_action(ui.ctx(), action);
+        }
         self.apply_utilities(ui.ctx(), picked);
         if home {
             self.show_home();
@@ -1567,10 +1676,10 @@ impl PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn open_assistant_settings(&mut self, request: assistant::SettingsRequest) {
         self.dismiss_library_pin_remap();
-        self.dialog = match request {
-            assistant::SettingsRequest::Settings => Dialog::Preferences(preferences::PreferencesWindow::at_ai(self.preferences.clone())),
-            assistant::SettingsRequest::Add(form) => Dialog::Agent { form, return_to: None },
-        };
+        match request {
+            assistant::SettingsRequest::Settings => self.open_preferences_with(preferences::PreferencesWindow::at_ai),
+            assistant::SettingsRequest::Add(form) => self.dialog = Dialog::Agent { form, return_to: None },
+        }
     }
 
     /// Route the Assistant toggle and report whether its chat owns the canvas keys. Exact
@@ -1631,7 +1740,7 @@ impl PcbApp {
             tabs,
             &mut tab,
             workspace::RibbonLayout {
-                workspaces: workspace::Workspaces { entries: &entries, search: search.as_deref(), ..WORKSPACES },
+                workspaces: workspace::Workspaces { entries: &entries, search: Some(&search), ..WORKSPACES },
                 quick: &quick,
                 pinned_fields: if board { if self.views.active.board.tracks.via_tool { 4 } else { 3 } } else { 0 },
                 controls_label: "Layer & sizes",
@@ -1659,7 +1768,6 @@ impl PcbApp {
         if response.quick.is_some() {
             self.fit_view(self.views.active.id());
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if response.search {
             self.open_command_search(ui.ctx());
         }
@@ -1669,8 +1777,9 @@ impl PcbApp {
         response.background
     }
 
-    /// The View tab: control the workspace grid, contextual panels, navigation and editor layout.
-    /// Each group's caption also lists its actions in a menu, with check marks for the panels.
+    /// The View tab: control the workspace grid, PCB dimension and relation display, contextual
+    /// panels, navigation and editor layout. Each group's caption also lists its actions in a
+    /// menu, with check marks for the toggles.
     fn view_tab(&mut self, ui: &mut Ui) {
         use workspace::{RibbonTool, ToolIcon};
 
@@ -1690,8 +1799,41 @@ impl PcbApp {
             active: self.preferences.grid_visible(!schematic),
             menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
         }];
-        if workspace::ribbon_group(ui, "Display", &grid).is_some() {
-            self.preferences.set_grid_visible(!schematic, !self.preferences.grid_visible(!schematic));
+        // PCB Layout lists the board's placement dimensions and relations as menu rows, so the
+        // ribbon row keeps its width.
+        let board = &self.views.active.board;
+        let overlays = [
+            RibbonTool {
+                icon: ToolIcon::Measure,
+                label: "Show dimensions",
+                description: "Show placement dimensions",
+                shortcut: "",
+                enabled: board_nets,
+                active: board.dimensions_visible(),
+                menu_check: Some(CheckKind::Toggle),
+            },
+            RibbonTool {
+                icon: ToolIcon::Align,
+                label: "Show relations",
+                description: "Show alignment relations",
+                shortcut: "",
+                enabled: board_nets,
+                active: board.relations_visible(),
+                menu_check: Some(CheckKind::Toggle),
+            },
+        ];
+        let overlays: &[RibbonTool<'_>] = if schematic { &[] } else { &overlays };
+        match workspace::ribbon_group_with_menu(ui, "Display", &grid, overlays) {
+            Some(0) => self.preferences.set_grid_visible(!schematic, !self.preferences.grid_visible(!schematic)),
+            Some(1) => {
+                let board = &mut self.views.active.board;
+                board.set_dimensions_visible(!board.dimensions_visible());
+            }
+            Some(2) => {
+                let board = &mut self.views.active.board;
+                board.set_relations_visible(!board.relations_visible());
+            }
+            _ => {}
         }
         workspace::ribbon_separator(ui);
         let panels = [
@@ -1837,7 +1979,7 @@ impl PcbApp {
         }
         match workspace::ribbon_group(ui, "Editors", &editors) {
             Some(0) => self.split_editors(ui.ctx(), !self.views.is_split()),
-            Some(1) => self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_views(self.preferences.clone())),
+            Some(1) => self.open_preferences_with(preferences::PreferencesWindow::at_views),
             Some(2) => self.toggle_editor_window(ui.ctx()),
             Some(3) => self.open_editor_window(ui.ctx()),
             _ => {}
@@ -1891,6 +2033,12 @@ impl PcbApp {
         };
         let valid = match &action {
             Action::CloseProject | Action::ManageSheet { .. } | Action::SetPage { .. } | Action::SetTemplate { .. } | Action::UpdatePcb => false,
+            Action::HighlightNet { board, membership } => {
+                project.board_view(*board).is_some_and(|view| view.net_membership_name(*membership).is_some())
+            }
+            Action::ActivateLayer { board, id } => {
+                project.board_view(*board).is_some_and(|view| view.layers().iter().any(|layer| layer.id.to_string() == *id))
+            }
             Action::OpenDocument(_) => true,
             Action::Inspection { source, .. } => match source {
                 pcbcraft_engine::board::correspondence::Source::Terminal(target) => {
@@ -1934,6 +2082,17 @@ impl PcbApp {
                         self.frame_browser_pick(ctx);
                     }
                 }
+            }
+            Action::HighlightNet { membership, .. } => {
+                self.message = self
+                    .views
+                    .set_net_probe(view, &self.session, Some(net_highlight::Source::Board(membership)), self.preferences.selection_follow)
+                    .err();
+                self.repaint_editors(ctx);
+            }
+            Action::ActivateLayer { id, .. } => {
+                self.views.active.board.set_layer(&id, true, None);
+                self.repaint_editors(ctx);
             }
             Action::Inspection { source, modifiers } => self.pick_browser_inspection(source, modifiers),
             Action::Footprint { id, at, zoom, .. } => {
@@ -1991,12 +2150,14 @@ impl PcbApp {
         #[cfg(target_arch = "wasm32")]
         let location: Option<String> = None;
         let message = self.message.clone();
+        let net_warning = self.current_net_warning().map(str::to_owned);
         let cancelable = if matches!(self.dialog, Dialog::None) && !self.home && self.views.active.workspace == Workspace::Board {
             self.cancelable_pour()
         } else {
             None
         };
         let mut cancel_pour = false;
+        let mut add_reference = false;
         let mut reset_filters = false;
         let mut place_next_section = false;
         let mut next_section_hovered = false;
@@ -2028,6 +2189,7 @@ impl PcbApp {
                         let tool = match self.views.active.board.drawing.tool {
                             Some(board_drawing::Tool::Lines) => "Line · ",
                             Some(board_drawing::Tool::Rectangle) => "Rectangle · ",
+                            Some(board_drawing::Tool::Code) => "QR code · ",
                             None => "",
                         };
                         format!("{tool}{name}{}", if hidden { " (hidden)" } else { "" })
@@ -2101,7 +2263,17 @@ impl PcbApp {
                     ui.label(dim("Bottom view"));
                 }
                 if let Some(message) = message {
-                    ui.label(shell::error(message));
+                    // A refused driving dimension can still be added as a reference. The button goes
+                    // first so a long refusal truncates instead of pushing it out of the row.
+                    if self.views.active.board.dimension.offered(&message) {
+                        add_reference = pcbcraft_chrome::controls::small_button(ui, "Add as reference").clicked();
+                    }
+                    ui.label(shell::error(message.as_str()));
+                } else if let Some(warning) = net_warning.as_deref() {
+                    pcbcraft_chrome::controls::warning(ui, "status:net_names_lost", warning);
+                    if let Some(notice) = &self.file_notice {
+                        ui.label(dim(notice.as_str()));
+                    }
                 } else if self.views.active.board.clipboard.active() {
                     ui.label(dim("Paste · Click to place · R rotate · Esc cancel"));
                 } else if self.views.active.workspace == Workspace::Board && self.views.active.board.placement.is_some() {
@@ -2114,6 +2286,15 @@ impl PcbApp {
                     }
                     if self.views.active.board.measure.tool {
                         ui.label(dim("Measure · Click a start point, then an end point · Esc clears"));
+                    }
+                    if self.views.active.board.dimension.tool {
+                        if let Some(added) = self.views.active.board.dimension.confirmation(self.session.revision()) {
+                            ui.label(added);
+                        }
+                        ui.label(dim(self.views.active.board.dimension.status()));
+                    }
+                    if self.views.active.board.drawing.tool == Some(board_drawing::Tool::Code) {
+                        ui.label(dim("Click to place · R to rotate · Esc to cancel"));
                     }
                     if self.views.active.board.tracks.tool {
                         ui.label(dim(if self.views.active.board.tracks.routing() {
@@ -2180,6 +2361,19 @@ impl PcbApp {
                         }),
                         Tool::NetLabel { .. } => dim("Place net label · R to rotate · Esc to cancel"),
                         Tool::Text { .. } => dim("Place text · R to rotate · Esc to cancel"),
+                        Tool::Graphic { draft: sheet_graphics::Draft::Handle { .. }, .. } => dim("Reshape drawing · Esc to cancel"),
+                        Tool::Graphic { draft: sheet_graphics::Draft::Draw { kind: sheet_graphics::Kind::Line, points }, .. } => {
+                            dim(if points.is_empty() {
+                                "Line · Click a start point · Esc to cancel"
+                            } else {
+                                "Line · Click points · Double-click or Enter to finish · Backspace undo point · Esc finish"
+                            })
+                        }
+                        Tool::Graphic { draft: sheet_graphics::Draft::Draw { points, .. }, .. } => dim(if points.is_empty() {
+                            "Rectangle · Click a corner · Esc to cancel"
+                        } else {
+                            "Rectangle · Click the opposite corner · Esc to restart"
+                        }),
                         Tool::Hierarchy { .. } => dim("Hierarchical sheet or label · Esc to cancel"),
                         Tool::PlaceSymbol { definition, .. } => dim(format!("Place {} · R rotate · Esc to cancel", definition.name)),
                         Tool::Move { disconnect: true, .. } => dim("Disconnect and move symbol · R rotate · Esc cancel"),
@@ -2273,6 +2467,13 @@ impl PcbApp {
         }
         if let Some(target) = cancelable.filter(|_| cancel_pour) {
             self.cancel_copper_pour(ui.ctx(), target);
+        }
+        if add_reference && let Some((params, _)) = self.views.active.board.dimension.refused.take() {
+            self.run("pcb.add_relation", &params);
+            if self.message.is_none() {
+                self.dimension_added(&params);
+            }
+            self.repaint_editors(ui.ctx());
         }
         if self.views.active.board.tracks.next_section_hovered != next_section_hovered {
             self.views.active.board.tracks.next_section_hovered = next_section_hovered;
@@ -2368,7 +2569,9 @@ impl PcbApp {
                     if moving
                         && input_enabled
                         && self.views.active.schematic.tool.is_none()
-                        && (self.views.active.schematic.selection.len() > 1 || self.views.active.schematic.selection.single_wire().is_some())
+                        && (self.views.active.schematic.selection.len() > 1
+                            || self.views.active.schematic.selection.single_wire().is_some()
+                            || self.views.active.schematic.selection.single_graphic().is_some())
                     {
                         moving = false;
                         let rect = ui.available_rect_before_wrap();
@@ -2382,10 +2585,14 @@ impl PcbApp {
                             self.view_click(source, Click::MoveItems { items, origin, pickup: true, disconnect: true });
                         }
                     }
-                    // X/Y on a group mirror it about its center; a lone symbol keeps the hover path.
+                    // X/Y on a group or a lone drawing mirror it about its center; a lone symbol
+                    // keeps the hover path.
                     let mirroring = match mirroring {
                         Some(axis)
-                            if input_enabled && self.views.active.schematic.tool.is_none() && self.views.active.schematic.selection.len() > 1 =>
+                            if input_enabled
+                                && self.views.active.schematic.tool.is_none()
+                                && (self.views.active.schematic.selection.len() > 1
+                                    || self.views.active.schematic.selection.single_graphic().is_some()) =>
                         {
                             self.mirror_selected(axis);
                             None
@@ -2498,6 +2705,8 @@ impl PcbApp {
                             flow.paint(ui, project, &self.views.active.camera, flow_rect, self.session.revision());
                         }
                         self.show_inline_text(ui, project);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        self.commit_simulation_setup(project);
                         return click;
                     }
                     let t = Tokens::get();
@@ -2604,6 +2813,29 @@ impl PcbApp {
                 self.views.active.schematic.tool = Some(Tool::Text { text, revision });
             }
             (None, Click::TextAction(text, action)) => self.text_action(source, text, action),
+            (Some(Tool::Graphic { draft: sheet_graphics::Draft::Draw { kind, points }, revision }), Click::GraphicPoint(at, finish)) => {
+                self.graphic_point(kind, points, revision, at, finish)
+            }
+            (Some(Tool::Graphic { draft: sheet_graphics::Draft::Draw { kind, points }, revision }), Click::GraphicFinish) => {
+                self.finish_graphic(kind, points, revision)
+            }
+            (Some(Tool::Graphic { draft: sheet_graphics::Draft::Draw { kind, mut points }, revision }), Click::GraphicBack) => {
+                points.pop();
+                self.views.active.schematic.tool = Some(Tool::Graphic { draft: sheet_graphics::Draft::Draw { kind, points }, revision });
+            }
+            (Some(Tool::Graphic { .. }), Click::GraphicCancel) => self.views.active.schematic.tool = None,
+            (None, Click::GraphicHandle(graphic, handle)) => {
+                self.select(Selection::one_graphic(graphic.id));
+                self.views.active.schematic.tool =
+                    Some(Tool::Graphic { draft: sheet_graphics::Draft::Handle { graphic, handle }, revision: source.revision });
+            }
+            (Some(Tool::Graphic { draft: sheet_graphics::Draft::Handle { graphic, handle }, revision }), Click::GraphicReshape(to)) => {
+                self.views.active.schematic.tool = None;
+                if let Some(to) = to {
+                    self.reshape_graphic(&graphic, sheet_graphics::reshaped(&graphic.shape, handle, to), revision);
+                }
+            }
+            (None, Click::GraphicAction(graphic, action)) => self.graphic_action(source, graphic, action),
             (None, Click::SelectHierarchy(kind, id)) => {
                 self.select(Selection::default());
                 self.views.active.schematic.selected_hierarchy = Some((kind, id));
@@ -2833,6 +3065,7 @@ impl PcbApp {
             net_labels: project.net_labels().iter().map(|label| label.object_id()).collect(),
             no_connects: project.no_connect_appearances().map(|(target, _)| target).collect(),
             texts: project.texts().iter().map(|text| text.object_id()).collect(),
+            graphics: project.graphics().iter().map(|graphic| graphic.object_id()).collect(),
         };
         self.views.active.filters.retain(&mut selected, Some(&project));
         self.select(selected);
@@ -2993,6 +3226,7 @@ impl PcbApp {
                 && (!board_clipboard::busy(&self.views.active.board)
                     || (!self.views.active.board.movement.escape()
                         && !self.views.active.board.measure.escape()
+                        && !self.dimension_escape()
                         && !self.views.active.board.tracks.escape()
                         && !self.views.active.board.zones.escape()
                         && !self.views.active.board.drawing.escape()
@@ -3045,6 +3279,7 @@ impl PcbApp {
             if self.keymap.consume(ctx, keymap::BOARD_MEASURE) {
                 self.start_measure();
             }
+            self.view_preset_shortcuts(ctx, self.views.active.id());
             self.views.active.board.tracks.connected_requested = self.keymap.consume(ctx, keymap::BOARD_SELECT_CONNECTED);
             self.views.active.board.tracks.drag_segment_requested = self.keymap.consume(ctx, keymap::BOARD_DRAG_TRACK);
             if self.views.active.board.tracks.tool {
@@ -3149,6 +3384,18 @@ impl PcbApp {
                 // Cancel an anchored wire before leaving drawing mode; other tools exit at once.
                 match self.views.active.schematic.tool.take() {
                     Some(Tool::Wire { start: Some(_), .. }) => self.begin_wire(),
+                    // Esc ends the line being drawn, keeping it, or drops a rectangle's first
+                    // corner; a second Esc leaves the tool. A line the engine refuses is dropped
+                    // with its reason shown, so Esc always moves toward leaving the tool.
+                    Some(Tool::Graphic { draft: sheet_graphics::Draft::Draw { kind, points }, revision }) if !points.is_empty() => {
+                        self.finish_graphic(kind, points, revision);
+                        if self.message.is_some() {
+                            self.views.active.schematic.tool = Some(Tool::Graphic {
+                                draft: sheet_graphics::Draft::Draw { kind, points: Vec::new() },
+                                revision: self.session.revision(),
+                            });
+                        }
+                    }
                     Some(_) => self.message = None,
                     None => self.select(Selection::default()),
                 }
@@ -3265,6 +3512,17 @@ impl PcbApp {
 
     /// Draw the open dialog and retain it until the person finishes or dismisses it.
     fn dialogs(&mut self, ctx: &egui::Context) {
+        let preferences_open = match &self.dialog {
+            Dialog::Preferences(_) => true,
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::Agent { return_to, .. } => return_to.is_some(),
+            _ => false,
+        };
+        if let Some((kept, seen)) = self.preferences_cancel.take()
+            && !preferences_open
+        {
+            preferences::cancel_replaced(kept, &seen, &mut self.preferences);
+        }
         match std::mem::take(&mut self.dialog) {
             Dialog::NoConnects(inspection) => self.no_connect_dialog(ctx, inspection),
             #[cfg(not(target_arch = "wasm32"))]
@@ -3344,7 +3602,11 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
+            Dialog::ViewPreset(edit) => self.view_preset_dialog(ctx, edit),
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
+            Dialog::SelectMatching(edit) => self.select_matching_dialog(ctx, edit),
+            Dialog::Code(edit) => self.code_dialog(ctx, edit),
+            Dialog::ArtworkImport(edit) => self.artwork_import_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
@@ -3411,7 +3673,6 @@ impl PcbApp {
             Dialog::LocalMcp { error, copied } => self.local_mcp_dialog(ctx, error, copied),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::Recovery => self.recovery_dialog(ctx),
-            #[cfg(not(target_arch = "wasm32"))]
             Dialog::CommandSearch(search) => self.command_search_dialog(ctx, search),
             Dialog::Preferences(mut window) => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -3432,7 +3693,10 @@ impl PcbApp {
                     self.start_canvas_scheme_file(ctx, window.session(), request);
                 }
                 match outcome {
-                    preferences::Outcome::Open => self.dialog = Dialog::Preferences(window),
+                    preferences::Outcome::Open => {
+                        self.preferences_cancel = Some(window.rollback());
+                        self.dialog = Dialog::Preferences(window);
+                    }
                     preferences::Outcome::Closed => {
                         if window.return_to_catalog {
                             self.parts.open = true;
@@ -3441,6 +3705,7 @@ impl PcbApp {
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     preferences::Outcome::AddAgent(form) => {
+                        self.preferences_cancel = Some(window.rollback());
                         self.dialog = Dialog::Agent { form, return_to: Some(window) };
                         ctx.request_repaint();
                     }
@@ -3448,6 +3713,7 @@ impl PcbApp {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::Agent { mut form, return_to } => {
+                self.preferences_cancel = return_to.as_ref().map(|window| window.rollback());
                 if self.assistant.agent_dialog(ctx, &mut form) {
                     if let Some(window) = return_to {
                         self.dialog = Dialog::Preferences(window);
@@ -3549,6 +3815,7 @@ impl PcbApp {
                         // Cancel in the open window keeps the file and undoes only later edits.
                         if let Ok(id) = &imported {
                             window.keep_scheme_for_cancel(&self.preferences, id);
+                            self.preferences_cancel = Some(window.rollback());
                         }
                         imported
                     }
@@ -3686,8 +3953,9 @@ impl PcbApp {
     }
 
     /// Dispatch an authenticated live request, deferring expensive snapshot work before execution.
+    /// An edit that leaves a named net unlabelled shows its `net_names_lost` status warning.
     #[cfg(not(target_arch = "wasm32"))]
-    fn run_live_request(&mut self, ctx: &egui::Context, request: live_control::Request) {
+    fn run_live_request(&mut self, ctx: &egui::Context, mut request: live_control::Request) {
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, false);
             return;
@@ -3714,6 +3982,8 @@ impl PcbApp {
             let title = request.body()["params"]["command"].as_str().and_then(command).map_or("Edit", |command| command.title);
             self.message = None;
             self.file_notice = Some(format!("{title} through MCP"));
+            self.note_reply_net_names_lost(result.as_ref().unwrap_or(&Value::Null));
+            request.warn(self.session.model_notices());
         }
         self.answer_or_hold(request, result, false);
         self.repaint_editors(ctx);
@@ -3836,9 +4106,9 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_model_previews(&ctx);
         let before = self.frame_state();
+        self.end_library_pin_highlight();
         self.sync_style(&ctx);
         // The window showing open command search draws it in place of its ribbon control.
-        #[cfg(not(target_arch = "wasm32"))]
         pcbcraft_chrome::controls::set_command_search_window(
             &ctx,
             matches!(self.dialog, Dialog::CommandSearch(_)).then(|| editor_windows::viewport(self.window_dialog_host().unwrap_or(self.views.main))),
@@ -3917,6 +4187,14 @@ impl PcbApp {
         self.checkpoint_arrangements();
         if let Some(notice) = self.arrangements.notice.take() {
             self.message = Some(notice);
+        }
+        // An edit that pins a model it could not embed says so once, on every platform.
+        if self.session.revision() != self.model_notice_revision {
+            self.model_notice_revision = self.session.revision();
+            let notices: Vec<&str> = self.session.model_notices().iter().filter_map(|notice| notice["message"].as_str()).collect();
+            if !notices.is_empty() {
+                self.message = Some(notices.join(" "));
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -4149,6 +4427,7 @@ impl eframe::App for PcbApp {
             || self.library_preferences != previous_libraries
             || self.board_appearance.dirty
             || self.routing_presets.dirty
+            || self.view_presets.dirty
             || self.outline_corner_memory.dirty;
         #[cfg(not(target_arch = "wasm32"))]
         let changed = self.assistant.take_settings_changed() || changed;
@@ -4180,6 +4459,10 @@ impl eframe::App for PcbApp {
         if let Some(text) = self.routing_presets.storage_text() {
             storage.set_string(board_presets::STORAGE_KEY, text);
             self.routing_presets.dirty = false;
+        }
+        if let Some(text) = self.view_presets.storage_text() {
+            storage.set_string(board_view_presets::STORAGE_KEY, text);
+            self.view_presets.dirty = false;
         }
         if let Some(text) = self.outline_corner_memory.storage_text() {
             storage.set_string(board_outline_corners::STORAGE_KEY, text);

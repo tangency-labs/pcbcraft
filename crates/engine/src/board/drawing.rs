@@ -9,8 +9,11 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+pub mod code;
 pub mod corners;
 pub use corners::{CornerStyle, EDIT_OUTLINE_CORNERS, OutlineCornerPlan, eligible_corners};
+pub mod dimensions;
+pub use dimensions::SET_OUTLINE_DIMENSION;
 
 /// Add an open or closed graphic on a non-copper layer. Copper uses the conductive track commands.
 pub const ADD_DRAWING: &str = "pcb.add_drawing";
@@ -20,12 +23,13 @@ pub const ADD_DRAWING: &str = "pcb.add_drawing";
 pub const SET_DRAWING: &str = "pcb.set_drawing";
 /// Remove one graphic without changing its layer or other board objects.
 pub const DELETE_DRAWING: &str = "pcb.delete_drawing";
-const MAX_ITEMS: usize = 512;
+pub(crate) const MAX_ITEMS: usize = 512;
 pub(crate) const MAX_POINTS: usize = 256;
-const MAX_TOTAL_POINTS: usize = 4096;
+pub(crate) const MAX_TOTAL_POINTS: usize = 4096;
 pub(crate) const MAX_FILLED_POINTS: usize = 2048;
-const MAX_TOTAL_FILLED_POINTS: usize = 16_384;
+pub(crate) const MAX_TOTAL_FILLED_POINTS: usize = 16_384;
 const MAX_TOTAL_TEXT_CHARS: usize = 4096;
+const MAX_TOTAL_CODE_BYTES: usize = 8192;
 
 /// One circular-arc edge on a drawing, replacing the straight segment from `points[edge]` to
 /// `points[(edge + 1) % points.len()]` with a circular arc around `center` in `direction`
@@ -99,6 +103,9 @@ pub struct Drawing {
     pub arcs: Vec<DrawingArc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<Text>,
+    /// A machine-readable code centred on the drawing's sole point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<code::Code>,
 }
 
 /// Text metrics for one physical label. Its anchor is the drawing's sole point.
@@ -226,6 +233,28 @@ impl BoardView<'_> {
         self.legacy_outline_drawing().into_iter().collect()
     }
 
+    /// Project one drawing's text against this board's project context for rendering or
+    /// measurement. The returned copy must not replace authored command/persistence data.
+    pub fn resolved_drawing<'b>(self, drawing: &'b Drawing) -> std::borrow::Cow<'b, Drawing> {
+        drawing.resolved(self.project())
+    }
+
+    /// Physical text paths shared by Layout, picking, DRC, 3D and manufacturing output.
+    pub fn drawing_text_paths(self, drawing: &Drawing) -> Vec<Vec<Point>> {
+        self.resolved_drawing(drawing).text_paths()
+    }
+
+    /// A code with the project parameters in its text filled in, checking the bounds if placed.
+    pub fn resolved_code(self, code: &code::Code, centre: Option<Point>) -> std::borrow::Cow<'_, code::Code> {
+        code.resolved(self.project(), centre)
+    }
+
+    /// The rectangles a code drawing paints, with project parameters in its text filled in.
+    /// Layout, DRC, 3D and manufacturing output all use these. Empty for any other drawing.
+    pub fn drawing_code_ink(self, drawing: &Drawing) -> Vec<code::Rect> {
+        self.resolved_drawing(drawing).code_ink()
+    }
+
     /// Copy only the drawings whose IDs are in `ids`, in board order, including the retained
     /// rectangle's compatibility ID. Unknown IDs are omitted; other drawings are not cloned.
     pub fn drawings_for_ids(self, ids: &BTreeSet<Uuid>) -> Vec<Drawing> {
@@ -260,11 +289,53 @@ impl BoardView<'_> {
             stroke_nm: None,
             arcs: Vec::new(),
             text: None,
+            code: None,
         })
     }
 }
 
 impl Drawing {
+    /// Resolve a disposable text projection without replacing the authored expression used by
+    /// Properties, commands or persistence. Unknowns remain visible; invalid or excessive
+    /// single-line output retains the original text instead of creating unbounded geometry.
+    /// A code keeps its original text if the result cannot be encoded at its position.
+    pub fn resolved<'a>(&'a self, project: &crate::Project) -> std::borrow::Cow<'a, Self> {
+        if let Some(code) = &self.code {
+            return match code.resolved(project, self.points.first().copied()) {
+                std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(self),
+                std::borrow::Cow::Owned(shown) => std::borrow::Cow::Owned(Self { code: Some(shown), ..self.clone() }),
+            };
+        }
+        let Some(style) = self.text.as_ref().filter(|text| crate::parameters::needs_resolution(&text.content)) else {
+            return std::borrow::Cow::Borrowed(self);
+        };
+        let shown = project.resolve_text(None, &style.content).text;
+        if shown == style.content || shown.chars().count() > 128 || shown.chars().any(char::is_control) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut projected = self.clone();
+        if let Some(text) = &mut projected.text {
+            text.content = shown;
+        }
+        std::borrow::Cow::Owned(projected)
+    }
+
+    /// The rectangles this drawing's own code paints, without filling in project parameters;
+    /// see [`BoardView::drawing_code_ink`]. Empty for any other drawing.
+    pub fn code_ink(&self) -> Vec<code::Rect> {
+        self.code.as_ref().zip(self.points.first()).map_or_else(Vec::new, |(code, &centre)| code.ink(centre))
+    }
+
+    /// The square this drawing's code occupies, quiet zone included. `None` for any other drawing.
+    pub fn code_bounds(&self) -> Option<code::Rect> {
+        self.code.as_ref().zip(self.points.first()).and_then(|(code, &centre)| code.bounds(centre))
+    }
+
+    /// Whether the sole point anchors derived ink, so there is no path to reshape.
+    pub fn is_anchored(&self) -> bool {
+        self.text.is_some() || self.code.is_some()
+    }
+
     /// Resolve the same board-space text strokes for hit testing, Layout, and Gerbers.
     pub fn text_paths(&self) -> Vec<Vec<Point>> {
         use crate::schematic::TextAlign;
@@ -316,6 +387,24 @@ impl Drawing {
     /// vertices, out-of-range physical widths and invalid circular-arc edges. Open paths are
     /// valid editing state; closure never depends on a screen tolerance.
     pub(crate) fn validate(&self) -> Result<(), String> {
+        if let Some(code) = &self.code {
+            if self.id.is_nil()
+                || self.layer.is_nil()
+                || self.closed
+                || self.filled
+                || self.stroke_nm.is_some()
+                || self.text.is_some()
+                || !self.arcs.is_empty()
+                || self.points.len() != 1
+            {
+                return Err("a code needs one centre point, and has no stroke, fill, arcs, closed path or text style".into());
+            }
+            code.validate()?;
+            if !code.fits_at(self.points[0]) {
+                return Err("a code must stay inside the board coordinate range".into());
+            }
+            return Ok(());
+        }
         if let Some(style) = &self.text {
             if self.id.is_nil()
                 || self.layer.is_nil()
@@ -375,9 +464,9 @@ impl Drawing {
         Ok(())
     }
 
-    /// Filled artwork is supported on silk only. Ordinary technical drawings require a stroke.
+    /// Filled artwork, text and codes are supported on silk only. Ordinary technical drawings require a stroke.
     pub(crate) fn accepts_layer(&self, purpose: LayerPurpose) -> bool {
-        if self.filled || self.text.is_some() {
+        if self.filled || self.is_anchored() {
             purpose == LayerPurpose::Silkscreen
         } else {
             purpose != LayerPurpose::Copper && (purpose == LayerPurpose::Outline || self.stroke_nm.is_some())
@@ -395,7 +484,13 @@ pub(crate) fn validate_limits(items: &[Drawing]) -> Result<(), String> {
             },
         );
     let text_chars = items.iter().filter_map(|item| item.text.as_ref()).map(|text| text.content.chars().count()).sum::<usize>();
-    if items.len() > MAX_ITEMS || stroked > MAX_TOTAL_POINTS || filled > MAX_TOTAL_FILLED_POINTS || text_chars > MAX_TOTAL_TEXT_CHARS {
+    let code_bytes = items.iter().filter_map(|item| item.code.as_ref()).map(|code| code.content.len()).sum::<usize>();
+    if code_bytes > MAX_TOTAL_CODE_BYTES
+        || items.len() > MAX_ITEMS
+        || stroked > MAX_TOTAL_POINTS
+        || filled > MAX_TOTAL_FILLED_POINTS
+        || text_chars > MAX_TOTAL_TEXT_CHARS
+    {
         return Err("board drawing resource limit exceeded".into());
     }
     Ok(())
@@ -506,6 +601,11 @@ impl Session {
                     .map(|value| serde_json::from_value(value.clone()))
                     .transpose()
                     .map_err(|error| CommandError::InvalidParams(error.to_string()))?,
+                code: params
+                    .get("code")
+                    .map(|value| serde_json::from_value(value.clone()))
+                    .transpose()
+                    .map_err(|error| CommandError::InvalidParams(error.to_string()))?,
                 closed: params["closed"].as_bool().unwrap_or(false),
                 filled: params["filled"].as_bool().unwrap_or(false),
                 stroke_nm: params
@@ -527,6 +627,10 @@ impl Session {
                 if let Some(text) = params.get("text") {
                     data.items[index].text =
                         Some(serde_json::from_value(text.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?);
+                }
+                if let Some(code) = params.get("code") {
+                    data.items[index].code =
+                        Some(serde_json::from_value(code.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?);
                 }
                 if let Some(filled) = params.get("filled").and_then(Value::as_bool) {
                     data.items[index].filled = filled;
