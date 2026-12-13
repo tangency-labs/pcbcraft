@@ -665,7 +665,7 @@ least one named group in `setup.stackup.layer_groups`. It retains every earlier 
 circular copper and footprint locks. Within `setup.stackup`, `layer_groups` stores
 only authored named groups (group UUID, name and copper-layer UUIDs); derived
 groups are computed and never stored. Earlier headers reject `layer_groups`, even
-when empty. In formats 42, 43, 59–73, 75 and 79–90 the field is optional and disappears when the last
+when empty. In formats 42, 43, 59–73, 75, 79–89 and 92 the field is optional and disappears when the last
 group is removed. Formats 27–33, 36 and 38–40 remain unsupported.
 
 ### Via stitch groups
@@ -681,7 +681,7 @@ entries, driving relations, unconnected-island area limits,
 [circular-arc drawing edges](#curved-board-drawings) each optional, and it
 requires at least one grouped via. Format 87 also accepts the member, without
 requiring it, when a dimension stores a slanted edge, and so does
-[format 88](#solder-mask-rules) and [formats 89 and 90](#matching-group-path-members). Every other header,
+[format 88](#solder-mask-rules) and [formats 89 and 92](#matching-group-path-members). Every other header,
 including formats 80, 82, 83, 84 and 85, refuses the member, so a release whose
 newest board format is 85 or lower reports a grouped board as saved by a newer
 release. Boards without a
@@ -698,7 +698,7 @@ Boards whose rules set a [minimum solder mask sliver](../pcb/board-rules.md) use
 `pcbcraft-board/88`, with the value in the rules' `solder_mask` object. Format 88
 accepts every format 87 record, each optional, slanted relation witnesses, via
 stitch groups and drawing arcs included, and requires the rule.
-Formats 89 and 90 also accept the rule, and every other header
+Formats 89 and 92 also accept the rule, and every other header
 refuses it. Without a path member, the rule takes precedence over the format any other
 record selects. Builds whose newest board format is 87 or lower
 report such a board as saved by a newer release. Boards without the rule keep their
@@ -710,7 +710,7 @@ need.
 Boards with a [matching group](#matching-groups) that lists a `path` member use
 `pcbcraft-board/89`. It accepts every format 88 record, each optional, solder mask
 rules, slanted relation witnesses, via stitch groups and drawing arcs included, and
-requires a path member. [Format 90](#matching-group-pair-members) also accepts them, and
+requires a path member. [Format 92](#matching-group-pair-members) also accepts them, and
 every other header refuses one. Without pair members or a pair skew limit, path members
 take precedence over the format any other record selects. Builds
 whose newest board format is 88 or lower report such a board as saved by a newer
@@ -720,7 +720,7 @@ member returns the board to the format its other records need.
 ### Matching-group pair members
 
 Boards with a [matching group](#matching-groups) that lists a `pair` member or sets
-`max_pair_skew_nm` use `pcbcraft-board/90`. It accepts every format 89 record, each
+`max_pair_skew_nm` use `pcbcraft-board/92`. It accepts every format 89 record, each
 optional, path members and solder mask rules included, and requires a pair member or a
 skew limit. Every other header refuses both. The writer checks for them first. Builds
 whose newest board format is 89 or lower report such a board as saved by a newer
@@ -736,7 +736,7 @@ parameters. Vertices, net membership and rule reports are never written to the
 board. Encoding orders the records by UUID; decoding rejects duplicate
 identities/sites, dangling attachments and unrepresentable parameters or shapes.
 Older board formats reject the new array. Format 37 does not permit circular
-tracks. Formats 42, 43, 59–73, 75 and 79–90 store teardrops as an optional array.
+tracks. Formats 42, 43, 59–73, 75, 79–89 and 92 store teardrops as an optional array.
 See [straight via teardrops](../pcb/teardrop-records.md) for the command and current limits.
 
 ### Curved board drawings
@@ -755,7 +755,7 @@ exact review lineage optional. A board that also has
 [via stitch groups](#via-stitch-groups) saves the arcs under format 86 instead,
 and returns to format 85 with the arcs unchanged when its last stitch group is
 removed. A board where a dimension stores a slanted edge saves the arcs under
-format 87 and keeps format 87 when its arcs or its last stitch group are removed. Empty `arcs` arrays and drawing arcs under headers other than 85 to 90
+format 87 and keeps format 87 when its arcs or its last stitch group are removed. Empty `arcs` arrays and drawing arcs under headers other than 85 to 89 and 92
 are refused.
 Without a slanted edge, removing
 all drawing arcs restores format 84 (with exact reference review lineage), 83 (with
@@ -779,14 +779,14 @@ Repeated `locked` members, null and nonboolean `locked` values are refused.
 Format 34 works with or without setup when the other records allow it. For example,
 material reports, via assignments, stack fields, assembly profile adoptions,
 origin, rules, zones, silkscreen and copper retain their existing validation.
-Formats 34, 35, 37, 41, 42, 43, 59–73, 75 and 79–90 accept active locks. Readers of other formats
+Formats 34, 35, 37, 41, 42, 43, 59–73, 75, 79–89 and 92 accept active locks. Readers of other formats
 accept an explicit `false` on an otherwise valid placement. Fresh canonical
 encoding omits false. Native Save can retain an unchanged current board
 document verbatim, including explicit false.
 
 Historical format 26 requires [circular copper records](../pcb/circular-copper-records.md)
 and rejects active footprint locks. Format 34 requires an active footprint lock
-and rejects arcs. Format 35 requires both features. Formats 42, 43, 59–73, 75 and 79–90 allow them
+and rejects arcs. Format 35 requires both features. Formats 42, 43, 59–73, 75, 79–89 and 92 allow them
 to be added or removed independently.
 
 The codecs store the flag alongside the existing placement ID, pose and pinned
@@ -914,7 +914,7 @@ content. It supports optional origin, rules, zones and earlier fields. Extended
 stack fields, explicit via assignments, material reports, circular copper arcs
 and footprint locks require at least formats 23, 24, 25, 26 and 34, respectively.
 These higher formats accept adoptions, and headers before 22 reject them.
-Adoptions are optional in formats 42, 43, 59–73, 75 and 79–90.
+Adoptions are optional in formats 42, 43, 59–73, 75, 79–89 and 92.
 
 The project retains at most 64 identities (including retired watermarks), 128
 content revisions and 4096 corrections across retained revisions. An edit retires
@@ -933,7 +933,7 @@ Board format `pcbcraft-board/23` adds the stack fields: copper-stratum roles, ba
 copper and the tolerance and basis of finished copper thickness, and the stackup's
 declared finished board thickness, tolerance and minimum. It accepts a placement
 origin, assembly profile adoptions, board rules and every earlier physical field, and requires at least one of
-the new fields. Older headers, including 21, reject them. Formats 42, 43, 59–73, 75 and 79–90 support
+the new fields. Older headers, including 21, reject them. Formats 42, 43, 59–73, 75, 79–89 and 92 support
 these fields when present. The [current setup profile format](../pcb/board-materials.md#silkscreen-and-portable-setup-profiles)
 also supports them as optional records. Historical profile versions 2, 3 and 5
 retain their original validation rules.
@@ -942,7 +942,7 @@ Board format `pcbcraft-board/24` adds optional scoped `net_assignment` objects t
 vias and requires at least one assignment. It accepts optional assembly profile
 adoptions, extended stack fields and earlier board fields; no derived membership
 is saved. Earlier headers, including assembly-profile board/22 and stack board/23,
-reject via intent. Formats 42, 43, 59–73, 75 and 79–90 omit the assignment in Automatic mode.
+reject via intent. Formats 42, 43, 59–73, 75, 79–89 and 92 omit the assignment in Automatic mode.
 Null and nil addresses are refused. Historical unresolved
 targets remain readable. See [via net assignments](../pcb/via-net-assignments.md).
 
@@ -950,7 +950,7 @@ Board format `pcbcraft-board/25` adds thermal conductivity, thermal expansion,
 dielectric strength and CTI reports to embedded materials. It supports every earlier
 field, including stack fields, assigned via intent, assembly profiles, a placement origin and board rules, and
 requires at least one such report. Older headers reject them. Formats 26, 34 and
-35 can retain reports. Reports are optional in formats 42, 43, 59–73, 75 and 79–90.
+35 can retain reports. Reports are optional in formats 42, 43, 59–73, 75, 79–89 and 92.
 Historical setup profile version 3 requires at least one report. Current
 setup profiles make them optional. See [thermal and insulation reports](../pcb/board-materials.md#thermal-and-insulation-reports).
 
@@ -960,7 +960,7 @@ Board format `pcbcraft-board/20` adds a required nonempty `zones` array and acce
 all board/19 fields, with board rules optional. A zone board with a placement
 origin uses at least format 21; assembly profiles, extended stack fields, assigned
 vias, material reports, circular copper arcs and footprint locks require at least
-historical formats 22, 23, 24, 25, 26 and 34, respectively. Formats 42, 43, 59–73, 75 and 79–90 preserve
+historical formats 22, 23, 24, 25, 26 and 34, respectively. Formats 42, 43, 59–73, 75, 79–89 and 92 preserve
 all of these records when present. An absent array in board/20, an empty or
 null zone array in any supported format,
 or zones in a format below 20, is refused. Zones are
@@ -972,9 +972,9 @@ and retired identities. Inspection reports their state without retargeting them.
 The [zone guide](../pcb/copper-zone-outlines.md#storage-and-limits) defines the integer
 geometry and settings bounds. Options require priority, thermal gap, spoke width,
 connection style and minimum island area; omitted clearance inherits the board's
-rules. Formats 59–73, 75 and 79–90 also require the island-removal boolean, even when false.
+rules. Formats 59–73, 75, 79–89 and 92 also require the island-removal boolean, even when false.
 Formats 73, 81 and 82 require a nonzero `min_unconnected_island_area_nm2` limit.
-Formats 83–90 accept it optionally.
+Formats 83–89 and 92 accept it optionally.
 Format 43 and earlier formats do not accept that field and load with
 connection-based island removal off. Explicit stored null and unknown fields
 are refused. Diagnostic single-file encoding refuses zone intent; folders,
@@ -1016,14 +1016,14 @@ optional (via stitch groups, drawing arcs, reference intent and exact review
 lineage included), and
 adds segments on slanted edges: both ends differ in x and in y. It is written
 only when a stored witness is slanted, in any row state, and it requires one.
-[Format 88](#solder-mask-rules) and [formats 89 and 90](#matching-group-path-members) accept slanted witnesses without requiring one.
+[Format 88](#solder-mask-rules) and [formats 89 and 92](#matching-group-path-members) accept slanted witnesses without requiring one.
 Every other header refuses a slanted witness. A board whose dimensions use only
 axis edges keeps its earlier header and bytes.
 
 ### Test-point records
 
 Board format `pcbcraft-board/43` introduced an optional `test_points` array
-to the format 42 vocabulary. Formats 59–73, 75 and 79–90 retain it unchanged. It is written only when at least one placed
+to the format 42 vocabulary. Formats 59–73, 75, 79–89 and 92 retain it unchanged. It is written only when at least one placed
 pad or via carries a test-point mark, and is never stored empty. Each record has
 a `target` of the form
 `{"kind":"pad","footprint":"footprint-7","pad":"1"}` or
@@ -1069,7 +1069,7 @@ multi-layer zone, or to `pcbcraft-board/82` with a zone minimum width or a
 driving relation. Format 71 also accepts the format 68 records, including via
 protection. Earlier headers, including formats 69 and 70, refuse
 `matching_groups`, and format 71 requires at least one group; formats 72, 73,
-75 and 79–90 accept groups without requiring them. Builds that predate format 71
+75, 79–89 and 92 accept groups without requiring them. Builds that predate format 71
 identify a grouped board as a newer board format. A board that also has a
 [via stitch group](#via-stitch-groups) uses `pcbcraft-board/86`, which accepts
 matching groups without requiring them.
@@ -1861,7 +1861,7 @@ format instead of dropping retained physical state.
 
 Board format 11 retains that baseline while allowing desired assignments to differ
 from accepted placements. Format 11 requires pending package intent.
-Formats 42, 43, 59–73, 75 and 79–90 support both states. Apply or resetting intent removes the difference. Desired
+Formats 42, 43, 59–73, 75, 79–89 and 92 support both states. Apply or resetting intent removes the difference. Desired
 mappings validate against live logical terminals and pinned package pads, while
 accepted footprint mappings validate independently against historical terminals.
 `pcb.apply_footprint_revision` replaces one matching desired and accepted package
@@ -1894,7 +1894,7 @@ The radius is derived from center/start, not stored. Each arc occupies one line
 in UUID order, at most 4,096 per board. End radial error is at most 1 nm inclusive;
 zero radius, zero sweep, full circles, invalid dimensions/layers and duplicate
 copper IDs are rejected with exact integer predicates. Formats 26 and 35 require
-nonempty `arcs`. Formats 41, 42, 43, 59–73, 75 and 79–90 support arcs as an optional array.
+nonempty `arcs`. Formats 41, 42, 43, 59–73, 75, 79–89 and 92 support arcs as an optional array.
 Native documents and archives round-trip the exact records; the diagnostic
 single-file writer refuses them. Copper connectivity, ratsnest, via inspection,
 engine short detection, shared clearance queries, DRC and zone refill evaluate

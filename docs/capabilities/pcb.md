@@ -391,7 +391,7 @@ persistent nets, signal paths through series parts or differential pairs, with a
 tolerance, authored through shared headless/live MCP commands with Undo, dry runs and
 named refusals. They are saved in `board.json`. Groups of nets leave the format unchanged;
 a group with a signal path needs `pcbcraft-board/89`, and one with a pair or a pair skew
-limit `pcbcraft-board/90`, which earlier versions refuse to open.
+limit `pcbcraft-board/92`, which earlier versions refuse to open.
 `pcb.matching_group_report` evaluates them read-only against routed lengths: each
 member's length, the target, the deviation and pass/fail, with unmeasurable members
 named. DRC and the router do not use them yet.

@@ -329,7 +329,7 @@ members use the same array; a pair member stores only its `kind` and `pair` UUID
 board with a path member saves as
 [`pcbcraft-board/89`](native-project-storage.md#matching-group-path-members), and one with
 a pair member or `max_pair_skew_nm` as
-[`pcbcraft-board/90`](native-project-storage.md#matching-group-pair-members), so builds
+[`pcbcraft-board/92`](native-project-storage.md#matching-group-pair-members), so builds
 that only read earlier formats report a newer board file. `max_pair_skew_nm` is written after `tolerance` only when set,
 so groups without it keep their bytes. The reader applies the same rules as the
 commands, apart from those that check what an edit adds or depend on the pair
