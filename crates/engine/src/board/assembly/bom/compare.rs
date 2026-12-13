@@ -13,7 +13,7 @@
 //! designators have the same letters.
 use super::{
     super::{
-        SUBSTITUTION_COLUMNS, guard, reference_order,
+        CUSTOM_FIELD_MARK, SUBSTITUTION_COLUMNS, guard, reference_order,
         variants::{MAPPING_COMPATIBLE, NOT_VERIFIED},
     },
     BomFile, Grid, Tables, VARIANT, stem,
@@ -259,8 +259,9 @@ impl Side {
                 continue;
             }
             // Counted before a cell is copied, from the row as written.
-            // One part may have a comma in its designator.
-            let several = grouped && row.get(quantity).is_some_and(|count| count.trim() != "1");
+            // One part may have a comma in its designator; the grouped BOM gives it a row of its own.
+            let count = row.get(quantity).and_then(|count| count.trim().parse::<usize>().ok());
+            let several = grouped && count != Some(1);
             let named = if several { row.get(reference).map_or(1, |cell| cell.split(',').count()) } else { 1 };
             let text = kept.iter().filter_map(|column| row.get(*column)).map(String::len).sum();
             bytes = bytes.saturating_add(cell_bytes(grid.header.len(), text).saturating_mul(named));
@@ -269,9 +270,8 @@ impl Side {
             }
             row.resize(grid.header.len(), String::new());
             let references: Vec<_> = if several { row[reference].split(',').map(str::trim).collect() } else { vec![row[reference].trim()] };
-            let count = row[quantity].trim();
-            if count.parse() != Ok(references.len()) {
-                return Err(format!("{} has {} designators but a quantity of {count:?}.", row[reference], references.len()));
+            if count != Some(references.len()) {
+                return Err(format!("{} has {} designators but a quantity of {:?}.", row[reference], references.len(), row[quantity].trim()));
             }
             let component = component.map(|column| row[column].trim().to_owned()).unwrap_or_default();
             let cells: Vec<_> = kept.iter().map(|column| row[*column].clone()).collect();
@@ -552,10 +552,17 @@ impl Session {
             }
             Some(text) if text.len() > MAX_TEXT_BYTES => return Err(CommandError::InvalidParams("a BOM file is at most 8 MiB".into())),
             Some(text) => {
-                // Where the project has fields with the names of the substitution columns, so has its file.
+                // Where the project has fields with the names of the substitution columns, so has its
+                // file. A build with substituted parts marks those fields, as they clash with its notes.
                 let authored =
                     !later.substituted && SUBSTITUTION_COLUMNS.iter().all(|name| later.columns().any(|column| column.eq_ignore_ascii_case(name)));
-                let side = read(text).and_then(|grid| Side::new(grid, authored.then_some(false)));
+                let side = read(text).and_then(|grid| {
+                    let marked = SUBSTITUTION_COLUMNS.iter().all(|name| {
+                        let field = format!("{name}{CUSTOM_FIELD_MARK}");
+                        grid.header.iter().any(|header| header.trim().eq_ignore_ascii_case(&field))
+                    });
+                    Side::new(grid, authored.then_some(marked))
+                });
                 side.map_err(|reason| CommandError::InvalidParams(format!("Could not read the BOM file. {reason}")))?
             }
             None => side(&tables(&params["before_variant"])?)?,

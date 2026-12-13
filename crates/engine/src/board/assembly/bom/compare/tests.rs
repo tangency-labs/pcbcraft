@@ -204,12 +204,54 @@ fn fields_that_read_like_substitution_notes_are_compared() {
     assert_eq!(brief(&changes(&mut s, json!({"before_bom":after}))), own(&[("changed", "R3", "R3")]));
 }
 
+/// A file saved from a build with substituted parts marks such fields, which tells its notes from them.
+#[test]
+fn notes_beside_marked_fields_are_left_out() {
+    let Schematic { mut s, .. } = schematic();
+    let symbol = s.project().unwrap().symbols()[2].id();
+    let fields = json!({"8d1e3a2c-0000-4000-8000-000000000011":{"name":"Substitution","value":""},
+        "8d1e3a2c-0000-4000-8000-000000000012":{"name":"Electrical suitability","value":""}});
+    crate::board::assembly::tests::metadata(&mut s, &symbol, fields, &[]);
+    let plain = saved(&mut s, "csv", false);
+    let substituted: String = plain
+        .split_terminator("\r\n")
+        .map(|line| {
+            let line = line.replace("Electrical suitability", "Electrical suitability (custom field)");
+            let line = line.replace("Substitution", "Substitution (custom field)");
+            let mut cells: Vec<_> = line.rsplitn(4, ',').collect();
+            let notes = if line.starts_with("Reference") {
+                "Substitution,Electrical suitability"
+            } else if line.starts_with("R3") {
+                "mapping-compatible,not verified"
+            } else {
+                ","
+            };
+            cells.insert(3, notes);
+            cells.reverse();
+            cells.join(",") + "\r\n"
+        })
+        .collect();
+    assert!(substituted.contains("mapping-compatible"), "{substituted}");
+    assert_eq!(brief(&changes(&mut s, json!({"before_bom":substituted}))), own(&[]));
+}
+
+/// A grouped file keeps a designator with a comma apart, so the file can be compared again.
+#[test]
+fn a_grouped_file_with_a_comma_in_a_designator_reads_back() {
+    let Schematic { mut s, .. } = schematic();
+    let symbol = s.project().unwrap().symbols()[0].id();
+    apply(&mut s, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1,A"}));
+    let grouped = saved(&mut s, "csv", true);
+    assert!(grouped.contains("\r\n\"R1,A\","), "{grouped}");
+    assert_eq!(brief(&changes(&mut s, json!({"before_bom":grouped}))), own(&[]));
+}
+
 /// A designator may hold a comma. With a quantity of 1 the cell names one part.
 #[test]
 fn a_designator_with_a_comma_is_one_part() {
-    let before = "References,Value,Quantity\n\"R1,A\",1k,1\n\"R2,R3\",2k,2\n";
+    let before = "References,Value,Quantity\n\"R1,A\",1k,1\n\"R2,R3\",2k,02\n\"R4,A\",1k,01\n";
     let side = Side::new(read(before).unwrap(), None).unwrap();
-    assert_eq!(side.parts.iter().map(|part| part.reference.as_str()).collect::<Vec<_>>(), ["R1,A", "R2", "R3"]);
+    assert_eq!(side.parts.iter().map(|part| part.reference.as_str()).collect::<Vec<_>>(), ["R1,A", "R2", "R3", "R4,A"]);
 }
 
 /// Text that looks like a guarded formula keeps its own quote through a saved file.
