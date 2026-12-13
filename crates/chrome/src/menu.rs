@@ -146,6 +146,24 @@ pub fn help<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
         .map(|shown| shown.inner)
 }
 
+/// Draw a compact button that opens a menu of [`MenuItem`] rows below it, on the same surface as
+/// File. `handle` names the button for live control; a disabled button opens nothing. Returns the
+/// content's value while the menu shows.
+pub fn named_button<R>(ui: &mut Ui, enabled: bool, label: &str, handle: &str, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let t = Tokens::get();
+    let response = ui.add_enabled_ui(enabled, |ui| crate::controls::small_button(ui, label)).inner;
+    crate::automation::publish_enabled(ui, &response, handle, enabled);
+    // A fixed width, as File and Help have: menu rows fill whatever width they are given.
+    egui::Popup::menu(&response)
+        .frame(frame())
+        .show(|ui| {
+            ui.set_width(t.control_height * 8.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add(ui)
+        })
+        .map(|shown| shown.inner)
+}
+
 /// Open a pointer context menu with the same surface and rows as the menu bar.
 pub fn context<R>(response: &Response, add: impl FnOnce(&mut Ui) -> R) -> Option<egui::InnerResponse<R>> {
     context_with_click(response, None, add)

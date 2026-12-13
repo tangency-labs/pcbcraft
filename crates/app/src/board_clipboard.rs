@@ -28,6 +28,7 @@ pub(super) enum Action {
     Duplicate,
     Delete,
     SelectAll,
+    SelectMatching,
 }
 
 /// One view-local physical ghost, cancelled by ordinary input-authority changes.
@@ -204,6 +205,7 @@ impl PcbApp {
             Action::Duplicate => self.duplicate_board_clipboard(),
             Action::Delete => self.delete_board_items(),
             Action::SelectAll => self.select_all_board(),
+            Action::SelectMatching => self.begin_select_matching(),
         }
     }
 

@@ -110,6 +110,9 @@ pub struct Report {
     pub total_markers: usize,
     pub findings: Vec<Finding>,
     pub total_findings: usize,
+    /// How many of `total_findings` are errors, counted past the detailed list. Not serialized.
+    #[serde(skip)]
+    pub total_errors: usize,
     pub truncated: bool,
     pub wire_markers: Vec<WireMarker>,
     pub wire_findings: Vec<WireFinding>,
@@ -118,12 +121,14 @@ pub struct Report {
 impl Report {
     /// Count every finding while retaining a bounded detailed prefix for UI/MCP consumers.
     fn finding(&mut self, rule: &'static str, target: &Target, appearances: Vec<Appearance>) {
+        let severity = if rule == "unconnected_pin" { "warning" } else { "error" };
         self.total_findings += 1;
+        self.total_errors += usize::from(severity == "error");
         if self.findings.len() < MAX_FINDINGS {
             self.findings.push(Finding {
                 key: format!("{rule}/{}/{}", target.part, target.terminal),
                 rule,
-                severity: if rule == "unconnected_pin" { "warning" } else { "error" },
+                severity,
                 target: target.clone(),
                 appearances,
             });
@@ -221,6 +226,7 @@ impl Project {
             total_markers: 0,
             findings: Vec::new(),
             total_findings: 0,
+            total_errors: 0,
             truncated: false,
             wire_markers: Vec::new(),
             wire_findings: Vec::new(),
