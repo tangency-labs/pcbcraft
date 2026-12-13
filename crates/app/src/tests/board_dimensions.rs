@@ -322,3 +322,31 @@ fn dragging_a_part_tied_to_a_hidden_part_still_moves() {
     assert!(step.0 != 0 && step.1 != 0, "the drag moved the part on both axes: {step:?}");
     assert_eq!(after[1].x_nm - before[1].x_nm, step.0, "the hidden partner keeps the horizontal dimension");
 }
+
+/// With locked placements left out of selection, a drag of a part that a driving dimension ties
+/// to a locked part is refused with the locked part named, and nothing moves, so the group never
+/// loses its shape; a drag along the free axis is refused too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dragging_a_part_tied_to_a_locked_part_is_refused_when_locked_parts_are_not_selectable() {
+    let mut h = super::board_ratsnest::board(true);
+    let id = relate(&mut h, "horizontal");
+    make_driving(&mut h, &id);
+    let path = h.state().session.project().unwrap().board_document_path().unwrap();
+    let mut documents = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let mut board: Value = serde_json::from_slice(&documents[&path]).unwrap();
+    // There is no footprint lock command; seed the native flag on the second placement.
+    board["footprints"][1]["locked"] = json!(true);
+    let locked = format!("footprint-{}", board["footprints"][1]["id"]);
+    documents.insert(path, serde_json::to_vec(&board).unwrap());
+    h.state_mut().session.open_snapshot(pcbcraft_engine::persistence::decode_documents(&documents).unwrap());
+    h.state_mut().views.active.filters.include_locked = false;
+    h.run();
+    let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let drop = hold_footprint_drag(&mut h, 0, egui::vec2(0., 80.));
+    h.drop_at(drop);
+    h.run();
+    let message = h.state().message.clone().unwrap_or_default();
+    assert!(message.contains("Locked footprints") && message.contains(&locked), "the refusal names the locked part: {message}");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes, "nothing moves");
+}
