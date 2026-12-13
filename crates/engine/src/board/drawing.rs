@@ -264,7 +264,7 @@ impl BoardView<'_> {
         let layer = edge.next()?;
         // Older rectangles were not layer-addressed. A compatibility layer avoids choosing
         // an arbitrary layer when the old setup has several outline layers.
-        let id = if edge.next().is_some() { layers.last().unwrap().id } else { layer.id };
+        let id = if edge.next().is_some() { layers.last().map_or(layer.id, |last| last.id) } else { layer.id };
         Some(Drawing {
             id: compatibility_id(self.target.board, b"pcbcraft:legacy-outline:1\0"),
             layer: id,
