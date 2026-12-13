@@ -79,7 +79,9 @@ A BOM with no stated tolerance has neither column, so its files are unchanged. `
 component's **Manufacturer** and **Manufacturer part number** fields, its first
 choice. The alternate columns follow in the component's order; a BOM has as many
 ranks as the part with the most alternates, and a part with fewer has empty cells.
-A BOM with no alternates has no such columns, so its files are unchanged. `Footprint`
+A BOM with no alternates has no such columns, so its files are unchanged. A part an
+assembly variant substitutes lists no alternates in that variant's BOM, since they
+were approved for the Base part. `Footprint`
 is the assigned package's name; a placed part with no package assignment, as in an
 older project, shows its placed footprint's name instead, and a part with no package has
 it empty. Custom field columns are matched and sorted
