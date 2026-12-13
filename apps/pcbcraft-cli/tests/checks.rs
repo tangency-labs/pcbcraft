@@ -11,7 +11,7 @@ use std::{
 
 use pcbcraft_engine::{
     ADD_TRACKS, CHECK_DESIGN, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_SYMBOL, Session, SessionScope,
-    board::{drawing::ADD_DRAWING, fabrication::review::Package, output_recipe::SET_OUTPUT_RECIPE, setup::LayerPurpose},
+    board::{drawing::ADD_DRAWING, fabrication::review::Package, output_recipe::SET_OUTPUT_RECIPE, setup::LayerPurpose, zones::ADD_ZONE},
     erc,
 };
 use serde_json::{Value, json};

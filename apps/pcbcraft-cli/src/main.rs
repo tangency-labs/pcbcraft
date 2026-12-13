@@ -4,8 +4,6 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    fs,
-    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
