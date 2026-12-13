@@ -171,6 +171,8 @@ impl PcbApp {
                 menu_check: None,
             },
         ];
+        let keeps_layout =
+            self.session.project().and_then(|p| p.board_target().and_then(|target| p.board_view(target))).is_some_and(|b| b.keeps_layout());
         // Menu-only rows keep the Layout row's width, so no other group folds.
         let dimension = [
             RibbonTool {
@@ -191,6 +193,15 @@ impl PcbApp {
                 active: self.views.active.board.dimension.driving,
                 menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
             },
+            RibbonTool {
+                icon: ToolIcon::Rotate,
+                label: "Keep layout",
+                description: "Turn parts with their dimension-connected group",
+                shortcut: "",
+                enabled,
+                active: keeps_layout,
+                menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
+            },
         ];
         match workspace::ribbon_group_with_menu(ui, "Place", &place, &dimension) {
             Some(0) => {
@@ -202,6 +213,12 @@ impl PcbApp {
             Some(1) => self.begin_zone(),
             Some(2) => self.start_dimension(),
             Some(3) => self.views.active.board.dimension.driving ^= true,
+            // A board setting, set through the command MCP clients use, so it is one undo step.
+            Some(4) => {
+                let mode = if keeps_layout { "least_movement" } else { "keep_layout" };
+                let revision = self.session.revision();
+                self.run("pcb.set_dimension_follow", &serde_json::json!({"mode":mode,"expected_revision":revision}));
+            }
             _ => {}
         }
         workspace::ribbon_separator(ui);

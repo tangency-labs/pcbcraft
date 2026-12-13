@@ -3489,6 +3489,7 @@ const CATALOG: &[Command] = &[
     board::relations::commands::CANCEL_COMMAND,
     board::relations::commands::LIST_COMMAND,
     board::relations::commands::FEATURES_COMMAND,
+    board::relations::commands::FOLLOW_COMMAND,
     Command {
         id: PREVIEW_UPDATE,
         title: "Preview Board Update",
@@ -7200,6 +7201,7 @@ impl Session {
                     let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
                     let groups = board.inspect_matching_groups();
                     if !groups.is_empty() { value["matching_groups"] = json!(groups); }
+                    if board.keeps_layout() { value["dimension_follow"] = json!(board::relations::Follow::KeepLayout); }
                     if projection.in_boards() { value["footprints"] = json!(crate::board::projection::placed_footprints(p)); }
                     value
                 }).collect::<Vec<_>>(),

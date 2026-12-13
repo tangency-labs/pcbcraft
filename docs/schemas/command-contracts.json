@@ -24644,6 +24644,33 @@
         "type": "object"
       }
     },
+    "pcb.set_dimension_follow": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "enum": [
+              "least_movement",
+              "keep_layout"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "mode"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.set_drawing": {
       "params": {
         "additionalProperties": false,

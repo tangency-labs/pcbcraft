@@ -17,12 +17,16 @@ use std::collections::{BTreeSet, VecDeque};
 /// `fixed` parts. Returns the other parts it moved, in ID order. A board without live driving
 /// or edge-to-edge dimensions changes nothing. Refuses a part held to the board origin
 /// (`held_by_origin`), a dimension between two placed parts that the edit changes
-/// (`held_by_dimension`), and a locked follower, each with the dimension named.
+/// (`held_by_dimension`), and a locked follower, each with the dimension named. With the board
+/// set to Keep layout, a quarter turn first turns the turned part's group (see `keep_layout`).
 pub(crate) fn follow(before: &Project, next: &mut Project, fixed: &BTreeSet<u64>) -> Result<BTreeSet<u64>, CommandError> {
     let Some(relations) = before.board.relations.as_deref() else { return Ok(BTreeSet::new()) };
-    let rows: Vec<&Relation> = relations.relations.iter().filter(|row| matches!(row.state, State::Ok {})).collect();
+    let mut rows: Vec<&Relation> = relations.relations.iter().filter(|row| matches!(row.state, State::Ok {})).collect();
     let mut placed = fixed.clone();
     let mut moved = BTreeSet::new();
+    if before.board.dimension_follow == super::Follow::KeepLayout {
+        super::keep_layout::turn_groups(before, next, &mut rows, &mut placed, &mut moved)?;
+    }
     turn_partners(before, next, &rows, &mut placed, &mut moved)?;
     for axis in [Axis::X, Axis::Y] {
         hold_axis(before, next, &rows, axis, &placed, &mut moved)?;
@@ -31,7 +35,7 @@ pub(crate) fn follow(before: &Project, next: &mut Project, fixed: &BTreeSet<u64>
 }
 
 /// The native placement of each pick, `None` for the board origin.
-fn ends(row: &Relation) -> [Option<u64>; 2] {
+pub(super) fn ends(row: &Relation) -> [Option<u64>; 2] {
     [row.refs[0].footprint().map(|(id, _)| id), row.refs[1].footprint().map(|(id, _)| id)]
 }
 
@@ -140,7 +144,7 @@ fn hold_axis(
 }
 
 /// The live signed projection of `row` on `project`, or `None` when it does not resolve.
-fn projection(project: &Project, row: &Relation) -> Option<i64> {
+pub(super) fn projection(project: &Project, row: &Relation) -> Option<i64> {
     match catalog::live_measure(&catalog::Resolver::new(project), row)? {
         Measure::Projection { signed_nm, .. } => Some(signed_nm),
         _ => None,
@@ -149,7 +153,7 @@ fn projection(project: &Project, row: &Relation) -> Option<i64> {
 
 /// Change follower `id` on the candidate with `edit`, refusing a locked part or a position out
 /// of the coordinate range with dimension `row` named, as a driving edit does.
-fn place(before: &Project, next: &mut Project, id: u64, row: &Relation, edit: impl FnOnce(&mut Footprint)) -> Result<(), CommandError> {
+pub(super) fn place(before: &Project, next: &mut Project, id: u64, row: &Relation, edit: impl FnOnce(&mut Footprint)) -> Result<(), CommandError> {
     crate::board::transform::require_unlocked_placements(before, [catalog::footprint(&before.board, id)])
         .map_err(|error| CommandError::InvalidParams(format!("Dimension {} would move a locked part. {error}", row.id)))?;
     let board = std::sync::Arc::make_mut(&mut next.board);
