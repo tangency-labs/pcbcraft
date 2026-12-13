@@ -103,12 +103,14 @@ pub enum MathError {
 }
 
 impl From<MathError> for LengthError {
+    /// Keep the arithmetic error whole, so callers can match on its exact reason.
     fn from(error: MathError) -> Self {
         Self::Math(error)
     }
 }
 
 impl fmt::Display for MathError {
+    /// Say what to change in the typed text. Field names and limits belong to the caller.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::LengthTimesLength => "A length can't be multiplied by a length. Remove one unit",

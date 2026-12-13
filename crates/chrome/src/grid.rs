@@ -55,6 +55,7 @@ pub enum SpacingError {
 }
 
 impl From<LengthError> for SpacingError {
+    /// Keep each reason, with its unit text or arithmetic error, so spacing fields can word it.
     fn from(error: LengthError) -> Self {
         match error {
             LengthError::Empty => Self::Empty,
@@ -67,6 +68,7 @@ impl From<LengthError> for SpacingError {
 }
 
 impl fmt::Display for SpacingError {
+    /// Word size and range problems for a grid spacing; arithmetic problems keep the shared text.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => write!(f, "Enter a spacing, such as 20 mil or 0.5 mm"),
