@@ -713,6 +713,36 @@ fn pin_table_highlights_the_picked_pin_beside_the_dialog() {
     assert!(highlighted(&h, id).is_none());
 }
 
+/// A command in another window can replace the table. Its highlight ends with it.
+#[test]
+fn pin_highlight_ends_when_another_window_closes_the_table() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Symbol);
+    let id = app.library_editors.active.unwrap();
+    let mut h = table_over_canvas(app, id);
+    h.get_by_label("IN").click();
+    h.run();
+    assert!(highlighted(&h, id).is_some());
+    h.state_mut().dialog = Dialog::About;
+    h.step();
+    assert!(highlighted(&h, id).is_none());
+}
+
+/// A pin too long for the canvas keeps its connection point in view beside the dialog.
+#[test]
+fn a_pin_larger_than_the_canvas_shows_where_it_connects() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Symbol);
+    let id = app.library_editors.active.unwrap();
+    let mut h = table_over_canvas(app, id);
+    h.get_by_label("OUT").click();
+    h.run();
+    h.state_mut().library_editors.documents.get_mut(&id).unwrap().camera.zoom_step(100);
+    h.run();
+    let (_, at, dialog) = highlighted(&h, id).unwrap();
+    assert!(h.ctx.content_rect().contains(at) && !dialog.contains(at), "{at:?}");
+}
+
 /// A row of another unit shows that unit's drawing while it is picked, and the active unit stays.
 /// A pin added in the table has nothing to highlight.
 #[test]

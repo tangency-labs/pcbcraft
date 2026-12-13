@@ -1192,6 +1192,15 @@ impl PcbApp {
         self.dialog = Dialog::LibraryPinList(draft);
     }
 
+    /// Stop highlighting a pin once the pin table is no longer open, however it was closed.
+    pub(crate) fn end_library_pin_highlight(&mut self) {
+        if !matches!(self.dialog, Dialog::LibraryPinList(_)) {
+            for doc in self.library_editors.documents.values_mut() {
+                doc.pin_highlight = None;
+            }
+        }
+    }
+
     /// Point the canvas at the pin of the row picked in the pin table, with `previous` the pin it
     /// pointed at before. Nothing is highlighted before a row is picked, for a pin added in the
     /// table, or once the document changed under the table.

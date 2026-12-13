@@ -854,7 +854,15 @@ impl Document {
         let extents = extents.chain(self.reference_images.extents(&item));
         self.camera.navigate_definition(&response, area, extents, over, navigation);
         if let Some(pin) = highlight.as_ref().and_then(|highlight| item.objects.get(&highlight.object)) {
-            self.camera.reveal_bounds(bounds(pin, &self.camera, Rect::ZERO));
+            let whole = bounds(pin, &self.camera, Rect::ZERO);
+            self.camera.reveal_bounds(whole);
+            // A pin longer than the canvas shows at least the end that connects.
+            if let Primitive::Pin { at, .. } = pin
+                && !self.camera.shows(bounds(pin, &self.camera, Rect::ZERO))
+            {
+                let end = self.camera.screen(*at, Rect::ZERO);
+                self.camera.reveal_bounds(Rect::from_min_max(end, end));
+            }
         }
         let painter = ui.ctx().layer_painter(egui::LayerId::background()).with_clip_rect(area);
         painter.rect_filled(area, 0, if item.kind == Kind::Symbol { t.canvas } else { pcbcraft_chrome::canvas_scheme::active().background });
