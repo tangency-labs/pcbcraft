@@ -191,7 +191,7 @@ fn the_widest_region_is_framed_whole() {
     let session = sheet();
     let project = session.snapshot().unwrap();
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(400., 400.));
-    let corner = |nm| pcbcraft_engine::Point { x_nm: nm, y_nm: nm };
+    let corner = |nm| Point { x_nm: nm, y_nm: nm };
     let mut camera = Camera::default();
     camera.frame_sheet(&project, Some([corner(i64::MIN), corner(i64::MAX)]), rect, 4.0);
     for (nm, edge) in [(i64::MIN, 0.), (i64::MAX, 400.)] {
