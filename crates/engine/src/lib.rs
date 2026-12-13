@@ -58,6 +58,7 @@ pub mod wire;
 pub use board::assembly::EXPORT_ASSEMBLY;
 pub use board::assembly::bom::{
     BOM, EXPORT_BOM,
+    check::{CHECK_BOM, Report as BomReport},
     compare::{COMPARE_BOM, Comparison as BomComparison},
 };
 pub use board::assembly::variants::{
@@ -228,6 +229,10 @@ enum ParamKind {
     NetlistText,
     /// The text of a BOM file saved earlier.
     BomText,
+    /// BOM columns that every part must fill.
+    BomFieldNames,
+    /// A level for any of the BOM check's rules.
+    BomSeverities,
     /// A KiCad schematic file's text, bounded so every transport can carry it.
     KicadSchematicText,
     ClipboardUnits,
@@ -621,6 +626,8 @@ impl ParamKind {
             Self::BomText => {
                 json!({"type":"string","maxLength":board::assembly::bom::compare::MAX_TEXT_BYTES,"description":"CSV or TSV text of a saved BOM, at most 8 MiB when encoded as UTF-8."})
             }
+            Self::BomFieldNames => board::assembly::bom::check::names_schema(),
+            Self::BomSeverities => board::assembly::bom::check::severity_schema(),
             Self::KicadSchematicText => json!({"type":"string","maxLength":kicad_import::MAX_TEXT_BYTES,
                 "description":"A .kicad_sch file's text, at most 8 MiB when encoded as UTF-8."}),
             Self::ClipboardUnits => json!({"type":"string","enum":["mm","mil"]}),
@@ -1116,6 +1123,10 @@ impl ParamKind {
             Self::NetlistText if value.as_str().is_some_and(|s| s.len() <= netlist::compare::MAX_TEXT_BYTES) => Ok(()),
             Self::BomText if value.as_str().is_some_and(|s| s.len() <= board::assembly::bom::compare::MAX_TEXT_BYTES) => Ok(()),
             Self::NetlistText | Self::BomText => Err("must be UTF-8 text of at most 8 MiB"),
+            Self::BomFieldNames if board::assembly::bom::check::is_names(value) => Ok(()),
+            Self::BomFieldNames => Err("must be at most 64 different names of 1 to 128 characters"),
+            Self::BomSeverities if board::assembly::bom::check::is_severity(value) => Ok(()),
+            Self::BomSeverities => Err("must map BOM check rules to error, warning or off"),
             Self::KicadSchematicText if value.as_str().is_some_and(|s| s.len() <= kicad_import::MAX_TEXT_BYTES) => Ok(()),
             Self::KicadSchematicText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::ClipboardUnits => Err("must be mm or mil"),
@@ -5721,6 +5732,7 @@ const CATALOG: &[Command] = &[
     },
     board::assembly::bom::BOM_COMMAND,
     board::assembly::bom::EXPORT_COMMAND,
+    board::assembly::bom::check::COMMAND,
     board::assembly::bom::compare::COMMAND,
     board::assembly::drawing::COMMAND,
     Command {
@@ -7400,6 +7412,7 @@ impl Session {
             | part_instances::model_storage::SET_MODEL_STORAGE
             | BOM
             | EXPORT_BOM
+            | CHECK_BOM
             | COMPARE_BOM
             | PREVIEW_ASSEMBLY_PROFILE
             | ADOPT_ASSEMBLY_PROFILE
@@ -7839,6 +7852,10 @@ impl Session {
         if id == BOM || id == EXPORT_BOM {
             self.validate_project_command(id, params)?;
             return self.bom_report(id, params);
+        }
+        if id == CHECK_BOM {
+            self.validate_project_command(id, params)?;
+            return self.bom_findings(params);
         }
         if id == COMPARE_BOM {
             self.validate_project_command(id, params)?;
@@ -9197,6 +9214,9 @@ impl Session {
             }
             BOM | EXPORT_BOM => {
                 self.bom_report(id, params)?;
+            }
+            CHECK_BOM => {
+                self.bom_findings(params)?;
             }
             COMPARE_BOM => {
                 self.bom_changes(params)?;

@@ -18,6 +18,7 @@ pub const EXPORT_BOM: &str = "project.export_bom";
 /// The file formats [`EXPORT_BOM`] writes.
 pub const FORMATS: [&str; 4] = ["csv", "tsv", "xlsx", "html"];
 
+pub mod check;
 pub mod compare;
 
 const GROUPED: Param = Param {
