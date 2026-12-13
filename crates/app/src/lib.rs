@@ -1550,6 +1550,8 @@ impl PcbApp {
         let update = self.update_version_owned();
         let preferences_shortcut = self.keymap.display_or_empty(keymap::FILE_PREFERENCES);
         let assistant_shortcut = self.keymap.display_or_empty(keymap::ASSISTANT_TOGGLE);
+        let draw_views = self.view_controls();
+        let mut strip = None;
         shell::app_bar(
             ui,
             title,
@@ -1576,9 +1578,12 @@ impl PcbApp {
                     }
                 }
             },
-            |_| {},
+            |ui| strip = draw_views(ui),
             |ui, width| picked = utilities(ui, width, assistant, update.as_deref(), &preferences_shortcut, &assistant_shortcut),
         );
+        if let Some(action) = strip {
+            self.strip_action(ui.ctx(), action);
+        }
         self.apply_utilities(ui.ctx(), picked);
         if home {
             self.show_home();
@@ -2002,6 +2007,12 @@ impl PcbApp {
         };
         let valid = match &action {
             Action::CloseProject | Action::ManageSheet { .. } | Action::SetPage { .. } | Action::SetTemplate { .. } | Action::UpdatePcb => false,
+            Action::HighlightNet { board, membership } => {
+                project.board_view(*board).is_some_and(|view| view.net_membership_name(*membership).is_some())
+            }
+            Action::ActivateLayer { board, id } => {
+                project.board_view(*board).is_some_and(|view| view.layers().iter().any(|layer| layer.id.to_string() == *id))
+            }
             Action::OpenDocument(_) => true,
             Action::Inspection { source, .. } => match source {
                 pcbcraft_engine::board::correspondence::Source::Terminal(target) => {
@@ -2045,6 +2056,17 @@ impl PcbApp {
                         self.frame_browser_pick(ctx);
                     }
                 }
+            }
+            Action::HighlightNet { membership, .. } => {
+                self.message = self
+                    .views
+                    .set_net_probe(view, &self.session, Some(net_highlight::Source::Board(membership)), self.preferences.selection_follow)
+                    .err();
+                self.repaint_editors(ctx);
+            }
+            Action::ActivateLayer { id, .. } => {
+                self.views.active.board.set_layer(&id, true, None);
+                self.repaint_editors(ctx);
             }
             Action::Inspection { source, modifiers } => self.pick_browser_inspection(source, modifiers),
             Action::Footprint { id, at, zoom, .. } => {
