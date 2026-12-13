@@ -110,21 +110,21 @@ fn added_tracks_pass_only_on_the_nets_of_the_named_pads() {
     assert_eq!(decode_documents(&documents).unwrap().board, project.board);
 }
 
-/// Compound edits judge the copper by the nets it ends up on: a track drawn toward an allowed pad
+/// Compound edits judge the copper by the nets it ends up on: a track drawn from an allowed pad
 /// passes, and one that a drag joins to a second net does not.
 #[test]
 fn compound_edits_use_the_final_nets() {
     let mut s = routed_fixture();
     set_areas(&mut s, &[area("shield", &[Restriction::Tracks], &["1"])]);
     let layer = copper_layers(&s)[0];
-    let toward = |s: &mut Session, number: &str| {
-        let [start, end] = down(pad(s, 8, number));
-        let params = json!({"layer": layer, "width_nm": 200_000, "points": [end, start], "replacements": [], "expected_revision": s.revision()});
+    let from_pad = |s: &mut Session, number: &str| {
+        let points = down(pad(s, 8, number));
+        let params = json!({"layer": layer, "width_nm": 200_000, "points": points, "replacements": [], "expected_revision": s.revision()});
         s.apply(crate::ADD_TRACKS, &params)
     };
-    let error = toward(&mut s, "2").unwrap_err().to_string();
+    let error = from_pad(&mut s, "2").unwrap_err().to_string();
     assert!(error.contains("rule area SHIELD (owner footprint-") && error.contains("which forbids tracks except on the net of pad 1."), "{error}");
-    toward(&mut s, "1").expect("the new track is on the net of pad 1");
+    from_pad(&mut s, "1").expect("the new track is on the net of pad 1");
 
     let [top, low] = down(pad(&s, 8, "1"));
     let track = view(&s).tracks()[0].clone();
