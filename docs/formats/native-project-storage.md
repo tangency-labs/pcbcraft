@@ -1055,14 +1055,13 @@ A board that also has [via stitch groups](#via-stitch-groups) saves under
 `pcbcraft-board/86`, which accepts the intent, exact lineage and drawing arcs
 without requiring them. A board where a dimension stores a slanted relation
 witness uses `pcbcraft-board/87`, which accepts every format 86 record, via
-stitch groups and drawing arcs included, each optional. A board whose rules set
-a [solder mask rule](#solder-mask-rules) uses `pcbcraft-board/88`, which accepts
-every format 87 record, each optional. A board where a copper zone is tied to the
-Board Outline (`outline_tie: {"pullback_nm": <int>}`) uses `pcbcraft-board/89`,
-which accepts every format 88 record, solder mask rules and slanted witnesses
-included, each optional, and requires at least one outline-tied zone; earlier
-headers refuse `outline_tie`. The writer picks by feature precedence: an
-outline-tied zone first, then a [solder mask rule](#solder-mask-rules), then a
+stitch groups and drawing arcs included, each optional. A board whose rules set a solder mask rule uses `pcbcraft-board/88`, which
+accepts every format 87 record, each optional. A board where a copper zone is
+tied to the Board Outline (`outline_tie: {"pullback_nm": <int>}`) uses
+`pcbcraft-board/89`, which accepts every format 88 record, solder mask rules and
+slanted witnesses included, each optional, and requires at least one
+outline-tied zone; earlier headers refuse `outline_tie`. The writer picks by
+feature precedence: an outline-tied zone first, then a solder mask rule, then a
 slanted witness, then via stitch groups, then drawing arcs, then exact lineage,
 then reference intent. Breaking the last outline tie or clearing the intent
 restores the canonical bytes for the remaining features.
