@@ -1400,8 +1400,20 @@ pub fn ribbon_separator(ui: &mut Ui) {
 }
 
 /// Paint a ribbon glyph in a menu row's leading column.
-pub(crate) fn paint_menu_glyph(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: f32) {
-    paint_icon(p, icon, center, size, Tokens::get(), true);
+/// With `danger`, any glyph with a pinned shared master (`ToolIcon::Shared` and the generic
+/// commands `ribbon_icons::shared_master` maps, such as Delete) uses the toolkit's danger finish;
+/// other glyphs draw every line and accent role in that ink. Either way a destructive row's
+/// glyph matches its label.
+pub(crate) fn paint_menu_glyph(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: f32, danger: Option<Color32>) {
+    match (crate::ribbon_icons::shared_master(icon), danger) {
+        (_, None) => paint_icon(p, icon, center, size, Tokens::get(), true),
+        (Some(name), Some(_)) => solidcraft_ui_kit::icons::paint_danger(p, Rect::from_center_size(center, vec2(size, size)), name, 1.0),
+        (None, Some(ink)) => {
+            let t = Tokens::get();
+            let t = Tokens { icon_ink: ink, icon_line: ink, icon_active_1: ink, icon_active_2: ink, icon_active_3: ink, ..t };
+            paint_icon(p, icon, center, size, t, true);
+        }
+    }
 }
 
 /// Paint the sheet path beside the visible Browser, or at the canvas's left inset when the
@@ -1466,6 +1478,10 @@ pub fn left_card(ui: &mut Ui, id: &'static str, title: &str, add: impl FnOnce(&m
 }
 
 /// The docked card both sides share: a title and optional Close button over a scrolling body.
+/// The card sits in a fixed-width, non-resizable side panel (at most 260 points or two fifths of
+/// the available width) whose frame is filled with the workspace backdrop, so the strip around
+/// the card matches the surround outside a schematic sheet rather than the sheet itself.
+/// `bottom_clearance`, capped at two fifths of the height, keeps the card above overlays.
 /// Return whether the button was clicked; persistent cards always return false.
 fn docked_card(ui: &mut Ui, panel: Panel, title: &str, bottom_clearance: f32, closable: bool, add: impl FnOnce(&mut Ui)) -> bool {
     let t = Tokens::get();
@@ -1480,7 +1496,7 @@ fn docked_card(ui: &mut Ui, panel: Panel, title: &str, bottom_clearance: f32, cl
         .exact_size(width)
         .resizable(false)
         .show_separator_line(false)
-        .frame(Frame::new().fill(t.canvas).inner_margin(margin))
+        .frame(Frame::new().fill(t.backdrop).inner_margin(margin))
         .show(ui, |ui| card(ui.ctx(), t.space_8).show(ui, |ui| card_contents(ui, title, f32::INFINITY, closable, add)).inner)
         .inner
 }

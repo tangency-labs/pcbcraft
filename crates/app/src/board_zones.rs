@@ -150,6 +150,7 @@ pub(super) fn properties(
     }
     let mut options = zone.options.clone();
     edit_options(ui, &mut options, &handle, unit, (revision, false));
+    class_thermal_note(ui, view, zone, &handle, unit);
     changed |= options != zone.options || outline_tie_edit.is_some();
     changed.then(|| {
         let mut params = json!({"zone":zone.id,"layers":layers,"options":options});
@@ -161,6 +162,48 @@ pub(super) fn properties(
         }
         (pcbcraft_engine::board::zones::SET_ZONE, params)
     })
+}
+
+/// Name the net classes that replace this zone's connection, thermal gap or spoke width for its
+/// pads, so the fields above read as the zone's own fallback. A class disagreement is shown as
+/// the zone setting applying. Shows nothing when no class is involved. Read-only text, so it
+/// publishes no targets; MCP reads the same values as each zone's `effective_thermal`.
+fn class_thermal_note(ui: &mut egui::Ui, view: BoardView<'_>, zone: &Zone, handle: &str, unit: pcbcraft_chrome::units::Unit) {
+    use pcbcraft_engine::board::class_thermal::Source;
+    let Ok(thermal) = view.zone_thermal(zone) else { return };
+    if !thermal.class_involved() {
+        return;
+    }
+    let names = |classes: &[uuid::Uuid]| {
+        classes.iter().map(|id| view.net_class_name(*id).map_or_else(|| id.to_string(), str::to_owned)).collect::<Vec<_>>().join(", ")
+    };
+    let connection = match thermal.connection {
+        Connection::Thermal => "Thermal",
+        Connection::Solid => "Solid",
+        Connection::None => "None",
+    };
+    let label = |value: i64| pcbcraft_chrome::units::label(value, unit);
+    ui.label(shell::dim("Net class settings for this zone's pads"));
+    for (setting, value, source) in [
+        ("Connection", connection.to_owned(), &thermal.sources.connection),
+        ("Thermal gap", label(thermal.thermal_gap_nm), &thermal.sources.thermal_gap_nm),
+        ("Spoke width", label(thermal.spoke_width_nm), &thermal.sources.spoke_width_nm),
+    ] {
+        match source {
+            Source::Zone => {}
+            Source::Class { classes } => {
+                ui.label(format!("{setting}: {value} from {}", names(classes)));
+            }
+            Source::ClassConflict { classes } => {
+                ui.label(shell::error(format!("{setting}: {} disagree, so the zone's {value} applies", names(classes))));
+            }
+        }
+    }
+    // The zone's own warnings are shown with its fields; add those only the class values cause.
+    let own = zone.options.warnings();
+    for warning in thermal.options(&zone.options).warnings().into_iter().filter(|warning| !own.contains(warning)) {
+        controls::warning(ui, &format!("{handle}:class_thermal_warning"), warning.message());
+    }
 }
 
 /// Offer every copper layer of the board in stack order as a multi-select, published as

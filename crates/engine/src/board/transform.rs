@@ -436,7 +436,8 @@ pub fn is_dry_run(params: &Value) -> bool {
     params["dry_run"].as_bool() == Some(true)
 }
 
-/// Plan and apply only the requested footprint translations to a private candidate.
+/// Plan and apply only the requested footprint translations to a private candidate, with the
+/// parts that follow them to keep driving dimensions (see `relations::follow`).
 /// The caller must validate carried copper and contacts before adopting it.
 pub(super) fn alignment_candidate(project: &Project, params: &Value) -> Result<Option<(Project, std::collections::BTreeSet<String>)>, CommandError> {
     let mode = params["mode"].as_str().and_then(AlignMode::parse).ok_or_else(|| CommandError::InvalidParams("unknown alignment mode".into()))?;
@@ -498,6 +499,9 @@ pub(super) fn alignment_candidate(project: &Project, params: &Value) -> Result<O
     if deltas.iter().all(|delta| *delta == (0, 0)) {
         return Ok(None);
     }
+    // The selected parts and the fixed reference stay where the alignment puts them.
+    let fixed: std::collections::BTreeSet<u64> =
+        ids.iter().copied().chain(reference.and_then(|id| crate::schematic::wiring::parse_id(id, "footprint-"))).collect();
     let mut next = project.clone();
     let board = Arc::make_mut(&mut next.board);
     let mut moved_ids = std::collections::BTreeSet::new();
@@ -514,6 +518,7 @@ pub(super) fn alignment_candidate(project: &Project, params: &Value) -> Result<O
             return Err(CommandError::InvalidParams("the alignment would move a footprint outside the coordinate range".into()));
         }
     }
+    moved_ids.extend(super::relations::follow(project, &mut next, &fixed)?.into_iter().map(|id| format!("footprint-{id}")));
     Ok(Some((next, moved_ids)))
 }
 
@@ -532,7 +537,8 @@ impl Session {
     }
 
     /// Plan [`Self::set_footprint_transform`] without publishing it: the unprepared candidate, or
-    /// `None` for an unchanged transform, the footprint that would move and the tracks whose ends
+    /// `None` for an unchanged transform, the footprints that would move (the part and the parts
+    /// that follow it to keep its dimensions, see `relations::follow`) and the tracks whose ends
     /// would follow. Refuses as
     /// `set_footprint_transform`.
     pub(crate) fn transformed_footprint(&self, params: &Value) -> Result<PlannedMove, CommandError> {
@@ -564,7 +570,8 @@ impl Session {
         require_unlocked_placements(project, [Some(current)])?;
         let mut next = project.clone();
         Arc::make_mut(&mut next.board).footprints[index] = footprint;
-        let moved = std::collections::BTreeSet::from([format!("footprint-{}", current.id)]);
+        let followers = super::relations::follow(project, &mut next, &std::collections::BTreeSet::from([current.id]))?;
+        let moved = std::iter::once(current.id).chain(followers).map(|id| format!("footprint-{id}")).collect();
         let dragged = super::track::carry_copper(project, &mut next, &moved)?;
         Ok(PlannedMove { next: Some(next), moved, poses: vec![current.id], dragged })
     }

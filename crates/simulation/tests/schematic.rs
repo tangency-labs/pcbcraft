@@ -43,6 +43,79 @@ fn simulates_an_existing_native_schematic_as_a_voltage_divider() {
     assert_eq!(project.netlist().unwrap().netlist, netlist);
 }
 
+/// The shipped transistor model must let both sides of the example flasher switch repeatedly.
+#[test]
+fn bundled_npn_model_oscillates_in_the_dual_led_flasher() {
+    use pcbcraft_engine::library::parse_symbol;
+    use pcbcraft_simulation::{
+        Analysis, analyze,
+        spice::{Directive, VoltageSource, Wave},
+    };
+
+    let archive = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dual-led.pc");
+    let mut netlist = pcbcraft_storage::preview(&archive).unwrap().netlist().unwrap().netlist;
+    let connector = |reference: &str| netlist.components.iter().find(|part| part.reference == reference).unwrap().id.clone();
+    let (supply, header) = (connector("J1"), connector("J2"));
+    netlist.components.retain(|part| part.id != header);
+    for net in &mut netlist.nets {
+        net.terminals.retain(|terminal| terminal.part != header);
+    }
+
+    let diode = parse_symbol(include_str!("../../../libraries/simulation/symbols/diode.json")).unwrap().simulation.unwrap();
+    let npn = parse_symbol(include_str!("../../../libraries/simulation/symbols/npn.json")).unwrap().simulation.unwrap();
+    let two_pin = |element| Model { pins: vec!["1".into(), "2".into()], element };
+    let mut models = BTreeMap::new();
+    for part in &netlist.components {
+        let model = match part.reference.as_str() {
+            "R1" | "R2" => two_pin(Element::Resistor { ohms: 470.0 }),
+            "R3" => two_pin(Element::Resistor { ohms: 100_000.0 }),
+            // A small mismatch starts the two otherwise identical stages at different times.
+            "R4" => two_pin(Element::Resistor { ohms: 91_000.0 }),
+            "C1" | "C2" => two_pin(Element::Capacitor { farads: 4.7e-6 }),
+            "C3" => two_pin(Element::Capacitor { farads: 100e-9 }),
+            "C4" => two_pin(Element::Capacitor { farads: 10e-6 }),
+            "D1" | "D2" => two_pin(Element::Semiconductor { model: diode.model, parameters: diode.parameters.clone() }),
+            "Q1" | "Q2" => Model {
+                pins: vec!["3".into(), "1".into(), "2".into()],
+                element: Element::Semiconductor { model: npn.model, parameters: npn.parameters.clone() },
+            },
+            _ => continue,
+        };
+        models.insert(part.id.clone(), model);
+    }
+
+    let terminal = |pin: &str| TerminalRef { part: supply.clone(), terminal: pin.into() };
+    let source = VoltageSource {
+        dc: 5.0,
+        ac: 1.0,
+        phase_deg: 0.0,
+        wave: Wave::Pulse { low: 0.0, high: 3.3, delay: 0.01, rise: 100e-6, fall: 100e-6, width: 4.0, period: 5.0 },
+    };
+    let directive = Directive::Transient { step: 200e-6, stop: 3.0, start: 0.0, max_step: 200e-6 };
+    let samples = analyze(&netlist, &models, Some(&supply), &terminal("1"), &terminal("2"), Analysis::Configured { source, directive }).unwrap();
+    assert!(samples.axis.last().unwrap() >= &2.99);
+
+    let collector = |name| {
+        let index = netlist.nets.iter().position(|net| net.name == name).unwrap();
+        samples.net_volts[index].as_ref().unwrap()
+    };
+    let mut previous = 0;
+    let mut transitions = 0;
+    for (left, right) in collector("COL_A").iter().zip(collector("COL_B")) {
+        let difference = left.re - right.re;
+        let polarity = if difference > 1.0 {
+            1
+        } else if difference < -1.0 {
+            -1
+        } else {
+            continue;
+        };
+        transitions += usize::from(previous != 0 && polarity != previous);
+        previous = polarity;
+    }
+    assert!(transitions >= 4, "expected sustained collector alternation, got {transitions} transitions");
+}
+
 /// Each DC grid position has its own reading, and linear AC retains both requested endpoints.
 #[test]
 fn dc_sweep_and_ac_response_share_schematic_ports() {
