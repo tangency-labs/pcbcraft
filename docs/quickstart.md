@@ -294,6 +294,13 @@ changes leave snapping and each view's spacing unchanged. Schematic and PCB view
 remember their snap spacing separately, so changing one editor's grid does not
 replace the other's startup choice.
 
+Use **+** beside the project title to open
+another view. Select a tab to focus its pane or use **View layout** to arrange
+the panes in columns, rows or a grid. Double-click a split header to maximize
+that pane. **Restore split panes** returns to the previous layout.
+To close a pane, click **×** on its tab or middle-click the tab. The last
+view in the main window stays open.
+
 To compare views, choose **View → Split**, pan one pane, and select a symbol:
 the other pane highlights it while keeping its own selection. **View → Preferences**
 can also pan other views to reveal a selection. On desktop, **View → New window**
@@ -488,14 +495,13 @@ that view and leaves the other views in place. Select a symbol or a footprint ma
 check the counterpart's amber highlight. Each view keeps its own edit selection,
 zoom and position, with optional panning under **View → Preferences**.
 
-Both workspaces use the same **Browser**, with **Sheets** and **Boards** under the
-project. Ordinary clicks stay in the current workspace: document rows from the
-other workspace expand or collapse for inspection. To switch from a Browser row,
-right-click and choose **Open in Schematic** or **Open in PCB layout**. Object
-rows select and center within their workspace. On symbol, net and footprint rows, a
-double click or the **Zoom to Selection** context action also frames the object (a net
-row frames one of its wires, if the net has a wire on the sheet). Their **Show in…** context action explicitly opens another
-workspace. The workspace picker remains available.
+The **Browser** follows the focused pane. In Schematic, expand **Sheets** to find
+symbols and nets. In PCB Layout, expand **Boards** to find footprints, highlight
+nets or activate a board layer. Use the workspace picker to switch editors.
+Double-click a symbol, schematic net or footprint to frame it, or choose
+**Zoom to Selection** from its context menu. A schematic net frames one of its
+wires when available.
+
 In the board workspace, Properties shows its stored reference, value, definition
 and unit-aware coordinate readouts.
 
