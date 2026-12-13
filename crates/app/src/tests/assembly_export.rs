@@ -504,6 +504,8 @@ fn bom_table_compares_with_a_saved_file() {
     let symbol = h.state().session.project().unwrap().symbols()[0].id();
     edit(&mut h, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"value":"22k"}));
     assert!(h.query_by_label("No differences").is_none(), "the changed value is listed");
+    assert!(h.query_by_label("What changed").is_some());
+    assert!(h.query_by_label("Manufacturer").is_none(), "a column without any text is left out");
 
     std::fs::write(&path, "Part,Count\nR1,1\n").unwrap();
     h.state_mut().bom_file = Some(crate::assembly_export::FileJob::ready(&h.state().session, crate::assembly_export::read_bom_file(&path)));
