@@ -147,7 +147,8 @@ fn routes_straightened_together_keep_clear_of_each_other() {
 fn locked_and_unselected_segments_stay() {
     let mut s = routed_fixture();
     let tracks = route(&mut s, &[p(0, 40), p(0, 44), p(6, 44), p(6, 40), p(10, 40), p(10, 44), p(16, 44), p(16, 40)]);
-    run(&mut s, crate::SET_COPPER_LOCKED, json!({"tracks":[tracks[3]],"vias":[],"locked":true}));
+    let board = s.project().unwrap().board_target().unwrap().board;
+    run(&mut s, crate::SET_COPPER_LOCKED, json!({"board":board,"tracks":[tracks[3]],"vias":[],"locked":true}));
     let record = |s: &Session, id: Uuid| view(s).tracks().iter().find(|track| track.id == id).cloned();
     let (locked, unselected) = (record(&s, tracks[3]), record(&s, tracks[5]));
     let selected: Vec<Uuid> = tracks.iter().copied().filter(|&id| id != tracks[5]).collect();
@@ -172,6 +173,11 @@ fn a_whole_net_is_addressed_by_target_and_stays_in_its_zone() {
     let report = run(&mut s, STRAIGHTEN_TRACKS, params.clone())["straighten_tracks"].clone();
     assert_eq!(report["changed"], true, "{report}");
     assert!(report["nets"][0]["name"].is_string());
+    let reaches = |report: &Value| {
+        let ends = report["after"].as_array().unwrap().iter().flat_map(|track| [&track["start"], &track["end"]]);
+        ends.filter_map(|end| end["y_nm"].as_i64()).any(|end| end >= y_nm - MM / 2)
+    };
+    assert!(!reaches(&report), "nothing holds the detour yet: {report}");
     assert!(!report["removed"].as_array().unwrap().iter().any(|id| other.iter().any(|track| id == &json!(track))));
 
     // The zone lies around the far part of the detour only.
@@ -182,10 +188,7 @@ fn a_whole_net_is_addressed_by_target_and_stays_in_its_zone() {
         [corner(left - MM, middle - MM / 2), corner(right + MM, middle - MM / 2), corner(right + MM, middle + MM), corner(left - MM, middle + MM)];
     run(&mut s, crate::board::zones::ADD_ZONE, json!({"layer":layer,"target":target,"points":outline}));
     let report = run(&mut s, STRAIGHTEN_TRACKS, params)["straighten_tracks"].clone();
-    for track in report["after"].as_array().unwrap() {
-        let inside = |end: &str| track[end]["y_nm"].as_i64().unwrap() > middle - MM;
-        assert!(inside("start") || inside("end"), "{report}");
-    }
+    assert!(reaches(&report), "the route still connects the zone: {report}");
 }
 
 /// A request names tracks or one net, not both, and unknown tracks are refused unchanged.
