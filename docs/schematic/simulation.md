@@ -39,9 +39,14 @@ Select a source on the schematic and open **Properties → Simulation source**:
 | **Sine settings** | Offset, Amplitude, Frequency, Delay, Damping and Phase |
 | **SPICE parameters** | The same settings typed as a SPICE source clause, such as `DC 5 AC 1` |
 
-Voltage sources use volts and current sources use milliamps. A new voltage source starts as a
-0–5 V pulse that is high for 2 ms of every 10 ms. Choose **Apply changes** to save the settings
-with that source instance.
+The form displays voltage in volts, current in milliamps and time in the units beside each field.
+The SPICE parameters use volts, amps and seconds. For example, enter `DC 2m` for 2 mA or `2m`
+for a 2 ms pulse width.
+
+With a fresh setup, the first enabled source gets the default stimulus. If it is a voltage
+source, its transient waveform is a 0–5 V pulse that is high for 2 ms of every 10 ms. Other
+unconfigured sources start at zero. Choose **Apply changes** to save the settings with that
+source instance.
 
 ## Run an analysis
 
@@ -100,7 +105,8 @@ separate window. Choose the probe from the list above the chart. For a transient
 **Save Project** stores each sheet's analysis settings, playback speed and probes in the
 project folder (`simulation.json`) or `.pc` archive. Reopen the project and enter Simulation to
 restore them and run the analysis again. **Open setup** and **Save setup** import and export a
-separate `.pcsim` file.
+separate `.pcsim` file. Open the matching project and sheet before importing that file, since the
+saved probes refer to objects on that sheet.
 
 Through MCP, `simulation.set_setup` replaces a sheet's settings, probes and playback speed as
 one undoable edit. `schematic.set_symbol_fields` sets a source's `simulation_source`.

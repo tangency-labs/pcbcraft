@@ -91,7 +91,7 @@ in the browser.
 | Area | What works | Guide |
 | --- | --- | --- |
 | Schematics | Place parts from the Parts Catalog, draw and reshape orthogonal wires, buses and bus entries, mark unused pins, name nets with labels and power symbols, add text notes, lines and rectangles, use flat or hierarchical sheets, run an on-demand ERC report and export a vector PDF | [Editor guide](docs/editor-guide.md) |
-| PCB layout | Assign pinned footprints, review changes before applying them, draw a Board Outline, move, rotate and flip footprints, place tracks and through vias, route around fixed copper and route differential pairs, round track corners into arcs, draw copper zones with derived pours, add QR codes on silkscreen, import SVG or DXF artwork and outlines, highlight nets | [Layout guide](docs/pcb-layout-workflow.md) |
+| PCB layout | Assign pinned footprints, review changes before applying them, draw a Board Outline, move, rotate and flip footprints, place tracks and through vias, route around fixed copper, [route differential pairs over MCP](docs/pcb/route-planning.md#differential-pairs), round track corners into arcs, draw copper zones with derived pours, add QR codes on silkscreen, import SVG or DXF artwork and outlines, highlight nets | [Layout guide](docs/pcb-layout-workflow.md) |
 | Checks | DRC for shorts, copper clearance, track width, via annular rings, unrouted connections, board edges and courtyard overlap | [Check the board](docs/pcb-layout-workflow.md#check-the-board) |
 | Simulation | A desktop Simulation workspace on the schematic: DC operating point, DC sweep, AC response and transient analyses, with probes on the drawn circuit and bundled source, diode and transistor models | [Simulation](docs/schematic/simulation.md) |
 | Outputs | Gerber X2 copper (including poured zones), mask, paste, silkscreen and outline layers; plated and non-plated Excellon drill files with straight slots; optional Gerber X3 assembly layers and an IPC-D-356A test netlist, all in one archive; Specctra DSN export for external autorouters; vector PDF assembly drawings; a BOM and placement CSV from **Analyze → Reports → BOM**, with assembly variants from **Analyze → Reports → Variants** | [Manufacturing](docs/capabilities/manufacturing.md) |
@@ -167,7 +167,7 @@ uses, so a person and an agent edit one project model.
 | `crates/craft-agents` | Coding agents and model endpoints for the Assistant chat |
 | `crates/storage` | Native folder and archive I/O and publication |
 | `crates/geometry` · `crates/units` | Regions, solids and STEP behind a kernel-neutral API; units |
-| `crates/text` | Document text formatting and variable expansion |
+| `crates/text` | Document text formatting and variable-token recognition |
 | `crates/board-solid` | Read-only board substrate geometry and the STEP assembly writer |
 | `crates/kicad` · `crates/altium-ascii` | KiCad schematic reader; read-only Altium ASCII schematic reader |
 | `crates/appimage` | Packs and launches the Linux AppImage |
