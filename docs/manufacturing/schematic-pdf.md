@@ -52,7 +52,8 @@ retaining their original search text.
 `export` and `export_project` default to monochrome. Use `export_with_style`
 or `export_project_with_style` for an explicit `PrintStyle`. Monochrome is
 black on white; colour keeps frames black and uses fixed dark green for wires,
-dark blue for symbols and their fields, and plum for labels and sheet interfaces.
+dark blue for symbols and their fields, and plum for labels, sheet interfaces,
+text notes and sheet drawings.
 Paper knockouts remain white in both modes. Ink selection does not change the
 layout, stroke widths, text or links, and does not read the editor theme.
 

@@ -2,6 +2,16 @@ use super::{CoordinateFrame, Layer, LayerRole, Mark, PadMarks, add, charge, coor
 use crate::schematic::Point;
 use std::{collections::BTreeMap, sync::Arc};
 
+/// Most coordinates of one region contour outside a pour, its closing point included. The writer's
+/// longest is a filled board drawing; footprint circles are 96-sided.
+const MAX_REGION_COORDINATES: usize = crate::board::drawing::MAX_FILLED_POINTS + 1;
+/// Longest contour filled by ear clipping, whose work grows with the cube of its length. Longer
+/// contours use the pour sweep after the same crossing check, and both charge their work to the
+/// mark budget.
+const MAX_CLIPPED_COORDINATES: usize = 64;
+/// Edge tests or sweep visits charged as one mark of the review budget.
+const TESTS_PER_MARK: usize = 64;
+
 enum Aperture {
     Circle(i64),
     Rectangle([i64; 2]),
@@ -173,7 +183,18 @@ impl Plot {
                 if vertices.len() < 3 || vertices.first() != vertices.last() {
                     return Err("Gerber region is open".into());
                 }
-                vertices.pop();
+                vertices.dedup();
+                while vertices.len() > 1 && vertices.first() == vertices.last() {
+                    vertices.pop();
+                }
+                if vertices.len() >= MAX_CLIPPED_COORDINATES {
+                    charge(budget, vertices.len() * vertices.len() / 2 / TESTS_PER_MARK)?;
+                    if crosses_itself(&vertices) {
+                        return Err("Gerber region has crossing edges".into());
+                    }
+                    vertices.push(vertices[0]);
+                    return trapezoids(&[vertices], &mut self.marks, budget);
+                }
                 for triangle in triangulate(vertices)? {
                     add(&mut self.marks, Mark::Polygon(Box::new(triangle)), budget)?;
                 }
@@ -255,7 +276,8 @@ impl Plot {
         Ok(())
     }
 
-    /// Interpret a move, linear stroke, circular outline, flash or single-contour region vertex.
+    /// Interpret a move, linear stroke, circular outline, flash or single-contour region vertex,
+    /// refusing a region longer than [`MAX_REGION_COORDINATES`].
     /// An arc carries I/J offsets to its centre and becomes the display chords of its outline.
     fn draw(&mut self, record: &str, budget: &mut usize) -> Result<(), String> {
         let (position, operation) = record.split_once('D').ok_or("Expected explicit Gerber operation")?;
@@ -266,7 +288,8 @@ impl Plot {
         let p = xy(position, coordinate)?;
         let previous = self.at.replace(p);
         if let Some(region) = self.region.as_mut() {
-            if region.len() >= 64 || offset.is_some() || (if region.is_empty() { operation != "02*" } else { operation != "01*" }) {
+            if region.len() >= MAX_REGION_COORDINATES || offset.is_some() || (if region.is_empty() { operation != "02*" } else { operation != "01*" })
+            {
                 return Err("Unsupported Gerber region contour".into());
             }
             region.push(p);
@@ -567,9 +590,6 @@ fn flatten(contour: &mut Vec<Point>, start: Point, end: Point, center: Point, cl
 /// Staggered holes can still keep many edges active in every band, so the sweep charges the
 /// mark budget for its active-edge visits as it goes and stops as soon as the budget runs out.
 pub(super) fn trapezoids(contours: &[Vec<Point>], marks: &mut Vec<Mark>, budget: &mut usize) -> Result<(), String> {
-    /// Active-edge visits charged as one mark, which bounds the sweep to this many visits per
-    /// unit of the review budget.
-    const VISITS_PER_MARK: usize = 64;
     struct Edge {
         low: Point,
         high: Point,
@@ -612,8 +632,8 @@ pub(super) fn trapezoids(contours: &[Vec<Point>], marks: &mut Vec<Mark>, budget:
             next += 1;
         }
         visits += active.len();
-        charge(budget, visits / VISITS_PER_MARK)?;
-        visits %= VISITS_PER_MARK;
+        charge(budget, visits / TESTS_PER_MARK)?;
+        visits %= TESTS_PER_MARK;
         let middle = (bottom as f64 + top as f64) / 2.;
         active.sort_by(|&a, &b| x_at(&edges[a], middle).total_cmp(&x_at(&edges[b], middle)));
         let (mut spans, mut winding, mut left) = (Vec::new(), 0, 0);
@@ -654,7 +674,7 @@ pub(super) fn trapezoids(contours: &[Vec<Point>], marks: &mut Vec<Mark>, budget:
     Ok(())
 }
 
-/// Compare each pair of nonconsecutive edges in a short closed contour.
+/// Compare each pair of nonconsecutive edges in a closed contour without repeated points.
 /// Strictly opposite turns on both edges detect crossings between their interiors.
 fn crosses_itself(points: &[Point]) -> bool {
     let edges = points.iter().copied().zip(points.iter().copied().cycle().skip(1));

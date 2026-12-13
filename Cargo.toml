@@ -18,6 +18,7 @@ pcbcraft-kicad = { path = "crates/kicad" }
 pcbcraft-mcp = { path = "crates/mcp" }
 pcbcraft-storage = { path = "crates/storage" }
 pcbcraft-units = { path = "crates/units" }
+pcbcraft-text = { path = "crates/text" }
 solidcraft-ui-text = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
 solidcraft-ui-kit = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
 solidcraft-ui-registry = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
