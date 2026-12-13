@@ -211,6 +211,7 @@ pub(crate) fn sync_tied_zones(previous: &Project, next: &mut Project) -> Result<
     }
     let maybe_outline_changed = previous.board.drawings != next.board.drawings
         || previous.board.outline != next.board.outline
+        || previous.board.setup != next.board.setup
         || previous.board.footprints != next.board.footprints
         || previous.board.definitions != next.board.definitions;
     if !maybe_outline_changed {

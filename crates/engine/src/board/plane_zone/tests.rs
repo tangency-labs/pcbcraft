@@ -1034,3 +1034,234 @@ fn tied_plane_refuses_curved_board_outline_atomically() {
     }
     assert_eq!(view(&s).zones().len(), 1);
 }
+
+/// Changing technical layer purposes through `pcb.set_board_setup` / `pcb.preview_board_setup`
+/// can change or remove the effective Board Outline. `sync_tied_zones` must regenerate tied
+/// planes in the same undo step on a valid straight-outline swap, and refuse outline removal,
+/// multi-exterior promotion, or curved-outline promotion atomically.
+#[test]
+fn tied_plane_syncs_and_refuses_on_board_setup_outline_layer_changes() {
+    use crate::{SET_BOARD_SETUP, board::setup::preview::PREVIEW_BOARD_SETUP};
+
+    let (mut s, layer, _, _) = fixture();
+    let board = view(&s).target.board;
+    drawing(&mut s, &STOCK, true);
+    let outline_layer = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let mech_layer = Uuid::from_u128(0x5e70_0001);
+    let curved_mech_layer = Uuid::from_u128(0x5e70_0002);
+
+    // Create a tied plane with 0.5 mm pullback on STOCK ([-5..25, -5..35]).
+    let mut args = params(&s, layer, Options { connection: Connection::Solid, ..Options::default() });
+    args["pullback_nm"] = json!(500_000);
+    args["tie_to_outline"] = json!(true);
+    let review = preview(&mut s, &args);
+    accept(&mut s, args, &review);
+    let initial_points = view(&s).zones()[0].points.clone();
+    assert_eq!(
+        initial_points,
+        [
+            Point { x_nm: -4_500_000, y_nm: -4_500_000 },
+            Point { x_nm: 24_500_000, y_nm: -4_500_000 },
+            Point { x_nm: 24_500_000, y_nm: 34_500_000 },
+            Point { x_nm: -4_500_000, y_nm: 34_500_000 },
+        ]
+    );
+
+    // Add two Mechanical layers via pcb.set_board_setup (outline unchanged -> succeeds cleanly).
+    let mut base_setup = serde_json::to_value(view(&s).setup().unwrap()).unwrap();
+    base_setup["layers"].as_array_mut().unwrap().push(json!({
+        "id": mech_layer,
+        "name": "Mechanical 1",
+        "purpose": "mechanical",
+    }));
+    base_setup["layers"].as_array_mut().unwrap().push(json!({
+        "id": curved_mech_layer,
+        "name": "Mechanical 2",
+        "purpose": "mechanical",
+    }));
+    s.apply(SET_BOARD_SETUP, &json!({"board":board,"expected_revision":s.revision(),"setup":base_setup})).unwrap();
+    assert_eq!(view(&s).zones()[0].points, initial_points);
+
+    // Draw a second valid straight closed outline on mech_layer ([0..40, 0..20]).
+    let alt_outline = [[0, 0], [40_000_000, 0], [40_000_000, 20_000_000], [0, 20_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(
+        ADD_DRAWING,
+        &json!({
+            "board": board,
+            "expected_revision": s.revision(),
+            "layer": mech_layer,
+            "points": alt_outline,
+            "closed": true,
+            "stroke_nm": 100_000,
+        }),
+    )
+    .unwrap();
+
+    // Draw a two-vertex circular drawing on curved_mech_layer.
+    s.apply(
+        ADD_DRAWING,
+        &json!({
+            "board": board,
+            "expected_revision": s.revision(),
+            "layer": curved_mech_layer,
+            "points": [Point { x_nm: 0, y_nm: 10_000_000 }, Point { x_nm: 20_000_000, y_nm: 10_000_000 }],
+            "arcs": [
+                {"edge": 0, "center": Point { x_nm: 10_000_000, y_nm: 10_000_000 }, "direction": "clockwise"},
+                {"edge": 1, "center": Point { x_nm: 10_000_000, y_nm: 10_000_000 }, "direction": "clockwise"},
+            ],
+            "closed": true,
+            "stroke_nm": 100_000,
+        }),
+    )
+    .unwrap();
+    assert_eq!(view(&s).zones()[0].points, initial_points);
+
+    let setup_with_purposes = |s: &Session, outline_p: &str, mech_p: &str, curved_p: &str| {
+        let mut setup = serde_json::to_value(view(s).setup().unwrap()).unwrap();
+        for entry in setup["layers"].as_array_mut().unwrap() {
+            let id = entry["id"].as_str().unwrap();
+            if id == outline_layer.to_string() {
+                entry["purpose"] = json!(outline_p);
+            } else if id == mech_layer.to_string() {
+                entry["purpose"] = json!(mech_p);
+            } else if id == curved_mech_layer.to_string() {
+                entry["purpose"] = json!(curved_p);
+            }
+        }
+        setup
+    };
+
+    // 1. Reclassifying the Outline layer to Mechanical leaves no Board Outline -> preview + apply refuse.
+    let no_outline = setup_with_purposes(&s, "mechanical", "mechanical", "mechanical");
+    let preview_reply =
+        s.apply(PREVIEW_BOARD_SETUP, &json!({"board":board,"expected_revision":s.revision(),"setup":no_outline})).unwrap();
+    assert_eq!(preview_reply["board_setup_preview"]["can_apply"], json!(false));
+    assert!(
+        preview_reply["board_setup_preview"]["refusal"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Cannot update outline-tied plane zone")
+    );
+    let err = refuses(&mut s, SET_BOARD_SETUP, &json!({"board":board,"expected_revision":s.revision(),"setup":no_outline})).to_string();
+    assert!(err.contains("Cannot update outline-tied plane zone"), "{err}");
+    assert_eq!(view(&s).zones()[0].points, initial_points);
+
+    // 2. Promoting mech_layer to Outline alongside the existing Outline creates two exteriors -> refuses.
+    let multi_outline = setup_with_purposes(&s, "outline", "outline", "mechanical");
+    let preview_reply =
+        s.apply(PREVIEW_BOARD_SETUP, &json!({"board":board,"expected_revision":s.revision(),"setup":multi_outline})).unwrap();
+    assert_eq!(preview_reply["board_setup_preview"]["can_apply"], json!(false));
+    let err = refuses(&mut s, SET_BOARD_SETUP, &json!({"board":board,"expected_revision":s.revision(),"setup":multi_outline})).to_string();
+    assert!(err.contains("Cannot update outline-tied plane zone"), "{err}");
+    assert_eq!(view(&s).zones()[0].points, initial_points);
+
+    // 3. Swapping curved_mech_layer to Outline -> refuses curved outline atomically.
+    let curved_outline = setup_with_purposes(&s, "mechanical", "mechanical", "outline");
+    let preview_reply =
+        s.apply(PREVIEW_BOARD_SETUP, &json!({"board":board,"expected_revision":s.revision(),"setup":curved_outline})).unwrap();
+    assert_eq!(preview_reply["board_setup_preview"]["can_apply"], json!(false));
+    assert!(
+        preview_reply["board_setup_preview"]["refusal"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("needs a Board Outline of straight edges")
+    );
+    let err = refuses(&mut s, SET_BOARD_SETUP, &json!({"board":board,"expected_revision":s.revision(),"setup":curved_outline})).to_string();
+    assert!(err.contains("needs a Board Outline of straight edges"), "{err}");
+    assert_eq!(view(&s).zones()[0].points, initial_points);
+
+    // 4. Swapping Outline <-> mech_layer switches to [0..40, 0..20] and regenerates tied zone in one undo step.
+    let swapped = setup_with_purposes(&s, "mechanical", "outline", "mechanical");
+    let preview_reply =
+        s.apply(PREVIEW_BOARD_SETUP, &json!({"board":board,"expected_revision":s.revision(),"setup":swapped})).unwrap();
+    assert_eq!(preview_reply["board_setup_preview"]["can_apply"], json!(true));
+    let before_rev = s.revision();
+    s.apply(SET_BOARD_SETUP, &json!({"board":board,"expected_revision":before_rev,"setup":swapped})).unwrap();
+    assert_eq!(s.revision(), before_rev + 1);
+    let swapped_points = vec![
+        Point { x_nm: 500_000, y_nm: 500_000 },
+        Point { x_nm: 39_500_000, y_nm: 500_000 },
+        Point { x_nm: 39_500_000, y_nm: 19_500_000 },
+        Point { x_nm: 500_000, y_nm: 19_500_000 },
+    ];
+    assert_eq!(view(&s).zones()[0].points, swapped_points);
+
+    // One undo restores both board setup and tied plane geometry; redo restores both again.
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(view(&s).zones()[0].points, initial_points);
+    assert_eq!(
+        view(&s).setup().unwrap().layers().iter().find(|l| l.id == outline_layer).unwrap().purpose,
+        LayerPurpose::Outline
+    );
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(view(&s).zones()[0].points, swapped_points);
+    assert_eq!(
+        view(&s).setup().unwrap().layers().iter().find(|l| l.id == mech_layer).unwrap().purpose,
+        LayerPurpose::Outline
+    );
+}
+
+/// `pcb.set_outline_dimension` regenerates outline-tied planes in the same undo step and runs
+/// the same tied-plane validation during `dry_run: true` as during apply.
+#[test]
+fn tied_plane_syncs_and_refuses_on_outline_dimension_edits() {
+    use crate::board::drawing::dimensions::SET_OUTLINE_DIMENSION;
+
+    let (mut s, layer, _, _) = fixture();
+    let board = view(&s).target.board;
+    drawing(&mut s, &STOCK, true);
+    let outline_id = view(&s).drawings()[0].id;
+    let mut args = params(&s, layer, Options { connection: Connection::Solid, ..Options::default() });
+    args["pullback_nm"] = json!(500_000);
+    args["tie_to_outline"] = json!(true);
+    let review = preview(&mut s, &args);
+    accept(&mut s, args, &review);
+    let before_points = view(&s).zones()[0].points.clone();
+
+    // Shrinking width to 0.8 mm collapses a 0.5 mm pullback: both dry_run and apply refuse atomically.
+    for dry_run in [true, false] {
+        let err = refuses(
+            &mut s,
+            SET_OUTLINE_DIMENSION,
+            &json!({
+                "board": board,
+                "expected_revision": s.revision(),
+                "drawing": outline_id,
+                "dimension": "width",
+                "value_nm": 800_000,
+                "anchor": "min",
+                "dry_run": dry_run,
+            }),
+        )
+        .to_string();
+        assert!(err.contains("Pullback"), "dry_run={dry_run}: {err}");
+        assert_eq!(view(&s).zones()[0].points, before_points);
+    }
+
+    // Widening STOCK from 30 mm (x=-5..25) to 40 mm (x=-5..35) with anchor="min" updates tied zone in one step.
+    let before_rev = s.revision();
+    s.apply(
+        SET_OUTLINE_DIMENSION,
+        &json!({
+            "board": board,
+            "expected_revision": before_rev,
+            "drawing": outline_id,
+            "dimension": "width",
+            "value_nm": 40_000_000,
+            "anchor": "min",
+        }),
+    )
+    .unwrap();
+    assert_eq!(s.revision(), before_rev + 1);
+    assert_eq!(
+        view(&s).zones()[0].points,
+        [
+            Point { x_nm: -4_500_000, y_nm: -4_500_000 },
+            Point { x_nm: 34_500_000, y_nm: -4_500_000 },
+            Point { x_nm: 34_500_000, y_nm: 34_500_000 },
+            Point { x_nm: -4_500_000, y_nm: 34_500_000 },
+        ]
+    );
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(view(&s).zones()[0].points, before_points);
+}
