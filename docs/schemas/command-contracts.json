@@ -12951,6 +12951,9 @@
                       }
                     ]
                   },
+                  "test_netlist": {
+                    "type": "boolean"
+                  },
                   "units": {
                     "enum": [
                       "mm",
@@ -13000,6 +13003,19 @@
           },
           "dry_run": {
             "type": "boolean"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "pcb.export_specctra_dsn": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
           }
         },
         "required": [],
@@ -25905,6 +25921,9 @@
                         "type": "object"
                       }
                     ]
+                  },
+                  "test_netlist": {
+                    "type": "boolean"
                   },
                   "units": {
                     "enum": [
