@@ -1187,8 +1187,8 @@ fn groups_with_island_area_limits_keep_formats_73_81_and_82() {
     assert!(round_trips(&removed));
 }
 
-/// A pair member or a pair skew limit alone saves the board as format 92, which older builds
-/// report as newer. Other headers refuse both, format 92 requires one, and a group without
+/// A pair member or a pair skew limit alone saves the board as format 93, which older builds
+/// report as newer. Other headers refuse both, format 93 requires one, and a group without
 /// either returns to its earlier format and bytes.
 #[test]
 fn pair_matching_saves_under_its_own_board_format() {
@@ -1231,4 +1231,21 @@ fn pair_matching_saves_under_its_own_board_format() {
         session.execute(UPDATE, &args).unwrap();
         assert_eq!(save(&session), plain, "{field}");
     }
+
+    // A parallel run limit is kept with a pair member, and is what remains when the pair is removed.
+    let limit = json!([{"classes":[null,null],"layers":"same","gap_nm":300_000,"length_nm":20_000_000}]);
+    let rules = json!({"rules":crate::board::rules::Values::default(),"parallel_runs":limit,"expected_revision":session.revision()});
+    session.execute(crate::board::rules::SET_RULES, &rules).unwrap();
+    let limited = save(&session);
+    let mut both = args.clone();
+    both["members"] = json!([pair_member(pair), member(nets[2]), member(nets[3])]);
+    both["expected_revision"] = json!(session.revision());
+    session.execute(UPDATE, &both).unwrap();
+    let saved = save(&session);
+    assert!(relabel(&saved, "pcbcraft-board/93", "pcbcraft-board/92").contains("require board format pcbcraft-board/93"));
+    assert_eq!(decode_documents(&saved).unwrap().board.rules.as_ref().unwrap().parallel_runs.len(), 1);
+    args["expected_revision"] = json!(session.revision());
+    session.execute(UPDATE, &args).unwrap();
+    assert_eq!(save(&session), limited);
+    assert!(relabel(&limited, "pcbcraft-board/92", "pcbcraft-board/71").contains("parallel run limits require board format"));
 }
