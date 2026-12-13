@@ -235,6 +235,27 @@ fn notes_beside_marked_fields_are_left_out() {
     assert_eq!(brief(&changes(&mut s, json!({"before_bom":substituted}))), own(&[]));
 }
 
+/// A project may itself use both the plain and the marked names. Its file compared at once has no
+/// changes, and an edit to either field is reported.
+#[test]
+fn fields_with_plain_and_marked_names_are_all_compared() {
+    let Schematic { mut s, .. } = schematic();
+    let symbol = s.project().unwrap().symbols()[2].id();
+    let fields = |plain: &str, marked: &str| {
+        json!({"8d1e3a2c-0000-4000-8000-000000000011":{"name":"Substitution","value":plain},
+            "8d1e3a2c-0000-4000-8000-000000000012":{"name":"Electrical suitability","value":plain},
+            "8d1e3a2c-0000-4000-8000-000000000013":{"name":"Substitution (custom field)","value":marked},
+            "8d1e3a2c-0000-4000-8000-000000000014":{"name":"Electrical suitability (custom field)","value":marked}})
+    };
+    crate::board::assembly::tests::metadata(&mut s, &symbol, fields("original", "a"), &[]);
+    let before = saved(&mut s, "csv", false);
+    assert_eq!(brief(&changes(&mut s, json!({"before_bom":before}))), own(&[]));
+    for (plain, marked) in [("edited", "a"), ("original", "b")] {
+        crate::board::assembly::tests::metadata(&mut s, &symbol, fields(plain, marked), &[]);
+        assert_eq!(brief(&changes(&mut s, json!({"before_bom":before}))), own(&[("changed", "R3", "R3")]));
+    }
+}
+
 /// A grouped file keeps a designator with a comma apart, so the file can be compared again.
 #[test]
 fn a_grouped_file_with_a_comma_in_a_designator_reads_back() {
