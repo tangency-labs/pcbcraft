@@ -16,6 +16,8 @@ enum Action {
     Open,
     #[cfg(not(target_arch = "wasm32"))]
     ImportKiCad,
+    /// Import SVG or DXF artwork onto the open board.
+    ImportArtwork,
     Save,
     SaveAs,
     CloseProject,
@@ -79,7 +81,10 @@ impl PcbApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         rows.insert(3, ("home:import_kicad", "Import…", String::new(), file_ready, Some(Action::ImportKiCad)));
-        let first_save = if IN_BROWSER { 3 } else { 4 };
+        let can_import_artwork = self.can_import_artwork();
+        let artwork_row = if IN_BROWSER { 3 } else { 4 };
+        rows.insert(artwork_row, ("home:import_artwork", "Import Artwork…", String::new(), can_import_artwork, Some(Action::ImportArtwork)));
+        let first_save = artwork_row + 1;
         #[cfg(not(target_arch = "wasm32"))]
         if self.session.project().is_none() {
             rows.push(("home:recovery", "Recover unsaved work…", String::new(), file_ready, Some(Action::Recovery)));
@@ -97,6 +102,9 @@ impl PcbApp {
                 home::separator(ui);
             }
             let row = home::nav_row(ui, id, label, &shortcut, picked.is_none(), enabled);
+            if picked == Some(Action::ImportArtwork) {
+                pcbcraft_chrome::automation::publish_enabled(ui, &row, id, enabled);
+            }
             #[cfg(not(target_arch = "wasm32"))]
             if matches!(picked, Some(Action::ImportKiCad | Action::Recovery)) {
                 pcbcraft_chrome::automation::publish_enabled(ui, &row, id, enabled);
@@ -234,6 +242,7 @@ impl PcbApp {
             Action::Open => self.open_project_file(ctx),
             #[cfg(not(target_arch = "wasm32"))]
             Action::ImportKiCad => self.request_kicad_import(ctx),
+            Action::ImportArtwork => self.open_artwork_import(),
             Action::Save => {
                 self.home = false;
                 self.primary_save(ctx);

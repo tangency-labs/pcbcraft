@@ -160,7 +160,9 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         let id = command.id;
         // These are independent expectations, not derived from the production access policy.
         let params = match id {
-            netlist::EXPORT_BOARD_NETLIST | CHECK_ASSEMBLY | board::fill::INSPECT_FILL => json!({"board":board}),
+            netlist::EXPORT_BOARD_NETLIST | CHECK_ASSEMBLY | board::fill::INSPECT_FILL | board::specctra::EXPORT_SPECCTRA_DSN => {
+                json!({"board":board})
+            }
             netlist::COMPARE_NETLIST => json!({"netlist":netlist_text}),
             board::fabrication::review::connectivity::CHECK_CONNECTIVITY => {
                 // A read: both hosts check the same generated files and give the same report.
@@ -328,6 +330,9 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 }
                 continue;
             }
+            // A read: without stackup thicknesses both hosts report the same missing inputs;
+            // the estimates are in board::impedance::command::tests.
+            board::impedance::ESTIMATE_IMPEDANCE => json!({"board":board,"side":"front","width_nm":300_000,"cover":"none"}),
             board::route::PLAN_ROUTE => json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":1_000_000,"y_nm":0},"layer":layer}),
             board::route_quality::ROUTE_QUALITY => json!({"limit":10}),
             board::placement_report::PLACEMENT_REPORT => {

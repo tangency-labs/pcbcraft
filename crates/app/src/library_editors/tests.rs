@@ -74,7 +74,7 @@ fn symbol_editor_edits_semiconductor_parameters_as_one_revision() {
     let doc = &h.state().library_editors.documents[&id];
     assert_eq!(doc.session.revision(), revision + 1);
     let updated = doc.session.snapshot();
-    assert_eq!(updated.native().unwrap()["simulation"]["parameters"], json!({"BF":"150","IS":"10f"}));
+    assert_eq!(updated.native().unwrap()["simulation"]["parameters"], json!({"BF":"150","CJC":"4p","CJE":"8p","IS":"10f"}));
     assert_eq!(updated.native().unwrap()["simulation"]["terminals"], json!(["C", "B", "E"]));
     assert_eq!(definition.simulation.as_ref().unwrap().parameters["BF"], "100");
     assert!(h.state().session.project().is_none());
@@ -312,6 +312,90 @@ fn named_assembly_label_controls_publish_and_apply_through_ui_handles() {
     click_handle(&mut h, &format!("{base}:assembly_label:reset"));
     click_handle(&mut h, &format!("{base}:apply"));
     assert_eq!(h.state().library_editors.documents[&id].session.snapshot().assembly_label, None);
+}
+
+/// The Fill choice for closed silkscreen footprint artwork and its Unfilled and Solid options
+/// publish stable live MCP targets, and named UI input fills the artwork through Apply.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn footprint_artwork_fill_publishes_and_applies_through_ui_handles() {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600.0, 950.0));
+    crate::tests::resistor_at_origin(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"footprint"})).unwrap();
+    h.run();
+
+    let command = |h: &mut Harness<'_, PcbApp>, id: &str, params: Value| -> Value {
+        let ctx = h.ctx.clone();
+        let result = pcbcraft_mcp::live::call_editor(
+            &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+            &json!({"method":"engine.execute","params":{"command":id,"params":params}}),
+        )
+        .unwrap();
+        if let Some(live) = &h.state().live_control {
+            let owner = live.automation_owner(false, live.current());
+            h.state_mut().automation.authorize(owner);
+        }
+        result
+    };
+    let finish = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..130 {
+            let ctx = h.ctx.clone();
+            let mut input = std::mem::take(h.input_mut());
+            h.state_mut().automation_input(&ctx, &mut input);
+            *h.input_mut() = input;
+            h.step();
+            if !h.state().automation.busy() {
+                assert_eq!(command(h, "ui.inspect", json!({}))["operation"]["state"], "completed");
+                return;
+            }
+        }
+        panic!("UI input did not finish");
+    };
+    let click_handle = |h: &mut Harness<'_, PcbApp>, handle: &str| {
+        command(h, "ui.click", json!({"window":0,"target":{"handle":handle}}));
+        finish(h);
+        h.run();
+    };
+
+    let id = h.state().library_editors.active.unwrap();
+    let revision = h.state().library_editors.documents[&id].session.revision();
+    let mark = json!({"type":"artwork","artwork":{"purpose":"silkscreen","graphic":{
+        "geometry":{"type":"polyline","closed":true,"points":[
+            {"x_nm":-1_700_000,"y_nm":-1_500_000},{"x_nm":-1_100_000,"y_nm":-1_500_000},{"x_nm":-1_700_000,"y_nm":-900_000}]},
+        "stroke_nm":120_000,"fill":"none"}}});
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .run_window_command(
+            &ctx,
+            "app.library_edit",
+            &json!({"document":id,"expected_revision":revision,"action":{"operation":"insert","primitive":mark}}),
+        )
+        .unwrap();
+    let object = *h.state().library_editors.documents[&id].session.snapshot().objects.keys().next_back().unwrap();
+    h.state_mut().run_window_command(&ctx, "app.library_view", &json!({"document":id,"selected":object})).unwrap();
+    h.run();
+
+    let view = h.state().views.active.id().0;
+    let fill = format!("definition_properties:{view}:main:{object}:field:artwork.graphic.fill");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":fill}));
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    assert!(names.contains(&fill.as_str()), "missing the Fill handle in {names:?}");
+
+    click_handle(&mut h, &fill);
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{fill}:")}));
+    let mut names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, [format!("{fill}:none"), format!("{fill}:solid")], "Fill offers exactly None and Solid");
+    click_handle(&mut h, &format!("{fill}:solid"));
+    click_handle(&mut h, &format!("definition_properties:{view}:main:{object}:apply"));
+    let snapshot = h.state().library_editors.documents[&id].session.snapshot();
+    let pcbcraft_engine::authoring::Primitive::Artwork { artwork } = &snapshot.objects[&object] else { panic!("expected artwork") };
+    assert_eq!(artwork.graphic.fill, pcbcraft_engine::library_graphics::Fill::Solid);
+    assert_eq!(snapshot.export_native().unwrap()["format"], "pcbcraft-footprint/23");
 }
 /// Project and definition Browsers share row geometry and disclosure controls. Folding a
 /// definition retains its selected primitive and both document histories at normal/compact widths.
@@ -1065,6 +1149,50 @@ fn the_inactive_definition_pane_bar_keeps_focus() {
     crate::tests::same_frame_click(&mut h, at);
     assert_eq!(h.state().views.active.id(), active);
     assert!((zoom(&h) - (before * 1.25).round()).abs() <= 1.0, "{before} -> {}", zoom(&h));
+}
+
+/// Release a tab and press Undo in the same frame. Only the newly focused definition
+/// should consume the shortcut, even when both histories have an edit to undo.
+#[test]
+fn definition_history_follows_same_frame_tab_focus() {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600., 850.));
+    let app = h.state_mut();
+    app.new_library_item(Kind::Footprint);
+    let first = app.library_editors.active.unwrap();
+    let second = app.library_editors.open(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    app.place_library_document(&Context::default(), second, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+    for id in [first, second] {
+        app.library_editors.edit(id, 0, Action::Delete { objects: vec![3] }).unwrap();
+    }
+    h.run();
+    assert_eq!(h.state().library_editors.active, Some(second));
+    let chip = h.state().view_chips().into_iter().find(|chip| !chip.active).unwrap();
+    let pos = h.get_by_label(&format!("Focus {}", chip.title)).rect().center();
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.event(egui::Event::PointerMoved(pos));
+    h.run();
+    // The harness event queue normally advances one frame per event.
+    let undo = |pressed| egui::Event::Key {
+        key: egui::Key::Z,
+        physical_key: Some(egui::Key::Z),
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    };
+    h.input_mut().events.extend([button(true), button(false), undo(true), undo(false)]);
+    h.run();
+    let editors = &h.state().library_editors;
+    assert_eq!(
+        editors.active,
+        Some(first),
+        "tab at {pos:?}, blocked {}, active view {:?}, revisions {:?}",
+        h.state().navigation_blocked(),
+        h.state().views.active.id(),
+        [first, second].map(|id| editors.documents[&id].session.revision())
+    );
+    assert!(editors.documents[&first].session.can_redo());
+    assert_eq!(editors.documents[&second].session.revision(), 1);
 }
 
 /// Two views share one definition/history while selection, camera, panels and fields stay

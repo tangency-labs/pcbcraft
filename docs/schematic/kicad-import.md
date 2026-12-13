@@ -49,12 +49,24 @@ Importing the same source files again gives the same project: the IDs the
 import creates for the project, sheets, board, layers, fields and records
 without a KiCad UUID are derived from the source content, so a second import
 into a fresh destination writes the same folder names, file names and bytes.
-A change to a schematic source file changes all of those derived IDs. A change
-only to the board source file changes the board-derived IDs, including the
-library that pins the imported footprints, and leaves the project, sheet and
-schematic IDs unchanged. The board-derived IDs also cover what the importer
-resolves outside the source text: a change to the bytes of a referenced local
-3D model file (its SHA-256) changes the footprint library pin too. The guarantee covers imports into a
+A change to a schematic source file changes all of those derived IDs.
+
+A change only to the board file, imported with the same schematic, leaves the
+project, sheet and schematic IDs unchanged and keeps every board ID it doesn't
+touch, so the saved files differ only where the board does
+([#1110](https://github.com/tangency-labs/pcbcraft/issues/1110)):
+
+| ID | Changes when |
+| --- | --- |
+| Board (and its folder name), rule set | The project ID changes |
+| Layers, stackup, materials | The copper layers, physical stackup, finished thickness or use of adhesive layers change |
+| Tracks, arcs, vias and zones with a KiCad ID | That KiCad ID changes; older 8-digit IDs count too |
+| Other tracks, arcs, vias and zones; board drawings | That record's own content changes. Identical records are told apart by their order |
+| Nets saved for zones and vias | The pad that identifies the net changes |
+| Footprint library pin | Any imported footprint, or the bytes (SHA-256) of a resolved 3D model, changes. Moving a footprint or track does not change it |
+
+A standalone board import derives its project ID from the whole board text, so
+there every derived ID changes with any edit. The guarantee covers imports into a
 fresh destination: importing into an open session keeps that session's ID
 allocation watermark, so IDs are never reused after Undo. IDs created by later
 edits stay random.
@@ -210,8 +222,10 @@ setting. When board editing is enabled, select a label in PCB Layout to edit
 its content in Properties or drag it to move it. The circular-track restriction
 above also applies to label selection and editing. Layout and Gerber export
 both draw the PCBcraft Technical stroke font. The import report identifies
-omitted text boxes, custom fonts, stylized or hidden text, variable expressions,
-overbar, superscript and subscript markup, and text on other artwork layers.
+omitted text boxes, custom fonts, stylized or hidden text, and text on other artwork layers.
+Overbar (`~{RESET}`), superscript (`V^{2}`) and subscript (`V_{out}`) formatting
+are preserved as editable expressions and rendered in supported text surfaces.
+See [document text expressions](text-expressions.md) for variable lookup and limits.
 Standard footprint reference text on the mounting-side silkscreen imports as
 an editable printed reference. It follows the footprint and appears in Layout,
 3D, and Gerber export. It uses the PCBcraft Technical font and retains the
@@ -288,6 +302,7 @@ file, sheet occurrence, and contact coordinates.
 | No-connect marks on pins or wire ends | No-connect intent on that terminal or wire end |
 | Buses, 2.54 mm bus entries and local labels on a bus | [Buses, bus entries and bus labels](net-labels.md#bus-wires-and-entries). An entry's bus end is whichever end lies on a bus. None of them joins a net, so the import's net check runs without them |
 | Sheet text and text boxes | [Text notes](sheet-text.md), one per KiCad text, multi-line text included, with the source position, quarter-turn rotation, letter height and horizontal alignment. A note's lines are 1.61 letter heights apart, KiCad's stroke-font pitch, and top, centre or bottom justification places the whole block: the note is anchored on its first line with text, and blank lines before and after it keep their space. A text that one note can't hold (more than 64 lines or 2048 characters after wrapping) or whose later lines reach past the schematic area is split into one note per line at the same places and reported as "multi-line sheet texts split into one text note per line". A text box's text is anchored inside its margins, or on its centre when centred, and wrapped at spaces to its width; its border is left out. A box written in the older corner form, `(start ...) (end ...)`, imports as KiCad upgrades it: anchored at its start corner and sized to its end corner, in either order. The margins stay on the box's own sides when the box is turned or its size is negative, and default to half the border width plus 0.75 letter heights. Lines longer than a note's 128-character line limit wrap at spaces within the same note; a line that fits keeps its spaces as written. Hidden or slanted text, heights outside 0.1–10 mm (resized), lines outside the schematic area and lines past a sheet's 256 notes are reported |
+| Sheet polylines and rectangles | [Sheet drawings](sheet-graphics.md) at the source coordinates with their stroke width (0 takes the native 0.1524 mm default) and dash or dot pattern. Repeated points are dropped. Dash-dot patterns become dashed, fills are left off, widths outside 0.01–2 mm are resized and polylines over 64 points are split into lines sharing their end points; each of these is reported. Drawings without length, width or height, outside the schematic area or past a sheet's 1024 drawings are left out and reported |
 | The paper (`paper`), A4 to A1, landscape or portrait | The sheet's paper and orientation, its top-left corner at the origin the file measures from, so the drawing sits on the paper as in KiCad |
 
 ## What a refusal lists
@@ -424,8 +439,8 @@ the entry.
 
 ## What is left out, and reported
 
-Sheet drawings (lines, rectangles, circles, arcs and curves), which native sheets don't hold yet; images
-and tables; text markup and variables, kept as written; custom-field text positions,
+Sheet circles, arcs and curves, which native sheets don't hold yet; images
+and tables; unsupported text variables, kept visibly as written; custom-field text positions,
 which use the native defaults; alternate (De Morgan) body
 styles that place, name, type and hide their pins like the normal one, and any further
 styles; the alternate (De Morgan) body of a symbol that declares

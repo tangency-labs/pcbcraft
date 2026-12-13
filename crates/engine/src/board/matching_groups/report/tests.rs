@@ -396,6 +396,103 @@ fn path_members_are_measured_through_series_parts() {
     assert_eq!(evaluated["status"], "fail", "{evaluated:#}");
 }
 
+/// A board with a path member saves as format 89, which older builds report as newer. It keeps a
+/// solder mask rule beside it, refuses other headers, and requires the member; without path members
+/// the board returns to its earlier format and bytes.
+#[test]
+fn path_members_save_under_their_own_board_format() {
+    use crate::{
+        board::matching_groups::REMOVE,
+        persistence::{Documents, decode_documents, encode_documents},
+    };
+    let bytes = |session: &Session| encode_documents(session.snapshot().unwrap()).unwrap();
+    let board = |documents: &Documents| documents.iter().find(|(path, _)| path.ends_with("/board.json")).map(|(path, _)| path.clone()).unwrap();
+    let relabel = |documents: &Documents, format: &str| {
+        let path = board(documents);
+        let text = String::from_utf8(documents[&path].clone()).unwrap();
+        let start = text.find("pcbcraft-board/").unwrap();
+        let end = start + text[start..].find('"').unwrap();
+        let mut changed = documents.clone();
+        changed.insert(path, format!("{}{format}{}", &text[..start], &text[end..]).into_bytes());
+        decode_documents(&changed).unwrap_err()
+    };
+    let (mut session, ends, _) = two_paths(0);
+    let plain = bytes(&session);
+    let params = json!({"expected_revision":session.revision(),"name":"TX","members":[path(&ends[0]),path(&ends[1])],
+        "reference":null,"tolerance":{"kind":"absolute","length_nm":1_000_000}});
+    let created = session.execute(CREATE, &params).unwrap();
+    let grouped = bytes(&session);
+    let header = "\"format\": \"pcbcraft-board/89\"";
+    assert!(String::from_utf8_lossy(&grouped[&board(&grouped)]).contains(header));
+    assert!(relabel(&grouped, "pcbcraft-board/87").contains("path members require board format pcbcraft-board/89"));
+    assert!(relabel(&plain, "pcbcraft-board/89").contains("that format requires one"));
+
+    let values = json!(crate::board::rules::Values::default());
+    let target = view(&session).target.board;
+    let rules = json!({"board":target,"rules":values,"solder_mask":{"min_mask_sliver_nm":100_000},"expected_revision":session.revision()});
+    session.apply(crate::SET_RULES, &rules).unwrap();
+    let ruled = bytes(&session);
+    assert!(String::from_utf8_lossy(&ruled[&board(&ruled)]).contains(header));
+    let reopened = decode_documents(&ruled).unwrap();
+    assert!(reopened.board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule));
+    assert_eq!(encode_documents(reopened).unwrap(), ruled);
+
+    let set_follow = |session: &mut Session, mode: &str| {
+        session.execute("pcb.set_dimension_follow", &json!({"mode":mode,"expected_revision":session.revision()})).unwrap();
+    };
+    set_follow(&mut session, "keep_layout");
+    let combined = bytes(&session);
+    let combined_board = String::from_utf8_lossy(&combined[&board(&combined)]);
+    assert!(combined_board.contains("\"format\": \"pcbcraft-board/90\""));
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
+    session.open_snapshot(reopened);
+    set_follow(&mut session, "least_movement");
+    assert_eq!(bytes(&session), ruled);
+
+    session.apply(crate::SET_RULES, &json!({"board":target,"rules":null,"expected_revision":session.revision()})).unwrap();
+    assert_eq!(bytes(&session), grouped);
+
+    // A code selects format 91, which carries the path members too.
+    let silk = view(&session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Silkscreen).unwrap().id;
+    let code = json!({"layer":silk,"points":[{"x_nm":0,"y_nm":0}],"closed":false,
+        "code":{"symbology":"qr","content":"A1","module_nm":300_000},"expected_revision":session.revision()});
+    session.apply(crate::ADD_DRAWING, &code).unwrap();
+    let coded = bytes(&session);
+    assert!(String::from_utf8_lossy(&coded[&board(&coded)]).contains("\"format\": \"pcbcraft-board/91\""));
+    let reopened = decode_documents(&coded).unwrap();
+    assert!(crate::board::matching_groups::has_path_members(&reopened.board.matching_groups));
+    assert_eq!(encode_documents(reopened).unwrap(), coded);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(bytes(&session), grouped);
+    session.execute(REMOVE, &json!({"group":created["matching_group"]["id"],"expected_revision":session.revision()})).unwrap();
+    assert_eq!(bytes(&session), plain);
+}
+
+/// A board whose pad overrides were all reset keeps format 60 once its path members, saved and
+/// reopened in between, are removed.
+#[test]
+fn path_members_keep_the_pad_override_marker_across_a_reopen() {
+    use crate::{
+        board::matching_groups::REMOVE,
+        persistence::{decode_documents, encode_documents},
+    };
+    let (mut session, ends, _) = two_paths(0);
+    let mut project = (*session.snapshot().unwrap()).clone();
+    std::sync::Arc::make_mut(&mut project.board).pad_override_format = true;
+    session.open_snapshot(std::sync::Arc::new(project));
+    let flagged = encode_documents(session.snapshot().unwrap()).unwrap();
+    let params = json!({"expected_revision":session.revision(),"name":"TX","members":[path(&ends[0]),path(&ends[1])],
+        "reference":null,"tolerance":{"kind":"absolute","length_nm":1_000_000}});
+    let created = session.execute(CREATE, &params).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut session = Session::default();
+    session.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    session.execute(REMOVE, &json!({"group":created["matching_group"]["id"],"expected_revision":session.revision()})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), flagged);
+}
+
 /// A path member is checked when an edit adds it: the pads must differ, be placed and be on
 /// nets, and one chain of two-pad series parts must join them. Malformed pad addresses are
 /// shape errors. Every refusal leaves the revision unchanged.
@@ -596,4 +693,59 @@ fn tuning_toward_a_group_checks_the_member_before_the_target() {
     let error = tune(&mut session, long_track, &unrouted);
     assert!(error.contains("already within the group's 100000 nm tolerance"), "{error}");
     assert_eq!(session.revision(), revision + 1, "only the second route changed the board");
+}
+
+/// Adding paths chooses their series chains without reading copper, whatever the number of paths;
+/// the report is what prepares it, and it finds the same chains.
+#[test]
+fn adding_path_members_reads_no_copper() {
+    use crate::board::power::voltage_drop::graph::PREPARED;
+    let (mut session, ends, _) = two_paths(0);
+    let prepared = PREPARED.get();
+    let mut params = json!({"expected_revision":session.revision(),"name":"RGMII TX","members":[path(&ends[0]),path(&ends[1])],
+        "tolerance":{"kind":"absolute","length_nm":1_000_000}});
+    let group = session.execute(CREATE, &params).unwrap()["matching_group"]["id"].clone();
+    params["group"] = group.clone();
+    params["expected_revision"] = json!(session.revision());
+    params["members"] = json!([path(&ends[0]), path(&(ends[1].1.clone(), ends[1].0.clone()))]);
+    session.execute(crate::board::matching_groups::UPDATE, &params).unwrap();
+    params["expected_revision"] = json!(session.revision());
+    params["members"][1] = json!({"kind":"path","from":ends[0].0,"to":ends[1].1});
+    let error = session.execute(crate::board::matching_groups::UPDATE, &params).unwrap_err();
+    assert_eq!(error.details()["reason"], "no_series_chain");
+    assert!(error.to_string().contains("no chain of two-pad series parts joins net"), "{error}");
+    assert_eq!(PREPARED.get(), prepared, "an edit must not prepare board copper");
+
+    let report = session.execute(REPORT, &json!({"group":group})).unwrap();
+    assert_eq!(PREPARED.get(), prepared + 1);
+    assert_eq!(report["matching_group_report"]["groups"][0]["status"], "pass");
+}
+
+/// Removing a footprint a path ends at keeps the group and its member. The report names the path
+/// as unavailable, and the board still saves and reopens.
+#[test]
+fn a_path_member_outlives_its_removed_footprint() {
+    use crate::persistence::{decode_documents, encode_documents};
+    let (mut session, ends, _) = two_paths(0);
+    let params = json!({"expected_revision":session.revision(),"name":"RGMII TX","members":[path(&ends[0]),path(&ends[1])],
+        "tolerance":{"kind":"absolute","length_nm":1_000_000}});
+    let group = session.execute(CREATE, &params).unwrap()["matching_group"]["id"].clone();
+    let items = json!({"footprints":[ends[0].0["footprint"]]});
+    session.execute(crate::board::clipboard::DELETE, &json!({"items":items,"expected_revision":session.revision()})).unwrap();
+
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved);
+    for s in [&mut session, &mut reopened] {
+        let reply = s.execute(REPORT, &json!({"group":group})).unwrap();
+        let evaluated = &reply["matching_group_report"]["groups"][0];
+        assert_eq!(evaluated["status"], "incomplete", "{evaluated:#}");
+        let rows = evaluated["members"].as_array().unwrap();
+        let row = |ends: &(Value, Value)| rows.iter().find(|row| row["member"] == path(ends)).expect("every member is reported");
+        let lost = row(&ends[0]);
+        assert_eq!(lost["status"], "unavailable", "{lost:#}");
+        assert!(!lost["reasons"].as_array().unwrap().is_empty());
+        assert_eq!(row(&ends[1])["status"], "measured");
+    }
 }

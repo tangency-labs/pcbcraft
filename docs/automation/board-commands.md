@@ -294,6 +294,8 @@ per-file or project byte budget returns `cap_exceeded`. Each applied change has
 one Undo step, and none alters
 connectivity or copper. See the
 [native relationship contract](../formats/net-registry-storage.md#differential-pair-records).
+To route both tracks of a saved pair, pass its UUID to `pcb.route_pair`; see
+[Differential pairs](../pcb/route-planning.md#differential-pairs).
 
 ## Explicit net-class rules
 
@@ -303,7 +305,9 @@ project catalog with `expected_revision`, without creating a physical board.
 explicit `classes` and optional `other_classes` UUID sets with built-ins or an
 explicitly addressed `board`. Both queries return their data with `inspect: false`.
 See the [property, conflict and storage contract](../formats/net-classes.md) for examples
-and precedence. `nets.inspect_classes` discovers current typed targets without
+and precedence. Both authoring commands accept an optional sparse `thermal` object
+(`connection`, `thermal_gap_nm`, `spoke_width_nm`) that zone fill applies to pads
+of the class's nets; project inspection reports each zone's `effective_thermal`. `nets.inspect_classes` discovers current typed targets without
 promotion; with a target it returns bindings, origins and conflicts.
 `nets.find_class_candidates` previews authored names matching a `*`/`?` pattern
 and returns typed targets and current classes in strictly bounded pages
@@ -601,7 +605,8 @@ Parameters, all optional:
   coordinates, integer nanometres, edges included; `min` may not exceed `max`
   on either axis. Omit it for the whole sheet.
 - `kinds`: a nonempty list from `symbols`, `wires`, `junctions`, `net_labels`,
-  `hierarchical_labels`, `sheet_symbols`, `buses`, `bus_entries` and `texts`.
+  `hierarchical_labels`, `sheet_symbols`, `buses`, `bus_entries`, `texts` and
+  `graphics` (standalone lines and rectangles).
   Omit it for all of them.
 - `limit`, `max_bytes`, `offset` and `expected_revision`: the same page limits
   (default 200 records and 32,000 bytes of records, at least one record per
@@ -621,13 +626,13 @@ given. `record` is the sheet's own record from project inspection
 (`project.sheets[].schematic`), unchanged; it is wrapped because a symbol record
 already has a `kind` of its own (its definition). `kind` is `symbol`, `wire`,
 `junction`, `net_label`, `hierarchical_label`, `sheet_symbol`, `bus`,
-`bus_entry` or `text`. `relation` is `inside` when the item lies wholly in the
+`bus_entry`, `text` or `graphic`. `relation` is `inside` when the item lies wholly in the
 rectangle, otherwise `crossing`. Objects are ordered
 by kind in the list above, then in the sheet's stored order, and all pages read
 at one revision together give the result once each. A symbol meets the
 rectangle by the box of its drawn body and pin ends, a sheet symbol by its box,
-a wire or bus by its drawn path, and a junction, label, bus entry or text by
-its anchor point.
+a wire or bus by its drawn path, a line or rectangle by its outline without the
+line width, and a junction, label, bus entry or text by its anchor point.
 
 A symbol record keeps the placed symbol `id`. To read the symbol's definition
 (pins, drawings and default fields), pass that ID as `symbol` to
@@ -656,3 +661,74 @@ selected corner is not between two straight edges, the distance does not fit an
 adjoining edge, two chamfers on the same edge would overlap, the edit would
 self-intersect or collide with another outline contour, or `expected_revision` is
 stale.
+
+## Artwork import
+
+`pcb.import_artwork` adds SVG or DXF artwork to a non-copper board layer as
+ordinary drawings, or imports a board outline from closed contours, in one undo
+step. It takes `format` (`"svg"` or `"dxf"`), `text` (the file's UTF-8 text, at
+most 4 MiB), `layer` (a non-copper layer UUID) and `expected_revision`, plus
+optional `board`, `units` (`mm`, `cm`, `m`, `in`, `mil`, `ft`, `um`, `pt` or
+`px`; omit to use the file's own units), `scale` (0.001 to 1000), `anchor`
+(`file_origin`, `center`, `top_left`, `top_right`, `bottom_left` or
+`bottom_right`), `origin` (`{x_nm, y_nm}`), `mirror`, `fill` (`outline` or
+`solid`; solid on silkscreen only), `stroke_nm` (required off Board Outline
+unless `fill` is `solid`; solid fill makes filled drawings without a stroke, so
+the artwork keeps its exact size, and a passed width is noted as unused),
+`tolerance_nm` (curve chord tolerance, 1000 to 1000000, default 10000),
+`source_layers` (names of file layers to import; an empty name is SVG artwork
+outside the listed groups), `replace_outline` (Board
+Outline only), `skip_unsupported` and `dry_run`.
+
+The reply's `artwork_import` reports the placement (`units`, `mm_per_unit`,
+`units_source`, `scale`, `anchor`, `origin`, `mirror`, `bounds`), the
+`drawings` with their points, `stroked_points`, `filled_points`, `replaced`,
+`skipped` elements with their locations, `notes`, the file's `source_layers`
+and `dry_run`; an applied import adds `drawing_ids`. A refusal changes nothing
+and names each reason with its location: elements the import can't represent
+(unless `skip_unsupported`), open, crossing or touching contours on Board
+Outline, contact with an existing outline on any outline layer, a resulting outline that
+fabrication can't use (open drawings, a contour over 256 points, or a footprint cutout
+outside board material), and imports
+beyond the board drawing limits, with their counts. A refused file's source
+layers are named too when it has several. Copper arcs on the board don't block
+an import; teardrops block only an outline import (`unavailable`). See [Artwork import](../pcb/artwork-import.md) for
+what each format reads. The dialog publishes `artwork_import:VIEW_ID:` targets
+`browse`, `path`, `load`, `format`, `layer`, `units`, `scale`, `anchor`, `x`,
+`y`, `stroke`, `fill`, `tolerance`, `mirror`, `replace_outline`,
+`skip_unsupported`, `source_layer:INDEX`, `ok` and `cancel`; dropdown options
+append their key, such as `:anchor:center`.
+
+## Outline dimensions
+
+`pcb.set_outline_dimension` sets one dimension of a closed outline drawing
+(outer contour, cut-out, or other closed non-text drawing) by moving its
+vertices. Drawings with arc edges are refused. It keeps the vertex count and order, so edge and corner indices stay
+the same, and it writes ordinary vertices with no file-format change: the
+dimension itself is not stored. It takes `drawing` (UUID), `dimension`, and
+`expected_revision`, plus optional `board` (UUID) and `dry_run`:
+
+| `dimension` | Parameters | Effect |
+| --- | --- | --- |
+| `edge_length` | `edge`, `value_nm`, optional `anchor` | Edge `i` runs from vertex `i` to the next vertex. The free vertex moves along the edge's own line; only that vertex moves. |
+| `width`, `height` | `value_nm`, optional `anchor` | Every vertex strictly past the midline of the drawing's extent on the free side moves by the same distance along X or Y, so chamfers and notches near that side keep their shape. |
+| `corner` | `vertex`, `x_nm`, `y_nm` | Moves one vertex to the exact position. |
+
+`anchor` is `start` (default: the edge's first vertex, or the side with the
+smaller coordinate) or `end`. A parameter that belongs to another dimension is
+refused rather than ignored.
+
+Both previews and applied edits return `revision` and `outline_dimension`
+(`drawing`, `dimension`, `value_nm`, `moved`, `dry_run`, `changed`, `before`,
+`after`), including when `inspect: false` is set. `value_nm` is the resulting
+length: exact for width, height and axis-aligned edges, and the rounded length
+of a diagonal edge whose moved vertex was rounded to whole nanometres; it is
+`null` for `corner`. A value equal to the current one changes nothing. An
+applied change is one undo step. The command refuses atomically when the
+drawing is open or text, an index is out of range, a stretch would fold the
+outline so the requested extent is not reached, an edge would collapse, the
+outline would cross itself, or `expected_revision` is stale. For a drawing on a
+Board Outline layer it also refuses a result that makes the board profile
+invalid when it was valid before, a changed edge that touches or crosses an
+edge of another outline drawing the original outline did not already touch,
+and an edit that moves a cut-out or another outline across this one.

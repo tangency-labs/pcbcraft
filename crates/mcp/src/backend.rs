@@ -1,12 +1,11 @@
 //! Dispatch MCP tools to a headless session or an open desktop editor.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 
 use pcbcraft_engine::{
@@ -84,6 +83,7 @@ pub struct Catalog {
     /// Descriptor positions, most used first.
     by_rank: Vec<usize>,
     /// How long computing `revision` took, in nanoseconds, until a timed call takes it.
+    #[cfg(not(target_arch = "wasm32"))]
     hash_ns: AtomicU64,
 }
 
@@ -102,8 +102,6 @@ impl Catalog {
         let revision = catalog_revision(&commands);
         #[cfg(not(target_arch = "wasm32"))]
         let hash_ns = AtomicU64::new(elapsed_ns(started));
-        #[cfg(target_arch = "wasm32")]
-        let hash_ns = AtomicU64::new(0);
         let mut index = HashMap::with_capacity(commands.len());
         for (position, command) in commands.iter().enumerate() {
             if let Some(id) = command["id"].as_str() {
@@ -113,7 +111,16 @@ impl Catalog {
         let ranks: Vec<Option<u32>> = commands.iter().map(|command| command["id"].as_str().and_then(usage_rank)).collect();
         let mut by_rank: Vec<usize> = (0..commands.len()).collect();
         by_rank.sort_by_key(|&position| (ranks[position].unwrap_or(u32::MAX), position));
-        Self { commands, metadata, revision, index, ranks, by_rank, hash_ns }
+        Self {
+            commands,
+            metadata,
+            revision,
+            index,
+            ranks,
+            by_rank,
+            #[cfg(not(target_arch = "wasm32"))]
+            hash_ns,
+        }
     }
 
     /// The static usage rank of the descriptor at `position` in discovery order, from 1 (most
@@ -131,6 +138,7 @@ impl Catalog {
     /// The time hashing this catalog's revision took, the first time it is asked, and zero after:
     /// a timed call that built the catalog counts the hash once, and one that reuses a cached
     /// catalog hashed nothing.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn take_hash_ns(&self) -> u64 {
         self.hash_ns.swap(0, Ordering::Relaxed)
     }
@@ -636,7 +644,6 @@ impl Headless {
 /// because a bare session has no window to act on. Clipboard/export queries, provisional
 /// property, annotation and pair previews, relation commands, connection unroute and the KiCad
 /// import's report retain their result data even when project inspection is suppressed.
-#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) fn call_session(session: &mut Session, method: &str, params: &Value) -> Result<Value, Failure> {
     serve_session(session, method, params, COMMAND_API_VERSION)
 }
@@ -683,6 +690,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
                 | pcbcraft_engine::board::route_length::MEASURE_ROUTES
                 | pcbcraft_engine::board::route_length::MEASURE_SIGNAL_PATH
+                | pcbcraft_engine::board::impedance::ESTIMATE_IMPEDANCE
                 | pcbcraft_engine::board::route::PLAN_ROUTE
                 | pcbcraft_engine::board::route_quality::ROUTE_QUALITY
                 | pcbcraft_engine::UNROUTE_CONNECTION
@@ -706,6 +714,8 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::COMPLETE_PACKAGES
                 | pcbcraft_engine::part_instances::SET_FIELDS
                 | pcbcraft_engine::JOIN_WIRES
+                | pcbcraft_engine::schematic::place_fields::PLACE_FIELDS
+                | pcbcraft_engine::wire::route::ROUTE_WIRE
                 | pcbcraft_engine::no_connect::CHECK
                 | pcbcraft_engine::pin_functions::SET
                 | pcbcraft_engine::CHECK_DESIGN
@@ -716,10 +726,14 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::EXPORT_FABRICATION
                 | pcbcraft_engine::board::arc::SET_ARCS
                 | pcbcraft_engine::board::arc::TRANSFORM_ARCS
+                | pcbcraft_engine::board::round_corners::ROUND_CORNERS
                 | pcbcraft_engine::MERGE_TRACKS
                 | pcbcraft_engine::EDIT_OUTLINE_CORNERS
+                | pcbcraft_engine::board::artwork_import::IMPORT_ARTWORK
+                | pcbcraft_engine::SET_OUTLINE_DIMENSION
                 | pcbcraft_engine::REPLACE_TRACK_PATH
                 | pcbcraft_engine::TUNE_TRACK_LENGTH
+                | pcbcraft_engine::ROUTE_PAIR
                 | pcbcraft_engine::board::radius_route::ROUTE_RADIUS
                 | pcbcraft_engine::board::circular_guide::ROUTE_GUIDE
                 | pcbcraft_engine::board::circular_guide::INSPECT_GUIDES
@@ -754,8 +768,9 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
 }
 
 /// Dispatch with the serving backend's version before invoking engine handlers.
-/// Symbol-field, net-label, pair and symbol-arrangement previews return the engine result even when
-/// inspection is disabled.
+/// Symbol-field, net-label, pair, symbol-arrangement and variant override/substitution previews
+/// return the engine result even when inspection is disabled (the engine's
+/// `execute_without_inspection` answers a variant dry run with its preview).
 /// Other commands with `inspect: false` answer the engine's inspection-free result: the revision,
 /// plus `dragged_tracks` and `courtyard_overlaps` for footprint moves. `project.inspect` reads an
 /// optional `board_view` projection and refuses an unknown one as invalid parameters.

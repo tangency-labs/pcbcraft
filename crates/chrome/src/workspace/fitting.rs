@@ -688,7 +688,7 @@ fn overflow_items(entry: &Entry, ids: &[String], enabled: bool) -> Vec<solidcraf
         item.icon = solidcraft_ui_kit::ItemIcon::paint(move |painter, rect, opacity| {
             let mut painter = painter.clone();
             painter.multiply_opacity(opacity);
-            super::paint_menu_glyph(&painter, icon, rect.center(), rect.width().min(rect.height()));
+            super::paint_menu_glyph(&painter, icon, rect.center(), rect.width().min(rect.height()), None);
         });
         item.tip = Some(tool.description.clone());
         item.checked = tool.menu_check.map(|_| tool.active);

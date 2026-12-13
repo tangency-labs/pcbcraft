@@ -906,6 +906,8 @@ impl PcbApp {
         let publish_shortcut = self.keymap.display_or_empty(crate::keymap::FILE_SAVE);
         let undo_shortcut = self.keymap.display_or_empty(crate::keymap::EDIT_UNDO);
         let redo_shortcut = self.keymap.display_or_empty(crate::keymap::EDIT_REDO);
+        let draw_views = self.view_controls();
+        let mut strip = None;
         shell::app_bar(
             ui,
             title.as_ref().map(|(name, dirty)| (name.as_str(), *dirty)),
@@ -1002,9 +1004,13 @@ impl PcbApp {
                         });
                     pcbcraft_chrome::automation::publish(ui, &response.response, "definition_file:documents");
                 }
+                strip = draw_views(ui);
             },
             |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref(), &preferences_shortcut, &assistant_shortcut),
         );
+        if let Some(action) = strip {
+            self.strip_action(ui.ctx(), action);
+        }
         self.apply_utilities(&ctx, picked);
         // Like the project workspaces, Assistant focus withholds editing keys but not Preferences.
         let shortcut_focus = || !ctx.egui_wants_keyboard_input() || pcbcraft_chrome::workspace::browser_has_keyboard_focus(&ctx);
@@ -1035,6 +1041,8 @@ impl PcbApp {
             }
         }
         for intent in intents.into_inner() {
+            // A strip action or an earlier Documents choice may have changed focus this frame.
+            let active = self.library_editors.active;
             // Every intent is a user's menu choice or shortcut; it replaces older messages.
             self.message = None;
             self.library_editors.notice = None;
@@ -1089,7 +1097,7 @@ impl PcbApp {
             .add_enabled_ui(enabled, |ui| {
                 // Messages live in the painted status bar, as in the schematic and board; the band
                 // under the ribbon has no surface of its own.
-                let publication = active.and_then(|id| self.library_publication_status(id));
+                let publication = self.library_editors.active.and_then(|id| self.library_publication_status(id));
                 let (message, notice) = (self.message.as_deref(), self.library_editors.notice.as_deref());
                 if publication.is_some() || message.is_some() || notice.is_some() {
                     shell::status_bar(
@@ -1172,7 +1180,7 @@ impl PcbApp {
             title,
             &["Draw", "Library", "View"],
             &mut tab,
-            workspace::Workspaces { entries: &entries, search: search.as_deref(), ..crate::WORKSPACES },
+            workspace::Workspaces { entries: &entries, search: Some(&search), ..crate::WORKSPACES },
             &[],
             |ui, shown| match shown {
                 0 => doc.tools(ui),
@@ -1245,7 +1253,6 @@ impl PcbApp {
                 _ => self.queue_view_action(ui.ctx(), self.views.active.id(), crate::editor_windows::ViewAction::OpenWindow),
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if response.search {
             self.open_command_search(ui.ctx());
         }

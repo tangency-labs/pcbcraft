@@ -172,8 +172,9 @@ into its parent sheet without editing anything. Give it the child `sheet` UUID
 (and optionally `expected_revision`). The reply lists:
 
 - the child symbols with their part instances and designators, plus the wires,
-  junctions, net labels, free text notes (`texts`, omitted when empty) and
-  no-connect markers that would move back onto the parent sheet with their IDs
+  junctions, net labels, free text notes (`texts`, omitted when empty), lines and
+  rectangles (`graphics`, omitted when empty) and no-connect markers that would
+  move back onto the parent sheet with their IDs
   unchanged;
 - `removed_ports`: the child sheet's hierarchical labels and matching sheet pins
   on the parent that will be removed and reconnected;
@@ -192,7 +193,8 @@ into its parent sheet without editing anything. Give it the child `sheet` UUID
   distinct anchors), the offset is `(0, 0)` and every object keeps its
   coordinates. Otherwise—including when preexisting coincident anchors were
   split across parent and child—child objects shift right of the parent's
-  rightmost checked anchor with a 4-grid-step margin;
+  rightmost checked anchor with a 4-grid-step margin. Lines and rectangles move by
+  the same offset but never cause one;
 - `local_label_conflicts`: names shared by separate nets that would join on the
   parent sheet, including groups with no component terminals. The check covers
   local and global net labels, power symbols, and the parent's retained
@@ -251,8 +253,8 @@ where the merge started.
 
 `schematic.merge_sheet` applies the same plan with `sheet` and
 `expected_revision` as one undo step. Child symbols, part instances, wires,
-junctions, net labels and free text notes move onto the parent sheet with their
-IDs preserved; notes keep their text unchanged, and the merge is refused, naming
+junctions, net labels, free text notes, lines and rectangles move onto the parent
+sheet with their IDs preserved; notes keep their text unchanged, and the merge is refused, naming
 the parameter, when a moved note would show different text on the parent sheet
 because of a `@sheet` reference it types or reaches through a `@project` or
 sheet parameter value. The merge does not move buses or bus entries: a child

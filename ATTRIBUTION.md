@@ -2,6 +2,13 @@
 
 PCBCraft's own code is MIT OR Apache-2.0. This file lists what came from elsewhere. Add to it in the same PR whenever you bring something in: source, revision, license, and what changed.
 
+## Split view presentation
+
+The focused canvas, compact view label and inset peer cards adapt the layout
+in SolidCraft's `crates/ui-egui/src/view_tiles.rs` at `dd93d97dabb9425838c3523bcd2a2a827ea37c09`
+(MIT OR Apache-2.0). PCBcraft uses its existing view identities, canvas grids,
+panel placement and window transfer logic with the shared toolkit's panel surfaces.
+
 ## SolidCraft v0.62.0 library consolidation
 
 The shared UI, viewport/rendering, vendored egui/winit patches and six direct
@@ -137,6 +144,12 @@ uses Y down, places items from a paper corner so one template fits every paper
 size, stores JSON, and fixes the value columns instead of measuring label widths.
 The zone band, its markers, the frame renderer and the Browser Frame menu are
 original PCBcraft work.
+
+## QR code encoding
+
+[QR code drawings](docs/pcb/qr-codes.md) are encoded with `qrcodegen` 1.8.0 (MIT, Project Nayuki),
+an unmodified crates.io dependency pinned by Cargo.lock. It has no dependencies of its own. The
+merging of squares into printed rectangles is original PCBcraft work.
 
 ## Layer-aware spatial queries
 
@@ -339,6 +352,15 @@ flat-bar treatment; no external source, artwork or dependency was added.
 | `apps/pcbcraft-web/index.html` loading screen, `dismiss_loading` in `apps/pcbcraft-web/src/main.rs` | `assets/styles/web/loading.css`, `dismiss_loading` in `apps/solidcraft-web/src/main.rs` at `de3c68956eebed3aa0ac0ba26e91492fa6adaea8` | Kept the fade-out class, the minimum time before dismissal and the timed removal. Inlined PCBCraft's own animated logo; SolidCraft's artwork is not used. |
 | `.github/workflows/`, `deny.toml`, `rustfmt.toml`, `clippy.toml` | same paths | Cut down to what PCBCraft needs. `deny.toml` adds the license allow list. |
 | `crates/storage/src/recovery.rs` | `crates/engine/src/recovery.rs` at `73bdb6cdd39efc3899fb54e7217289a630a89efe` | Kept the per-user recovery folder rules, the override variable and the `<id>` entry with its held lock. Added the edit journal; dropped the legacy folder copy and reopen marker. |
+
+The sheet stage in `crates/chrome/src/paper.rs` (`stage_and_paper`, `stand_off`,
+`toward`, `lightness` and `STAND_OFF`) ports SolidCraft's drawing sheet colours in
+`crates/ui-egui/src/drawing_sheet_page.rs` at revision
+`de3c68956eebed3aa0ac0ba26e91492fa6adaea8` (MIT OR Apache-2.0, copyright 2026
+SolidCraft contributors). Kept the lightness measure, the stand-off distance and
+the order in which the stage, then the paper, moves. PCBcraft applies it to a
+shared theme's sheet paper and viewport when it builds its drawing tokens, and
+draws its own offset shadow instead of the toolkit's popup shadow.
 
 The Floating and Compact **Panel style** in `crates/chrome/src/workspace.rs`,
 `crates/chrome/src/workspace/panels.rs` and
@@ -2228,6 +2250,15 @@ The Linux AppImage packager and runtime use [Backhand 0.25.5](https://github.com
 The AppImage includes the runtime and app dependency notices in
 `usr/share/doc/pcbcraft/THIRD-PARTY-LICENSES.txt`.
 
+## Coated microstrip interpolation
+
+The cover term of the impedance estimate in `crates/engine/src/board/impedance/microstrip.rs`
+follows the reference script `coated_microstrip_reference.py` on the data-only branch
+[Warmbird/pcbcraft@878bb70f](https://github.com/Warmbird/pcbcraft/blob/878bb70f1c188b90a9f34a998c452634da684a1b/coated_microstrip_reference.py),
+posted on [#257](https://github.com/tangency-labs/pcbcraft/issues/257) (a PCBcraft fork,
+MIT OR Apache-2.0). PCBcraft reimplements the formula in Rust and uses four rows of that
+branch's `GRID.csv` (script and FEM impedances) as test references. The base formulas are
+Hammerstad and Jensen (1980), cited in the module.
 
 ## Numeric-radius copper routing
 
@@ -2246,3 +2277,16 @@ copper preparation and existing Craft menu/field/painter adapters. The demonstra
 fixture is built through PCBcraft authoring/library/project commands. No external
 EDA implementation, artwork, dependency or native format was added; curved board
 drawing authoring reuses the model merged in #1097.
+
+## Shared Craft plugin host
+
+`craft-plugin` and `craft-plugin-wasm` are consumed from
+[SolidCraft v0.62.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.62.0),
+release-branch commit `dd93d97dabb9425838c3523bcd2a2a827ea37c09` (tag `v0.62.0`,
+the revision `main` already uses for every other SolidCraft crate above; merges
+SolidCraft `main` commit `b46c34ecec520f849c120f0b5d47cd61f6e505a7` with an
+identical tree `7eafa4c255912d1cc992c3370628103d60691ffa`, descending from
+`de3c68956eeb` and `c8d28cfcfd7d`), copyright (c) 2026 SolidCraft contributors,
+under `MIT OR Apache-2.0`, used unmodified. They are wired behind the opt-in
+`plugins` Cargo feature on `pcbcraft-engine` (`craft-plugin-wasm` on x86-64 and
+AArch64 only), with no vendoring.

@@ -6,18 +6,27 @@ use crate::{
 };
 use egui::{PointerButton, Pos2, Rect, Response, Ui};
 use pcbcraft_engine::{
-    board::{drawing::Drawing, setup::LayerPurpose, view::BoardView},
+    board::{
+        drawing::{
+            Drawing,
+            code::{Code, Rect as CodeSquare},
+        },
+        setup::LayerPurpose,
+        view::BoardView,
+    },
     schematic::Point,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Lines and rectangle outlines use the active layer. Copper becomes conductive segments;
+/// Lines and rectangle outlines use the active layer. A code carries its own silkscreen layer. Copper becomes conductive segments;
 /// technical layers retain independently editable graphics with physical stroke widths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tool {
     Lines,
     Rectangle,
+    /// Waiting for the click that places a prepared QR code.
+    Code,
 }
 
 #[derive(Clone, Debug)]
@@ -75,21 +84,21 @@ impl VertexMenu {
         if self.zone
             || self.source != source
             || !selectable
-            || self.drawing.text.is_some()
+            || self.drawing.is_anchored()
             || state.selected.as_deref() != Some(self.drawing.id.to_string().as_str())
             || hidden.contains(&self.drawing.layer.to_string())
         {
             return None;
         }
-        use pcbcraft_chrome::menu::MenuItem;
+        use pcbcraft_chrome::{menu::MenuItem, workspace::ToolIcon};
         if let Some(vertex) = self.action.vertex() {
-            if MenuItem::new("Chamfer corner…").show(ui) {
+            if MenuItem::new("Chamfer corner…").tool_icon(ToolIcon::Chamfer).show(ui) {
                 return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: Some(vec![vertex]) });
             }
-            if MenuItem::new("Chamfer all corners…").show(ui) {
+            if MenuItem::new("Chamfer all corners…").tool_icon(ToolIcon::Chamfer).show(ui) {
                 return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: None });
             }
-        } else if MenuItem::new("Chamfer corners…").show(ui) {
+        } else if MenuItem::new("Chamfer corners…").tool_icon(ToolIcon::Chamfer).show(ui) {
             return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: None });
         }
         None
@@ -119,6 +128,11 @@ pub(super) struct State {
     /// Geometry submitted this frame, painted until the next pass sees the engine's result.
     committed: Option<Drawing>,
     filled_meshes: BTreeMap<uuid::Uuid, FilledMesh>,
+    /// The prepared code while [`Tool::Code`] is armed.
+    code: Option<crate::board_code::Placement>,
+    /// Each code's printed squares around its centre, so ordinary redraws do not encode again.
+    /// The nil ID holds the code being placed.
+    code_inks: BTreeMap<uuid::Uuid, (Code, Vec<CodeSquare>)>,
 }
 
 /// Cache the model-space triangulation so ordinary redraws only project vertices.
@@ -177,7 +191,17 @@ impl State {
                         .or_else(|| layers.next())
                         .or_else(|| z.layers.first().copied())
                         .unwrap_or_default();
-                    Drawing { id: z.id, layer, points: z.points.clone(), closed: true, filled: false, stroke_nm: None, arcs: Vec::new(), text: None }
+                    Drawing {
+                        id: z.id,
+                        layer,
+                        points: z.points.clone(),
+                        closed: true,
+                        filled: false,
+                        stroke_nm: None,
+                        arcs: Vec::new(),
+                        text: None,
+                        code: None,
+                    }
                 })
                 .collect()
         } else {
@@ -211,10 +235,24 @@ impl State {
         self.select(None);
         self.layer = layer;
     }
+    /// Arm the placement of a prepared code. `active` is the view's active layer, which stays
+    /// the authority for cancelling although the code goes on its own layer.
+    pub(super) fn start_code(&mut self, placement: crate::board_code::Placement, active: Option<String>) {
+        self.start(Tool::Code, active);
+        self.code = Some(placement);
+    }
+    /// Turn the code being placed counter-clockwise by a multiple of 90 degrees on the board.
+    /// Returns whether one is being placed, so the caller leaves everything else unturned.
+    pub(super) fn rotate_code(&mut self, degrees: u16) -> bool {
+        let Some(placement) = self.code.as_mut().filter(|_| self.tool == Some(Tool::Code)) else { return false };
+        placement.code.rotation_deg = (placement.code.rotation_deg + degrees) % 360;
+        true
+    }
     /// Drop all drawing gestures when focus, workspace, layer or project authority changes.
     pub(super) fn cancel(&mut self) {
         self.zone_source = None;
         self.tool = None;
+        self.code = None;
         self.press = None;
         self.blocked_press = false;
         self.draft = None;
@@ -234,7 +272,12 @@ impl State {
     }
     /// Return edit or armed-net authority so even a tool without points rejects stale input.
     pub(super) fn source(&self) -> Option<ViewInput> {
-        self.draft.as_ref().map(|draft| draft.source).or_else(|| self.edit.as_ref().map(|edit| edit.source)).or(self.tool.and(self.zone_source))
+        self.draft
+            .as_ref()
+            .map(|draft| draft.source)
+            .or_else(|| self.edit.as_ref().map(|edit| edit.source))
+            .or(self.tool.and(self.zone_source))
+            .or(self.code.as_ref().map(|placement| placement.source))
     }
 }
 
@@ -248,30 +291,39 @@ fn path(drawing: &Drawing) -> Path<'_> {
     Path { points: &drawing.points, closed: drawing.closed, stroke_nm: drawing.stroke_nm }
 }
 
-fn hit(pointer: Pos2, camera: &Camera, rect: Rect, drawing: &Drawing) -> bool {
+/// Pick resolved physical text ink or the authored non-text edge in this board context.
+fn hit(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, drawing: &Drawing) -> bool {
     let canvas = Canvas { camera, rect };
     if drawing.text.is_some() {
-        return drawing
-            .text_paths()
+        return view
+            .drawing_text_paths(drawing)
             .iter()
             .any(|points| canvas.hit_edge(pointer, Path { points, closed: points.len() == 1, stroke_nm: drawing.stroke_nm }));
+    }
+    if drawing.code.is_some() {
+        return view
+            .resolved_drawing(drawing)
+            .code_bounds()
+            .is_some_and(|area| canvas.hit_body(pointer, Path { points: &area.corners(), closed: true, stroke_nm: None }));
     }
     canvas.hit_edge(pointer, path(drawing)) || (drawing.filled && canvas.hit_body(pointer, path(drawing)))
 }
 
 /// Prefer selected handles, then another edge. A selected closed path can be moved by its
 /// interior when no edge is hit. Open-path edge drags continue to translate the whole path.
+/// Prefer selected handles, then visible drawing ink, using the same resolved text as paint.
 fn drag_target<'a>(
     pointer: Pos2,
     camera: &Camera,
     rect: Rect,
+    view: BoardView<'_>,
     selected: Option<&'a Drawing>,
     drawings: &'a [Drawing],
 ) -> Option<(&'a Drawing, Option<Handle>)> {
     let canvas = Canvas { camera, rect };
     let handle = |drawing: &'a Drawing| {
-        if drawing.text.is_some() {
-            return hit(pointer, camera, rect, drawing).then_some((drawing, None));
+        if drawing.is_anchored() {
+            return hit(pointer, camera, rect, view, drawing).then_some((drawing, None));
         }
         let handle = canvas.handle(pointer, path(drawing))?;
         Some((drawing, drawing.arcs.is_empty().then_some(handle)))
@@ -294,7 +346,7 @@ pub(super) fn vertex_menu(
     source: ViewInput,
 ) -> Option<VertexMenu> {
     let drawing = state.geometry(view, hidden).into_iter().find(|drawing| {
-        drawing.text.is_none()
+        !drawing.is_anchored()
             && drawing.arcs.is_empty()
             && state.selected.as_deref() == Some(drawing.id.to_string().as_str())
             && !hidden.contains(&drawing.layer.to_string())
@@ -326,7 +378,7 @@ pub(super) fn edge_choices(
         .geometry(view, hidden)
         .into_iter()
         .rev()
-        .filter(move |drawing| !hidden.contains(&drawing.layer.to_string()) && hit(pointer, camera, rect, drawing))
+        .filter(move |drawing| !hidden.contains(&drawing.layer.to_string()) && hit(pointer, camera, rect, view, drawing))
         .map(|drawing| drawing.id)
 }
 
@@ -444,7 +496,9 @@ pub(super) fn interact(
         && ui.input(|input| input.pointer.primary_pressed())
         && (state.tool.is_some()
             || selectable
-                && ui.input(|input| input.pointer.press_origin()).is_some_and(|at| drag_target(at, camera, rect, selected, &drawings).is_some()))
+                && ui
+                    .input(|input| input.pointer.press_origin())
+                    .is_some_and(|at| drag_target(at, camera, rect, view, selected, &drawings).is_some()))
     {
         state.press = Some(source);
     }
@@ -469,6 +523,16 @@ pub(super) fn interact(
         return out;
     }
     let pointer = ui.input(|input| input.pointer.hover_pos());
+    if let Some(placement) = state.code.clone().filter(|_| state.tool == Some(Tool::Code)) {
+        out.consumed = true;
+        if let Some(pointer) = pointer.filter(|point| rect.contains(*point) && response.clicked()) {
+            let at = draft_snap(pointer, camera, rect, &drawings, state, ui.input(|input| input.modifiers.alt)).point;
+            let params = json!({"layer":placement.layer,"points":[at],"closed":false,"code":placement.code});
+            out.command = Some(command(placement.source, pcbcraft_engine::ADD_DRAWING, params));
+            state.cancel();
+        }
+        return out;
+    }
     if let Some(tool) = state.tool {
         out.consumed = true;
         if !can_draw(view, active, hidden)
@@ -541,7 +605,7 @@ pub(super) fn interact(
         };
         if let Some(origin) = origin
             && let Some((drawing, handle)) =
-                if move_requested { selected.map(|drawing| (drawing, None)) } else { drag_target(origin, camera, rect, selected, &drawings) }
+                if move_requested { selected.map(|drawing| (drawing, None)) } else { drag_target(origin, camera, rect, view, selected, &drawings) }
         {
             state.select(Some(drawing.id.to_string()));
             state.edit = Some(Edit {
@@ -587,7 +651,7 @@ pub(super) fn interact(
         }
     } else if response.clicked() {
         let selected =
-            pointer.and_then(|pointer| drawings.iter().rev().find(|drawing| hit(pointer, camera, rect, drawing))).map(|drawing| drawing.id);
+            pointer.and_then(|pointer| drawings.iter().rev().find(|drawing| hit(pointer, camera, rect, view, drawing))).map(|drawing| drawing.id);
         if extend {
             if let Some(id) = selected {
                 let mut selection = state.selection();
@@ -604,9 +668,30 @@ pub(super) fn interact(
     out
 }
 
+/// Paint one code around `centre`, encoding it again only when its settings changed.
+#[allow(clippy::too_many_arguments)]
+fn paint_code(
+    painter: &egui::Painter,
+    rect: Rect,
+    camera: &Camera,
+    inks: &mut BTreeMap<uuid::Uuid, (Code, Vec<CodeSquare>)>,
+    id: uuid::Uuid,
+    code: &Code,
+    centre: Point,
+    color: egui::Color32,
+) {
+    let cached = inks.entry(id).or_insert_with(|| (code.clone(), code.ink(Point { x_nm: 0, y_nm: 0 })));
+    if cached.0 != *code {
+        *cached = (code.clone(), code.ink(Point { x_nm: 0, y_nm: 0 }));
+    }
+    crate::board_code::paint(painter, &cached.1, color, |at| camera.screen(Point { x_nm: centre.x_nm + at.x_nm, y_nm: centre.y_nm + at.y_nm }, rect));
+}
+
 /// Paint only visible layer graphics and disposable previews; selected vertices are handles,
 /// not copper pads or electrical edit selections. Physical widths scale with the camera;
 /// legacy hairlines retain their original presentation.
+/// With `dimensions`, a single selected closed non-zone drawing also shows its width, height and
+/// edge lengths in that unit, following an in-progress drag.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     painter: &egui::Painter,
@@ -618,9 +703,12 @@ pub(super) fn paint(
     hidden: &BTreeSet<String>,
     appearance: &crate::board_appearance::Appearance,
     palette: Option<&std::collections::BTreeMap<uuid::Uuid, egui::Color32>>,
+    dimensions: Option<pcbcraft_chrome::units::Unit>,
 ) {
     let layers = view.layers();
     let mut visible_fills = BTreeSet::new();
+    let mut visible_codes = BTreeSet::new();
+    let mut dimensioned = None;
     for mut drawing in state.geometry(view, hidden).into_iter().filter(|drawing| !hidden.contains(&drawing.layer.to_string())) {
         if let Some(edit) = state.edit.as_ref().filter(|edit| edit.drawing.id == drawing.id) {
             drawing.points.clone_from(&edit.drag.points);
@@ -628,6 +716,10 @@ pub(super) fn paint(
             drawing = committed.clone();
         }
         let selected = state.selected.as_ref() == Some(&drawing.id.to_string()) || state.selected_many.contains(&drawing.id);
+        if dimensions.is_some() && !state.zone && drawing.closed && !drawing.is_anchored() && state.selected.as_ref() == Some(&drawing.id.to_string())
+        {
+            dimensioned = Some(drawing.clone());
+        }
         let net_color = palette.and_then(|palette| {
             let zone = view.zones().iter().find(|zone| zone.id == drawing.id)?;
             (view.zone_net_state(zone.net) == "active").then(|| palette.get(&zone.net)).flatten().copied()
@@ -641,7 +733,7 @@ pub(super) fn paint(
         if let Some(width) = drawing.stroke_nm.filter(|_| drawing.text.is_some()) {
             let width = width as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
             let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
-            for path in drawing.text_paths() {
+            for path in view.drawing_text_paths(&drawing) {
                 let mut screen = path.into_iter().map(|point| camera.screen(point, rect));
                 if let Some(mut previous) = screen.next() {
                     let mut segments = screen.peekable();
@@ -654,6 +746,13 @@ pub(super) fn paint(
                     }
                 }
             }
+            continue;
+        }
+        if let (Some(code), Some(&centre)) = (&drawing.code, drawing.points.first()) {
+            visible_codes.insert(drawing.id);
+            let code = view.resolved_code(code, Some(centre));
+            let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
+            paint_code(painter, rect, camera, &mut state.code_inks, drawing.id, &code, centre, color);
             continue;
         }
         if let Some((center, radius)) = pcbcraft_engine::board::circular_guide::drawing_geometry(&drawing) {
@@ -711,10 +810,28 @@ pub(super) fn paint(
         if !filled || stroke.is_some() {
             pcbcraft_chrome::board::drawing(painter, screen, drawing.closed, stroke, selected, false, color);
         } else if selected {
-            pcbcraft_chrome::board::drawing_vertices(painter, screen);
+            pcbcraft_chrome::board::drawing_vertices(painter, &screen, drawing.closed);
         }
     }
     state.filled_meshes.retain(|id, _| visible_fills.contains(id));
+    if let Some(placement) = &state.code
+        && let Some(pointer) = painter.ctx().input(|input| input.pointer.hover_pos()).filter(|pointer| rect.contains(*pointer))
+    {
+        visible_codes.insert(uuid::Uuid::nil());
+        let visible: Vec<_> = state.geometry(view, hidden).into_iter().filter(|drawing| !hidden.contains(&drawing.layer.to_string())).collect();
+        let snap = draft_snap(pointer, camera, rect, &visible, state, painter.ctx().input(|input| input.modifiers.alt));
+        let color = layers
+            .iter()
+            .find(|layer| layer.id == placement.layer)
+            .map_or(pcbcraft_chrome::canvas_scheme::active().text, |layer| appearance.color(view, layer));
+        let code = view.resolved_code(&placement.code, Some(snap.point));
+        paint_code(painter, rect, camera, &mut state.code_inks, uuid::Uuid::nil(), &code, snap.point, color.gamma_multiply(0.7));
+        (Canvas { camera, rect }).paint_guides(painter, snap);
+    }
+    state.code_inks.retain(|id, _| visible_codes.contains(id));
+    if let (Some(drawing), Some(unit)) = (&dimensioned, dimensions) {
+        crate::board_outline_dimensions::paint(painter, rect, camera, drawing, unit);
+    }
     if let Some(snap) = state.edit.as_ref().and_then(|edit| edit.drag.alignment) {
         (Canvas { camera, rect }).paint_guides(painter, snap);
     }

@@ -61,7 +61,8 @@ An edit can keep them, but cannot add a net that is not current.
 A path member is checked against the board only when an edit adds it: both
 pads must be placed and on a net, and one chain of two-pad series parts must
 join their nets, chosen as `pcb.measure_signal_path` chooses it without
-`through`. Unrouted copper is allowed. A path whose footprint is later removed,
+`through`. The edit does not read copper, so unrouted or invalid copper is left to
+the report. A path whose footprint is later removed,
 or whose chain later becomes ambiguous, stays in the group and is reported as
 unmeasured.
 
@@ -116,7 +117,7 @@ A refused edit changes nothing. Validation refusals use the code
 | `same_pad` | A path member starts and ends at the same pad. |
 | `unknown_pad` | A path member the edit adds names a pad that is not placed on the board. |
 | `pad_without_net` | A path member the edit adds names a pad on no net. |
-| `no_series_chain` | A path member the edit adds has no single chain of two-pad series parts between its pads: none, or a tie. The message carries the measurement's reasons. |
+| `no_series_chain` | A path member the edit adds has no single chain of two-pad series parts between its pads: none, or a tie. The message carries the reasons. |
 | `reference_not_member` | The reference is not one of the members. |
 | `reference_required` | `relative_to_reference` without a reference. |
 | `non_positive_tolerance` | `length_nm` is zero or negative. |
@@ -256,7 +257,9 @@ A board that also has [via stitch groups](../pcb/stitch-groups.md) saves as
 `pcbcraft-board/86`. Boards without groups keep their earlier format and bytes. Removing the last
 group restores the format required by the board’s other records. Older builds
 identify a board saved with groups as a newer board format. Path members use
-the same array and formats. The reader applies the same rules as the commands,
+the same array, and a board with one saves as
+[`pcbcraft-board/89`](native-project-storage.md#matching-group-path-members), so builds
+that only read earlier formats report a newer board file. The reader applies the same rules as the commands,
 apart from those that check what an edit adds (`inactive_net`, `unknown_pad`,
 `pad_without_net` and `no_series_chain`), and also requires canonical member
 and group order. See

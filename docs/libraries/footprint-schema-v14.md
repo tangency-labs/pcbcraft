@@ -125,7 +125,7 @@ that centered rectangle at its separately calculated height.
 
 An exposed thermal pad usually needs a windowed stencil: several smaller paste
 openings with webs between them instead of one opening over the whole land.
-In `pcbcraft-footprint/15`, `pcbcraft-footprint/21` and `pcbcraft-footprint/22`, a pad's `pad_stack` can list them as `mounting_paste_openings` and
+In `pcbcraft-footprint/15` and `pcbcraft-footprint/21` through `/23`, a pad's `pad_stack` can list them as `mounting_paste_openings` and
 `opposite_paste_openings`. Each list holds 2 to 64 openings in the same
 `geometry` and `offset` form as a single `mounting_paste` shape, with the
 offset measured from the pad centre in footprint-local nanometres. The
@@ -160,10 +160,10 @@ it can describe a change to them.
 
 Historical `pcbcraft-footprint/15` keeps every format 14 feature and
 requires a list. Historical `pcbcraft-footprint/21` and newly written
-[`pcbcraft-footprint/22`](footprint-schema.md) definitions carry the lists optionally;
+[`pcbcraft-footprint/22`](footprint-schema.md) and `/23` definitions carry the lists optionally;
 existing files keep their format and bytes. The reader refuses a list under
 format 14 or earlier, and refuses format 15 without one. Editor drafts with a list use
-`pcbcraft-library-item/11` (or `/13` when they also carry courtyard height metadata). A board-local **Pad Properties** override carries
+`pcbcraft-library-item/11` (or `/13` when they also carry courtyard height metadata, and `/16` with filled silkscreen artwork). A board-local **Pad Properties** override carries
 its own copy of the pad stack, openings included; a board with such an
 override is saved as `pcbcraft-board/67` (see
 [native project storage](../formats/native-project-storage.md#current-board-records)).
@@ -280,7 +280,10 @@ Format 14 stores model offsets, rotations, scales, opacity and visibility.
 KiCad import retains the written model path and transform as provenance.
 Desktop and CLI import identify regular model files under the selected KiCad
 board's directory by their SHA-256 and retain relative links. The import report
-identifies model files that still need an explicit binding.
+identifies model files that still need an explicit binding. References through
+KiCad's 3D model directory variable, `${KICAD_3DMODEL_DIR}` or a versioned
+`${KICAD10_3DMODEL_DIR}`, have their own report line because the import does not
+yet resolve them ([#1190](https://github.com/tangency-labs/pcbcraft/issues/1190)).
 The `set_footprint_assets` action edits the asset catalog, model placements
 and reference-image records together. Validation checks that every asset ID
 matches its reference type and that file locators are portable relative paths. Explicit component model selection remains on the
