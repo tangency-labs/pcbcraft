@@ -239,16 +239,19 @@ impl Project {
     /// Resolve names and hierarchy project-wide before projecting back to a sheet. All
     /// aliases remain visible; display primary uses UTF-8 byte ordering.
     pub(crate) fn named_connectivity(&self, whole_project: bool) -> Connectivity {
-        let mut graph = self.named_graph.get_or_init(|| self.build_named_graph(None)).clone();
+        let graph = self.named_graph.get_or_init(|| self.build_named_graph(None));
+        let mut graph = crate::phase_timing::timed("graph_clone", || graph.clone());
         if !whole_project {
-            let own: BTreeSet<_> = self
-                .symbols()
-                .iter()
-                .flat_map(|s| s.terminals().into_iter().map(WireEndpoint::Terminal))
-                .chain(self.hierarchy_endpoints().map(|(end, _)| end))
-                .chain(self.junctions().map(|(id, _)| WireEndpoint::Junction(id)))
-                .collect();
-            graph.retain_endpoints(&own);
+            crate::phase_timing::timed("retain_sheet", || {
+                let own: BTreeSet<_> = self
+                    .symbols()
+                    .iter()
+                    .flat_map(|s| s.terminals().into_iter().map(WireEndpoint::Terminal))
+                    .chain(self.hierarchy_endpoints().map(|(end, _)| end))
+                    .chain(self.junctions().map(|(id, _)| WireEndpoint::Junction(id)))
+                    .collect();
+                graph.retain_endpoints(&own);
+            });
         }
         graph
     }
@@ -271,12 +274,25 @@ impl Project {
     /// per sheet rather than resolving each wire's geometry again for every label. A flat
     /// clipboard may supply its source page instead of using the fragment's page order.
     pub(crate) fn build_named_graph(&self, source_page: Option<(usize, usize)>) -> Connectivity {
-        let symbols: Vec<_> = self.all_symbols().cloned().collect();
-        let wires: Vec<_> = self.sheets.iter().flat_map(|s| s.wires.iter().cloned()).collect();
-        if !self.requires_project_graph() {
-            let mut graph = Connectivity::build(&symbols, &wires);
-            crate::nets::display::assign(self, &mut graph);
-            return graph;
+        crate::phase_timing::timed("named_graph", || {
+            let mut graph = self.build_net_topology(source_page);
+            crate::phase_timing::timed("display", || crate::nets::display::assign(self, &mut graph));
+            graph
+        })
+    }
+
+    /// The groups and authored names of [`Self::build_named_graph`], before display names are
+    /// assigned: the local graph alone when no sheet needs project-wide resolution, otherwise
+    /// names and hierarchy joined across sheets. The net registry is not an input, so the result
+    /// stays valid when only the registry changes.
+    pub(crate) fn build_net_topology(&self, source_page: Option<(usize, usize)>) -> Connectivity {
+        let (symbols, wires) = crate::phase_timing::timed("inputs", || {
+            let symbols: Vec<_> = self.all_symbols().cloned().collect();
+            let wires: Vec<_> = self.sheets.iter().flat_map(|s| s.wires.iter().cloned()).collect();
+            (symbols, wires)
+        });
+        if !crate::phase_timing::timed("requires_project_graph", || self.requires_project_graph()) {
+            return crate::phase_timing::timed("build", || Connectivity::build(&symbols, &wires));
         }
         let mut links = Vec::new();
         let mut names = BTreeMap::new();
@@ -335,8 +351,6 @@ impl Project {
         }
         let mut graph = Connectivity::build_linked(&symbols, &wires, links);
         graph.assign_names(&names);
-        crate::nets::display::assign(self, &mut graph);
-
         graph
     }
 }

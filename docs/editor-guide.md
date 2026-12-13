@@ -245,6 +245,13 @@ with Y increasing down), the **Grid** button and the display unit. Click the uni
 **Ctrl+U** (**⌘U** on macOS), to switch between **mil** and **mm**; the Appearance page
 chooses it too. Switching only changes how lengths read: geometry, grid spacing and the
 project stay exactly as they were, with no undo step. 100 mil is exactly 2.54 mm.
+
+Length fields take simple arithmetic with `+`, `-`, `*`, `/` and round brackets, and units can be
+mixed: `25.4/2`, `3*50 mil`, `1 in + 2 mm`, `(1.6 - 0.2) mm` or `1/16 in`. A number without a
+unit is in the field's unit, also in a sum: in a mil field, `1.6 - 0.2 mm` starts from 1.6 mil.
+The field then shows the result, not the formula. Arithmetic that gives no length, such as
+`5 mm * 2 mm` or `1/0`, is refused with the reason. Commands over MCP take whole nanometres.
+
 The **Grid** button sets the focused pane's snap spacing:
 100, 50 (the schematic default, where symbol pins sit), 25, 10 (the PCB default)
 or 5 mil, or any other spacing
@@ -525,8 +532,8 @@ dropping it back onto those contacts reconnects them, including within the same 
 Ordinary drags of connected segments still anchor pins and shared junctions.
 **Delete Segment** removes just that leg,
 and **Delete Wire** the whole route. Hovering a row previews what it changes. An unconnected wire end shows a small square, a
-point where three or more wires meet shows a dot, and two wires meeting end to end read as one
-line. Agents use `schematic.slice_wire`, `schematic.break_wire` and
+point where three or more wires meet shows a dot sized to the connected wire. Two wires meeting
+end to end read as one line. Agents use `schematic.slice_wire`, `schematic.break_wire` and
 `schematic.delete_wire_segment` with a point on the wire.
 
 To connect two wires where they cross, select both (click one, Shift-click the other),
@@ -663,8 +670,9 @@ and docked cards float as separate rounded cards or join the window edge and
 each other; cards dragged over the canvas stay floating. The Symbol and Footprint editors use the same docking
 controls and panel style for Properties. **Preferences → Appearance → Panel placement**
 chooses where the focused PCB Layout, schematic or 3D workspace anchors its panels
-in a split view. **Window edges** uses the full window, while **Focused pane** keeps
-the panels inside the focused pane.
+in a split view. The default is **Focused pane** so Properties stays
+with its editor. Choose **Window edges** to use the full window. Hover over the
+focused view’s label for its pane controls.
 
 The schematic **Properties** card shows the focused selection's reference,
 value, orientation, X/Y position and footprint. Coordinates accept mm, mil or
@@ -817,18 +825,15 @@ in the PCB Layout Analyze tab.
 
 ## Project Browser and sheets
 
-The **Browser** floats over the left of the canvas and shows the project as
-**Sheets → Main → Symbols / Nets** and **Boards → Board → Footprints** under the
-project, using the same tree in schematic and PCB workspaces. Ordinary clicks
-never change workspaces: document rows navigate within the current workspace,
-or fold a branch belonging to the other workspace. Disclosure arrows only fold.
-Right-click a document for **Open in Schematic** or **Open in PCB layout**.
-Unfold **Symbols**, **Nets** or **Footprints** to inspect objects. An object click
-selects and centers within its workspace; **Show in…** in its context menu opens
-it explicitly in another workspace. A net row selects one of its wires. With one view open, the document path and count
-sit directly on the canvas beside the Browser, without a tab strip.
-Split views have one closable header above each canvas showing its document path, such as
-**Power controller › Main**. The chevron at the right of the Browser's header folds it.
+The **Browser** follows the focused pane. In Schematic, expand **Sheets → Main**
+to browse symbols and nets. Selecting a net centers one of its wires when available.
+In PCB Layout, expand **Boards → Board** to select a footprint, highlight a net
+connected to a pad or set the active layer. The **Layers** panel also controls visibility.
+
+Use the workspace picker to switch editors or select an open view in the title bar.
+Split schematic headers show the workspace and sheet name, such as **Schematic · Main**.
+Each tree remembers which branches you expanded. The chevron at the right of the
+Browser header folds the panel.
 With a Browser row focused, the Left and Right arrow keys fold and unfold it,
 and editor shortcuts still work for the active pane. Browsing never changes the
 project, and the canvas keeps its full size. **Fit** keeps the drawing clear of
@@ -1284,13 +1289,13 @@ not a manufacturing sign-off.
 
 Open **Output Setup** from PCB Layout's **Layout → Board** or **Manufacture →
 Fabrication** group, or from **Manufacturing → Review → Package**. Choose the
-Gerber layers, whether to include Excellon drill files, whether to add Gerber X3
-assembly layers, the output name and
-the coordinate origin. The ZIP filename updates as you type. The same portable
+Gerber layers, whether to include Excellon drill files, whether to add the
+[bare-board test netlist](manufacturing/test-netlist.md) or Gerber X3 assembly
+layers, the output name and the coordinate origin. The ZIP filename updates as you type. The same portable
 name prefixes the Gerber and drill files inside the archive. Select a saved recipe to reuse its settings. **Save
 recipe** updates the project in one Undo step, and **Generate ZIP** uses the
 current choices without editing the project. The default selection includes
-copper, mask, paste, silkscreen, Board Outline and drill, without assembly layers. Circular non-plated
+copper, mask, paste, silkscreen, Board Outline and drill, without the test netlist or assembly layers. Circular non-plated
 holes go in a separate `-NPTH.drl` when drill is selected. See
 [fabrication drill files](manufacturing/drill-files.md#fabrication-drill-files).
 Coordinates are in millimeters with Y up, as seen from the top,

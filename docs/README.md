@@ -14,8 +14,9 @@ user and developer guides locally.
 | --- | --- |
 | Try the application | [Quickstart](quickstart.md) → [Dual LED editing example](../examples/flasher.md) → [Editor guide](editor-guide.md) |
 | Edit a PCB | [PCB layout workflow](pcb-layout-workflow.md) and [Editor guide](editor-guide.md), with current limits in [Capabilities](capabilities.md) |
+| Check a board or write outputs in CI | [Checks and outputs from the command line](automation/command-line-checks.md) |
 | Connect an AI agent | [Assistant and MCP](mcp.md) · [Headless MCP](automation/headless-mcp.md) · [UI automation](automation/ui-automation.md) |
-| Review or export manufacturing files | [Fabrication drill files](manufacturing/drill-files.md) · [Generate files or review a ZIP through MCP](manufacturing/fabrication-mcp.md) · [Check a package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic) · [Assembly drawings](manufacturing/assembly-drawings.md) · [DXF export](manufacturing/dxf-export.md) |
+| Review or export manufacturing files | [Fabrication drill files](manufacturing/drill-files.md) · [Bare-board test netlist](manufacturing/test-netlist.md) · [Generate files or review a ZIP through MCP](manufacturing/fabrication-mcp.md) · [Check a package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic) · [Assembly drawings](manufacturing/assembly-drawings.md) · [DXF export](manufacturing/dxf-export.md) |
 | Contribute code or documentation | [Contributing](../CONTRIBUTING.md), [agent instructions](../AGENTS.md) and [Vision](../VISION.md) |
 | Change project data or library formats | [Native project storage](formats/native-project-storage.md), then the applicable [format reference](#reference-and-formats) |
 | Measure a changed interaction or engine path | [Performance testing](testing/performance-testing.md), [coverage](testing/performance-coverage.md) and the applicable saved workload |
@@ -47,6 +48,7 @@ before treating an older plan as implemented behavior.
 | Intentional unused connections | [No-connect markers](schematic/no-connect-markers.md) · [ERC pin-type conflict table](schematic/erc-pin-conflict-table.md) |
 | Redraw selected wires around obstacles | [Wire cleanup](schematic/wire-cleanup.md) |
 | Line up or space out symbols with their wiring | [Align and distribute symbols](schematic/align-distribute.md) |
+| Move reference and value text clear of parts and wires | [Place symbol fields](schematic/place-fields.md) |
 | Free text on sheets | [Text notes](schematic/sheet-text.md), [document text expressions](schematic/text-expressions.md) |
 | Lines and rectangles on sheets | [Sheet drawings](schematic/sheet-graphics.md) |
 | Schematic-to-board review and airwires | [Single-board updates](pcb/single-board-update.md) · [Accepted board connections](pcb/board-ratsnest.md) |
@@ -54,10 +56,13 @@ before treating an older plan as implemented behavior.
 | Explicit via nets | [Placement, Properties and storage](pcb/via-net-assignments.md) · [Track current capacity](pcb/track-capacity.md) · [DC voltage drop](pcb/voltage-drop.md) |
 | Group stitching vias and remove them together | [Stitch groups](pcb/stitch-groups.md) |
 | Tented, plugged or filled vias | [Via protection](pcb/via-protection.md): Properties, `pcb.set_via_protection`, mask openings and the fabrication schedule |
+| QR codes on silkscreen | [QR codes](pcb/qr-codes.md) |
 | Routed length per net, between two pads or through series parts | [Route length](pcb/route-length.md) · [Signal paths](pcb/route-length.md#signal-paths-through-series-parts) |
 | Lengthen a net with a meander on one segment | [Length tuning](pcb/length-tuning.md) |
+| Route both tracks of a differential pair along one centerline | [Differential pairs](pcb/route-planning.md#differential-pairs) |
 | Outer-layer trace impedance, effective Dk and delay | [Impedance estimate](pcb/impedance.md) · [Solder mask entries](pcb/board-materials.md#solder-mask-entries) |
 | Review routed copper for detours, loops and avoidable vias | [Route quality report](pcb/route-quality.md) |
+| Round track and differential-pair corners into arcs | [Round track corners](pcb/round-corners.md) |
 | Remove one routed arm | [Unroute one connection](pcb/unroute.md#unroute-one-connection) |
 | Connect pads to inner-layer planes | [Fan out pads to planes](pcb/fanout.md#fan-out-pads-to-planes) |
 | Space footprints or protect placed copper | [Set-pitch distribution](pcb/set-pitch-distribution.md) · [PCB locks](pcb/locks.md) |
@@ -66,6 +71,7 @@ before treating an older plan as implemented behavior.
 | Find copies of a placed block | [Match repeated blocks](pcb/match-repeated-blocks.md) |
 | Move reference text off neighbouring pads | [Tidy reference text](pcb/tidy-reference-text.md) |
 | Check retained reference copper under a track | [Reference copper check](pcb/reference-copper-check.md) · [Board reference planes](pcb/reference-planes.md) |
+| Import SVG or DXF artwork or a board outline | [Artwork import](pcb/artwork-import.md) |
 | Copper-zone outline authoring | [Zone drawing, editing and storage](pcb/copper-zone-outlines.md) |
 | Board rules and materials | [Board rules](pcb/board-rules.md) · [Materials and dielectric construction](pcb/board-materials.md) |
 | Create classes, assign nets and inspect effective rules | [Shared net-class editor](pcb/net-class-editor.md) |
@@ -82,8 +88,9 @@ supported versions and deferred work before extending a format or consumer.
 | Native files and compatibility | [Project storage](formats/native-project-storage.md) · [Reading a saved project](formats/reading-native-projects.md) · [Optional single-board foundation](formats/single-board-storage.md) · [Single-use sheet occurrences](formats/sheet-occurrence-storage.md) |
 | Persistent net records and differential pairs | [Sparse net registry](formats/net-registry-storage.md) |
 | Length-matching groups | [Board-scoped groups, commands and storage](formats/matching-groups.md) · [evaluation against routed lengths](formats/matching-groups.md#evaluating-groups) |
-| KiCad interchange | [Schematic import](schematic/kicad-import.md) |
+| KiCad interchange | [Schematic import](schematic/kicad-import.md) · [Symbol libraries](libraries/kicad-symbol-libraries.md): reader and per-symbol conversion, without UI |
 | Altium interchange | [Altium ASCII reader](formats/altium-ascii-reader.md): schematic record framing, limits, property value decoders, inventory and single-sheet net membership |
+| Specctra interchange | [DSN export for external autorouters](formats/specctra-dsn-export.md) |
 | Netlist export | [JSON netlist format](formats/netlist-format.md) · [Schema, format 1](schemas/netlist-v1.schema.json) · [Schema, format 2 (board)](schemas/netlist-v2.schema.json) |
 | Schematic document output | [Schematic PDF writer](manufacturing/schematic-pdf.md) |
 | Object identities | [Identity inventory](formats/object-identity.md) |

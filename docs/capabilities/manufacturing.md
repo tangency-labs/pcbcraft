@@ -20,6 +20,10 @@
   and coordinate frame of the Gerber X2 and Excellon files, listed in the ZIP manifest, and
   reviewed in Manufacturing as **Top assembly** and **Bottom assembly** next to the bare-board
   files. See [fabrication through MCP](../manufacturing/fabrication-mcp.md#generate-fabrication-files).
+- **Bare-board test netlist** (IPC-D-356A) as an option of the same recipe and configuration: one
+  record per pad, via and unplated hole with its net, position, size, side and mask state. It is
+  refused while the board and schematic differ. See
+  [Bare-board test netlist](../manufacturing/test-netlist.md).
 - **Assembly drawings** from **Output Setup** and through [`pcb.export_assembly_drawing`](../manufacturing/assembly-drawings.md):
   one vector PDF with a page per side with parts, showing the board outline, that side's fabrication
   outlines, reference designators as searchable text and notes from one chosen User layer. The bottom
@@ -80,7 +84,8 @@
 PCB Draw tools operate on the active visible layer: copper linework uses the
 validated conductive-segment path, while non-copper graphics preserve physical
 strokes through saves and clipboard operations. Standalone silkscreen text,
-including text from KiCad import, uses the same strokes in Layout and Gerbers.
+including text from KiCad import, uses the same strokes in Layout and Gerbers, and
+[QR codes](../pcb/qr-codes.md) print the same squares in both.
 Silkscreen, mask and paste artwork is included in the matching fabrication layer; documentation-layer
 graphics remain native board content. [Gerber X2 copper exports](../editor-guide.md#pcb-layout)
 include net and component ownership attributes and identify pins on outer copper.

@@ -349,7 +349,7 @@ impl Camera {
     }
 
     /// Canvas-relative bounds of the selected board objects at the current zoom, including
-    /// track and graphic widths and via lands. Nothing when no selected object is on this board.
+    /// track and graphic widths, via lands and circular arc copper. Nothing when no selected object is on this board.
     pub(crate) fn board_selection_bounds(
         &self,
         board: pcbcraft_engine::board::view::BoardView<'_>,
@@ -368,9 +368,17 @@ impl Camera {
             let half = (drawing.stroke_nm.unwrap_or(0) + 1) / 2;
             drawing_extent(board.resolved_drawing(&drawing).into_owned()).flat_map(move |point| extents(point, half))
         });
+        // Selected circular arcs contribute their swept copper bounds.
+        let arcs = board.arc_tracks().iter().filter(|arc| selection.arcs.contains(&arc.id)).flat_map(|arc| {
+            let bounds = pcbcraft_engine::board::arc::geometry::ArcGeometry::from_track(arc).ok().map(|geometry| geometry.bounds());
+            bounds.into_iter().flat_map(|[left, top, right, bottom]| {
+                [Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 }, Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 }]
+            })
+        });
         footprints
             .chain(tracks)
             .chain(vias)
+            .chain(arcs)
             .chain(zones)
             .chain(drawings)
             .fold(Rect::NOTHING, |bounds, point| bounds.union(Rect::from_pos(self.screen(point, Rect::ZERO))))
@@ -1106,12 +1114,14 @@ fn wheel(events: &[Event], viewport_height: f32, navigation: Navigation) -> Whee
     out
 }
 
-/// Frame text by its glyph strokes and full circles by their analytic centerline extrema.
+/// Frame text by its glyph strokes, codes by their clear margin and full circles by their analytic centerline extrema.
 /// Callers add stroke padding when fitting these bounds to the viewport.
 fn drawing_extent(drawing: pcbcraft_engine::board::drawing::Drawing) -> impl Iterator<Item = Point> {
     let paths = drawing.text_paths();
     let circle = pcbcraft_engine::board::circular_guide::drawing_geometry(&drawing);
-    let mut points = if drawing.text.is_none() { drawing.points } else { Vec::new() };
+    let code = drawing.code_bounds();
+    let mut points = if drawing.is_anchored() { Vec::new() } else { drawing.points };
+    points.extend(code.into_iter().flat_map(|area| area.corners()));
     if let Some((c, r)) = circle {
         points.extend(
             [(r, 0.), (0., r), (-r, 0.), (0., -r)]

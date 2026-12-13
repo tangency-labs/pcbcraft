@@ -217,6 +217,10 @@ impl Capture {
                 for path in view.drawing_text_paths(&drawing) {
                     artwork(&mut shapes, &path, false, false, drawing.stroke_nm);
                 }
+            } else if drawing.code.is_some() {
+                for rect in view.drawing_code_ink(&drawing) {
+                    artwork(&mut shapes, &rect.corners(), true, true, None);
+                }
             } else {
                 let stroke = if drawing.filled { drawing.stroke_nm } else { drawing.stroke_nm.or(Some(OUTLINE_NM)) };
                 artwork_with_arcs(&mut shapes, &drawing.points, drawing.closed, drawing.filled, stroke, &drawing.arcs);

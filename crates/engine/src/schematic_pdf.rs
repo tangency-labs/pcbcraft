@@ -451,11 +451,7 @@ fn draw_shape(page: &mut Drawing, symbol: &SymbolPlacement, shape: &Shape, knock
             page.circle(at, *radius, Fill::None);
         }
         Shape::Text(at, text, align) => {
-            let align = match (symbol.turns() % 4, symbol.is_mirrored()) {
-                (1 | 3, _) => TextAlign::Middle,
-                (0, true) | (2, false) => reverse_align(*align),
-                _ => *align,
-            };
+            let align = align.in_pose(symbol.turns(), symbol.is_mirrored());
             page.knockout_text(knockout, posed(symbol, *at), LABEL_NM, 0, align, text)?;
         }
         Shape::Graphic(graphic) => {
@@ -605,19 +601,12 @@ fn global_tag(shape: Option<crate::net_labels::Shape>, width: i64, h: i64) -> Gl
     GlobalTag { outline, bar, middle }
 }
 
-/// Keep text upright while preserving which side of its authored anchor it occupies.
+/// Keep text upright while preserving which side of its authored anchor it occupies. Text turned
+/// more than 90° and up to 270° is turned half around with its alignment reversed, so 90° stays
+/// and 270° becomes 90°.
 fn upright(degrees: i32, align: TextAlign) -> (u16, TextAlign) {
     let angle = degrees.rem_euclid(360) as u16;
-    if (91..=270).contains(&angle) { ((angle + 180) % 360, reverse_align(align)) } else { (angle, align) }
-}
-
-/// Swap the leading and trailing edges without moving a centered anchor.
-fn reverse_align(align: TextAlign) -> TextAlign {
-    match align {
-        TextAlign::Start => TextAlign::End,
-        TextAlign::End => TextAlign::Start,
-        TextAlign::Middle => TextAlign::Middle,
-    }
+    if (91..=270).contains(&angle) { ((angle + 180) % 360, align.reversed()) } else { (angle, align) }
 }
 
 /// Place a library point with the same reflection and quarter-turn as its terminals.

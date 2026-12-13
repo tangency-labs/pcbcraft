@@ -553,6 +553,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.mirror_symbol", EditWith(&["net_changes"]), json!({"symbol":a,"axis":"horizontal","expected_revision":null})),
             ("schematic.move_items", EditWith(&["net_changes"]), json!({"items":symbols,"dx_nm":0,"dy_nm":5_080_000,"expected_revision":null})),
             ("schematic.move_symbol", EditReport("net_changes"), json!({"symbol":a,"x_nm":0,"y_nm":5_080_000,"expected_revision":null})),
+            ("schematic.place_fields", Payload("field_placement"), json!({"symbols":[a, b],"dry_run":true,"expected_revision":null})),
             ("schematic.place_graphic", Edit, json!({"shape":rectangle,"style":"dashed","expected_revision":null})),
             ("schematic.place_resistor", Edit, json!({"x_nm":-25_400_000,"y_nm":0,"expected_revision":null})),
             ("schematic.place_symbol", Edit, json!({"definition":"resistor","x_nm":-25_400_000,"y_nm":0,"expected_revision":null})),
@@ -743,6 +744,21 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.export_assembly_drawing", Payload("file"), json!({})),
             ("pcb.export_dxf", Payload("dxf"), json!({})),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
+            ("pcb.export_specctra_dsn", Payload("specctra_dsn"), json!({})),
+            (
+                "pcb.import_artwork",
+                Payload("artwork_import"),
+                json!({
+                    "format":"svg",
+                    "text":"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10mm\" height=\"10mm\" viewBox=\"0 0 10 10\"><rect x=\"1\" y=\"1\" width=\"4\" height=\"3\"/></svg>",
+                    "layer":outline,
+                    "anchor":"center",
+                    "origin":{"x_nm":10_000_000,"y_nm":10_000_000},
+                    "replace_outline":true,
+                    "dry_run":true,
+                    "expected_revision":null
+                }),
+            ),
             ("pcb.move_items", Revision, json!({"items":items,"dx_nm":2_000_000,"dy_nm":0,"expected_revision":null})),
             (
                 "pcb.plan_route",
@@ -778,6 +794,7 @@ fn board_cases(coverage: &mut Coverage) {
                     "radius_nm":2_000_000,"width_nm":250_000,"dry_run":true,"expected_revision":null}),
             ),
             ("pcb.set_copper_locked", Edit, json!({"board":board,"tracks":[track],"locked":true,"expected_revision":null})),
+            ("pcb.set_dimension_follow", Revision, json!({"board":board,"mode":"keep_layout","expected_revision":null})),
             ("pcb.set_drawing", Edit, json!({"drawing":drawing,"points":[a,b,c],"closed":true,"expected_revision":null})),
             ("pcb.set_footprint_reference_offset", Edit, json!({"footprint":footprint,"offset":{"x_nm":500_000,"y_nm":0},"expected_revision":null})),
             ("pcb.set_footprint_reference_text", Edit, json!({"footprint":footprint,"appearance":{"visible":false},"expected_revision":null})),
@@ -929,6 +946,11 @@ fn assembly_cases(coverage: &mut Coverage) {
                 VariantEdit,
                 json!({"variant":variant,"population":{component.as_str().unwrap():false},"expected_revision":null}),
             ),
+            (
+                "project.set_variant_overrides",
+                VariantEdit,
+                json!({"variant":variant,"overrides":{component.as_str().unwrap():{"value":"4.7k","description":"Lite build"}},"expected_revision":null}),
+            ),
             ("project.delete_variant", VariantEdit, json!({"variant":variant,"expected_revision":null})),
             ("project.inspect_variants", Payload("variants"), json!({})),
             ("project.set_model_storage", Revision, json!({"default":"embed","expected_revision":null})),
@@ -982,6 +1004,19 @@ fn arc_cases(coverage: &mut Coverage) {
     let board = &state["project"]["boards"][0]["id"];
     let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
     let copper = &layers.iter().find(|l| l["purpose"] == "copper").unwrap()["id"];
+    let corner = [[20_000_000, 20_000_000], [30_000_000, 20_000_000], [30_000_000, 30_000_000]].map(|[x, y]| json!({"x_nm":x,"y_nm":y}));
+    let routed = seed(&mut s, "pcb.add_tracks", json!({"layer":copper,"width_nm":250_000,"points":corner}));
+    let tracks: Vec<Value> = routed["project"]["boards"][0]["tracks"].as_array().unwrap().iter().map(|track| track["id"].clone()).collect();
+    assert_eq!(tracks.len(), 2);
+    // Rounding allocates a fresh arc ID that both replies would expose, so compare the dry runs.
+    coverage.run(
+        &s,
+        &[(
+            "pcb.round_track_corners",
+            Payload("round_track_corners"),
+            json!({"board":board,"tracks":tracks,"radius_nm":2_000_000,"dry_run":true,"expected_revision":null}),
+        )],
+    );
     let arc_id = "00000000-0000-0000-0000-000000000001";
     let arc = json!({
         "id":arc_id,
@@ -1102,10 +1137,12 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "library.remove_source",
             "library.resolve_part",
             "part.set_selection",
+            "project.set_variant_substitution",
         ],
     ),
     ("no synthetic ambiguous net lineage prepared", &["nets.resolve_ambiguity"]),
     ("no authored zone in the board fixture", &["pcb.delete_zones", "pcb.set_zone"]),
+    ("no authored differential pair in the board fixture; crates/mcp/src/tests.rs compares a pair route over both dispatchers", &["pcb.route_pair"]),
     (
         "desktop defers matching-group edits to its own edit worker; this harness does not compare that path",
         &["matching_groups.create", "matching_groups.remove", "matching_groups.update"],

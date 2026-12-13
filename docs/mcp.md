@@ -229,6 +229,10 @@ landings and connectivity changes; a move that joins, splits or renames a net ne
 `allow_connectivity_change: true`. See
 [align and distribute symbols](schematic/align-distribute.md).
 
+`schematic.place_fields` moves reference and value text that covers something to the first
+clear spot around its symbol, for the given `symbols` or the whole sheet, and lists text it
+cannot clear. `dry_run: true` previews it. See [place symbol fields](schematic/place-fields.md).
+
 `schematic.route_wire` joins two pins with a new wire routed on the grid around symbol
 bodies, labels, other pins and wires, and reports every crossing and whether two named nets
 join; `dry_run` previews it. See
@@ -572,10 +576,17 @@ Parallel routes and pads joined through a pour are `ambiguous`, unrouted pads
 `not_connected`. The read-only report is identical headless and live and kept
 with `inspect: false`; see [Route length](pcb/route-length.md).
 
+`pcb.round_track_corners` replaces corners between selected straight segments
+with tangent arcs of `radius_nm` or `radius_widths`, concentric for both
+conductors of a differential pair, in one undo step. It is refused unchanged,
+naming the corner, when the radius does not fit or clearance would break, and
+`dry_run: true` previews the report. The report is kept with `inspect: false`;
+see [Round track corners](pcb/round-corners.md).
+
 `pcb.matching_group_report` evaluates a board's
 [length-matching groups](formats/matching-groups.md#evaluating-groups), or one
 `group`, against routed lengths: each member net's routed length between its
-two pads, the target (the longest member, or the reference), each member's
+two pads, or a path member's length through its series parts, the target (the longest member, or the reference), each member's
 deviation and whether it is within tolerance, and the group's `pass`, `fail` or
 `incomplete` status. Members that cannot be measured keep a status and reasons.
 The read-only report is identical headless and live for the same board and
@@ -614,6 +625,25 @@ refused, naming what the bump would reach; [Length tuning](pcb/length-tuning.md)
 lists each refusal and what it reports. A segment or range too short and a length outside the amplitude
 limits are refused with a reason too. The reply reports the bumps, the
 length added and the error; see [Length tuning](pcb/length-tuning.md).
+
+`pcb.export_specctra_dsn` writes the board as a Specctra `.dsn` design for an
+external autorouter: copper layers, the outline as the boundary, placed
+footprints with their pads as padstacks, nets, the default rules and one
+`(class ...)` block per distinct set of net-class rules, in micrometres with Y
+flipped up. Existing copper, zones, holes and pads it cannot write are listed in
+`findings`, never dropped silently. It edits nothing, gives the same bytes for
+the same board, and keeps its reply with `inspect: false`; see
+[Specctra DSN export](formats/specctra-dsn-export.md).
+
+`pcb.route_pair` routes both tracks of a saved differential pair along one
+centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
+fanning each in from `start_positive`/`start_negative` and optionally out to
+`end_positive`/`end_negative`, in one undo step. Bends are mitred so the gap
+stays constant. Pads off the pair's nets, a gap below the clearance between the
+nets, a bend too tight for the pitch and copper or board edge within clearance
+are refused, naming the cause. The reply reports both paths, coupled and fan-in
+lengths and each net's routed length; see
+[Differential pairs](pcb/route-planning.md#differential-pairs).
 
 ## Board regions
 
@@ -716,6 +746,7 @@ pcbcraft-cli timing-summary mcp-timing.jsonl
 - [Generate fabrication files and review a ZIP](manufacturing/fabrication-mcp.md)
 - [Check a fabrication package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
 - [Generate BOM and placement files](manufacturing/bom-and-placement.md)
+- [Export a Specctra design for an external autorouter](formats/specctra-dsn-export.md)
 
 `pcb.add_drawing` and `pcb.set_drawing` accept `arcs`, an optional array of
 exact circular-arc edges with `edge`, `center` and `direction`. MCP rejects

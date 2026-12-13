@@ -272,9 +272,9 @@ fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str]) -
     h
 }
 
-/// Curved copper remains visible while ordinary selection, deletion and Undo stay available.
+/// Curved copper and straight tracks are painted natively, without a canvas-wide refusal notice.
 #[test]
-fn circular_copper_paints_native_tracks_and_keeps_ordinary_editing_enabled() {
+fn circular_copper_paints_native_tracks() {
     let mut h = routable();
     let top = layer_named(&h, "Top");
     let revision = h.state().session.revision();
@@ -293,7 +293,7 @@ fn circular_copper_paints_native_tracks_and_keeps_ordinary_editing_enabled() {
     assert_eq!(h.state().message, None);
     let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     h.run();
-    assert!(h.query_all_by_label(crate::board_canvas::ARC_CANVAS_NOTICE).next().is_none());
+    h.get_by_label("PCB canvas");
     let arc_start = at(&h, Point { x_nm: 5_000_000, y_nm: 0 });
     let arc_end = at(&h, Point { x_nm: 0, y_nm: 5_000_000 });
     let arc_visible = |h: &Harness<'_, PcbApp>| {
@@ -492,7 +492,7 @@ fn teardrop_copper_explains_how_to_resume_board_editing() {
     h.get_by_label("PCB canvas");
 }
 
-/// Browser footprint selection remains view-local on arc-bearing boards without authored mutation.
+/// Browser selection remains view-local on arc-bearing boards and edits nothing.
 #[test]
 fn circular_copper_keeps_browser_footprint_picks_available() {
     for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
@@ -514,7 +514,6 @@ fn circular_copper_keeps_browser_footprint_picks_available() {
         for (label, footprint) in ["Footprint R1  R", "Footprint R2  R"].into_iter().zip(footprints) {
             click(&mut h, label);
             assert_eq!(h.state().views.active.board.selection, BTreeSet::from([footprint]));
-            assert!(h.query_all_by_label(crate::board_canvas::ARC_CANVAS_NOTICE).next().is_none());
             assert_eq!(h.state().session.revision(), revision);
             assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
         }
@@ -567,7 +566,6 @@ fn arc_board_measure_does_not_replay_delete(zone: bool) {
         "center":{"x_nm":0,"y_nm":0},"start":{"x_nm":5000000,"y_nm":0},"end":{"x_nm":0,"y_nm":5000000},"direction":"clockwise"}],"expected_revision":revision}));
     assert_eq!(h.state().message, None);
     h.run();
-    assert!(h.query_all_by_label(crate::board_canvas::ARC_CANVAS_NOTICE).next().is_none());
     h.key_press(Key::Delete);
     h.run();
     assert!(h.state().views.active.board.measure.tool);
@@ -1377,6 +1375,41 @@ fn overlap_cycle_selects_via_inside_footprint_envelope() {
     assert_eq!(h.state().session.revision(), revision + 1);
 }
 
+/// A Delete queued while another gesture owned input removes the selected straight track and
+/// circular arc together through `pcb.delete_items` on an arc board; one undo restores both.
+#[test]
+fn queued_delete_on_an_arc_board_removes_tracks_and_arcs_in_one_step() {
+    let mut h = routable();
+    let top = layer_named(&h, "Top");
+    let board = h.state().session.project().unwrap().board_target().unwrap().board;
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({"layer":top,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":2_540_000},{"x_nm":7_620_000,"y_nm":2_540_000}],"expected_revision":revision}),
+    );
+    let id = tracks(&h)[0].id;
+    let arc = Uuid::from_u128(1);
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::board::arc::SET_ARCS, &json!({"board":board,"arcs":[{
+        "id":arc,"layer":top,"width_nm":250000,
+        "center":{"x_nm":0,"y_nm":0},"start":{"x_nm":5000000,"y_nm":0},"end":{"x_nm":0,"y_nm":5000000},"direction":"clockwise"}],"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let state = &mut h.state_mut().views.active.board.tracks;
+    state.selected = BTreeSet::from([id, arc]);
+    state.delete_requested = true; // Already queued by input dispatch, before canvas interaction.
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert!(!h.state().views.active.board.tracks.delete_requested);
+    assert_eq!(h.state().session.revision(), revision + 1, "one edit removes both");
+    assert!(tracks(&h).is_empty());
+    assert!(h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().is_empty());
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// A queued ordinary-track Delete is consumed once while existing arcs remain unchanged.
 #[test]
 fn pending_straight_track_delete_on_an_arc_board_is_consumed_once() {
@@ -1437,7 +1470,7 @@ pub(super) fn vias(h: &Harness<'_, PcbApp>) -> Vec<pcbcraft_engine::board::track
 }
 
 /// The copper layer ID with this name.
-fn layer_named(h: &Harness<'_, PcbApp>, name: &str) -> String {
+pub(super) fn layer_named(h: &Harness<'_, PcbApp>, name: &str) -> String {
     let project = h.state().session.project().unwrap();
     let board = project.boards().next().unwrap();
     board.layers().into_iter().find(|layer| layer.name == name).unwrap().id.to_string()
@@ -3795,6 +3828,8 @@ fn drc_narrow_pane_defers_framing_until_space_clears() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     {
         use pcbcraft_chrome::editor::DockSide;
@@ -3897,6 +3932,8 @@ fn drc_closing_card_cancels_deferred_narrow_pane_frame() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     {
         use pcbcraft_chrome::editor::DockSide;
@@ -3973,6 +4010,8 @@ fn drc_page_turn_cancels_deferred_narrow_pane_frame() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     {
         use pcbcraft_chrome::editor::DockSide;
@@ -4061,6 +4100,8 @@ fn drc_browser_zoom_pick_survives_closing_drc_card() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     {
         use pcbcraft_chrome::editor::DockSide;
@@ -4133,6 +4174,8 @@ fn drc_stale_deferred_frame_cancelled_before_uncovering_layout() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     {
         use pcbcraft_chrome::editor::DockSide;
@@ -4207,6 +4250,8 @@ fn drc_stale_deferred_frame_cancelled_across_schematic_workspace_switch() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     let pcb = {
         use pcbcraft_chrome::editor::DockSide;
@@ -4303,6 +4348,8 @@ fn drc_schematic_browser_zoom_pick_preserves_parked_board_drc_ownership() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     let pcb = {
         use pcbcraft_chrome::editor::DockSide;
@@ -4405,6 +4452,8 @@ fn drc_escape_cancel_clears_focus_cue_and_cancels_deferred_frame() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":bottom,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     {
         use pcbcraft_chrome::editor::DockSide;
@@ -4956,6 +5005,44 @@ fn properties_set_exact_footprint_position_rotation_and_side() {
     assert!(h.query_by_label("Enter -987.3 mm to 987.3 mm").is_none());
     assert_eq!(h.get_by_label("Footprint X").value().as_deref(), Some("12.7 mm"));
     assert_eq!((placed(&h).0, h.state().session.revision()), (Point { x_nm: 12_700_000, y_nm: -2_540_000 }, revision));
+}
+
+/// #1417: a length field applies the result of typed arithmetic and then shows it. Arithmetic
+/// without a length as its result is refused with the reason, and the old value is kept.
+#[test]
+fn properties_lengths_accept_arithmetic() {
+    let mut h = routable();
+    h.state_mut().preferences.units = pcbcraft_chrome::units::Unit::Mm;
+    let (id, position) = {
+        let project = h.state().session.project().unwrap();
+        let f = project.boards().next().unwrap().footprints().next().unwrap();
+        (f.id.clone(), f.position)
+    };
+    let x_nm = |h: &Harness<'_, PcbApp>| {
+        let project = h.state().session.project().unwrap();
+        project.boards().next().unwrap().footprints().find(|f| f.id == id).unwrap().position.x_nm
+    };
+    let set = |h: &mut Harness<'_, PcbApp>, text: &str| {
+        h.get_by_label("Footprint X").click();
+        h.run();
+        h.get_by_label("Footprint X").type_text(text);
+        h.run();
+        h.key_press(Key::Enter);
+        h.run();
+    };
+    let center = at(&h, position);
+    click_canvas_at(&mut h, center);
+    for (text, nm, shown) in [("25.4/2", 12_700_000, "12.7 mm"), ("1 in + 2 mm", 27_400_000, "27.4 mm")] {
+        set(&mut h, text);
+        assert_eq!(x_nm(&h), nm, "{text}");
+        assert_eq!(h.get_by_label("Footprint X").value().as_deref(), Some(shown));
+    }
+    let revision = h.state().session.revision();
+    for (text, reason) in [("5 mm * 2 mm", "A length can't be multiplied by a length. Remove one unit"), ("1/0", "Can't divide by zero")] {
+        set(&mut h, text);
+        assert!(h.query_by_label(reason).is_some(), "{text}");
+        assert_eq!((x_nm(&h), h.state().session.revision()), (27_400_000, revision), "{text}");
+    }
 }
 
 /// #281: footprint, track and via length fields accept either unit's suffix over the displayed
