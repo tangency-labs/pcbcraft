@@ -1,7 +1,7 @@
 //! Reads the bare-board test netlist back from its fixed columns, apart from the writer.
 use super::{
     super::test_netlist::{ALIAS, COLUMNS, FRAME_COMMENT, UNIT_NM, units},
-    CoordinateFrame, Layer, LayerRole, Mark, charge,
+    CoordinateFrame, Finding, Layer, LayerRole, Mark, charge,
 };
 use crate::schematic::Point;
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,12 +114,17 @@ pub(in crate::board::fabrication) fn read(text: &str, budget: &mut usize) -> Res
     Ok((records, frame.ok_or("The test netlist names no coordinate frame")?))
 }
 
-/// Require a hit in the package's drill files at every hole the netlist lists. A package
-/// without a drill file of that plating is not compared.
-pub(super) fn require_drill_hits(records: &[Record], layers: &[Layer]) -> Result<(), String> {
+/// Require a hit in the package's drill files at every hole the netlist lists. Holes whose plating
+/// has no drill file in the package cannot be compared, and are returned as findings.
+pub(super) fn require_drill_hits(records: &[Record], layers: &[Layer]) -> Result<Vec<Finding>, String> {
+    let mut unverified = Vec::new();
     for (plated, role) in [(true, LayerRole::PlatedDrill), (false, LayerRole::NonPlatedDrill)] {
         let mut drills = layers.iter().filter(|layer| layer.role == role).peekable();
         if drills.peek().is_none() {
+            let holes = records.iter().filter(|record| record.hole.is_some_and(|(_, is_plated)| is_plated == plated)).count();
+            if holes > 0 {
+                unverified.push(Finding::UnverifiedNetlistHoles { plated, holes });
+            }
             continue;
         }
         let hits: BTreeSet<[i64; 2]> = drills
@@ -137,5 +142,5 @@ pub(super) fn require_drill_hits(records: &[Record], layers: &[Layer]) -> Result
             return Err(format!("The test netlist lists a hole at {x:.3}, {y:.3} mm that the drill files do not drill"));
         }
     }
-    Ok(())
+    Ok(unverified)
 }

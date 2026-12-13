@@ -52,7 +52,9 @@ No package is written when the test netlist is selected and:
 - a position is more than 2.54 m from the origin.
 
 **Manufacturing** checks the file when it opens the ZIP: every hole it lists
-must be in the drill files, and the origin must match.
+must be in the drill files, and the origin must match. When the package has no
+drill file for plated or non-plated holes, **Preflight** says how many holes could
+not be checked.
 
 ## Limits
 

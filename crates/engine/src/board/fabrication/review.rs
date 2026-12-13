@@ -161,7 +161,15 @@ pub enum Finding {
     MissingPlatedDrill,
     MissingOutline,
     EmptyOutline,
-    OpenOutline { endpoints: usize, first: Point },
+    OpenOutline {
+        endpoints: usize,
+        first: Point,
+    },
+    /// The test netlist lists holes of a plating the package has no drill file for.
+    UnverifiedNetlistHoles {
+        plated: bool,
+        holes: usize,
+    },
 }
 
 /// The verified member bytes interpreted as a set of co-registered fabrication layers.
@@ -303,11 +311,10 @@ impl Package {
                 return Err(format!("Via protection schedule references a via absent from {drill_file}."));
             }
         }
-        if let Some(records) = netlist {
-            test_netlist::require_drill_hits(&records, &layers)?;
-        }
+        let unverified = netlist.map_or_else(|| Ok(Vec::new()), |records| test_netlist::require_drill_hits(&records, &layers))?;
         let bounds = layers.iter().flat_map(|layer| layer.marks.iter().map(Mark::bounds)).reduce(merge_bounds);
-        let findings = preflight(&layers, manifest.selected_outputs);
+        let mut findings = preflight(&layers, manifest.selected_outputs);
+        findings.extend(unverified);
         Ok(Self { generator_version: manifest.generator_version, selected_outputs: manifest.selected_outputs, layers, findings, bounds })
     }
 }

@@ -113,6 +113,29 @@ fn a_netlist_that_could_approve_the_wrong_board_is_refused() {
     assert!(error.contains("joins two or more nets") && error.contains("Check design"), "{error}");
 }
 
+/// A package without a drill file for holes the netlist lists still opens, and says how many holes
+/// of that plating could not be checked: with one drill file gone, and with all of them gone.
+#[test]
+fn holes_without_a_drill_file_are_reported() {
+    let s = drill_fixture(&[]);
+    let mut configuration = full_recipe(&s, "kit");
+    configuration["test_netlist"] = json!(true);
+    let files = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
+    let netlist = &files.iter().find(|file| file.name.ends_with(SUFFIX)).unwrap().contents;
+    let holes = |code: &str| netlist.lines().filter(|line| line.starts_with(code)).count();
+    let (plated, non_plated) = (holes("317"), holes("367"));
+    assert!(plated > 0 && non_plated > 0, "{netlist}");
+    let unverified = |keep: &dyn Fn(&Output) -> bool| {
+        let files: Vec<_> = files.iter().filter(|file| keep(file)).cloned().collect();
+        let package = review::Package::read(&zip_selection(&files, true).unwrap()).unwrap();
+        package.findings.into_iter().filter(|finding| matches!(finding, review::Finding::UnverifiedNetlistHoles { .. })).collect::<Vec<_>>()
+    };
+    let missing = |plated: bool, holes: usize| review::Finding::UnverifiedNetlistHoles { plated, holes };
+    assert_eq!(unverified(&|_| true), []);
+    assert_eq!(unverified(&|file| !file.name.ends_with("-NPTH.drl")), [missing(false, non_plated)]);
+    assert_eq!(unverified(&|file| !file.name.ends_with(".drl")), [missing(true, plated), missing(false, non_plated)]);
+}
+
 /// The reader refuses a package whose netlist lists a hole the drill file does not drill, and
 /// one written for another origin.
 #[test]
