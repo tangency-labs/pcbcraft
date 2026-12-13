@@ -108,8 +108,12 @@ Folder saves and packed exports write `pcbcraft-project/68` for `project.json`
 [assembly variants](#assembly-variants) without pinned 3D model records, and
 `pcbcraft-project/70` while any placed part pins a 3D model record, with
 assembly variants optional, `pcbcraft-project/71` when a placed component
-has simulation source settings, and `pcbcraft-project/72` while the
-[3D model storage](#3d-model-storage) setting is not all Link), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/17 for the
+has simulation source settings, `pcbcraft-project/72` while the
+[3D model storage](#3d-model-storage) setting is not all Link, `pcbcraft-project/73`
+when scalar electrical names contain the reserved `${` prefix, `pcbcraft-project/74`
+when a sheet has a saved Simulation setup, or `pcbcraft-project/75` while a net class has
+[thermal settings](net-classes.md#class-thermal-settings), with every earlier record optional),
+and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/20 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the
 [other current board write formats](#current-board-records). The instance document uses `pcbcraft-instances/12`.
@@ -234,7 +238,9 @@ net-class definition, stored as an optional `authored_intent` field under the
 [current project format](#native-write-policy), `pcbcraft-project/68`. Board-owned
 net intent requires `pcbcraft-instances/12`; schematic-only net intent stays
 under `schematic_instances.net_registry`. The project envelope versions class
-intent too, so the nested `pcbcraft-net-classes/1` header is unchanged. There is no
+intent too, so the nested `pcbcraft-net-classes/1` header is unchanged. Class
+[thermal settings](net-classes.md#class-thermal-settings) select `pcbcraft-project/75` with a
+nested `pcbcraft-net-classes/2` header, only while a class has them. There is no
 extra file, and physical board, sheet and archive container versions are unchanged.
 
 The payload contains one field, `voltage`, with `magnitude_volts`, `basis` and
@@ -349,7 +355,7 @@ pinned model records, as one undo step through the same command in the editor
 and over MCP. **Link** (the default) saves only the record. **Embed** also saves
 the exact bytes once per hash as `assets/<sha256>.step`, so the project reopens
 offline with them. The project default and a mode for single models are saved in
-`project.json` under `pcbcraft-project/72`:
+`project.json` under `pcbcraft-project/72`–`/75`:
 
 ```json
 "model_storage": {"default":"embed","models":[{"library":"parts-demo","id":"resistor-tall","revision":1,"mode":"link"}]},
@@ -358,9 +364,13 @@ offline with them. The project default and a mode for single models are saved in
 - **Canonical form.** `default` is omitted when it is Link, `models` is omitted
   when empty, and a model's mode is stored only when it differs from the default.
   Entries are sorted by exact identity (library, id, revision), each listed once,
-  at most 4,096. A project whose setting is all Link writes no field and keeps
-  `pcbcraft-project/68` to `/71` with unchanged bytes. Project/72 requires
-  the field; earlier formats refuse it and refuse `assets/<sha256>.step` files.
+  at most 4,096. A project whose setting is all Link omits the field. It uses
+  `pcbcraft-project/68`–`/71` unless a scalar electrical name contains the
+  reserved `${` prefix, which selects project/73, a sheet has a saved Simulation setup,
+  which selects project/74, or a net class has thermal settings, which selects project/75.
+  Project/72 requires the field. Projects in formats /73–/75 accept it when present. All of
+  these formats require it for embedded
+  `assets/<sha256>.step` files.
 - **What Embed copies.** A pinned record is embedded when its mode is Embed, its
   record says `redistribution: allowed`, and its bytes match the record's size and
   SHA-256. The bytes come from the project itself or an installed library folder's
@@ -555,7 +565,7 @@ a `pcbcraft-footprint/15` definition. Format 67 also accepts every format 66
 record. A board whose overrides list no openings keeps its earlier format, an
 older board header that carries a list is refused, and format 67 without one
 is refused. Pinned footprints keep their own format, so a library footprint
-with windows is stored as `pcbcraft-footprint/15`, `pcbcraft-footprint/21` or `pcbcraft-footprint/22`
+with windows is stored as `pcbcraft-footprint/15` or `pcbcraft-footprint/21` through `/23`
 without changing the board format.
 
 Boards with board-owned copper net assignments use `pcbcraft-board/66`. The
@@ -655,7 +665,7 @@ least one named group in `setup.stackup.layer_groups`. It retains every earlier 
 circular copper and footprint locks. Within `setup.stackup`, `layer_groups` stores
 only authored named groups (group UUID, name and copper-layer UUIDs); derived
 groups are computed and never stored. Earlier headers reject `layer_groups`, even
-when empty. In formats 42, 43, 59–73, 75 and 79–87 the field is optional and disappears when the last
+when empty. In formats 42, 43, 59–73, 75 and 79–88 the field is optional and disappears when the last
 group is removed. Formats 27–33, 36 and 38–40 remain unsupported.
 
 ### Via stitch groups
@@ -670,7 +680,8 @@ entries, driving relations, unconnected-island area limits,
 [reference intent](#reference-intent), exact reviewed lineage and
 [circular-arc drawing edges](#curved-board-drawings) each optional, and it
 requires at least one grouped via. Format 87 also accepts the member, without
-requiring it, when a dimension stores a slanted edge. Every other header,
+requiring it, when a dimension stores a slanted edge, and so does
+[format 88](#solder-mask-rules). Every other header,
 including formats 80, 82, 83, 84 and 85, refuses the member, so a release whose
 newest board format is 85 or lower reports a grouped board as saved by a newer
 release. Boards without a
@@ -681,6 +692,18 @@ still has circular-arc edges, which stay in the file. Clipboard
 text never carries or accepts the member, and Cut refuses grouped vias rather
 than drop it.
 
+### Solder mask rules
+
+Boards whose rules set a [minimum solder mask sliver](../pcb/board-rules.md) use
+`pcbcraft-board/88`, with the value in the rules' `solder_mask` object. Format 88
+accepts every format 87 record, each optional, slanted relation witnesses, via
+stitch groups and drawing arcs included, and requires the rule. Every other header
+refuses it. The writer checks for this rule first, so it takes precedence over the
+format any other record selects. Builds whose newest board format is 87 or lower
+report such a board as saved by a newer release. Boards without the rule keep their
+format and bytes, and clearing it returns the board to the format its other records
+need.
+
 ### Straight-via teardrop intents
 
 Board format `pcbcraft-board/37` requires a copper board setup and a nonempty
@@ -690,7 +713,7 @@ parameters. Vertices, net membership and rule reports are never written to the
 board. Encoding orders the records by UUID; decoding rejects duplicate
 identities/sites, dangling attachments and unrepresentable parameters or shapes.
 Older board formats reject the new array. Format 37 does not permit circular
-tracks. Formats 42, 43, 59–73, 75 and 79–87 store teardrops as an optional array.
+tracks. Formats 42, 43, 59–73, 75 and 79–88 store teardrops as an optional array.
 See [straight via teardrops](../pcb/teardrop-records.md) for the command and current limits.
 
 ### Curved board drawings
@@ -709,8 +732,8 @@ exact review lineage optional. A board that also has
 [via stitch groups](#via-stitch-groups) saves the arcs under format 86 instead,
 and returns to format 85 with the arcs unchanged when its last stitch group is
 removed. A board where a dimension stores a slanted edge saves the arcs under
-format 87 and keeps format 87 when its arcs or its last stitch group are removed. Empty `arcs` arrays and drawing arcs under headers other than 85, 86
-and 87 are refused.
+format 87 and keeps format 87 when its arcs or its last stitch group are removed. Empty `arcs` arrays and drawing arcs under headers other than 85 to 88
+are refused.
 Without a slanted edge, removing
 all drawing arcs restores format 84 (with exact reference review lineage), 83 (with
 reference intent), 82 (with an unconnected-island area limit and a zone minimum width
@@ -733,14 +756,14 @@ Repeated `locked` members, null and nonboolean `locked` values are refused.
 Format 34 works with or without setup when the other records allow it. For example,
 material reports, via assignments, stack fields, assembly profile adoptions,
 origin, rules, zones, silkscreen and copper retain their existing validation.
-Formats 34, 35, 37, 41, 42, 43, 59–73, 75 and 79–87 accept active locks. Readers of other formats
+Formats 34, 35, 37, 41, 42, 43, 59–73, 75 and 79–88 accept active locks. Readers of other formats
 accept an explicit `false` on an otherwise valid placement. Fresh canonical
 encoding omits false. Native Save can retain an unchanged current board
 document verbatim, including explicit false.
 
 Historical format 26 requires [circular copper records](../pcb/circular-copper-records.md)
 and rejects active footprint locks. Format 34 requires an active footprint lock
-and rejects arcs. Format 35 requires both features. Formats 42, 43, 59–73, 75 and 79–87 allow them
+and rejects arcs. Format 35 requires both features. Formats 42, 43, 59–73, 75 and 79–88 allow them
 to be added or removed independently.
 
 The codecs store the flag alongside the existing placement ID, pose and pinned
@@ -851,7 +874,7 @@ content. It supports optional origin, rules, zones and earlier fields. Extended
 stack fields, explicit via assignments, material reports, circular copper arcs
 and footprint locks require at least formats 23, 24, 25, 26 and 34, respectively.
 These higher formats accept adoptions, and headers before 22 reject them.
-Adoptions are optional in formats 42, 43, 59–73, 75 and 79–87.
+Adoptions are optional in formats 42, 43, 59–73, 75 and 79–88.
 
 The project retains at most 64 identities (including retired watermarks), 128
 content revisions and 4096 corrections across retained revisions. An edit retires
@@ -870,7 +893,7 @@ Board format `pcbcraft-board/23` adds the stack fields: copper-stratum roles, ba
 copper and the tolerance and basis of finished copper thickness, and the stackup's
 declared finished board thickness, tolerance and minimum. It accepts a placement
 origin, assembly profile adoptions, board rules and every earlier physical field, and requires at least one of
-the new fields. Older headers, including 21, reject them. Formats 42, 43, 59–73, 75 and 79–87 support
+the new fields. Older headers, including 21, reject them. Formats 42, 43, 59–73, 75 and 79–88 support
 these fields when present. The [current setup profile format](../pcb/board-materials.md#silkscreen-and-portable-setup-profiles)
 also supports them as optional records. Historical profile versions 2, 3 and 5
 retain their original validation rules.
@@ -879,7 +902,7 @@ Board format `pcbcraft-board/24` adds optional scoped `net_assignment` objects t
 vias and requires at least one assignment. It accepts optional assembly profile
 adoptions, extended stack fields and earlier board fields; no derived membership
 is saved. Earlier headers, including assembly-profile board/22 and stack board/23,
-reject via intent. Formats 42, 43, 59–73, 75 and 79–87 omit the assignment in Automatic mode.
+reject via intent. Formats 42, 43, 59–73, 75 and 79–88 omit the assignment in Automatic mode.
 Null and nil addresses are refused. Historical unresolved
 targets remain readable. See [via net assignments](../pcb/via-net-assignments.md).
 
@@ -887,7 +910,7 @@ Board format `pcbcraft-board/25` adds thermal conductivity, thermal expansion,
 dielectric strength and CTI reports to embedded materials. It supports every earlier
 field, including stack fields, assigned via intent, assembly profiles, a placement origin and board rules, and
 requires at least one such report. Older headers reject them. Formats 26, 34 and
-35 can retain reports. Reports are optional in formats 42, 43, 59–73, 75 and 79–87.
+35 can retain reports. Reports are optional in formats 42, 43, 59–73, 75 and 79–88.
 Historical setup profile version 3 requires at least one report. Current
 setup profiles make them optional. See [thermal and insulation reports](../pcb/board-materials.md#thermal-and-insulation-reports).
 
@@ -897,7 +920,7 @@ Board format `pcbcraft-board/20` adds a required nonempty `zones` array and acce
 all board/19 fields, with board rules optional. A zone board with a placement
 origin uses at least format 21; assembly profiles, extended stack fields, assigned
 vias, material reports, circular copper arcs and footprint locks require at least
-historical formats 22, 23, 24, 25, 26 and 34, respectively. Formats 42, 43, 59–73, 75 and 79–87 preserve
+historical formats 22, 23, 24, 25, 26 and 34, respectively. Formats 42, 43, 59–73, 75 and 79–88 preserve
 all of these records when present. An absent array in board/20, an empty or
 null zone array in any supported format,
 or zones in a format below 20, is refused. Zones are
@@ -909,9 +932,9 @@ and retired identities. Inspection reports their state without retargeting them.
 The [zone guide](../pcb/copper-zone-outlines.md#storage-and-limits) defines the integer
 geometry and settings bounds. Options require priority, thermal gap, spoke width,
 connection style and minimum island area; omitted clearance inherits the board's
-rules. Formats 59–73, 75 and 79–87 also require the island-removal boolean, even when false.
+rules. Formats 59–73, 75 and 79–88 also require the island-removal boolean, even when false.
 Formats 73, 81 and 82 require a nonzero `min_unconnected_island_area_nm2` limit.
-Formats 83–87 accept it optionally.
+Formats 83–88 accept it optionally.
 Format 43 and earlier formats do not accept that field and load with
 connection-based island removal off. Explicit stored null and unknown fields
 are refused. Diagnostic single-file encoding refuses zone intent; folders,
@@ -953,13 +976,14 @@ optional (via stitch groups, drawing arcs, reference intent and exact review
 lineage included), and
 adds segments on slanted edges: both ends differ in x and in y. It is written
 only when a stored witness is slanted, in any row state, and it requires one.
+[Format 88](#solder-mask-rules) accepts slanted witnesses without requiring one.
 Every other header refuses a slanted witness. A board whose dimensions use only
 axis edges keeps its earlier header and bytes.
 
 ### Test-point records
 
 Board format `pcbcraft-board/43` introduced an optional `test_points` array
-to the format 42 vocabulary. Formats 59–73, 75 and 79–87 retain it unchanged. It is written only when at least one placed
+to the format 42 vocabulary. Formats 59–73, 75 and 79–88 retain it unchanged. It is written only when at least one placed
 pad or via carries a test-point mark, and is never stored empty. Each record has
 a `target` of the form
 `{"kind":"pad","footprint":"footprint-7","pad":"1"}` or
@@ -1002,7 +1026,7 @@ multi-layer zone, or to `pcbcraft-board/82` with a zone minimum width or a
 driving relation. Format 71 also accepts the format 68 records, including via
 protection. Earlier headers, including formats 69 and 70, refuse
 `matching_groups`, and format 71 requires at least one group; formats 72, 73,
-75 and 79–87 accept groups without requiring them. Builds that predate format 71
+75 and 79–88 accept groups without requiring them. Builds that predate format 71
 identify a grouped board as a newer board format. A board that also has a
 [via stitch group](#via-stitch-groups) uses `pcbcraft-board/86`, which accepts
 matching groups without requiring them.
@@ -1032,7 +1056,7 @@ A board that also has [via stitch groups](#via-stitch-groups) saves under
 without requiring them. A board where a dimension stores a slanted relation
 witness uses `pcbcraft-board/87`, which accepts every format 86 record, via
 stitch groups and drawing arcs included, each optional. The writer picks by
-feature precedence: a slanted witness first, then via stitch groups, then
+feature precedence: a [solder mask rule](#solder-mask-rules) first, then a slanted witness, then via stitch groups, then
 drawing arcs, then exact lineage, then reference intent. Clearing the intent
 restores the canonical bytes for the remaining features.
 
@@ -1046,14 +1070,16 @@ so saving a project does not advance the format of an existing pinned footprint.
 
 | File | Format | Contents |
 |---|---|---|
-| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants; `/70` with pinned 3D model records and optional assembly variants; `/71` with simulation source settings; `/72` with a [3D model storage](#3d-model-storage) setting) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
+| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants; `/70` with pinned 3D model records and optional assembly variants; `/71` with simulation source settings; `/72` with a [3D model storage](#3d-model-storage) setting; `/73` for scalar electrical names containing the reserved `${` prefix; `/74` with saved Simulation setups; `/75` with [class thermal settings](net-classes.md#class-thermal-settings)) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
+| `simulation.json` | `pcbcraft-project-simulation/1`, required with `pcbcraft-project/74` and with `/75` when its `simulation_setup` is `true` | Authored analysis settings, playback speed and probe placements keyed by sheet UUID. |
 | `variants/<variant-uuid>.json` | `pcbcraft-variant/1` | One named assembly variant of the project and its fitted choices. See [assembly variants](#assembly-variants). |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
+| `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions, `/14` with multi-line text notes, `/15` with buses or bus entries, `/12` with a locked wire, `/16` with a locked wire and a multi-line note, `/17` with a locked wire and buses or bus entries, `/18` with drawings, `/19` with drawings and buses or bus entries, `/20` with drawings and a locked wire; `/13` is unassigned) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
 | `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59`–`/73`, `/75` or `/79`–`/87` (`/73` with an unconnected island area limit; `/81` when it also has multilayer zones but no zone minimum width or driving dimension; `/82` when it also has a zone minimum width or a driving dimension; `/83` with reference intent; `/84` with exact reviewed lineage; `/85` whenever a board drawing has circular-arc edges; `/86` with via stitch groups; `/87` when a dimension stores a slanted edge; also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 60 adds board-local footprint pad overrides; version 61 adds board-only footprints; version 62 adds filled silkscreen polygons; version 63 adds zone holes; version 64 adds copper-pour keepouts; version 65 adds standalone silkscreen text; version 66 adds local nets; version 67 adds windowed paste openings in pad overrides; version 68 adds via protection; version 69 adds the zone fill minimum width; version 70 adds copper zones on several layers; version 71 adds length-matching groups; version 72 versions solder mask stackup entries; version 73 adds a zone's unconnected-island area limit; version 75 adds zone fill minimum widths to version 79, for boards that also have multi-layer zones, length-matching groups or solder mask entries; version 79 carries multi-layer zones with length-matching groups or solder mask entries; version 80 adds driving board relations with the version 75 and 79 records optional; version 81 carries that island area limit with multi-layer zones; version 82 carries island area limits together with zone fill minimum widths or driving relations; version 83 adds reference intent (plane defaults, profiles and reviewed net lineage) carrying the whole ladder below; version 84 records exact branch fingerprints in reviewed lineage; version 85 adds circular-arc edges on non-copper board drawings; version 86 adds via stitch groups with every version 85 record optional; version 87 adds relation witnesses on slanted edges with every version 86 record optional |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
-| `library/models/<library>/<model>.r<revision>.json` | `pcbcraft-model/1` (accepted only with `project.json` format `pcbcraft-project/70`, `/71` or `/72`) | One pinned 3D model record bound by a pinned part's package; never its geometry bytes |
-| `assets/<sha256>.step` | Exact STEP bytes (accepted only with `project.json` format `pcbcraft-project/72`) | The geometry of an embedded model record; see [3D model storage](#3d-model-storage) |
+| `library/models/<library>/<model>.r<revision>.json` | `pcbcraft-model/1` (accepted only with `project.json` format `pcbcraft-project/70`–`/75`) | One pinned 3D model record bound by a pinned part's package; never its geometry bytes |
+| `assets/<sha256>.step` | Exact STEP bytes (accepted with model storage in `project.json` format `pcbcraft-project/72`–`/75`) | The geometry of an embedded model record; see [3D model storage](#3d-model-storage) |
 | `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
 
 A sheet-list entry contains `id`, `name` and `file`. The file and the document's
@@ -1171,14 +1197,34 @@ encoder retries with compact records.
 
 The native writer retains the sheet UUID and registered path. It writes sheet/10
 for ordinary sheets, sheet/11 for sheets with explicit parent pin positions and
-sheet/14 for sheets with a [multi-line text note](#sheet-text-records),
-sheet/15 for sheets with [buses or bus entries](#sheet-bus-records) (which may
-also carry multi-line notes), sheet/12 for sheets with a
-[locked wire](../schematic/wire-cleanup.md#locked-wires) and sheet/16 for sheets
-with both a locked wire and a multi-line note, and sheet/17 for sheets with
-both a locked wire and a bus or bus entry (which may also carry multi-line
-notes). Each of these may also carry parent pin positions and optional
-[text notes](#sheet-text-records). Sheet/13 is reserved for drawings. Every sheet has `net_labels`, `labels`, `subsheets`,
+the formats in the table below. The writer picks the oldest format that
+expresses the sheet's content, so a sheet keeps its header and exact bytes until
+it gains a feature that header cannot carry, and returns to them when that
+feature is removed. A combined format requires every feature in its name, and
+each format refuses the features it doesn't carry, so every sheet has one
+canonical header and builds that know only the older formats refuse it by its
+version instead of an unreadable record. Every format from sheet/11 on may also
+carry parent pin positions and optional [text notes](#sheet-text-records).
+
+| Sheet content | Format | Also allows |
+|---|---|---|
+| None of the features below | sheet/10 | |
+| Explicit parent pin positions | sheet/11 | |
+| [Locked wire](../schematic/wire-cleanup.md#locked-wires) | sheet/12 | |
+| [Multi-line text note](#sheet-text-records) | sheet/14 | |
+| [Bus or bus entry](#sheet-bus-records) | sheet/15 | multi-line notes |
+| Locked wire and multi-line note | sheet/16 | |
+| Locked wire and bus or bus entry | sheet/17 | multi-line notes |
+| [Drawing](#sheet-drawing-records) | sheet/18 | multi-line notes |
+| Drawing and bus or bus entry | sheet/19 | multi-line notes |
+| Drawing and locked wire | sheet/20 | buses, bus entries and multi-line notes |
+
+Sheet/13 is unassigned. It was reserved for drawings, but no release writes it,
+and the reader refuses it by name. Drawings use sheet/18–sheet/20 instead, above
+sheet/17, so releases that read up to sheet/17 report a sheet with drawings as
+saved by a newer PCBCraft rather than as a malformed file.
+
+Every sheet has `net_labels`, `labels`, `subsheets`,
 `symbols`, `junctions` and `wires` arrays, including empty arrays when
 appropriate. Optional fields include symbol field layout and mirroring,
 net-name appearance, generated contact legs, no-connect wire ends, paper and
@@ -1205,7 +1251,9 @@ A [locked wire](../schematic/wire-cleanup.md#locked-wires) adds `"locked": true`
 as the last member of its record in the `wires` array. The writer omits the field
 for unlocked wires, so a sheet without locks keeps its exact bytes and locking or
 unlocking one wire changes only that wire's line, apart from the format. The
-writer picks the oldest format that expresses the sheet. A sheet with at least
+writer picks the oldest format that expresses the sheet. A sheet with a locked
+wire and a [drawing](#sheet-drawing-records) is written as sheet/20, whatever
+else it holds. Otherwise, a sheet with at least
 one locked wire and no multi-line note is written as sheet/12, which is
 sheet/11's vocabulary (optional explicit parent pin positions) plus wire locks.
 A sheet with a locked wire and a multi-line note is written as sheet/16, which is
@@ -1216,12 +1264,14 @@ format and bytes the sheet has when saved without locks (sheet/15 while it has a
 bus or entry, sheet/14 while a note holds a line break, otherwise sheet/11 or
 sheet/10); removing the last line break from a sheet with a locked wire and no
 bus record writes sheet/12, and deleting the last bus record from a locked sheet
-writes sheet/12 or sheet/16. The reader accepts the field only in sheet/12,
-sheet/16 and sheet/17, refuses an explicit `"locked": false` in any format and
+writes sheet/12 or sheet/16; unlocking the last wire on a sheet/20 sheet writes
+sheet/19 or sheet/18. The reader accepts the field only in sheet/12,
+sheet/16, sheet/17 and sheet/20, refuses an explicit `"locked": false` in any format and
 refuses any of them without a locked wire. Sheet/12 refuses a multi-line note,
-sheet/14 and sheet/15 refuse a locked wire, sheet/12 and sheet/16 refuse bus
-records, sheet/16 requires both a lock and a line break and sheet/17 requires
-both a lock and a bus or entry, so each sheet has one canonical header and builds
+sheet/14, sheet/15, sheet/18 and sheet/19 refuse a locked wire, sheet/12 and
+sheet/16 refuse bus records, sheet/12, sheet/16 and sheet/17 refuse drawings,
+sheet/16 requires both a lock and a line break, sheet/17 requires both a lock
+and a bus or entry and sheet/20 requires both a lock and a drawing, so each sheet has one canonical header and builds
 that know only the single-feature formats refuse the combination by its format
 instead of an unreadable record.
 The diagnostic legacy single-file encoding refuses a locked wire.
@@ -1544,16 +1594,17 @@ field on the next save while retaining the current versions and the net identity
 
 ### Sheet text records
 
-Text notes are an optional `texts` array, after the other records of a sheet/10,
-sheet/11, sheet/12 or sheet/14–sheet/17 document and before any [bus records](#sheet-bus-records). It is written only when the sheet has at least one note, so
+Text notes are an optional `texts` array, after the other records of a sheet/10
+to sheet/20 document (sheet/13 is unassigned) and before any [drawings](#sheet-drawing-records) and
+[bus records](#sheet-bus-records). It is written only when the sheet has at least one note, so
 sheets without notes keep their exact bytes. Adding or deleting single-line notes
 keeps the sheet's format; a note containing a line break selects sheet/14, or
-sheet/15 while the sheet has a bus or bus entry, sheet/16 while it has a
-[locked wire](#current-sheet-records) or sheet/17 while it has both. The format
-follows the current content: once no note holds a line break, the sheet is written
-as sheet/17 if it keeps a bus or entry and a locked wire, as sheet/15 if it keeps
-a bus or entry, as sheet/12 if it keeps a locked wire, as
-sheet/11 if it keeps a parent-pin position and as sheet/10 otherwise. Each record has `id` (a project object ID,
+sheet/16 while the sheet has a [locked wire](#current-sheet-records), and every
+format that carries drawings or bus records carries it too (sheet/15 and
+sheet/17–sheet/20). The format follows the current content: once
+no note holds a line break, a sheet with drawings or bus records keeps its
+format, a locked sheet without them is written as sheet/12, and other sheets as
+sheet/11 if they keep a parent-pin position and as sheet/10 otherwise. Each record has `id` (a project object ID,
 unique among the sheet's objects), `text` (lines separated by `\n`, which JSON
 writes as the two characters `\n`, so a note stays on one line of the file), `at`
 (`x_nm`, `y_nm`), `rotation`
@@ -1561,38 +1612,83 @@ writes as the two characters `\n`, so a note stays on one line of the file), `at
 `middle` or `end`), with no other fields, written in ID order.
 
 The reader refuses a `texts` array in an older sheet format, a line break in a
-format other than sheet/14–sheet/17, sheet/14 or sheet/16 without one, an empty array,
+format other than sheet/14–sheet/20, sheet/14 or sheet/16 without one, an empty array,
 unknown fields, duplicate IDs, more than 256 notes, blank text, a blank first or
 last line, control characters other than `\n` (including `\r`), more than 2048
 characters, 64 lines or 128 characters in a line, a height outside 0.1–10 mm,
 other rotations and lettering outside the schematic area. Multi-line notes use
-the same record; a sheet is written as sheet/14 (sheet/15 with a bus or entry, sheet/16 with a locked wire, sheet/17 with both) only while one of its notes holds
+the same record; a sheet is written as sheet/14 (or one of the combined formats in the [sheet format table](#current-sheet-records)) only while one of its notes holds
 a line break, so sheets with single-line notes keep their format and exact bytes,
 and releases that predate multi-line notes refuse such a sheet by its version. Notes have no electrical meaning and do
 not take part in connectivity, netlists or board updates. Builds that predate
 text notes refuse a sheet with a `texts` array as an unknown field. See [text notes](../schematic/sheet-text.md).
 
+### Sheet drawing records
+
+Standalone lines and rectangles are a `graphics` array of a sheet/18, sheet/19
+or sheet/20 document, after any `texts` and before any [bus records](#sheet-bus-records).
+Sheet/18 is sheet/14's vocabulary (sheet/11 plus multi-line text notes, both
+optional) plus drawings; sheet/19 is sheet/15's vocabulary plus drawings, for a
+sheet that has both a drawing and a bus or bus entry; sheet/20 carries every
+optional sheet record (multi-line notes, buses and bus entries) plus drawings
+and wire locks, for a sheet that has both a drawing and a
+[locked wire](#current-sheet-records). A sheet is written as sheet/20 whenever it
+has a drawing and a locked wire, as sheet/19 when it has a drawing and a bus or
+entry and no locked wire, and as sheet/18 when it has a drawing and neither,
+whether or not a note holds a line break. Sheets without drawings keep their
+earlier format and exact bytes, and a build that knows only those formats
+refuses a sheet with drawings by its version. Deleting a sheet's last drawing
+writes its earlier format and bytes again (sheet/12, sheet/15, sheet/16 or
+sheet/17 while it keeps a locked wire or bus records, sheet/14 while a note
+holds a line break, otherwise sheet/11 or sheet/10), and unlocking the last
+wire on a sheet/20 sheet writes sheet/19 or sheet/18. Removing the last line
+break or the last bus record from a sheet with a drawing keeps its drawing
+format unless that leaves sheet/19 without a bus record, which writes sheet/18.
+Each record has `id` (a project object ID, unique among the sheet's objects),
+`shape`, `stroke_width_nm` and, when it isn't solid, `style` (`dashed` or
+`dotted`), written in ID order. A `shape` is either
+`{"kind":"line","points":[…]}` with 2 to 64 points (`x_nm`, `y_nm`) or
+`{"kind":"rectangle","start":…,"end":…}` with `start` the top-left corner.
+
+The reader refuses a `graphics` array in any other sheet format (sheet/12 and
+sheet/14–sheet/17 included), sheet/18, sheet/19 or sheet/20 without one, a bus
+record or locked wire in sheet/18, a locked wire in sheet/19, sheet/20 without
+a locked wire, an empty array,
+unknown fields, duplicate IDs, more than 1024 drawings, widths outside
+0.01–2 mm, lines with fewer than 2 or more than 64 points or a zero-length
+segment, rectangles not written top-left first or without width or height, and
+points outside the schematic area. Drawings have no electrical meaning and do
+not take part in connectivity, netlists or board updates. Builds that read
+sheet formats only up to sheet/17 refuse a sheet with drawings as saved by a
+newer PCBCraft. See
+[lines and rectangles](../schematic/sheet-graphics.md).
+
 ### Sheet bus records
 
 Buses and bus entries are optional `buses` and `bus_entries` arrays, in that
-order, the last members of a sheet/15 or sheet/17 document. Sheet/15 is sheet/14's
-vocabulary (sheet/11 plus multi-line text notes, both optional) plus buses and bus
-entries; sheet/17 adds [wire locks](#current-sheet-records) and is written
-instead while the sheet also has a locked wire. Each array is written only when the
-sheet has at least one record, one record per line in ID order, and a sheet is
-written as sheet/15 whenever it holds a bus or an entry, whether or not a note
-holds a line break, so sheets without
-them keep their sheet/10, sheet/11 or sheet/14 format and exact bytes, deleting the last
-one writes the earlier format again (sheet/14 while a note holds a line break,
-otherwise sheet/11 or sheet/10), removing the last line break from a sheet with a
-bus or entry keeps sheet/15, and moving one entry changes only its line. A bus has `id` and `points` (2 to 66 `x_nm`/`y_nm` points joined by
+order, the last members of a sheet/15, sheet/17, sheet/19 or sheet/20 document.
+Sheet/15 is sheet/14's vocabulary (sheet/11 plus multi-line text notes, both
+optional) plus buses and bus entries; sheet/17 adds [wire locks](#current-sheet-records)
+and is written instead while the sheet also has a locked wire, sheet/19 adds
+[drawings](#sheet-drawing-records) and is written while the sheet also has a
+drawing, and sheet/20 is written while the sheet has a drawing and a locked wire.
+Sheet/15, sheet/17 and sheet/19 require a bus or entry; sheet/20 allows them. Each array is written only when the
+sheet has at least one record, one record per line in ID order. A sheet is
+written as sheet/15 whenever it holds a bus or an entry and neither a drawing
+nor a locked wire, whether or not a note holds a line break, so sheets without
+them keep their earlier format and exact bytes. Deleting the last one writes the
+earlier format again (sheet/20 or sheet/18 while it keeps a drawing, sheet/12 or
+sheet/16 while it keeps a locked wire, sheet/14 while a note holds a line break,
+otherwise sheet/11 or sheet/10). Removing the last line break from a sheet with a
+bus or entry keeps its format, and moving one entry changes only its line. A bus has `id` and `points` (2 to 66 `x_nm`/`y_nm` points joined by
 nonzero horizontal or vertical legs). An entry has `id`, `at` (its point on the
 bus) and `direction` (`up_right`, `down_right`, `down_left` or `up_left`); its
 wire end is 2.54 mm from `at` along each axis. IDs are project object IDs,
 unique among the sheet's objects.
 
-The reader refuses either array in any other sheet format (sheet/14 included), sheet/15 or sheet/17 without a
-bus or entry, an empty array,
+The reader refuses either array in any other sheet format (sheet/12, sheet/14,
+sheet/16 and sheet/18 included), sheet/15, sheet/17 or sheet/19 without a bus or
+entry, an empty array,
 unknown fields, duplicate IDs, more than 256 buses or 512 entries, and geometry
 outside the schematic area. Buses and entries take no part in connectivity,
 netlists or board updates. Builds that predate them refuse the sheet by its
@@ -1722,7 +1818,7 @@ format instead of dropping retained physical state.
 
 Board format 11 retains that baseline while allowing desired assignments to differ
 from accepted placements. Format 11 requires pending package intent.
-Formats 42, 43, 59–73, 75 and 79–87 support both states. Apply or resetting intent removes the difference. Desired
+Formats 42, 43, 59–73, 75 and 79–88 support both states. Apply or resetting intent removes the difference. Desired
 mappings validate against live logical terminals and pinned package pads, while
 accepted footprint mappings validate independently against historical terminals.
 `pcb.apply_footprint_revision` replaces one matching desired and accepted package
@@ -1755,7 +1851,7 @@ The radius is derived from center/start, not stored. Each arc occupies one line
 in UUID order, at most 4,096 per board. End radial error is at most 1 nm inclusive;
 zero radius, zero sweep, full circles, invalid dimensions/layers and duplicate
 copper IDs are rejected with exact integer predicates. Formats 26 and 35 require
-nonempty `arcs`. Formats 41, 42, 43, 59–73, 75 and 79–87 support arcs as an optional array.
+nonempty `arcs`. Formats 41, 42, 43, 59–73, 75 and 79–88 support arcs as an optional array.
 Native documents and archives round-trip the exact records; the diagnostic
 single-file writer refuses them. Copper connectivity, ratsnest, via inspection,
 engine short detection, shared clearance queries, DRC and zone refill evaluate
@@ -2468,6 +2564,16 @@ Project format `pcbcraft-project/71` allows a component-owned
 model binding. Earlier project formats refuse that field. The object stores
 finite DC and AC magnitudes in SI units, AC phase in degrees, and the typed
 constant, pulse or sine waveform. Its settings follow the component as it is
-moved, renamed or copied. Analysis type, sweep selection and probe placements
-are saved separately in the simulation setup. The project also supports the
-optional assembly variants and pinned 3D models from format 70.
+moved, renamed or copied. The project also supports the optional assembly
+variants and pinned 3D models from format 70.
+
+Project format `pcbcraft-project/74` requires a root `simulation.json` document
+with format `pcbcraft-project-simulation/1`. Its `sheets` object maps existing
+sheet UUIDs to their authored analysis settings, playback speed and probe
+placements. Each setup is limited to 64 KiB and omitted when all settings and
+probes are at their defaults. Solver samples and transient UI state are discarded
+on reopen. Project format 74 retains the source settings and accepts optional
+model storage settings and assets from format 72. Projects with no sheet setup use the earlier applicable
+format. Project format 75 accepts the same document and sets `"simulation_setup": true` in
+`project.json` when it exists; otherwise the field is omitted and a `simulation.json` in the
+folder does not belong to the project. Standalone `.pcsim` files remain supported for setup import and export.
