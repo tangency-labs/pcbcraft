@@ -7,7 +7,7 @@
 //! exactly one pitch apart through 45° and 90° corners. Offset vertices are rounded to whole
 //! nanometres away from the centerline, so rounding never brings the tracks closer than asked.
 
-use crate::{board::geometry::PadContour, schematic::Point};
+use crate::{board::geometry::Contour, schematic::Point};
 
 /// A unit direction or normal in board nanometres.
 pub(crate) type Vector = (f64, f64);
@@ -263,7 +263,7 @@ const MAX_WIDENING_NM: usize = 64;
 /// The shortest distance between the matching segments of two tracks with the same number of
 /// points.
 fn separation(left: &[Point], right: &[Point]) -> f64 {
-    let contour = |pair: &[Point]| PadContour::capsule(pair[0], pair[1], 0.);
+    let contour = |pair: &[Point]| Contour::capsule(pair[0], pair[1], 0.);
     left.windows(2).zip(right.windows(2)).map(|(left, right)| contour(left).gap(&contour(right))).fold(f64::INFINITY, f64::min)
 }
 
