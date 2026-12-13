@@ -10061,8 +10061,8 @@
               "pattern": "^footprint-[1-9][0-9]*$",
               "type": "string"
             },
-            "maxItems": 4096,
-            "minItems": 1,
+            "maxItems": 512,
+            "minItems": 2,
             "type": "array",
             "uniqueItems": true
           },
@@ -18768,8 +18768,8 @@
                           "pattern": "^footprint-[1-9][0-9]*$",
                           "type": "string"
                         },
-                        "maxItems": 4096,
-                        "minItems": 1,
+                        "maxItems": 512,
+                        "minItems": 2,
                         "type": "array",
                         "uniqueItems": true
                       },
