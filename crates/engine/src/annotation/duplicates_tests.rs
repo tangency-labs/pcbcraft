@@ -455,10 +455,7 @@ fn part_set_fields_allows_unchanged_duplicate_reference_and_refuses_new_duplicat
     // Submitting the duplicate part's own unchanged reference alongside a value edit succeeds.
     let rev = session.revision();
     let reply = session
-        .execute(
-            crate::part_instances::SET_FIELDS,
-            &json!({"edits":[{"component":ids[2],"reference":"R5","value":"4.7k"}],"expected_revision":rev}),
-        )
+        .execute(crate::part_instances::SET_FIELDS, &json!({"edits":[{"component":ids[2],"reference":"R5","value":"4.7k"}],"expected_revision":rev}))
         .unwrap();
     assert_eq!(reply["changes"], json!([{"component":ids[2],"reference":"R5","field":"value","old":"fixture","new":"4.7k"}]));
     assert_eq!(session.project().unwrap().components.get(&ordinals[2]).unwrap().value(), "4.7k");
