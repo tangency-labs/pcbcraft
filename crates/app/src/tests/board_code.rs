@@ -1,6 +1,7 @@
 //! Placing a QR code from the Draw tab and editing it in Properties.
 
 use super::*;
+use egui::Event;
 use pcbcraft_engine::{
     INITIALIZE_BOARD_SETUP,
     board::{drawing::Drawing, setup::LayerPurpose},
