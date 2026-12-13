@@ -1121,6 +1121,7 @@ impl Camera {
             .iter()
             .map(|text| crate::sheet_text::extent(&text.resolved(project)))
             .chain(project.graphics().iter().map(|graphic| graphic.extent()))
+            .chain(moved_names(project))
         {
             let drawn = Rect::from_two_pos(self.screen(min, rect), self.screen(max, rect)).translate(-rect.center().to_vec2());
             bounds = bounds.union(drawn.expand(theme::SCHEMATIC_FIT_MARGIN));
@@ -1138,6 +1139,38 @@ impl Camera {
             self.offset = self.uncovered_center() - bounds.center().to_vec2() * self.zoom;
         }
     }
+}
+
+/// Model corners of every visible label name and symbol field with a position of its own, which may
+/// be far from its label or symbol. Text in its automatic place is within the fit margin. The
+/// sheet's stroke font stands in for the canvas font, as Fit has no context to measure with.
+fn moved_names(project: &Project) -> Vec<[Point; 2]> {
+    fn moved(owner: Point, offset: Point, text: String, rotation: u16, height_nm: i64, align: pcbcraft_engine::schematic::TextAlign) -> [Point; 2] {
+        let at = Point { x_nm: owner.x_nm.saturating_add(offset.x_nm), y_nm: owner.y_nm.saturating_add(offset.y_nm) };
+        crate::sheet_text::extent(&pcbcraft_engine::sheet_text::Text { id: 0, text, at, rotation, height_nm, align })
+    }
+    let labels = project.net_labels().iter().filter_map(|label| {
+        let text = label.text.as_ref().filter(|text| text.visible)?;
+        let Point { x_nm, y_nm } = text.offset?;
+        let offset = match label.rotation {
+            90 => Point { x_nm: y_nm, y_nm: -x_nm },
+            180 => Point { x_nm: -x_nm, y_nm: -y_nm },
+            270 => Point { x_nm: -y_nm, y_nm: x_nm },
+            _ => Point { x_nm, y_nm },
+        };
+        let name = if text.show_name { format!("Net name: {}", label.name) } else { label.name.clone() };
+        Some(moved(label.at, offset, name, text.rotation, text.height_nm, text.align))
+    });
+    let placed = |symbol: &&pcbcraft_engine::schematic::SymbolPlacement| symbol.field_layout.values().any(|layout| layout.offset.is_some());
+    let fields = project.symbols().iter().filter(placed).flat_map(|symbol| {
+        let drawn = project.component(symbol).map(|component| {
+            let reference = symbol.display_reference(component.reference());
+            pcbcraft_engine::schematic::fields::drawn_resolved(project, symbol, &reference, &component.display_value(), &component.metadata)
+        });
+        let own = drawn.into_iter().flatten().filter(|field| field.layout.offset.is_some());
+        own.map(|field| moved(symbol.position, field.offset, field.text, field.layout.rotation, field.layout.height_nm, field.align))
+    });
+    labels.chain(fields).collect()
 }
 
 /// This frame's separate logarithmic wheel/pinch deltas and direct pan in points.
