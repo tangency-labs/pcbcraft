@@ -3,7 +3,13 @@
 //! value here is synthetic test data, not a supplier's.
 
 use super::ESTIMATE_IMPEDANCE;
-use crate::{ADD_TRACKS, CommandError, INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, Session, board::setup::LayerPurpose};
+use crate::{
+    ADD_TRACKS, CONNECT_PINS, CommandError, INITIALIZE_BOARD_SETUP, PLACE_SYMBOL, SET_BOARD_SETUP, Session,
+    board::{
+        setup::LayerPurpose,
+        zones::{ADD_ZONE, Hatch, Options},
+    },
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -223,6 +229,46 @@ fn inner_layer_target_gets_the_undecided_band() {
         assert!(report["band"]["reason"].as_str().is_some_and(|reason| !reason.is_empty()), "{}", report["band"]);
         assert_eq!(report["band"], narrow["band"], "the same shape as other unsupported sections");
     }
+}
+
+/// A hatched plane below the trace is not the unbroken plane the method needs, so there is no
+/// impedance. A track beside the hatched zone, and an undrawn trace while a solid zone remains,
+/// are still estimated.
+#[test]
+fn a_hatched_plane_below_the_trace_is_unsupported() {
+    let mut s = fixture();
+    for x in 0..2 {
+        apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x*25_400_000,"y_nm":0}));
+    }
+    let pins: Vec<Value> = s.project().unwrap().symbols().iter().map(|symbol| json!({"symbol":symbol.id(),"terminal":"1"})).collect();
+    apply(&mut s, CONNECT_PINS, json!({"from":pins[0],"to":pins[1]}));
+    let layers = copper(&s);
+    let (project, scope, net) = {
+        let project = s.project().unwrap();
+        let net = project.net_registry.records[0].id;
+        (project.id, project.net_scope(), net)
+    };
+    let track = track(&mut s, layers[0], 360_000);
+    let zone = |s: &mut Session, left: i64, options: Options| {
+        let points: Vec<Value> =
+            [(left, 35), (left + 20, 35), (left + 20, 45), (left, 45)].map(|(x, y)| json!({"x_nm":x*1_000_000,"y_nm":y*1_000_000})).into();
+        let target = json!({"kind":"persistent","project":project,"scope":scope,"net":net});
+        apply(s, ADD_ZONE, json!({"layer":layers[1],"target":target,"points":points,"options":options}));
+    };
+    let hatched = Options { hatch: Some(Hatch { line_width_nm: 250_000, gap_nm: 500_000, angle_mdeg: 0 }), ..Options::default() };
+    let undrawn = json!({"side":"front","width_nm":360_000});
+    zone(&mut s, 50, hatched.clone());
+    assert_eq!(estimate(&mut s, json!({"track":track})).unwrap()["status"], "estimated", "the zone is elsewhere");
+    assert_eq!(estimate(&mut s, undrawn.clone()).unwrap()["status"], "unsupported", "the layer has only hatched copper");
+    zone(&mut s, 80, Options::default());
+    assert_eq!(estimate(&mut s, undrawn).unwrap()["status"], "estimated");
+    zone(&mut s, 5, hatched);
+    let target = json!({"min_milliohm":45_000,"max_milliohm":55_000});
+    let report = estimate(&mut s, json!({"track":track,"target":target,"error_bound_millionths":20_000})).unwrap();
+    assert_eq!(report["status"], "unsupported");
+    assert!(report["reasons"][0].as_str().unwrap().contains("hatched"), "{}", report["reasons"]);
+    assert!(report.get("estimate").is_none());
+    assert_eq!(report["band"]["decision"], Value::Null);
 }
 
 /// Malformed requests are refused before any estimate.

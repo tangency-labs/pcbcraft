@@ -165,7 +165,7 @@ outline and do not pour into the openings.
 DRC, connectivity, the 3D view and the Gerber files use the hatched copper. Minimum island areas count
 the copper left after hatching. One island can have up to 6000 openings; a finer grid is refused
 with a message that names the limit. The [reference copper check](reference-copper-check.md) does not
-judge a hatched zone, and the [impedance estimate](impedance.md) assumes an unbroken plane. The
+judge a hatched zone, and the [impedance estimate](impedance.md) gives no value for a track over one. The
 [voltage drop analysis](voltage-drop.md) joins everything on an island without resistance, which is
 less accurate for a grid than for solid copper.
 
