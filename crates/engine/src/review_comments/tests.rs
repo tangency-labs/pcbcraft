@@ -197,6 +197,10 @@ fn comments_from_two_branches_merge_as_files() {
 #[test]
 fn fabrication_output_ignores_comments() {
     let mut session = fixture();
+    let outline = session.project().unwrap().board_view(session.project().unwrap().board_target().unwrap()).unwrap();
+    let outline = outline.layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    let corners = [(-60, -60), (60, -60), (60, 60), (-60, 60)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+    run(&mut session, crate::ADD_DRAWING, json!({"layer":outline,"points":corners,"closed":true,"stroke_nm":100_000})).unwrap();
     let export = |session: &mut Session| {
         let mut reply = session.execute(crate::netlist::EXPORT_NETLIST, &json!({})).unwrap();
         reply.as_object_mut().unwrap().remove("revision");
