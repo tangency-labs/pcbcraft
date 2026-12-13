@@ -117,10 +117,11 @@ fn tracks_and_arcs_match_by_layer_and_width() {
     let wide = track(&mut session, front, -56, 400_000);
     let below = track(&mut session, back, -54, 200_000);
     let arc = Uuid::from_u128(0x1402);
+    let board = view(&session).target.board;
     edit(
         &mut session,
         crate::board::arc::SET_ARCS,
-        json!({"board":view(&session).target.board,"arcs":[{"id":arc,"layer":front,"width_nm":200_000,"direction":"counterclockwise",
+        json!({"board":board,"arcs":[{"id":arc,"layer":front,"width_nm":200_000,"direction":"counterclockwise",
             "center":{"x_nm":-50_000_000,"y_nm":-30_000_000},"start":{"x_nm":-49_000_000,"y_nm":-30_000_000},"end":{"x_nm":-50_000_000,"y_nm":-29_000_000}}]}),
     );
     let same = captured(&session, thin);
