@@ -40,10 +40,11 @@ The library is read on a worker and becomes a source like a native folder:
   reports that text as the source's `placement_refusal`.
 - **Changes.** The catalog keeps no revision history for a KiCad library, so
   after an edit **Refresh** shows the changed symbol rather than a conflict.
-- **One ID, one library.** A second KiCad library with the same library ID,
-  such as `Device.kicad_sym` from another KiCad version, is refused with
-  *Another loaded library already uses the ID …*, so the two never hide each
-  other's symbols as conflicts.
+- **One ID, one library.** Another library with the same library ID, such as
+  `Device.kicad_sym` from another KiCad version or a native folder, is refused
+  with *Another loaded library already uses the ID …*, whichever loads first and
+  also through `library.load`. Otherwise the two would hide each other's
+  symbols as conflicts, or the native symbols couldn't be placed.
 - **Files.** The registration keeps only the path, and its extension marks it
   as KiCad, so a native library folder can't end in `.kicad_symdir`.
   **Relocate** and **Delete** are refused, and **Remove** only takes the

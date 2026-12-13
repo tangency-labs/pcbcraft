@@ -88,4 +88,14 @@ fn the_catalog_browses_but_does_not_place_a_kicad_source() {
     assert_ne!(symbol_digest(&changed).unwrap(), symbol_digest(&definition).unwrap());
     let key = crate::library::sources::Key { library: "kicad-test".into(), kind: Kind::Symbol, id: "r-test".into(), revision: 1 };
     assert!(!session.libraries().conflicting(&key));
+
+    // A native source under the same library ID is refused in either order, through the shared
+    // install path that `library.load` also uses.
+    let manifest = crate::authoring::publishing::new_library("kicad-test", "Native", "MIT OR Apache-2.0").unwrap();
+    let native = Arc::new(NativeSource::load(&crate::library::sources::Documents::from([("library.json".into(), manifest)])).unwrap());
+    let error = session.install_library_source("native-1", native.clone()).unwrap_err();
+    assert!(error.to_string().contains("Another loaded library already uses the ID kicad-test"), "{error}");
+    let mut fresh = Session::default();
+    fresh.install_library_source("native-1", native).unwrap();
+    assert!(fresh.install_library_source("kicad-1", kicad10(KICAD10)).is_err());
 }

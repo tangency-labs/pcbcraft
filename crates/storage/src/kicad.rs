@@ -131,7 +131,8 @@ fn load_board<T>(
 /// file inside it also stands for. The library is named after that path without its extension.
 ///
 /// An unpacked library reads its regular `.kicad_sym` files only, in name order; symlinks and
-/// other entries are skipped, and an entry whose type can't be read refuses the library. It may hold at most
+/// other entries are skipped, and an entry whose type can't be read, or a symbol file whose name isn't UTF-8,
+/// refuses the library. It may hold at most
 /// [`MAX_FILES`](pcbcraft_engine::library::sources::MAX_FILES) of them, and the file, or the
 /// folder's files together, at most
 /// [`MAX_BYTES`](pcbcraft_engine::kicad_import::symbol_library::source::MAX_BYTES). A file that
@@ -162,11 +163,13 @@ pub fn load_symbol_library(path: &Path) -> Result<(pcbcraft_engine::library::sou
         for entry in std::fs::read_dir(root).map_err(|error| format!("{}: {error}", root.display()))? {
             let entry = entry.map_err(|error| format!("{}: {error}", root.display()))?;
             let regular = entry.file_type().map_err(|error| format!("{}: {error}", entry.path().display()))?.is_file();
-            if let Some(file) = entry.file_name().to_str().filter(|file| regular && file.ends_with(".kicad_sym")) {
+            let file = entry.path();
+            if regular && file.extension().is_some_and(|extension| extension == "kicad_sym") {
+                let name = entry.file_name().into_string().map_err(|_| format!("{}: the file name is not UTF-8", file.display()))?;
                 if names.len() == MAX_FILES {
                     return Err(format!("{}: a KiCad symbol library folder may hold at most {MAX_FILES} symbol files", root.display()));
                 }
-                names.push(file.to_owned());
+                names.push(name);
             }
         }
         names.sort();

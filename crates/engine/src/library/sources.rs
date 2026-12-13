@@ -1406,6 +1406,9 @@ impl Catalog {
             return Err(CommandError::InvalidParams("Invalid or reserved source ID".into()));
         }
         self.check_budget(id, source.bytes())?;
+        if let Some(clash) = self.library_clash(id, &source) {
+            return Err(CommandError::InvalidParams(clash));
+        }
         // A browse-only source has no immutable revisions to protect: its history stays empty, so
         // an edited item reads as the same item changed, not as a conflict.
         let mut observed = match source.browse_only {
@@ -1640,6 +1643,19 @@ impl Catalog {
             })
             .and_then(Item::symbol)
     }
+    /// Why `source` can't be installed as registration `id`: it shares its library ID with
+    /// another available source while either of them is browse-only. A browse-only library
+    /// beside a native one would refuse placement of the native symbols, and two browse-only
+    /// libraries would hide each other's differing symbols as conflicts. Reinstalling the same
+    /// registration never clashes, and native sources sharing an ID keep their conflict handling.
+    pub fn library_clash(&self, id: &str, source: &NativeSource) -> Option<String> {
+        self.sources
+            .iter()
+            .filter(|(other_id, other)| other_id.as_str() != id && self.source_available(other_id) && other.library == source.library)
+            .any(|(_, other)| source.browse_only.is_some() || other.browse_only.is_some())
+            .then(|| format!("Another loaded library already uses the ID {}; remove it before adding this one", source.library))
+    }
+
     /// Why symbols of `library` can't be placed or used by a part: the refusal of an available
     /// browse-only source holding that library, if any. See [`NativeSource::browse_only`].
     pub fn placement_refusal(&self, library: &str) -> Option<&str> {

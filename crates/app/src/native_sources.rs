@@ -458,24 +458,13 @@ impl Sources {
                                 let (path, writable) = if cfg!(target_arch = "wasm32") { (Some(String::new()), false) } else { (path, writable) };
                                 let registration =
                                     path.map(|path| Registration { source: job.source.clone(), path, name: source.name().to_owned(), writable });
-                                // A browse-only library sharing an ID with another source, in either load
-                                // order, would hide differing symbols as conflicts or refuse placement of
-                                // the other source's symbols. Native folders sharing an ID keep their
-                                // existing conflict handling, and Refresh never clashes with itself.
-                                let browse_only = source.placement_refusal().is_some();
-                                let clash = session.libraries().inspect().as_array().into_iter().flatten().any(|other| {
-                                    other["source"].as_str() != Some(job.source.as_str())
-                                        && other["library"].as_str() == Some(source.library())
-                                        && (browse_only || other["placement_refusal"].is_string())
-                                });
-                                if clash {
+                                // Checked before installing, as the catalog would refuse it, so the clash
+                                // doesn't mark this source unavailable or replace a loaded one.
+                                if let Some(clash) = session.libraries().library_clash(&job.source, &source) {
                                     if let Some(name) = picked {
                                         self.failed_names.insert(job.source.clone(), name);
                                     }
-                                    self.statuses.insert(
-                                        job.source,
-                                        format!("Another loaded library already uses the ID {}; remove it before adding this one", source.library()),
-                                    );
+                                    self.statuses.insert(job.source, clash);
                                 } else if registration.as_ref().is_some_and(|registration| !self.fits(registration)) {
                                     // Refused before installing, so the saved list stays loadable and a loaded
                                     // source keeps its catalog, path and history.
