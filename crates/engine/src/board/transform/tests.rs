@@ -1543,7 +1543,8 @@ fn a_swap_carries_attached_track_ends() {
     let (pad, owner) = (line.from.position, line.from.footprint.clone());
     let number = view(&s).footprints().find(|f| f.id == owner).unwrap().pads.into_iter().find(|p| p.center == pad).unwrap().number;
     let other = view(&s).footprints().find(|f| f.id != owner).unwrap().id.clone();
-    let free = Point { x_nm: pad.x_nm, y_nm: pad.y_nm.max(line.to.position.y_nm) + 2_000_000 };
+    // Far enough away that the moved track leaves its pad steeply, past the pad beside it.
+    let free = Point { x_nm: pad.x_nm, y_nm: pad.y_nm.max(line.to.position.y_nm) + 20_000_000 };
     let front = copper_layers(&s)[0];
     route(&mut s, front, &[pad, free]).unwrap();
     let reply = s.execute(SWAP_FOOTPRINTS, &json!({"footprints":[owner, other],"expected_revision":s.revision()})).unwrap();
