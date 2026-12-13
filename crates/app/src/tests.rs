@@ -1543,6 +1543,21 @@ fn a_scheme_replaced_by_command_survives_preferences_being_replaced() {
     assert_eq!(background(&h), imported);
 }
 
+/// Preferences opened again after another dialog displaced it, before the displaced window was
+/// cancelled, starts from the settings without the displaced draft.
+#[test]
+fn preferences_opened_after_a_displaced_draft_start_without_it() {
+    let mut h = harness();
+    click(&mut h, "Preferences");
+    click_theme_card(&mut h, "Light");
+    h.state_mut().dialog = Dialog::About;
+    h.state_mut().open_preferences();
+    h.run();
+    assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
+}
+
 /// The panes' navigation bars stay usable beside Preferences, which is not modal.
 #[test]
 fn pane_navigation_stays_enabled_beside_preferences() {

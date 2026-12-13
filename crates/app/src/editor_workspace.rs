@@ -1596,8 +1596,9 @@ impl PcbApp {
     }
 
     /// Whether the panes' navigation bars are blocked: Home, a pending project action, a dialog
-    /// or the modal Parts browser owns input. A dialog drawn only in another window leaves this
-    /// one enabled, so the bars check it here as the project canvases do.
+    /// other than Preferences, or the modal Parts browser owns input. Preferences is not modal,
+    /// so the bars stay usable beside it, while the project canvases still take input only with
+    /// no dialog open. A dialog drawn only in another window leaves this one enabled.
     pub(super) fn navigation_blocked(&self) -> bool {
         self.home || self.project_action_pending() || !matches!(self.dialog, Dialog::None | Dialog::Preferences(_)) || self.parts.is_modal()
     }

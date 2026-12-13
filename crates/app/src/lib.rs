@@ -1444,13 +1444,17 @@ impl PcbApp {
     }
 
     /// Open Preferences as `open` does, or, when it is already open, show that page in the open
-    /// window so its draft and what Cancel restores survive.
+    /// window so its draft and what Cancel restores survive. A window another dialog displaced
+    /// this frame is cancelled first, so the new one does not start from its draft.
     pub(crate) fn open_preferences_with(&mut self, open: fn(Preferences) -> preferences::PreferencesWindow) {
-        let window = open(self.preferences.clone());
-        match &mut self.dialog {
-            Dialog::Preferences(open) => open.turn_to(window),
-            dialog => *dialog = Dialog::Preferences(window),
+        if let Dialog::Preferences(window) = &mut self.dialog {
+            window.turn_to(open(self.preferences.clone()));
+            return;
         }
+        if let Some((kept, seen)) = self.preferences_cancel.take() {
+            preferences::cancel_replaced(kept, &seen, &mut self.preferences);
+        }
+        self.dialog = Dialog::Preferences(open(self.preferences.clone()));
     }
 
     /// Run a Help row: a dialog, Preferences on its Shortcuts page, or the local report draft.
