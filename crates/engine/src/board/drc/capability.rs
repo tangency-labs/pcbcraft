@@ -2,7 +2,7 @@
 //!
 //! A [`FabricationProfile`] holds a fabricator's limits, each of which can be left out. The check
 //! measures the board's copper, holes, vias and layer count against those limits alone: the
-//! board's own rules and net classes take no part in it, and nothing is saved or added to the
+//! board's own rules, net classes and pad clearances take no part in it, and nothing is saved or added to the
 //! undo history. Distances come from the passes the design check uses, so both measure the same
 //! geometry the same way.
 use super::*;
@@ -314,7 +314,7 @@ impl BoardView<'_> {
         }
         let built =
             self.require_post_machining_support().and_then(|()| self.require_pad_group_drc_support()).and_then(|()| self.require_no_teardrops());
-        let geometry = match built.and_then(|()| BoardGeometry::try_with_arcs(self)) {
+        let mut geometry = match built.and_then(|()| BoardGeometry::try_with_arcs(self)) {
             Ok(geometry) => geometry,
             Err(reason) => {
                 for limit in PASSES {
@@ -323,6 +323,10 @@ impl BoardView<'_> {
                 return;
             }
         };
+        // A clearance set on a pad is the designer's wish, not the fabricator's limit.
+        for item in &mut geometry.items {
+            item.local_clearance_nm = 0;
+        }
         let rules = Rules {
             clearance_nm: get(Limit::CopperSpacing).unwrap_or(0),
             min_track_width_nm: get(Limit::TraceWidth).unwrap_or(0),
@@ -339,6 +343,7 @@ impl BoardView<'_> {
         self.check_dimensions(rules, None, &mut found);
         if rules.min_annular_ring_nm > 0 {
             self.check_plated_rings(&geometry.lands, rules, None, &mut found);
+            self.check_plain_rings(rules.min_annular_ring_nm, &mut found, outcome);
         }
         if rules.clearance_nm > 0 {
             for decision in geometry.clearance_pairs(rules.clearance_nm, None) {
@@ -359,12 +364,8 @@ impl BoardView<'_> {
             for footprint in self.footprints() {
                 silk.footprint(self, &footprint);
             }
-            let mut silk = silk.finish(self, &mut found);
+            let mut silk = silk.finish(self, clearance, &mut found);
             while !silk.step(4096, &mut found) {}
-            if clearance > 0 {
-                outcome
-                    .leave_open(Limit::SilkscreenClearance, "Only silkscreen that overlaps a mask opening is found. The distance is not measured.");
-            }
         }
         let spacing = HoleSpacing { hole_to_hole_nm: get(Limit::HoleToHole), hole_to_copper_nm: None };
         if !spacing.is_empty() {
@@ -392,6 +393,36 @@ impl BoardView<'_> {
             }
         }
         outcome.counts.extend(counted);
+    }
+
+    /// Measure the ring of every plated round hole whose land is the same on all layers. The design
+    /// check's own pass covers slots and pads with a land per layer. A hole without a land on any
+    /// copper layer leaves the limit open.
+    fn check_plain_rings(self, least: i64, found: &mut Findings, outcome: &mut Outcome) {
+        for footprint in self.footprints() {
+            let id = footprint.id;
+            for pad in footprint.pads {
+                let Some(drill) = pad.drill_nm.filter(|drill| *drill > 0 && pad.plated_slot.is_none()) else { continue };
+                if pad.stack.as_ref().is_some_and(|stack| !stack.copper.is_empty()) {
+                    continue;
+                }
+                let (hole, item) = (pad.center, format!("{id}:{}", pad.number));
+                let Some(land) = crate::board::track::split_lands(&id, pad).next() else {
+                    outcome.leave_open(Limit::AnnularRing, &format!("The copper around the hole of {item} is not known."));
+                    continue;
+                };
+                let ring = land.contour().boundary_margin_nm(hole) - drill as f64 / 2.;
+                if ring < least as f64 {
+                    found.push(Violation {
+                        kind: Kind::AnnularRing,
+                        message: format!("Plated pad annular ring is {}, below the {} minimum", mm(ring), mm(least as f64)),
+                        at: hole,
+                        items: vec![item],
+                        nets: Vec::new(),
+                    });
+                }
+            }
+        }
     }
 
     /// Every via, round hole and slot: what it is, its finished size, whether it is plated, and

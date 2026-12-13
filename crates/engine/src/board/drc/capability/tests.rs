@@ -7,6 +7,7 @@ use crate::{
     },
     persistence::encode_documents,
 };
+use std::sync::Arc;
 
 /// A complete profile document with these constraint groups.
 fn document(constraints: Value) -> Value {
@@ -80,6 +81,83 @@ fn the_boards_own_rules_are_not_used() {
     let board = view(&s).target.board;
     s.apply(crate::board::rules::SET_RULES, &json!({"board":board,"rules":strict,"expected_revision":s.revision()})).unwrap();
     assert_eq!(view(&s).check_capability(&limits), expected);
+}
+
+/// A clearance set on the pads of a footprint is not the fabricator's: only the profile's value
+/// decides, below and above the distance on the board.
+#[test]
+fn pad_clearances_are_not_used() {
+    use crate::board::{definition::USER_ARTWORK_FORMAT, pad_process::Process};
+    let (s, ..) = board();
+    let with_pads = |clearance_nm: Option<i64>| {
+        let mut project = s.snapshot().unwrap().as_ref().clone();
+        for definition in Arc::make_mut(&mut project.board).definitions.values_mut() {
+            let definition = Arc::make_mut(definition);
+            definition.format = USER_ARTWORK_FORMAT.into();
+            definition.process = clearance_nm.map(|_| Process { clearance_nm, ..Process::default() });
+        }
+        let mut session = Session::default();
+        session.open_snapshot(Arc::new(project));
+        session
+    };
+    let (plain, wide) = (with_pads(None), with_pads(Some(1_000_000)));
+    let rules = Rules { clearance_nm: 100_000, ..Rules::default() };
+    let clearances = |s: &Session| view(s).check_design(rules).counts.get(&Kind::Clearance).copied().unwrap_or(0);
+    assert!(clearances(&wide) > clearances(&plain), "the design check uses the pads' own clearance");
+    for spacing in [100_000, 1_000_000] {
+        let limits = read(json!({"copper":{"min_copper_spacing_nm":spacing}}));
+        assert_eq!(view(&wide).check_capability(&limits), view(&plain).check_capability(&limits), "{spacing}");
+    }
+    let limits = read(json!({"copper":{"min_copper_spacing_nm":1_000_000}}));
+    assert!(matches!(verdict(&view(&wide).check_capability(&limits), Limit::CopperSpacing), Verdict::Failed { .. }));
+}
+
+/// The ring of an ordinary plated pad is measured: the header's 1.7 mm lands around 1 mm holes
+/// leave 0.35 mm.
+#[test]
+fn rings_of_ordinary_plated_pads_are_measured() {
+    const MM: i64 = 1_000_000;
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let component = s.project().unwrap().components().next().unwrap().id();
+    let definition = crate::board::definition::basic_components("header-1x02-254").unwrap();
+    s.apply(
+        crate::ASSIGN_FOOTPRINT,
+        &json!({"component":component,"library":definition.library,"definition":definition.id,
+        "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":10 * MM,"y_nm":10 * MM,"expected_revision":s.revision()})).unwrap();
+    let check = |least: i64| view(&s).check_capability(&read(json!({"holes":{"min_annular_ring_nm":least}})));
+    assert_eq!(verdict(&check(350_000), Limit::AnnularRing), &Verdict::Passed);
+    let report = check(400_000);
+    assert_eq!(verdict(&report, Limit::AnnularRing), &Verdict::Failed { count: 2 });
+    assert_eq!(report.findings[0].message, "Plated pad annular ring is 0.350 mm, below the 0.400 mm minimum");
+}
+
+/// The distance from silkscreen to a mask opening is compared with the profile's value, not with
+/// the board's own 0.25 mm setting.
+#[test]
+fn silkscreen_is_measured_against_the_profile() {
+    let schematic = r#"(kicad_sch (version 20231120)
+      (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+        (symbol "R_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+      (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")))"#;
+    let board = r#"(kicad_pcb (version 20260206)
+      (gr_rect (start 0 0) (end 25 25) (layer "Edge.Cuts"))
+      (gr_line (start 10.8 9.9) (end 10.8 10.1) (stroke (width 0.1) (type solid)) (layer "F.SilkS"))
+      (footprint "Test:Mask" (at 10 10) (layer "F.Cu") (attr board_only) (property "Reference" "R2")
+        (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (solder_mask_margin 0.1))))"#;
+    let imported = crate::kicad_import::import(schematic, "Legend distance").unwrap();
+    let mut s = Session::default();
+    s.open_snapshot(crate::kicad_import::board::import(imported, board).unwrap().project);
+    assert_eq!(view(&s).silkscreen().pad_clearance_nm, 250_000);
+    for (least, expected) in [(0, Verdict::Passed), (140_000, Verdict::Passed), (160_000, Verdict::Failed { count: 1 })] {
+        let limits = read(json!({"silkscreen":{"min_pad_or_mask_clearance_nm":least}}));
+        assert_eq!(verdict(&view(&s).check_capability(&limits), Limit::SilkscreenClearance), &expected, "{least}");
+    }
 }
 
 /// The copper, hole and edge passes measure as the design check does, for each limit alone.
