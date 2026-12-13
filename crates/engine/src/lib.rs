@@ -8270,6 +8270,8 @@ impl Session {
                     | board::replication::MATCH_BLOCK_TARGETS
                     // Reads the stackup and one track record only, never arc or teardrop copper.
                     | board::impedance::ESTIMATE_IMPEDANCE
+                    // Adds board drawings only, and refuses outlines on teardrop boards itself.
+                    | board::artwork_import::IMPORT_ARTWORK
             );
         if check_copper_geometry
             && !matches!(
@@ -9658,7 +9660,7 @@ impl Session {
                 && !previous.board.teardrops.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
                 && previous.board.teardrops == project.board.teardrops
-                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
+                && Self::teardrop_surroundings_changed(previous, project)
             {
                 return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
             }
@@ -9763,7 +9765,7 @@ impl Session {
                 && !previous.board.teardrops.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
                 && previous.board.teardrops == project.board.teardrops
-                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
+                && Self::teardrop_surroundings_changed(previous, &project)
             {
                 return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
             }
@@ -9940,6 +9942,23 @@ impl Session {
         let mut candidate = (**after).clone();
         candidate.reference_intent = before.reference_intent.clone();
         before.as_ref() != &candidate
+    }
+
+    /// Whether an edit changes anything on the board that stored teardrops could depend on. They
+    /// are shaped within the Board Outline and around copper, so drawings on other layers are
+    /// left out of the comparison along with reference intent.
+    fn teardrop_surroundings_changed(before: &Project, after: &Project) -> bool {
+        if !Self::board_changed_beyond_reference_intent(&before.board, &after.board) {
+            return false;
+        }
+        let outlines = |project: &Project| project.boards().map(|view| view.authored_outline()).collect::<Vec<_>>();
+        if outlines(before) != outlines(after) {
+            return true;
+        }
+        let mut candidate = (*after.board).clone();
+        candidate.drawings = before.board.drawings.clone();
+        candidate.outline = before.board.outline.clone();
+        Self::board_changed_beyond_reference_intent(&before.board, &Arc::new(candidate))
     }
 
     /// A preview's private session captures one prepared candidate; ordinary callers publish

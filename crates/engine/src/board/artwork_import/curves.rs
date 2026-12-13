@@ -8,10 +8,6 @@ pub(super) type P = [f64; 2];
 /// The contours traced from one element, each with whether it is closed.
 pub(super) type Traced = Vec<(Vec<P>, bool)>;
 
-/// The most straight pieces one curve becomes, however fine the tolerance. The import's point
-/// limits refuse artwork that needs more before it reaches the board.
-pub(super) const MAX_PIECES: usize = 1024;
-
 /// How finely to flatten curves, and how many more points one file's curves may add. Every curve
 /// of a file draws on the same allowance, so a file is refused before its points are held in
 /// memory rather than after.
@@ -26,11 +22,6 @@ impl Detail {
     /// Flatten within `tolerance`, adding at most `points` points over all curves.
     pub fn new(tolerance: f64, points: usize) -> Self {
         Self { tolerance, left: points, spent: false }
-    }
-
-    /// The chord tolerance, in the unit the curves are flattened in.
-    pub fn tolerance(&self) -> f64 {
-        self.tolerance
     }
 
     /// Whether some curve needed more points than were left. Its result is too coarse, so the
@@ -58,21 +49,26 @@ impl Detail {
 const MAX_STEP: f64 = std::f64::consts::FRAC_PI_4;
 
 /// Pieces needed so that a circular arc of `radius` sweeping `sweep` radians stays within
-/// `tolerance` of its chords, at least one per 45 degrees and at most [`MAX_PIECES`].
+/// `tolerance` of its chords, at least one per 45 degrees. The count isn't capped: the caller's
+/// [`Detail`] refuses a curve that needs more points than are left.
 pub(super) fn arc_pieces(radius: f64, sweep: f64, tolerance: f64) -> usize {
     let sweep = sweep.abs();
     let radius = radius.abs();
     let step = if radius > tolerance { 2. * (1. - tolerance / radius).acos() } else { MAX_STEP };
     let step = step.min(MAX_STEP);
-    let pieces = (sweep / step).ceil();
-    if pieces.is_finite() { (pieces as usize).clamp(1, MAX_PIECES) } else { MAX_PIECES }
+    whole_pieces(sweep / step)
+}
+
+/// Round a piece count up to at least one. A count that can't be represented becomes the
+/// largest, which no allowance covers.
+fn whole_pieces(pieces: f64) -> usize {
+    if pieces.is_nan() { usize::MAX } else { (pieces.ceil() as usize).max(1) }
 }
 
 /// Uniform pieces for a polynomial curve whose second derivative is bounded by `bound`: the
 /// chord error of `n` pieces is at most `bound / (8 n²)`.
 fn polynomial_pieces(bound: f64, tolerance: f64) -> usize {
-    let pieces = (bound / (8. * tolerance)).sqrt().ceil();
-    if pieces.is_finite() { (pieces as usize).clamp(1, MAX_PIECES) } else { MAX_PIECES }
+    whole_pieces((bound / (8. * tolerance)).sqrt())
 }
 
 /// Length of `a - 2b + c`, the second difference of three control points.
@@ -163,28 +159,34 @@ pub(super) fn bulge(p0: P, p1: P, bulge: f64, detail: &mut Detail, out: &mut Vec
     }
 }
 
-/// Evaluate a (rational) B-spline at `t` with de Boor's algorithm. `span` is the nonempty knot
-/// interval holding `t`, from `degree` up to the last control point. `control` holds homogeneous
-/// points `[x·w, y·w, w]`; the knot vector has `control.len() + degree + 1` entries.
-fn de_boor(degree: usize, knots: &[f64], control: &[[f64; 3]], span: usize, t: f64) -> P {
-    let mut d: Vec<[f64; 3]> = (0..=degree).map(|j| control[j + span - degree]).collect();
-    for r in 1..=degree {
-        for j in (r..=degree).rev() {
-            let i = j + span - degree;
-            let denominator = knots[i + degree + 1 - r] - knots[i];
-            let alpha = if denominator == 0. { 0. } else { (t - knots[i]) / denominator };
-            let before = d[j - 1];
-            for (value, before) in d[j].iter_mut().zip(before) {
-                *value = (1. - alpha) * before + alpha * *value;
+/// The homogeneous Bézier control points of one nonempty knot interval of a (rational) B-spline,
+/// by de Boor's recurrence with each step evaluated at either end of the interval. `span` runs
+/// from `degree` up to the last control point. `control` holds homogeneous points
+/// `[x·w, y·w, w]`; the knot vector has `control.len() + degree + 1` entries. Positive weights
+/// stay positive, as every step is a weighted mean.
+fn bezier(degree: usize, knots: &[f64], control: &[[f64; 3]], span: usize) -> Vec<[f64; 3]> {
+    (0..=degree)
+        .map(|index| {
+            let mut d: Vec<[f64; 3]> = (0..=degree).map(|j| control[j + span - degree]).collect();
+            for r in 1..=degree {
+                let t = if r <= index { knots[span + 1] } else { knots[span] };
+                for j in (r..=degree).rev() {
+                    let i = j + span - degree;
+                    let alpha = (t - knots[i]) / (knots[i + degree + 1 - r] - knots[i]);
+                    let before = d[j - 1];
+                    for (value, before) in d[j].iter_mut().zip(before) {
+                        *value = (1. - alpha) * before + alpha * *value;
+                    }
+                }
             }
-        }
-    }
-    let [x, y, w] = d[degree];
-    [x / w, y / w]
+            d[degree]
+        })
+        .collect()
 }
 
-/// The deepest halving of one spline piece before its midpoint is accepted.
-const MAX_DEPTH: u32 = 10;
+/// The deepest halving of one spline interval. Each halving quarters the distance from the
+/// chord, so a curve that still isn't flat has no representable result.
+const MAX_DEPTH: u32 = 40;
 
 /// Flatten a NURBS curve over its whole domain, appending every point including the first.
 /// `weights` is empty for a non-rational curve. Stops early once `detail` is spent.
@@ -214,42 +216,59 @@ pub(super) fn nurbs(degree: usize, knots: &[f64], control: &[P], weights: &[f64]
     if last <= first {
         return Err("the knot vector has an empty domain".into());
     }
-    const START: usize = 4;
     let mut begun = false;
     for span in degree..control.len() {
-        let (a, b) = (knots[span], knots[span + 1]);
-        if b <= a {
+        if knots[span + 1] <= knots[span] {
             continue;
         }
-        if !detail.take(START) {
+        if !detail.take(1) {
             return Ok(());
         }
-        let eval = |t: f64| de_boor(degree, knots, &homogeneous, span, t);
+        let curve = bezier(degree, knots, &homogeneous, span);
         if !begun {
-            out.push(eval(a));
+            out.push(project(curve[0]));
             begun = true;
         }
-        for i in 0..START {
-            let t0 = a + (b - a) * i as f64 / START as f64;
-            let t1 = a + (b - a) * (i + 1) as f64 / START as f64;
-            let start = out.last().copied().unwrap_or_else(|| eval(t0));
-            refine(&eval, t0, t1, start, eval(t1), detail, MAX_DEPTH, out);
-        }
+        flatten_bezier(&curve, detail, MAX_DEPTH, out);
     }
     Ok(())
 }
 
-/// Append `end` after halving `t0..t1` until each midpoint is within the tolerance of its
-/// chord, `depth` runs out or `detail` is spent. One piece adds at most 2^`depth` points.
-#[allow(clippy::too_many_arguments)]
-fn refine(eval: &dyn Fn(f64) -> P, t0: f64, t1: f64, start: P, end: P, detail: &mut Detail, depth: u32, out: &mut Vec<P>) {
-    let tm = (t0 + t1) / 2.;
-    let middle = eval(tm);
-    if depth > 0 && distance_to_chord(middle, start, end) > detail.tolerance && detail.take(1) {
-        refine(eval, t0, tm, start, middle, detail, depth - 1, out);
-        refine(eval, tm, t1, middle, end, detail, depth - 1, out);
-    } else {
+/// The plane point of a homogeneous one.
+fn project([x, y, w]: [f64; 3]) -> P {
+    [x / w, y / w]
+}
+
+/// Append the points after the start of a rational Bézier curve, halving it until all its
+/// control points lie within the tolerance of its chord. The curve lies inside the hull of its
+/// control points, so then no part of it is further away. Marks `detail` as spent, and stops,
+/// when the allowance or `depth` runs out first.
+fn flatten_bezier(curve: &[[f64; 3]], detail: &mut Detail, depth: u32, out: &mut Vec<P>) {
+    let last = curve.len() - 1;
+    let (start, end) = (project(curve[0]), project(curve[last]));
+    if curve[1..last].iter().all(|&point| distance_to_chord(project(point), start, end) <= detail.tolerance) {
         out.push(end);
+        return;
+    }
+    if depth == 0 {
+        detail.spent = true;
+    }
+    if detail.spent || !detail.take(1) {
+        return;
+    }
+    // De Casteljau at the middle: the left half collects the first point of every round, the
+    // right half the last.
+    let (mut left, mut right) = (vec![curve[0]], curve.to_vec());
+    for round in 1..=last {
+        for i in 0..=last - round {
+            let (a, b) = (right[i], right[i + 1]);
+            right[i] = std::array::from_fn(|axis| (a[axis] + b[axis]) / 2.);
+        }
+        left.push(right[0]);
+    }
+    flatten_bezier(&left, detail, depth - 1, out);
+    if !detail.spent {
+        flatten_bezier(&right, detail, depth - 1, out);
     }
 }
 

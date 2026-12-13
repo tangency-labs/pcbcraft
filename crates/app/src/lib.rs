@@ -1178,8 +1178,7 @@ impl PcbApp {
         if MenuItem::new("Import…").named("file:import").enabled(file_ready).show(ui) {
             self.request_kicad_import(ui.ctx());
         }
-        let can_import_artwork =
-            matches!(self.dialog, Dialog::None) && self.session.project().is_some_and(|project| project.board_target().is_some());
+        let can_import_artwork = self.can_import_artwork();
         if MenuItem::new("Import Artwork…").named("file:import_artwork").enabled(can_import_artwork).show(ui) {
             self.open_artwork_import();
         }
@@ -1466,12 +1465,14 @@ impl PcbApp {
         self.dialog = Dialog::Report(Box::new(draft));
     }
 
-    /// The editor window that owns the open reporter or command search: the one that opened it.
+    /// The editor window that owns the open reporter, artwork import or command search: the one
+    /// that opened it. Other windows' app bars stay disabled meanwhile, so they can't replace it.
     /// Command search falls back to the main window once its originating editor is closed.
     fn window_dialog_host(&self) -> Option<editor_layout::HostId> {
         match &self.dialog {
             Dialog::Report(draft) => Some(draft.host),
             Dialog::LibrarySimulationModel(draft) => self.views.owner(draft.view),
+            Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
         }
@@ -1487,7 +1488,6 @@ impl PcbApp {
             .or_else(|| match &self.dialog {
                 Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
                 Dialog::OutlineCorners(edit) => self.views.owner(edit.source.view()),
-                Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
                 _ => None,
             })
             .or_else(|| self.copper_pour_host())

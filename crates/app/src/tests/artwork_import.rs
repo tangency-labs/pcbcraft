@@ -137,6 +137,24 @@ fn file_menu_and_ribbon_open_the_dialog_and_refusals_change_nothing() {
     assert!(matches!(h.state().dialog, Dialog::ArtworkImport(_)));
 }
 
+/// A file whose `Notes` layer can't be part of an outline still lists its layers, and clearing
+/// `Notes` makes the rest importable.
+#[test]
+fn a_layer_that_blocks_the_preview_can_be_left_out() {
+    const LAYERED: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><g id="Edge"><rect width="20" height="10"/></g><g id="Notes"><path d="M1 1L5 5"/></g></svg>"#;
+    let mut h = project();
+    h.state_mut().open_artwork_import();
+    h.run();
+    let scope = load(&mut h, "layered.svg", LAYERED);
+    click_handle(&mut h, &format!("{scope}:replace_outline"));
+    assert!(h.query_by_label_contains("an open contour runs from").is_some());
+    click_handle(&mut h, &format!("{scope}:source_layer:1"));
+    assert!(h.query_by_label_contains("Preview: 1 drawing, 20 mm × 10 mm.").is_some());
+    click_handle(&mut h, &format!("{scope}:ok"));
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(outline_drawings(&h).len(), 1);
+}
+
 /// The handle's published target, if it is drawn and not clipped away.
 fn target(h: &mut Harness<'_, PcbApp>, handle: &str) -> Option<Value> {
     let ctx = h.ctx.clone();
@@ -185,4 +203,53 @@ fn footer_stays_visible_in_a_short_window_and_reopening_scrolls_to_the_top() {
     h.state_mut().open_artwork_import();
     h.run();
     assert!(target(&mut h, &format!("{scope}:browse")).is_some(), "a reopened dialog starts at its file row");
+}
+
+/// Import waits while another file is being read, and a cancelled pick makes it available again.
+#[test]
+fn import_waits_for_a_file_that_is_being_read() {
+    let mut h = project();
+    h.state_mut().open_artwork_import();
+    h.run();
+    let scope = load(&mut h, "outline.svg", RECT);
+    click_handle(&mut h, &format!("{scope}:replace_outline"));
+    let disabled = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::accesskit::Role::Button, "Import").accesskit_node().is_disabled();
+    assert!(!disabled(&h));
+    let Dialog::ArtworkImport(edit) = &mut h.state_mut().dialog else { panic!("Import Artwork isn't open") };
+    let read = edit.begin_read();
+    h.run_steps(2);
+    assert!(disabled(&h));
+    read.send(Ok(None)).unwrap();
+    h.run();
+    assert!(!disabled(&h));
+}
+
+/// While the dialog is open its window owns it, so no window's app bar can replace it. A view of
+/// a board that is gone doesn't open it.
+#[test]
+fn the_dialog_belongs_to_its_window_and_needs_a_board() {
+    let mut h = project();
+    h.state_mut().open_artwork_import();
+    h.run();
+    let app = h.state_mut();
+    assert_eq!(app.window_dialog_host(), app.views.owner(app.views.active.id()));
+    app.dialog = Dialog::None;
+    let target = app.views.active.board.target.as_mut().unwrap();
+    target.board = uuid::Uuid::from_u128(1);
+    assert!(!app.can_import_artwork());
+    app.open_artwork_import();
+    assert!(matches!(app.dialog, Dialog::None));
+}
+
+/// A pipe that nothing writes to is refused at once.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pipe_is_refused_without_waiting() {
+    let folder = std::env::temp_dir().join(format!("pcbcraft-artwork-pipe-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("pipe.svg");
+    rustix::fs::mknodat(rustix::fs::CWD, &path, rustix::fs::FileType::Fifo, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR, 0).unwrap();
+    let result = crate::board_artwork_import::read(&path);
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(result.unwrap_err(), "Choose an SVG or DXF file.");
 }

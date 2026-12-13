@@ -81,8 +81,7 @@ impl PcbApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         rows.insert(3, ("home:import_kicad", "Import…", String::new(), file_ready, Some(Action::ImportKiCad)));
-        let can_import_artwork =
-            matches!(self.dialog, Dialog::None) && self.session.project().is_some_and(|project| project.board_target().is_some());
+        let can_import_artwork = self.can_import_artwork();
         let artwork_row = if IN_BROWSER { 3 } else { 4 };
         rows.insert(artwork_row, ("home:import_artwork", "Import Artwork…", String::new(), can_import_artwork, Some(Action::ImportArtwork)));
         let first_save = artwork_row + 1;

@@ -25,7 +25,7 @@ DXF first.
 | Layer | The board layer to draw on. Board Outline is listed first, then the silkscreen layers. |
 | Units | What one file unit measures. **From file** uses the SVG's absolute `width` against its `viewBox`, or CSS pixels (1/96 inch) when the size isn't absolute; for DXF it uses `$INSUNITS`, or millimetres when that is missing or unitless. |
 | Scale | A factor from 0.001 to 1000 applied after the units. |
-| Anchor | The point of the artwork placed at X and Y: the file's own origin, the centre, or a corner of its bounding box. |
+| Anchor | The point of the artwork placed at X and Y: the file's own origin (in an SVG, the top-left corner of its `viewBox`), the centre, or a corner of its bounding box. |
 | X, Y | Where the anchor lands, in the board display units. |
 | Fill | On silkscreen layers, **Solid** fills closed shapes; holes stay open. |
 | Width | The line width of the drawings, on layers other than Board Outline. Solid fill has no width: filled shapes keep the artwork's exact edges. |
@@ -33,7 +33,7 @@ DXF first.
 | Mirror horizontally | Flip the artwork left to right before it is placed. |
 | Replace the existing board outline | On Board Outline, remove the current outline in the same step. |
 | Skip elements that can't be imported | Import the rest of the file and list what was left out. |
-| Source layers | Shown when the file has Inkscape layers, top-level SVG groups or DXF layers. Clear a layer to leave it out. |
+| Source layers | Shown when the file has Inkscape layers, top-level SVG groups or DXF layers. Clear a layer to leave it out, also when something on it keeps the file from being imported. SVG artwork outside the named groups is listed as **(ungrouped)**. |
 
 The preview below the fields shows the drawings, their size and the units used,
 without changing the board. Solid fill is previewed as filled areas with their
@@ -63,13 +63,17 @@ The import is exact or it doesn't happen; a refusal says why and where.
   listed in the preview and in the command's reply.
 - On Board Outline every contour must be closed. A contour that crosses or
   touches itself or another contour is refused with the place where it happens.
-  The result must form a valid outline, also together with the existing outline
-  unless it is replaced.
+  It must also stay clear of the outline already on the board, arcs included, on
+  every outline layer, and that outline must be closed. **Replace the existing board outline** removes the
+  drawings on the chosen layer only.
+- On a board with teardrops an outline can't be imported, because teardrops are
+  shaped within it; remove them first. Other layers are unaffected.
 - Solid fill is offered on silkscreen layers only, and open DXF contours can't
   be filled.
 - A board holds at most 512 drawings, 4096 stroked points and 16384 filled
   points. An import that would exceed them is refused with its counts; raise the
-  tolerance or simplify the artwork. Paths longer than 256 points are stored as
+  tolerance or simplify the artwork. For solid fill, the points of every closed
+  shape in the file count, also shapes inside an equally filled area. Paths longer than 256 points are stored as
   several joined drawings.
 
 Hidden SVG elements, DXF paper-space entities, polyline widths and layers left

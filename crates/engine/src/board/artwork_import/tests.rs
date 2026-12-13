@@ -23,6 +23,7 @@ fn import(s: &mut Session, params: Value) -> Result<Value, CommandError> {
     s.execute(IMPORT_ARTWORK, &params)
 }
 
+/// The text of an `InvalidParams` refusal; any other error fails the test.
 fn message(error: CommandError) -> String {
     match error {
         CommandError::InvalidParams(message) => message,
@@ -36,12 +37,12 @@ fn pt(x_nm: i64, y_nm: i64) -> Point {
 
 fn read_svg(text: &str, tolerance_mm: f64) -> Parsed {
     let layers = BTreeSet::new();
-    svg::read(text, &ReadOptions { units: None, tolerance_mm, layers: &layers, max_points: MAX_READ_POINTS }).unwrap()
+    svg::read(text, &ReadOptions { units: None, tolerance_mm, layers: &layers, max_points: MAX_READ_POINTS, names_only: false }).unwrap()
 }
 
 fn read_dxf(text: &str, tolerance_mm: f64) -> Parsed {
     let layers = BTreeSet::new();
-    dxf::read(text, &ReadOptions { units: None, tolerance_mm, layers: &layers, max_points: MAX_READ_POINTS }).unwrap()
+    dxf::read(text, &ReadOptions { units: None, tolerance_mm, layers: &layers, max_points: MAX_READ_POINTS, names_only: false }).unwrap()
 }
 
 /// DXF text from group pairs.
@@ -332,11 +333,12 @@ fn point_limits_refuse_with_counts() {
 }
 
 /// One element whose curves need too many points is refused as soon as the allowance runs out,
-/// not after all its points are held: a path, a bulged polyline and a spline each stop early.
+/// not after all its points are held. The readers refuse a path and a bulged polyline, and the
+/// curve routines they use add one point per curve, or none, once the allowance is spent.
 #[test]
 fn curves_stop_at_the_point_allowance() {
     let layers = BTreeSet::new();
-    let options = ReadOptions { units: None, tolerance_mm: 1e-6, layers: &layers, max_points: 5_000 };
+    let options = ReadOptions { units: None, tolerance_mm: 1e-6, layers: &layers, max_points: 5_000, names_only: false };
     let curves = "q500 900 900 0".repeat(1_000);
     let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M0 0{curves}\"/></svg>");
     let refused = svg::read(&svg, &options).err().unwrap();
@@ -355,6 +357,12 @@ fn curves_stop_at_the_point_allowance() {
     let mut points = Vec::new();
     curves::nurbs(3, &knots, &control, &[], &mut detail, &mut points).unwrap();
     assert!(detail.spent() && points.len() <= 5_001, "{}", points.len());
+    let (mut quadratics, mut bulges) = (Vec::new(), Vec::new());
+    for _ in 0..1_000 {
+        curves::quadratic([0., 0.], [450., 900.], [900., 0.], &mut detail, &mut quadratics);
+        curves::bulge([0., 0.], [900., 0.], 1., &mut detail, &mut bulges);
+    }
+    assert_eq!((quadratics.len(), bulges.len()), (1_000, 1_000));
 }
 
 /// A spline with repeated inner knots keeps its value across every span, the empty ones included.
@@ -422,4 +430,340 @@ fn contacts_ignore_shared_vertices_but_find_doubling_back() {
     assert!(first_contact(&[&spike[..]]).is_some());
     let touching = [pt(10, 5), pt(20, 0), pt(20, 10)];
     assert_eq!(first_contact(&[&square[..], &touching[..]]).map(|(.., at)| at), Some(pt(10, 5)));
+}
+
+/// A single `<path>` of `count` squares, `step` apart along one axis, on a 1 mm user unit.
+fn squares(count: usize, step: [f64; 2]) -> String {
+    let path: String = (0..count).map(|i| format!("M{} {}h1v1h-1z", step[0] * i as f64, step[1] * i as f64)).collect();
+    format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10mm\" height=\"10mm\" viewBox=\"0 0 10 10\"><path d=\"{path}\"/></svg>")
+}
+
+/// Artwork with more closed points than the board has room for is refused by its count, before
+/// its contours are compared with each other, as one path or as many elements.
+#[test]
+fn too_many_closed_points_are_refused_before_contours_are_compared() {
+    let mut s = session();
+    let (outline, silk) = (layer(&s, LayerPurpose::Outline), layer(&s, LayerPurpose::Silkscreen));
+    // All squares lie on one spot, so comparing them first would report a contact instead.
+    let stacked = squares(5_000, [0., 0.]);
+    let refused = message(import(&mut s, json!({"format":"svg","text":stacked,"layer":silk,"fill":"solid"})).unwrap_err());
+    assert!(refused.contains("needs 20000 points in filled shapes"), "{refused}");
+    let refused = message(import(&mut s, json!({"format":"svg","text":stacked,"layer":outline,"replace_outline":true})).unwrap_err());
+    assert!(refused.contains("needs at least 20000 stroked points"), "{refused}");
+    let rects = "<rect width=\"1\" height=\"1\"/>".repeat(600);
+    let text = format!("<svg xmlns=\"http://www.w3.org/2000/svg\">{rects}</svg>");
+    let refused = message(import(&mut s, json!({"format":"svg","text":text,"layer":silk,"fill":"solid"})).unwrap_err());
+    assert!(refused.contains("needs more than 51"), "{refused}");
+}
+
+/// The contact sweep finds the same contact whichever way the shapes are laid out.
+#[test]
+fn contacts_are_found_in_rows_and_in_columns() {
+    for step in [[2, 0], [0, 2]] {
+        let square = |i: i64, size: i64| {
+            let (x, y) = (step[0] * i * 10, step[1] * i * 10);
+            vec![pt(x, y), pt(x + size, y), pt(x + size, y + size), pt(x, y + size)]
+        };
+        let mut rings: Vec<Vec<Point>> = (0..50).map(|i| square(i, 10)).collect();
+        let slices = |rings: &[Vec<Point>]| first_contact(&rings.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        assert_eq!(slices(&rings), None);
+        rings[30] = square(30, 20);
+        let (a, b, _) = slices(&rings).unwrap();
+        assert_eq!((a.min(b), a.max(b)), (30, 31));
+    }
+}
+
+/// Make `items` the board's only drawings, with `extra` as additional technical layers.
+fn set_drawings(s: &mut Session, extra: Vec<crate::board::setup::Layer>, items: Vec<Drawing>) {
+    let mut project = s.snapshot().unwrap();
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut project).board);
+    board.outline = None;
+    board.drawings = Some(Drawings { layers: extra, items });
+    s.open_snapshot(project);
+}
+
+/// An SVG rectangle in millimetres.
+fn rect_mm(x: i64, y: i64, width: i64, height: i64) -> String {
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10mm\" height=\"10mm\" viewBox=\"0 0 10 10\"><rect x=\"{x}\" y=\"{y}\" width=\"{width}\" height=\"{height}\"/></svg>"
+    )
+}
+
+const MM: i64 = 1_000_000;
+
+/// An import is checked against an existing outline's arcs, not their chords: a cut-out across
+/// the chord is fine, one across the arc is refused.
+#[test]
+fn an_existing_outline_arc_is_checked_as_an_arc() {
+    use crate::board::{arc::Direction, drawing::DrawingArc};
+    let mut s = session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let points = vec![pt(0, -10 * MM), pt(10 * MM, -10 * MM), pt(10 * MM, 10 * MM), pt(0, 10 * MM)];
+    let center = pt(0, 0);
+    let direction = [Direction::Clockwise, Direction::Counterclockwise]
+        .into_iter()
+        .find(|&direction| arc_bounds(ArcEdge { center, start: points[3], end: points[0], direction })[0] == -10 * MM)
+        .unwrap();
+    let mut drawing = new_drawing(outline, points, true, false, None).unwrap();
+    drawing.arcs = vec![DrawingArc { edge: 3, center, direction }];
+    set_drawings(&mut s, Vec::new(), vec![drawing]);
+    let refused = message(import(&mut s, json!({"format":"svg","text":rect_mm(-11, -1, 2, 2),"layer":outline})).unwrap_err());
+    assert!(refused.contains("crosses or touches the board's existing outline"), "{refused}");
+    assert_eq!(drawings_on(&s, outline).len(), 1);
+    import(&mut s, json!({"format":"svg","text":rect_mm(-1, -1, 2, 2),"layer":outline})).unwrap();
+    assert_eq!(drawings_on(&s, outline).len(), 2);
+}
+
+/// Every outline layer counts towards the board's shape, so an import is checked against all of
+/// them, and `replace_outline` still removes only the chosen layer's drawings.
+#[test]
+fn outlines_on_other_layers_are_checked_and_kept() {
+    let mut s = session();
+    let main = s.project().unwrap().boards().next().unwrap().layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap();
+    let mut other = main.clone();
+    other.id = Uuid::from_u128(0x0e);
+    other.name = "Milling".into();
+    let corners = vec![pt(0, 0), pt(20 * MM, 0), pt(20 * MM, 20 * MM), pt(0, 20 * MM)];
+    let drawing = new_drawing(other.id, corners, true, false, None).unwrap();
+    set_drawings(&mut s, vec![other.clone()], vec![drawing]);
+    let crossing = json!({"format":"svg","text":rect_mm(15, 5, 10, 5),"layer":main.id,"replace_outline":true});
+    let refused = message(import(&mut s, crossing).unwrap_err());
+    assert!(refused.contains("existing outline on Milling"), "{refused}");
+    import(&mut s, json!({"format":"svg","text":rect_mm(5, 5, 10, 5),"layer":main.id,"replace_outline":true})).unwrap();
+    assert_eq!((drawings_on(&s, main.id).len(), drawings_on(&s, other.id).len()), (1, 1));
+}
+
+/// Copper arcs and teardrops don't block an import, which adds no copper.
+#[test]
+fn boards_with_copper_arcs_or_teardrops_accept_artwork() {
+    use crate::board::{
+        arc::{self, ArcTrack, Direction},
+        teardrop::{self, Length, Parameters, Record},
+        track::tests::{copper_layers, routed_fixture, view},
+    };
+    for with_arc in [true, false] {
+        let mut s = routed_fixture();
+        let board = view(&s).target.board;
+        let front = copper_layers(&s)[0];
+        let run = |s: &mut Session, command: &str, mut params: Value| {
+            params["expected_revision"] = json!(s.revision());
+            s.apply(command, &params).unwrap();
+        };
+        if with_arc {
+            let arc = ArcTrack {
+                id: Uuid::from_u128(0xa11c),
+                layer: front,
+                width_nm: 250_000,
+                center: pt(0, 0),
+                start: pt(5 * MM, 0),
+                end: pt(0, 5 * MM),
+                direction: Direction::Clockwise,
+            };
+            run(&mut s, arc::SET_ARCS, json!({"board":board,"arcs":[arc]}));
+        } else {
+            let corners = [pt(-5 * MM, -5 * MM), pt(25 * MM, -5 * MM), pt(25 * MM, 45 * MM), pt(-5 * MM, 45 * MM)];
+            let outline = layer(&s, LayerPurpose::Outline);
+            run(&mut s, crate::ADD_DRAWING, json!({"board":board,"layer":outline,"points":corners,"closed":true}));
+            let (at, end) = (pt(0, 20 * MM), pt(600_000, 20 * MM));
+            run(&mut s, crate::ADD_VIA, json!({"board":board,"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000}));
+            run(&mut s, crate::ADD_TRACKS, json!({"layer":front,"width_nm":100_000,"points":[at,end]}));
+            let record = Record {
+                id: Uuid::from_u128(0x7ea1),
+                via: view(&s).vias()[0].id,
+                track: view(&s).tracks()[0].id,
+                parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+            };
+            run(&mut s, teardrop::EDIT_TEARDROPS, json!({"board":board,"edits":{"add":[record],"remove":[]}}));
+        }
+        let silk = layer(&s, LayerPurpose::Silkscreen);
+        let before = drawings_on(&s, silk).len();
+        import(&mut s, json!({"format":"svg","text":RECT_SVG,"layer":silk,"stroke_nm":150_000})).unwrap();
+        assert_eq!(drawings_on(&s, silk).len(), before + 1);
+        // Teardrops are shaped within the outline, so an outline import is refused there, also
+        // as a preview. Copper arcs aren't.
+        let outline = layer(&s, LayerPurpose::Outline);
+        let params = json!({"format":"svg","text":rect_mm(-50, -50, 200, 200),"layer":outline,"replace_outline":true,"dry_run":true});
+        assert_eq!(import(&mut s, params).is_ok(), with_arc);
+    }
+}
+
+/// An outline that stays on the board must be closed, or the board would have none; replacing
+/// it in the same step is fine.
+#[test]
+fn an_open_existing_outline_refuses_another_contour() {
+    let mut s = session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let part = |points: &[Point]| new_drawing(outline, points.to_vec(), false, false, None).unwrap();
+    let corners = [pt(0, 0), pt(20 * MM, 0), pt(20 * MM, 20 * MM), pt(0, 20 * MM)];
+    set_drawings(&mut s, Vec::new(), vec![part(&corners)]);
+    let params = json!({"format":"svg","text":rect_mm(5, 5, 5, 5),"layer":outline,"dry_run":true});
+    let refused = message(import(&mut s, params.clone()).unwrap_err());
+    assert!(refused.contains("isn't closed at (0.000, 0.000) mm"), "{refused}");
+    let mut replacing = params.clone();
+    replacing["replace_outline"] = json!(true);
+    import(&mut s, replacing).unwrap();
+    // Two open pieces that meet at both ends are a closed outline.
+    set_drawings(&mut s, Vec::new(), vec![part(&corners), part(&[corners[3], corners[0]])]);
+    import(&mut s, params).unwrap();
+}
+
+/// Coordinates far outside the board are refused, not overflowed, while pieces are joined.
+#[test]
+fn huge_dxf_coordinates_are_refused() {
+    let mut s = session();
+    let silk = layer(&s, LayerPurpose::Silkscreen);
+    let text = dxf_text(&[&[(0, "LINE"), (10, "1e30"), (20, "-1e30"), (11, "0"), (21, "0")]], Some("4"));
+    let refused = message(import(&mut s, json!({"format":"dxf","text":text,"layer":silk,"stroke_nm":150_000})).unwrap_err());
+    assert!(refused.contains("outside the board coordinate range"), "{refused}");
+}
+
+/// A polyline vertex without its Y is malformed; an explicit zero is a coordinate.
+#[test]
+fn a_dxf_vertex_without_y_is_malformed() {
+    for (entity, whole) in [
+        (vec![(0, "LWPOLYLINE"), (10, "5"), (10, "6"), (20, "0")], false),
+        (vec![(0, "LWPOLYLINE"), (10, "5"), (20, "0"), (10, "6")], false),
+        (vec![(0, "LWPOLYLINE"), (10, "5"), (20, "0"), (10, "6"), (20, "0")], true),
+    ] {
+        let parsed = read_dxf(&dxf_text(&[&entity], None), 0.01);
+        assert_eq!((parsed.unsupported.is_empty(), parsed.shapes.len()), (whole, usize::from(whole)));
+    }
+}
+
+/// A hidden root draws nothing.
+#[test]
+fn a_hidden_svg_root_draws_nothing() {
+    let parsed = read_svg(r#"<svg xmlns="http://www.w3.org/2000/svg" display="none"><rect width="10" height="10"/></svg>"#, 0.01);
+    assert!(parsed.shapes.is_empty() && !parsed.notes.is_empty());
+}
+
+/// A skewing transform stretches some directions more than either axis; arcs follow that.
+#[test]
+fn arcs_keep_the_tolerance_under_a_skewing_transform() {
+    let text = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10"><path transform="matrix(1 0 1 .1 0 0)" d="M.8 .6A1 1 0 0 1 .6 .8"/></svg>"#;
+    let points = read_svg(text, 0.012).shapes[0].contours[0].points.clone();
+    // Both ends map to x = 1.4 and the middle of the arc to x = √2, 0.0142 mm away.
+    assert!(points.len() > 2, "{points:?}");
+}
+
+/// Artwork outside the named groups is a layer of its own, and leaving out a layer inside a
+/// chosen one leaves out just that.
+#[test]
+fn ungrouped_and_nested_svg_layers_are_chosen_separately() {
+    let text = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape">
+        <rect width="1" height="1"/><g id="Main"><rect width="2" height="2"/>
+        <g inkscape:groupmode="layer" inkscape:label="Notes"><rect width="3" height="3"/></g></g></svg>"#;
+    assert_eq!(source_layers(Format::Svg, text).unwrap(), [UNGROUPED, "Main", "Notes"]);
+    let count = |names: &[&str]| {
+        let layers = names.iter().map(|name| (*name).to_owned()).collect();
+        let options = ReadOptions { units: None, tolerance_mm: 0.01, layers: &layers, max_points: 100, names_only: false };
+        svg::read(text, &options).unwrap().shapes.len()
+    };
+    assert_eq!([count(&[]), count(&[UNGROUPED, "Main"]), count(&["Main"]), count(&["Notes"])], [3, 2, 1, 1]);
+    // A file without named groups has no layers to choose from.
+    assert!(source_layers(Format::Svg, RECT_SVG).unwrap().is_empty());
+}
+
+/// A file's layers are listed even when it can't be imported, and leaving out the layer with
+/// the offending element, traceable or not, lets the rest through.
+#[test]
+fn source_layers_are_listed_for_files_that_are_refused() {
+    let mut s = session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let text = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10">
+        <g id="Edge"><rect width="20" height="10"/></g><g id="Notes"><line x2="5" y2="5"/><text>Rev A</text></g></svg>"#;
+    assert_eq!(source_layers(Format::Svg, text).unwrap(), ["Edge", "Notes"]);
+    let params = json!({"format":"svg","text":text,"layer":outline,"replace_outline":true});
+    let refused = message(import(&mut s, params.clone()).unwrap_err());
+    assert!(refused.contains("text (convert it to paths") && refused.contains("Source layers in this file: Edge, Notes."), "{refused}");
+    let mut chosen = params;
+    chosen["source_layers"] = json!(["Edge"]);
+    import(&mut s, chosen).unwrap();
+    assert_eq!(drawings_on(&s, outline).len(), 1);
+    let dxf = dxf_text(&[&[(0, "TEXT"), (8, "Notes"), (1, "Rev A")], &[(0, "LINE"), (8, "Edge")]], None);
+    assert_eq!(source_layers(Format::Dxf, &dxf).unwrap(), ["Edge", "Notes"]);
+    assert!(source_layers(Format::Svg, "not a drawing").is_err());
+}
+
+/// A large circle gets as many pieces as the tolerance needs, however many that is.
+#[test]
+fn large_curves_keep_the_tolerance() {
+    let circle = dxf_text(&[&[(0, "CIRCLE"), (10, "0"), (20, "0"), (40, "500")]], Some("4"));
+    let points = &read_dxf(&circle, 0.001).shapes[0].contours[0].points;
+    let step = (points[1][0] - points[0][0]).hypot(points[1][1] - points[0][1]);
+    assert!(500. - (500f64 * 500. - step * step / 4.).sqrt() <= 0.001 + 1e-9, "{} points", points.len());
+    let path = read_svg(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10"><path d="M0 0Q5000 9000 10000 0"/></svg>"#,
+        0.001,
+    );
+    // The second derivative is 2·|p0 - 2·p1 + p2| = 36000, so n pieces miss by 36000 / (8·n²).
+    let pieces = (path.shapes[0].contours[0].points.len() - 1) as f64;
+    assert!(36_000. / (8. * pieces * pieces) <= 0.001, "{pieces} pieces");
+}
+
+/// A spline that crosses its chord in the middle isn't taken for a straight line.
+#[test]
+fn an_s_shaped_spline_is_not_flattened_to_its_chord() {
+    let mut detail = curves::Detail::new(0.001, 5_000);
+    let control = [[0., 0.], [1., 3.], [2., -3.], [3., 0.]];
+    let mut points = Vec::new();
+    curves::nurbs(3, &[0., 0., 0., 0., 1., 1., 1., 1.], &control, &[], &mut detail, &mut points).unwrap();
+    // x is 3t here, so every point on a chord can be compared with the curve at the same x.
+    let curve = |x: f64| {
+        let t = x / 3.;
+        9. * (1. - t) * (1. - t) * t - 9. * (1. - t) * t * t
+    };
+    for pair in points.windows(2) {
+        for part in 0..=8 {
+            let f = f64::from(part) / 8.;
+            let (x, y) = (pair[0][0] + (pair[1][0] - pair[0][0]) * f, pair[0][1] + (pair[1][1] - pair[0][1]) * f);
+            // The vertical gap exceeds the distance by at most the slope, which stays below 9.1.
+            assert!((curve(x) - y).abs() <= 0.001 * 9.1, "({x}, {y})");
+        }
+    }
+    assert!(points.len() > 8);
+}
+
+/// A gap between a spline's ends stays a gap at any tolerance; coinciding ends close it.
+#[test]
+fn spline_ends_close_only_when_they_coincide() {
+    let spline = |end: &str| {
+        let text = dxf_text(
+            &[&[
+                (0, "SPLINE"),
+                (70, "8"),
+                (71, "1"),
+                (40, "0"),
+                (40, "0"),
+                (40, "1"),
+                (40, "2"),
+                (40, "3"),
+                (40, "3"),
+                (10, "0"),
+                (20, "0"),
+                (10, "10"),
+                (20, "10"),
+                (10, "10"),
+                (20, "0"),
+                (10, end),
+                (20, "0"),
+            ]],
+            Some("4"),
+        );
+        let contour = read_dxf(&text, 1.).shapes[0].contours[0].clone();
+        (contour.closed, contour.points.len())
+    };
+    assert_eq!(spline("0.5"), (false, 4));
+    assert_eq!(spline("0"), (true, 3));
+}
+
+/// The top-left corner of the viewBox is the file origin, with the file's units or the caller's.
+#[test]
+fn a_view_box_offset_moves_the_file_origin() {
+    let text = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="100 200 20 10"><rect x="100" y="200" width="5" height="5"/></svg>"#;
+    let layers = BTreeSet::new();
+    for units in [None, Some(Unit::In)] {
+        let options = ReadOptions { units, tolerance_mm: 0.01, layers: &layers, max_points: 100, names_only: false };
+        assert_eq!(svg::read(text, &options).unwrap().shapes[0].contours[0].points[0], [0., 0.]);
+    }
 }

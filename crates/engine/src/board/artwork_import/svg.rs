@@ -6,7 +6,7 @@
 //! (definitions, styles, metadata, editor namespaces) are skipped.
 
 use super::{
-    Contour, FillRule, Finding, Parsed, ReadOptions, Shape,
+    Contour, FillRule, Finding, Parsed, ReadOptions, Shape, UNGROUPED,
     curves::{self, Detail, Ellipse, P, Traced},
 };
 use std::f64::consts::TAU;
@@ -17,6 +17,8 @@ const INKSCAPE_NS: &str = "http://www.inkscape.org/namespaces/inkscape";
 const MAX_NODES: u32 = 500_000;
 /// The deepest element nesting followed.
 const MAX_DEPTH: usize = 128;
+/// The note for elements that aren't displayed.
+const HIDDEN: &str = "hidden elements (display: none) left out";
 /// CSS pixels per inch, which SVG user units default to.
 const PX_PER_IN: f64 = 96.;
 
@@ -39,10 +41,11 @@ impl Affine {
         [a * x + c * y + e, b * x + d * y + f]
     }
 
-    /// The largest factor by which the map stretches a length.
+    /// The largest factor by which the map stretches a length in any direction: the larger
+    /// singular value of its linear part.
     fn scale(self) -> f64 {
         let [a, b, c, d, ..] = self.0;
-        a.hypot(b).max(c.hypot(d))
+        ((a + d).hypot(b - c) + (a - d).hypot(b + c)) / 2.
     }
 
     fn translate(x: f64, y: f64) -> Self {
@@ -73,22 +76,39 @@ pub(super) fn read(text: &str, options: &ReadOptions<'_>) -> Result<Parsed, Stri
         Some(Err(error)) => return Err(format!("the root transform can't be read ({error})")),
         None => base,
     };
-    let mut walk =
-        Walk { document: &document, options, parsed, points: 0, detail: Detail::new(options.tolerance_mm, options.max_points), names: Vec::new() };
+    let mut walk = Walk {
+        line_ends: text.bytes().enumerate().filter(|(_, byte)| *byte == b'\n').map(|(offset, _)| offset).collect(),
+        options,
+        parsed,
+        points: 0,
+        detail: Detail::new(options.tolerance_mm, options.max_points),
+        names: Vec::new(),
+        listed: Vec::new(),
+        ungrouped: false,
+    };
+    if property(root, "display") == Some("none") {
+        walk.parsed.note(HIDDEN);
+        return Ok(walk.parsed);
+    }
     walk.children(root, base, FillRule::NonZero, 0)?;
+    if walk.ungrouped && !walk.parsed.layers.is_empty() {
+        walk.parsed.layers.insert(UNGROUPED.to_owned());
+    }
     Ok(walk.parsed)
 }
 
 /// Choose millimetres per user unit: the parameter, else the root's absolute width over its
-/// viewBox width, else CSS pixels. Records the choice in `parsed` and returns the base map.
+/// viewBox width, else CSS pixels. Records the choice in `parsed` and returns the base map,
+/// which puts the top-left corner of the viewBox, when there is one, at the file origin.
 fn root_units(root: roxmltree::Node<'_, '_>, options: &ReadOptions<'_>, parsed: &mut Parsed) -> Affine {
+    let view_box = root.attribute("viewBox").and_then(|text| numbers(text).ok()).filter(|n| n.len() == 4 && n[2] > 0. && n[3] > 0.);
+    let corner = view_box.as_ref().map_or(Affine::IDENTITY, |n| Affine::translate(-n[0], -n[1]));
     if let Some(unit) = options.units {
         parsed.mm_per_unit = unit.mm();
         parsed.units = unit.key().to_owned();
         parsed.units_source = "parameter".into();
-        return Affine::scaling(unit.mm(), unit.mm());
+        return Affine::scaling(unit.mm(), unit.mm()).then(corner);
     }
-    let view_box = root.attribute("viewBox").and_then(|text| numbers(text).ok()).filter(|n| n.len() == 4 && n[2] > 0. && n[3] > 0.);
     let width = root.attribute("width").and_then(absolute_mm);
     let height = root.attribute("height").and_then(absolute_mm);
     let px = 25.4 / PX_PER_IN;
@@ -112,12 +132,13 @@ fn root_units(root: roxmltree::Node<'_, '_>, options: &ReadOptions<'_>, parsed: 
         format!("user units of {mm:.6} mm")
     };
     parsed.units_source = source.into();
-    Affine::scaling(mm, mm)
+    Affine::scaling(mm, mm).then(corner)
 }
 
 /// One pass over the element tree.
-struct Walk<'a, 'input> {
-    document: &'a roxmltree::Document<'input>,
+struct Walk<'a> {
+    /// The byte offset of every line break, so naming an element's line doesn't scan the file.
+    line_ends: Vec<usize>,
     options: &'a ReadOptions<'a>,
     parsed: Parsed,
     points: usize,
@@ -125,9 +146,13 @@ struct Walk<'a, 'input> {
     detail: Detail,
     /// IDs and labels of the enclosing groups, for the source-layer filter.
     names: Vec<String>,
+    /// For each enclosing group that is listed as a source layer, where its names start.
+    listed: Vec<usize>,
+    /// Whether something is drawn outside every listed group.
+    ungrouped: bool,
 }
 
-impl Walk<'_, '_> {
+impl Walk<'_> {
     /// Visit the element children of `node` under `ctm` and the inherited fill rule.
     fn children(&mut self, node: roxmltree::Node<'_, '_>, ctm: Affine, rule: FillRule, depth: usize) -> Result<(), String> {
         if depth > MAX_DEPTH {
@@ -141,11 +166,25 @@ impl Walk<'_, '_> {
 
     /// Where an element starts in the file, for findings.
     fn location(&self, node: roxmltree::Node<'_, '_>) -> String {
-        let row = self.document.text_pos_at(node.range().start).row;
+        let row = self.line_ends.partition_point(|&end| end < node.range().start) + 1;
         match node.attribute("id") {
             Some(id) => format!("<{}> \"{id}\" at line {row}", node.tag_name().name()),
             None => format!("<{}> at line {row}", node.tag_name().name()),
         }
+    }
+
+    /// Whether the caller's source layers leave out an element drawn at this point; counts it in
+    /// the notes when so. The innermost listed group decides, or a named group inside it, so
+    /// leaving out a layer works inside a chosen one too.
+    fn left_out(&mut self) -> bool {
+        let chosen = &self.options.layers;
+        let inside = self.names[self.listed.last().copied().unwrap_or(0)..].iter().any(|name| chosen.contains(name));
+        let left_out = !(chosen.is_empty() || inside || (self.listed.is_empty() && chosen.contains(UNGROUPED)));
+        self.ungrouped |= self.listed.is_empty();
+        if left_out {
+            self.parsed.note("elements outside the chosen source layers left out");
+        }
+        left_out
     }
 
     fn unsupported(&mut self, node: roxmltree::Node<'_, '_>, what: impl Into<String>) {
@@ -188,7 +227,7 @@ impl Walk<'_, '_> {
             return Ok(());
         }
         if property(node, "display") == Some("none") {
-            self.parsed.note("hidden elements (display: none) left out");
+            self.parsed.note(HIDDEN);
             return Ok(());
         }
         let ctm = match node.attribute("transform").map(transform) {
@@ -206,11 +245,15 @@ impl Walk<'_, '_> {
         };
         match name {
             "g" | "a" => {
-                let names = self.group_names(node, depth);
-                let before = self.names.len();
+                let (names, listed) = self.group_names(node, depth);
+                let (before, outer) = (self.names.len(), self.listed.len());
+                if listed {
+                    self.listed.push(before);
+                }
                 self.names.extend(names);
                 let result = self.children(node, ctm, rule, depth + 1);
                 self.names.truncate(before);
+                self.listed.truncate(outer);
                 result
             }
             "svg" => match nested_viewport(node) {
@@ -224,6 +267,7 @@ impl Walk<'_, '_> {
                 Some(first) => self.element(first, ctm, rule, depth + 1),
                 None => Ok(()),
             },
+            _ if self.left_out() || self.options.names_only => Ok(()),
             "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => self.shape(node, ctm, rule),
             "text" => {
                 self.unsupported(node, "text (convert it to paths in your drawing program)");
@@ -245,23 +289,21 @@ impl Walk<'_, '_> {
     }
 
     /// The names a group contributes to the source-layer filter: its ID and Inkscape label.
-    /// Labelled layers and top-level groups are listed as the file's layers.
-    fn group_names(&mut self, node: roxmltree::Node<'_, '_>, depth: usize) -> Vec<String> {
+    /// Labelled layers and top-level groups are listed as the file's layers; the flag says
+    /// whether this one was.
+    fn group_names(&mut self, node: roxmltree::Node<'_, '_>, depth: usize) -> (Vec<String>, bool) {
         let label = node.attribute((INKSCAPE_NS, "label"));
         let id = node.attribute("id");
         let layer = node.attribute((INKSCAPE_NS, "groupmode")) == Some("layer");
-        if let Some(name) = label.filter(|_| layer).or(label.filter(|_| depth == 0)).or(id.filter(|_| depth == 0)) {
+        let listed = label.filter(|_| layer).or(label.filter(|_| depth == 0)).or(id.filter(|_| depth == 0));
+        if let Some(name) = listed {
             self.parsed.layers.insert(name.to_owned());
         }
-        label.into_iter().chain(id).map(str::to_owned).collect()
+        (label.into_iter().chain(id).map(str::to_owned).collect(), listed.is_some())
     }
 
     /// Trace one basic shape or path into a shape, or report why it can't be read.
     fn shape(&mut self, node: roxmltree::Node<'_, '_>, ctm: Affine, rule: FillRule) -> Result<(), String> {
-        if !self.options.layers.is_empty() && !self.names.iter().any(|name| self.options.layers.contains(name)) {
-            self.parsed.note("elements outside the chosen source layers left out");
-            return Ok(());
-        }
         let detail = &mut self.detail;
         let traced = match node.tag_name().name() {
             "path" => node.attribute("d").map_or(Ok(Vec::new()), |d| path(d, ctm, detail)),
@@ -716,6 +758,8 @@ fn circle(node: roxmltree::Node<'_, '_>, ctm: Affine, detail: &mut Detail) -> Re
     Ok(full_ellipse([attribute_length(node, "cx")?, attribute_length(node, "cy")?], r, r, ctm, detail))
 }
 
+/// An `<ellipse>`. A missing or `auto` radius copies the other one; without either, or with a
+/// radius that isn't positive, it draws nothing.
 fn ellipse(node: roxmltree::Node<'_, '_>, ctm: Affine, detail: &mut Detail) -> Result<Traced, String> {
     let radius = |name: &str| node.attribute(name).filter(|value| value.trim() != "auto").map(length).transpose();
     let (rx, ry) = match (radius("rx")?, radius("ry")?) {

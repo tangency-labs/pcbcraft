@@ -8,8 +8,8 @@
 //! - Anything the file draws that the import can't represent refuses the import with its
 //!   location, unless the caller asks to skip it; the reply then lists what was left out.
 //! - On a Board Outline layer every contour must be closed, must not cross or touch itself or
-//!   another contour, and the result must form a valid outline, also together with the existing
-//!   outline unless it is replaced in the same step.
+//!   another contour, and must not cross or touch the outline drawings that stay, on any
+//!   outline layer. Existing arcs are checked as arcs.
 //! - Solid fill (silkscreen only) follows each SVG element's fill rule, or even-odd for DXF, and
 //!   keeps holes by splitting each filled region into simple polygons. Filled drawings carry no
 //!   stroke, so the artwork keeps its exact size and `stroke_nm` isn't needed.
@@ -19,7 +19,8 @@
 //! `dry_run` returns the same report and preview geometry without changing the project.
 
 use super::{
-    drawing::{self, Drawing, Drawings},
+    drawing::{self, Drawing, Drawings, dimensions::meets_edge},
+    geometry::{ArcEdge, arc_bounds},
     setup::LayerPurpose,
     view::BoardView,
 };
@@ -61,6 +62,9 @@ const JOIN_MM: f64 = 1e-4;
 /// The most reasons a refusal names; the rest are counted.
 const NAMED: usize = 20;
 
+/// The source layer standing for what an SVG draws outside every listed group, when it has any.
+pub const UNGROUPED: &str = "(ungrouped)";
+
 /// The file format of the imported text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -79,6 +83,7 @@ impl Format {
         }
     }
 
+    /// The choice a parameter value names. Keys are case-sensitive; an unknown one gives `None`.
     pub fn parse(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|format| format.key() == key)
     }
@@ -89,6 +94,7 @@ impl Format {
         Self::parse(&extension)
     }
 
+    /// The name shown in messages: `SVG` or `DXF`.
     fn label(self) -> &'static str {
         match self {
             Self::Svg => "SVG",
@@ -144,6 +150,7 @@ impl Unit {
         }
     }
 
+    /// The choice a parameter value names. Keys are case-sensitive; an unknown one gives `None`.
     pub fn parse(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|unit| unit.key() == key)
     }
@@ -176,6 +183,7 @@ impl Anchor {
         }
     }
 
+    /// The choice a parameter value names. Keys are case-sensitive; an unknown one gives `None`.
     pub fn parse(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|anchor| anchor.key() == key)
     }
@@ -199,6 +207,7 @@ impl Fill {
         }
     }
 
+    /// The choice a parameter value names. Keys are case-sensitive; an unknown one gives `None`.
     pub fn parse(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|fill| fill.key() == key)
     }
@@ -266,6 +275,24 @@ pub(crate) struct ReadOptions<'a> {
     /// When nonempty, only these source layers are read.
     layers: &'a BTreeSet<String>,
     max_points: usize,
+    /// Only list the file's layers; trace and report nothing else.
+    names_only: bool,
+}
+
+/// The source layers `text` contains, whether or not the file can be imported: DXF layers, or an
+/// SVG's Inkscape layers and top-level groups, with [`UNGROUPED`] when it also draws outside
+/// them. Names are sorted.
+///
+/// # Errors
+/// Returns why the text isn't a readable file of `format`.
+pub fn source_layers(format: Format, text: &str) -> Result<Vec<String>, String> {
+    let layers = BTreeSet::new();
+    let options = ReadOptions { units: None, tolerance_mm: 1., layers: &layers, max_points: MAX_READ_POINTS, names_only: true };
+    let parsed = match format {
+        Format::Svg => svg::read(text, &options),
+        Format::Dxf => dxf::read(text, &options),
+    }?;
+    Ok(parsed.layers.into_iter().collect())
 }
 
 /// Command parameters accepted by [`IMPORT_ARTWORK`], for discovery and validation.
@@ -478,7 +505,7 @@ fn chain(contours: Vec<Contour>) -> Vec<Contour> {
             }
             let (x, y) = cell(end);
             let next = (-1..=1)
-                .flat_map(|dx| (-1..=1).map(move |dy| (x + dx, y + dy)))
+                .flat_map(|dx| (-1..=1).map(move |dy| (x.saturating_add(dx), y.saturating_add(dy))))
                 .filter_map(|key| index.get(&key))
                 .flatten()
                 .copied()
@@ -624,6 +651,13 @@ fn contains(ring: &[Point], p: Point) -> bool {
     inside
 }
 
+/// The corners of the box around a nonempty path's vertices.
+fn bounds(points: &[Point]) -> (Point, Point) {
+    points.iter().fold((points[0], points[0]), |(min, max), p| {
+        (Point { x_nm: min.x_nm.min(p.x_nm), y_nm: min.y_nm.min(p.y_nm) }, Point { x_nm: max.x_nm.max(p.x_nm), y_nm: max.y_nm.max(p.y_nm) })
+    })
+}
+
 /// Twice the signed area of triangle `a`, `b`, `c`.
 fn orient(a: Point, b: Point, c: Point) -> i128 {
     i128::from(b.x_nm - a.x_nm) * i128::from(c.y_nm - a.y_nm) - i128::from(b.y_nm - a.y_nm) * i128::from(c.x_nm - a.x_nm)
@@ -654,7 +688,7 @@ fn doubles_back(a: Point, s: Point, c: Point) -> bool {
 
 /// The first place where closed rings cross or touch, themselves or each other, other than at
 /// the shared vertex of consecutive edges: the two ring indices and the point. Edges are swept
-/// in X order so disjoint artwork costs little.
+/// along the axis on which fewer of them overlap, so a row or a column of shapes costs little.
 fn first_contact(rings: &[&[Point]]) -> Option<(usize, usize, Point)> {
     struct Edge {
         ring: usize,
@@ -662,16 +696,31 @@ fn first_contact(rings: &[&[Point]]) -> Option<(usize, usize, Point)> {
         a: Point,
         b: Point,
     }
-    let mut edges: Vec<Edge> = rings
+    let edges: Vec<Edge> = rings
         .iter()
         .enumerate()
         .flat_map(|(ring, points)| (0..points.len()).map(move |index| Edge { ring, index, a: points[index], b: points[(index + 1) % points.len()] }))
         .collect();
-    edges.sort_by_key(|edge| edge.a.x_nm.min(edge.b.x_nm));
-    for (i, e) in edges.iter().enumerate() {
-        let right = e.a.x_nm.max(e.b.x_nm);
-        for f in edges[i + 1..].iter().take_while(|f| f.a.x_nm.min(f.b.x_nm) <= right) {
-            if e.a.y_nm.max(e.b.y_nm) < f.a.y_nm.min(f.b.y_nm) || f.a.y_nm.max(f.b.y_nm) < e.a.y_nm.min(e.b.y_nm) {
+    let along_x = |edge: &Edge| (edge.a.x_nm.min(edge.b.x_nm), edge.a.x_nm.max(edge.b.x_nm));
+    let along_y = |edge: &Edge| (edge.a.y_nm.min(edge.b.y_nm), edge.a.y_nm.max(edge.b.y_nm));
+    // Edge order along an axis, and how many pairs overlap on it.
+    let sweep = |span: &dyn Fn(&Edge) -> (i64, i64)| {
+        let mut order: Vec<usize> = (0..edges.len()).collect();
+        order.sort_by_key(|&i| span(&edges[i]).0);
+        let pairs: usize =
+            order.iter().enumerate().map(|(at, &i)| order.partition_point(|&j| span(&edges[j]).0 <= span(&edges[i]).1).saturating_sub(at + 1)).sum();
+        (order, pairs)
+    };
+    let ((x_order, x_pairs), (y_order, y_pairs)) = (sweep(&along_x), sweep(&along_y));
+    type Span<'a> = &'a dyn Fn(&Edge) -> (i64, i64);
+    let (order, main, cross): (_, Span<'_>, Span<'_>) =
+        if x_pairs <= y_pairs { (x_order, &along_x, &along_y) } else { (y_order, &along_y, &along_x) };
+    for (at, &i) in order.iter().enumerate() {
+        let e = &edges[i];
+        let (end, (low, high)) = (main(e).1, cross(e));
+        for f in order[at + 1..].iter().map(|&j| &edges[j]).take_while(|f| main(f).0 <= end) {
+            let (f_low, f_high) = cross(f);
+            if high < f_low || f_high < low {
                 continue;
             }
             if e.ring == f.ring {
@@ -713,8 +762,9 @@ fn contact_reason(rings: &[&Ring], (a, b, at): (usize, usize, Point)) -> String 
 fn regions(rings: &[&[Point]], rule: FillRule) -> (Vec<(usize, Vec<usize>)>, usize) {
     let n = rings.len();
     let areas: Vec<i128> = rings.iter().map(|ring| twice_area(ring)).collect();
-    let parent: Vec<Option<usize>> =
-        (0..n).map(|i| (0..n).filter(|&j| j != i && contains(rings[j], rings[i][0])).min_by_key(|&j| areas[j].abs())).collect();
+    let bounds: Vec<(Point, Point)> = rings.iter().map(|ring| bounds(ring)).collect();
+    let around = |j: usize, p: Point| within(bounds[j].0, bounds[j].1, p) && contains(rings[j], p);
+    let parent: Vec<Option<usize>> = (0..n).map(|i| (0..n).filter(|&j| j != i && around(j, rings[i][0])).min_by_key(|&j| areas[j].abs())).collect();
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(areas[i].abs()));
     let (mut winding, mut depth, mut inside) = (vec![0i64; n], vec![0usize; n], vec![false; n]);
@@ -777,6 +827,62 @@ fn outline_path(item: &Drawing) -> OutlinePath {
     OutlinePath { points: item.points.iter().map(|p| BoardPoint([p.x_nm, p.y_nm])).collect(), closed: item.closed }
 }
 
+/// The first place where an edge of `items` crosses or touches an edge of `existing`, whose arcs
+/// are followed as arcs: the index of the existing drawing and the start of the imported edge.
+fn existing_contact(items: &[Drawing], existing: &[&Drawing]) -> Option<(usize, Point)> {
+    let edges = |drawing: &Drawing| if drawing.closed { drawing.points.len() } else { drawing.points.len().saturating_sub(1) };
+    let end = |drawing: &Drawing, edge: usize| drawing.points[(edge + 1) % drawing.points.len()];
+    // Each existing edge with the box around it.
+    let mut boxed = Vec::new();
+    for (index, drawing) in existing.iter().enumerate() {
+        for edge in 0..edges(drawing) {
+            let (a, b) = (drawing.points[edge], end(drawing, edge));
+            let around = match drawing.arcs.iter().find(|arc| arc.edge == edge) {
+                Some(arc) => arc_bounds(ArcEdge { center: arc.center, start: a, end: b, direction: arc.direction }),
+                None => [a.x_nm.min(b.x_nm), a.y_nm.min(b.y_nm), a.x_nm.max(b.x_nm), a.y_nm.max(b.y_nm)],
+            };
+            boxed.push((index, edge, around));
+        }
+    }
+    for item in items {
+        for edge in 0..edges(item) {
+            let (a, b) = (item.points[edge], end(item, edge));
+            let hit = boxed.iter().find(|(index, other, [left, top, right, bottom])| {
+                a.x_nm.max(b.x_nm) >= *left
+                    && a.x_nm.min(b.x_nm) <= *right
+                    && a.y_nm.max(b.y_nm) >= *top
+                    && a.y_nm.min(b.y_nm) <= *bottom
+                    && meets_edge(a, b, existing[*index], *other)
+            });
+            if let Some(&(index, ..)) = hit {
+                return Some((index, a));
+            }
+        }
+    }
+    None
+}
+
+/// An end of an open path that no other open path continues from, so the paths don't close.
+fn open_end(paths: &[&Drawing]) -> Option<Point> {
+    let mut ends: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+    for path in paths.iter().filter(|path| !path.closed) {
+        for end in [path.points.first(), path.points.last()].into_iter().flatten() {
+            *ends.entry((end.x_nm, end.y_nm)).or_default() += 1;
+        }
+    }
+    ends.into_iter().find(|(_, count)| count % 2 == 1).map(|((x_nm, y_nm), _)| Point { x_nm, y_nm })
+}
+
+/// Refuse an import that doesn't fit on the board; `needs` says what it would take.
+fn too_large(needs: &str) -> CommandError {
+    invalid(format!(
+        "This import needs {needs}. With the board's other drawings that exceeds the board limits of {} drawings, {} stroked points and {} filled points. Raise the curve tolerance, simplify the artwork, or import part of it.",
+        drawing::MAX_ITEMS,
+        drawing::MAX_TOTAL_POINTS,
+        drawing::MAX_TOTAL_FILLED_POINTS
+    ))
+}
+
 /// The drawings an import adds, and what it reports.
 struct Plan {
     data: Drawings,
@@ -809,6 +915,11 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
     if !outline && !solid && options.stroke_nm.is_none() {
         return Err(invalid("`stroke_nm` is required on layers other than Board Outline, unless `fill` is solid."));
     }
+    if outline && !project.board.teardrops.is_empty() {
+        return Err(CommandError::Unavailable(
+            "This board has teardrops, which are shaped within the board outline. Remove them before importing an outline.".into(),
+        ));
+    }
     if options.replace_outline && !outline {
         return Err(invalid("`replace_outline` applies to Board Outline layers only."));
     }
@@ -817,6 +928,7 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
         tolerance_mm: options.tolerance_nm as f64 / 1e6 / options.scale,
         layers: &options.layers,
         max_points: MAX_READ_POINTS,
+        names_only: false,
     };
     let mut parsed = match options.format {
         Format::Svg => svg::read(text, &read_options),
@@ -824,12 +936,20 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
     }
     .map_err(|error| invalid(format!("This {} file can't be read: {error}.", options.format.label())))?;
     let skipped: Vec<String> = parsed.unsupported.iter().map(|finding| format!("{}: {}", finding.what, finding.location)).collect();
+    // Leaving out a layer is often the way past a refusal, so name the layers there are.
+    let layer_hint = (parsed.layers.len() > 1).then(|| {
+        let more = if parsed.layers.len() > NAMED { format!(" and {} more", parsed.layers.len() - NAMED) } else { String::new() };
+        let names: Vec<&str> = parsed.layers.iter().take(NAMED).map(String::as_str).collect();
+        format!("Source layers in this file: {}{more}.", names.join(", "))
+    });
     if !skipped.is_empty() && !options.skip_unsupported {
-        return Err(refusal(
-            "This artwork contains elements the import can't represent:",
-            &skipped,
-            Some("Convert them in the source program, or pass skip_unsupported to import the rest; the reply lists what was left out."),
-        ));
+        let mut hint =
+            "Convert them in the source program, or pass skip_unsupported to import the rest; the reply lists what was left out.".to_owned();
+        if let Some(layers) = &layer_hint {
+            hint.push('\n');
+            hint.push_str(layers);
+        }
+        return Err(refusal("This artwork contains elements the import can't represent:", &skipped, Some(&hint)));
     }
     if parsed.chain {
         for shape in &mut parsed.shapes {
@@ -843,6 +963,18 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
             *notes.entry(what.to_owned()).or_default() += count;
         }
     };
+    let mut data = Drawings::capture(view);
+    let before = data.items.len();
+    if options.replace_outline {
+        data.items.retain(|item| item.layer != options.layer);
+    }
+    let replaced = before - data.items.len();
+    // What the board still has room for. Artwork that can't fit is refused before the checks
+    // whose cost grows with the number of pairs of edges or contours.
+    let used = |filled: bool| data.items.iter().filter(|item| item.filled == filled).map(|item| item.points.len()).sum::<usize>();
+    let room = drawing::MAX_ITEMS.saturating_sub(data.items.len());
+    let (stroke_room, fill_room) =
+        (drawing::MAX_TOTAL_POINTS.saturating_sub(used(false)), drawing::MAX_TOTAL_FILLED_POINTS.saturating_sub(used(true)));
     let mut reasons = Vec::new();
     let mut items = Vec::new();
     if outline {
@@ -850,6 +982,10 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
             reasons.push(format!("an open contour runs from {} to {} ({})", mm(ring.points[0]), mm(ring.points[ring.points.len() - 1]), ring.source));
         }
         let closed: Vec<&Ring> = rings.iter().filter(|ring| ring.closed).collect();
+        let points: usize = closed.iter().map(|ring| ring.points.len()).sum();
+        if points > stroke_room {
+            return Err(too_large(&format!("at least {points} stroked points")));
+        }
         let slices: Vec<&[Point]> = closed.iter().map(|ring| ring.points.as_slice()).collect();
         if let Some(contact) = first_contact(&slices) {
             reasons.push(contact_reason(&closed, contact));
@@ -869,9 +1005,15 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
         }
     } else if solid {
         note("line width not used: solid fill draws filled areas without an outline stroke", usize::from(options.stroke_nm.is_some()));
-        for (shape_index, shape) in parsed.shapes.iter().enumerate() {
+        let points: usize = rings.iter().filter(|ring| ring.points.len() >= 3).map(|ring| ring.points.len()).sum();
+        if points > fill_room {
+            return Err(too_large(&format!("{points} points in filled shapes")));
+        }
+        // Rings are in shape order.
+        for group in rings.chunk_by(|a, b| a.shape == b.shape) {
+            let shape = &parsed.shapes[group[0].shape];
             let mut members: Vec<Ring> = Vec::new();
-            for ring in rings.iter().filter(|ring| ring.shape == shape_index) {
+            for ring in group {
                 if ring.closed {
                     members.push(ring.clone());
                 } else if parsed.chain {
@@ -919,6 +1061,9 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
                     }
                     items.push(new_drawing(options.layer, piece, true, true, None)?);
                 }
+                if items.len() > room {
+                    return Err(too_large(&format!("more than {room} drawings")));
+                }
             }
         }
     } else {
@@ -931,31 +1076,37 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
         }
     }
     if !reasons.is_empty() {
-        return Err(refusal("This artwork can't be imported:", &reasons, None));
+        return Err(refusal("This artwork can't be imported:", &reasons, layer_hint.as_deref()));
     }
     if items.is_empty() {
         return Err(invalid("The file contains no geometry this import can place on this layer."));
     }
-    let mut data = Drawings::capture(view);
-    let mut replaced = 0;
-    if options.replace_outline {
-        let before = data.items.len();
-        data.items.retain(|item| item.layer != options.layer);
-        replaced = before - data.items.len();
-    } else if outline {
-        let existing: Vec<OutlinePath> =
-            data.items.iter().filter(|item| item.layer == options.layer && item.text.is_none()).map(outline_path).collect();
-        if !existing.is_empty() {
-            if substrate::outline_contours(&existing).is_ok() {
-                let combined: Vec<OutlinePath> = existing.iter().cloned().chain(items.iter().map(outline_path)).collect();
-                if let Err(error) = substrate::outline_contours(&combined) {
-                    return Err(invalid(format!(
-                        "The imported outline and the board's existing outline on this layer don't form a valid outline together ({error}). Replace the existing outline, or move the import."
-                    )));
-                }
+    if outline {
+        let layers = view.layers();
+        let on_outline = |item: &&Drawing| layers.iter().any(|layer| layer.id == item.layer && layer.purpose == LayerPurpose::Outline);
+        let footprints: Vec<Drawing> = view.footprint_outline().collect();
+        let authored = data.items.iter().filter(|item| item.text.is_none()).filter(on_outline);
+        let authored_count = authored.clone().count();
+        let existing: Vec<&Drawing> = authored.chain(&footprints).collect();
+        if let Some((index, at)) = existing_contact(&items, &existing) {
+            let (name, remedy) = if index >= authored_count {
+                ("a footprint", "Move the import or the footprint.")
+            } else if existing[index].layer == options.layer {
+                (record.name.as_str(), "Replace the existing outline, or move the import.")
             } else {
-                note("the existing outline on this layer isn't closed, so the import wasn't checked against it", 1);
-            }
+                let name = layers.iter().find(|layer| layer.id == existing[index].layer).map_or("another layer", |layer| layer.name.as_str());
+                (name, "Move the import, or change the outline on that layer.")
+            };
+            return Err(invalid(format!(
+                "The imported outline crosses or touches the board's existing outline on {name}, along the imported edge starting at {}. {remedy}",
+                mm(at)
+            )));
+        }
+        if let Some(at) = open_end(&existing) {
+            return Err(invalid(format!(
+                "The board's existing outline isn't closed at {}, so the board would have no valid outline. Close it, or replace it with the import.",
+                mm(at)
+            )));
         }
     }
     if !view.setup().is_some_and(|setup| setup.layers().iter().any(|existing| existing.id == record.id))
@@ -970,20 +1121,12 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
             (0, 0),
             |(stroked, filled), item| if item.filled { (stroked, filled + item.points.len()) } else { (stroked + item.points.len(), filled) },
         );
-    let all_points = items.iter().flat_map(|item| &item.points);
-    let first = items[0].points[0];
-    let (min, max) = all_points.fold((first, first), |(min, max), p| {
-        (Point { x_nm: min.x_nm.min(p.x_nm), y_nm: min.y_nm.min(p.y_nm) }, Point { x_nm: max.x_nm.max(p.x_nm), y_nm: max.y_nm.max(p.y_nm) })
-    });
+    let all_points: Vec<Point> = items.iter().flat_map(|item| item.points.iter().copied()).collect();
+    let (min, max) = bounds(&all_points);
     let count = items.len();
     data.items.extend(items);
     if drawing::validate_limits(&data.items).is_err() {
-        return Err(invalid(format!(
-            "This import needs {count} drawings with {stroked} stroked and {filled} filled points. With the board's other drawings that exceeds the board limits of {} drawings, {} stroked points and {} filled points. Raise the curve tolerance, simplify the artwork, or import part of it.",
-            drawing::MAX_ITEMS,
-            drawing::MAX_TOTAL_POINTS,
-            drawing::MAX_TOTAL_FILLED_POINTS
-        )));
+        return Err(too_large(&format!("{count} drawings with {stroked} stroked and {filled} filled points")));
     }
     data.validate(project).map_err(|error| invalid(format!("The imported drawings aren't valid board drawings: {error}")))?;
     let report = json!({
@@ -1032,7 +1175,8 @@ impl Session {
             let board = std::sync::Arc::make_mut(&mut next.board);
             board.outline = None;
             board.drawings = Some(data);
-            self.change(next)?;
+            // `plan` checked the outline against existing arcs; copper arcs are untouched.
+            self.change_with_checked_arcs(next)?;
             report["drawing_ids"] = json!(created);
         }
         report["dry_run"] = json!(options.dry_run);

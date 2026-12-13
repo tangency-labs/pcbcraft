@@ -6,7 +6,7 @@
 //! unsupported; paper-space entities and other drawing layers are left out with a note.
 
 use super::{
-    Contour, FillRule, Finding, Parsed, ReadOptions, Shape,
+    Contour, FillRule, Finding, JOIN_MM, Parsed, ReadOptions, Shape,
     curves::{self, Detail, Ellipse, P, Traced},
 };
 use std::f64::consts::TAU;
@@ -80,6 +80,7 @@ impl<'a> Entity<'a> {
         }
     }
 
+    /// An integer group, or zero when it is missing or not an integer.
     fn integer(&self, code: i32) -> i64 {
         self.get(code).and_then(|value| value.parse().ok()).unwrap_or(0)
     }
@@ -102,20 +103,28 @@ impl<'a> Entity<'a> {
             .collect()
     }
 
-    /// Points from repeated x/y groups (`x_code`, `x_code + 10`), each started by its x.
+    /// Points from repeated x/y groups (`x_code`, `x_code + 10`), each started by its x. An x
+    /// without its y is an error.
     fn points(&self, x_code: i32) -> Result<Vec<P>, String> {
         let mut out: Vec<P> = Vec::new();
+        let mut needs_y = false;
+        let missing = || format!("group {} is missing", x_code + 10);
         for pair in self.pairs {
             let value = || pair.value.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| format!("group {} isn't a number", pair.code));
             if pair.code == x_code {
+                if needs_y {
+                    return Err(missing());
+                }
                 out.push([value()?, 0.]);
+                needs_y = true;
             } else if pair.code == x_code + 10
                 && let Some(last) = out.last_mut()
             {
                 last[1] = value()?;
+                needs_y = false;
             }
         }
-        Ok(out)
+        if needs_y { Err(missing()) } else { Ok(out) }
     }
 }
 
@@ -206,6 +215,9 @@ impl Reader<'_> {
             return Ok(());
         }
         self.parsed.layers.insert(entity.layer().to_owned());
+        if self.options.names_only {
+            return Ok(());
+        }
         if !self.options.layers.is_empty() && !self.options.layers.contains(entity.layer()) {
             self.parsed.note("entities outside the chosen source layers left out");
             return Ok(());
@@ -363,8 +375,9 @@ impl Reader<'_> {
                 let mut points = Vec::new();
                 curves::nurbs(degree, &entity.reals(40).map_err(malformed)?, &control, &entity.reals(41).map_err(malformed)?, detail, &mut points)
                     .map_err(|error| format!("SPLINE that can't be evaluated: {error}"))?;
-                let ends_meet = points.len() > 2
-                    && points.first().zip(points.last()).is_some_and(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) <= detail.tolerance());
+                // The ends meet when they coincide as joined pieces do, whatever the tolerance.
+                let join = JOIN_MM / self.mm;
+                let ends_meet = points.len() > 2 && points.first().zip(points.last()).is_some_and(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) <= join);
                 let closed = entity.integer(70) & 1 == 1 || ends_meet;
                 if ends_meet {
                     points.pop();

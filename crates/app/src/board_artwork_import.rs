@@ -101,6 +101,8 @@ pub(super) struct Edit {
     replace_outline: bool,
     skip_unsupported: bool,
     source_layers: Vec<String>,
+    /// The file generation and format `source_layers` was read for.
+    layers_listed: Option<(u64, Format)>,
     excluded: BTreeSet<String>,
     preview_key: Option<PreviewKey>,
     preview: Result<Preview, String>,
@@ -178,6 +180,14 @@ impl Edit {
     #[cfg(test)]
     pub(crate) fn load_text(&mut self, name: &str, text: &str) {
         self.take_loaded(Ok(Some((name.to_owned(), text.to_owned()))));
+    }
+
+    /// Put the dialog in the state of reading a file; the read ends when the sender reports.
+    #[cfg(test)]
+    pub(crate) fn begin_read(&mut self) -> mpsc::SyncSender<Picked> {
+        let (send, receive) = mpsc::sync_channel(1);
+        self.loading = Some(receive);
+        send
     }
 
     /// Start reading a file off the editor loop; one read at a time, and a request while one
@@ -285,10 +295,10 @@ impl Edit {
         Ok(options)
     }
 
-    /// Whether Import may commit: a file is loaded and the preview for the current inputs
-    /// succeeded.
+    /// Whether Import may commit: a file is loaded, no other file is being read, and the preview
+    /// for the current inputs succeeded.
     fn can_import(&self) -> bool {
-        self.file.is_some() && self.preview.is_ok()
+        self.file.is_some() && self.loading.is_none() && self.preview.is_ok()
     }
 }
 
@@ -423,11 +433,16 @@ fn paint_preview(ui: &mut Ui, preview: Option<&Preview>) {
     }
 }
 
-/// Text of at most [`MAX_TEXT_BYTES`] from a regular file, with the file's name.
+/// Text of at most [`MAX_TEXT_BYTES`] from a regular file, with the file's name. Anything else,
+/// such as a folder or a pipe nothing writes to, is refused without waiting on it.
 #[cfg(not(target_arch = "wasm32"))]
-fn read(path: &std::path::Path) -> Result<(String, String), String> {
+pub(crate) fn read(path: &std::path::Path) -> Result<(String, String), String> {
     use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    let file = options.open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     if !file.metadata().map_err(|error| error.to_string())?.is_file() {
         return Err("Choose an SVG or DXF file.".into());
     }
@@ -479,7 +494,8 @@ async fn web(picker: js_sys::Promise) -> Picked {
 
 impl PcbApp {
     /// Open the Import Artwork dialog for the board shown in `view`. Nothing happens while
-    /// another dialog is open or when the view shows no board. Board Outline is the first layer
+    /// another dialog is open or when the view shows no board of the open project. Board Outline
+    /// is the first layer
     /// offered; fields use the board display units.
     pub(super) fn begin_artwork_import(&mut self, view: ViewId) {
         if !matches!(self.dialog, Dialog::None) {
@@ -488,7 +504,9 @@ impl PcbApp {
         let Some(board) = self.views.view(view).filter(|shown| shown.workspace == Workspace::Board).and_then(|shown| shown.board.target) else {
             return;
         };
-        let layer = layer_choices(self, board).first().map(|layer| layer.id);
+        let Some(layer) = layer_choices(self, board).first().map(|layer| layer.id) else {
+            return;
+        };
         let unit = self.preferences.units;
         self.dialog = Dialog::ArtworkImport(Box::new(Edit {
             view,
@@ -499,7 +517,7 @@ impl PcbApp {
             loads: 0,
             loading: None,
             format: Format::Svg,
-            layer,
+            layer: Some(layer),
             units: None,
             scale: "1".into(),
             x: units::edit_label(0, unit),
@@ -512,6 +530,7 @@ impl PcbApp {
             replace_outline: false,
             skip_unsupported: false,
             source_layers: Vec::new(),
+            layers_listed: None,
             excluded: BTreeSet::new(),
             preview_key: None,
             preview: Err(String::new()),
@@ -519,9 +538,23 @@ impl PcbApp {
         }));
     }
 
+    /// Whether Import Artwork… can open: no other dialog is open, the project has a board, and
+    /// the active view doesn't show a board that is gone.
+    pub(super) fn can_import_artwork(&self) -> bool {
+        let Some(project) = self.session.project().filter(|project| project.board_target().is_some()) else {
+            return false;
+        };
+        let shown = &self.views.active;
+        let gone = shown.workspace == Workspace::Board && shown.board.target.is_some_and(|board| project.board_view(board).is_none());
+        matches!(self.dialog, Dialog::None) && !gone
+    }
+
     /// Home › Import Artwork…: leave Home, show PCB Layout in the active view and open the
     /// dialog for its board.
     pub(super) fn open_artwork_import(&mut self) {
+        if !self.can_import_artwork() {
+            return;
+        }
         self.home = false;
         let view = self.views.active.id();
         if self.views.active.workspace != Workspace::Board {
@@ -539,6 +572,13 @@ impl PcbApp {
             edit.preview = Err(String::new());
             return false;
         };
+        // Listed from the file itself, so a layer that blocks the preview can be left out.
+        let listed = (file.generation, edit.format);
+        if edit.layers_listed != Some(listed) {
+            edit.source_layers = artwork_import::source_layers(edit.format, &file.text).unwrap_or_default();
+            edit.excluded.retain(|name| edit.source_layers.contains(name));
+            edit.layers_listed = Some(listed);
+        }
         let revision = self.session.revision();
         let options = match edit.options(layers) {
             Ok(options) => options,
@@ -559,12 +599,7 @@ impl PcbApp {
         params["expected_revision"] = json!(revision);
         params["dry_run"] = json!(true);
         edit.preview = match self.session.execute(IMPORT_ARTWORK, &params) {
-            Ok(reply) => {
-                if let Some(listed) = reply["artwork_import"]["source_layers"].as_array() {
-                    edit.source_layers = listed.iter().filter_map(|name| name.as_str().map(str::to_owned)).collect();
-                }
-                Ok(preview_from(&reply, revision))
-            }
+            Ok(reply) => Ok(preview_from(&reply, revision)),
             Err(error) => Err(error.to_string()),
         };
         edit.preview_key = Some(key);
@@ -614,7 +649,15 @@ impl PcbApp {
                     params["text"] = json!(file.text);
                     params["expected_revision"] = json!(preview.revision);
                     params["dry_run"] = json!(false);
-                    Some(self.session.execute(IMPORT_ARTWORK, &params))
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let started = std::time::Instant::now();
+                    let result = self.session.execute(IMPORT_ARTWORK, &params);
+                    // A long edit asks for a recovery snapshot at once, as other commands do.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if result.is_ok() {
+                        self.autosave.command_took(started.elapsed());
+                    }
+                    Some(result)
                 }
                 _ => None,
             };
