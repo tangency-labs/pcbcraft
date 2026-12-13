@@ -6,7 +6,10 @@ use crate::{
     canvas_camera::REGION_LIMIT_NM,
     editor_view,
 };
-use pcbcraft_engine::board::setup::Layer;
+use pcbcraft_engine::board::{
+    fill::{Problem, ProblemKind},
+    setup::Layer,
+};
 use uuid::Uuid;
 
 /// Default size in pixels.
@@ -108,7 +111,8 @@ fn state(board: BoardView<'_>, view: &LayoutView) -> Result<BoardState, String> 
 }
 
 /// Make sure the canvas has a current zone fill to paint, and report what it will show of it on
-/// the layers of `state`.
+/// the layers of `state`. With no fill to show, a shown zone that cannot be filled because its net
+/// is gone is reported before fills on hidden layers.
 fn fill(board: BoardView<'_>, state: &BoardState) -> Pours {
     if board.zones().is_empty() {
         return Pours::None;
@@ -116,10 +120,19 @@ fn fill(board: BoardView<'_>, state: &BoardState) -> Pours {
     if !board.zone_fill_enabled() {
         return Pours::Removed;
     }
-    match board.fill_for_check() {
-        Ok(fill) if fill.zones.iter().all(|zone| state.hidden_layers.contains(&zone.layer.to_string())) => Pours::Hidden,
-        Ok(_) => Pours::Filled,
-        Err(message) => Pours::Unavailable(message),
+    let fill = match board.fill_for_check() {
+        Ok(fill) => fill,
+        Err(message) => return Pours::Unavailable(message),
+    };
+    let shown = |layer: &Uuid| !state.hidden_layers.contains(&layer.to_string());
+    if fill.zones.iter().any(|zone| shown(&zone.layer)) {
+        return Pours::Filled;
+    }
+    let on_shown_layer = |id: Uuid| board.zones().iter().any(|zone| zone.id == id && zone.layers.iter().any(shown));
+    let unfilled = |problem: &&Problem| problem.kind == ProblemKind::NetUnavailable && (fill.zones.is_empty() || on_shown_layer(problem.zone));
+    match fill.problems.iter().find(unfilled) {
+        Some(problem) => Pours::Unavailable(problem.message.clone()),
+        None => Pours::Hidden,
     }
 }
 

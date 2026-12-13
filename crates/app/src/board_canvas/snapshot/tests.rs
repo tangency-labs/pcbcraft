@@ -242,4 +242,15 @@ fn zones_are_filled_without_changing_the_project() {
     let outline = LayoutView { layers: Some([find(LayerPurpose::Outline, None)].into()), ..Default::default() };
     assert_eq!(render_layout(view(&session), &outline, [400, 300]).unwrap().pours, Pours::Hidden);
     assert_eq!((session.revision(), documents(&session)), before);
+
+    // Without its net the zone has no fill on any layer, which is not a hidden one.
+    let labels: Vec<_> = session.project().unwrap().net_labels().iter().map(|label| label.id).collect();
+    for id in labels {
+        let request = json!({"id": format!("net-label-{id}"), "expected_revision": session.revision()});
+        session.execute(pcbcraft_engine::net_labels::DELETE, &request).unwrap();
+    }
+    for view_of in [LayoutView::default(), outline] {
+        let pours = render_layout(view(&session), &view_of, [400, 300]).unwrap().pours;
+        assert!(matches!(&pours, Pours::Unavailable(message) if message.contains("net")), "{pours:?}");
+    }
 }

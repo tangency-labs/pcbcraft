@@ -815,8 +815,9 @@ The shown copper layer nearest to the viewer is drawn in front; the result names
 it as `active_layer` and lists the shown `layers`. Zones are filled for the
 picture when the session has no current fill, and `copper_pours` says whether the
 fills are shown: `none` (no zones), `filled`, `hidden` (no shown layer has a filled
-zone), `removed` or `unavailable`. `region` always holds board coordinates, so for the bottom side
-the left edge of the image is `region.max.x_nm`.
+zone), `removed` or `unavailable` (the fill failed, or a zone's net no longer
+exists). `region` always holds board coordinates, so for the bottom side the left
+edge of the image is `region.max.x_nm`.
 
 Personal settings, such as a custom paper colour or layer colours, are not used.
 For a board picture in 3D see [`pcb.render_snapshot`](../pcb/board-3d-view.md), and for the
