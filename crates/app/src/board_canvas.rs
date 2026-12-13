@@ -109,6 +109,12 @@ impl ReferenceDrag {
     }
 }
 
+/// The selected track, arc, via or footprint when it is the only one.
+fn sole_selected(state: &BoardState) -> Option<String> {
+    let mut selected = state.selection.iter().cloned().chain(state.tracks.selected.iter().map(ToString::to_string));
+    selected.next().filter(|_| selected.next().is_none())
+}
+
 /// The exact board object whose contextual Properties card should open.
 #[derive(Clone, Debug)]
 pub(super) enum PropertiesTarget {
@@ -565,6 +571,15 @@ pub(super) fn show(
         filters.graphics,
     );
     let enabled = enabled && !edge.consumed && !route.consumed && !zone.consumed;
+    if secondary_click {
+        // Exposed copper is above a footprint's body, and a footprint's own pads above copper.
+        let on_pad = matches!(properties_hit, Some(PropertiesTarget::Pad(_)));
+        let copper = properties_pointer.filter(|_| context_click && !on_pad).and_then(|pointer| {
+            crate::board_tracks::copper_at(pointer, camera, rect, project, &state.hidden_layers, copper_kinds, state.active_layer.as_deref())
+        });
+        let footprint = || properties_pointer.filter(|_| context_click).and_then(&hit).map(|footprint| footprint.id.clone());
+        state.matching_menu = source.zip(copper.map(|id| id.to_string()).or_else(footprint).or_else(|| sole_selected(state)));
+    }
     let properties = if secondary_click {
         state.properties_menu = source.zip(properties_hit);
         None
@@ -1206,6 +1221,7 @@ pub(super) fn show(
                 }
                 pcbcraft_chrome::menu::separator(ui);
             }
+            let matching = state.matching_menu.as_ref().is_some_and(|(owner, _)| *owner == source);
             let zones = !state.zones.selection().is_empty();
             let portable = !zones && (!state.selection.is_empty() || !state.tracks.selected.is_empty() || !state.drawing.selection().is_empty());
             let copy_key = keymap.display_or_empty(crate::keymap::EDIT_COPY);
@@ -1223,6 +1239,7 @@ pub(super) fn show(
                 ("Duplicate", ToolIcon::Sheet, duplicate_key.as_str(), Action::Duplicate, portable),
                 ("Delete", ToolIcon::Delete, "Del", Action::Delete, portable || zones),
                 ("Select all", ToolIcon::Select, select_all_key.as_str(), Action::SelectAll, true),
+                ("Select matching…", ToolIcon::Select, "", Action::SelectMatching, matching),
             ]
             .into_iter()
             .find_map(|(label, icon, key, action, available)| {

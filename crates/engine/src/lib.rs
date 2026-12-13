@@ -355,6 +355,10 @@ enum ParamKind {
     RegionBounds,
     /// Unique object kinds of a region inspection.
     RegionKinds,
+    /// One track, arc or via UUID, or a placed footprint ID.
+    MatchObject,
+    /// Unique properties two board objects can share.
+    MatchProperties,
     /// Unique item kinds of a schematic sheet inspection.
     SheetKinds,
     /// Zero-based record offset of a paged reply.
@@ -722,6 +726,11 @@ impl ParamKind {
             }
             Self::RegionKinds => {
                 json!({"type":"array","minItems":1,"maxItems":board::region::KINDS.len(),"uniqueItems":true,"items":{"enum":board::region::KINDS}})
+            }
+            Self::MatchObject => json!({"anyOf":[Self::DrawingId.schema(),Self::FootprintId.schema()]}),
+            Self::MatchProperties => {
+                let names = board::matching_objects::Property::ALL.map(board::matching_objects::Property::as_str);
+                json!({"type":"array","minItems":1,"maxItems":names.len(),"uniqueItems":true,"items":{"enum":names}})
             }
             Self::SheetKinds => {
                 let kinds = schematic::sheet_inspect::KINDS;
@@ -1450,6 +1459,20 @@ impl ParamKind {
                 })
                 .map(|_| ())
                 .ok_or("must list unique kinds from footprints, pads, tracks, arcs, vias and zones"),
+            Self::MatchObject => [Self::DrawingId, Self::FootprintId]
+                .iter()
+                .any(|kind| kind.validate(value).is_ok())
+                .then_some(())
+                .ok_or("must be a track, arc or via UUID or a placed footprint ID"),
+            Self::MatchProperties => value
+                .as_array()
+                .filter(|names| {
+                    !names.is_empty()
+                        && names.iter().all(|name| name.as_str().is_some_and(|name| board::matching_objects::Property::parse(name).is_some()))
+                        && names.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>().len() == names.len()
+                })
+                .map(|_| ())
+                .ok_or("must list unique properties from net, net_class, layer, width, diameter, drill, footprint, value and side"),
             Self::SheetKinds => value
                 .as_array()
                 .filter(|kinds| {
@@ -5136,6 +5159,32 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::matching_objects::FIND_MATCHING,
+        title: "Find Matching Objects",
+        summary: "List the board objects that share chosen properties with one track, arc, via or footprint, with how many are locked. Omit properties to list the object's own.",
+        params: &[
+            BOARD,
+            Param {
+                name: "object",
+                required: true,
+                summary: "Track, arc or via UUID, or placed footprint ID, to compare with",
+                kind: ParamKind::MatchObject,
+            },
+            Param {
+                name: "properties",
+                required: false,
+                summary: "Properties every result shares with the object; all of them must match",
+                kind: ParamKind::MatchProperties,
+            },
+            Param {
+                name: "within",
+                required: false,
+                summary: "Only search these physical objects; omit for the whole board",
+                kind: ParamKind::BoardSelection,
+            },
+        ],
+    },
+    Command {
         id: board::power::TRACK_CAPACITY,
         title: "Analyze Track Capacity",
         summary: "Check a net's routed tracks against a target current. Uses the published IPC-2221 relationship and the allowed temperature rise. Edits nothing. Vias, pads and zones are not checked and unknown copper thickness stays unknown.",
@@ -7415,6 +7464,7 @@ impl Session {
             | board::via_nets::INSPECT_VIA_CONTACTS
             | board::circular_guide::INSPECT_GUIDES
             | board::region::INSPECT_REGION
+            | board::matching_objects::FIND_MATCHING
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
@@ -7901,6 +7951,10 @@ impl Session {
         if id == board::region::INSPECT_REGION {
             self.validate_project_command(id, params)?;
             return self.region_query(params);
+        }
+        if id == board::matching_objects::FIND_MATCHING {
+            self.validate_project_command(id, params)?;
+            return self.matching_objects(params);
         }
         if id == board::via_nets::INSPECT_VIA_CONTACTS {
             self.validate_project_command(id, params)?;
@@ -8602,6 +8656,7 @@ impl Session {
                     | board::route_quality::ROUTE_QUALITY
                     | board::placement_report::PLACEMENT_REPORT
                     | board::region::INSPECT_REGION
+                    | board::matching_objects::FIND_MATCHING
                     | board::route_length::MEASURE_ROUTES
                     | board::route::PLAN_ROUTE
                     | board::class_rules::ROUTE_RULES
@@ -8695,6 +8750,7 @@ impl Session {
                 | board::via_nets::INSPECT_VIA_CONTACTS
                 | board::circular_guide::INSPECT_GUIDES
                 | board::region::INSPECT_REGION
+                | board::matching_objects::FIND_MATCHING
                 | board::power::TRACK_CAPACITY
                 | board::power::VOLTAGE_DROP
                 | board::power::VOLTAGE_DROP_CONTEXT
@@ -9240,6 +9296,9 @@ impl Session {
             }
             board::region::INSPECT_REGION => {
                 self.region_query(params)?;
+            }
+            board::matching_objects::FIND_MATCHING => {
+                self.matching_objects(params)?;
             }
             board::via_nets::INSPECT_VIA_CONTACTS => {
                 self.inspect_via_contacts(params)?;

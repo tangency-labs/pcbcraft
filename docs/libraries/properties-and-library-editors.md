@@ -210,7 +210,8 @@ positive annulus; circles share one diameter. Slot/pad-stack/mask/paste editing
 is still outside this slice.
 
 Modifier-click and directional selection boxes select groups; the Browser supports
-modifier selection too. Draw/Modify/Copy ribbon groups expose move, quarter-turn
+modifier selection too. It starts collapsed in the Symbol Editor, where the
+[Pin table](#edit-pins-in-a-table) finds pins by number and name. Draw/Modify/Copy ribbon groups expose move, quarter-turn
 rotation, mirrors, delete, duplicate, clipboard and rectangular arrays. An array
 includes its original cell, accepts unit-aware row/column pitches and creates unused
 electrical numbers in row order. The whole operation is one validated undo step.
@@ -271,7 +272,8 @@ plated slots, `pcbcraft-library-item/9` with per-layer pad stacks,
 `pcbcraft-library-item/11` with windowed paste openings. A
 footprint draft with a courtyard height or the courtyard requirement uses
 `pcbcraft-library-item/13` until both are removed, and one with filled silkscreen
-artwork uses `pcbcraft-library-item/16` while the fill remains. The envelope records definition identity,
+artwork uses `pcbcraft-library-item/16` while the fill remains. One with a rule area that
+[allows pad nets](footprint-schema-v14.md#allow-the-nets-of-some-pads) uses `pcbcraft-library-item/17`. The envelope records definition identity,
 revision, provenance (including a forked footprint’s original source record and
 a version-9 symbol’s [`source`](symbol-schema.md#source-provenance), kept in
 `pcbcraft-library-item/12`)
@@ -310,7 +312,8 @@ published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols, or
 the wider format the draft has moved to or was opened in, and
 [`pcbcraft-footprint/22`](footprint-schema.md) for footprints, including after
 optional records are removed, or [`pcbcraft-footprint/23`](footprint-schema.md#filled-silkscreen-artwork)
-for a footprint with filled silkscreen artwork. Older published and project-pinned revisions
+for a footprint with filled silkscreen artwork, or
+[`pcbcraft-footprint/24`](footprint-schema-v14.md#allow-the-nets-of-some-pads) with a rule area that allows pad nets. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before
 saving or exporting. Native source registration/search is available through
@@ -388,6 +391,13 @@ and takes its name and type. A sorted table stays sorted when a pin is added or 
 edit in the sorted column ends. A pin without a native lead shows an empty length
 and keeps no lead unless a length is entered; its style and orientation are
 read-only until then.
+
+The canvas highlights the pin of the row clicked or edited last, and pans when the
+dialog would cover it. The dialog can also be dragged by its title bar. A pin of
+another unit is shown with that unit's drawing while its row is picked. The
+highlight changes neither the selection nor the active unit and ends when the table
+closes. A pin added in the table is highlighted only once **OK** has added it and the
+table is opened again.
 
 While a cell is being edited, the table can be filled from the keyboard. Opening a
 text cell selects its value, so typing replaces it. **Tab** and **Shift+Tab** move
