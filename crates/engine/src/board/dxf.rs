@@ -266,7 +266,7 @@ fn footprint_lines(placer: Placer, placement: &Footprint, definition: &Footprint
             }
             Geometry::Arc { center, sweep_degrees, .. } => {
                 let Some([first, second, ..]) = paths.first().map(Vec::as_slice) else { continue };
-                let [center, first, second] = [*&center, *first, *second].map(|point| placement.point(point));
+                let [center, first, second] = [center, *first, *second].map(|point| placement.point(point));
                 let [a, b] = [first, second].map(|point| [(point.x_nm - center.x_nm) as f64, (point.y_nm - center.y_nm) as f64]);
                 // The placed path shows which way the arc runs, also on a mirrored part.
                 let sweep = f64::from(sweep_degrees.unsigned_abs()).to_radians().copysign(a[0] * b[1] - a[1] * b[0]);
