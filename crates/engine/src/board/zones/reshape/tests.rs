@@ -24,8 +24,9 @@ fn board() -> Session {
     for x in 0..4 {
         run(&mut s, PLACE_RESISTOR, json!({"x_nm":x * 25_400_000,"y_nm":0})).unwrap();
     }
-    for (from, to) in [(1, 2), (3, 4)] {
-        let pin = |symbol: i32| json!({"symbol":format!("symbol-{symbol}"),"terminal":"1"});
+    let symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    for (from, to) in [(0, 1), (2, 3)] {
+        let pin = |index: usize| json!({"symbol":symbols[index],"terminal":"1"});
         run(&mut s, CONNECT_PINS, json!({"from":pin(from),"to":pin(to)})).unwrap();
     }
     run(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":4,"resolve_existing_footprints":true})).unwrap();
