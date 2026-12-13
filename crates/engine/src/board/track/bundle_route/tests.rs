@@ -6,8 +6,7 @@ use crate::{
     board::{
         assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
         definition::basic_components,
-        drc::Kind,
-        rules::Rules,
+        drc::{Kind, Rules},
         track::tests::{copper_layers, view},
         update::INITIALIZE_BASELINE,
     },
