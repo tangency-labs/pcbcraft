@@ -148,7 +148,7 @@ fn locked_and_unselected_segments_stay() {
     let mut s = routed_fixture();
     let tracks = route(&mut s, &[p(0, 40), p(0, 44), p(6, 44), p(6, 40), p(10, 40), p(10, 44), p(16, 44), p(16, 40)]);
     let board = s.project().unwrap().board_target().unwrap().board;
-    run(&mut s, crate::SET_COPPER_LOCKED, json!({"board":board,"tracks":[tracks[3]],"vias":[],"locked":true}));
+    run(&mut s, crate::SET_COPPER_LOCKED, json!({"board":board,"tracks":[tracks[3]],"locked":true}));
     let record = |s: &Session, id: Uuid| view(s).tracks().iter().find(|track| track.id == id).cloned();
     let (locked, unselected) = (record(&s, tracks[3]), record(&s, tracks[5]));
     let selected: Vec<Uuid> = tracks.iter().copied().filter(|&id| id != tracks[5]).collect();
@@ -165,9 +165,10 @@ fn a_whole_net_is_addressed_by_target_and_stays_in_its_zone() {
     let mut s = routed_fixture();
     let (_, pads, target) = net_pads(&s);
     let (a, b) = (pads[0].2, pads[1].2);
-    let y_nm = a.y_nm.max(b.y_nm) + 4 * MM;
-    let detour = [a, Point { x_nm: a.x_nm, y_nm }, Point { x_nm: b.x_nm, y_nm }, b];
-    route(&mut s, &detour);
+    let y_nm = a.y_nm.max(b.y_nm) + 8 * MM;
+    let shoulder = y_nm - 4 * MM;
+    let at = |x_nm, y_nm| Point { x_nm, y_nm };
+    route(&mut s, &[a, at(a.x_nm, shoulder), at(a.x_nm, y_nm), at(b.x_nm, y_nm), at(b.x_nm, shoulder), b]);
     let other = route(&mut s, &[p(0, 60), p(4, 60), p(4, 64), p(8, 64)]);
     let params = json!({"target":target,"dry_run":true});
     let report = run(&mut s, STRAIGHTEN_TRACKS, params.clone())["straighten_tracks"].clone();
@@ -178,6 +179,9 @@ fn a_whole_net_is_addressed_by_target_and_stays_in_its_zone() {
         ends.filter_map(|end| end["y_nm"].as_i64()).any(|end| end >= y_nm - MM / 2)
     };
     assert!(!reaches(&report), "nothing holds the detour yet: {report}");
+    // Two diagonals over the parts in between, without a jog where the route enters a pad.
+    assert_eq!(report["nets"][0]["after"]["corners"], 1, "{report}");
+    assert_eq!(report["nets"][0]["after"]["segments"], 2, "{report}");
     assert!(!report["removed"].as_array().unwrap().iter().any(|id| other.iter().any(|track| id == &json!(track))));
 
     // The zone lies around the far part of the detour only.

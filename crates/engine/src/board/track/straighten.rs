@@ -9,7 +9,11 @@
 //!
 //! Other nets and parts never move. Locked tracks, differential pairs and length-matched nets
 //! are left alone and reported.
-use super::{chains::Chains, merge::PreparedMerge, *};
+use super::{
+    chains::{Chain, Chains},
+    merge::PreparedMerge,
+    *,
+};
 use crate::board::{
     clearance::{ClearanceQuery, ObjectKind},
     drc::Outline,
@@ -51,6 +55,8 @@ struct Leg {
 struct Route {
     /// The chain's key in [`Chains::units`].
     unit: usize,
+    /// The chain without the contact points that its ends already hold.
+    chain: Chain,
     points: Vec<Point>,
     /// Points that must stay: ends and contacts.
     fixed: Vec<bool>,
@@ -61,8 +67,9 @@ struct Route {
 impl Route {
     /// Lay out a chain from end to end, with a point at every contact partway along a segment.
     fn new(chains: &Chains, unit: usize, selected: &BTreeSet<usize>) -> Option<Self> {
-        let chain = chains.units.get(&unit)?;
-        let mut route = Self { unit, points: Vec::new(), fixed: Vec::new(), legs: Vec::new(), changed: false };
+        let chain = chains.units.get(&unit)?.held_by_ends();
+        let mut route = Self { unit, chain, points: Vec::new(), fixed: Vec::new(), legs: Vec::new(), changed: false };
+        let chain = &route.chain;
         for (position, &(source, reverse)) in chain.members.iter().enumerate() {
             let track = &chains.tracks[&source];
             let (a, b) = if reverse { (track.end, track.start) } else { (track.start, track.end) };
@@ -264,7 +271,7 @@ impl Scene<'_> {
                     break;
                 }
             }
-            if clear && self.chains.legal_path(self.query, &self.chains.units[&route.unit], &points, false).await {
+            if clear && self.chains.legal_path(self.query, &route.chain, &points, false).await {
                 return Ok(Some(path));
             }
         }
