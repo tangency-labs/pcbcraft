@@ -647,7 +647,7 @@ fn an_outline_that_leaves_a_footprint_cutout_outside_is_refused() {
     for dry_run in [true, false] {
         let params = json!({"format":"svg","text":rect_mm(12, 12, 5, 5),"layer":outline,"replace_outline":true,"dry_run":dry_run});
         let refused = message(import(&mut s, params).unwrap_err());
-        assert!(refused.contains("would have no valid outline"), "{refused}");
+        assert!(refused.contains("would have no valid outline") && refused.contains("The cutout starts at (2.000, 2.000) mm."), "{refused}");
     }
     assert_eq!(drawings_on(&s, outline), before);
     import(&mut s, json!({"format":"svg","text":rect_mm(1, 1, 15, 15),"layer":outline,"replace_outline":true})).unwrap();

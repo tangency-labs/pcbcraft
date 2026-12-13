@@ -85,6 +85,7 @@ impl<'a> Entity<'a> {
         self.get(code).and_then(|value| value.parse().ok()).unwrap_or(0)
     }
 
+    /// The entity's layer name; an absent or empty one means layer "0", as in DXF.
     fn layer(&self) -> &'a str {
         self.get(8).filter(|name| !name.is_empty()).unwrap_or("0")
     }

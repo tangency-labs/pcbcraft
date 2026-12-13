@@ -879,6 +879,16 @@ fn existing_contact(items: &[Drawing], existing: &[&Drawing]) -> Option<(usize, 
     None
 }
 
+/// The start of the first footprint cutout that isn't inside the board material of `outline`,
+/// when its closed contours are valid by themselves.
+fn misplaced_cutout(outline: &[Drawing], footprints: &[Drawing]) -> Option<Point> {
+    let closed = |drawings: &[Drawing]| drawings.iter().filter(|drawing| drawing.closed).map(outline_path).collect::<Vec<_>>();
+    let stock = closed(outline);
+    substrate::outline_contours(&stock).ok()?;
+    let misplaced = |cutout: &&Drawing| cutout.closed && substrate::validate_outline_cutouts(&stock, &[outline_path(cutout)]).is_err();
+    footprints.iter().find(misplaced).map(|cutout| cutout.points[0])
+}
+
 /// `text` ending in a full stop.
 fn sentence(text: &str) -> String {
     format!("{}.", text.trim_end_matches('.'))
@@ -1131,9 +1141,13 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
         // The whole outline as fabrication will resolve it: closed, unbranched, and with every
         // footprint cutout inside board material.
         let mut profile: Vec<Drawing> = existing[..authored_count].iter().map(|&item| item.clone()).chain(items.iter().cloned()).collect();
-        view.resolve_profile(&mut profile, &footprints).map_err(|error| {
-            invalid(format!("With this import the board would have no valid outline. {} Move or change the import.", sentence(&error)))
-        })?;
+        if let Err(error) = view.resolve_profile(&mut profile, &footprints) {
+            let place = misplaced_cutout(&profile, &footprints).map(|at| format!(" The cutout starts at {}.", mm(at))).unwrap_or_default();
+            return Err(invalid(format!(
+                "With this import the board would have no valid outline. {}{place} Move or change the import.",
+                sentence(&error)
+            )));
+        }
         if let Some(open) = profile.iter().find(|item| !item.closed) {
             return Err(invalid(format!(
                 "The board's existing outline has an open path starting at {}, so the board would have no valid outline. Close it, or replace it with the import.",
