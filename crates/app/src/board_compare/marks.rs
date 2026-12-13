@@ -74,7 +74,8 @@ pub(super) fn collect(view: BoardView<'_>, wanted: &BTreeSet<(ObjectKind, Object
     }
     let arcs = uuids(ObjectKind::Arc);
     for arc in view.arc_tracks().iter().filter(|arc| arcs.contains(&arc.id)) {
-        add(ObjectKind::Arc, arc.id, Mark { layers: vec![arc.layer], shape: MarkShape::Line { points: chords(arc.center, arc.start, arc.end, arc.direction), width_nm: arc.width_nm } });
+        let points = chords(arc.center, arc.start, arc.end, arc.direction);
+        add(ObjectKind::Arc, arc.id, Mark { layers: vec![arc.layer], shape: MarkShape::Line { points, width_nm: arc.width_nm } });
     }
     let vias = uuids(ObjectKind::Via);
     for via in view.vias().iter().filter(|via| vias.contains(&via.id)) {
