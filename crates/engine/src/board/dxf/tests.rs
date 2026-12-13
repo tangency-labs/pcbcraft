@@ -6,6 +6,7 @@ use crate::{
         zones,
     },
 };
+use std::sync::Arc;
 
 /// One drawn object as read back from the file: its type, layer and group codes.
 #[derive(Debug)]
