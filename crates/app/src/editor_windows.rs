@@ -586,6 +586,9 @@ impl PcbApp {
             Dialog::StraightenTracks(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::Code(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::ArtworkImport(edit) => {
                 self.views.bind(edit.view);
             }

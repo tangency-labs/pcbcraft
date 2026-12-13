@@ -449,6 +449,19 @@ fn path_members_save_under_their_own_board_format() {
 
     session.apply(crate::SET_RULES, &json!({"board":target,"rules":null,"expected_revision":session.revision()})).unwrap();
     assert_eq!(bytes(&session), grouped);
+
+    // A code selects format 91, which carries the path members too.
+    let silk = view(&session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Silkscreen).unwrap().id;
+    let code = json!({"layer":silk,"points":[{"x_nm":0,"y_nm":0}],"closed":false,
+        "code":{"symbology":"qr","content":"A1","module_nm":300_000},"expected_revision":session.revision()});
+    session.apply(crate::ADD_DRAWING, &code).unwrap();
+    let coded = bytes(&session);
+    assert!(String::from_utf8_lossy(&coded[&board(&coded)]).contains("\"format\": \"pcbcraft-board/91\""));
+    let reopened = decode_documents(&coded).unwrap();
+    assert!(crate::board::matching_groups::has_path_members(&reopened.board.matching_groups));
+    assert_eq!(encode_documents(reopened).unwrap(), coded);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(bytes(&session), grouped);
     session.execute(REMOVE, &json!({"group":created["matching_group"]["id"],"expected_revision":session.revision()})).unwrap();
     assert_eq!(bytes(&session), plain);
 }
