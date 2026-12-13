@@ -567,7 +567,8 @@ route, and the command turns it into two coupled tracks and checks them.
 - **Fan-in and fan-out.** Each track joins its start pad centre in at most two segments, a 45°
   leg and a straight one, ordered so the fan turns least into the coupled run. With
   `end_positive` and `end_negative` (both or neither) the tracks fan out to those pads the same
-  way; without them the tracks end at the centerline's last point.
+  way. Without them the tracks end beside the centerline's last point, half a pitch to each
+  side; the last entry of each member's `points` is where to continue.
 - **Layer changes.** `layer_changes` lists centerline vertices, after the first and in
   increasing order, where both tracks change copper layer, in the same `{"at", "layer"}` form
   as [`pcb.add_tracks`](#command): the route starts on `layer` and continues on each change's
