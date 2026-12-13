@@ -584,6 +584,8 @@ fn bom_table_lists_problems_and_goes_to_their_parts() {
         let fields = json!({"manufacturer_part_number":{"name":"MPN","value":format!("PART-{other}")}});
         edit(&mut h, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":id,"metadata":{"fields":fields,"attributes":flags}}));
     }
+    let ends = [0, 2].map(|index| json!({"symbol":h.state().session.project().unwrap().symbols()[index].id(),"terminal":"1"}));
+    edit(&mut h, pcbcraft_engine::CONNECT_PINS, json!({"from":ends[0],"to":ends[1]}));
     click_tab(&mut h, "Analyze");
     live_click(&mut h, "toolbar:Reports:BOM");
     assert!(h.query_by_label("3 rows · 3 parts").is_some() && h.query_by_label("1 problem").is_some());
