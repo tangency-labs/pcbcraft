@@ -29,9 +29,10 @@ fn open(h: &mut Harness<'_, PcbApp>) {
 }
 
 fn enter(h: &mut Harness<'_, PcbApp>, field: &str, text: &str) {
-    h.get_by_label(field).focus();
+    let input = egui::accesskit::Role::TextInput;
+    h.get_by_role_and_label(input, field).focus();
     h.run();
-    h.get_by_label(field).type_text(text);
+    h.get_by_role_and_label(input, field).type_text(text);
     h.run();
 }
 
