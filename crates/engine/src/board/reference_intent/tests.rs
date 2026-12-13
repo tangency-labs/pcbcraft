@@ -1052,3 +1052,19 @@ fn review_cannot_cross_resolutions_of_the_same_ambiguous_split() {
     edit(&mut right, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"review_reference_bindings":[default]}));
     assert_eq!(states(right.project().unwrap()), (Ready, Ready));
 }
+
+/// The dimension follow setting has no copper effect either: a board with an arc or a teardrop
+/// takes Keep layout, saves it beside that geometry and reopens to the same bytes.
+#[test]
+fn the_dimension_follow_setting_keeps_arcs_and_teardrops() {
+    for arc in [true, false] {
+        let (mut s, layers, _) = fixture();
+        let board = s.project().unwrap().board_target().unwrap().board;
+        add_retained_geometry(&mut s, board, layers[0], arc);
+        s.execute("pcb.set_dimension_follow", &json!({"mode":"keep_layout","expected_revision":s.revision()})).unwrap();
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        let reopened = decode_documents(&saved).unwrap();
+        assert!(reopened.boards().next().unwrap().keeps_layout(), "arc {arc}");
+        assert_eq!(encode_documents(reopened).unwrap(), saved, "arc {arc}");
+    }
+}

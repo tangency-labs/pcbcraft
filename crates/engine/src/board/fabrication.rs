@@ -70,7 +70,7 @@ pub(super) const OUTLINE_NM: i64 = 100_000;
 /// Segments per corner for rounded pads that cannot use a macro.
 const CORNER_SEGMENTS: usize = 6;
 /// Conservative minimum endpoint separation for Gerber arcs (Ucamco 2026.05 §4.7.2).
-const MIN_ARC_CHORD_NM: i64 = 2_000;
+pub(super) const MIN_ARC_CHORD_NM: i64 = 2_000;
 /// Allow 1 nm of radius error when comparing the emitted and authored diameters.
 const ROUNDED_DIAMETER_TOLERANCE_NM: u64 = 2;
 /// Two coordinates can move toward each other by 1 µm under Gerber §4.14.2.
@@ -332,6 +332,9 @@ impl Gerber {
     fn arc(&mut self, track: &ArcTrack) -> Result<(), String> {
         self.has_arcs = true;
         self.aperture(Aperture::Circle(track.width_nm), Some(ApertureFunction::Conductor));
+        if !plottable_arc(track) {
+            return Err(format!("Cannot export circular track {}: plot endpoints are less than 2 µm apart.", track.id));
+        }
         let mut start = self.frame.to_output(track.start);
         let center = self.frame.to_output(track.center);
         // Board clockwise from +X goes towards board +Y, i.e. toward Gerber -Y.
@@ -342,10 +345,6 @@ impl Gerber {
         let _ = writeln!(self.body, "X{}Y{}D02*\n{mode}*", start.x_nm, start.y_nm);
         for endpoint in near_full_arc_split(track).into_iter().chain(std::iter::once(track.end)) {
             let end = self.frame.to_output(endpoint);
-            let (dx, dy) = (i128::from(end.x_nm - start.x_nm), i128::from(end.y_nm - start.y_nm));
-            if dx * dx + dy * dy < i128::from(MIN_ARC_CHORD_NM).pow(2) {
-                return Err(format!("Cannot export circular track {}: plot endpoints are less than 2 µm apart.", track.id));
-            }
             let (i, j) = (center.x_nm - start.x_nm, center.y_nm - start.y_nm);
             let _ = writeln!(self.body, "X{}Y{}I{i}J{j}D01*", end.x_nm, end.y_nm);
             start = end;
@@ -604,6 +603,18 @@ fn near_full_arc_split(track: &ArcTrack) -> Option<Point> {
     };
     (major && sx * ex + sy * ey > 0)
         .then_some(Point { x_nm: 2 * track.center.x_nm - track.start.x_nm, y_nm: 2 * track.center.y_nm - track.start.y_nm })
+}
+
+/// Whether the Gerber writer can plot this arc: both ends of every plotted sweep are at least
+/// [`MIN_ARC_CHORD_NM`] apart. Output coordinates only shift and flip board ones, so the board
+/// distances decide. Edits that create arcs use it to refuse one that would block export.
+pub(super) fn plottable_arc(track: &ArcTrack) -> bool {
+    let mut start = track.start;
+    near_full_arc_split(track).into_iter().chain(std::iter::once(track.end)).all(|end| {
+        let (dx, dy) = (i128::from(end.x_nm - start.x_nm), i128::from(end.y_nm - start.y_nm));
+        start = end;
+        dx * dx + dy * dy >= i128::from(MIN_ARC_CHORD_NM).pow(2)
+    })
 }
 
 // Test-only count of arc partition and emission visits on this thread, so a test can pin that one
