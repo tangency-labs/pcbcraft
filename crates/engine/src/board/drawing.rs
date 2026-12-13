@@ -23,11 +23,11 @@ pub const ADD_DRAWING: &str = "pcb.add_drawing";
 pub const SET_DRAWING: &str = "pcb.set_drawing";
 /// Remove one graphic without changing its layer or other board objects.
 pub const DELETE_DRAWING: &str = "pcb.delete_drawing";
-const MAX_ITEMS: usize = 512;
+pub(crate) const MAX_ITEMS: usize = 512;
 pub(crate) const MAX_POINTS: usize = 256;
-const MAX_TOTAL_POINTS: usize = 4096;
+pub(crate) const MAX_TOTAL_POINTS: usize = 4096;
 pub(crate) const MAX_FILLED_POINTS: usize = 2048;
-const MAX_TOTAL_FILLED_POINTS: usize = 16_384;
+pub(crate) const MAX_TOTAL_FILLED_POINTS: usize = 16_384;
 const MAX_TOTAL_TEXT_CHARS: usize = 4096;
 const MAX_TOTAL_CODE_BYTES: usize = 8192;
 

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::*;
 
 mod annotation_review;
+mod artwork_import;
 #[cfg(not(target_arch = "wasm32"))]
 mod assembly_export;
 #[cfg(not(target_arch = "wasm32"))]

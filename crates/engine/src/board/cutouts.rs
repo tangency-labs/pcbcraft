@@ -80,7 +80,7 @@ fn path(points: &[Point], closed: bool) -> OutlinePath {
 
 impl BoardView<'_> {
     /// Authored Board Outline paths. Footprint-owned paths are absent from the drawing editor.
-    pub(super) fn authored_outline(self) -> Vec<Drawing> {
+    pub(crate) fn authored_outline(self) -> Vec<Drawing> {
         let layers = self.layers();
         self.drawings()
             .into_iter()

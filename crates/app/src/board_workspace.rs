@@ -656,6 +656,21 @@ impl PcbApp {
             self.views.active.board.drawing.select(Some(drawing.id.to_string()));
             self.begin_outline_corners(crate::board_outline_corners::OpenRequest { source, drawing: drawing.id, corners: None });
         }
+        let import = [RibbonTool {
+            icon: ToolIcon::Shared("import"),
+            label: "Artwork",
+            description: "Import SVG or DXF artwork or a board outline",
+            shortcut: "",
+            enabled: enabled && !editing && self.views.active.board.target.is_some(),
+            active: matches!(self.dialog, Dialog::ArtworkImport(_)),
+            menu_check: None,
+        }];
+        if workspace::ribbon_group(ui, "Import", &import) == Some(0) {
+            self.views.active.board.tracks.cancel();
+            self.views.active.board.measure.cancel();
+            self.views.active.board.drawing.cancel();
+            self.begin_artwork_import(self.views.active.id());
+        }
     }
 
     /// Persistent layer and dimension fields follow the focused board across every PCB tab.

@@ -4033,6 +4033,7 @@ dependencies = [
  "pcbcraft-units",
  "png 0.18.1",
  "qrcodegen",
+ "roxmltree",
  "rstar",
  "rust_xlsxwriter",
  "serde",
