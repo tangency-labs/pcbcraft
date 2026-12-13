@@ -837,7 +837,7 @@ fn fill_pieces(outer: &[Point], holes: &[&[Point]]) -> Option<(Vec<Vec<Point>>, 
 
 /// A new drawing on `layer`.
 fn new_drawing(layer: Uuid, points: Vec<Point>, closed: bool, filled: bool, stroke_nm: Option<i64>) -> Result<Drawing, CommandError> {
-    Ok(Drawing { id: crate::fresh_id()?, layer, points, closed, filled, stroke_nm, arcs: Vec::new(), text: None })
+    Ok(Drawing { id: crate::fresh_id()?, layer, points, closed, filled, stroke_nm, arcs: Vec::new(), text: None, code: None })
 }
 
 fn outline_path(item: &Drawing) -> OutlinePath {

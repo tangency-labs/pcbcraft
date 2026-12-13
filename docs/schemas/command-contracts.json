@@ -4793,6 +4793,58 @@
           "closed": {
             "type": "boolean"
           },
+          "code": {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              "error_correction": {
+                "default": "medium",
+                "enum": [
+                  "low",
+                  "medium",
+                  "quartile",
+                  "high"
+                ]
+              },
+              "inverted": {
+                "default": false,
+                "type": "boolean"
+              },
+              "mirrored": {
+                "default": false,
+                "type": "boolean"
+              },
+              "module_nm": {
+                "maximum": 5000000,
+                "minimum": 100000,
+                "type": "integer"
+              },
+              "rotation_deg": {
+                "default": 0,
+                "enum": [
+                  0,
+                  90,
+                  180,
+                  270
+                ]
+              },
+              "symbology": {
+                "enum": [
+                  "qr"
+                ]
+              }
+            },
+            "required": [
+              "symbology",
+              "content",
+              "module_nm"
+            ],
+            "type": "object"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -17750,6 +17802,58 @@
                       "closed": {
                         "type": "boolean"
                       },
+                      "code": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "content": {
+                            "maxLength": 512,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "error_correction": {
+                            "default": "medium",
+                            "enum": [
+                              "low",
+                              "medium",
+                              "quartile",
+                              "high"
+                            ]
+                          },
+                          "inverted": {
+                            "default": false,
+                            "type": "boolean"
+                          },
+                          "mirrored": {
+                            "default": false,
+                            "type": "boolean"
+                          },
+                          "module_nm": {
+                            "maximum": 5000000,
+                            "minimum": 100000,
+                            "type": "integer"
+                          },
+                          "rotation_deg": {
+                            "default": 0,
+                            "enum": [
+                              0,
+                              90,
+                              180,
+                              270
+                            ]
+                          },
+                          "symbology": {
+                            "enum": [
+                              "qr"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "symbology",
+                          "content",
+                          "module_nm"
+                        ],
+                        "type": "object"
+                      },
                       "filled": {
                         "type": "boolean"
                       },
@@ -17916,6 +18020,58 @@
                       },
                       "closed": {
                         "type": "boolean"
+                      },
+                      "code": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "content": {
+                            "maxLength": 512,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "error_correction": {
+                            "default": "medium",
+                            "enum": [
+                              "low",
+                              "medium",
+                              "quartile",
+                              "high"
+                            ]
+                          },
+                          "inverted": {
+                            "default": false,
+                            "type": "boolean"
+                          },
+                          "mirrored": {
+                            "default": false,
+                            "type": "boolean"
+                          },
+                          "module_nm": {
+                            "maximum": 5000000,
+                            "minimum": 100000,
+                            "type": "integer"
+                          },
+                          "rotation_deg": {
+                            "default": 0,
+                            "enum": [
+                              0,
+                              90,
+                              180,
+                              270
+                            ]
+                          },
+                          "symbology": {
+                            "enum": [
+                              "qr"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "symbology",
+                          "content",
+                          "module_nm"
+                        ],
+                        "type": "object"
                       },
                       "drawing": {
                         "format": "uuid",
@@ -25290,6 +25446,58 @@
           },
           "closed": {
             "type": "boolean"
+          },
+          "code": {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              "error_correction": {
+                "default": "medium",
+                "enum": [
+                  "low",
+                  "medium",
+                  "quartile",
+                  "high"
+                ]
+              },
+              "inverted": {
+                "default": false,
+                "type": "boolean"
+              },
+              "mirrored": {
+                "default": false,
+                "type": "boolean"
+              },
+              "module_nm": {
+                "maximum": 5000000,
+                "minimum": 100000,
+                "type": "integer"
+              },
+              "rotation_deg": {
+                "default": 0,
+                "enum": [
+                  0,
+                  90,
+                  180,
+                  270
+                ]
+              },
+              "symbology": {
+                "enum": [
+                  "qr"
+                ]
+              }
+            },
+            "required": [
+              "symbology",
+              "content",
+              "module_nm"
+            ],
+            "type": "object"
           },
           "drawing": {
             "format": "uuid",

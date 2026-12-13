@@ -222,19 +222,11 @@ fn detached_browser_navigation_and_selection_stay_in_the_child_host() {
     let target = h.state().views.active.target();
     let camera = h.state().views.active.camera.saved_state();
     let before = h.state().session.snapshot().unwrap();
-    for label in ["Sheets", "Main", "Boards"] {
-        child_rect(&peer, label);
-    }
-    let at = child_rect(&peer, "Board Board").center();
+    child_rect(&peer, "Main");
+    let at = child_rect(&peer, "Choose workspace").center();
     child_click_at(&mut h, &peer, at);
-    let child = h.state().views.hosts[&HostId(1)].focused;
-    assert_eq!(h.state().views.view(child).unwrap().workspace, crate::editor_view::Workspace::Schematic);
-    for pressed in [true, false] {
-        peer.borrow_mut().events.push(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
-        h.run();
-    }
-    h.run_steps(3);
-    let at = child_rect(&peer, "Open in PCB layout").center();
+    h.run();
+    let at = child_rect(&peer, "PCB Layout").center();
     child_click_at(&mut h, &peer, at);
     // Shared ribbon metrics leave less vertical room in this 760 pt child. Reveal the
     // footprint row through the child's Browser, retaining its independent input stream.

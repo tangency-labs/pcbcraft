@@ -1246,6 +1246,40 @@ fn exclusive_required_forms_added_beside_an_old_form_are_compatible() {
     assert!(changes.iter().any(|change| change.starts_with("breaking:") && change.contains("params.oneOf")), "changed oneOf: {changes:?}");
 }
 
+/// Alternatives told apart by a required text `const` compare as ordinary schemas. Sharing the
+/// text, leaving it optional or changing it keeps the conservative rule.
+#[test]
+fn tagged_one_of_alternatives_compare_as_ordinary_schemas() {
+    let arm = |tag: &str, extra: bool, required: &[&str]| {
+        let mut arm = json!({"type": "object", "additionalProperties": false, "required": required,
+            "properties": {"command": {"const": tag}, "params": {"type": "object", "additionalProperties": false, "properties": {}}}});
+        if extra {
+            arm["properties"]["params"]["properties"]["code"] = json!({"type": "string"});
+        }
+        arm
+    };
+    let wrap = |arms: Value| json!({"type": "object", "additionalProperties": false, "properties": {"intent": {"oneOf": arms}}});
+    let both = ["command", "params"];
+    let old = wrap(json!([arm("a", false, &both), arm("b", false, &both)]));
+    for (case, new) in [
+        ("optional field", json!([arm("a", true, &both), arm("b", false, &both)])),
+        ("appended arm", json!([arm("a", false, &both), arm("b", false, &both), arm("c", false, &both)])),
+    ] {
+        let changes = differences(old.clone(), wrap(new));
+        assert!(!changes.is_empty() && changes.iter().all(|change| change.starts_with("compatible:")), "{case}: {changes:?}");
+    }
+    for (case, new) in [
+        ("shared tag", json!([arm("a", true, &both), arm("a", false, &both)])),
+        ("optional tag", json!([arm("a", true, &["params"]), arm("b", false, &both)])),
+        ("changed tag", json!([arm("c", true, &both), arm("b", false, &both)])),
+        ("removed arm", json!([arm("a", false, &both)])),
+        ("new requirement", json!([arm("a", true, &["command", "params", "code"]), arm("b", false, &both)])),
+    ] {
+        let changes = differences(old.clone(), wrap(new));
+        assert!(changes.iter().any(|change| change.starts_with("breaking:")), "{case}: {changes:?}");
+    }
+}
+
 /// An optional field added to the schema of a nullable parameter is compatible. Without the
 /// `null` arm, or beside an arm of no type, the conservative rule stays.
 #[test]
