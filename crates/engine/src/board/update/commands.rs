@@ -34,9 +34,16 @@ pub(crate) struct CachedPlan {
     proposed: Baseline,
     changes: Preview,
     selection: Selection,
-    target: Option<Box<Baseline>>,
+    target: PlanTarget,
     remap_choices: Vec<Choice>,
     payload: Payload,
+}
+
+#[derive(Debug)]
+enum PlanTarget {
+    Full,
+    Subset(Box<Baseline>),
+    Empty,
 }
 
 #[derive(Debug)]
@@ -180,6 +187,15 @@ impl CachedPlan {
             _ => None,
         }
     }
+
+    /// Return the baseline targeted by this preview, borrowing `proposed` for a full plan.
+    fn target_baseline(&self) -> Option<&Baseline> {
+        match &self.target {
+            PlanTarget::Full => Some(&self.proposed),
+            PlanTarget::Subset(subset) => Some(subset),
+            PlanTarget::Empty => None,
+        }
+    }
 }
 
 impl Session {
@@ -249,7 +265,7 @@ impl Session {
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::NativeReportBound);
         BoardUpdatePreview::native(&base, &accepted, &proposed, &changes, &selection.choices).check_bound()?;
-        let (target_baseline, payload) = if let Some(excluded) = previewed_excluded {
+        let (plan_target, payload) = if let Some(excluded) = previewed_excluded {
             let selected = selection.baseline(&accepted, &proposed, &changes, &excluded).map_err(CommandError::InvalidParams)?;
             let payload = match &selected {
                 None => {
@@ -278,26 +294,30 @@ impl Session {
                     Payload::Checked { prepared, intent_digest: format!("{:x}", Sha256::digest(intent)) }
                 }
             };
-            (selected, payload)
+            let plan_target = match selected {
+                None => PlanTarget::Empty,
+                Some(selected) if selected == proposed => PlanTarget::Full,
+                Some(selected) => PlanTarget::Subset(Box::new(selected)),
+            };
+            (plan_target, payload)
         } else if !changes.blockers.is_empty() {
-            (Some(proposed.clone()), Payload::Blocked)
+            (PlanTarget::Full, Payload::Blocked)
         } else if changes.is_noop() {
             if !choices.is_empty() {
                 return Err(CommandError::InvalidParams("a no-op board update cannot stage remaps".into()));
             }
-            (None, Payload::NoOp)
+            (PlanTarget::Empty, Payload::NoOp)
         } else if snapshot.board.relations.is_none() && choices.is_empty() {
-            (Some(proposed.clone()), Payload::LegacyLazy)
+            (PlanTarget::Full, Payload::LegacyLazy)
         } else {
             use sha2::{Digest, Sha256};
             let intent = serde_json::to_vec(&json!({"project":target.project,"board":target.board,"source":proposed.source,"choices":&choices}))
                 .map_err(relations::commands::invalid)?;
             let next = apply_candidate_for_preview(&snapshot, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
             let prepared = self.prepare_with(next, &RelationInput { review: true, choices: choices.clone(), ..RelationInput::default() })?;
-            (Some(proposed.clone()), Payload::Checked { prepared, intent_digest: format!("{:x}", Sha256::digest(intent)) })
+            (PlanTarget::Full, Payload::Checked { prepared, intent_digest: format!("{:x}", Sha256::digest(intent)) })
         };
-        let plan =
-            CachedPlan { base, accepted, proposed, changes, selection, target: target_baseline.map(Box::new), remap_choices: choices, payload };
+        let plan = CachedPlan { base, accepted, proposed, changes, selection, target: plan_target, remap_choices: choices, payload };
         if matches!(&plan.payload, Payload::Checked { .. }) {
             #[cfg(test)]
             relations::probes::hit(relations::probes::Op::CheckedReportBound);
@@ -328,7 +348,7 @@ impl Session {
         if let Some(ids) = params.get("exclude_changes") {
             let excluded = parse_exclude_changes(ids)?;
             let selected = plan.selection.baseline(&plan.accepted, &plan.proposed, &plan.changes, &excluded).map_err(CommandError::InvalidParams)?;
-            if matches!(plan.payload, Payload::Blocked) || selected.as_ref() != plan.target.as_deref() {
+            if matches!(plan.payload, Payload::Blocked) || selected.as_ref() != plan.target_baseline() {
                 match selected {
                     None => {
                         Disclosure::default().consent(params, true)?;
@@ -370,7 +390,7 @@ impl Session {
                 return Err(CommandError::Unavailable(refusal));
             }
             Payload::Checked { prepared, .. } => {
-                let Some(target) = plan.target.as_deref() else {
+                let Some(target) = plan.target_baseline() else {
                     return Err(relations::commands::stale());
                 };
                 require_unlocked_removals(&plan.base.snapshot, &plan.accepted, target).map_err(CommandError::InvalidParams)?;
@@ -388,25 +408,26 @@ impl Session {
                 if plan.base.snapshot.board.relations.is_some() {
                     return Err(relations::commands::stale());
                 }
-                let Some(target) = plan.target.as_deref() else {
-                    return Err(relations::commands::stale());
-                };
-                if target == &plan.proposed {
-                    let (next, _) = apply_candidate(&plan.base.snapshot, &plan.accepted, &plan.proposed).map_err(CommandError::InvalidParams)?;
-                    #[cfg(test)]
-                    relations::probes::hit(relations::probes::Op::CandidateEncode);
-                    crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
-                    self.change(next)?;
-                } else {
-                    let next = apply_selected_candidate(&plan.base.snapshot, &plan.accepted, target).map_err(CommandError::InvalidParams)?;
-                    let prepared = self.prepare_with_board_check(next, &RelationInput::default(), false)?;
-                    prepared.disclosure.require_no_decisions()?;
-                    if prepared.digest.is_none() {
+                match &plan.target {
+                    PlanTarget::Full => {
+                        let (next, _) = apply_candidate(&plan.base.snapshot, &plan.accepted, &plan.proposed).map_err(CommandError::InvalidParams)?;
                         #[cfg(test)]
                         relations::probes::hit(relations::probes::Op::CandidateEncode);
-                        crate::persistence::encode_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
+                        crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
+                        self.change(next)?;
                     }
-                    self.publish(prepared);
+                    PlanTarget::Subset(subset) => {
+                        let next = apply_selected_candidate(&plan.base.snapshot, &plan.accepted, subset).map_err(CommandError::InvalidParams)?;
+                        let prepared = self.prepare_with_board_check(next, &RelationInput::default(), false)?;
+                        prepared.disclosure.require_no_decisions()?;
+                        if prepared.digest.is_none() {
+                            #[cfg(test)]
+                            relations::probes::hit(relations::probes::Op::CandidateEncode);
+                            crate::persistence::encode_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
+                        }
+                        self.publish(prepared);
+                    }
+                    PlanTarget::Empty => return Err(relations::commands::stale()),
                 }
             }
             Payload::NoOp => {
