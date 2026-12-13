@@ -57,13 +57,23 @@ const MAX_SOURCE_LAYERS: usize = 256;
 /// The most points read from a file before placement, whatever the board limits; it bounds the
 /// work spent on a file that would be refused anyway.
 const MAX_READ_POINTS: usize = 4 * drawing::MAX_TOTAL_FILLED_POINTS;
+/// The most pairs of edges one shape's contour check compares. Detailed artwork that fits on a
+/// board needs a few million; thousands of contours nested in each other need far more.
+const MAX_CONTACT_PAIRS: usize = 16_000_000;
 /// Endpoints of open DXF pieces closer than this, in millimetres before scaling, join.
 const JOIN_MM: f64 = 1e-4;
 /// The most reasons a refusal names; the rest are counted.
 const NAMED: usize = 20;
 
 /// The source layer standing for what an SVG draws outside every listed group, when it has any.
-pub const UNGROUPED: &str = "(ungrouped)";
+/// It is empty, and an empty ID or label doesn't name a group, so no group in a file can be
+/// mistaken for it.
+pub const UNGROUPED: &str = "";
+
+/// What to show people for a source layer: its name, or "(ungrouped)" for [`UNGROUPED`].
+pub fn source_layer_label(name: &str) -> &str {
+    if name == UNGROUPED { "(ungrouped)" } else { name }
+}
 
 /// The file format of the imported text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,7 +335,7 @@ impl Parameter {
             Self::Fill => json!({"type":"string","enum":Fill::ALL.map(Fill::key)}),
             Self::Tolerance => json!({"type":"integer","minimum":MIN_TOLERANCE_NM,"maximum":MAX_TOLERANCE_NM}),
             Self::SourceLayers => {
-                json!({"type":"array","maxItems":MAX_SOURCE_LAYERS,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":256}})
+                json!({"type":"array","maxItems":MAX_SOURCE_LAYERS,"uniqueItems":true,"items":{"type":"string","maxLength":256}})
             }
         }
     }
@@ -344,7 +354,7 @@ impl Parameter {
             Self::Tolerance => value.as_i64().is_some_and(|nm| (MIN_TOLERANCE_NM..=MAX_TOLERANCE_NM).contains(&nm)),
             Self::SourceLayers => value.as_array().is_some_and(|names| {
                 names.len() <= MAX_SOURCE_LAYERS
-                    && names.iter().all(|name| name.as_str().is_some_and(|name| (1..=256).contains(&name.chars().count())))
+                    && names.iter().all(|name| name.as_str().is_some_and(|name| name.chars().count() <= 256))
                     && names.iter().filter_map(Value::as_str).collect::<BTreeSet<_>>().len() == names.len()
             }),
         };
@@ -360,7 +370,7 @@ impl Parameter {
             Self::Anchor => "must be file_origin, center, top_left, top_right, bottom_left or bottom_right",
             Self::Fill => "must be outline or solid",
             Self::Tolerance => "must be an integer from 1000 to 1000000 nanometres",
-            Self::SourceLayers => "must list at most 256 distinct, nonempty layer names",
+            Self::SourceLayers => "must list at most 256 distinct layer names",
         })
     }
 }
@@ -689,7 +699,11 @@ fn doubles_back(a: Point, s: Point, c: Point) -> bool {
 /// The first place where closed rings cross or touch, themselves or each other, other than at
 /// the shared vertex of consecutive edges: the two ring indices and the point. Edges are swept
 /// along the axis on which fewer of them overlap, so a row or a column of shapes costs little.
-fn first_contact(rings: &[&[Point]]) -> Option<(usize, usize, Point)> {
+///
+/// # Errors
+/// Refuses contours that overlap on both axes so much that comparing them would stall the
+/// caller, before comparing any ([`MAX_CONTACT_PAIRS`]).
+fn first_contact(rings: &[&[Point]]) -> Result<Option<(usize, usize, Point)>, CommandError> {
     struct Edge {
         ring: usize,
         index: usize,
@@ -712,6 +726,9 @@ fn first_contact(rings: &[&[Point]]) -> Option<(usize, usize, Point)> {
         (order, pairs)
     };
     let ((x_order, x_pairs), (y_order, y_pairs)) = (sweep(&along_x), sweep(&along_y));
+    if x_pairs.min(y_pairs) > MAX_CONTACT_PAIRS {
+        return Err(invalid("This artwork has too many contours inside or beside each other to check. Simplify it, or import it in parts."));
+    }
     type Span<'a> = &'a dyn Fn(&Edge) -> (i64, i64);
     let (order, main, cross): (_, Span<'_>, Span<'_>) =
         if x_pairs <= y_pairs { (x_order, &along_x, &along_y) } else { (y_order, &along_y, &along_x) };
@@ -727,23 +744,23 @@ fn first_contact(rings: &[&[Point]]) -> Option<(usize, usize, Point)> {
                 let n = rings[e.ring].len();
                 if (e.index + 1) % n == f.index {
                     if doubles_back(e.a, e.b, f.b) {
-                        return Some((e.ring, f.ring, e.b));
+                        return Ok(Some((e.ring, f.ring, e.b)));
                     }
                     continue;
                 }
                 if (f.index + 1) % n == e.index {
                     if doubles_back(f.a, f.b, e.b) {
-                        return Some((e.ring, f.ring, f.b));
+                        return Ok(Some((e.ring, f.ring, f.b)));
                     }
                     continue;
                 }
             }
             if let Some(at) = touch(e.a, e.b, f.a, f.b) {
-                return Some((e.ring, f.ring, at));
+                return Ok(Some((e.ring, f.ring, at)));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Describe a contact found by [`first_contact`] among `rings`.
@@ -862,15 +879,9 @@ fn existing_contact(items: &[Drawing], existing: &[&Drawing]) -> Option<(usize, 
     None
 }
 
-/// An end of an open path that no other open path continues from, so the paths don't close.
-fn open_end(paths: &[&Drawing]) -> Option<Point> {
-    let mut ends: BTreeMap<(i64, i64), usize> = BTreeMap::new();
-    for path in paths.iter().filter(|path| !path.closed) {
-        for end in [path.points.first(), path.points.last()].into_iter().flatten() {
-            *ends.entry((end.x_nm, end.y_nm)).or_default() += 1;
-        }
-    }
-    ends.into_iter().find(|(_, count)| count % 2 == 1).map(|((x_nm, y_nm), _)| Point { x_nm, y_nm })
+/// `text` ending in a full stop.
+fn sentence(text: &str) -> String {
+    format!("{}.", text.trim_end_matches('.'))
 }
 
 /// Refuse an import that doesn't fit on the board; `needs` says what it would take.
@@ -939,7 +950,7 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
     // Leaving out a layer is often the way past a refusal, so name the layers there are.
     let layer_hint = (parsed.layers.len() > 1).then(|| {
         let more = if parsed.layers.len() > NAMED { format!(" and {} more", parsed.layers.len() - NAMED) } else { String::new() };
-        let names: Vec<&str> = parsed.layers.iter().take(NAMED).map(String::as_str).collect();
+        let names: Vec<&str> = parsed.layers.iter().take(NAMED).map(|name| if name == UNGROUPED { "\"\" (ungrouped)" } else { name }).collect();
         format!("Source layers in this file: {}{more}.", names.join(", "))
     });
     if !skipped.is_empty() && !options.skip_unsupported {
@@ -987,17 +998,25 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
             return Err(too_large(&format!("at least {points} stroked points")));
         }
         let slices: Vec<&[Point]> = closed.iter().map(|ring| ring.points.as_slice()).collect();
-        if let Some(contact) = first_contact(&slices) {
+        if let Some(contact) = first_contact(&slices)? {
             reasons.push(contact_reason(&closed, contact));
         }
         if reasons.is_empty() {
             for ring in &closed {
-                let pieces = chunks(&ring.points, true, drawing::MAX_POINTS);
-                note("outline contours stored as several joined drawings because they have more than 256 points", usize::from(pieces.len() > 1));
-                for (points, closed) in pieces {
-                    items.push(new_drawing(options.layer, points, closed, false, options.stroke_nm)?);
+                // Fabrication uses closed outline drawings only, so a contour isn't split.
+                if ring.points.len() > drawing::MAX_POINTS {
+                    reasons.push(format!(
+                        "a contour needs {} points, more than the {} one outline drawing holds; raise the tolerance ({})",
+                        ring.points.len(),
+                        drawing::MAX_POINTS,
+                        ring.source
+                    ));
+                    continue;
                 }
+                items.push(new_drawing(options.layer, ring.points.clone(), true, false, options.stroke_nm)?);
             }
+        }
+        if reasons.is_empty() && !items.is_empty() {
             let paths: Vec<OutlinePath> = items.iter().map(outline_path).collect();
             if let Err(error) = substrate::outline_contours(&paths) {
                 reasons.push(format!("the contours don't form a valid board outline: {error}"));
@@ -1006,9 +1025,12 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
     } else if solid {
         note("line width not used: solid fill draws filled areas without an outline stroke", usize::from(options.stroke_nm.is_some()));
         let points: usize = rings.iter().filter(|ring| ring.points.len() >= 3).map(|ring| ring.points.len()).sum();
-        if points > fill_room {
+        // This bounds the comparison of contours; some of them may add no area and be left out,
+        // so what the board has room for is checked on the polygons to store.
+        if points > drawing::MAX_TOTAL_FILLED_POINTS {
             return Err(too_large(&format!("{points} points in filled shapes")));
         }
+        let mut filled_points = 0;
         // Rings are in shape order.
         for group in rings.chunk_by(|a, b| a.shape == b.shape) {
             let shape = &parsed.shapes[group[0].shape];
@@ -1035,7 +1057,7 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
             if slices.is_empty() {
                 continue;
             }
-            if let Some(contact) = first_contact(&slices) {
+            if let Some(contact) = first_contact(&slices)? {
                 reasons.push(contact_reason(&member_refs, contact));
                 continue;
             }
@@ -1059,7 +1081,11 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
                         ));
                         continue;
                     }
+                    filled_points += piece.len();
                     items.push(new_drawing(options.layer, piece, true, true, None)?);
+                }
+                if filled_points > fill_room {
+                    return Err(too_large(&format!("at least {filled_points} filled points")));
                 }
                 if items.len() > room {
                     return Err(too_large(&format!("more than {room} drawings")));
@@ -1102,10 +1128,16 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
                 mm(at)
             )));
         }
-        if let Some(at) = open_end(&existing) {
+        // The whole outline as fabrication will resolve it: closed, unbranched, and with every
+        // footprint cutout inside board material.
+        let mut profile: Vec<Drawing> = existing[..authored_count].iter().map(|&item| item.clone()).chain(items.iter().cloned()).collect();
+        view.resolve_profile(&mut profile, &footprints).map_err(|error| {
+            invalid(format!("With this import the board would have no valid outline. {} Move or change the import.", sentence(&error)))
+        })?;
+        if let Some(open) = profile.iter().find(|item| !item.closed) {
             return Err(invalid(format!(
-                "The board's existing outline isn't closed at {}, so the board would have no valid outline. Close it, or replace it with the import.",
-                mm(at)
+                "The board's existing outline has an open path starting at {}, so the board would have no valid outline. Close it, or replace it with the import.",
+                mm(open.points[0])
             )));
         }
     }

@@ -674,7 +674,7 @@ optional `board`, `units` (`mm`, `cm`, `m`, `in`, `mil`, `ft`, `um`, `pt` or
 unless `fill` is `solid`; solid fill makes filled drawings without a stroke, so
 the artwork keeps its exact size, and a passed width is noted as unused),
 `tolerance_nm` (curve chord tolerance, 1000 to 1000000, default 10000),
-`source_layers` (names of file layers to import; `(ungrouped)` is SVG artwork
+`source_layers` (names of file layers to import; an empty name is SVG artwork
 outside the listed groups), `replace_outline` (Board
 Outline only), `skip_unsupported` and `dry_run`.
 
@@ -685,8 +685,9 @@ The reply's `artwork_import` reports the placement (`units`, `mm_per_unit`,
 and `dry_run`; an applied import adds `drawing_ids`. A refusal changes nothing
 and names each reason with its location: elements the import can't represent
 (unless `skip_unsupported`), open, crossing or touching contours on Board
-Outline, contact with an existing outline on any outline layer, an existing outline that
-isn't closed, and imports
+Outline, contact with an existing outline on any outline layer, a resulting outline that
+fabrication can't use (open drawings, a contour over 256 points, or a footprint cutout
+outside board material), and imports
 beyond the board drawing limits, with their counts. A refused file's source
 layers are named too when it has several. Copper arcs on the board don't block
 an import; teardrops block only an outline import (`unavailable`). See [Artwork import](../pcb/artwork-import.md) for

@@ -155,6 +155,20 @@ fn a_layer_that_blocks_the_preview_can_be_left_out() {
     assert_eq!(outline_drawings(&h).len(), 1);
 }
 
+/// Opened while a library definition covers the board, the import leaves it, so Undo afterwards
+/// belongs to the board.
+#[test]
+fn import_leaves_a_definition_open_over_the_board() {
+    let mut h = project();
+    let app = h.state_mut();
+    let view = app.views.active.id();
+    app.views.switch_workspace(view, Workspace::Board, &app.session);
+    app.views.active.definition = Some(397);
+    app.open_artwork_import();
+    assert!(matches!(app.dialog, Dialog::ArtworkImport(_)));
+    assert_eq!((app.views.active.definition, app.views.active.workspace), (None, Workspace::Board));
+}
+
 /// The handle's published target, if it is drawn and not clipped away.
 fn target(h: &mut Harness<'_, PcbApp>, handle: &str) -> Option<Value> {
     let ctx = h.ctx.clone();

@@ -423,13 +423,13 @@ fn anchors_and_mirror_place_the_bounding_box() {
 #[test]
 fn contacts_ignore_shared_vertices_but_find_doubling_back() {
     let square = [pt(0, 0), pt(10, 0), pt(10, 10), pt(0, 10)];
-    assert_eq!(first_contact(&[&square[..]]), None);
+    assert_eq!(first_contact(&[&square[..]]).unwrap(), None);
     let inner = [pt(2, 2), pt(8, 2), pt(8, 8), pt(2, 8)];
-    assert_eq!(first_contact(&[&square[..], &inner[..]]), None);
+    assert_eq!(first_contact(&[&square[..], &inner[..]]).unwrap(), None);
     let spike = [pt(0, 0), pt(10, 0), pt(5, 0), pt(5, 5)];
-    assert!(first_contact(&[&spike[..]]).is_some());
+    assert!(first_contact(&[&spike[..]]).unwrap().is_some());
     let touching = [pt(10, 5), pt(20, 0), pt(20, 10)];
-    assert_eq!(first_contact(&[&square[..], &touching[..]]).map(|(.., at)| at), Some(pt(10, 5)));
+    assert_eq!(first_contact(&[&square[..], &touching[..]]).unwrap().map(|(.., at)| at), Some(pt(10, 5)));
 }
 
 /// A single `<path>` of `count` squares, `step` apart along one axis, on a 1 mm user unit.
@@ -456,6 +456,18 @@ fn too_many_closed_points_are_refused_before_contours_are_compared() {
     assert!(refused.contains("needs more than 51"), "{refused}");
 }
 
+/// Thousands of nested contours fit the point limits but overlap on both axes; they are refused
+/// before their edges are compared.
+#[test]
+fn thousands_of_nested_contours_are_refused() {
+    let nested = |count: i64| {
+        let rings: Vec<Vec<Point>> = (0..count).map(|i| vec![pt(i, i), pt(20_000 - i, i), pt(20_000 - i, 20_000 - i), pt(i, 20_000 - i)]).collect();
+        first_contact(&rings.iter().map(Vec::as_slice).collect::<Vec<_>>())
+    };
+    assert_eq!(nested(500).unwrap(), None);
+    assert!(message(nested(4_096).unwrap_err()).contains("too many contours"));
+}
+
 /// The contact sweep finds the same contact whichever way the shapes are laid out.
 #[test]
 fn contacts_are_found_in_rows_and_in_columns() {
@@ -465,7 +477,7 @@ fn contacts_are_found_in_rows_and_in_columns() {
             vec![pt(x, y), pt(x + size, y), pt(x + size, y + size), pt(x, y + size)]
         };
         let mut rings: Vec<Vec<Point>> = (0..50).map(|i| square(i, 10)).collect();
-        let slices = |rings: &[Vec<Point>]| first_contact(&rings.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        let slices = |rings: &[Vec<Point>]| first_contact(&rings.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap();
         assert_eq!(slices(&rings), None);
         rings[30] = square(30, 20);
         let (a, b, _) = slices(&rings).unwrap();
@@ -598,13 +610,130 @@ fn an_open_existing_outline_refuses_another_contour() {
     set_drawings(&mut s, Vec::new(), vec![part(&corners)]);
     let params = json!({"format":"svg","text":rect_mm(5, 5, 5, 5),"layer":outline,"dry_run":true});
     let refused = message(import(&mut s, params.clone()).unwrap_err());
-    assert!(refused.contains("isn't closed at (0.000, 0.000) mm"), "{refused}");
+    assert!(refused.contains("an open path starting at (0.000, 0.000) mm"), "{refused}");
     let mut replacing = params.clone();
     replacing["replace_outline"] = json!(true);
-    import(&mut s, replacing).unwrap();
-    // Two open pieces that meet at both ends are a closed outline.
+    import(&mut s, replacing.clone()).unwrap();
+    // Fabrication uses closed drawings only, so pieces that meet at both ends don't count either:
+    // the imported contour alone would become the board's edge.
     set_drawings(&mut s, Vec::new(), vec![part(&corners), part(&[corners[3], corners[0]])]);
-    import(&mut s, params).unwrap();
+    assert!(message(import(&mut s, params).unwrap_err()).contains("an open path"));
+    import(&mut s, replacing).unwrap();
+}
+
+/// An outline must leave every footprint cutout inside board material, also one it doesn't cross.
+#[test]
+fn an_outline_that_leaves_a_footprint_cutout_outside_is_refused() {
+    use crate::{PLACE_FOOTPRINT, PLACE_RESISTOR, board::definition::USER_ARTWORK_FORMAT};
+    let mut s = session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    s.apply(PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let symbol = s.project().unwrap().symbols()[0].id().to_owned();
+    s.apply(
+        PLACE_FOOTPRINT,
+        &json!({"symbol": symbol, "definition": "resistor-0402", "mapping": {"1": "1", "2": "2"}, "x_nm": 10 * MM, "y_nm": 10 * MM, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    // The cutout spans (2, 2) to (6, 6) mm on the board.
+    let mut project = s.project().unwrap().clone();
+    let board = std::sync::Arc::make_mut(&mut project.board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = USER_ARTWORK_FORMAT.to_owned();
+    definition.outline_cutouts = vec![[(-8, -8), (-4, -8), (-4, -4), (-8, -4)].map(|(x, y)| pt(x * MM, y * MM)).to_vec()];
+    s.open_snapshot(std::sync::Arc::new(project));
+    import(&mut s, json!({"format":"svg","text":rect_mm(0, 0, 20, 20),"layer":outline})).unwrap();
+    let before = drawings_on(&s, outline);
+    for dry_run in [true, false] {
+        let params = json!({"format":"svg","text":rect_mm(12, 12, 5, 5),"layer":outline,"replace_outline":true,"dry_run":dry_run});
+        let refused = message(import(&mut s, params).unwrap_err());
+        assert!(refused.contains("would have no valid outline"), "{refused}");
+    }
+    assert_eq!(drawings_on(&s, outline), before);
+    import(&mut s, json!({"format":"svg","text":rect_mm(1, 1, 15, 15),"layer":outline,"replace_outline":true})).unwrap();
+    assert!(s.project().unwrap().boards().next().unwrap().profile_drawings().is_ok());
+}
+
+/// A contour with more points than one drawing holds is refused, since fabrication can't use it
+/// in pieces, and a coarser tolerance lets it through.
+#[test]
+fn an_outline_contour_must_fit_one_drawing() {
+    let mut s = session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let circle = dxf_text(&[&[(0, "CIRCLE"), (10, "0"), (20, "0"), (40, "100")]], Some("4"));
+    let params = |tolerance: i64| json!({"format":"dxf","text":circle,"layer":outline,"tolerance_nm":tolerance});
+    let refused = message(import(&mut s, params(1_000)).unwrap_err());
+    assert!(refused.contains("more than the 256 one outline drawing holds; raise the tolerance"), "{refused}");
+    import(&mut s, params(50_000)).unwrap();
+    assert!(drawings_on(&s, outline).iter().all(|drawing| drawing.closed));
+}
+
+/// Only what is stored has to fit in the board's remaining room: a contour that adds no area
+/// takes none, and one that does is refused when it doesn't fit.
+#[test]
+fn solid_fill_counts_the_stored_points_against_the_remaining_room() {
+    let mut s = session();
+    let silk = layer(&s, LayerPurpose::Silkscreen);
+    let count = drawing::MAX_FILLED_POINTS - 4;
+    let disc = |index: usize, points: usize| {
+        let ring = (0..points).map(|i| {
+            let angle = std::f64::consts::TAU * i as f64 / points as f64;
+            pt((angle.cos() * 2e7) as i64 + 50 * MM * index as i64, (angle.sin() * 2e7) as i64 + 100 * MM)
+        });
+        new_drawing(silk, ring.collect(), true, true, None).unwrap()
+    };
+    let mut left = drawing::MAX_TOTAL_FILLED_POINTS - 4;
+    let mut items = Vec::new();
+    while left > 0 {
+        let points = if left < count + 3 { left.min(drawing::MAX_FILLED_POINTS) } else { count };
+        items.push(disc(items.len(), points));
+        left -= points;
+    }
+    set_drawings(&mut s, Vec::new(), items);
+    let nested =
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10"><path d="M0 0H10V10H0Z M3 3H7V7H3Z"/></svg>"#;
+    let params = |text: &str| json!({"format":"svg","text":text,"layer":silk,"fill":"solid","dry_run":true});
+    import(&mut s, params(nested)).unwrap();
+    let apart = nested.replace("M3 3H7V7H3Z", "M13 3H17V7H13Z");
+    let refused = message(import(&mut s, params(&apart)).unwrap_err());
+    assert!(refused.contains("exceeds the board limits"), "{refused}");
+}
+
+/// A spline whose repeated knot leaves a gap is refused instead of bridged; spans that share
+/// their endpoint stay one contour.
+#[test]
+fn a_spline_with_a_gap_is_refused() {
+    let trace = |xs: [f64; 4]| {
+        let mut points = Vec::new();
+        let control = xs.map(|x| [x, 0.]);
+        curves::nurbs(1, &[0., 0., 1., 1., 2., 2.], &control, &[], &mut curves::Detail::new(0.01, 100), &mut points).map(|()| points)
+    };
+    let refused = trace([0., 1., 10., 11.]).unwrap_err();
+    assert!(refused.contains("a gap between (1, 0) and (10, 0)"), "{refused}");
+    assert_eq!(trace([0., 1., 1., 2.]).unwrap(), [[0., 0.], [1., 0.], [2., 0.]]);
+}
+
+/// An unreadable transform only matters to the source layers it affects, and the file's layers
+/// are listed either way.
+#[test]
+fn an_unreadable_transform_blocks_only_its_own_layer() {
+    let text = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape">
+        <g id="Edge"><rect width="2" height="2"/></g>
+        <g id="Notes" transform="spin(3)"><rect width="1" height="1"/><rect width="1" height="1"/>
+        <g inkscape:groupmode="layer" inkscape:label="Inner" transform="spin(4)"><rect width="3" height="3"/></g></g></svg>"#;
+    assert_eq!(source_layers(Format::Svg, text).unwrap(), ["Edge", "Inner", "Notes"]);
+    let read = |names: &[&str]| {
+        let layers = names.iter().map(|name| (*name).to_owned()).collect();
+        let options = ReadOptions { units: None, tolerance_mm: 0.01, layers: &layers, max_points: 100, names_only: false };
+        let parsed = svg::read(text, &options).unwrap();
+        (parsed.shapes.len(), parsed.unsupported.iter().map(|finding| finding.location.clone()).collect::<Vec<_>>())
+    };
+    assert_eq!(read(&["Edge"]), (1, Vec::new()));
+    // Reported once, for the group at fault, also for a chosen layer inside it.
+    for chosen in [&[][..], &["Notes"], &["Edge", "Inner"]] {
+        let (shapes, faults) = read(chosen);
+        assert!(shapes <= 1 && faults.len() == 1 && faults[0].starts_with("<g> \"Notes\""), "{faults:?}");
+    }
 }
 
 /// Coordinates far outside the board are refused, not overflowed, while pieces are joined.
@@ -617,12 +746,14 @@ fn huge_dxf_coordinates_are_refused() {
     assert!(refused.contains("outside the board coordinate range"), "{refused}");
 }
 
-/// A polyline vertex without its Y is malformed; an explicit zero is a coordinate.
+/// A polyline vertex without its Y, or with a second one, is malformed; an explicit zero is a
+/// coordinate.
 #[test]
 fn a_dxf_vertex_without_y_is_malformed() {
     for (entity, whole) in [
         (vec![(0, "LWPOLYLINE"), (10, "5"), (10, "6"), (20, "0")], false),
         (vec![(0, "LWPOLYLINE"), (10, "5"), (20, "0"), (10, "6")], false),
+        (vec![(0, "LWPOLYLINE"), (10, "0"), (20, "0"), (20, "4"), (10, "10"), (20, "0")], false),
         (vec![(0, "LWPOLYLINE"), (10, "5"), (20, "0"), (10, "6"), (20, "0")], true),
     ] {
         let parsed = read_dxf(&dxf_text(&[&entity], None), 0.01);
@@ -660,6 +791,15 @@ fn ungrouped_and_nested_svg_layers_are_chosen_separately() {
         svg::read(text, &options).unwrap().shapes.len()
     };
     assert_eq!([count(&[]), count(&[UNGROUPED, "Main"]), count(&["Main"]), count(&["Notes"])], [3, 2, 1, 1]);
+    // A group can be named like the label of that layer, but not like its selector.
+    let text = r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/><g id="(ungrouped)"><rect width="2" height="2"/></g><g id=""><rect width="3" height="3"/></g></svg>"#;
+    assert_eq!(source_layers(Format::Svg, text).unwrap(), [UNGROUPED, "(ungrouped)"]);
+    let count = |name: &str| {
+        let layers = BTreeSet::from([name.to_owned()]);
+        let options = ReadOptions { units: None, tolerance_mm: 0.01, layers: &layers, max_points: 100, names_only: false };
+        svg::read(text, &options).unwrap().shapes.len()
+    };
+    assert_eq!([count(UNGROUPED), count("(ungrouped)")], [2, 1]);
     // A file without named groups has no layers to choose from.
     assert!(source_layers(Format::Svg, RECT_SVG).unwrap().is_empty());
 }

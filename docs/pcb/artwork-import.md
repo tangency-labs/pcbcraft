@@ -46,7 +46,7 @@ Cancel stay at the bottom of the dialog while the fields scroll.
   `circle`, `ellipse`, `line`, `polyline` and `polygon`, inside `svg`, `g`, `a`
   and `switch`, with `transform`, `fill-rule` and `display: none`.
 - DXF: `LINE`, `ARC`, `CIRCLE`, `ELLIPSE`, `LWPOLYLINE` and `POLYLINE` with
-  bulges, and `SPLINE` from its control points, knots and weights. DXF pieces
+  bulges, and `SPLINE` from its control points, knots and weights, unless it has a gap. DXF pieces
   whose ends meet are joined into one contour. DXF Y points up and is flipped.
 
 Board drawings are straight segments, so curves become short straight pieces
@@ -64,7 +64,9 @@ The import is exact or it doesn't happen; a refusal says why and where.
 - On Board Outline every contour must be closed. A contour that crosses or
   touches itself or another contour is refused with the place where it happens.
   It must also stay clear of the outline already on the board, arcs included, on
-  every outline layer, and that outline must be closed. **Replace the existing board outline** removes the
+  every outline layer. Together with the import, the outline must be one fabrication
+  can use: made of closed drawings, with every footprint cutout inside board
+  material. A contour holds at most 256 points. **Replace the existing board outline** removes the
   drawings on the chosen layer only.
 - On a board with teardrops an outline can't be imported, because teardrops are
   shaped within it; remove them first. Other layers are unaffected.
@@ -72,8 +74,8 @@ The import is exact or it doesn't happen; a refusal says why and where.
   be filled.
 - A board holds at most 512 drawings, 4096 stroked points and 16384 filled
   points. An import that would exceed them is refused with its counts; raise the
-  tolerance or simplify the artwork. For solid fill, the points of every closed
-  shape in the file count, also shapes inside an equally filled area. Paths longer than 256 points are stored as
+  tolerance or simplify the artwork. Artwork with
+  thousands of contours nested in each other is refused too. Off Board Outline, paths longer than 256 points are stored as
   several joined drawings.
 
 Hidden SVG elements, DXF paper-space entities, polyline widths and layers left

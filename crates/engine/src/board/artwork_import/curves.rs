@@ -194,6 +194,7 @@ const MAX_DEPTH: u32 = 40;
 /// # Errors
 /// Returns why the definition is inconsistent: too few control points for the degree, a knot
 /// vector of the wrong length or decreasing, or weights that are missing or not positive.
+/// A curve with a gap, where a repeated knot lets two spans end apart, is refused as well.
 pub(super) fn nurbs(degree: usize, knots: &[f64], control: &[P], weights: &[f64], detail: &mut Detail, out: &mut Vec<P>) -> Result<(), String> {
     if !(1..=11).contains(&degree) || control.len() <= degree {
         return Err(format!("degree {degree} isn't 1 to 11, or there are too few control points for it"));
@@ -225,9 +226,14 @@ pub(super) fn nurbs(degree: usize, knots: &[f64], control: &[P], weights: &[f64]
             return Ok(());
         }
         let curve = bezier(degree, knots, &homogeneous, span);
+        let start = project(curve[0]);
         if !begun {
-            out.push(project(curve[0]));
+            out.push(start);
             begun = true;
+        } else if let Some(&[x, y]) = out.last()
+            && (start[0] - x).hypot(start[1] - y) > 1e-9 * (1. + x.abs().max(y.abs()))
+        {
+            return Err(format!("it has a gap between ({x}, {y}) and ({}, {})", start[0], start[1]));
         }
         flatten_bezier(&curve, detail, MAX_DEPTH, out);
     }

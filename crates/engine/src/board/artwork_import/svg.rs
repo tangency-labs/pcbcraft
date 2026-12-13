@@ -85,6 +85,8 @@ pub(super) fn read(text: &str, options: &ReadOptions<'_>) -> Result<Parsed, Stri
         names: Vec::new(),
         listed: Vec::new(),
         ungrouped: false,
+        blocked: false,
+        fault: None,
     };
     if property(root, "display") == Some("none") {
         walk.parsed.note(HIDDEN);
@@ -150,6 +152,10 @@ struct Walk<'a> {
     listed: Vec<usize>,
     /// Whether something is drawn outside every listed group.
     ungrouped: bool,
+    /// Whether an enclosing coordinate system can't be read, so nothing in it can be placed.
+    blocked: bool,
+    /// Why, until the first chosen element in it reports it.
+    fault: Option<Finding>,
 }
 
 impl Walk<'_> {
@@ -233,11 +239,32 @@ impl Walk<'_> {
         let ctm = match node.attribute("transform").map(transform) {
             Some(Ok(own)) => ctm.then(own),
             Some(Err(error)) => {
-                self.unsupported(node, format!("unreadable transform ({error})"));
-                return Ok(());
+                return self.blocking(node, format!("unreadable transform ({error})"), |walk| walk.visit(node, ctm, inherited, depth));
             }
             None => ctm,
         };
+        self.visit(node, ctm, inherited, depth)
+    }
+
+    /// Run `visit` on elements whose coordinates can't be read because of `what` on `node`.
+    /// Their groups are still listed; the first element the caller chose reports `what`, so a
+    /// fault in a source layer that is left out doesn't matter. Inside another such element
+    /// only the outer fault is reported.
+    fn blocking(&mut self, node: roxmltree::Node<'_, '_>, what: String, visit: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        if self.blocked {
+            return visit(self);
+        }
+        self.blocked = true;
+        self.fault = Some(Finding { what, location: self.location(node) });
+        let result = visit(self);
+        self.blocked = false;
+        self.fault = None;
+        result
+    }
+
+    /// Descend into a container or trace a shape whose own transform is already in `ctm`.
+    fn visit(&mut self, node: roxmltree::Node<'_, '_>, ctm: Affine, inherited: FillRule, depth: usize) -> Result<(), String> {
+        let name = node.tag_name().name();
         let rule = match property(node, "fill-rule") {
             Some("evenodd") => FillRule::EvenOdd,
             Some("nonzero") => FillRule::NonZero,
@@ -258,16 +285,17 @@ impl Walk<'_> {
             }
             "svg" => match nested_viewport(node) {
                 Ok(viewport) => self.children(node, ctm.then(viewport), rule, depth + 1),
-                Err(error) => {
-                    self.unsupported(node, error);
-                    Ok(())
-                }
+                Err(error) => self.blocking(node, error, |walk| walk.children(node, ctm, rule, depth + 1)),
             },
             "switch" => match node.first_element_child() {
                 Some(first) => self.element(first, ctm, rule, depth + 1),
                 None => Ok(()),
             },
             _ if self.left_out() || self.options.names_only => Ok(()),
+            _ if self.blocked => {
+                self.parsed.unsupported.extend(self.fault.take());
+                Ok(())
+            }
             "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => self.shape(node, ctm, rule),
             "text" => {
                 self.unsupported(node, "text (convert it to paths in your drawing program)");
@@ -288,12 +316,13 @@ impl Walk<'_> {
         }
     }
 
-    /// The names a group contributes to the source-layer filter: its ID and Inkscape label.
+    /// The names a group contributes to the source-layer filter: its ID and Inkscape label,
+    /// unless they are empty.
     /// Labelled layers and top-level groups are listed as the file's layers; the flag says
     /// whether this one was.
     fn group_names(&mut self, node: roxmltree::Node<'_, '_>, depth: usize) -> (Vec<String>, bool) {
-        let label = node.attribute((INKSCAPE_NS, "label"));
-        let id = node.attribute("id");
+        let label = node.attribute((INKSCAPE_NS, "label")).filter(|name| !name.is_empty());
+        let id = node.attribute("id").filter(|name| !name.is_empty());
         let layer = node.attribute((INKSCAPE_NS, "groupmode")) == Some("layer");
         let listed = label.filter(|_| layer).or(label.filter(|_| depth == 0)).or(id.filter(|_| depth == 0));
         if let Some(name) = listed {

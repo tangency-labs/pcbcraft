@@ -12900,7 +12900,6 @@
           "source_layers": {
             "items": {
               "maxLength": 256,
-              "minLength": 1,
               "type": "string"
             },
             "maxItems": 256,

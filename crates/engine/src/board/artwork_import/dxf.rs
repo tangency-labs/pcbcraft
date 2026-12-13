@@ -86,7 +86,7 @@ impl<'a> Entity<'a> {
     }
 
     fn layer(&self) -> &'a str {
-        self.get(8).unwrap_or("0")
+        self.get(8).filter(|name| !name.is_empty()).unwrap_or("0")
     }
 
     fn location(&self) -> String {
@@ -104,7 +104,7 @@ impl<'a> Entity<'a> {
     }
 
     /// Points from repeated x/y groups (`x_code`, `x_code + 10`), each started by its x. An x
-    /// without its y is an error.
+    /// without its y, or a y without an x waiting for it, is an error.
     fn points(&self, x_code: i32) -> Result<Vec<P>, String> {
         let mut out: Vec<P> = Vec::new();
         let mut needs_y = false;
@@ -117,9 +117,10 @@ impl<'a> Entity<'a> {
                 }
                 out.push([value()?, 0.]);
                 needs_y = true;
-            } else if pair.code == x_code + 10
-                && let Some(last) = out.last_mut()
-            {
+            } else if pair.code == x_code + 10 {
+                let Some(last) = out.last_mut().filter(|_| needs_y) else {
+                    return Err(format!("group {} doesn't follow a group {x_code}", pair.code));
+                };
                 last[1] = value()?;
                 needs_y = false;
             }

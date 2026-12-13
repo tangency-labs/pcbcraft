@@ -557,9 +557,8 @@ impl PcbApp {
         }
         self.home = false;
         let view = self.views.active.id();
-        if self.views.active.workspace != Workspace::Board {
-            self.views.switch_workspace(view, Workspace::Board, &self.session);
-        }
+        // Also on the board already: this closes a library or definition editor shown over it.
+        self.views.switch_workspace(view, Workspace::Board, &self.session);
         self.begin_artwork_import(view);
     }
 
@@ -749,7 +748,9 @@ fn artwork_fields(ui: &mut Ui, edit: &mut Edit, layers: &[LayerChoice], chosen: 
         egui::ScrollArea::vertical().id_salt(("artwork_import_layers", edit.view.0)).max_height(96.0).show(ui, |ui| {
             for (index, name) in edit.source_layers.clone().into_iter().enumerate() {
                 let mut included = !edit.excluded.contains(&name);
-                if controls::named_checkbox(ui, &mut included, &name, format!("{scope}:source_layer:{index}")).changed() {
+                if controls::named_checkbox(ui, &mut included, artwork_import::source_layer_label(&name), format!("{scope}:source_layer:{index}"))
+                    .changed()
+                {
                     if included {
                         edit.excluded.remove(&name);
                     } else {
