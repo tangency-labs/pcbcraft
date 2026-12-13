@@ -5,10 +5,16 @@
 //! clearances from the prepared clearance query and the outline from the one design checks
 //! read. The report states facts. Limits stay with design rules and fabrication profiles.
 
-use super::{clearance::ClearanceQuery, fabrication::DrillPlating, setup::LayerPurpose, view::BoardView};
+use super::{
+    clearance::ClearanceQuery,
+    fabrication::{DrillPlating, written_drill_nm},
+    setup::LayerPurpose,
+    view::BoardView,
+};
 use crate::{CommandError, Session, schematic::Point};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 /// Report board size, hole, part and copper counts and the smallest features, without editing.
 pub const STATISTICS: &str = "pcb.board_statistics";
@@ -146,6 +152,8 @@ impl Statistics {
     /// The report as table lines in a fixed order, shared by the CSV file and the app's window.
     /// Hole labels name the plating and whether the row counts slots, with the size in `hole_nm`.
     pub fn rows(&self) -> Vec<Row> {
+        /// A present value wins over a reason, and an absent one without a reason means there is
+        /// nothing to measure.
         fn figure<T>(figure: &Figure<T>, quantity: impl Fn(&T) -> Quantity) -> Quantity {
             match (&figure.value, &figure.unavailable) {
                 (Some(value), _) => quantity(value),
@@ -291,18 +299,22 @@ impl BoardView<'_> {
         }
     }
 
-    /// Group the drill files' census by plating and finished size, with slots apart.
+    /// Group the drill files' census by plating and the size those files write, with slots
+    /// apart. Sizes that round to one tool share a row.
     fn hole_rows(self) -> Result<Vec<HoleRow>, String> {
         let [plated, non_plated] = self.drill_census()?;
-        Ok([(DrillPlating::Plated, plated), (DrillPlating::NonPlated, non_plated)]
-            .into_iter()
-            .flat_map(|(plating, holes)| {
-                holes.into_iter().map(move |(diameter_nm, points)| {
-                    let slots = points.iter().filter(|[start, end]| start != end).count();
-                    HoleRow { plating, diameter_nm, round: points.len() - slots, slots }
-                })
-            })
-            .collect())
+        let mut rows = Vec::new();
+        for (plating, holes) in [(DrillPlating::Plated, plated), (DrillPlating::NonPlated, non_plated)] {
+            let mut sizes = BTreeMap::<i64, [usize; 2]>::new();
+            for (diameter_nm, points) in holes {
+                let slots = points.iter().filter(|[start, end]| start != end).count();
+                let [round, slotted] = sizes.entry(written_drill_nm(diameter_nm)).or_default();
+                *round += points.len() - slots;
+                *slotted += slots;
+            }
+            rows.extend(sizes.into_iter().map(|(diameter_nm, [round, slots])| HoleRow { plating, diameter_nm, round, slots }));
+        }
+        Ok(rows)
     }
 
     /// Count placed parts, pads, vias, test points and routed objects.
@@ -432,7 +444,12 @@ impl Session {
     ///
     /// As [`Self::board_statistics`], and [`CommandError::InvalidParams`] for another format.
     pub fn statistics_file(&self, target: super::view::BoardTarget, format: &str) -> Result<(String, String), CommandError> {
-        let name = format!("{}-Statistics.{format}", super::fabrication::file_part(&self.open_project()?.name));
+        let project = self.open_project()?;
+        // The JSON branch resolves only the board ID, which a foreign target could share.
+        if project.board_view(target).is_none() {
+            return Err(CommandError::NotFound("unknown board target".into()));
+        }
+        let name = format!("{}-Statistics.{format}", super::fabrication::file_part(&project.name));
         let contents = match format {
             "csv" => self.board_statistics(target)?.csv(self.revision()),
             "json" => {

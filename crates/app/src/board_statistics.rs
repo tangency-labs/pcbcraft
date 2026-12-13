@@ -1,7 +1,7 @@
 //! The board statistics window from Analyze > Reports in PCB Layout. It lists the engine's
 //! `pcb.board_statistics` figures in the display unit, jumps to the smallest features and saves
 //! the report as CSV or JSON through the board output export slot.
-use crate::{Dialog, PcbApp, board_outputs};
+use crate::{Dialog, PcbApp, board_outputs, editor_view::ViewId};
 use pcbcraft_chrome::{
     Tokens, controls,
     library_workspace::{self as tables, ItemAction, TableEntry},
@@ -26,8 +26,11 @@ const FORMATS: [(&str, &str); 2] = [("csv", "CSV"), ("json", "JSON")];
 /// The report captured when the window opened. It is modal, so the project cannot change under it.
 #[derive(Clone, Debug)]
 pub(super) struct Report {
+    /// The board view the window opened from. It draws in that view's window, and features are
+    /// shown in that view.
+    pub(super) view: ViewId,
     board: BoardTarget,
-    rows: Vec<Row>,
+    pub(super) rows: Vec<Row>,
     format: String,
 }
 
@@ -83,14 +86,15 @@ impl PcbApp {
         let Some(board) = self.views.active.board.target else { return };
         match self.session.board_statistics(board) {
             Ok(statistics) => {
-                self.dialog = Dialog::Statistics(Box::new(Report { board, rows: statistics.rows(), format: "csv".into() }));
+                self.dialog =
+                    Dialog::Statistics(Box::new(Report { view: self.views.active.id(), board, rows: statistics.rows(), format: "csv".into() }));
             }
             Err(error) => self.message = Some(error.to_string()),
         }
     }
 
     /// Draw the figures and the export row. A click on a smallest feature closes the window and
-    /// frames the objects that make it.
+    /// frames the objects that make it in the view the window opened from.
     pub(super) fn statistics_dialog(&mut self, ctx: &egui::Context, mut report: Box<Report>) {
         let unit = self.preferences.units;
         let entries: Vec<TableEntry> = report
@@ -129,11 +133,21 @@ impl PcbApp {
         if export {
             self.message = self.start_statistics_file(ctx, &report).err();
         }
-        if let Some((at, items)) = picked.and_then(|index| report.rows.get(index)).and_then(|row| Some((row.at?, &row.items))) {
-            self.focus_reported_items(at, report.board, items);
-        } else if !(close || closing) {
+        let shown = picked.and_then(|index| report.rows.get(index)).is_some_and(|row| self.show_feature(&report, row));
+        if !(shown || close || closing) {
             self.dialog = Dialog::Statistics(report);
         }
+    }
+
+    /// Select and frame the objects of a smallest feature in the view the window opened from.
+    /// Returns whether `row` has a position to show.
+    pub(super) fn show_feature(&mut self, report: &Report, row: &Row) -> bool {
+        let Some(at) = row.at else { return false };
+        let drawn = self.views.active.id();
+        self.views.bind(report.view);
+        self.focus_reported_items(at, report.board, &row.items);
+        self.views.bind(drawn);
+        true
     }
 
     /// Write the report in the chosen format from the current project and start its save.

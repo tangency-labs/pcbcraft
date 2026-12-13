@@ -105,6 +105,34 @@ fn the_smallest_clearance_agrees_with_the_clearance_query() {
     assert_eq!((at(400_000), at(400_001)), (0, 1), "the query flags the pair exactly above the reported gap");
 }
 
+/// The search finds the same gap as measuring every pair, with copper of several nets and of
+/// none, on both layers, and with most objects on one net.
+#[test]
+fn the_smallest_clearance_matches_an_exhaustive_search() {
+    let mut s = routed_fixture();
+    let widest = 1_000 * MM;
+    for step in 0..4 {
+        let target = view(&s).target;
+        let pairs = s.clearance_query(target, widest).unwrap().exhaustive_pairs();
+        let query = s.clearance_query_with_rules(target, &json!({})).unwrap();
+        let copper = |index: usize| !query.objects()[index].mechanical;
+        let expected = pairs
+            .decisions
+            .iter()
+            .filter(|pair| pair.clearance_violation && pair.first.is_some_and(copper) && copper(pair.second))
+            .map(|pair| pair.gap_nm.max(0.))
+            .min_by(f64::total_cmp);
+        assert!(expected.is_some());
+        assert_eq!(query.smallest_clearance().map(|(gap, ..)| gap), expected, "step {step}");
+        // A connected row of tracks grows the largest group, then a lone via stands near it.
+        match step {
+            0 => (0..12).for_each(|n| drop(track(&mut s, 200_000, (40 + n, 40), (41 + n, 40)))),
+            1 => drop(via(&mut s, 46, 41, 600_000, 300_000)),
+            _ => drop(via(&mut s, 200, 10 * step, 600_000, 300_000)),
+        }
+    }
+}
+
 /// Copper that belongs together is not a clearance: a track ending on a via is skipped, and
 /// the gap to the next separate copper is reported instead.
 #[test]
@@ -161,12 +189,78 @@ fn area_follows_cut_outs_and_true_arcs() {
     }
 }
 
+/// Neighbouring edges that cross away from their corner make the area unavailable, while a
+/// rounded corner, a closed pair of arcs and a small round notch do not.
+#[test]
+fn crossing_neighbours_have_no_area() {
+    let p = |x: i64, y: i64| Point { x_nm: x * MM, y_nm: y * MM };
+    let area = |points: &[Point], arcs: Value| {
+        let mut s = bare();
+        let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        s.apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+        report(&mut s)["area_nm2"].clone()
+    };
+    // The major arc around (7, 7) comes back through the bottom edge at (4, 0).
+    let crossing = [p(0, 0), p(10, 0), p(14, 10)];
+    let arc = |edge: usize, center: Point, direction: &str| json!({"edge":edge,"center":center,"direction":direction});
+    let areas = ["clockwise", "counterclockwise"].map(|direction| area(&crossing, json!([arc(1, p(7, 7), direction)])));
+    let reasons: Vec<_> = areas.iter().filter(|area| area["unavailable"] == "A curved Board Outline drawing crosses itself.").collect();
+    assert_eq!(reasons.len(), 1, "only the major arc crosses: {areas:?}");
+    let close = |area: Value, expected: f64| {
+        let got = area["value"].as_f64().unwrap_or_else(|| panic!("{area}"));
+        assert!((got - expected).abs() < 1e-9 * expected, "{got} against {expected}");
+    };
+    // A 20 mm square with one corner rounded at 5 mm, its arc tangent to both neighbours.
+    let rounded = [p(0, 0), p(15, 0), p(20, 5), p(20, 20), p(0, 20)];
+    close(area(&rounded, json!([arc(1, p(15, 5), "clockwise")])), (400. - 25. + std::f64::consts::PI * 25. / 4.) * 1e12);
+    // Two half circles, and a half circle closed by its diameter.
+    let halves = [p(0, 0), p(20, 0)];
+    let both = json!([arc(0, p(10, 0), "clockwise"), arc(1, p(10, 0), "clockwise")]);
+    close(area(&halves, both), std::f64::consts::PI * 100. * 1e12);
+}
+
+/// Holes whose sizes round to one tool in the drill files share a row.
+#[test]
+fn holes_are_grouped_by_the_written_size() {
+    let mut s = bare();
+    for (x, drill) in [(0, 300_100), (5, 300_400), (10, 300_600)] {
+        via(&mut s, x, 0, 600_000, drill);
+    }
+    let holes = report(&mut s)["holes"]["value"].clone();
+    let sizes: Vec<_> = holes.as_array().unwrap().iter().map(|row| (row["diameter_nm"].as_i64().unwrap(), row["round"].as_u64().unwrap())).collect();
+    assert_eq!(sizes, [(300_000, 2), (301_000, 1)]);
+}
+
+/// A board with teardrops is still reported: only the clearance is unavailable.
+#[test]
+fn teardrops_leave_the_other_figures() {
+    use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record};
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let via: uuid::Uuid = via(&mut s, 5, 20, 500_000, 300_000).parse().unwrap();
+    let track: uuid::Uuid = track(&mut s, 200_000, (5, 20), (8, 20)).parse().unwrap();
+    let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 100, max_width_nm: None };
+    let record = Record { id: uuid::Uuid::from_u128(201), via, track, parameters };
+    let params = json!({"board":view(&s).target.board,"expected_revision":s.revision(),"edits":{"add":[record],"remove":[]}});
+    s.execute(EDIT_TEARDROPS, &params).unwrap();
+    assert_eq!(view(&s).teardrops().len(), 1);
+    let got = report(&mut s);
+    assert_eq!(got["counts"]["vias"], 1);
+    assert_eq!(got["smallest"]["drill"]["value"]["value_nm"], 300_000.);
+    assert_eq!(got["smallest"]["clearance"]["unavailable"], crate::board::teardrop::UNSUPPORTED);
+}
+
 /// An unknown board is refused, and a project without copper still answers.
 #[test]
 fn unknown_boards_are_refused() {
     let mut s = bare();
     let error = s.execute(STATISTICS, &json!({"board":uuid::Uuid::from_u128(9)})).unwrap_err();
     assert_eq!(error.code(), ErrorCode::NotFound);
+    // The same board ID in another project is another board, in both file formats.
+    let foreign = crate::board::view::BoardTarget { project: uuid::Uuid::from_u128(9), ..view(&s).target };
+    for format in FORMATS {
+        assert_eq!(s.statistics_file(foreign, format).unwrap_err().code(), ErrorCode::NotFound, "{format}");
+    }
     let got = report(&mut s);
     assert_eq!(got["copper_layers"], 4);
     assert_eq!(got["holes"], json!({"value":[]}));

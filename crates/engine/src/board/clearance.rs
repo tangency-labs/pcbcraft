@@ -444,33 +444,69 @@ impl ClearanceQuery {
     /// The closest pair of copper objects on a shared layer that clearance applies to, as its
     /// gap, the position design checks mark and the two object names. Copper of one net or one
     /// connected island, allowed net ties and non-plated holes are not measured; touching copper
-    /// of different nets is a gap of zero. `None` when no such pair exists. The search widens
-    /// from a small radius and stops once the closest pair lies inside it.
+    /// of different nets is a gap of zero. `None` when no such pair exists.
+    ///
+    /// Objects of the largest group that shares a net or island only meet each other exempt, so
+    /// the search starts from all the others. It widens from a small radius and stops once the
+    /// closest pair lies inside it. A pair is only measured when its bounds come as near as the
+    /// best pair found so far.
     pub(super) fn smallest_clearance(&self) -> Option<(f64, Point, [String; 2])> {
+        /// Two objects with equal groups are exempt from clearance. Unequal groups prove nothing.
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Group {
+            Net(usize),
+            Island(usize),
+        }
         let items = self.objects();
+        let group = |item: &Object| if let [net] = item.intended_nets[..] { Group::Net(net) } else { Group::Island(item.island) };
+        let copper = |index: &usize| !items[*index].mechanical;
+        let mut sizes = std::collections::BTreeMap::new();
+        for index in (0..items.len()).filter(copper) {
+            *sizes.entry(group(&items[index])).or_insert(0_usize) += 1;
+        }
+        let largest = sizes.into_iter().max_by_key(|&(_, count)| count)?.0;
+        let others: Vec<_> = (0..items.len()).filter(copper).filter(|&index| group(&items[index]) != largest).collect();
         let reach = items
             .iter()
             .map(|item| item.contour.bounds())
             .fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |all, b| [all[0].min(b[0]), all[1].min(b[1]), all[2].max(b[2]), all[3].max(b[3])]);
-        let widest = if items.is_empty() { return None } else { ((reach[2] - reach[0]).hypot(reach[3] - reach[1])).ceil() as i64 + 1 };
+        let widest = ((reach[2] - reach[0]).hypot(reach[3] - reach[1])).ceil() as i64 + 1;
         let mut margin = FIRST_CLEARANCE_SEARCH_NM;
-        loop {
-            let closest = self
-                .geometry
-                .candidate_pairs(margin)
-                .filter(|&(i, j)| !items[i].mechanical && !items[j].mechanical)
-                .filter_map(|(i, j)| self.geometry.evaluate(i, j, margin))
-                .filter(|decision| decision.clearance_violation)
-                .filter_map(|decision| Some((decision.gap_nm.max(0.), decision.first?, decision.second)))
-                .min_by(|a, b| a.0.total_cmp(&b.0).then((a.1, a.2).cmp(&(b.1, b.2))));
-            match closest {
-                Some((gap, i, j)) if gap <= margin as f64 || margin >= widest => {
-                    return Some((gap, super::drc::clearance_marker(&items[i], &items[j]), [items[i].name.clone(), items[j].name.clone()]));
+        let mut best: Option<(f64, usize, usize)> = None;
+        while !others.is_empty() {
+            for &index in &others {
+                let (item, own) = (&items[index], group(&items[index]));
+                let bounds = item.contour.bounds();
+                for other in self.geometry.index().candidates(bounds, margin as f64, &item.layers) {
+                    let near = &items[other];
+                    let theirs = group(near);
+                    // A pair outside the largest group is listed from both ends; take it once.
+                    let repeated = other <= index && theirs != largest;
+                    if repeated
+                        || near.mechanical
+                        || own == theirs
+                        || item.island == near.island
+                        || best.is_some_and(|(gap, ..)| !near_bounds(bounds, near.contour.bounds(), gap))
+                    {
+                        continue;
+                    }
+                    let (first, second) = (index.min(other), index.max(other));
+                    let Some(decision) = self.geometry.evaluate(first, second, margin).filter(|decision| decision.clearance_violation) else {
+                        continue;
+                    };
+                    let found = (decision.gap_nm.max(0.), first, second);
+                    if best.is_none_or(|best| found.0.total_cmp(&best.0).then((first, second).cmp(&(best.1, best.2))).is_lt()) {
+                        best = Some(found);
+                    }
                 }
-                None if margin >= widest => return None,
-                _ => margin = margin.saturating_mul(2),
             }
+            if margin >= widest || best.is_some_and(|(gap, ..)| gap <= margin as f64) {
+                break;
+            }
+            margin = margin.saturating_mul(2);
         }
+        let (gap, first, second) = best?;
+        Some((gap, super::drc::clearance_marker(&items[first], &items[second]), [items[first].name.clone(), items[second].name.clone()]))
     }
 
     /// Evaluate conservative sweep candidates on shared layers. Same-island clearance stays

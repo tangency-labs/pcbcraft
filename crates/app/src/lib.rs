@@ -1494,6 +1494,7 @@ impl PcbApp {
             .or_else(|| match &self.dialog {
                 Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
                 Dialog::OutlineCorners(edit) => self.views.owner(edit.source.view()),
+                Dialog::Statistics(report) => self.views.owner(report.view),
                 Dialog::Code(edit) => self.views.owner(edit.source.view()),
                 _ => None,
             })
