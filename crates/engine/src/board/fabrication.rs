@@ -814,6 +814,12 @@ fn board_graphics(gerber: &mut Gerber, view: BoardView<'_>, purpose: LayerPurpos
             }
             continue;
         }
+        if drawing.code.is_some() {
+            for rect in view.drawing_code_ink(&drawing) {
+                gerber.region(&rect.corners(), ApertureFunction::Material);
+            }
+            continue;
+        }
         let mut points = drawing.points;
         if drawing.filled {
             gerber.region(&points, ApertureFunction::Material);

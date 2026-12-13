@@ -138,7 +138,8 @@ fn thumbnail_detail(board: BoardView<'_>, layers: &[Layer]) -> Option<Detail> {
             board_silk = board_silk
                 .saturating_add(drawing.points.len())
                 .saturating_add(arc_extra)
-                .saturating_add(drawing.text.as_ref().map_or(0, |text| text_cost(text.content.len())));
+                .saturating_add(drawing.text.as_ref().map_or(0, |text| text_cost(text.content.len())))
+                .saturating_add(4 * board.drawing_code_ink(&drawing).len());
         } else if Some(drawing.layer) == front_mask || outline.contains(&drawing.layer) {
             remaining = remaining.checked_sub(drawing.points.len().saturating_add(arc_extra))?;
         }

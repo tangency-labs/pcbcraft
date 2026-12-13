@@ -85,7 +85,8 @@
 PCB Draw tools operate on the active visible layer: copper linework uses the
 validated conductive-segment path, while non-copper graphics preserve physical
 strokes through saves and clipboard operations. Standalone silkscreen text,
-including text from KiCad import, uses the same strokes in Layout and Gerbers.
+including text from KiCad import, uses the same strokes in Layout and Gerbers, and
+[QR codes](../pcb/qr-codes.md) print the same squares in both.
 Silkscreen, mask and paste artwork is included in the matching fabrication layer; documentation-layer
 graphics remain native board content. [Gerber X2 copper exports](../editor-guide.md#pcb-layout)
 include net and component ownership attributes and identify pins on outer copper.
