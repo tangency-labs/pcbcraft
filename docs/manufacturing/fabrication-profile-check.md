@@ -2,8 +2,8 @@
 
 A [fabrication profile](../formats/fabrication-profiles.md) holds what one fabricator or one of
 its services can make, such as the narrowest track and the smallest hole. This check shows
-whether a board fits it. The board's own rules and net classes take no part and are not changed,
-so one board can be compared with several fabricators.
+whether a board fits it. The board's own rules, net classes and pad clearances take no part and are
+not changed, so one board can be compared with several fabricators.
 
 PCBcraft ships no fabricator's values. Take them from the fabricator's own page, and name the page
 and the day in the profile's `provenance` and `version_date`, because such limits change.
@@ -65,7 +65,7 @@ places; `count` and `total` include the rest.
 | `holes.min_annular_ring_nm` | Copper around via and plated pad holes |
 | `holes.min_hole_to_hole_clearance_nm` | Edge to edge between two holes |
 | `via_capabilities.through` | Every via: whether the process has through vias, hole, diameter, ring, and board thickness over finished hole |
-| `silkscreen.min_pad_or_mask_clearance_nm` | Silkscreen that overlaps a mask opening. Above 0 the result is at best incomplete, because the distance is not measured |
+| `silkscreen.min_pad_or_mask_clearance_nm` | Distance from silkscreen to the mask openings on its side |
 | `silkscreen.min_text_height_nm`, `silkscreen.min_stroke_width_nm` | Not measured, always incomplete |
 | `offered_stackups` | At least one has the board's number of copper layers and allows its finished thickness. Materials and layer thicknesses are not compared |
 
