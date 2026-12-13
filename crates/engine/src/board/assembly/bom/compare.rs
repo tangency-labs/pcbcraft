@@ -476,19 +476,22 @@ fn compare(mut before: Side, mut after: Side) -> Result<Comparison, String> {
     Ok(Comparison { columns, changes })
 }
 
-/// The separator whose header has the columns every BOM has, whatever other characters a custom
-/// field's name holds. Without one, it is the separator that gives the header the most cells, so
-/// that the missing column can be named.
+/// The separator after a leading reference column, where every saved BOM has it, so nothing in a
+/// custom field's name matters. When the columns were reordered, it is the separator whose header
+/// has the columns every BOM has, or else the one that gives the header the most cells, so that
+/// the missing column can be named.
 fn separator(text: &str) -> u8 {
     let headers = b",\t;".map(|separator| {
         let header = parse_records(text, separator, 0).records.into_iter().next().map_or_else(Vec::new, |record| record.fields);
         (separator, header.iter().map(|cell| cell.trim().to_lowercase()).collect::<Vec<_>>())
     });
+    let is_reference = |cell: &String| cell == "reference" || cell == "references";
+    let leading = headers.iter().find(|(_, header)| header.first().is_some_and(is_reference));
     let whole = headers.iter().find(|(_, header)| {
         let has = |name: &str| header.iter().any(|cell| cell == name);
-        has("value") && has("quantity") && (has("reference") || has("references"))
+        has("value") && has("quantity") && header.iter().any(is_reference)
     });
-    whole.or_else(|| headers.iter().rev().max_by_key(|(_, header)| header.len())).map_or(b',', |(separator, _)| *separator)
+    leading.or(whole).or_else(|| headers.iter().rev().max_by_key(|(_, header)| header.len())).map_or(b',', |(separator, _)| *separator)
 }
 
 /// Read a saved BOM: CSV or TSV as [`Grid::csv`] and [`Grid::tsv`] write it, also after a

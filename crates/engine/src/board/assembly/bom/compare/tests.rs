@@ -168,6 +168,9 @@ fn separators_in_field_names_do_not_change_the_format() {
         let grid = read(&format!("{header}\n{}\n", ["R1", "1k", "x", "1"].join(separator))).unwrap();
         assert_eq!((grid.header.len(), grid.rows[0].len()), (4, 4), "{header}");
     }
+    let named = "Reference\tValue\tx,Reference,Value,Quantity,y\tQuantity\nR1\t1k\tx\t1\n";
+    assert_eq!(read(named).unwrap().header, ["Reference", "Value", "x,Reference,Value,Quantity,y", "Quantity"]);
+    assert_eq!(read("Value;Quantity;a,b,c,d;Reference\n1k;1;x;R1\n").unwrap().header.len(), 4);
 }
 
 /// Custom fields named like the substitution columns are compared; the notes a build with
