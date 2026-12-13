@@ -37,7 +37,7 @@ The reply carries `revision` and `route_length` with `version` 1, `board`,
 
 | Field | Meaning |
 | --- | --- |
-| `length_nm` | Routed track and arc length, rounded to the nanometre. |
+| `length_nm` | Routed track and arc length, rounded to the nanometre. Arcs count by swept length, so [rounding corners](round-corners.md) changes it by exactly the reported `length_change_nm`. |
 | `layers` | One row per copper layer in stackup order, top first: `layer`, `name`, `length_nm`, `tracks`, `arcs`. |
 | `tracks`, `arcs`, `vias` | Counts on the net. |
 | `via_barrels` | One row per contacted layer pair: `layers` (upper, lower), `vias`, `length_nm`. Each via counts once, between its outermost contacted layers. |

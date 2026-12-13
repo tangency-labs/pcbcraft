@@ -90,11 +90,17 @@
   and edge-to-edge dimensions: the [connected parts follow](../pcb/placement-dimensions.md#turn-and-move-that-keep-dimensions),
   and a part held to the board origin refuses the edit with that dimension named. Dragging a
   part on the canvas [moves its whole dimension-connected group](../pcb/placement-dimensions.md#drag-that-moves-the-whole-group).
+  With [Keep layout](../pcb/placement-dimensions.md#keep-layout) (Place › Keep layout or
+  `pcb.set_dimension_follow`), a quarter turn turns the whole dimension-connected group rigidly
+  with its driving dimensions; board format 90 stores the setting.
 - Modify › Merge Tracks and `pcb.merge_tracks` merge collinear and stacked duplicate segments with
   free shared ends in one undo step.
 - `pcb.replace_track_path` replaces one connected run of segments with a new path between the
   same two ends, such as a meander, in one undo step, with the short, lock and rule-area checks
   of `pcb.add_tracks`. It has no canvas tool yet.
+- Properties › Corner radius and `pcb.round_track_corners` replace corners between selected
+  segments with tangent arcs in one undo step; differential pairs bend concentrically with a
+  constant gap and the report gives each bend's skew. See [Round track corners](../pcb/round-corners.md).
 - Loop removal after re-route in the same undo step: `pcb.add_tracks` with `remove_loops` and
   optional `dry_run` keeps and reports wider old paths, paths with locked copper, paths that
   touch a copper pour that may carry the same net, and paths with internal vias that have an explicit net assignment or a test-point mark. The flags
@@ -154,6 +160,10 @@
   It is read-only and bounded by `limit`. A net filter limits the report to one net; a region
   filter keeps only findings located inside it, while net rows and their per-net finding counts
   still cover the whole net. See [Route quality report](../pcb/route-quality.md).
+- `pcb.export_specctra_dsn` writes the board as a Specctra `.dsn` design for an external
+  autorouter, with net-class rules as `(class ...)` blocks; content it cannot write is listed in
+  its findings. Reading routes back from `.ses` and a GUI entry are not available yet. See
+  [Specctra DSN export](../formats/specctra-dsn-export.md).
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced
@@ -362,8 +372,11 @@ and one-step Undo.
 The Track tool can also route on boards with circular copper.
 Walkaround and Shove treat arcs as fixed obstacles through the same route
 planner and validated track edit available to MCP. Ordinary straight-track and via
-selection/editing remain enabled beside arcs; direct arc picking and reshaping
-remain separate work in #779.
+selection and editing, including Drag Track, remain enabled beside arcs, and the canvas
+[selects and edits existing arcs](../pcb/circular-copper-records.md#editing-circular-tracks-in-pcb-layout):
+click and box selection, move, rotate, delete, clipboard, snapping and
+width/layer in Properties. Footprint transforms, copper locks and track merging
+still refuse boards containing arcs.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
 undo step and native save/reopen. Shared native track and via edits regenerate or
