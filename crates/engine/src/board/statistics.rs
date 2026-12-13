@@ -132,6 +132,9 @@ pub struct Row {
     pub key: String,
     pub section: &'static str,
     pub label: String,
+    /// Finished hole diameter or slot width, for the hole rows only. The label leaves it out so
+    /// the reader can show it in its own unit.
+    pub hole_nm: Option<i64>,
     pub quantity: Quantity,
     /// Where the feature is, for the smallest features only.
     pub at: Option<Point>,
@@ -141,7 +144,7 @@ pub struct Row {
 
 impl Statistics {
     /// The report as table lines in a fixed order, shared by the CSV file and the app's window.
-    /// Hole labels name the plating and whether the row counts slots; the size is in millimetres.
+    /// Hole labels name the plating and whether the row counts slots, with the size in `hole_nm`.
     pub fn rows(&self) -> Vec<Row> {
         fn figure<T>(figure: &Figure<T>, quantity: impl Fn(&T) -> Quantity) -> Quantity {
             match (&figure.value, &figure.unavailable) {
@@ -151,16 +154,16 @@ impl Statistics {
             }
         }
         let mut rows = Vec::new();
-        let mut push = |key: &str, section, label: &str, quantity| {
-            rows.push(Row { key: key.into(), section, label: label.into(), quantity, at: None, items: Vec::new() });
+        let push = |rows: &mut Vec<Row>, key: &str, section, label: &str, quantity| {
+            rows.push(Row { key: key.into(), section, label: label.into(), hole_nm: None, quantity, at: None, items: Vec::new() });
         };
         let length = |value: Option<i64>| value.map_or(Quantity::None, |nm| Quantity::LengthNm(nm as f64));
-        push("size_width", "Board", "Width", figure(&self.size, |size| Quantity::LengthNm(size.width_nm as f64)));
-        push("size_height", "Board", "Height", figure(&self.size, |size| Quantity::LengthNm(size.height_nm as f64)));
-        push("area", "Board", "Area", figure(&self.area_nm2, |area| Quantity::AreaNm2(*area)));
-        push("copper_layers", "Board", "Copper layers", Quantity::Count(self.copper_layers));
-        push("finished_thickness", "Board", "Finished thickness", length(self.finished_thickness_nm));
-        push("laminate_thickness", "Board", "Laminate thickness", length(self.laminate_thickness_nm));
+        push(&mut rows, "size_width", "Board", "Width", figure(&self.size, |size| Quantity::LengthNm(size.width_nm as f64)));
+        push(&mut rows, "size_height", "Board", "Height", figure(&self.size, |size| Quantity::LengthNm(size.height_nm as f64)));
+        push(&mut rows, "area", "Board", "Area", figure(&self.area_nm2, |area| Quantity::AreaNm2(*area)));
+        push(&mut rows, "copper_layers", "Board", "Copper layers", Quantity::Count(self.copper_layers));
+        push(&mut rows, "finished_thickness", "Board", "Finished thickness", length(self.finished_thickness_nm));
+        push(&mut rows, "laminate_thickness", "Board", "Laminate thickness", length(self.laminate_thickness_nm));
         match &self.holes.value {
             Some(holes) => {
                 for hole in holes {
@@ -168,16 +171,22 @@ impl Statistics {
                         DrillPlating::Plated => ("plated", "plated"),
                         DrillPlating::NonPlated => ("non_plated", "non-plated"),
                     };
-                    let size = super::fabrication::mm(hole.diameter_nm, super::fabrication::DRILL_DECIMALS);
                     for (count, kind, name) in [(hole.round, "hole", "holes"), (hole.slots, "slot", "slots")] {
                         if count > 0 {
-                            let label = format!("{size} mm {plating} {name}");
-                            push(&format!("{key}_{kind}_{}", hole.diameter_nm), "Holes", &label, Quantity::Count(count));
+                            rows.push(Row {
+                                key: format!("{key}_{kind}_{}", hole.diameter_nm),
+                                section: "Holes",
+                                label: format!("{plating} {name}"),
+                                hole_nm: Some(hole.diameter_nm),
+                                quantity: Quantity::Count(count),
+                                at: None,
+                                items: Vec::new(),
+                            });
                         }
                     }
                 }
             }
-            None => push("holes", "Holes", "Holes", figure(&self.holes, |_| Quantity::None)),
+            None => push(&mut rows, "holes", "Holes", "Holes", figure(&self.holes, |_| Quantity::None)),
         }
         let counts = &self.counts;
         for (key, label, value) in [
@@ -195,7 +204,7 @@ impl Statistics {
             ("arcs", "Arc tracks", counts.arcs),
             ("zones", "Zones", counts.zones),
         ] {
-            push(key, "Counts", label, Quantity::Count(value));
+            push(&mut rows, key, "Counts", label, Quantity::Count(value));
         }
         let smallest = &self.smallest;
         for (key, label, feature) in [
@@ -208,6 +217,7 @@ impl Statistics {
                 key: key.into(),
                 section: "Smallest",
                 label: label.into(),
+                hole_nm: None,
                 quantity: figure(feature, |feature| Quantity::LengthNm(feature.value_nm)),
                 at: feature.value.as_ref().map(|feature| feature.at),
                 items: feature.value.as_ref().map_or_else(Vec::new, |feature| feature.items.clone()),
@@ -230,7 +240,11 @@ impl Statistics {
                 Quantity::Unavailable(reason) => (String::new(), "", reason),
             };
             let [x, y] = row.at.map_or_else(Default::default, |at| [at.x_nm, at.y_nm].map(|nm| mm(nm as f64, 6)));
-            rows.push(vec![row.section.into(), row.label, value, unit.into(), x, y, row.items.join(" "), note]);
+            let label = match row.hole_nm {
+                Some(nm) => format!("{} mm {}", super::fabrication::mm(nm, super::fabrication::DRILL_DECIMALS), row.label),
+                None => row.label,
+            };
+            rows.push(vec![row.section.into(), label, value, unit.into(), x, y, row.items.join(" "), note]);
         }
         let header = ["Section", "Item", "Value", "Unit", "X (mm)", "Y (mm)", "Objects", "Note"].map(str::to_owned).to_vec();
         super::assembly::Grid { header, rows }.csv()

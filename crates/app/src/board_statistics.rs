@@ -45,9 +45,14 @@ fn value(quantity: &Quantity, unit: Unit) -> String {
     }
 }
 
-/// The figure column. The table has no section column, so a smallest feature says what it is.
-fn label(row: &Row) -> String {
-    if row.section == "Smallest" { format!("Smallest {}", row.label.to_lowercase()) } else { row.label.clone() }
+/// The figure column, with hole sizes in `unit`. The table has no section column, so a smallest
+/// feature says what it is.
+fn label(row: &Row, unit: Unit) -> String {
+    match row.hole_nm {
+        Some(nm) => format!("{} {}", units::label(nm, unit), row.label),
+        None if row.section == "Smallest" => format!("Smallest {}", row.label.to_lowercase()),
+        None => row.label.clone(),
+    }
 }
 
 /// The position column of a smallest feature, empty for every other row.
@@ -88,8 +93,8 @@ impl PcbApp {
             .rows
             .iter()
             .map(|row| TableEntry {
-                key: format!("{}: {}", label(row), value(&row.quantity, unit)),
-                cells: vec![label(row), value(&row.quantity, unit), position(row.at, unit)],
+                key: format!("{}: {}", label(row, unit), value(&row.quantity, unit)),
+                cells: vec![label(row, unit), value(&row.quantity, unit), position(row.at, unit)],
                 selected: false,
                 branch: None,
                 nested: false,
@@ -152,5 +157,16 @@ mod tests {
         assert_eq!(value(&Quantity::Unavailable("No outline.".into()), Unit::Mm), "No outline.");
         assert_eq!(position(Some(Point { x_nm: 1_000_000, y_nm: -500_000 }), Unit::Mm), "1 mm, -0.5 mm");
         assert_eq!(position(None, Unit::Mm), "");
+        let hole = Row {
+            key: "plated_hole_300000".into(),
+            section: "Holes",
+            label: "plated holes".into(),
+            hole_nm: Some(300_000),
+            quantity: Quantity::Count(4),
+            at: None,
+            items: Vec::new(),
+        };
+        assert_eq!(label(&hole, Unit::Mm), "0.3 mm plated holes");
+        assert_eq!(label(&hole, Unit::Mil), format!("{} plated holes", units::label(300_000, Unit::Mil)));
     }
 }
