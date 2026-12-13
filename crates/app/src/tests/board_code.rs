@@ -150,29 +150,30 @@ fn properties_edits_a_placed_code() {
     assert_eq!(second, expected);
 }
 
-/// Properties describes the code that is printed: the filled-in text where it fits, and the
-/// text as written where the larger code would leave the coordinate range.
+/// Properties reports the same QR text the board prints when a parameter changes.
 #[test]
-fn properties_describes_the_code_at_its_place() {
+fn properties_shows_the_code_that_fits_at_its_position() {
     let mut h = board();
-    prepare(&mut h, "${BATCH}");
-    let cursor = at(&h, 0, 0);
-    click_canvas_at(&mut h, cursor);
-    click_canvas_at(&mut h, cursor);
-    let placed = placed(&h).unwrap();
-    let code = json!({"symbology":"qr","content":"${BATCH}","module_nm":5_000_000});
-    let apply = |h: &mut Harness<'_, PcbApp>, command: &str, mut params: serde_json::Value| {
-        params["expected_revision"] = json!(h.state().session.revision());
-        h.state_mut().run(command, &params);
-        assert_eq!(h.state().message, None);
+    let view = h.state().session.project().unwrap().boards().next().unwrap();
+    let silk = view.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen).unwrap().id;
+    let centre = Point { x_nm: 900_000_000, y_nm: 0 };
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_DRAWING,
+        &json!({"layer":silk,"points":[{"x_nm":centre.x_nm,"y_nm":centre.y_nm}],"closed":false,
+            "code":{"symbology":"qr","content":"${BATCH}","module_nm":5_000_000},"expected_revision":revision}),
+    );
+    h.state_mut().views.active.camera.center_on(centre);
+    h.run();
+    let drawing = placed(&h).unwrap();
+    let cursor = at(&h, centre.x_nm, centre.y_nm);
+    for (value, reads_parameter) in [("2026-12".to_owned(), true), ("x".repeat(512), false)] {
+        let revision = h.state().session.revision();
+        h.state_mut().run("parameter.set", &json!({"scope":"project","name":"BATCH","value":value,"expected_revision":revision}));
         h.run();
-    };
-    let long = "0123456789abcdef".repeat(12);
-    apply(&mut h, pcbcraft_engine::parameters::SET, json!({"scope":"project","name":"BATCH","value":long}));
-    for (x_nm, filled_in) in [(0, true), (900_000_000, false)] {
-        let points = [Point { x_nm, y_nm: 0 }];
-        apply(&mut h, pcbcraft_engine::SET_DRAWING, json!({"drawing":placed.id,"points":points,"closed":false,"code":code}));
-        assert_eq!(h.state().views.active.board.drawing.selected, Some(placed.id.to_string()));
-        assert_eq!(h.query_by_label_contains("Reads: 0123").is_some(), filled_in, "at {x_nm}");
+        click_canvas_at(&mut h, cursor);
+        assert_eq!(h.state().views.active.board.drawing.selected, Some(drawing.id.to_string()));
+        assert!(h.query_by_label_contains("with its clear margin").is_some());
+        assert_eq!(h.query_by_label_contains("Reads:").is_some(), reads_parameter);
     }
 }

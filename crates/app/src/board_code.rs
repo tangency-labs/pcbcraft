@@ -73,9 +73,8 @@ impl Draft {
 }
 
 /// Show the settings and, below them, the printed size or the reason they cannot be applied.
-/// `centre` is where a placed code stands, so the size and text shown are the ones printed there,
-/// and `scope` names the live targets of this copy of the form. Returns the code when it is valid.
-pub(super) fn form(ui: &mut Ui, draft: &mut Draft, view: BoardView<'_>, centre: Option<Point>, unit: Unit, scope: &str) -> Option<Code> {
+/// Use the drawing centre when editing a placed code. Returns the authored code when valid.
+fn form(ui: &mut Ui, draft: &mut Draft, view: BoardView<'_>, centre: Option<Point>, unit: Unit, scope: &str) -> Option<Code> {
     properties::named_text_area(ui, "Text", &mut draft.content, format!("{scope}:text"), 2, MAX_CONTENT_BYTES);
     properties::named_text(ui, "Square", &mut draft.module, format!("{scope}:square"));
     let levels = [("low", "7%"), ("medium", "15%"), ("quartile", "25%"), ("high", "30%")].map(|(key, label)| (key, label.to_owned()));

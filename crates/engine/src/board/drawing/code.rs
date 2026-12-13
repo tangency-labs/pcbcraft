@@ -120,9 +120,8 @@ impl Code {
         std::borrow::Cow::Borrowed(self)
     }
 
-    /// Whether the code around `centre`, clear margin included, lies inside the board coordinate
-    /// range. The settings must have passed [`Self::validate`]; text that cannot be encoded fits
-    /// nowhere. The centre is checked first, since a saved file may hold any coordinate.
+    /// After validation, check that the centre and the bounds including the quiet zone fit
+    /// within the coordinate range. Test the centre before adding the symbol offsets.
     pub(super) fn fits_at(&self, centre: Point) -> bool {
         crate::wire::valid_point(&centre)
             && self.bounds(centre).is_some_and(|area| crate::wire::valid_point(&area.min) && crate::wire::valid_point(&area.max))
