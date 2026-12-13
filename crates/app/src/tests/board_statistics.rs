@@ -57,13 +57,13 @@ fn statistics_window_exports_and_jumps_to_a_feature() {
     live_click(&mut h, "dialog:statistics:export");
     assert_eq!(h.state().message, None);
     let (name, bytes) = h.state().fabrication_exports.captured_file.clone().expect("a file was handed to the save worker");
-    let expected = command(&mut h, STATISTICS, json!({"format":"csv"})).unwrap()["file"].clone();
+    let expected = h.state_mut().session.execute(STATISTICS, &json!({"format":"csv"})).unwrap()["file"].clone();
     assert_eq!((json!(name), json!(String::from_utf8(bytes).unwrap())), (expected["name"].clone(), expected["contents"].clone()));
     h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
     h.run();
     assert!(matches!(h.state().dialog, Dialog::Statistics(_)), "the window stays open after a save starts");
 
-    let report = command(&mut h, STATISTICS, json!({})).unwrap()["statistics"].clone();
+    let report = h.state_mut().session.execute(STATISTICS, &json!({})).unwrap()["statistics"].clone();
     let item = report["smallest"]["drill"]["value"]["items"][0].as_str().unwrap().to_owned();
     let footprint = item.split(':').next().unwrap();
     scroll_to(&mut h, "Smallest drill or slot width: ");
