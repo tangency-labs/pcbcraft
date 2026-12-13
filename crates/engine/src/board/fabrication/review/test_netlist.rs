@@ -4,13 +4,17 @@ use super::{
     CoordinateFrame, Finding, Layer, LayerRole, Mark, charge,
 };
 use crate::schematic::Point;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// One test record. Lengths are in file units of 0.0001 inch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::board::fabrication) struct Record {
-    /// The full net name where the file shortens it, or `N/C`.
-    pub net: String,
+    /// The full net name where the file shortens it, or `N/C`. Records share a full name, so a
+    /// long one is held once however many points its net has.
+    pub net: Arc<str>,
     pub reference: String,
     pub pin: String,
     /// Hole diameter and whether it is plated.
@@ -35,14 +39,14 @@ fn number(field: &str) -> Result<i64, String> {
 }
 
 /// Read one 317, 327 or 367 record. Column numbers in the comments are the format's, from 1.
-fn record(line: &str, aliases: &BTreeMap<String, String>) -> Result<Record, String> {
+fn record(line: &str, aliases: &BTreeMap<String, Arc<str>>) -> Result<Record, String> {
     let column = |from: usize, to: usize| line.get(from - 1..to).unwrap_or("");
     let mark = |at: usize, expected: &str| if column(at, at) == expected { Ok(()) } else { Err(format!("Expected {expected} in column {at}")) };
     let net = column(4, 17).trim_end();
     let net = match aliases.get(net) {
-        Some(full) => full.clone(),
+        Some(full) => Arc::clone(full),
         None if net.starts_with(ALIAS) => return Err(format!("{net} has no full net name")),
-        None => net.to_owned(),
+        None => net.into(),
     };
     let code = column(1, 3);
     let hole = match (code, column(33, 33), column(38, 38)) {
@@ -98,7 +102,7 @@ fn unescape(text: &str) -> Option<String> {
 /// ASCII columns, lengths must be in 0.0001 inch, and nothing may follow the `999` record.
 pub(in crate::board::fabrication) fn read(text: &str, budget: &mut usize) -> Result<(Vec<Record>, CoordinateFrame), String> {
     let (mut records, mut frame, mut unit, mut ended) = (Vec::new(), None, false, false);
-    let mut aliases = BTreeMap::new();
+    let mut aliases: BTreeMap<String, Arc<str>> = BTreeMap::new();
     // Full names from the comments, still escaped; a long one continues on the next line.
     let mut spelled: BTreeMap<String, String> = BTreeMap::new();
     for line in text.lines() {
@@ -127,7 +131,7 @@ pub(in crate::board::fabrication) fn read(text: &str, budget: &mut usize) -> Res
                 }
             }
             "P  " if line[3..].starts_with(ALIAS) => {
-                let (alias, name) = (line[3..13].trim_end().to_owned(), line[14..].trim_end().to_owned());
+                let (alias, name) = (line[3..13].trim_end().to_owned(), line[14..].trim_end().into());
                 if aliases.insert(alias, name).is_some() {
                     return Err("Duplicate net name alias".into());
                 }
@@ -137,7 +141,7 @@ pub(in crate::board::fabrication) fn read(text: &str, budget: &mut usize) -> Res
             "317" | "327" | "367" => {
                 for (alias, name) in std::mem::take(&mut spelled) {
                     let name = unescape(&name).ok_or_else(|| format!("The full name of {alias} cannot be read"))?;
-                    aliases.insert(alias, name);
+                    aliases.insert(alias, name.into());
                 }
                 records.push(record(line, &aliases)?);
             }

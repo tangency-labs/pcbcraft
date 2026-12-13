@@ -35,7 +35,7 @@ fn holes_vias_and_unconnected_pads_get_one_record_each() {
     let s = drill_fixture(&[hole(5_000_000, 3_000_000, 3_200_000)]);
     let (text, records) = netlist(&s).unwrap();
     assert!(text.lines().all(|line| line.len() == 80) && text.ends_with(&format!("999{}\n", " ".repeat(77))));
-    assert!(records.iter().all(|record| record.net == "N/C" && record.access == 0));
+    assert!(records.iter().all(|record| &*record.net == "N/C" && record.access == 0));
     let board = view(&s);
     let footprint = board.footprints().next().unwrap();
     let pads: Vec<_> = records.iter().filter(|record| !record.pin.is_empty()).collect();
@@ -80,11 +80,11 @@ fn nets_follow_the_schematic_and_the_copper() {
     assert_eq!(surface.len(), pads.len());
     for pad in &pads {
         let record = surface.iter().find(|record| record.at == at(&s, pad.center)).unwrap();
-        assert_eq!(record.net, pad.net.clone().unwrap_or_else(|| "N/C".into()));
+        assert_eq!(&*record.net, pad.net.as_deref().unwrap_or("N/C"));
         assert_eq!((record.access, record.covered), (1, Some(2)));
         assert_eq!(record.size, [units(pad.size_nm.0), units(pad.size_nm.1)]);
     }
-    let net = |point: Point| records.iter().find(|record| record.reference == "VIA" && record.at == at(&s, point)).unwrap().net.clone();
+    let net = |point: Point| records.iter().find(|record| record.reference == "VIA" && record.at == at(&s, point)).unwrap().net.to_string();
     assert_eq!([net(joined), net(a), net(b), net(alone)], ["ACCEPTED", "NO_NET_1", "NO_NET_1", "N/C"]);
 }
 

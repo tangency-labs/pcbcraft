@@ -155,16 +155,26 @@ fn inner_points(land: &PadLand) -> Vec<Point> {
     points
 }
 
+/// The board position the file gives for `at` in `frame`, once its coordinates are rounded.
+fn written(at: Point, frame: Frame) -> Point {
+    let at = frame.to_output(at);
+    let [x, y] = frame.to_board_nm([at.x_nm, at.y_nm].map(|value| (units(value) * UNIT_NM) as f64));
+    Point { x_nm: x as i64, y_nm: y as i64 }
+}
+
 /// A point of the land a probe can touch, inside the mask opening when the two share one of the
-/// points tried. `None` when no tried point lies on the copper.
-fn touch_point(land: &PadLand, opening: Option<&PadLand>) -> Option<Point> {
+/// points tried. Each point is judged and returned where the file puts it in `frame`. `None`
+/// when no tried point lies on the copper.
+fn touch_point(land: &PadLand, opening: Option<&PadLand>, frame: Frame) -> Option<Point> {
     let (copper, open) = (land.contour(), opening.map(PadLand::contour));
     let exposed = |at: Point| open.as_ref().is_none_or(|open| open.covers_point(at));
-    if copper.covers_point(land.center) && exposed(land.center) {
-        return Some(land.center);
+    let center = written(land.center, frame);
+    if copper.covers_point(center) && exposed(center) {
+        return Some(center);
     }
     let mut on_copper = inner_points(land);
     on_copper.extend(opening.map(inner_points).unwrap_or_default());
+    let mut on_copper: Vec<_> = on_copper.into_iter().map(|at| written(at, frame)).collect();
     on_copper.retain(|&at| copper.covers_point(at));
     on_copper.iter().copied().find(|&at| exposed(at)).or_else(|| on_copper.first().copied())
 }
@@ -177,7 +187,7 @@ fn slot_center(slot: ResolvedPlatedSlot) -> Point {
 
 /// The records of one pad: one for a hole, or one per outer side that carries its land. A pad
 /// without copper on an outer side and without a hole cannot be reached and has none. The mask
-/// state is the one at the record's own position.
+/// state is the one at the position the file gives.
 ///
 /// # Errors
 ///
@@ -199,7 +209,7 @@ fn pad_probes(pad: &PadView, reference: &str, faces: [Option<Uuid>; 2], frame: F
         hole,
         size_nm,
         rotation,
-        covered: Some(covered(at, hole.map_or(0, |hole: Hole| hole.diameter_nm / 2))),
+        covered: Some(covered(written(at, frame), hole.map_or(0, |hole: Hole| hole.diameter_nm / 2))),
     };
     let opening = match (pad.drill_nm, pad.plated_slot) {
         (Some(diameter), _) => Some((pad.center, diameter)),
@@ -218,7 +228,7 @@ fn pad_probes(pad: &PadView, reference: &str, faces: [Option<Uuid>; 2], frame: F
     let mut probes = Vec::new();
     for ((land, opening), access) in lands.iter().zip(&openings).zip([Access::Front, Access::Back]) {
         let Some(land) = land else { continue };
-        let at = touch_point(land, opening.as_ref())
+        let at = touch_point(land, opening.as_ref(), frame)
             .ok_or_else(|| format!("The test netlist found no point to probe on the copper of pad {} of {reference}.", pad.number))?;
         probes.push(probe(at, access, None, feature(land, frame)));
     }
@@ -586,7 +596,8 @@ mod tests {
     }
 
     /// Names that start alike, names outside ASCII and names ending in a space are told apart by
-    /// their alias records, and the package reviewer's reader gets every one back.
+    /// their alias records, and the package reviewer's reader gets every one back. Records of one
+    /// net share its name, so a long name is not copied for each point.
     #[test]
     fn every_stand_in_leads_back_to_its_full_name() {
         use super::super::review::test_netlist::read;
@@ -614,12 +625,14 @@ mod tests {
             assert!(aliased_name(alias, name).len() <= ALIASED_NAME_COLUMNS);
             assert!(shown.insert(aliased_name(alias, name)), "{name} has a record of its own");
         }
-        for alias in &aliases {
+        for alias in aliases.iter().chain(&aliases[..1]) {
             write_probe(&mut out, &probe, [alias, "", ""], 2, Frame::BOARD_ZERO).unwrap();
         }
         record(&mut out, "999");
         let (records, _) = read(&out, &mut 1_000).unwrap();
-        assert_eq!(records.into_iter().map(|record| record.net).collect::<Vec<_>>(), names);
+        let (named, repeated) = records.split_at(names.len());
+        assert_eq!(named.iter().map(|record| record.net.to_string()).collect::<Vec<_>>(), names);
+        assert!(std::sync::Arc::ptr_eq(&named[0].net, &repeated[0].net));
     }
 
     /// A land at the origin whose copper is `points`, with a nominal size that says nothing
@@ -645,17 +658,42 @@ mod tests {
         assert_eq!(feature(&square(-1_000, 1_000), Frame::BOARD_ZERO), ((2_000_000, 2_000_000), 0));
         assert_eq!(feature(&polygon(&[(-1_000, -1_000), (1_000, -1_000), (1_000, 1_000)], 200_000), Frame::BOARD_ZERO).0, (2_200_000, 2_200_000));
 
-        assert_eq!(touch_point(&square(-1_000, 1_000), None), Some(Point { x_nm: 0, y_nm: 0 }));
-        assert_eq!(touch_point(&square(1_000, 2_000), None), Some(Point { x_nm: 1_500_000, y_nm: 0 }));
+        let zero = Frame::BOARD_ZERO;
+        assert_eq!(touch_point(&square(-1_000, 1_000), None, zero), Some(Point { x_nm: 0, y_nm: 0 }));
+        assert_eq!(touch_point(&square(1_000, 2_000), None, zero), Some(Point { x_nm: 1_501_140, y_nm: 0 }));
         // A U, open at the anchor: the point lies on the bar, the widest part.
         let u = polygon(
             &[(-2_000, -1_000), (-1_000, -1_000), (-1_000, 1_000), (1_000, 1_000), (1_000, -1_000), (2_000, -1_000), (2_000, 2_000), (-2_000, 2_000)],
             0,
         );
-        assert_eq!(touch_point(&u, None), Some(Point { x_nm: 0, y_nm: 1_500_000 }));
+        assert_eq!(touch_point(&u, None, zero), Some(Point { x_nm: 0, y_nm: 1_501_140 }));
 
         let opening = square(400, 600);
-        assert_eq!(touch_point(&square(-1_000, 1_000), Some(&opening)), Some(Point { x_nm: 500_000, y_nm: 0 }), "inside the opening");
-        assert_eq!(touch_point(&square(-1_000, 1_000), Some(&square(3_000, 4_000))), Some(Point { x_nm: 0, y_nm: 0 }), "none shared");
+        assert_eq!(touch_point(&square(-1_000, 1_000), Some(&opening), zero), Some(Point { x_nm: 500_380, y_nm: 0 }), "inside the opening");
+        assert_eq!(touch_point(&square(-1_000, 1_000), Some(&square(3_000, 4_000)), zero), Some(Point { x_nm: 0, y_nm: 0 }), "none shared");
+    }
+
+    /// The file rounds positions to 0.0001 inch. The anchor is inside this opening, but with an
+    /// origin 1 µm to its left the file puts it 1 µm left, under the mask, so another point is
+    /// taken and it stays in the opening as written.
+    #[test]
+    fn touch_points_are_judged_where_the_file_puts_them() {
+        use crate::board::origin;
+        let box_um = |left: i64, right: i64| polygon(&[(left, -1_000), (right, -1_000), (right, 1_000), (left, 1_000)], 0);
+        let mut opening = box_um(0, 500);
+        let crate::board::definition::PadShape::Polygon { points, .. } = &mut opening.shape else { panic!("polygon") };
+        *points = points.iter().map(|point| Point { x_nm: if point.x_nm == 0 { -500 } else { point.x_nm }, ..*point }).collect();
+        let frame = origin::Resolved {
+            anchor: origin::Anchor::BoardZero,
+            source: origin::Source::Builtin,
+            at: Point { x_nm: -1_000, y_nm: 0 },
+            axes: "x_right_y_up",
+        }
+        .frame();
+        assert_eq!(written(Point { x_nm: 0, y_nm: 0 }, frame), Point { x_nm: -1_000, y_nm: 0 });
+        let at = touch_point(&box_um(-1_000, 1_000), Some(&opening), frame).unwrap();
+        assert!(opening.contour().covers_point(at), "{at:?}");
+        assert_eq!(written(at, frame), at);
+        assert_eq!(touch_point(&box_um(-1_000, 1_000), Some(&opening), Frame::BOARD_ZERO), Some(Point { x_nm: 0, y_nm: 0 }));
     }
 }
