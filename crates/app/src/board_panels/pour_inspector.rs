@@ -762,4 +762,111 @@ mod tests {
             "disabled parent Ui must stop Up/Down stepping"
         );
     }
+
+    /// Count filled-zone triangles painted on the PCB canvas matching `ink`.
+    fn painted_fill_triangles(h: &Harness<'_, PcbApp>, ink: Color32) -> usize {
+        let canvas = h.get_by_label("PCB canvas").rect();
+        h.output()
+            .shapes
+            .iter()
+            .filter(|shape| shape.clip_rect == canvas)
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) if !mesh.vertices.is_empty() && mesh.vertices.iter().all(|vertex| vertex.color == ink) => {
+                    Some(mesh.indices.len() / 3)
+                }
+                _ => None,
+            })
+            .sum()
+    }
+
+    /// Stepping onto a pour whose copper layer is hidden temporarily highlights both its outline
+    /// and filled copper on the canvas, restores hiding once stepped off or closed, and never
+    /// mutates `hidden_layers` or board documents; stale highlight keys never dim visible fills.
+    #[test]
+    fn pour_inspector_highlights_hidden_layer_pour_without_mutating_visibility() {
+        let (mut h, top, zone_a, zone_b) = two_pour_three_piece_fixture();
+        let (bottom, target_b) = {
+            let p = h.state().session.project().unwrap();
+            let v = p.board_view(p.board_target().unwrap()).unwrap();
+            let bottom = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.id != top).unwrap().id;
+            let registry = p.inspect_net_registry().unwrap();
+            let nets = registry["nets"].as_array().unwrap();
+            (bottom, json!({"kind":"derived","anchor":nets[1]["anchor"]}))
+        };
+        let pour_c = [[4_000_000, 20_000_000], [18_000_000, 20_000_000], [18_000_000, 28_000_000], [4_000_000, 28_000_000]]
+            .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        let options_c = Options { connection: Connection::Solid, priority: 3, clearance_nm: Some(200_000), ..Options::default() };
+        let rev = h.state().session.revision();
+        h.state_mut().run(ADD_ZONE, &json!({"layer":bottom,"target":target_b,"points":pour_c,"options":options_c,"expected_revision":rev}));
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+        let zone_c = {
+            let p = h.state().session.project().unwrap();
+            p.board_view(p.board_target().unwrap()).unwrap().zones().iter().find(|z| z.id != zone_a && z.id != zone_b).unwrap().id
+        };
+        assert_eq!(h.state_mut().session.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+
+        // Hide the Bottom copper layer while keeping Top active and visible.
+        h.state_mut().views.active.board.active_layer = Some(top.to_string());
+        h.state_mut().views.active.board.hidden_layers.insert(bottom.to_string());
+        h.run();
+
+        let (top_base, bottom_base) = {
+            let p = h.state().session.project().unwrap();
+            let v = p.board_view(p.board_target().unwrap()).unwrap();
+            let top_layer = v.layers().into_iter().find(|l| l.id == top).unwrap();
+            let bottom_layer = v.layers().into_iter().find(|l| l.id == bottom).unwrap();
+            (h.state().board_appearance.color(v, &top_layer), h.state().board_appearance.color(v, &bottom_layer))
+        };
+        let top_normal = top_base.gamma_multiply(0.32);
+        let top_dimmed = pcbcraft_chrome::board::copper_emphasis(top_base.gamma_multiply(0.32), Some(false));
+        let bottom_normal = bottom_base.gamma_multiply(0.32);
+        let bottom_highlighted = pcbcraft_chrome::board::copper_emphasis(bottom_base, Some(true)).gamma_multiply(0.58);
+
+        let revision = h.state().session.revision();
+        let hidden_before = h.state().views.active.board.hidden_layers.clone();
+        let docs_before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+        // Open Pour Inspector: before stepping, Top fills draw normally and hidden Bottom does not.
+        h.state_mut().views.active.board.pour_inspector.set_open(true);
+        h.run();
+        assert_eq!(h.state().views.active.board.pour_inspector.rows.len(), 3);
+        assert!(painted_pour_highlights(&h).is_empty());
+        assert!(painted_fill_triangles(&h, top_normal) > 0, "visible Top fills must paint normally");
+        assert_eq!(painted_fill_triangles(&h, bottom_normal), 0, "hidden Bottom fill must stay hidden");
+        assert_eq!(painted_fill_triangles(&h, bottom_highlighted), 0);
+
+        // Step Up from None selects the last row: Pour C on the hidden Bottom layer.
+        h.key_press(Key::ArrowUp);
+        h.run();
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_c, layer: bottom }));
+        assert_eq!(painted_pour_highlights(&h).len(), 1, "hidden-layer pour outline must paint when highlighted");
+        assert!(painted_fill_triangles(&h, bottom_highlighted) > 0, "hidden-layer pour fill must paint emphasized when highlighted");
+        assert!(painted_fill_triangles(&h, top_dimmed) > 0, "visible Top fills must dim while Bottom pour is highlighted");
+        assert_eq!(h.state().views.active.board.hidden_layers, hidden_before, "highlighting must not mutate hidden_layers");
+
+        // Step Down wraps to Pour A on Top: hidden Bottom fill disappears again.
+        h.key_press(Key::ArrowDown);
+        h.run();
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_a, layer: top }));
+        assert_eq!(painted_pour_highlights(&h).len(), 1);
+        assert_eq!(painted_fill_triangles(&h, bottom_highlighted), 0, "hidden Bottom fill must hide again once stepped off");
+        assert_eq!(painted_fill_triangles(&h, bottom_normal), 0);
+
+        // Stale highlight key (deleted/unknown zone) must neither draw an outline nor dim visible fills.
+        h.state_mut().views.active.board.pour_inspector.highlighted = Some(PourKey { zone: Uuid::from_u128(9999), layer: top });
+        h.run();
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), None);
+        assert!(painted_pour_highlights(&h).is_empty());
+        assert!(painted_fill_triangles(&h, top_normal) > 0, "visible Top fills must not dim for a cleared stale highlight");
+
+        // Close Pour Inspector -> everything returns to normal with zero mutation.
+        h.state_mut().views.active.board.pour_inspector.set_open(false);
+        h.run();
+        assert!(painted_pour_highlights(&h).is_empty());
+        assert!(painted_fill_triangles(&h, top_normal) > 0);
+        assert_eq!(painted_fill_triangles(&h, bottom_highlighted), 0);
+        assert_eq!(h.state().views.active.board.hidden_layers, hidden_before);
+        assert_eq!(h.state().session.revision(), revision);
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
+    }
 }

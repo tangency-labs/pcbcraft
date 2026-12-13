@@ -275,7 +275,8 @@ impl crate::PcbApp {
 /// zones on `active`; otherwise only the others, which is every zone when the view has no active
 /// layer. With `dim_inactive` and an active layer, the zones off it are dimmed like other
 /// inactive copper. When `highlighted` names a `(zone, layer)` pair from the Pour Inspector,
-/// that pour is emphasized and other fills step back.
+/// that pour is emphasized (and drawn even if its layer is hidden) while other visible fills
+/// step back.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Pass {
     pub(super) active: Option<uuid::Uuid>,
@@ -285,7 +286,9 @@ pub(super) struct Pass {
 }
 
 /// Paint only a ready fill of this exact source. Mesher triangles carry no electrical
-/// authority and hidden copper layers do not leak fill into the visible canvas.
+/// authority; non-highlighted zones on hidden copper layers do not leak fill into the visible
+/// canvas, while an explicitly highlighted pour from the Pour Inspector is temporarily shown
+/// over the hidden-layer filter.
 ///
 /// The canvas calls this once per side of the active layer so active copper is painted last;
 /// see [`Pass`] for which zones each call paints and when they are dimmed.
@@ -305,13 +308,14 @@ pub(super) fn paint(
     let layers = view.layers();
     for zone in &fill.zones {
         let on = Some(zone.layer) == active;
-        if on != on_active || hidden.contains(&zone.layer.to_string()) {
+        let is_highlighted = highlighted == Some((zone.id, zone.layer));
+        if on != on_active || (!is_highlighted && hidden.contains(&zone.layer.to_string())) {
             continue;
         }
         let Some(layer) = layers.iter().find(|l| l.id == zone.layer) else { continue };
         let base = palette.and_then(|palette| palette.get(&zone.net)).copied().unwrap_or_else(|| appearance.color(view, layer));
         let color = match highlighted {
-            Some((hz, hl)) if zone.id == hz && zone.layer == hl => pcbcraft_chrome::board::copper_emphasis(base, Some(true)).gamma_multiply(0.58),
+            Some(_) if is_highlighted => pcbcraft_chrome::board::copper_emphasis(base, Some(true)).gamma_multiply(0.58),
             Some(_) => pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), Some(false)),
             None => pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), (dim_inactive && !on && active.is_some()).then_some(false)),
         };

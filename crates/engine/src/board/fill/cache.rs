@@ -427,8 +427,9 @@ impl FillJob {
 /// One zone's row of a ready fill report: retained island count, exact copper coverage percent,
 /// stitching via count, priority and removals, plus a `warnings` list of `{reason, message}` for
 /// valid but probably unintended settings. `options` are the authored zone's settings with
-/// net-class thermal intent applied, as the fill used them. The list is omitted when empty, so
-/// zones without advice report as before.
+/// net-class thermal intent applied, as the fill used them. The `warnings` list is omitted when
+/// empty, so zones without advice report the base fields plus `priority`, `coverage_percent` and
+/// `stitching_vias`.
 fn zone_report(fill: &ZoneFill, metrics: &super::inspect::ZoneMetrics, options: Option<&super::super::zones::Options>) -> serde_json::Value {
     let mut row = serde_json::json!({
         "id":fill.id,

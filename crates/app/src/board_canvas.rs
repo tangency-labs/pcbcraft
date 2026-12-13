@@ -792,7 +792,10 @@ pub(super) fn show(
     // then the active fill, active tracks and the remaining pads.
     let active_copper = state.active_layer.as_deref().and_then(|id| uuid::Uuid::try_parse(id).ok());
     let dim_inactive = state.dim_inactive_layers();
-    let pour_highlight = state.pour_inspector.active_highlight();
+    let pour_highlight = state.pour_inspector.active_highlight().filter(|hl| {
+        project.zones().iter().any(|zone| zone.id == hl.zone && zone.on_layer(hl.layer))
+            && project.layers().iter().any(|layer| layer.id == hl.layer)
+    });
     let fill_pass = |on_active| crate::board_fills::Pass {
         active: active_copper,
         on_active,
@@ -900,7 +903,6 @@ pub(super) fn show(
         Some(unit),
     );
     if let Some(hl) = pour_highlight
-        && !state.hidden_layers.contains(&hl.layer.to_string())
         && let Some(zone) = project.zones().iter().find(|zone| zone.id == hl.zone && zone.on_layer(hl.layer))
         && let Some(layer) = project.layers().into_iter().find(|layer| layer.id == hl.layer)
     {

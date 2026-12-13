@@ -54,10 +54,15 @@ fn column_rects(rect: Rect, pad: f32) -> [Rect; 6] {
     out
 }
 
-/// Elide text with a single ellipsis so a long net or layer name never bleeds into the next cell.
+/// Elide text with a single ellipsis to fit within `max_width`, returning an empty galley when
+/// `max_width <= 0.0`. Callers also clip the painter to the cell rect so text never bleeds into
+/// an adjacent column even in cells narrower than the ellipsis.
 fn elided(p: &egui::Painter, text: &str, font: FontId, color: Color32, max_width: f32) -> Arc<Galley> {
+    if max_width <= 0.0 {
+        return p.layout_no_wrap(String::new(), font, color);
+    }
     let galley = p.layout_no_wrap(text.to_owned(), font.clone(), color);
-    if max_width <= 0.0 || galley.size().x <= max_width {
+    if galley.size().x <= max_width {
         return galley;
     }
     let ellipsis = p.layout_no_wrap("…".to_owned(), font.clone(), color);
@@ -81,21 +86,23 @@ fn elided(p: &egui::Painter, text: &str, font: FontId, color: Color32, max_width
     p.layout_no_wrap(format!("{prefix}…"), font, color)
 }
 
-/// Paint a left-aligned elided cell centred vertically inside `cell`.
+/// Paint a left-aligned elided cell centred vertically inside `cell`, clipped to `cell` so text
+/// never bleeds into an adjacent column.
 fn paint_left(p: &egui::Painter, cell: Rect, text: &str, font: FontId, color: Color32, gap: f32) {
     let max_width = (cell.width() - gap).max(0.0);
     let galley = elided(p, text, font, color, max_width);
     let y = cell.center().y - galley.size().y / 2.0;
-    p.galley(pos2(cell.left(), y), galley, color);
+    p.with_clip_rect(p.clip_rect().intersect(cell)).galley(pos2(cell.left(), y), galley, color);
 }
 
-/// Paint a right-aligned elided cell centred vertically inside `cell`.
+/// Paint a right-aligned elided cell centred vertically inside `cell`, clipped to `cell` so text
+/// never bleeds into an adjacent column.
 fn paint_right(p: &egui::Painter, cell: Rect, text: &str, font: FontId, color: Color32, gap: f32) {
     let max_width = (cell.width() - gap).max(0.0);
     let galley = elided(p, text, font, color, max_width);
     let x = (cell.right() - gap - galley.size().x).max(cell.left());
     let y = cell.center().y - galley.size().y / 2.0;
-    p.galley(pos2(x, y), galley, color);
+    p.with_clip_rect(p.clip_rect().intersect(cell)).galley(pos2(x, y), galley, color);
 }
 
 /// Render the six-column header strip and bottom rule for the Pour Inspector table.
@@ -145,9 +152,10 @@ pub fn row(ui: &mut Ui, id: egui::Id, row: &Row<'_>, accessible_label: &str, han
         // Layer column with copper color swatch
         let cy = cols[1].center().y;
         let swatch = Rect::from_center_size(pos2(cols[1].left() + SWATCH_SIZE / 2.0, cy), vec2(SWATCH_SIZE, SWATCH_SIZE));
-        p.rect_filled(swatch, 2.0, row.layer_color);
-        p.rect_stroke(swatch, 2.0, Stroke::new(0.75, t.border), egui::StrokeKind::Inside);
-        let layer_text = Rect::from_min_max(pos2(swatch.right() + SWATCH_GAP, cols[1].top()), cols[1].max);
+        let swatch_p = p.with_clip_rect(p.clip_rect().intersect(cols[1]));
+        swatch_p.rect_filled(swatch, 2.0, row.layer_color);
+        swatch_p.rect_stroke(swatch, 2.0, Stroke::new(0.75, t.border), egui::StrokeKind::Inside);
+        let layer_text = Rect::from_min_max(pos2((swatch.right() + SWATCH_GAP).min(cols[1].right()), cols[1].top()), cols[1].max);
         paint_left(p, layer_text, row.layer, font, t.text, t.space_4);
 
         // Numeric columns: Priority, Pieces, Coverage %, Stitching vias
@@ -188,5 +196,26 @@ mod tests {
         assert_eq!(format_coverage(0.0), "0.0%");
         assert_eq!(format_count(Some(3)), "3");
         assert_eq!(format_count(None), "—");
+    }
+
+    #[test]
+    fn elided_returns_empty_for_non_positive_width_and_cell_paint_clips_to_cell() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 80.0))), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            let p = ui.painter();
+            let font = FontId::proportional(12.0);
+            assert!(elided(p, "LONG_NET_NAME", font.clone(), Color32::WHITE, 0.0).text().is_empty());
+            assert!(elided(p, "LONG_NET_NAME", font.clone(), Color32::WHITE, -5.0).text().is_empty());
+            let tiny = Rect::from_min_size(pos2(10.0, 10.0), vec2(6.0, 20.0));
+            paint_left(p, tiny, "LONG_NET_NAME", font, Color32::WHITE, 2.0);
+        });
+        output.textures_delta.clear();
+        let text_shapes: Vec<_> = output.shapes.iter().filter(|clipped| matches!(clipped.shape, egui::Shape::Text(_))).collect();
+        assert!(!text_shapes.is_empty());
+        for clipped in text_shapes {
+            assert!(clipped.clip_rect.right() <= 16.0 + 1e-3, "text clip_rect must stay inside cell: {:?}", clipped.clip_rect);
+        }
     }
 }

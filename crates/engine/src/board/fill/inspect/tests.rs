@@ -292,17 +292,41 @@ fn inspect_zone_fill_reports_coverage_and_stitching_vias_for_two_pours_and_three
     assert!((actual_cov_b - 100.0).abs() <= 0.1, "expected ~100.0%, got {actual_cov_b:.3}%");
 }
 
-/// Full-board outlines normalize coverage against board area, and a zone with all islands dropped
-/// reports 0% coverage and 0 stitching vias without NaN or errors.
+/// Oversized outlines that strictly enclose the board normalize coverage against board area,
+/// partially overlapping outlines normalize against the exact on-board intersection area, and a
+/// zone with all islands dropped reports 0% coverage and 0 stitching vias without NaN or errors.
 #[test]
 fn coverage_normalizes_oversized_outline_to_board_area_and_handles_empty_fill() {
-    let mut s = poured(fixture(Connection::Solid, 0));
+    // Oversized outline: fixture board is [-5..25 mm, -5..35 mm] (30 x 40 mm = 1200 mm^2).
+    // Expand the zone outline by 10 mm on every side (50 x 60 mm = 3000 mm^2) so it strictly
+    // encloses the board box and takes the board-area denominator branch.
+    let mut s = fixture(Connection::Solid, 0);
+    let zone = view(&s).zones()[0].id;
+    let oversized = [[-15_000_000, -15_000_000], [35_000_000, -15_000_000], [35_000_000, 45_000_000], [-15_000_000, 45_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zone,"points":oversized,"expected_revision":s.revision()})).unwrap();
+    let mut s = poured(s);
+
+    let board = super::super::board_region(view(&s)).unwrap();
+    let board_bounds = board.bounds_nm().unwrap();
+    let board_area_nm2 = board.area().unwrap().value_nm2;
+    let outline = super::super::zone_material(&view(&s).zones()[0]).unwrap();
+    let outline_bounds = outline.bounds_nm().unwrap();
+    assert!(!board.covers_box(outline_bounds).unwrap(), "oversized outline must not lie inside the board");
+    assert!(outline.covers_box(board_bounds).unwrap(), "oversized outline must enclose the board box");
+
+    let fill = view(&s).filled_zones().unwrap().unwrap();
+    let islands_area_nm2: f64 = fill.zones[0].islands.iter().map(|island| island.region.area().unwrap().value_nm2.max(0.0)).sum();
+    let expected_oversized = (islands_area_nm2 / board_area_nm2) * 100.0;
     let report = s.execute(INSPECT_FILL, &json!({})).unwrap();
     let cov = report["zone_fill"]["result"]["zones"][0]["coverage_percent"].as_f64().unwrap();
-    assert!(cov > 0.0 && cov <= 100.0, "oversized outline uses board area as denominator: {cov}");
+    assert!(
+        (cov - expected_oversized).abs() <= 0.1,
+        "oversized outline must normalize against board area: expected {expected_oversized:.3}%, got {cov:.3}%"
+    );
+    assert!(cov > 50.0, "must divide by 1200 mm^2 board area rather than 3000 mm^2 outline area: {cov:.3}%");
 
     // Drop every island with an unreachable minimum area -> 0 islands, 0% coverage, 0 stitching vias.
-    let zone = view(&s).zones()[0].id;
     let options = Options { min_island_area_nm2: 5_000_000_000_000_000, ..view(&s).zones()[0].options };
     s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zone,"options":options,"expected_revision":s.revision()})).unwrap();
     let mut s = poured(s);
@@ -311,4 +335,67 @@ fn coverage_normalizes_oversized_outline_to_board_area_and_handles_empty_fill() 
     assert_eq!(row["islands"], 0);
     assert_eq!(row["coverage_percent"].as_f64().unwrap(), 0.0);
     assert_eq!(row["stitching_vias"], 0);
+}
+
+/// A zone outline that partially overlaps the board takes the exact intersection denominator
+/// branch (on-board outline area) rather than full outline area or full board area.
+#[test]
+fn coverage_clips_partially_overlapping_outline_to_board_area() {
+    use crate::{
+        ADD_DRAWING, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL,
+        board::{setup::LayerPurpose, update::INITIALIZE_BASELINE},
+    };
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let mut symbols = Vec::new();
+    for i in 0..2_i64 {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":i * 10_000_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        let symbol = s.project().unwrap().symbols().last().unwrap().id();
+        s.apply(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":25_000_000 + i * 8_000_000,"y_nm":25_000_000,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        symbols.push(symbol);
+    }
+    s.apply(
+        CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
+    s.apply(INITIALIZE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+
+    // Board outline [0..40 mm, 0..30 mm] (1200 mm^2); footprints sit far away at (25..33 mm, 25 mm).
+    let outline_layer = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let board_rect = [[0, 0], [40_000_000, 0], [40_000_000, 30_000_000], [0, 30_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(ADD_DRAWING, &json!({"layer":outline_layer,"points":board_rect,"closed":true,"expected_revision":s.revision()})).unwrap();
+
+    // Zone outline [-10..10 mm, 2..18 mm] (320 mm^2 total): half lies outside the board and half
+    // ([0..10 mm, 2..18 mm] = 160 mm^2) lies inside, far from footprints and three of the four edges.
+    let top = copper_layers(&s)[0];
+    let registry = s.project().unwrap().inspect_net_registry().unwrap();
+    let target = json!({"kind":"derived","anchor":registry["nets"].as_array().unwrap()[0]["anchor"]});
+    let partial = [[-10_000_000, 2_000_000], [10_000_000, 2_000_000], [10_000_000, 18_000_000], [-10_000_000, 18_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    s.apply(ADD_ZONE, &json!({"layer":top,"target":target,"points":partial,"options":options,"expected_revision":s.revision()})).unwrap();
+
+    let mut s = poured(s);
+    let board = super::super::board_region(view(&s)).unwrap();
+    let board_bounds = board.bounds_nm().unwrap();
+    let outline = super::super::zone_material(&view(&s).zones()[0]).unwrap();
+    let outline_bounds = outline.bounds_nm().unwrap();
+    assert!(!board.covers_box(outline_bounds).unwrap(), "partial outline must not lie inside the board");
+    assert!(!outline.covers_box(board_bounds).unwrap(), "partial outline must not enclose the board box");
+
+    // Only the x = 0 board edge trims the on-board 10 mm x 16 mm overlap by `edge_clearance_nm`.
+    let edge_mm = view(&s).effective_rules().values.edge_clearance_nm as f64 / 1_000_000.0;
+    let expected_cov = ((10.0 - edge_mm) / 10.0) * 100.0;
+    let report = s.execute(INSPECT_FILL, &json!({})).unwrap();
+    let cov = report["zone_fill"]["result"]["zones"][0]["coverage_percent"].as_f64().unwrap();
+    assert!(
+        (cov - expected_cov).abs() <= 0.1,
+        "partial overlap must divide by clipped 160 mm^2 on-board area: expected {expected_cov:.3}%, got {cov:.3}%"
+    );
 }

@@ -333,12 +333,19 @@ fill. Headless execution completes synchronously; the live editor schedules work
 and returns its pending state. `pcb.inspect_zone_fill` reports pending, ready, unfilled or
 unavailable without starting work; it is a query, so a read-only
 [headless session](../automation/headless-mcp.md) can run it. A ready result lists, for each zone
-and each of its layers, the `layer`, its
-retained island count, `dropped` count and `removed` islands (`reason`,
+and each of its layers, `id`, `net`, `layer`, `priority`, its
+retained island count (`islands`), `dropped` count, `coverage_percent` (exact filled area
+divided by the on-board outline area, clamped to 0–100), `stitching_vias` (distinct net-filtered
+vias touching a retained island) and `removed` islands (`reason`,
 `area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). A zone
 whose settings, with class thermal settings applied, are valid but probably unintended also lists `warnings`, each with
 a stable `reason` and a `message`; the list is omitted when empty. Neither command dirties native files or adds
 a document undo entry.
+
+In PCB Layout, **View → Panels → Pours** opens the read-only **Pour Inspector** table displaying
+each copper pour's net, layer, priority, pieces, coverage percentage and stitching via count from
+the same fill summary, with Up/Down arrow stepping to highlight pours on the canvas in turn
+without mutating the board.
 
 ### Fill geometry
 
