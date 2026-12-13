@@ -8,9 +8,9 @@ use crate::{
 use egui::{Align2, FontId, Key, Painter, Pos2, Rect, Response, Stroke, Ui, Vec2};
 use pcbcraft_chrome::{MenuItem, Tokens, canvas_text, shell, theme};
 use pcbcraft_engine::{
-    Project, SheetTarget, WireEndpoint,
+    Project, SheetTarget,
     hierarchy::{self as engine, Direction, PinEdge},
-    schematic::{GRID_NM, PinOrientation, Point, TextAlign},
+    schematic::{GRID_NM, PinOrientation, Point, TextAlign, WireEndpoint},
 };
 use serde_json::json;
 

@@ -2,9 +2,9 @@
 use egui::{Align2, Color32, FontId, Painter, Pos2, epaint::TextShape};
 use pcbcraft_chrome::{canvas_text, theme};
 use pcbcraft_engine::{
-    Project, WireEndpoint,
+    Project,
     page_references::{References, beside_pin},
-    schematic::{GRID_NM, TextAlign},
+    schematic::{GRID_NM, TextAlign, WireEndpoint},
 };
 use std::sync::Arc;
 
