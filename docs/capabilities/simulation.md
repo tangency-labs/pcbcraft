@@ -6,8 +6,9 @@
   DC operating point, DC sweep, AC response (decade, octave or linear spacing) and transient
   analyses. Each analysis can be set in the panel or from a schematic or typed SPICE directive.
 - Models for voltage and current sources, diodes, NPN and PNP transistors from the bundled
-  [Simulation library](../../libraries/simulation/README.md), and for Basic-components resistors
-  and capacitors from their values. **Exclude from simulation** omits a part's model while its
+  [Simulation library](../../libraries/simulation/README.md), and for the Basic-components
+  **Resistor**, **Resistor (rectangle)** and **Capacitor** from their values. **Capacitor
+  (polarized)** has no model yet. **Exclude from simulation** omits a part's model while its
   wiring still defines nets.
 - Per-instance source settings in Properties: DC level, AC magnitude and phase, and a DC, pulse
   or sine transient waveform, also accepted as a SPICE source clause.

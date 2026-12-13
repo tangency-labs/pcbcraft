@@ -17,7 +17,8 @@ Every part on the sheet needs a simulation model, or must be excluded from simul
   with starter SPICE parameters. See the [Simulation library](../../libraries/simulation/README.md)
   for their parameters and for editing a model in the Symbol Editor.
 - **Resistors and capacitors** from Basic components are modelled from their **Value**, such as
-  `470`, `47k` or `22n`.
+  `470`, `47k` or `22n`: **Resistor**, **Resistor (rectangle)** and **Capacitor**.
+  **Capacitor (polarized)** has no model yet.
 - **Power symbols** only join their nets.
 - **Anything else**, such as a connector, makes the run stop with a message like
   `J1 needs a simulation model.` Select the part and set **Exclude from simulation** in
@@ -46,9 +47,10 @@ settings in the form, so include any DC or AC stimulus you want to keep. For exa
 magnitude and a 2 ms transient pulse width. On a current source, `DC 2m` sets a constant 2 mA
 with no AC stimulus.
 
-With a fresh setup, the first enabled source gets the default stimulus. If it is a voltage
-source, its transient waveform is a 0–5 V pulse that is high for 2 ms of every 10 ms. Other
-unconfigured sources start at zero. Choose **Apply changes** to save the settings with that
+Settings saved with a source instance always apply. A source without them gets a fallback: with
+a fresh setup, the first enabled source gets the default stimulus. If it is a voltage source, its
+transient waveform is a 0–5 V pulse that is high for 2 ms of every 10 ms. Other unconfigured
+sources start at zero. Choose **Apply changes** to save the settings with that
 source instance.
 
 ## Run an analysis
@@ -77,7 +79,9 @@ The results controls depend on the analysis:
   - **Play** steps through the whole run in about eight seconds at **Playback speed** 1×. The
     speed ranges from 0.01× to 8×.
   - **Replay** starts again from the beginning.
-  - **Jump to fall** moves just past a pulse source's first falling edge.
+  - **Jump to fall** appears when a pulse source's first falling edge lies inside the run. It
+    moves the cursor 2.5% of the run past that edge, so with a long run and a short pulse period
+    the cursor can land several pulses later.
 - **DC sweep** and **AC response:** the slider chooses a sample and shows its source level or
   frequency. An AC result also animates the phase, one cycle every three seconds at 1×.
 - **DC operating point:** **Pause flow** and **Resume flow** stop and restart the current
@@ -101,7 +105,8 @@ expression syntax, including quoting, see the
 
 **Waveforms** opens a chart of one probe in a split pane, and **Detach waveforms** opens it in a
 separate window. Choose the probe from the list above the chart. For a transient result,
-**FFT** shows the spectrum instead. The chart's cursor marks the instant shown on the schematic.
+**FFT** shows the spectrum instead. Outside the FFT view, the chart's cursor marks the instant
+or sample shown on the schematic.
 
 ## Save and share the setup
 
