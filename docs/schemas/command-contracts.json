@@ -12914,6 +12914,19 @@
         "type": "object"
       }
     },
+    "pcb.export_specctra_dsn": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.fanout_pads": {
       "params": {
         "additionalProperties": false,
