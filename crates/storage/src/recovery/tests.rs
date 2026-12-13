@@ -781,6 +781,28 @@ fn a_snapshot_can_restore_the_base_when_the_journal_records_later_edits() {
 
 /// A recorder's snapshot holds the session's current state with an empty journal after it, the
 /// saved project is untouched, and discarding the recorder deletes the entry.
+/// A test that runs a child process holds the lock interlock until the child is reaped. A
+/// discard in another test meanwhile must still remove its entry within its own deadline.
+#[test]
+fn discard_removes_the_entry_while_a_test_runs_a_child() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("recovery");
+    let recorder = Arc::new(JournalRecorder::start(dir.clone(), "entry".to_owned()).unwrap());
+    let mut session = Session::default();
+    session.observe_edits(Some(recorder.clone()));
+    session.apply("project.new", &json!({"name":"Discarded"})).unwrap();
+    recorder.sync().unwrap();
+    session.observe_edits(None);
+    assert!(entry_file(&dir, "entry", "lock").exists());
+
+    let spawning = crate::spawning();
+    let discarded = Arc::into_inner(recorder).unwrap().discard();
+    drop(spawning);
+    discarded.unwrap();
+    let left: Vec<_> = fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, vec![std::ffi::OsString::from(".entries.lock")], "only the folder gate stays after discarding");
+}
+
 #[test]
 fn a_recorder_snapshot_holds_the_current_state() {
     let work = tempfile::tempdir().unwrap();

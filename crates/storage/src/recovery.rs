@@ -1396,6 +1396,12 @@ where
     prune_with_hooks(dir, retention, scan_limit, discover, |_| {}, |_| {})
 }
 
+/// [`prune`] under the folder gate, with test hooks: `on_scan` runs for each candidate while its
+/// entry lock is held, and `before_delete` just before a selected entry is locked again. Keeps the
+/// `retention.max_entries` newest entries that are not older than `retention.max_age` and deletes
+/// the rest; returns how many were deleted. Only the first `scan_limit` names from `discover` are
+/// considered. A missing folder or a busy gate deletes nothing. An entry is skipped when its lock is
+/// held by a session, it is not a recovery entry, or its files changed between scan and delete.
 fn prune_with_hooks<I>(
     dir: &Path,
     retention: Retention,
