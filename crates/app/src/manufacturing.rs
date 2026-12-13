@@ -1,17 +1,52 @@
 //! Read-only package review, with independent presentation in each editor pane.
+mod check;
 mod files;
 mod pane;
 
 use crate::{Dialog, PcbApp, ViewId, canvas_camera::Camera, editor_windows};
+pub(super) use check::Checks;
 pub(super) use files::Files;
 use pcbcraft_chrome::workspace::{self, Placement, RibbonTool, ToolIcon};
-use pcbcraft_engine::board::fabrication::review::{LayerRole, Package};
+use pcbcraft_engine::board::fabrication::review::{
+    LayerRole, Mark, Package,
+    connectivity::{PadRef, Report},
+};
+use pcbcraft_engine::schematic::Point;
 use std::sync::Arc;
 
 #[derive(Debug)]
 struct Opened {
     name: String,
     package: Package,
+    /// Where each pad named by a copper plot is, so finding rows don't search the plots.
+    pads: PadLocations,
+}
+
+/// The centre of each named pad's first mark, with the index of its copper layer.
+type PadLocations = std::collections::BTreeMap<PadRef, (Point, usize)>;
+
+impl Opened {
+    /// Index the pads of a validated package. Copper layers are read in order and the first
+    /// plot that marks a pad wins.
+    fn new(name: String, package: Package) -> Self {
+        let mut pads = PadLocations::new();
+        for (index, layer) in package.layers.iter().enumerate().filter(|(_, layer)| layer.copper.is_some()) {
+            for pad in &layer.pads {
+                let Some([a, b]) = layer.marks.get(pad.marks.start).map(Mark::bounds) else { continue };
+                let center = Point { x_nm: a.x_nm.midpoint(b.x_nm), y_nm: a.y_nm.midpoint(b.y_nm) };
+                pads.entry(PadRef { reference: pad.reference.clone(), pad: pad.pin.clone() }).or_insert((center, index));
+            }
+        }
+        Self { name, package, pads }
+    }
+}
+
+/// The last connectivity check of the package shown in a review, and the session revision it
+/// checked against, so a later board or schematic edit marks it out of date.
+#[derive(Debug)]
+struct Checked {
+    revision: u64,
+    report: Report,
 }
 
 #[derive(Debug, Default)]
@@ -21,8 +56,9 @@ pub(super) struct State {
     failure: Option<String>,
     visible: Vec<bool>,
     camera: Camera,
-    highlighted: Option<pcbcraft_engine::schematic::Point>,
+    highlighted: Option<Point>,
     tab: usize,
+    connectivity: Option<Checked>,
 }
 
 impl State {
@@ -64,6 +100,7 @@ impl State {
         self.opened = Some(opened);
         self.highlighted = None;
         self.failure = None;
+        self.connectivity = None;
         self.fit();
     }
 
@@ -79,9 +116,11 @@ impl State {
         Ok(())
     }
 
-    /// Expose the same verified drill tool counts, findings and layer visibility as the pane.
+    /// Expose the same verified drill tool counts, findings, layer visibility and last
+    /// connectivity report, with the session revision it checked, as the pane, and whether a
+    /// package read or a connectivity check for this pane is running.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn inspect(&self, files: &Files, id: ViewId) -> serde_json::Value {
+    pub(super) fn inspect(&self, files: &Files, checks: &Checks, id: ViewId) -> serde_json::Value {
         let package = self.opened.as_ref().map(|opened| {
             serde_json::json!({
                 "filename": opened.name,
@@ -93,7 +132,8 @@ impl State {
                 "findings": opened.package.findings,
             })
         });
-        serde_json::json!({"package": package, "error": self.failure, "reading": files.reading(id, &self.binding)})
+        let connectivity = self.connectivity.as_ref().map(|checked| serde_json::json!({"revision": checked.revision, "report": checked.report}));
+        serde_json::json!({"package": package, "error": self.failure, "reading": files.reading(id, &self.binding), "checking": checks.checking(id, &self.binding), "connectivity": connectivity})
     }
 }
 
@@ -138,8 +178,51 @@ impl PcbApp {
         Ok(())
     }
 
-    /// Install a result only in the review that started it, including when that pane is inactive.
+    /// Start checking the package shown in review `id` against the project's board with the
+    /// checker behind `pcb.check_fabrication_connectivity`. The pane already holds the verified
+    /// package, so the check reuses it instead of rereading the ZIP. The expected nets are read
+    /// here, at the current revision; the copper comparison, which can take seconds on a large
+    /// board, runs on a worker and [`Self::poll_manufacturing`] installs its report. Edits
+    /// nothing. Fails, leaving any earlier report, without a project, board, Manufacturing pane
+    /// or open package, or while another check runs. The browser has no worker for the
+    /// comparison, so it refuses there instead of freezing the page.
+    pub(super) fn check_package_connectivity(&mut self, ctx: &egui::Context, id: ViewId) -> Result<(), String> {
+        if crate::IN_BROWSER {
+            return Err(CHECK_NEEDS_DESKTOP.into());
+        }
+        if self.manufacturing_checks.busy() {
+            return Err("Finish the current connectivity check first.".into());
+        }
+        let project = self.session.project().ok_or("Open a project with a board first.")?;
+        let board = project.board_target().and_then(|target| project.board_view(target)).ok_or("Create a board before checking connectivity.")?;
+        let revision = self.session.revision();
+        let state = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()).ok_or("Choose a Manufacturing pane.")?;
+        let opened = state.opened.clone().ok_or("Open a fabrication ZIP first.")?;
+        let prepared = board.prepare_fabrication_check(&opened.package);
+        self.manufacturing_checks.start(ctx, id, &state.binding, opened, revision, prepared)?;
+        state.failure = None;
+        Ok(())
+    }
+
+    /// Install finished work only in the review that started it, including when that pane is
+    /// inactive. A connectivity report is dropped when its pane closed or now shows a different
+    /// package; one checked before a later edit is installed and shown as out of date.
     pub(super) fn poll_manufacturing(&mut self, ctx: &egui::Context) {
+        if let Some(finished) = self.manufacturing_checks.poll() {
+            if let Some(state) = self
+                .views
+                .view_mut(finished.owner)
+                .and_then(|view| view.manufacturing.as_mut())
+                .filter(|state| Arc::ptr_eq(&state.binding, &finished.binding))
+                .filter(|state| state.opened.as_ref().is_some_and(|opened| Arc::ptr_eq(opened, &finished.package)))
+            {
+                match finished.report {
+                    Ok(report) => state.connectivity = Some(Checked { revision: finished.revision, report }),
+                    Err(error) => state.failure = Some(error),
+                }
+            }
+            self.repaint_editors(ctx);
+        }
         let Some((id, binding, completion)) = self.manufacturing_files.poll() else { return };
         let Some(state) = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()).filter(|state| Arc::ptr_eq(&state.binding, &binding))
         else {
@@ -212,11 +295,15 @@ impl PcbApp {
         let mut tab = state.tab;
         let docked = self.views.host == self.views.main;
         let ready = !self.manufacturing_files.busy();
+        let checking = self.manufacturing_checks.busy();
         let latest = self.fabrication_exports.latest(&self.session).map(std::path::Path::to_owned);
+        let board = self.session.project().and_then(|project| project.board_target()).is_some();
         let mut open = vec![setup, tool(ToolIcon::Shared("folder"), "Open ZIP", "Open a PCBcraft fabrication ZIP", ready)];
         if latest.is_some() {
             open.push(tool(ToolIcon::Outputs, "Last export", "Open the last saved fabrication ZIP", ready));
         }
+        let check = open.len();
+        open.push(check_tool(crate::IN_BROWSER, loaded && board && !checking));
         let view = [
             tool(ToolIcon::Fit, "Fit", "Fit fabrication artwork", loaded),
             RibbonTool {
@@ -236,7 +323,7 @@ impl PcbApp {
             "Manufacturing",
             &["Review", "View"],
             &mut tab,
-            workspace::Workspaces { entries: &entries, search: search.as_deref(), ..crate::WORKSPACES },
+            workspace::Workspaces { entries: &entries, search: Some(&search), ..crate::WORKSPACES },
             &[],
             |ui, shown| {
                 if shown == 0 {
@@ -264,6 +351,13 @@ impl PcbApp {
         }
         match package_action {
             Some(0) => self.begin_output_setup(),
+            Some(action) if action == check => {
+                if let Err(error) = self.check_package_connectivity(ui.ctx(), id)
+                    && let Some(state) = self.views.active.manufacturing.as_mut()
+                {
+                    state.failure = Some(error);
+                }
+            }
             Some(action) => {
                 if let Err(error) = self.open_fabrication_package(ui.ctx(), id, if action == 1 { None } else { latest })
                     && let Some(state) = self.views.active.manufacturing.as_mut()
@@ -273,7 +367,6 @@ impl PcbApp {
             }
             None => {}
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if response.search {
             self.open_command_search(ui.ctx());
         }
@@ -283,6 +376,36 @@ impl PcbApp {
     }
 }
 
+/// Why Check connectivity is disabled in the browser.
+const CHECK_NEEDS_DESKTOP: &str = "Check connectivity needs the desktop app";
+
+/// The Check connectivity command, enabled when `ready`. In the browser it is always disabled and
+/// its tooltip and accessible name say why: the comparison would block the page.
+fn check_tool(in_browser: bool, ready: bool) -> RibbonTool<'static> {
+    let description = if in_browser { CHECK_NEEDS_DESKTOP } else { "Check the package copper against the schematic nets" };
+    tool(ToolIcon::Erc, "Check connectivity", description, ready && !in_browser)
+}
+
 fn tool<'a>(icon: ToolIcon, label: &'a str, description: &'static str, enabled: bool) -> RibbonTool<'a> {
     RibbonTool { icon, label, description, shortcut: "", enabled, active: false, menu_check: None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The browser disables Check connectivity with its reason, whatever is open; the desktop
+    /// enables it when a package and board are ready and no check runs.
+    #[test]
+    fn check_connectivity_is_disabled_with_a_reason_in_the_browser() {
+        for ready in [false, true] {
+            let browser = check_tool(true, ready);
+            assert!(!browser.enabled);
+            assert_eq!(browser.description, CHECK_NEEDS_DESKTOP);
+            let desktop = check_tool(false, ready);
+            assert_eq!(desktop.enabled, ready);
+            assert_ne!(desktop.description, CHECK_NEEDS_DESKTOP);
+            assert_eq!(desktop.label, browser.label, "the live handle is the same on both");
+        }
+    }
 }

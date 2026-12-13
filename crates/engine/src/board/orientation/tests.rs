@@ -592,10 +592,7 @@ fn oriented_footprint_with_npth_round_trip() {
     mounted["assembly_label"] = json!({"rotation": 90});
     let mut old_oriented = mounted.clone();
     old_oriented["format"] = json!(ORIENTATION_FORMAT);
-    refused(
-        read_saved(old_oriented.to_string().as_bytes()),
-        "assembly label settings require pcbcraft-footprint/21, pcbcraft-footprint/22 or pcbcraft-footprint/23",
-    );
+    refused(read_saved(old_oriented.to_string().as_bytes()), "assembly label settings require footprint format 21 or 22");
     let parsed = read_saved(mounted.to_string().as_bytes()).unwrap();
     assert_eq!(parsed.non_plated_holes.len(), 1);
     assert_eq!(parsed.orientation.as_ref().unwrap().pin_1.as_deref(), Some("1"));

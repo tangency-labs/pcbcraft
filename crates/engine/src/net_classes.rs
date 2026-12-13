@@ -6,9 +6,11 @@ mod resolve;
 mod tests;
 
 use crate::{Project, board::track};
-pub(crate) use commands::{parse_set, rules_schema, set_schema};
+pub(crate) use commands::{parse_set, parse_thermal, rules_schema, set_schema, thermal_schema};
 pub(crate) use resolve::pair_clearance;
-pub use resolve::{Conflict, Contribution, ContributionStatus, PairResolution, Resolution, Source};
+pub use resolve::{
+    Conflict, Contribution, ContributionStatus, PairResolution, Resolution, Source, ThermalContribution, ThermalResolution, ThermalSetting,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -138,6 +140,47 @@ impl Property {
 /// Sparse authored intent. Omission means no opinion; zero is an explicit supported value.
 pub type Rules = BTreeMap<Property, i64>;
 
+/// Catalog format written when no class carries thermal settings.
+pub const FORMAT: &str = "pcbcraft-net-classes/1";
+/// Catalog format written only when at least one class carries thermal settings. It is
+/// [`FORMAT`] plus the optional `thermal` object on a definition, so builds that know only
+/// format 1 refuse the settings by version instead of dropping them.
+pub const THERMAL_FORMAT: &str = "pcbcraft-net-classes/2";
+
+/// Sparse class thermal intent for pads that join a zone of a net in the class. It mirrors the
+/// zone's own `connection`, `thermal_gap_nm` and `spoke_width_nm` settings, which it replaces for
+/// those pads; pad and footprint overrides still win. Omission means no class opinion. Spoke
+/// angle is pad-relative and stays a pad or footprint setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Thermal {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub connection: Option<crate::board::zones::Connection>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub thermal_gap_nm: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub spoke_width_nm: Option<i64>,
+}
+
+impl Thermal {
+    /// Whether the class has no thermal opinion; such a definition omits the `thermal` field.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Refuse thermal lengths outside the range a zone accepts for the same settings, so a class
+/// value can always stand in for the zone's own. An empty set is valid and means no opinion.
+pub fn validate_thermal(thermal: &Thermal) -> Result<(), String> {
+    let range = track::MIN_WIDTH_NM..=track::MAX_WIDTH_NM;
+    for (name, value) in [("thermal_gap_nm", thermal.thermal_gap_nm), ("spoke_width_nm", thermal.spoke_width_nm)] {
+        if value.is_some_and(|value| !range.contains(&value)) {
+            return Err(format!("{name} must be integer nanometres from {} to {}.", range.start(), range.end()));
+        }
+    }
+    Ok(())
+}
+
 /// One independently revisioned rule set, addressed by UUID rather than display name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -150,6 +193,9 @@ pub struct Definition {
     /// Electrical values authored on this class, independent of dimensional routing rules.
     #[serde(default, skip_serializing_if = "crate::nets::intent::IntentV1::is_empty", deserialize_with = "crate::nets::intent::stored")]
     pub(crate) authored_intent: crate::nets::intent::IntentV1,
+    /// Zone connection intent for pads of this class's nets; stored only in [`THERMAL_FORMAT`].
+    #[serde(default, skip_serializing_if = "Thermal::is_empty")]
+    pub thermal: Thermal,
 }
 
 /// Reject repeated dimensional keys before JSON decoding can silently replace authored intent.
@@ -186,7 +232,7 @@ pub struct Catalog {
 
 impl Default for Catalog {
     fn default() -> Self {
-        Self { format: "pcbcraft-net-classes/1".into(), definitions: Vec::new() }
+        Self { format: FORMAT.into(), definitions: Vec::new() }
     }
 }
 
@@ -234,10 +280,29 @@ impl Catalog {
         self.definitions.iter().any(|class| !class.authored_intent.is_empty())
     }
 
-    /// Validate the complete bounded catalog before adoption. Duplicate IDs never overwrite records.
+    /// Whether any class carries thermal settings, which select [`THERMAL_FORMAT`].
+    pub fn has_thermal(&self) -> bool {
+        self.definitions.iter().any(|class| !class.thermal.is_empty())
+    }
+
+    /// The oldest catalog format that expresses the content: [`THERMAL_FORMAT`] when any class
+    /// carries thermal settings, otherwise [`FORMAT`], so catalogs without them keep their bytes.
+    pub fn content_format(&self) -> &'static str {
+        if self.has_thermal() { THERMAL_FORMAT } else { FORMAT }
+    }
+
+    /// Validate the complete bounded catalog before adoption. Duplicate IDs never overwrite
+    /// records. The stored format must be the one its content selects: format 2 requires a class
+    /// with thermal settings and format 1 refuses them, so each catalog has one encoding.
     pub fn validate(&self) -> Result<(), String> {
-        crate::named_catalog::validate(&self.format, "pcbcraft-net-classes/1", "net-class", "class", &self.definitions)?;
-        self.definitions.iter().try_for_each(|class| validate_rules(&class.rules))
+        if self.format == FORMAT && self.has_thermal() {
+            return Err(format!("Class thermal settings require {THERMAL_FORMAT}."));
+        }
+        if self.format == THERMAL_FORMAT && !self.has_thermal() {
+            return Err(format!("Unsupported net-class format: {THERMAL_FORMAT} requires class thermal settings."));
+        }
+        crate::named_catalog::validate(&self.format, self.content_format(), "net-class", "class", &self.definitions)?;
+        self.definitions.iter().try_for_each(|class| validate_rules(&class.rules).and_then(|()| validate_thermal(&class.thermal)))
     }
 
     /// Resolve an exact class identity. Names and vector positions are never lookup authority.

@@ -1949,7 +1949,7 @@ pub(super) fn carry_copper(before: &Project, next: &mut Project, moved: &BTreeSe
 
 /// Update attached track ends in a private placement candidate before validating its contacts.
 /// Returns the installed tracks; without a board view nothing is carried and the list is empty.
-fn install_carried_tracks(before: &Project, next: &mut Project, moved: &BTreeSet<String>) -> Result<DraggedTracks, CommandError> {
+pub(super) fn install_carried_tracks(before: &Project, next: &mut Project, moved: &BTreeSet<String>) -> Result<DraggedTracks, CommandError> {
     let Some(target) = before.board_target() else { return Ok(DraggedTracks::default()) };
     let none = DraggedTracks { board: Some(target.board), tracks: Vec::new() };
     let (Some(old), Some(new)) = (before.board_view(target), next.board_view(target)) else { return Ok(none) };

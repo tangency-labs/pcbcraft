@@ -125,7 +125,7 @@ that centered rectangle at its separately calculated height.
 
 An exposed thermal pad usually needs a windowed stencil: several smaller paste
 openings with webs between them instead of one opening over the whole land.
-In `pcbcraft-footprint/15`, `pcbcraft-footprint/21`, `pcbcraft-footprint/22` and `pcbcraft-footprint/23`, a pad's `pad_stack` can list them as `mounting_paste_openings` and
+In `pcbcraft-footprint/15` and `pcbcraft-footprint/21` through `/24`, a pad's `pad_stack` can list them as `mounting_paste_openings` and
 `opposite_paste_openings`. Each list holds 2 to 64 openings in the same
 `geometry` and `offset` form as a single `mounting_paste` shape, with the
 offset measured from the pad centre in footprint-local nanometres. The
@@ -159,11 +159,11 @@ refuses a revision whose pads list openings, before or after the change, until
 it can describe a change to them.
 
 Historical `pcbcraft-footprint/15` keeps every format 14 feature and
-requires a list. Historical `pcbcraft-footprint/21`, `pcbcraft-footprint/22` and newly written
-[`pcbcraft-footprint/23`](footprint-schema.md) definitions carry the lists optionally;
+requires a list. Historical `pcbcraft-footprint/21` and newly written
+[`pcbcraft-footprint/22`](footprint-schema.md), `/23` and `/24` definitions carry the lists optionally;
 existing files keep their format and bytes. The reader refuses a list under
 format 14 or earlier, and refuses format 15 without one. Editor drafts with a list use
-`pcbcraft-library-item/11` (or `/13` with courtyard height metadata, or `/14` with castellated pads). A board-local **Pad Properties** override carries
+`pcbcraft-library-item/11` (or `/13` when they also carry courtyard height metadata, `/16` with filled silkscreen artwork, and `/17` with castellated pads). A board-local **Pad Properties** override carries
 its own copy of the pad stack, openings included; a board with such an
 override is saved as `pcbcraft-board/67` (see
 [native project storage](../formats/native-project-storage.md#current-board-records)).

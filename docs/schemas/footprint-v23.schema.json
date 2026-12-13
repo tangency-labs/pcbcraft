@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:pcbcraft:schema:footprint:23",
   "title": "PCBcraft canonical published footprint definition, format 23",
-  "description": "The current footprint write format: format 22 plus optional castellated circular plated through-hole pads. The engine checks the label stroke against its height, height order, and geometry and reference relationships.",
+  "description": "Format 22 plus solid fill on closed silkscreen artwork: a rectangle, circle or closed polyline. This format requires at least one such fill, so a definition without one is written in format 22. The engine also checks that each filled outline lies within the footprint bounds and does not cross itself.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -14,7 +14,8 @@
     "license",
     "source",
     "pads",
-    "graphics"
+    "graphics",
+    "artwork"
   ],
   "dependentRequired": {
     "reference_offset": [
@@ -24,80 +25,6 @@
       "assets"
     ]
   },
-  "anyOf": [
-    {
-      "required": [
-        "reference_images"
-      ]
-    },
-    {
-      "properties": {
-        "pads": {
-          "minItems": 1
-        }
-      }
-    },
-    {
-      "required": [
-        "non_plated_holes"
-      ]
-    },
-    {
-      "required": [
-        "layer_artwork"
-      ]
-    },
-    {
-      "required": [
-        "artwork"
-      ]
-    },
-    {
-      "required": [
-        "silkscreen"
-      ]
-    },
-    {
-      "required": [
-        "outline_cutouts"
-      ]
-    },
-    {
-      "required": [
-        "outline_segments"
-      ]
-    },
-    {
-      "required": [
-        "rule_areas"
-      ]
-    },
-    {
-      "required": [
-        "mechanical_slots"
-      ]
-    },
-    {
-      "required": [
-        "fields"
-      ],
-      "properties": {
-        "fields": {
-          "contains": {
-            "required": [
-              "layer",
-              "visible"
-            ],
-            "properties": {
-              "visible": {
-                "const": true
-              }
-            }
-          }
-        }
-      }
-    }
-  ],
   "properties": {
     "format": {
       "const": "pcbcraft-footprint/23"
@@ -127,7 +54,23 @@
       "$ref": "urn:pcbcraft:schema:footprint:22#/properties/graphics"
     },
     "artwork": {
-      "$ref": "urn:pcbcraft:schema:footprint:22#/properties/artwork"
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "anyOf": [
+          {
+            "$ref": "urn:pcbcraft:schema:footprint:22#/$defs/artwork"
+          },
+          {
+            "$ref": "#/$defs/filled_silkscreen_artwork"
+          }
+        ]
+      },
+      "contains": {
+        "$ref": "#/$defs/filled_silkscreen_artwork"
+      },
+      "description": "Format 22 artwork, where at least one item is a solid-filled closed silkscreen shape. Fill is refused on every other purpose and on open shapes."
     },
     "silkscreen": {
       "$ref": "urn:pcbcraft:schema:footprint:22#/properties/silkscreen"
@@ -141,20 +84,8 @@
     "orientation": {
       "$ref": "urn:pcbcraft:schema:footprint:22#/properties/orientation"
     },
-    "assembly_label": {
-      "$ref": "urn:pcbcraft:schema:footprint:22#/properties/assembly_label"
-    },
-    "courtyard_required": {
-      "$ref": "urn:pcbcraft:schema:footprint:22#/properties/courtyard_required"
-    },
     "pads": {
-      "type": "array",
-      "minItems": 0,
-      "maxItems": 1024,
-      "items": {
-        "$ref": "#/$defs/pad"
-      },
-      "description": "Format 22 pads plus an optional castellated flag on circular plated through-hole pads. A per-layer pad stack carries any opposite-face land; legacy opposite_copper is not written."
+      "$ref": "urn:pcbcraft:schema:footprint:22#/properties/pads"
     },
     "user_layers": {
       "$ref": "urn:pcbcraft:schema:footprint:22#/properties/user_layers"
@@ -194,180 +125,71 @@
     },
     "rule_areas": {
       "$ref": "urn:pcbcraft:schema:footprint:22#/properties/rule_areas"
+    },
+    "assembly_label": {
+      "$ref": "urn:pcbcraft:schema:footprint:22#/properties/assembly_label"
+    },
+    "courtyard_required": {
+      "$ref": "urn:pcbcraft:schema:footprint:22#/properties/courtyard_required"
     }
   },
   "$defs": {
-    "pad": {
+    "filled_silkscreen_artwork": {
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "number",
-        "center",
-        "width_nm",
-        "height_nm",
-        "rotation",
-        "shape",
-        "copper"
+        "purpose",
+        "graphic"
       ],
       "properties": {
-        "number": {
-          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/terminal_id"
+        "purpose": {
+          "const": "silkscreen"
         },
-        "center": {
-          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
-        },
-        "width_nm": {
-          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
-        },
-        "height_nm": {
-          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
-        },
-        "rotation": {
-          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/rotation"
-        },
-        "shape": {
-          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/pad_shape"
-        },
-        "copper": {
-          "enum": [
-            "component_side",
-            "all_copper"
-          ]
-        },
-        "corner_radius_nm": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 50000000
-        },
-        "drill_nm": {
-          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
-        },
-        "pad_stack": {
-          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad_stack"
-        },
-        "machining": {
-          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/machining_operations"
-        },
-        "plated_slot": {
-          "$ref": "urn:pcbcraft:schema:footprint:5#/$defs/slotted_pad/properties/plated_slot"
-        },
-        "process": {
-          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/process"
-        },
-        "castellated": {
-          "const": true
-        }
-      },
-      "allOf": [
-        {
-          "not": {
-            "required": [
-              "drill_nm",
-              "plated_slot"
-            ]
-          }
-        },
-        {
-          "if": {
-            "anyOf": [
-              {
-                "required": [
-                  "drill_nm"
-                ]
-              },
-              {
-                "required": [
-                  "plated_slot"
-                ]
-              }
-            ]
-          },
-          "then": {
-            "properties": {
-              "copper": {
-                "const": "all_copper"
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "required": [
-              "castellated"
-            ]
-          },
-          "then": {
-            "required": [
-              "drill_nm"
-            ],
-            "properties": {
-              "copper": {
-                "const": "all_copper"
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "required": [
-              "machining"
-            ]
-          },
-          "then": {
-            "required": [
-              "drill_nm"
-            ]
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "shape": {
-                "const": "rounded_rectangle"
-              }
-            }
-          },
-          "then": {
-            "required": [
-              "corner_radius_nm"
-            ],
-            "properties": {
-              "corner_radius_nm": {
-                "minimum": 1
-              }
-            }
-          },
-          "else": {
-            "properties": {
-              "corner_radius_nm": {
-                "const": 0
-              }
-            }
-          }
-        },
-        {
-          "description": "A component-side pad has no opposite-face copper land, so only a pad on all copper layers can list opposite-face paste openings.",
-          "if": {
-            "required": [
-              "pad_stack"
-            ],
-            "properties": {
-              "pad_stack": {
-                "required": [
-                  "opposite_paste_openings"
-                ]
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "copper": {
-                "const": "all_copper"
-              }
+        "graphic": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "geometry",
+            "stroke_nm",
+            "fill"
+          ],
+          "properties": {
+            "geometry": {
+              "oneOf": [
+                {
+                  "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/artwork/properties/graphic/properties/geometry/oneOf/1"
+                },
+                {
+                  "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/artwork/properties/graphic/properties/geometry/oneOf/2"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/artwork/properties/graphic/properties/geometry/oneOf/4"
+                    },
+                    {
+                      "properties": {
+                        "closed": {
+                          "const": true
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            "stroke_nm": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2000000,
+              "description": "Outline width; zero fills without an outline."
+            },
+            "fill": {
+              "const": "solid"
             }
           }
         }
-      ]
+      }
     }
   }
 }

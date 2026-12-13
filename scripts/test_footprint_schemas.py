@@ -39,6 +39,35 @@ class FootprintSchemaTests(unittest.TestCase):
         for invalid in ([], None, [dict(hole, number="1")], [dict(hole, diameter_nm=0)], [hole] * 129):
             self.assertFalse(validator.is_valid(dict(value, non_plated_holes=invalid)))
 
+    def test_format_23_requires_filled_closed_silkscreen_artwork(self):
+        """Accept solid fill only on closed silkscreen shapes, and only in format 23."""
+        schemas = [json.loads((ROOT / f"docs/schemas/footprint-v{n}.schema.json").read_text()) for n in (10, 14, 15, 21, 22, 23)]
+        registry = Registry().with_resources((schema["$id"], Resource.from_contents(schema)) for schema in [self.schema, *schemas])
+        v22 = Draft202012Validator(schemas[-2], registry=registry)
+        v23 = Draft202012Validator(schemas[-1], registry=registry)
+        points = [{"x_nm": -1700000, "y_nm": -1500000}, {"x_nm": -1100000, "y_nm": -1500000}, {"x_nm": -1700000, "y_nm": -900000}]
+
+        def mark(fill, purpose="silkscreen", closed=True, stroke_nm=120000):
+            geometry = {"type": "polyline", "points": points, "closed": closed}
+            return {"purpose": purpose, "graphic": {"geometry": geometry, "stroke_nm": stroke_nm, "fill": fill}}
+
+        outline = dict(self.definition, format="pcbcraft-footprint/22", artwork=[mark("none")])
+        v22.validate(outline)
+        self.assertFalse(v23.is_valid(dict(outline, format="pcbcraft-footprint/23")), "format 23 needs a fill")
+        filled = dict(outline, format="pcbcraft-footprint/23", artwork=[mark("solid", stroke_nm=0), mark("none")])
+        v23.validate(filled)
+        self.assertFalse(v22.is_valid(dict(filled, format="pcbcraft-footprint/22")))
+        courtyard = dict(mark("none", purpose="courtyard"), height_min_nm=0, height_max_nm=1200000)
+        v23.validate(dict(filled, artwork=[mark("solid"), courtyard], courtyard_required=True))
+        self.assertFalse(v23.is_valid(dict(filled, artwork=[dict(mark("solid"), height_max_nm=1200000)])), "only courtyards have heights")
+        rectangle = {"purpose": "silkscreen", "graphic": {
+            "geometry": {"type": "rectangle", "min": {"x_nm": 0, "y_nm": 0}, "max": {"x_nm": 10, "y_nm": 10}}, "stroke_nm": 0, "fill": "solid"}}
+        circle = {"purpose": "silkscreen", "graphic": {
+            "geometry": {"type": "circle", "center": {"x_nm": 0, "y_nm": 0}, "radius_nm": 300000}, "stroke_nm": 100000, "fill": "solid"}}
+        v23.validate(dict(filled, artwork=[rectangle, circle]))
+        for invalid in (mark("solid", purpose="fabrication"), mark("solid", closed=False), mark("background")):
+            self.assertFalse(v23.is_valid(dict(filled, artwork=[invalid])), invalid)
+
     def test_assembly_label_is_optional_in_format_21(self):
         """Accept format 21 with or without assembly label settings and keep the record closed."""
         schemas = [json.loads((ROOT / f"docs/schemas/footprint-v{n}.schema.json").read_text()) for n in (4, 5, 6, 7, 8, 9, 10, 14, 15, 21)]
@@ -379,11 +408,11 @@ for (const item of cases) {
                     result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
                     self.assertEqual(result.returncode, 1)
 
-    def test_castellated_format_23_schema(self):
-        """Format 23 accepts optional castellated circular plated through-hole pads and rejects invalid uses."""
+    def test_castellated_format_24_schema(self):
+        """Format 24 requires at least one castellated circular plated through-hole pad and rejects invalid uses."""
         import tempfile
         value = copy.deepcopy(self.definition)
-        value["format"] = "pcbcraft-footprint/23"
+        value["format"] = "pcbcraft-footprint/24"
         value["pads"] = [
             {
                 "number": "1",
@@ -403,10 +432,13 @@ for (const item of cases) {
             result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 
-            # Format 23 also retains format 22 courtyard height bands and courtyard_required.
+            # Format 24 retains format 22 courtyard height bands, courtyard_required, and optional format 23 filled silkscreen.
             with_heights = copy.deepcopy(value)
             square = {"type": "rectangle", "min": {"x_nm": -1000000, "y_nm": -1000000}, "max": {"x_nm": 1000000, "y_nm": 1000000}}
-            with_heights["artwork"] = [{"purpose": "courtyard", "graphic": {"geometry": square, "stroke_nm": 50000, "fill": "none"}, "height_min_nm": 0, "height_max_nm": 1200000}]
+            with_heights["artwork"] = [
+                {"purpose": "courtyard", "graphic": {"geometry": square, "stroke_nm": 50000, "fill": "none"}, "height_min_nm": 0, "height_max_nm": 1200000},
+                {"purpose": "silkscreen", "graphic": {"geometry": square, "stroke_nm": 0, "fill": "solid"}},
+            ]
             with_heights["courtyard_required"] = True
             path.write_text(json.dumps(with_heights))
             result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
@@ -456,22 +488,22 @@ for (const item of cases) {
                 result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
                 self.assertEqual(result.returncode, int(explicit_false), result.stderr)
 
-            # Format 23 is the current write format and accepts footprints without castellated pads.
+            # Format 24 requires at least one castellated pad.
             no_flag = copy.deepcopy(value)
             del no_flag["pads"][0]["castellated"]
             path.write_text(json.dumps(no_flag))
             result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.returncode, 1)
 
-            # Historical formats 21 and 22 reject castellated pads.
-            for old_format in ("pcbcraft-footprint/21", "pcbcraft-footprint/22"):
+            # Earlier formats 21, 22 and 23 reject castellated pads.
+            for old_format in ("pcbcraft-footprint/21", "pcbcraft-footprint/22", "pcbcraft-footprint/23"):
                 old = copy.deepcopy(value)
                 old["format"] = old_format
                 path.write_text(json.dumps(old))
                 result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 1, old_format)
 
-            # Format 23 refuses legacy opposite_copper.
+            # Format 24 refuses legacy opposite_copper.
             opposite = copy.deepcopy(value)
             opposite["pads"][0]["opposite_copper"] = {"width_nm": 1500000, "height_nm": 1500000, "rotation": 0, "shape": "circle"}
             path.write_text(json.dumps(opposite))
@@ -689,11 +721,11 @@ class Footprint14CandidateTests(unittest.TestCase):
             self.assertNotEqual(self.check(document, enable=False).returncode, 0, invalid)
 
     def test_format_21_accepts_windowed_paste_openings_without_requiring_them(self):
-        """Formats 21, 22 and 23 carry the format 15 paste openings as optional pad stack members with the same limits."""
+        """Formats 21 and 22 carry the format 15 paste openings as optional pad stack members with the same limits."""
         document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
         window = {"geometry": {"width_nm": 200000, "height_nm": 200000, "rotation": 0, "shape": "rectangle"},
                   "offset": {"x_nm": -130000, "y_nm": 0}}
-        for fmt in ("pcbcraft-footprint/21", "pcbcraft-footprint/22", "pcbcraft-footprint/23"):
+        for fmt in ("pcbcraft-footprint/21", "pcbcraft-footprint/22"):
             doc = copy.deepcopy(document)
             doc["format"] = fmt
             result = self.check(doc, enable=False)

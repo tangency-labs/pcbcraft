@@ -775,7 +775,7 @@ fn assembly_label_native_codec_round_trips_format_21() {
         downgraded["format"] = json!(format);
         assert_eq!(
             read_saved(&serde_json::to_vec(&downgraded).unwrap()).unwrap_err(),
-            "assembly label settings require pcbcraft-footprint/21, pcbcraft-footprint/22 or pcbcraft-footprint/23",
+            "assembly label settings require footprint format 21 or 22",
             "{format}"
         );
     }
@@ -861,18 +861,11 @@ fn current_format_carries_format_14_records_and_bounds_their_body() {
     assert_eq!(*read_saved(&saved).unwrap(), definition, "format 21 carries a slot and label settings");
 
     definition.format = USER_ARTWORK_FORMAT.into();
-    assert_eq!(
-        write_saved(&definition).unwrap_err(),
-        "assembly label settings require pcbcraft-footprint/21, pcbcraft-footprint/22 or pcbcraft-footprint/23"
-    );
+    assert_eq!(write_saved(&definition).unwrap_err(), "assembly label settings require footprint format 21 or 22");
     definition.assembly_label = None;
     assert_eq!(*read_saved(&write_saved(&definition).unwrap()).unwrap(), definition, "format 14 still reads without label settings");
     definition.format = ORIENTATION_FORMAT.into();
-    assert!(
-        write_saved(&definition)
-            .unwrap_err()
-            .contains("require pcbcraft-footprint/14, pcbcraft-footprint/21, pcbcraft-footprint/22 or pcbcraft-footprint/23")
-    );
+    assert!(write_saved(&definition).unwrap_err().contains("require pcbcraft-footprint/14, pcbcraft-footprint/21 or pcbcraft-footprint/22"));
 
     definition.format = CURRENT_FORMAT.into();
     definition.layer_artwork.push(Artwork::Shape {
@@ -1923,8 +1916,8 @@ fn place_castellated_board_at(item: &crate::authoring::Item, x_nm: i64, y_nm: i6
 #[test]
 fn castellated_module_edge_passes_drc_and_writes_drill_header() {
     let flagged_item = castellated_module_item(true, None);
-    assert_eq!(flagged_item.format(), "pcbcraft-library-item/14");
-    assert_eq!(flagged_item.export_native().unwrap()["format"], CURRENT_FORMAT);
+    assert_eq!(flagged_item.format(), "pcbcraft-library-item/17");
+    assert_eq!(flagged_item.export_native().unwrap()["format"], CASTELLATED_FORMAT);
 
     let flagged = place_castellated_board(&flagged_item, 0);
     let sync = flagged.check_design(&json!({})).unwrap();
@@ -2105,17 +2098,32 @@ fn castellated_validation_format_and_board_override_refusals() {
     assert!(read_saved(&serde_json::to_vec(&mixed).unwrap()).unwrap_err().contains("omit castellated"));
 
     // Wrong format with castellated pad.
-    for wrong in [ORIENTATION_FORMAT, PADSTACK_FORMAT, LAYER_PADSTACK_FORMAT, ASSEMBLY_LABEL_FORMAT, COURTYARD_HEIGHT_FORMAT] {
+    for wrong in [ORIENTATION_FORMAT, PADSTACK_FORMAT, LAYER_PADSTACK_FORMAT, ASSEMBLY_LABEL_FORMAT, CURRENT_FORMAT, FILLED_SILK_FORMAT] {
         let mut bad = valid_value.clone();
         bad["format"] = json!(wrong);
         let err = read_saved(&serde_json::to_vec(&bad).unwrap()).unwrap_err();
         assert!(err.contains("castellated"), "format {wrong} must reject castellated pad: {err}");
     }
 
-    // Current write format (format 23) also accepts footprints without castellated pads.
-    let no_cast = castellated_module_item(false, None).export_native().unwrap();
+    // Footprints without castellated pads stay in format 22 (or 23 with filled silkscreen)
+    // and format 24 without a castellated pad is refused.
+    let mut no_cast = castellated_module_item(false, None).export_native().unwrap();
     assert_eq!(no_cast["format"], CURRENT_FORMAT);
     assert!(read_saved(&serde_json::to_vec(&no_cast).unwrap()).is_ok());
+    no_cast["format"] = json!(CASTELLATED_FORMAT);
+    let err = read_saved(&serde_json::to_vec(&no_cast).unwrap()).unwrap_err();
+    assert!(err.contains("requires a castellated pad"), "{err}");
+
+    // Format 24 also allows filled silkscreen artwork alongside castellated pads.
+    let mut cast_and_fill = (*read_saved(&serde_json::to_vec(&valid_value).unwrap()).unwrap()).clone();
+    cast_and_fill.artwork.push(pin_one_mark(crate::library_graphics::Fill::Solid));
+    assert_eq!(write_format(&cast_and_fill.pads, &cast_and_fill.artwork), CASTELLATED_FORMAT);
+    let saved = write_saved(&cast_and_fill).unwrap();
+    assert_eq!(*read_saved(&saved).unwrap(), cast_and_fill);
+    cast_and_fill.pads.iter_mut().for_each(|pad| pad.castellated = false);
+    assert_eq!(write_format(&cast_and_fill.pads, &cast_and_fill.artwork), FILLED_SILK_FORMAT);
+    let stale_err = write_saved(&cast_and_fill).unwrap_err();
+    assert!(stale_err.contains("requires a castellated pad") && stale_err.contains(FILLED_SILK_FORMAT), "{stale_err}");
 
     // SMD pad marked castellated.
     let mut smd = valid_value.clone();
@@ -2219,11 +2227,11 @@ fn castellated_arc_outline_zero_copper_barrel_and_height_metadata() {
         .unwrap();
     let mut item = editor.snapshot().as_ref().clone();
     item.courtyard_required = true;
-    assert_eq!(item.format(), "pcbcraft-library-item/14");
+    assert_eq!(item.format(), "pcbcraft-library-item/17");
     let encoded = item.encode().unwrap();
     assert_eq!(Item::decode(&encoded).unwrap(), item);
     let native = item.export_native().unwrap();
-    assert_eq!(native["format"], CURRENT_FORMAT);
+    assert_eq!(native["format"], CASTELLATED_FORMAT);
     assert_eq!(native["courtyard_required"], true);
     assert_eq!(native["pads"][0]["castellated"], true);
 
@@ -2305,4 +2313,121 @@ fn castellated_arc_outline_zero_copper_barrel_and_height_metadata() {
         "{report}"
     );
     assert_eq!(json!(design_check_job_report(&outside, &json!({}))), report);
+}
+
+/// A small original pin-1 triangle beside SOT-23 pad 1, as closed silkscreen artwork.
+fn pin_one_mark(fill: crate::library_graphics::Fill) -> Artwork {
+    use crate::library_graphics::{Geometry, Graphic};
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let points = vec![point(-1_700_000, -1_500_000), point(-1_100_000, -1_500_000), point(-1_700_000, -900_000)];
+    Artwork::new(GraphicPurpose::Silkscreen, Graphic { geometry: Geometry::Polyline { points, closed: true }, stroke_nm: 120_000, fill })
+}
+
+/// Filled silkscreen needs format 23, which only a footprint with a fill writes: a footprint
+/// without one keeps writing format 22 byte for byte, and the fill reads back exactly.
+#[test]
+fn filled_silkscreen_artwork_needs_and_keeps_format_23() {
+    use crate::library_graphics::{Fill, Geometry, Graphic};
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut outlined = (*basic_components("sot23").unwrap()).clone();
+    outlined.format = CURRENT_FORMAT.into();
+    outlined.artwork.push(pin_one_mark(Fill::None));
+    assert_eq!(write_format(&outlined.pads, &outlined.artwork), CURRENT_FORMAT);
+    let unfilled = write_saved(&outlined).unwrap();
+    assert_eq!(write_saved(&read_saved(&unfilled).unwrap()).unwrap(), unfilled, "an unfilled format 22 footprint keeps its bytes");
+
+    let mut filled = outlined.clone();
+    filled.artwork[0].graphic.fill = Fill::Solid;
+    assert_eq!(filled.validate().unwrap_err(), format!("filled silkscreen artwork requires footprint format {FILLED_SILK_FORMAT}"));
+    filled.format = write_format(&filled.pads, &filled.artwork).into();
+    assert_eq!(filled.format, FILLED_SILK_FORMAT);
+    filled.validate().unwrap();
+    let bytes = write_saved(&filled).unwrap();
+    let reopened = read_saved(&bytes).unwrap();
+    assert_eq!(*reopened, filled);
+    assert_eq!(write_saved(&reopened).unwrap(), bytes);
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!((value["format"].as_str(), value["artwork"][0]["graphic"]["fill"].as_str()), (Some(FILLED_SILK_FORMAT), Some("solid")));
+    let (before, after) = (String::from_utf8(unfilled).unwrap(), String::from_utf8(bytes).unwrap());
+    let changed: Vec<_> = before.lines().zip(after.lines()).filter(|(a, b)| a != b).collect();
+    assert_eq!(changed.len(), 2, "only the format and the fill lines change: {changed:?}");
+
+    let mut stale = outlined.clone();
+    stale.format = FILLED_SILK_FORMAT.into();
+    assert!(write_saved(&stale).unwrap_err().contains("requires filled silkscreen artwork"));
+    for format in [ORIENTATION_FORMAT, USER_ARTWORK_FORMAT, WINDOWED_PASTE_FORMAT, ASSEMBLY_LABEL_FORMAT, CURRENT_FORMAT] {
+        let mut historical = filled.clone();
+        historical.format = format.into();
+        assert!(read_saved(&serde_json::to_vec(&historical).unwrap()).unwrap_err().contains(FILLED_SILK_FORMAT), "{format}");
+    }
+
+    // Format 23 keeps the courtyard heights and requirement that format 22 introduced.
+    let mut banded_fill = filled.clone();
+    banded_fill.artwork.push(banded(GraphicPurpose::Courtyard, 2_500_000, Some(0), Some(1_200_000)));
+    banded_fill.courtyard_required = true;
+    let bytes = write_saved(&banded_fill).unwrap();
+    assert_eq!(*read_saved(&bytes).unwrap(), banded_fill);
+
+    // A rectangle and a circle fill too, and a zero stroke is a fill without an outline.
+    for geometry in [
+        Geometry::Rectangle { min: point(-500_000, 1_800_000), max: point(500_000, 2_200_000) },
+        Geometry::Circle { center: point(0, -2_000_000), radius_nm: 300_000 },
+    ] {
+        let mut shape = filled.clone();
+        shape.artwork[0].graphic = Graphic { geometry, stroke_nm: 0, fill: Fill::Solid };
+        shape.validate().unwrap();
+        assert!(shape.artwork[0].graphic.paths().iter().all(|path| !shape.artwork[0].fill_triangles(path).is_empty()));
+        shape.artwork[0].graphic.fill = Fill::None;
+        shape.format = CURRENT_FORMAT.into();
+        assert_eq!(shape.validate().unwrap_err(), "Artwork without a fill needs a stroke width above zero");
+    }
+}
+
+/// Fill on anything but a closed silkscreen shape is refused with the actual reason, in either
+/// write format, rather than with the generic definition message.
+#[test]
+fn footprint_fill_refusals_name_the_actual_reason() {
+    use crate::library_graphics::{Fill, Geometry};
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut base = (*basic_components("sot23").unwrap()).clone();
+    base.artwork.push(pin_one_mark(Fill::Solid));
+    let cases = [
+        (GraphicPurpose::Fabrication, None, Fill::Solid, format!("{FILL_REFUSAL}; this is a closed fabrication polyline")),
+        (GraphicPurpose::Courtyard, None, Fill::Solid, format!("{FILL_REFUSAL}; this is a closed courtyard polyline")),
+        (
+            GraphicPurpose::Silkscreen,
+            Some(Geometry::Polyline { points: vec![point(0, 0), point(500_000, 0), point(0, 500_000)], closed: false }),
+            Fill::Solid,
+            format!("{FILL_REFUSAL}; this is an open silkscreen polyline"),
+        ),
+        (
+            GraphicPurpose::Silkscreen,
+            Some(Geometry::Line { from: point(0, 0), to: point(500_000, 0) }),
+            Fill::Solid,
+            format!("{FILL_REFUSAL}; this is a silkscreen line"),
+        ),
+        (GraphicPurpose::Silkscreen, None, Fill::Background, format!("{FILL_REFUSAL}, and only with solid fill")),
+        (
+            GraphicPurpose::Silkscreen,
+            Some(Geometry::Polyline {
+                points: vec![point(0, 0), point(1_000_000, 1_000_000), point(1_000_000, 0), point(0, 1_000_000)],
+                closed: true,
+            }),
+            Fill::Solid,
+            "Filled silkscreen artwork needs an outline that does not cross itself".into(),
+        ),
+    ];
+    for (purpose, geometry, fill, expected) in cases {
+        for format in [CURRENT_FORMAT, FILLED_SILK_FORMAT] {
+            let mut definition = base.clone();
+            definition.format = format.into();
+            let artwork = &mut definition.artwork[0];
+            artwork.purpose = purpose;
+            artwork.graphic.fill = fill;
+            if let Some(geometry) = geometry.clone() {
+                artwork.graphic.geometry = geometry;
+            }
+            assert_eq!(definition.validate().unwrap_err(), expected, "{format}");
+        }
+    }
 }
