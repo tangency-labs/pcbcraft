@@ -51,11 +51,12 @@ fn export_dxf_saves_the_drawing_the_command_writes() {
     assert_eq!(h.state().session.revision(), revision);
 }
 
-/// One file per layer is saved as a ZIP.
+/// One file per layer is saved as a ZIP when there are several.
 #[test]
 fn separate_layers_are_saved_as_a_zip() {
     let mut h = dxf_harness();
     click_ribbon(&mut h, "Export board layers as DXF", "Fabrication", "Export DXF");
+    click(&mut h, "Select all");
     h.get_by_role_and_label(egui::Role::ComboBox, "Files").click();
     h.run();
     click(&mut h, "One file per layer (ZIP)");
