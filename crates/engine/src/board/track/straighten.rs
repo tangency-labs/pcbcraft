@@ -165,7 +165,7 @@ impl Scene<'_> {
         let contour = PadContour::capsule(leg[0], leg[1], track.width_nm as f64 / 2.);
         let layers = [track.layer];
         if !self.outline.allows_copper(&contour, self.edge_clearance_nm)
-            || self.query.authority().restricted_area(&contour, &layers, Restriction::Tracks)?.is_some()
+            || self.query.authority().restricted_area(&contour, &layers, Restriction::Tracks, &self.query.objects()[source].intended_nets)?.is_some()
         {
             return Ok(false);
         }
