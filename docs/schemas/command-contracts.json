@@ -19853,6 +19853,61 @@
         "type": "object"
       }
     },
+    "pcb.round_track_corners": {
+      "params": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "radius_nm"
+            ]
+          },
+          {
+            "required": [
+              "radius_widths"
+            ]
+          }
+        ],
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "radius_nm": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "radius_widths": {
+            "exclusiveMinimum": 0,
+            "maximum": 100,
+            "type": "number"
+          },
+          "tracks": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 65536,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "expected_revision",
+          "tracks"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.route_circular_guide": {
       "params": {
         "additionalProperties": false,
@@ -25287,6 +25342,33 @@
           "board",
           "expected_revision",
           "locked"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.set_dimension_follow": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "enum": [
+              "least_movement",
+              "keep_layout"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "mode"
         ],
         "type": "object"
       }

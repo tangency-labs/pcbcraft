@@ -747,6 +747,24 @@ fn clipboard_14_coexists_with_13_standalone_board_text() {
     assert_ne!(pasted_curved.arcs[0].center, Point { x_nm: 20_000_000, y_nm: 10_000_000 });
 }
 
+/// A board with a code and Keep layout saves both under the code format, and deleting the code
+/// leaves the board in the Keep layout format.
+#[test]
+fn a_code_and_keep_layout_share_the_code_format() {
+    let mut s = session(true, false);
+    let code = add_code(&mut s, "A1");
+    s.execute("pcb.set_dimension_follow", &json!({"mode":"keep_layout","expected_revision":s.revision()})).unwrap();
+    let saved_board = |s: &Session| -> Value {
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+        serde_json::from_slice(&saved[&crate::persistence::test_board_path(&saved)]).unwrap()
+    };
+    let both = saved_board(&s);
+    assert_eq!((&both["format"], &both["dimension_follow"]), (&json!("pcbcraft-board/91"), &json!("keep_layout")));
+    s.apply(DELETE_DRAWING, &json!({"drawing":code,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(saved_board(&s)["format"], "pcbcraft-board/90");
+}
+
 /// Add a silkscreen code and return its ID.
 fn add_code(s: &mut Session, content: &str) -> Uuid {
     let layers = s.project().unwrap().boards().next().unwrap().layers();

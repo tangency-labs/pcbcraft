@@ -434,6 +434,19 @@ fn path_members_save_under_their_own_board_format() {
     assert!(reopened.board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule));
     assert_eq!(encode_documents(reopened).unwrap(), ruled);
 
+    let set_follow = |session: &mut Session, mode: &str| {
+        session.execute("pcb.set_dimension_follow", &json!({"mode":mode,"expected_revision":session.revision()})).unwrap();
+    };
+    set_follow(&mut session, "keep_layout");
+    let combined = bytes(&session);
+    let combined_board = String::from_utf8_lossy(&combined[&board(&combined)]);
+    assert!(combined_board.contains("\"format\": \"pcbcraft-board/90\""));
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
+    session.open_snapshot(reopened);
+    set_follow(&mut session, "least_movement");
+    assert_eq!(bytes(&session), ruled);
+
     session.apply(crate::SET_RULES, &json!({"board":target,"rules":null,"expected_revision":session.revision()})).unwrap();
     assert_eq!(bytes(&session), grouped);
 
