@@ -368,3 +368,90 @@ fn pair_armed_from_the_route_menu_survives_entering_the_canvas() {
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([p(0, 0)].as_slice()));
 }
+
+/// The route controls keep working while Ctrl is held to leave the grid, as for a single track.
+#[test]
+fn pair_route_keys_work_while_ctrl_bypasses_the_grid() {
+    let mut h = pair_board(true);
+    start_pair(&mut h);
+    for (x, y) in VERTICES {
+        click_board(&mut h, p(x, y));
+    }
+    h.key_press_modifiers(Modifiers::CTRL, Key::Backspace);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([p(0, 0), p(0, -2_540_000)].as_slice()));
+    h.key_press_modifiers(Modifiers::CTRL, Key::Escape);
+    h.run();
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert!(pair.tool && !pair.routing(), "Ctrl+Escape drops the route");
+}
+
+/// Choosing Pair again while a finished route is still being applied lets that route complete,
+/// and choosing it while a dimension is being placed puts the dimension tool away.
+#[test]
+fn arming_pair_keeps_a_finished_route_and_drops_the_dimension_tool() {
+    let mut h = pair_board(true);
+    h.state_mut().start_dimension();
+    h.run();
+    assert!(h.state().views.active.board.dimension.tool);
+    h.state_mut().start_route_pair();
+    h.run();
+    assert!(!h.state().views.active.board.dimension.tool);
+    assert!(h.state().views.active.board.tracks.pair.tool);
+
+    let left = footprint_at(&h, 0);
+    click_board(&mut h, pad_center(&h, &left, "2"));
+    for (x, y) in VERTICES {
+        click_board(&mut h, p(x, y));
+    }
+    let revision = h.state().session.revision();
+    let right = footprint_at(&h, PITCH);
+    let end = pad_center(&h, &right, "1");
+    hover_until_previewed(&mut h, end);
+    let pos = at(&h, end);
+    click_canvas_at(&mut h, pos);
+    for _ in 0..300 {
+        if h.state().views.active.board.tracks.committing() || h.state().session.revision() != revision {
+            break;
+        }
+        h.step();
+    }
+    for _ in 0..300 {
+        // Every attempt before the edit is published must leave it in place.
+        h.state_mut().start_route_pair();
+        if h.state().session.revision() != revision {
+            break;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(h.state().session.revision(), revision + 1, "the finished pair is published: {:?}", h.state().message);
+}
+
+/// Text left in a size field when the tool was put away is gone when the tool is chosen again,
+/// and leaving an unchanged field is not a choice of size.
+#[test]
+fn pair_size_fields_start_from_the_current_size() {
+    use crate::board_tracks::pair::Size;
+    let mut h = pair_board(true);
+    h.key_press(Key::Num6);
+    h.run();
+    let shown = h.state().views.active.board.tracks.pair.text.clone();
+    let pair = &mut h.state_mut().views.active.board.tracks.pair;
+    pair.text[0] = "9".into();
+    pair.editing[0] = true;
+    h.key_press(Key::Escape);
+    h.run();
+    h.key_press(Key::Num6);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.pair.text, shown);
+
+    let width = h.state().views.active.board.tracks.pair.size(Size::Width);
+    h.get_by_label("Differential pair track width").focus();
+    h.run();
+    assert!(h.state().views.active.board.tracks.pair.editing[0]);
+    h.get_by_label("Differential pair gap").focus();
+    h.run();
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert_eq!((pair.size(Size::Width), pair.chosen(Size::Width)), (width, None));
+}

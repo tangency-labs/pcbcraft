@@ -316,7 +316,7 @@ impl PcbApp {
 impl PcbApp {
     /// Route › Pair's width and gap fields, shown while the pair tool is armed. Each field shows
     /// the value the next preview uses, from the pair's net-class rules at pickup; text entered
-    /// and confirmed with Enter or by leaving the field becomes an explicit choice for this view,
+    /// and confirmed with Enter or by leaving the changed field becomes an explicit choice for this view,
     /// and a refused value is reported in the status bar with the field restored. Both are live
     /// targets, `routing_size:{view}:pair_width` and `routing_size:{view}:pair_gap`.
     pub(super) fn pair_size_controls(&mut self, ui: &mut egui::Ui, compact: bool) {
@@ -342,6 +342,10 @@ impl PcbApp {
             }
             if response.lost_focus() {
                 pair.editing[index] = false;
+                // Leaving a field as it was keeps following the pair's rules.
+                if pair.text[index] == units::edit_label(pair.size(size), unit) {
+                    continue;
+                }
                 if let Err(error) =
                     units::parse_length(&pair.text[index], unit).map_err(|error| error.to_string()).and_then(|value| pair.select(size, value))
                 {

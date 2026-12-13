@@ -990,15 +990,20 @@ impl PcbApp {
     }
 
     /// Arm Route › Pair (KiCad: 6) in the focused board view under the same conditions as the
-    /// route tool. Drawing, zone and measure tools are dropped first; the single-track tool and
-    /// any unfinished route are replaced.
+    /// route tool. Drawing, zone, measure and dimension tools are dropped first; the single-track
+    /// tool and any unfinished route are replaced. A finished route that is still being applied is
+    /// left to complete, and the tool does not change.
     pub(super) fn start_route_pair(&mut self) {
+        if self.views.active.board.tracks.committing() {
+            return;
+        }
         if self.views.active.workspace != Workspace::Board || self.views.active.board.editing_footprint() || !self.can_route() {
             return;
         }
         self.views.active.board.drawing.cancel();
         self.views.active.board.zones.cancel();
         self.views.active.board.measure.cancel();
+        self.views.active.board.dimension.cancel();
         self.views.active.board.tracks.start_pair();
     }
 
