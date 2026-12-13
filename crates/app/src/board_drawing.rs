@@ -612,6 +612,8 @@ pub(super) fn interact(
 /// Paint only visible layer graphics and disposable previews; selected vertices are handles,
 /// not copper pads or electrical edit selections. Physical widths scale with the camera;
 /// legacy hairlines retain their original presentation.
+/// With `dimensions`, a single selected closed non-zone drawing also shows its width, height and
+/// edge lengths in that unit, following an in-progress drag.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     painter: &egui::Painter,
@@ -623,9 +625,11 @@ pub(super) fn paint(
     hidden: &BTreeSet<String>,
     appearance: &crate::board_appearance::Appearance,
     palette: Option<&std::collections::BTreeMap<uuid::Uuid, egui::Color32>>,
+    dimensions: Option<pcbcraft_chrome::units::Unit>,
 ) {
     let layers = view.layers();
     let mut visible_fills = BTreeSet::new();
+    let mut dimensioned = None;
     for mut drawing in state.geometry(view, hidden).into_iter().filter(|drawing| !hidden.contains(&drawing.layer.to_string())) {
         if let Some(edit) = state.edit.as_ref().filter(|edit| edit.drawing.id == drawing.id) {
             drawing.points.clone_from(&edit.drag.points);
@@ -633,6 +637,10 @@ pub(super) fn paint(
             drawing = committed.clone();
         }
         let selected = state.selected.as_ref() == Some(&drawing.id.to_string()) || state.selected_many.contains(&drawing.id);
+        if dimensions.is_some() && !state.zone && drawing.closed && drawing.text.is_none() && state.selected.as_ref() == Some(&drawing.id.to_string())
+        {
+            dimensioned = Some(drawing.clone());
+        }
         let net_color = palette.and_then(|palette| {
             let zone = view.zones().iter().find(|zone| zone.id == drawing.id)?;
             (view.zone_net_state(zone.net) == "active").then(|| palette.get(&zone.net)).flatten().copied()
@@ -716,10 +724,13 @@ pub(super) fn paint(
         if !filled || stroke.is_some() {
             pcbcraft_chrome::board::drawing(painter, screen, drawing.closed, stroke, selected, false, color);
         } else if selected {
-            pcbcraft_chrome::board::drawing_vertices(painter, screen);
+            pcbcraft_chrome::board::drawing_vertices(painter, &screen, drawing.closed);
         }
     }
     state.filled_meshes.retain(|id, _| visible_fills.contains(id));
+    if let (Some(drawing), Some(unit)) = (&dimensioned, dimensions) {
+        crate::board_outline_dimensions::paint(painter, rect, camera, drawing, unit);
+    }
     if let Some(snap) = state.edit.as_ref().and_then(|edit| edit.drag.alignment) {
         (Canvas { camera, rect }).paint_guides(painter, snap);
     }

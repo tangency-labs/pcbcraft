@@ -68,6 +68,15 @@ pub const MAX_STORED_BYTES: usize = MAX_DOCUMENTS_BYTES + super::assets::MAX_MOD
 pub fn document_limit(path: &str) -> usize {
     if super::assets::is_model_asset_path(path) { super::assets::MAX_MODEL_ASSET_BYTES } else { MAX_DOCUMENT_BYTES }
 }
+/// Adds the required authored Simulation setup document to the native project.
+pub(super) const SIMULATION_SETUP_PROJECT_FORMAT: &str = "pcbcraft-project/74";
+/// Project/74 (each of its optional records still optional) plus net classes with thermal
+/// settings, which it requires. Written only while a class has them, so earlier readers report a
+/// newer file instead of an unknown class field, and other projects keep their header.
+pub(crate) const CLASS_THERMAL_PROJECT_FORMAT: &str = "pcbcraft-project/75";
+/// Project-relative file owned by an entry point with authored Simulation settings.
+pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
+const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
 const PRE_INTENT_PROJECT_FORMAT: &str = "pcbcraft-project/63";
 const PRE_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/61";
 const PRE_APPEARANCE_PROJECT_FORMAT: &str = "pcbcraft-project/62";
@@ -353,6 +362,7 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
     // A model asset that no embedded record adopted is left out, so its documents need a rewrite.
     documents.keys().all(|path| !super::assets::is_model_asset_path(path) || snapshot.asset_payload(path).is_some())
         && has_format(ENTRY_POINT, project_write_format(snapshot))
+        && (snapshot.simulation_setups.is_empty() || has_format(SIMULATION_SETUP_PATH, SIMULATION_SETUP_FORMAT))
         && snapshot.board_document_path().is_none_or(|path| has_format(&path, snapshot.board_write_format()))
         && snapshot.instances_document_path().is_none_or(|path| has_format(&path, CURRENT_INSTANCES_FORMAT))
         && snapshot.sheets.iter().all(|sheet| {
@@ -368,7 +378,7 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
 }
 
 /// Whether a native project entry point owns the top-level `variants` folder:
-/// `pcbcraft-project/69` always does, and versions 70–73 do when they carry a non-null
+/// `pcbcraft-project/69` always does, and the later model-capable formats do when they carry a non-null
 /// `assembly_variants` field.
 pub fn project_owns_variants(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -381,14 +391,39 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
         header.format == VARIANT_PROJECT_FORMAT
             || (matches!(
                 header.format.as_str(),
-                MODEL_PROJECT_FORMAT | SIMULATION_PROJECT_FORMAT | STORAGE_PROJECT_FORMAT | VARIABLE_NET_PROJECT_FORMAT
+                MODEL_PROJECT_FORMAT
+                    | SIMULATION_PROJECT_FORMAT
+                    | STORAGE_PROJECT_FORMAT
+                    | VARIABLE_NET_PROJECT_FORMAT
+                    | SIMULATION_SETUP_PROJECT_FORMAT
+                    | CLASS_THERMAL_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
+    })
+}
+
+/// Whether this entry point claims the Simulation setup member of its folder or archive:
+/// `pcbcraft-project/74` always does, and `/75` does when its `simulation_setup` field is true.
+pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Header {
+        format: String,
+        #[serde(default)]
+        simulation_setup: Option<bool>,
+    }
+    serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
+        header.format == SIMULATION_SETUP_PROJECT_FORMAT || (header.format == CLASS_THERMAL_PROJECT_FORMAT && header.simulation_setup == Some(true))
     })
 }
 
 /// Whether any placed part in the project pins a 3D model record.
 fn has_pinned_models(project: &Project) -> bool {
     project.components.values().any(|component| component.part.as_ref().is_some_and(|part| !part.resolved.models.is_empty()))
+        || substitutes_pin_models(project)
+}
+
+/// Whether a variant substitute pins a 3D model record, which the project stores with it.
+fn substitutes_pin_models(project: &Project) -> bool {
+    project.assembly_variants().iter().any(|variant| variant.substitutions.values().any(|substitute| !substitute.resolved.models.is_empty()))
 }
 
 /// Select the oldest current envelope that represents all authored data.
@@ -398,8 +433,14 @@ fn project_write_format_for(
     has_source_settings: bool,
     has_model_storage: bool,
     has_variable_names: bool,
+    has_simulation_setup: bool,
+    has_class_thermal: bool,
 ) -> &'static str {
-    if has_variable_names {
+    if has_class_thermal {
+        CLASS_THERMAL_PROJECT_FORMAT
+    } else if has_simulation_setup {
+        SIMULATION_SETUP_PROJECT_FORMAT
+    } else if has_variable_names {
         VARIABLE_NET_PROJECT_FORMAT
     } else if has_model_storage {
         STORAGE_PROJECT_FORMAT
@@ -432,6 +473,8 @@ fn project_write_format(project: &Project) -> &'static str {
         project.components.values().any(|part| part.simulation_source.is_some()),
         !project.model_storage.is_default(),
         has_variable_net_names(project),
+        !project.simulation_setups.is_empty(),
+        project.net_classes.has_thermal(),
     )
 }
 
@@ -526,8 +569,57 @@ struct ProjectDocument {
     assembly_variants: Option<Vec<Uuid>>,
     #[serde(default, deserialize_with = "present")]
     model_storage: Option<crate::part_instances::model_storage::Stored>,
+    /// Project/75 only: true when the Simulation setup document exists, otherwise omitted.
+    #[serde(default, deserialize_with = "present")]
+    simulation_setup: Option<bool>,
     sheets: Vec<SheetReference>,
     components: Vec<ComponentRecord<'static>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimulationSetupDocument {
+    format: String,
+    #[serde(deserialize_with = "unique_simulation_sheets")]
+    sheets: crate::simulation_setup::Configurations,
+}
+
+/// Read a bounded sheet map and reject duplicate UUIDs even when their JSON spellings differ.
+fn unique_simulation_sheets<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<crate::simulation_setup::Configurations, D::Error> {
+    struct SheetConfigurations;
+
+    impl<'de> serde::de::Visitor<'de> for SheetConfigurations {
+        type Value = crate::simulation_setup::Configurations;
+
+        /// Describe the JSON shape used by the Simulation document.
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of distinct Simulation sheet UUIDs")
+        }
+
+        /// Test each parsed key before reading the corresponding configuration.
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut configurations = Self::Value::new();
+            while let Some(sheet) = map.next_key::<Uuid>()? {
+                if configurations.contains_key(&sheet) {
+                    return Err(serde::de::Error::custom(format_args!("duplicate Simulation sheet UUID {sheet}")));
+                }
+                if configurations.len() >= crate::sheets::MAX_SHEETS {
+                    return Err(serde::de::Error::custom("too many Simulation sheet configurations"));
+                }
+                configurations.insert(sheet, map.next_value()?);
+            }
+            Ok(configurations)
+        }
+    }
+
+    deserializer.deserialize_map(SheetConfigurations)
+}
+
+impl Versioned for SimulationSetupDocument {
+    const NEWEST: &'static str = SIMULATION_SETUP_FORMAT;
+    fn format(&self) -> &str {
+        &self.format
+    }
 }
 
 #[derive(Deserialize)]
@@ -576,7 +668,9 @@ impl ProjectDocument {
             | MODEL_PROJECT_FORMAT
             | SIMULATION_PROJECT_FORMAT
             | STORAGE_PROJECT_FORMAT
-            | VARIABLE_NET_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | VARIABLE_NET_PROJECT_FORMAT
+            | SIMULATION_SETUP_PROJECT_FORMAT
+            | CLASS_THERMAL_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -806,7 +900,7 @@ struct BoardDocument {
 
 /// Accept only paths owned by this format. Pinned item identities must match their files on decode.
 pub fn is_document_path(path: &str) -> bool {
-    if matches!(path, ENTRY_POINT | "board.json" | LIFECYCLE_PATH)
+    if matches!(path, ENTRY_POINT | "board.json" | LIFECYCLE_PATH | SIMULATION_SETUP_PATH)
         || layout::is_board_path(path)
         || layout::is_instances_path(path)
         || layout::is_variant_path(path)
@@ -894,10 +988,38 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
     // Project/70 is the current vocabulary with pinned 3D model records and optional assembly
     // variants; project/69 requires a nonempty variant registry and forbids pinned model records.
-    // Project/73 allows scalar name substitution and carries embedded assets if configured.
-    let variable_format = project.format == VARIABLE_NET_PROJECT_FORMAT;
-    let storage_format = project.format == STORAGE_PROJECT_FORMAT || (variable_format && project.model_storage.is_some());
-    let simulation_format = variable_format || storage_format || project.format == SIMULATION_PROJECT_FORMAT;
+    // Project/73 adds variable electrical names. Project/74 adds sheet Simulation setups.
+    // Project/75 accepts every project/74 record, each of them optional, and requires a class
+    // with thermal settings; its `simulation_setup` field says whether the setup document exists.
+    let class_thermal_format = project.format == CLASS_THERMAL_PROJECT_FORMAT;
+    let variable_format = class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
+    let setup_format = match (project.format.as_str(), project.simulation_setup) {
+        (SIMULATION_SETUP_PROJECT_FORMAT, None) | (CLASS_THERMAL_PROJECT_FORMAT, Some(true)) => true,
+        (CLASS_THERMAL_PROJECT_FORMAT, Some(false)) => {
+            return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
+        }
+        (format, Some(_)) => return Err(format!("{ENTRY_POINT}: simulation_setup not allowed in {format}.")),
+        (_, None) => false,
+    };
+    let storage_format = project.format == STORAGE_PROJECT_FORMAT || ((variable_format || setup_format) && project.model_storage.is_some());
+    let simulation_format = variable_format || setup_format || storage_format || project.format == SIMULATION_PROJECT_FORMAT;
+    let simulation_setups = match (setup_format, documents.contains_key(SIMULATION_SETUP_PATH)) {
+        (true, true) => {
+            let doc: SimulationSetupDocument = parse_versioned(documents, SIMULATION_SETUP_PATH)?;
+            let bytes = std::str::from_utf8(&documents[SIMULATION_SETUP_PATH]).map_err(|error| format!("{SIMULATION_SETUP_PATH}: {error}"))?;
+            super::reject_duplicate_json_keys(bytes).map_err(|error| format!("{SIMULATION_SETUP_PATH}: {error}"))?;
+            if doc.format != SIMULATION_SETUP_FORMAT || doc.sheets.is_empty() {
+                return Err(format!("{SIMULATION_SETUP_PATH}: invalid simulation setup document."));
+            }
+            doc.sheets
+        }
+        (true, false) | (false, true) => {
+            return Err(format!(
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, require each other."
+            ));
+        }
+        (false, false) => Default::default(),
+    };
     if !simulation_format && project.components.iter().any(|part| part.simulation_source.is_some()) {
         return Err(format!("{ENTRY_POINT}: simulation source settings require {SIMULATION_PROJECT_FORMAT}."));
     }
@@ -910,7 +1032,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (required, _) => check_project_field(&project.format, "model_storage", required, !required).map(|_| Default::default())?,
     };
     if !storage_format && let Some(path) = documents.keys().find(|path| super::assets::is_model_asset_path(path)) {
-        return Err(format!("{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}."));
+        return Err(format!(
+            "{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}, {VARIABLE_NET_PROJECT_FORMAT} or {SIMULATION_SETUP_PROJECT_FORMAT} with model storage."
+        ));
     }
     let variant_format = project.format == VARIANT_PROJECT_FORMAT;
     let variant_ids = match (variant_format, model_format, project.assembly_variants.take()) {
@@ -932,7 +1056,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (false, false, None) => Vec::new(),
         _ => {
             return Err(format!(
-                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT}, {MODEL_PROJECT_FORMAT} or {STORAGE_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
+                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT}, {MODEL_PROJECT_FORMAT}, {STORAGE_PROJECT_FORMAT} or {SIMULATION_SETUP_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
             ));
         }
     };
@@ -1199,18 +1323,24 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut sheet_ids = BTreeSet::from([project.id]);
     let mut sheet_names = BTreeSet::new();
     let mut used = BTreeSet::from([ENTRY_POINT.to_owned()]);
+    if setup_format {
+        used.insert(SIMULATION_SETUP_PATH.to_owned());
+    }
     if !lifecycle.is_empty() {
         used.insert(LIFECYCLE_PATH.to_owned());
     }
     let mut assembly_variants = Vec::with_capacity(variant_ids.len());
+    // Substitutes by variant index, resolved once the pinned library records are read.
+    let mut substitute_records = Vec::new();
     for id in variant_ids {
         let path = variant_path(id);
         let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing assembly variant document"))?;
-        refuse_newer_tag(&path, bytes, crate::board::assembly::variants::FORMAT)?;
-        let variant = crate::board::assembly::variants::Variant::decode(bytes).map_err(|error| format!("{path}: {error}"))?;
+        refuse_newer_tag(&path, bytes, crate::board::assembly::variants::ENTRIES_FORMAT)?;
+        let (variant, records) = crate::board::assembly::variants::Variant::decode(bytes).map_err(|error| format!("{path}: {error}"))?;
         if variant.id != id {
             return Err(format!("{path}: variant identity does not match {ENTRY_POINT}"));
         }
+        substitute_records.extend(records.into_iter().map(|(ordinal, record)| (assembly_variants.len(), ordinal, record)));
         assembly_variants.push(variant);
         used.insert(path);
     }
@@ -1314,6 +1444,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let class_intent = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_authored_intent);
     if !current_format && (net_intent || class_intent) {
         return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
+    }
+    if class_thermal_format != net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal) {
+        return Err(format!("Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, and that format requires them."));
     }
     let has_numbers = stored_registry.is_some_and(crate::nets::Registry::has_generated_numbers);
     if !supports_part_groups {
@@ -1581,6 +1714,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         assembly_profiles: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
+        simulation_setups: Arc::default(),
         assembly_variants: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),
@@ -2467,6 +2601,35 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             selections.insert(component.id, reader.selection(record, symbol, documents, &mut used)?);
         }
     }
+    // A variant's substitute pins its own library records, shared with any component that pins
+    // the same ones; its symbol need not be one a component uses.
+    for (index, ordinal, record) in substitute_records {
+        let variant = &mut assembly_variants[index];
+        let path = variant_path(variant.id);
+        let fail = |error: String| format!("{path}: substitution of component-{ordinal}: {error}");
+        let symbol = crate::part_instances::storage::part_symbol(documents, &record.definition).map_err(fail)?;
+        let key = (symbol.library.clone(), symbol.id.clone(), symbol.revision);
+        let symbol = match symbol_copies.get(&key) {
+            Some(symbol) => Arc::clone(symbol),
+            None => {
+                let symbol_path = format!("library/symbols/{}/{}.r{}.json", key.0, key.1, key.2);
+                if !is_document_path(&symbol_path) {
+                    return Err(fail("invalid symbol identity".into()));
+                }
+                let value: serde_json::Value = parse(documents, &symbol_path)?;
+                refuse_newer_format(&symbol_path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V11)?;
+                let definition = crate::library::read_saved_copy(value).map_err(|error| format!("{symbol_path}: {error}"))?;
+                if (definition.library.as_str(), definition.id.as_str(), definition.revision()) != (key.0.as_str(), key.1.as_str(), key.2) {
+                    return Err(format!("{symbol_path}: saved symbol identity does not match its file name"));
+                }
+                used.insert(symbol_path);
+                symbol_copies.insert(key, Arc::clone(&definition));
+                definition
+            }
+        };
+        let selection = reader.selection(record, symbol, documents, &mut used).map_err(fail)?;
+        variant.substitutions.insert(ordinal, selection);
+    }
     if (!class_format && !parameter_format && !superset_format && no_connect_format != (marker_count != 0))
         || marker_count > crate::no_connect::MAX_MARKERS
     {
@@ -2515,7 +2678,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         super::assets::check_references(definition, &payloads)?;
     }
     let mut checked_parts = BTreeSet::new();
-    for selection in selections.values() {
+    for selection in selections.values().chain(assembly_variants.iter().flat_map(|variant| variant.substitutions.values())) {
         if checked_parts.insert(selection.resolved.definition.reference()) {
             for definition in selection.resolved.footprints.values() {
                 super::assets::check_references(definition, &payloads)?;
@@ -2525,6 +2688,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     project_data.asset_payloads = Arc::new(payloads);
     project_data.model_storage = Arc::new(model_storage);
     project_data.lifecycle = Arc::new(lifecycle);
+    project_data.simulation_setups = Arc::new(simulation_setups);
     project_data.layout = storage_layout;
     project_data.prefer_compact_part_groups = compact_part_groups;
     let wires_by_id: BTreeMap<u64, &Wire> = if layouts.iter().any(|(_, _, _, _, generated, _)| !generated.is_empty()) {
@@ -2576,6 +2740,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         })
         .collect::<Result<Vec<_>, String>>()?;
     project_data.sheets = Arc::new(sheets);
+    project_data.validate_simulation_setups().map_err(|error| format!("{SIMULATION_SETUP_PATH}: {error}"))?;
     for (id, records) in pin_functions {
         let part = project_data.components.get(&id).ok_or("Missing alternate pin function owner.")?;
         let choices = crate::pin_functions::read_choices(records, part)?;
@@ -2870,7 +3035,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = VARIABLE_NET_PROJECT_FORMAT;
+    const NEWEST: &'static str = CLASS_THERMAL_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3111,6 +3276,8 @@ pub struct DocumentsEncoder {
     net_record_encoding: crate::nets::RecordEncoding,
     registry_validation: crate::nets::RegistryValidation,
     dependency_encoding: crate::part_instances::storage::DependencyEncoding,
+    /// The last variant substitute whose pinned records are stored (variant index, ordinal).
+    substitute_cursor: Option<(usize, u64)>,
     profile_validation: crate::board::assembly_profile::CatalogValidation,
     profile_encoding: crate::board::assembly_profile::CatalogEncoding,
     board_rows: BoardRows,
@@ -3166,6 +3333,7 @@ impl DocumentsEncoder {
             net_record_encoding: crate::nets::RecordEncoding::default(),
             registry_validation: crate::nets::RegistryValidation::default(),
             dependency_encoding: crate::part_instances::storage::DependencyEncoding::default(),
+            substitute_cursor: None,
             profile_validation: crate::board::assembly_profile::CatalogValidation::default(),
             profile_encoding: crate::board::assembly_profile::CatalogEncoding::default(),
             board_rows: BoardRows::default(),
@@ -3416,12 +3584,26 @@ impl DocumentsEncoder {
                     for variant in p.assembly_variants() {
                         self.documents.insert(variant_path(variant.id), variant.encode()?);
                     }
+                    self.header.has_pinned_models |= substitutes_pin_models(p);
+                    if !p.simulation_setups.is_empty() {
+                        p.validate_simulation_setups()?;
+                        self.documents.insert(
+                            SIMULATION_SETUP_PATH.into(),
+                            serde_json::to_vec_pretty(&SimulationSetupDocument {
+                                format: SIMULATION_SETUP_FORMAT.into(),
+                                sheets: p.simulation_setups.as_ref().clone(),
+                            })
+                            .map_err(|error| error.to_string())?,
+                        );
+                    }
                     let format = project_write_format_for(
                         !p.assembly_variants().is_empty(),
                         self.header.has_pinned_models,
                         self.header.has_source_settings,
                         !p.model_storage.is_default(),
                         self.header.has_variable_names,
+                        !p.simulation_setups.is_empty(),
+                        p.net_classes.has_thermal(),
                     );
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
@@ -3431,7 +3613,11 @@ impl DocumentsEncoder {
                     writeln!(self.bytes, "  \"boards\": {},", json(&records)?).map_err(|e| e.to_string())?;
                     if has_classes {
                         // At most 256 bounded definitions, each on its own line for Git diffs.
-                        self.bytes.extend_from_slice(b"  \"net_classes\": {\n    \"format\": \"pcbcraft-net-classes/1\",\n    \"definitions\": [\n");
+                        // The oldest catalog format that expresses the classes: format 2 only
+                        // when a class carries thermal settings.
+                        let format = p.net_classes.content_format();
+                        writeln!(self.bytes, "  \"net_classes\": {{\n    \"format\": \"{format}\",\n    \"definitions\": [")
+                            .map_err(|e| e.to_string())?;
                         for (index, class) in p.net_classes.definitions.iter().enumerate() {
                             let comma = if index + 1 == p.net_classes.definitions.len() { "" } else { "," };
                             writeln!(self.bytes, "      {}{comma}", json(class)?).map_err(|e| e.to_string())?;
@@ -3488,9 +3674,31 @@ impl DocumentsEncoder {
                     if !p.model_storage.is_default() {
                         writeln!(self.bytes, "  \"model_storage\": {},", p.model_storage.encode()?).map_err(|e| e.to_string())?;
                     }
+                    if p.net_classes.has_thermal() && !p.simulation_setups.is_empty() {
+                        self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
+                    }
                     write_parameters(&mut self.bytes, &p.parameters)?;
                     write!(self.bytes, "  \"sheets\": {},\n  \"components\": [\n", json(&sheets)?).map_err(|e| e.to_string())?;
-                    if p.part_group_memberships.is_empty() {
+                    self.substitute_cursor = None;
+                    self.phase = VARIANT_SUBSTITUTES;
+                }
+                VARIANT_SUBSTITUTES => {
+                    // One pinned dependency of one variant substitute per step, then its symbol,
+                    // so a reopened project resolves the substitute without its source library.
+                    let p = &self.project;
+                    if let Some((index, ordinal)) = next_substitute(p.assembly_variants(), self.substitute_cursor) {
+                        let selection = &p.assembly_variants()[index].substitutions[&ordinal];
+                        if self.dependency_encoding.step(selection, &mut self.documents)? {
+                            let symbol = selection.resolved.symbol.as_ref().ok_or("substituted part without a pinned symbol during save")?;
+                            collect_definition(
+                                &mut self.definitions,
+                                (symbol.library.clone(), symbol.id.clone(), symbol.revision()),
+                                symbol,
+                                "symbol",
+                            )?;
+                            self.substitute_cursor = Some((index, ordinal));
+                        }
+                    } else if p.part_group_memberships.is_empty() {
                         self.phase = 1;
                     } else {
                         self.membership_catalog_ids = p.part_groups.groups.iter().map(|group| group.id).collect();
@@ -4260,6 +4468,22 @@ const BOARD_RELATIONS: u8 = 43;
 const BOARD_MATCHING_GROUPS: u8 = 44;
 const SHEET_BUSES: u8 = 46;
 const SHEET_BUS_ENTRIES: u8 = 47;
+const VARIANT_SUBSTITUTES: u8 = 49;
+
+/// The first variant substitute after `after` (a variant index and component ordinal), in
+/// variant order and then component order, or the first of all for None.
+fn next_substitute(variants: &[crate::board::assembly::variants::Variant], after: Option<(usize, u64)>) -> Option<(usize, u64)> {
+    let start = after.map_or(0, |(index, _)| index);
+    variants.iter().enumerate().skip(start).find_map(|(index, variant)| {
+        let next = match after {
+            Some((current, ordinal)) if current == index => {
+                variant.substitutions.range((std::ops::Bound::Excluded(ordinal), std::ops::Bound::Unbounded)).next()
+            }
+            _ => variant.substitutions.iter().next(),
+        };
+        next.map(|(ordinal, _)| (index, *ordinal))
+    })
+}
 const BOARD_FOOTPRINTS_AFTER_ASSIGNMENTS: &[u8] = b"  ],\n  \"footprints\": [\n";
 const DOCUMENT_END: &[u8] = b"  ]\n}\n";
 

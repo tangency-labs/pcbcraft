@@ -144,6 +144,7 @@ pub(super) struct Interaction {
     pub(super) reference_pick: Option<String>,
     pub(super) placement: Option<Placement>,
     pub(super) net_probe: Option<Option<usize>>,
+    pub(super) dimension: Option<crate::board_dimension::Click>,
 }
 
 /// Keep world-space footprint geometry across camera-only frames. The view input
@@ -244,6 +245,10 @@ fn paint_reference_location(
 /// through the visible selectable items at the pointer.
 /// `navigation_enabled` grants pan and zoom alone, so an unfocused pane follows the pointer.
 /// Inspection overlays are paint-only; they cannot select an object or take canvas input.
+/// A footprint drag also takes every part that placement dimensions tie to the dragged parts,
+/// selects them and hands the group to the group move; when a tied part is not visible it stays
+/// the ordinary drag, whose native move keeps the dimensions where it can. A tied part that the
+/// selection filters leave out as locked refuses the drag with that part named.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     ui: &mut Ui,
@@ -330,6 +335,12 @@ pub(super) fn show(
             .rev()
             .find_map(|(footprint, bounds)| (selectable(footprint) && interactive(footprint) && bounds.contains(pointer)).then_some(footprint))
     };
+    // The Dimension tool owns its clicks like the ruler; the workspace resolves them to features.
+    let (dimensioning, dimension) =
+        crate::board_dimension::interact(&response, camera, &mut state.dimension, enabled && state.draft.is_none(), source, |pointer| {
+            hit(pointer).map(|footprint| footprint.id.clone())
+        });
+    let enabled = enabled && !dimensioning;
     let copper_kinds = crate::board_tracks::Kinds::from(filters);
     let lost_focus = ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))));
     if !enabled || lost_focus || state.box_drag.as_ref().is_some_and(|drag| Some(drag.source) != source) {
@@ -563,6 +574,7 @@ pub(super) fn show(
         track_edit: route.command,
         reference_edit,
         reference_pick,
+        dimension,
         ..Interaction::default()
     };
     if !extend_selection && (edge.consumed || route.consumed || zone.consumed) && (!state.selection.is_empty() || state.reference.selected.is_some())
@@ -636,15 +648,39 @@ pub(super) fn show(
                 None
             };
             // Dragging a member of a larger selection keeps it and moves the whole group, as Move does.
+            // A drag also carries every part that placement dimensions tie to a dragged part, and
+            // selects it, so the group moves as one body.
+            let mut refusal = None;
             let group = if let Some(press) = drag_origin
-                && picked.is_some_and(|footprint| state.selection.contains(&footprint.id))
+                && let Some(footprint) = picked
             {
-                let items = crate::board_clipboard::selection_with_vias(state, project.vias().iter().map(|v| v.id));
+                let mut items = if state.selection.contains(&footprint.id) {
+                    crate::board_clipboard::selection_with_vias(state, project.vias().iter().map(|v| v.id))
+                } else {
+                    pcbcraft_engine::board::clipboard::BoardSelection { footprints: BTreeSet::from([footprint.id.clone()]), ..Default::default() }
+                };
+                let tied = project.dimension_group(&items.footprints);
+                let locked: Vec<&str> =
+                    tied.iter().filter(|id| !filters.permits_lock(project.footprint_locked(id) == Some(true))).map(String::as_str).collect();
+                // A locked tied part refuses the drag, as the group move refuses it, so the group keeps
+                // its shape. The group move takes only visible parts (`all_visible`); a hidden tied
+                // part keeps the ordinary drag instead of a group drag that would not start.
+                if !locked.is_empty() {
+                    refusal = Some(format!(
+                        "Locked footprints: {}. A placement dimension ties them to the dragged part; unlock them before dragging it.",
+                        locked.join(", ")
+                    ));
+                } else if tied != items.footprints && tied.is_subset(&all_visible(project, state, filters, appearance).footprints) {
+                    items.footprints = tied;
+                    out.items = Some(items.clone());
+                }
                 (items.len() > 1).then_some((press, items))
             } else {
                 None
             };
-            if let Some((press, items)) = group {
+            if let Some(message) = refusal {
+                out.error = Some((source, message));
+            } else if let Some((press, items)) = group {
                 state.movement.request_drag(source, camera.snap(press, rect), items);
                 ui.ctx().request_repaint();
             } else if let Some(footprint) = picked {
@@ -861,8 +897,30 @@ pub(super) fn show(
         );
         crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(true));
     }
-    crate::board_drawing::paint(&context, rect, camera, project, &mut state.zones, state.tracks.width_nm, &state.hidden_layers, appearance, palette);
-    crate::board_drawing::paint(&context, rect, camera, project, &mut state.drawing, state.tracks.width_nm, &state.hidden_layers, appearance, None);
+    crate::board_drawing::paint(
+        &context,
+        rect,
+        camera,
+        project,
+        &mut state.zones,
+        state.tracks.width_nm,
+        &state.hidden_layers,
+        appearance,
+        palette,
+        None,
+    );
+    crate::board_drawing::paint(
+        &context,
+        rect,
+        camera,
+        project,
+        &mut state.drawing,
+        state.tracks.width_nm,
+        &state.hidden_layers,
+        appearance,
+        None,
+        Some(unit),
+    );
     if let Some(preview) = outline_preview {
         crate::board_outline_corners::paint_canvas_preview(&p, rect, camera, preview);
     }
@@ -1037,6 +1095,7 @@ pub(super) fn show(
         moved.map(|(draft, _)| (draft.footprint.as_str(), &pose as &dyn Fn(Point) -> Point)),
     );
     crate::board_measure::paint(ui, rect, camera, project, &state.measure, unit);
+    crate::board_dimension::paint(ui, rect, camera, &state.dimension);
     if footprints.is_empty()
         && project.zones().is_empty()
         && project.drawings().is_empty()

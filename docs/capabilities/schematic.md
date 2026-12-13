@@ -56,6 +56,9 @@
 - Modify menu and canvas context menu Align and Distribute line up or space selected symbols on the grid in one undo step,
   moving ground stubs with their symbols, sliding T-junctions along rails and refusing connectivity
   changes unless MCP allows them. See [align and distribute symbols](../schematic/align-distribute.md).
+- `schematic.place_fields` (MCP) moves reference and value text that covers parts, pins, wires,
+  labels or other text to a clear spot around its symbol in one undo step, and reports text with no
+  clear spot; `dry_run` previews it. See [place symbol fields](../schematic/place-fields.md).
 - Drawing-bound overlap warnings with compact amber counts, reference tooltips and a right-click
   chooser for hidden symbols; agents read the same groups with
   [`schematic.check_overlaps`](../automation/board-commands.md#overlapping-symbols).
@@ -95,6 +98,9 @@
 - Slice, Heal and Delete in the ribbon.
 - Contextual Break releases one or both attached ends, with free movement of detached straight
   pieces, guarded departure and reconnection on return.
+- `schematic.route_wire` (MCP) joins two pins with a wire routed around symbol bodies, labels,
+  other pins and wires, reports each crossing it makes and whether it joins two named nets, and
+  refuses when no clear route exists near the pins; `dry_run` previews the report.
 - **Join at Crossing** on two selected wires connects them at one ordinary crossing with a
   junction, after a preview of the nets that join (`schematic.join_wires`, with `dry_run`).
 - A selected wire’s **Net appearance** in Properties sets the color and width for all wires on

@@ -1,7 +1,7 @@
 //! Board-local placement dimensions. A reference row only measures; a driving row places its
 //! second pick through its edit command (see `driving`). A native move or turn keeps driving
-//! rows and edge-to-edge rows by moving the connected parts with it (see `follow`). Nothing is
-//! re-solved on any other edit.
+//! rows and edge-to-edge rows by moving the connected parts with it (see `follow`); a canvas drag
+//! moves the whole connected group. Nothing is re-solved on any other edit.
 
 pub(super) mod advisory;
 mod catalog;
@@ -239,18 +239,28 @@ impl Reference {
 
 impl Kind {
     /// V1 requires an ordered pair from distinct bodies, with a board origin only as first pick.
-    fn accepts(self, [a, b]: &[Reference; 2]) -> bool {
-        let Some((second, _)) = b.footprint() else { return false };
+    fn accepts(self, refs: &[Reference; 2]) -> bool {
+        self.refusal(refs).is_none()
+    }
+
+    /// Why V1 refuses an ordered pair, in words that say what to pick instead: both picks on
+    /// one body, the board origin as second pick, or features the kind does not take. `None`
+    /// when the pair is accepted.
+    fn refusal(self, [a, b]: &[Reference; 2]) -> Option<&'static str> {
+        let Some((second, _)) = b.footprint() else {
+            return Some("The board origin can only be the first pick. Pick the origin first, then a feature of a part.");
+        };
         if a.footprint().is_some_and(|(first, _)| first == second) {
-            return false;
+            return Some("Both picks are on the same part. Pick a feature of a different part.");
         }
         let edges = u8::from(a.is_edge()) + u8::from(b.is_edge());
-        edges
-            == match self {
-                Self::Gap => 2,
-                Self::PointEdge => 1,
-                _ => 0,
-            }
+        match self {
+            Self::Gap if edges != 2 => Some("An edge-to-edge dimension takes two edges."),
+            Self::PointEdge if edges != 1 => Some("A point-to-edge dimension takes one point and one edge."),
+            Self::Gap | Self::PointEdge => None,
+            _ if edges != 0 => Some("This dimension takes two points: a part origin, pad center or pad corner."),
+            _ => None,
+        }
     }
 }
 
