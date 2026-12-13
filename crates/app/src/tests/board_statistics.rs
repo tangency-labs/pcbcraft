@@ -36,6 +36,14 @@ fn statistics_window_exports_and_jumps_to_a_feature() {
     let revision = h.state().session.revision();
     h.state_mut()
         .run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2, "resolve_existing_footprints":true, "expected_revision":revision}));
+    // The harness's own footprint has markers without copper or holes.
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"header-8","x_nm":50_800_000,"y_nm":0,"expected_revision":revision}));
+    let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+    let mapping: serde_json::Map<_, _> = (1..=8).map(|pin| (pin.to_string(), json!(pin.to_string()))).collect();
+    let header =
+        json!({"symbol":symbol,"definition":"header-1x08-254","mapping":mapping,"x_nm":20_000_000,"y_nm":0,"expected_revision":revision + 1});
+    h.state_mut().run(pcbcraft_engine::PLACE_FOOTPRINT, &header);
     assert_eq!(h.state().message, None);
     click(&mut h, "Choose workspace");
     click(&mut h, "PCB Layout");
@@ -44,7 +52,7 @@ fn statistics_window_exports_and_jumps_to_a_feature() {
     click_tab(&mut h, "Analyze");
     live_click(&mut h, "toolbar:Reports:Statistics");
     assert!(matches!(h.state().dialog, Dialog::Statistics(_)), "{:?}", h.state().dialog);
-    scroll_to(&mut h, "Through-hole pads: 2");
+    scroll_to(&mut h, "Through-hole pads: 8");
 
     live_click(&mut h, "dialog:statistics:export");
     assert_eq!(h.state().message, None);
