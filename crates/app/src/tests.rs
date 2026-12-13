@@ -2086,7 +2086,7 @@ fn dragging_a_part_onto_the_sheet_places_it() {
         .iter()
         .filter_map(|shape| match &shape.shape {
             egui::Shape::LineSegment { points, stroke }
-                if stroke.color == Tokens::get().accent && points.iter().all(|point| canvas.contains(*point)) =>
+                if stroke.color == Tokens::drawing().accent && points.iter().all(|point| canvas.contains(*point)) =>
             {
                 Some(egui::Rect::from_two_pos(points[0], points[1]))
             }

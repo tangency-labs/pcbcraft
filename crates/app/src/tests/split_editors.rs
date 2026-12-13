@@ -119,7 +119,7 @@ fn linked_highlights_are_visible_without_becoming_edit_selections() {
         assert_eq!(h.state().views.active.id(), ViewId(source));
         assert!(view(&h, target).schematic.selection.is_empty());
         assert_eq!(h.state().views.highlight_for(ViewId(target), &h.state().session), view(&h, source).schematic.selection);
-        assert_eq!(reference_color(&h, source, "R1"), Tokens::get().accent);
+        assert_eq!(reference_color(&h, source, "R1"), Tokens::drawing().accent);
         assert_eq!(reference_color(&h, target, "R1"), Tokens::get().schematic_highlight);
         for id in [0, 1] {
             assert_eq!(view(&h, id).camera.screen(origin, canvas(&h, id)), centers[id as usize]);
@@ -966,7 +966,7 @@ fn grid_opacity_reaches_both_views_without_changing_editor_state() {
                         }
                         assert_eq!((view(&h, id).camera.zoom(), view(&h, id).camera.screen(origin, canvas(&h, id))), cameras[id as usize]);
                     }
-                    assert_eq!(reference_color(&h, 0, "R1"), Tokens::get().accent);
+                    assert_eq!(reference_color(&h, 0, "R1"), Tokens::drawing().accent);
                     assert_eq!(reference_color(&h, 1, "R1"), Tokens::get().schematic_highlight);
                     assert_eq!(view(&h, 0).schematic.selection.single_symbol(), Some("symbol-2"));
                     assert!(view(&h, 1).schematic.selection.is_empty());

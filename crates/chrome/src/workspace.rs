@@ -795,7 +795,7 @@ fn picker_rows(ui: &mut Ui, workspaces: Workspaces<'_>, width: f32, height: f32,
     picked
 }
 
-/// Draw one workspace row, as SolidCraft's picker does: an accent bar, the icon tile, the title
+/// Draw one workspace row with an accent bar on the current workspace, the icon tile, the title
 /// with its Current or Planned badge, the description, and the tabs for available workspaces.
 /// Planned rows are dimmed, only respond to hover, and report themselves disabled. Available
 /// rows reserve separate hit targets for in-card split/window icons; those never activate the row.
@@ -820,8 +820,10 @@ fn workspace_row(ui: &mut Ui, entry: &Workspace<'_>, width: f32, native: bool) -
     if available && (response.hovered() || response.has_focus()) {
         painter.rect_stroke(rect.shrink(0.5), t.control_radius, Stroke::new(1.0, accent), egui::StrokeKind::Inside);
     }
-    let bar = Rect::from_min_max(rect.min + vec2(t.space_2, t.space_6 + 1.0), pos2(rect.left() + t.space_6, rect.bottom() - t.space_6 - 1.0));
-    painter.rect_filled(bar, t.radius_sm / 2, accent);
+    if entry.current {
+        let bar = Rect::from_min_max(rect.min + vec2(t.space_2, t.space_6 + 1.0), pos2(rect.left() + t.space_6, rect.bottom() - t.space_6 - 1.0));
+        painter.rect_filled(bar, t.radius_sm / 2, accent);
+    }
     let side = t.space_24 + t.space_16 + t.space_4;
     let tile = Rect::from_center_size(pos2(rect.left() + 40.0, rect.center().y), vec2(side, side));
     painter.rect_filled(tile, t.radius_md, if available { soft } else { t.panel_header });
