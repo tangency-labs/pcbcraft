@@ -104,3 +104,41 @@ fn a_changed_project_stops_the_form() {
     click(&mut h, "Cancel");
     assert!(matches!(h.state().dialog, Dialog::None));
 }
+
+/// Text typed in the same frame as the click on Replace is not in the list yet, so nothing is
+/// replaced; the form stays open and shows the new text.
+#[test]
+fn replace_waits_for_text_typed_in_the_same_frame() {
+    let mut h = project();
+    let revision = h.state().session.revision();
+    open(&mut h);
+    enter(&mut h, "Find", "SPI_B");
+    enter(&mut h, "Replace with", "X");
+    let pos = h.get_by_label("Replace 1").rect().center();
+    h.hover_at(pos);
+    h.run();
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.event(button(true));
+    h.step();
+    h.event(egui::Event::Text("Y".into()));
+    h.event(button(false));
+    h.step();
+    let Dialog::ReplaceText(edit) = &h.state().dialog else { panic!("the form closed") };
+    assert!(format!("{edit:?}").contains("replace: \"XY\""), "{edit:?}");
+    assert_eq!(h.state().session.revision(), revision);
+    h.run();
+    click(&mut h, "Replace 1");
+    assert_eq!(names(&h)[2], "XY");
+}
+
+/// Text longer than the command takes is refused in the form, and Replace stays disabled.
+#[test]
+fn a_replacement_that_is_too_long_is_refused_in_the_form() {
+    let mut h = project();
+    open(&mut h);
+    enter(&mut h, "Find", "SPI_B");
+    enter(&mut h, "Replace with", &"x".repeat(201));
+    h.get_by_label("Replace with takes one line of at most 200 characters.");
+    click(&mut h, "Replace");
+    assert!(matches!(h.state().dialog, Dialog::ReplaceText(_)));
+}

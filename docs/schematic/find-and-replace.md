@@ -22,7 +22,9 @@ searched text from end to end.
 
 - **Net labels**: local, global and bus labels.
 - **Hierarchical labels**: a hierarchical label is also the pin of its sheet
-  symbol, so both get the new name.
+  symbol, so both get the new name. A search of the current sheet includes the
+  pins of its sheet symbols. An imported sheet can repeat such a label as a net
+  label; the repeated labels are listed and change with it.
 - **Notes**: free text on the sheet. Line breaks are kept; a search matches
   within one line.
 - **Values and fields**: the value of a part and its component fields. A power
@@ -51,8 +53,8 @@ would get the same name. Clear its checkbox, or change the replacement.
 | `kinds` | Any of `net_labels`, `hierarchical_labels`, `notes` and `fields`. Omit to search all. |
 | `match_case` | Default `true`. |
 | `whole` | Match only texts that equal `find`. Default `false`. |
-| `sheet` | Search only this sheet. Omit to search every sheet. |
-| `items` | Change only these texts, each `{id, field}` as a dry run lists them. A part without `field` stands for all its fields. |
+| `sheet` | Search only this sheet and the pins of its sheet symbols. Omit to search every sheet. |
+| `items` | Change only these texts: `{id, field}` for one field of a part, `{id}` for anything else. A part without `field` stands for all its fields. |
 | `dry_run` | List the changes without editing. |
 | `expected_revision` | The revision the request was made for. |
 
@@ -60,12 +62,13 @@ would get the same name. Clear its checkbox, or change the replacement.
 
 - `changes`: each with `id`, `kind`, `sheet`, `sheet_name`, `old` and `new`. Part
   fields add `field`, `field_name` and `reference`. A dry run adds `refusal` to
-  a text that cannot change.
-- `joined`: nets that become one, each with its new `net` name and the old names
-  in `from`.
-- `split`: nets that come apart, each with its old `net` name and the new names
-  in `into`.
+  a text that cannot change. `follows` is on a net label that changes with the
+  hierarchical label it names.
+- `joined`: `{count, nets}` with the nets that become one. Each entry of `nets` has
+  its new `net` name, the number of old names in `count` and those names in `from`.
+- `split`: `{count, nets}` with the nets that come apart. Each entry of `nets` has
+  its old `net` name, the number of new names in `count` and those names in `into`.
 
-`joined` and `split` list at most 256 nets with 32 names each; `count` gives the
-totals. One text that cannot change refuses the whole edit. One step changes at
+`nets` lists at most 256 nets with 32 names each; each `count` is the full
+number. One text that cannot change refuses the whole edit. One step changes at
 most 4096 texts.

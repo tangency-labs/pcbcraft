@@ -90,6 +90,16 @@ pub struct Match {
     pub new: String,
     /// Why the object cannot hold the new text.
     pub refusal: Option<String>,
+    /// The hierarchical label this net label repeats. It takes that label's new name with it and
+    /// cannot be left out on its own.
+    pub follows: Option<Address>,
+}
+
+impl Match {
+    /// The text whose choice decides this one: the label it follows, else itself.
+    pub fn chosen_by(&self) -> &Address {
+        self.follows.as_ref().unwrap_or(&self.address)
+    }
 }
 
 /// What applying a set of matches does besides changing their text.
@@ -148,10 +158,15 @@ pub(crate) fn text_schema(empty: bool) -> Value {
 pub(crate) fn validate_text(value: &Value, empty: bool) -> Result<(), &'static str> {
     const _: () = assert!(MAX_SEARCH_CHARS == 200);
     match value.as_str() {
-        Some(text) if (empty || !text.is_empty()) && text.chars().count() <= MAX_SEARCH_CHARS && !text.chars().any(char::is_control) => Ok(()),
+        Some(text) if (empty || !text.is_empty()) && valid_text(text) => Ok(()),
         _ if empty => Err("must be one line of at most 200 characters"),
         _ => Err("must be one line of 1 to 200 characters"),
     }
+}
+
+/// Whether a search can look for `text` or put it in place: one line within the length limit.
+fn valid_text(text: &str) -> bool {
+    text.chars().count() <= MAX_SEARCH_CHARS && !text.chars().any(char::is_control)
 }
 
 impl Address {
@@ -267,22 +282,40 @@ fn field_text<'a>(part: &'a PartInstance, field: &str) -> Option<&'a str> {
 }
 
 impl Project {
-    /// Every text `search` would change, in sheet order and by kind within a sheet. Refuses a
+    /// Every text `search` would change, in sheet order and by kind within a sheet. A search of
+    /// one sheet includes the pins of its sheet symbols, which are the hierarchical labels of the
+    /// child sheets. A net label that an import repeated from a found hierarchical label is listed
+    /// as following it, whatever the search covers. Refuses texts the command does not take, a
     /// listed text that does not exist, an unknown sheet and more changes than one step takes.
     pub fn text_matches(&self, search: &Search) -> Result<Vec<Match>, CommandError> {
+        for (name, text) in [("Find", &search.find), ("Replace with", &search.replace)] {
+            if !valid_text(text) {
+                return Err(CommandError::InvalidParams(format!("{name} takes one line of at most {MAX_SEARCH_CHARS} characters.")));
+            }
+        }
         if let Some(sheet) = search.sheet
             && !self.sheets.iter().any(|known| known.sheet_id == sheet)
         {
             return Err(CommandError::NotFound("unknown sheet ID".into()));
         }
         self.check_addresses(search.items.iter().flatten())?;
-        let mut matches = Vec::new();
+        let too_many = || CommandError::CapExceeded("more text matches than one step can change; narrow the search".into());
+        // Child sheets whose labels are pins on the searched sheet.
+        let shown: BTreeSet<_> = self
+            .sheets
+            .iter()
+            .filter(|sheet| search.sheet == Some(sheet.sheet_id))
+            .flat_map(|sheet| sheet.subsheets.iter().map(|block| block.child))
+            .collect();
+        let mut matches: Vec<Match> = Vec::new();
         let mut parts = BTreeSet::new();
         let mut bytes = 0_usize;
         for sheet in self.sheets.iter() {
             let here = search.sheet.is_none_or(|only| only == sheet.sheet_id);
+            let first = matches.len();
             let mut add = |kind, address: Address, field, old: &str, store: &dyn Fn(String) -> Result<String, (String, String)>| {
-                if !here || !search.kinds.contains(&kind) || !search.covers(&address) {
+                let searched = here || kind == Kind::HierarchicalLabels && shown.contains(&sheet.sheet_id);
+                if !searched || !search.kinds.contains(&kind) || !search.covers(&address) {
                     return Ok(());
                 }
                 let Some(new) = search.replaced(old) else { return Ok(()) };
@@ -293,10 +326,10 @@ impl Project {
                 };
                 bytes = bytes.saturating_add(old.len()).saturating_add(new.len());
                 if matches.len() == MAX_CHANGES || bytes > MAX_CHANGED_BYTES {
-                    return Err(CommandError::CapExceeded("more text matches than one step can change; narrow the search".into()));
+                    return Err(too_many());
                 }
                 let (sheet, sheet_name) = (sheet.sheet_id, sheet.sheet_name.clone());
-                matches.push(Match { address, kind, sheet, sheet_name, field, old: old.to_owned(), new, refusal });
+                matches.push(Match { address, kind, sheet, sheet_name, field, old: old.to_owned(), new, refusal, follows: None });
                 Ok(())
             };
             for label in sheet.net_labels.iter() {
@@ -346,6 +379,28 @@ impl Project {
                     )?;
                 }
             }
+            if matches.len() == first || sheet.labels.iter().all(|label| label.imported_aliases.is_empty()) {
+                continue;
+            }
+            let listed: BTreeMap<_, _> = (first..).zip(&matches[first..]).map(|(index, found)| (found.address.clone(), index)).collect();
+            let repeated: BTreeMap<_, _> =
+                sheet.net_labels.iter().filter(|label| label.style == net_labels::Style::Local).map(|label| (label.id, label)).collect();
+            for (label, alias) in sheet.labels.iter().flat_map(|label| label.imported_aliases.iter().map(move |alias| (label, alias))) {
+                let leader = Address::new(format!("label-{}", label.id));
+                let (Some(&found), Some(net)) = (listed.get(&leader), repeated.get(alias).filter(|net| net.name == label.name)) else { continue };
+                let address = Address::new(net.object_id());
+                let place = listed.get(&address).copied();
+                let follower = Match { address, kind: Kind::NetLabels, follows: Some(leader), ..matches[found].clone() };
+                if let Some(index) = place {
+                    matches[index] = follower;
+                    continue;
+                }
+                bytes = bytes.saturating_add(follower.old.len()).saturating_add(follower.new.len());
+                if matches.len() == MAX_CHANGES || bytes > MAX_CHANGED_BYTES {
+                    return Err(too_many());
+                }
+                matches.push(follower);
+            }
         }
         Ok(matches)
     }
@@ -382,7 +437,7 @@ impl Project {
     pub fn review_replacements(&self, matches: &[Match]) -> Review {
         let mut refused: BTreeMap<_, _> = matches.iter().filter_map(|found| Some((found.address.clone(), found.refusal.clone()?))).collect();
         self.refuse_shared_names(matches, &mut refused);
-        let accepted: Vec<_> = matches.iter().filter(|found| !refused.contains_key(&found.address)).collect();
+        let accepted: Vec<_> = matches.iter().filter(|found| !refused.contains_key(found.chosen_by())).collect();
         let mut review = Review { refused, ..Review::default() };
         // Notes and component fields carry no names; only a power symbol's Value does.
         if accepted.iter().all(|found| found.kind == Kind::Notes || found.address.field.as_deref().is_some_and(|field| field != VALUE)) {
@@ -423,9 +478,9 @@ impl Project {
         }
     }
 
-    /// A copy with the new texts in place and its nets not yet computed. Renaming a hierarchical
-    /// label carries its imported aliases along, as editing it does. Refuses a field text that
-    /// its part cannot hold.
+    /// A copy with exactly the new texts of `matches` in place and its nets not yet computed. The
+    /// net labels that follow a hierarchical label are matches of their own. Refuses a field text
+    /// that its part cannot hold.
     fn with_replacements(&self, matches: &[&Match]) -> Result<Self, CommandError> {
         let mut names = BTreeMap::new();
         let mut next = self.clone();
@@ -442,23 +497,11 @@ impl Project {
         }
         for index in 0..self.sheets.len() {
             let sheet = &self.sheets[index];
-            let mut aliases = BTreeMap::new();
-            for label in sheet.labels.iter() {
-                if let Some(&name) = names.get(&(Kind::HierarchicalLabels, label.id)) {
-                    aliases.extend(label.imported_aliases.iter().map(|&alias| (alias, (label.name.as_str(), name))));
-                }
-            }
-            let label_name = |label: &net_labels::Label| {
-                names.get(&(Kind::NetLabels, label.id)).copied().or_else(|| {
-                    let (old, new) = aliases.get(&label.id)?;
-                    (label.style == net_labels::Style::Local && label.name == *old).then_some(*new)
-                })
-            };
             let target = &mut Arc::make_mut(&mut next.sheets)[index];
-            if sheet.net_labels.iter().any(|label| label_name(label).is_some()) {
+            if sheet.net_labels.iter().any(|label| names.contains_key(&(Kind::NetLabels, label.id))) {
                 for label in Arc::make_mut(&mut target.net_labels) {
-                    if let Some(name) = label_name(label) {
-                        name.clone_into(&mut label.name);
+                    if let Some(name) = names.get(&(Kind::NetLabels, label.id)) {
+                        (*name).clone_into(&mut label.name);
                     }
                 }
             }
@@ -491,6 +534,9 @@ impl Match {
             row["field"] = json!(id);
             row["field_name"] = json!(name);
             row["reference"] = json!(reference);
+        }
+        if let Some(label) = &self.follows {
+            row["follows"] = json!(label.id);
         }
         if let Some(refusal) = refusal {
             row["refusal"] = json!(refusal);

@@ -102,7 +102,7 @@ impl Edit {
             });
         }
         if let Some(Ok(found)) = &mut self.found {
-            let chosen: Vec<_> = found.matches.iter().filter(|text| !self.cleared.contains(&text.address)).cloned().collect();
+            let chosen: Vec<_> = found.matches.iter().filter(|text| !self.cleared.contains(text.chosen_by())).cloned().collect();
             let ticked: Vec<_> = chosen.iter().map(|text| text.address.clone()).collect();
             if !current || ticked != found.ticked {
                 found.review = project.review_replacements(&chosen);
@@ -111,9 +111,15 @@ impl Edit {
         }
     }
 
-    /// The command parameters that replace the ticked texts.
+    /// The command parameters that replace the ticked texts. `None` when an edit in this frame
+    /// changed the search or a row after the texts were found, so that only what the form showed
+    /// is replaced.
     fn request(&self) -> Option<Value> {
-        let Some(Ok(Found { search, ticked, .. })) = &self.found else { return None };
+        let Some(Ok(Found { search, matches, ticked, .. })) = &self.found else { return None };
+        let chosen = matches.iter().filter(|text| !self.cleared.contains(text.chosen_by())).map(|text| &text.address);
+        if self.search().as_ref() != Some(search) || !chosen.eq(ticked) {
+            return None;
+        }
         Some(json!({"find":search.find,"replace":search.replace,"kinds":search.kinds,"match_case":search.match_case,"whole":search.whole,
             "items":ticked,"expected_revision":self.source.revision}))
     }
@@ -158,6 +164,7 @@ fn excerpt(old: &str, new: &str) -> (String, String) {
 /// What a row's checkbox is called: the kind of label, or the part and its field.
 fn object(text: &Match) -> String {
     let name = match (text.kind, &text.field) {
+        (Kind::NetLabels, _) if text.follows.is_some() => "Repeated label".to_owned(),
         (Kind::NetLabels, _) => "Net label".to_owned(),
         (Kind::HierarchicalLabels, _) => "Hierarchical label".to_owned(),
         (Kind::Notes, _) => "Note".to_owned(),
@@ -375,7 +382,13 @@ fn list(ui: &mut egui::Ui, edit: &mut Edit, scope: &str) {
                     ui.horizontal(|ui| {
                         ui.set_height(height);
                         cell(ui, COLUMNS[0], |ui| {
-                            let mut ticked = !edit.cleared.contains(address);
+                            let mut ticked = !edit.cleared.contains(text.chosen_by());
+                            if text.follows.is_some() {
+                                // Its hierarchical label decides, so this row has no choice of its own.
+                                let row = format!("{scope}:row:{key}");
+                                let repeated = ui.add_enabled_ui(false, |ui| controls::named_checkbox(ui, &mut ticked, &object(text), row)).inner;
+                                return repeated.on_disabled_hover_text("This label repeats a hierarchical label and takes its name.");
+                            }
                             let response = controls::named_checkbox(ui, &mut ticked, &object(text), format!("{scope}:row:{key}"));
                             if response.changed() {
                                 if ticked {
