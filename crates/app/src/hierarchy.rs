@@ -230,7 +230,7 @@ pub(super) fn paint(
                 painter.galley(text.min, galley, text_color);
             }
             if let Some(references) = &references {
-                references.paint_pin(painter, pin.label.id, pin.edge, camera.screen(point, rect), step, tokens.text);
+                references.paint_pin(painter, pin.label.id, pin.edge, camera.screen(point, rect), tokens.text);
             }
         }
         if (selected == Some((Kind::Sheet, block.id)) || pointer.is_some_and(|p| bounds.expand(theme::SCHEMATIC_HANDLE_HIT_RADIUS).contains(p)))
@@ -262,7 +262,7 @@ pub(super) fn paint(
                 PinOrientation::Down => (Vec2::Y, TextAlign::End),
             };
             let turned = matches!(orientation, PinOrientation::Up | PinOrientation::Down);
-            references.paint(painter, WireEndpoint::Label(label.id), pos + axis * reach, align, turned, step, tokens.schematic_wire);
+            references.paint(painter, WireEndpoint::Label(label.id), pos + axis * reach, align, turned, tokens.schematic_wire);
         }
     }
     if let Some((kind, None, Some(at))) = moving {

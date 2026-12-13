@@ -15,6 +15,8 @@ const SIZE: f32 = 0.75;
 pub(super) struct Shown {
     references: Arc<References>,
     limit: u8,
+    /// The canvas size of one grid step.
+    step: f32,
 }
 
 impl Shown {
@@ -22,26 +24,26 @@ impl Shown {
     /// of one grid step, is too small for text.
     pub(super) fn of(project: &Project, step: f32) -> Option<Self> {
         let settings = project.page_reference_settings().filter(|_| step >= theme::SCHEMATIC_MIN_GRID_SPACING)?;
-        Some(Self { references: project.page_references(), limit: settings.limit })
+        Some(Self { references: project.page_references(), limit: settings.limit, step })
     }
 
     /// Paint the references of `end` from `at`, if it has any. `turned` text reads upward.
-    pub(super) fn paint(&self, painter: &Painter, end: WireEndpoint, at: Pos2, align: TextAlign, turned: bool, step: f32, color: Color32) {
+    pub(super) fn paint(&self, painter: &Painter, end: WireEndpoint, at: Pos2, align: TextAlign, turned: bool, color: Color32) {
         let Some(shown) = self.references.at(end, self.limit) else { return };
         let align = match align {
             TextAlign::Start => Align2::LEFT_CENTER,
             TextAlign::Middle => Align2::CENTER_CENTER,
             TextAlign::End => Align2::RIGHT_CENTER,
         };
-        let galley = canvas_text::layout_no_wrap(painter, shown.text(), FontId::proportional(step * SIZE), color);
+        let galley = canvas_text::layout_no_wrap(painter, shown.text(), FontId::proportional(self.step * SIZE), color);
         let angle = if turned { -std::f32::consts::FRAC_PI_2 } else { 0. };
         painter.add(TextShape::new(align.anchor_size(at, galley.size()).min, galley, color).with_angle_and_anchor(angle, align));
     }
 
     /// Paint the references of the sheet pin `id` outside its sheet symbol, clear of the pin's wire.
-    pub(super) fn paint_pin(&self, painter: &Painter, id: u64, edge: pcbcraft_engine::hierarchy::PinEdge, at: Pos2, step: f32, color: Color32) {
+    pub(super) fn paint_pin(&self, painter: &Painter, id: u64, edge: pcbcraft_engine::hierarchy::PinEdge, at: Pos2, color: Color32) {
         let (offset, degrees, align) = beside_pin(edge);
-        let offset = egui::vec2(offset.x_nm as f32, offset.y_nm as f32) * (step / GRID_NM as f32);
-        self.paint(painter, WireEndpoint::SheetPin(id), at + offset, align, degrees == 90, step, color);
+        let offset = egui::vec2(offset.x_nm as f32, offset.y_nm as f32) * (self.step / GRID_NM as f32);
+        self.paint(painter, WireEndpoint::SheetPin(id), at + offset, align, degrees == 90, color);
     }
 }

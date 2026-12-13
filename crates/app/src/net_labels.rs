@@ -229,7 +229,7 @@ pub(super) fn paint(
             // Text stays upright, so it runs back towards the tag on the far sides.
             let align = if matches!(rotation, 180 | 270) { TextAlign::End } else { TextAlign::Start };
             let end = end + (end - at).normalized() * (step / 2.);
-            references.paint(painter, WireEndpoint::NetLabel(label.id), end, align, rotation % 180 == 90, step, Tokens::drawing().text);
+            references.paint(painter, WireEndpoint::NetLabel(label.id), end, align, rotation % 180 == 90, Tokens::drawing().text);
         }
     };
     for label in project.net_labels().iter().filter(|label| moving.is_none_or(|m| m.id != label.id)) {
