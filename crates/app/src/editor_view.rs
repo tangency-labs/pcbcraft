@@ -72,6 +72,7 @@ impl RatsnestNets {
     }
 
     /// Count how many of `nets` this filter hides; IDs not in `nets` are not counted.
+    #[cfg(test)]
     pub(super) fn hidden_count(&self, nets: impl IntoIterator<Item = uuid::Uuid>) -> usize {
         nets.into_iter().filter(|net| self.hides(Some(*net))).count()
     }
@@ -187,6 +188,17 @@ impl RatsnestClasses {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn classes(&self) -> &std::collections::BTreeSet<uuid::Uuid> {
         &self.classes
+    }
+
+    /// Whether this view stores a custom airwire colour for `class`.
+    pub(super) fn has_color(&self, class: uuid::Uuid) -> bool {
+        self.colors.contains_key(&class)
+    }
+
+    /// Drop stored colour overrides and visibility entries for classes no longer defined in `catalog`.
+    pub(super) fn prune_undefined(&mut self, catalog: &pcbcraft_engine::net_classes::Catalog) {
+        self.colors.retain(|id, _| catalog.get(*id).is_some());
+        self.classes.retain(|id| catalog.get(*id).is_some());
     }
 
     /// Custom RGB override for a single net class, if configured in this view.
@@ -1111,6 +1123,11 @@ impl EditorView {
         view.board.hidden_layers = state.hidden_layers.clone();
         view.board.ratsnest_nets = state.ratsnest_nets.clone();
         view.board.ratsnest_classes = state.ratsnest_classes.clone();
+        if view.unavailable.is_none()
+            && let Some(project) = session.project()
+        {
+            view.board.ratsnest_classes.prune_undefined(project.net_classes());
+        }
         view.board.layer_defaults_applied = true;
         view.board.active_layer = state.active_layer.clone();
         view.board.default_outline_active = false;

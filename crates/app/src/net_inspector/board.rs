@@ -181,14 +181,12 @@ impl NetInspector {
                 if rows.is_empty() {
                     ui.label(shell::dim("No nets with pads on this board"));
                 }
-                let hidden = filter.hidden_count(rows.iter().map(|row| row.id));
-                if accepted && (!filter.is_default() || classes.has_hidden_filter()) {
+                let check_classes = classes.has_hidden_filter();
+                let net_hidden = |id: Uuid| filter.hides(Some(id)) || (check_classes && classes.hides(&board.net_class_ids(id)));
+                let hidden = rows.iter().filter(|row| net_hidden(row.id)).count();
+                if accepted && (!filter.is_default() || check_classes) {
                     ui.horizontal(|ui| {
-                        let summary = if !filter.is_default() {
-                            format!("Ratsnest hidden for {hidden} of {}", count(rows.len(), "net", "nets"))
-                        } else {
-                            "Ratsnest filtered by net class".to_owned()
-                        };
+                        let summary = format!("Ratsnest hidden for {hidden} of {}", count(rows.len(), "net", "nets"));
                         ui.label(shell::dim(summary));
                         let all = pcbcraft_chrome::controls::small_button(ui, "Show all ratsnest");
                         automation::publish(ui, &all, format!("net_inspector:{}:ratsnest:all", view.0));
@@ -201,7 +199,7 @@ impl NetInspector {
                     ui.push_id(row.id, |ui| {
                         ui.horizontal(|ui| {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let visible = !filter.hides(Some(row.id));
+                                let visible = !net_hidden(row.id);
                                 if accepted {
                                     let eye = pcbcraft_chrome::board::ratsnest_net_visibility(ui, &row.name, visible);
                                     automation::publish(ui, &eye, format!("net_inspector:{}:ratsnest:{}", view.0, row.id));

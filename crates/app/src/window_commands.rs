@@ -151,7 +151,12 @@ impl PcbApp {
                 return Err("Unknown persistent net on this view's board".into());
             }
         }
-        view.board.ratsnest_nets.apply(change)
+        let show_all = matches!(change, RatsnestChange::All);
+        view.board.ratsnest_nets.apply(change)?;
+        if show_all {
+            view.board.ratsnest_classes.show_all();
+        }
+        Ok(())
     }
 
     /// Change one board view's per-net-class ratsnest visibility filter, as the Net Inspector's
