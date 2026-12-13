@@ -37,10 +37,12 @@ impl crate::board::view::BoardView<'_> {
     /// these and every part tied to them, directly or through other parts, by a live driving or
     /// edge-to-edge placement dimension. Moving them together with `pcb.move_items` keeps every
     /// dimension inside the group; a dimension from the board origin still refuses the move
-    /// when the move changes it. A board without such dimensions returns `footprints`.
+    /// when the move changes it. A board without such dimensions returns `footprints`. A part a
+    /// saved dimension names but the board no longer holds is left out.
     pub fn dimension_group(self, footprints: &BTreeSet<String>) -> BTreeSet<String> {
         let mut group = footprints.clone();
         let Some(relations) = self.project().board.relations.as_deref() else { return group };
+        let present: BTreeSet<u64> = self.project().board.footprints().iter().map(|f| f.id).collect();
         let pairs: Vec<[Option<u64>; 2]> = relations
             .relations
             .iter()
@@ -55,7 +57,7 @@ impl crate::board::view::BoardView<'_> {
                     [Some(a), Some(b)] if b == id => a,
                     _ => continue,
                 };
-                if group.insert(format!("footprint-{other}")) {
+                if present.contains(&other) && group.insert(format!("footprint-{other}")) {
                     queue.push(other);
                 }
             }

@@ -281,3 +281,44 @@ fn dragging_a_group_held_to_the_board_origin_is_refused_with_the_dimension_named
     assert!(message.contains(held.as_str().unwrap()), "the refusal names the dimension: {message}");
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes, "nothing moves");
 }
+
+/// A part tied to the dragged one but hidden (every back-side layer off) cannot join a canvas
+/// group move, so the drag moves the dragged part as a single-part drag does, and the native
+/// move keeps the driving dimension by carrying the hidden partner along its axis.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dragging_a_part_tied_to_a_hidden_part_still_moves() {
+    let mut h = super::board_tracks::routable();
+    let (second, at) = {
+        let project = h.state().session.project().unwrap();
+        let footprint = project.board_view(project.board_target().unwrap()).unwrap().footprints().nth(1).unwrap();
+        (footprint.id.clone(), footprint.position)
+    };
+    let revision = h.state().session.revision();
+    command(
+        &mut h,
+        pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint":second,"x_nm":at.x_nm,"y_nm":at.y_nm,"rotation":0,"side":"back","expected_revision":revision}),
+    )
+    .unwrap();
+    h.run();
+    let id = relate(&mut h, "horizontal");
+    make_driving(&mut h, &id);
+    let back: Vec<String> = {
+        let project = h.state().session.project().unwrap();
+        let setup = project.board_view(project.board_target().unwrap()).unwrap().setup().unwrap();
+        setup.layers().iter().filter(|l| l.side == Some(pcbcraft_engine::board::setup::Side::Back)).map(|l| l.id.to_string()).collect()
+    };
+    h.state_mut().views.active.board.hidden_layers.extend(back);
+    h.run();
+    let (before, revision) = (positions(&h), h.state().session.revision());
+    let drop = hold_footprint_drag(&mut h, 0, egui::vec2(120., 80.));
+    h.drop_at(drop);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1, "the drag is not dropped");
+    let after = positions(&h);
+    let step = (after[0].x_nm - before[0].x_nm, after[0].y_nm - before[0].y_nm);
+    assert!(step.0 != 0 && step.1 != 0, "the drag moved the part on both axes: {step:?}");
+    assert_eq!(after[1].x_nm - before[1].x_nm, step.0, "the hidden partner keeps the horizontal dimension");
+}

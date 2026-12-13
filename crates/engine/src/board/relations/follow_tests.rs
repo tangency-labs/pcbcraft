@@ -398,3 +398,29 @@ fn the_drag_preview_places_the_group_as_the_committed_drag_does() {
     assert_eq!(preview.board.footprints(), committed.board.footprints());
     assert_eq!(preview.board.tracks, committed.board.tracks);
 }
+
+/// A saved live dimension can name a part that is no longer on the board; the group of a drag
+/// leaves that part out, so the drag reaches the ordinary move review of that lost dimension
+/// instead of a refusal of the selection, and moves once the loss is accepted.
+#[test]
+fn a_drag_group_leaves_out_a_part_missing_from_the_board() {
+    let mut s = raised();
+    let (a0, a1) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 1, "fp.origin", None));
+    driving(&mut s, "horizontal", a0, a1);
+    let (first, missing) = (footprint_id(&s, 0), footprint_id(&s, 1));
+    let mut dangling = s.project().unwrap().clone();
+    Arc::make_mut(&mut dangling.board).footprints.remove(1);
+    s.open_snapshot(Arc::new(dangling));
+    let picked = std::collections::BTreeSet::from([first.clone()]);
+    let project = s.project().unwrap();
+    let group = project.board_view(project.board_target().unwrap()).unwrap().dimension_group(&picked);
+    assert!(!group.contains(&missing), "{group:?}");
+    assert_eq!(group, picked);
+    let params = json!({"items":{"footprints":group},"dx_nm":1_000_000,"dy_nm":0});
+    let error = unchanged(&mut s, |s| run(s, MOVE_ITEMS, params.clone()));
+    assert_eq!(error.details()["reason"], json!("would_lose"), "{error}");
+    let start = positions(&s)[0];
+    let preview = reviewed(&mut s, MOVE_ITEMS, params);
+    run(&mut s, APPLY, decision(&preview)).unwrap();
+    assert_eq!(positions(&s)[0], (start.0 + 1_000_000, start.1));
+}

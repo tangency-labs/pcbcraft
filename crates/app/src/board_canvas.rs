@@ -244,6 +244,9 @@ fn paint_reference_location(
 /// through the visible selectable items at the pointer.
 /// `navigation_enabled` grants pan and zoom alone, so an unfocused pane follows the pointer.
 /// Inspection overlays are paint-only; they cannot select an object or take canvas input.
+/// A footprint drag also takes every part that placement dimensions tie to the dragged parts,
+/// selects them and hands the group to the group move; when a tied part is not visible it stays
+/// the ordinary drag, whose native move keeps the dimensions where it can.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     ui: &mut Ui,
@@ -647,7 +650,9 @@ pub(super) fn show(
                     pcbcraft_engine::board::clipboard::BoardSelection { footprints: BTreeSet::from([footprint.id.clone()]), ..Default::default() }
                 };
                 let tied = project.dimension_group(&items.footprints);
-                if tied != items.footprints {
+                // The group move takes only visible parts (`all_visible`); a hidden tied part keeps
+                // the ordinary drag instead of a group drag that would not start.
+                if tied != items.footprints && tied.is_subset(&all_visible(project, state, filters, appearance).footprints) {
                     items.footprints = tied;
                     out.items = Some(items.clone());
                 }
