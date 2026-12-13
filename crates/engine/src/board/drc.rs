@@ -1781,7 +1781,7 @@ mod courtyard;
 mod holes;
 mod mask;
 pub(crate) mod placement;
-mod silkscreen;
+pub(super) mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
 fn edge_order(outside: bool, a: &(Uuid, f64, bool), b: &(Uuid, f64, bool)) -> std::cmp::Ordering {
     let crossing_priority = if outside { std::cmp::Ordering::Equal } else { b.2.cmp(&a.2) };

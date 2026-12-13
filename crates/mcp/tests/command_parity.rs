@@ -741,6 +741,7 @@ fn board_cases(coverage: &mut Coverage) {
                 json!({"drawing":drawing,"style":"chamfer","size_nm":2_000_000,"corners":[0],"expected_revision":null}),
             ),
             ("pcb.export_assembly_drawing", Payload("file"), json!({})),
+            ("pcb.export_dxf", Payload("dxf"), json!({})),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
             ("pcb.move_items", Revision, json!({"items":items,"dx_nm":2_000_000,"dy_nm":0,"expected_revision":null})),
             (

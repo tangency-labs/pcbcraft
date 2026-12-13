@@ -21,6 +21,7 @@ mod board_colors;
 mod board_dimension;
 mod board_dimensions;
 mod board_drawing;
+mod board_dxf;
 mod board_fill;
 pub(crate) use board_fill::board as fill_harness;
 mod board_layers;

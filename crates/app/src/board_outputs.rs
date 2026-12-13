@@ -1,6 +1,6 @@
 //! Output export: one ZIP of fabrication files, or of the BOM and placement files, with their
-//! manifest, one BOM file (CSV, TSV, XLSX or HTML), which needs no board, or one assembly
-//! drawing PDF.
+//! manifest, one BOM file (CSV, TSV, XLSX or HTML), which needs no board, one assembly
+//! drawing PDF, or the board's layers as DXF.
 //!
 //! The UI thread captures the complete file bytes. A native worker selects and writes the
 //! destination; browser builds request one download instead. The editor allows one active
@@ -43,6 +43,8 @@ pub(super) enum Kind {
     Bom,
     /// One assembly drawing PDF from Output Setup.
     Drawing,
+    /// One DXF drawing, or a ZIP of one drawing per layer.
+    Dxf,
 }
 
 impl Kind {
@@ -53,6 +55,7 @@ impl Kind {
             Self::Assembly => "BOM and placement ZIP",
             Self::Bom => "BOM file",
             Self::Drawing => "assembly drawing",
+            Self::Dxf => "DXF",
         }
     }
 
@@ -63,6 +66,7 @@ impl Kind {
             Self::Assembly => "BOM and placement export",
             Self::Bom => "BOM export",
             Self::Drawing => "assembly drawing export",
+            Self::Dxf => "DXF export",
         }
     }
 }
@@ -76,6 +80,7 @@ pub(super) fn media_type(name: &str) -> &'static str {
         Some("html") => "text/html",
         Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         Some("pdf") => "application/pdf",
+        Some("dxf") => "image/vnd.dxf",
         _ => "application/zip",
     }
 }
@@ -157,7 +162,7 @@ impl Exports {
         self.spawn(ctx, source.kind, Some(source), name, archive.bytes().to_vec(), directory)
     }
 
-    /// Save one BOM file or assembly drawing (`kind`) under its suggested `name`, or request its
+    /// Save one BOM file, assembly drawing or DXF export (`kind`) under its suggested `name`, or request its
     /// browser download. Refuses while the export slot is busy; it never feeds the review.
     pub(super) fn start_file(
         &mut self,
@@ -240,6 +245,7 @@ fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Res
         Kind::Assembly => ("Save BOM and placement files", "Zip archive"),
         Kind::Bom => ("Save BOM", "BOM file"),
         Kind::Drawing => ("Save assembly drawing", "PDF document"),
+        Kind::Dxf => ("Save DXF", if extension == "dxf" { "DXF drawing" } else { "Zip archive" }),
     };
     let mut dialog = rfd::FileDialog::new().set_title(title).set_file_name(name).add_filter(filter, &[extension]);
     if let Some(directory) = directory {

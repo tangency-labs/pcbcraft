@@ -211,6 +211,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::OutlineCorners(edit) => ("outline_corners", Some("Chamfer Outline Corners"), owned(edit.dismiss_target())),
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
+        Dialog::Dxf(draft) => ("export_dxf", Some("Export DXF"), owned(draft.dismiss_target())),
         Dialog::BoardProperties(edit) => ("board_properties", None, owned(edit.dismiss_target())),
         Dialog::BoardRules(_) => ("board_rules", Some("Board Rules"), fixed(dialog_target!("board_rules", "cancel"))),
         Dialog::Rules(_) => ("rules", Some("Rules"), fixed(dialog_target!("rules", "cancel"))),
@@ -397,6 +398,7 @@ mod tests {
             | Dialog::RoutingSize(_)
             | Dialog::OutlineCorners(_)
             | Dialog::OutputSetup(_)
+            | Dialog::Dxf(_)
             | Dialog::BoardProperties(_)
             | Dialog::EditFields(_)
             | Dialog::LibraryArray(_)

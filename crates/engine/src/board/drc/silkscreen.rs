@@ -58,7 +58,14 @@ fn face(side: Side) -> usize {
 }
 
 /// Append round-ended strokes (including circular-arc edges) and the optional filled interior.
-fn artwork_with_arcs(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bool, width: Option<i64>, arcs: &[DrawingArc]) {
+pub(in crate::board) fn artwork_with_arcs(
+    shapes: &mut Vec<Contour>,
+    points: &[Point],
+    closed: bool,
+    filled: bool,
+    width: Option<i64>,
+    arcs: &[DrawingArc],
+) {
     if filled && points.len() >= 3 {
         shapes.push(Contour::polygon(points.into(), 0));
     }
@@ -246,6 +253,20 @@ impl Capture {
             incomplete,
         }
     }
+}
+
+/// The openings fabrication plots to one solder mask face: pad apertures, mechanical slots, open
+/// vias and mask artwork. Returns why when an opening cannot be resolved.
+pub(in crate::board) fn mask_openings(view: BoardView<'_>, side: Side) -> Result<Vec<Contour>, String> {
+    let mut capture = Capture::new(view);
+    for footprint in view.footprints() {
+        capture.footprint(view, &footprint);
+    }
+    let Openings { faces: [front, back], incomplete } = capture.finish(view, &mut Findings::default()).into_openings();
+    if let Some((reason, ..)) = incomplete.into_iter().next() {
+        return Err(reason);
+    }
+    Ok(if side == Side::Front { front } else { back }.into_iter().map(|shape| shape.contour).collect())
 }
 
 fn unavailable(reason: &str, at: Point, items: Vec<String>) -> Violation {
