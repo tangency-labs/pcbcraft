@@ -12953,6 +12953,33 @@
         "type": "object"
       }
     },
+    "pcb.export_ipc2581": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "variant": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "format": "uuid",
+                "not": {
+                  "const": "00000000-0000-0000-0000-000000000000"
+                },
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.export_netlist": {
       "params": {
         "additionalProperties": false,
@@ -13092,6 +13119,116 @@
           }
         },
         "required": [],
+        "type": "object"
+      }
+    },
+    "pcb.find_matching_objects": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "object": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "pattern": "^footprint-[1-9][0-9]*$",
+                "type": "string"
+              }
+            ]
+          },
+          "properties": {
+            "items": {
+              "enum": [
+                "net",
+                "net_class",
+                "layer",
+                "width",
+                "diameter",
+                "drill",
+                "footprint",
+                "value",
+                "side"
+              ]
+            },
+            "maxItems": 9,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "within": {
+            "additionalProperties": false,
+            "properties": {
+              "arcs": {
+                "items": {
+                  "format": "uuid",
+                  "not": {
+                    "const": "00000000-0000-0000-0000-000000000000"
+                  },
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])",
+                  "type": "string"
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "drawings": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "footprints": {
+                "items": {
+                  "pattern": "^footprint-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "tracks": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 65536,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "vias": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 16384,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "zones": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              }
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "object"
+        ],
         "type": "object"
       }
     },
@@ -35996,6 +36133,28 @@
       },
       "scope": "window"
     },
+    "view.apply_preset": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "preset": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "preset"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "view.center": {
       "params": {
         "additionalProperties": false,
@@ -36044,6 +36203,23 @@
         },
         "required": [
           "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.delete_preset": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "preset": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "preset"
         ],
         "type": "object"
       },
@@ -36386,6 +36562,29 @@
       },
       "scope": "window"
     },
+    "view.rename_preset": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
+          "preset": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "preset",
+          "name"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "view.reorder": {
       "params": {
         "additionalProperties": false,
@@ -36402,6 +36601,31 @@
         "required": [
           "view",
           "target"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.save_preset": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
+          "replace": {
+            "type": "boolean"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "name"
         ],
         "type": "object"
       },
