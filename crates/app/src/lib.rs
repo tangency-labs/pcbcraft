@@ -3237,7 +3237,8 @@ impl PcbApp {
                 return;
             }
             // Ctrl temporarily bypasses the routing grid while these tool controls stay available.
-            let route_keys = Modifiers { ctrl: self.views.active.board.tracks.tool && ctx.input(|i| i.modifiers.ctrl), ..Modifiers::NONE };
+            let routing = self.views.active.board.tracks.tool || self.views.active.board.tracks.pair.tool;
+            let route_keys = Modifiers { ctrl: routing && ctx.input(|i| i.modifiers.ctrl), ..Modifiers::NONE };
             if ctx.input_mut(|i| i.consume_key(route_keys, Key::Escape))
                 && (!board_clipboard::busy(&self.views.active.board)
                     || (!self.views.active.board.movement.escape()
@@ -3311,9 +3312,9 @@ impl PcbApp {
             } else if self.views.active.board.tracks.pair.tool {
                 // The pair tool finishes with Enter or End, as KiCad's does, and V places a via pair.
                 let tracks = &mut self.views.active.board.tracks;
-                tracks.finish_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::NONE, Key::End));
-                tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace));
-                tracks.posture_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Slash));
+                tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter) || i.consume_key(route_keys, Key::End));
+                tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
+                tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
                 tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
             }
             if self.views.active.board.zones.tool == Some(board_drawing::Tool::Lines) {

@@ -108,7 +108,7 @@ struct Member {
     end: Option<(Point, Value)>,
 }
 
-/// Resolve one pad parameter on `layer`: its centre and address. The pad must exist, have
+/// Resolve one pad parameter on `layer`: where a track meets it and its address. The pad must exist, have
 /// copper on the route's layer, and belong to `membership`; each refusal names the parameter,
 /// the pad and its footprint reference, and the nets involved.
 fn pad_on_net(
@@ -140,7 +140,7 @@ fn pad_on_net(
         let on = object.net.as_deref().map_or_else(|| "no net".to_owned(), |net| format!("net {net}"));
         return Err(CommandError::InvalidParams(format!("{key}: pad {number} of {reference} is on {on}, not the pair's {role} net {net_name}")));
     }
-    Ok((pad.center, params[key].clone()))
+    Ok((pad.contact_on(layer).unwrap_or(pad.center), params[key].clone()))
 }
 
 /// Concatenate polyline pieces, dropping a point equal to the one before it.

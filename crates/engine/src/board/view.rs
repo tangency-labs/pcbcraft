@@ -269,6 +269,14 @@ impl PadView {
         self.default_copper_land()
     }
 
+    /// Where a track on `layer` meets this pad: the hole of a through-hole pad, otherwise the middle
+    /// of the pad's copper there, which an override can place away from [`Self::center`]. `None`
+    /// when the pad has no copper on the layer.
+    pub fn contact_on(&self, layer: Uuid) -> Option<Point> {
+        let land = self.copper_land_on(layer)?;
+        Some(if self.through_hole { self.center } else { land.center })
+    }
+
     /// Resolve inherited mask or paste from the pad land before separate copper artwork.
     pub fn aperture_copper_land_on(&self, layer: Uuid) -> Option<PadLand> {
         self.stack

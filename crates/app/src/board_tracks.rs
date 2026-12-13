@@ -1058,7 +1058,7 @@ fn route_target(
         let land = pad.copper_land_on(layer?)?;
         let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
         let over = egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free);
-        let center = if pad.through_hole { pad.center } else { land.center };
+        let center = pad.contact_on(layer?)?;
         let distance = camera.screen(center, rect).distance(pointer);
         (over || distance <= SNAP_PX).then_some((if over { 0. } else { distance }, center, RouteContact::Pad(pad.net)))
     });

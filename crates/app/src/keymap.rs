@@ -72,6 +72,7 @@ pub const SCHEMATIC_LEAVE_SHEET: &str = "schematic.leave_sheet";
 
 // Board
 pub const BOARD_ROUTE: &str = "board.route";
+/// Start Route › Pair, which routes both tracks of a differential pair together.
 pub const BOARD_ROUTE_PAIR: &str = "board.route_pair";
 pub const BOARD_VIA: &str = "board.via";
 pub const BOARD_MEASURE: &str = "board.measure";

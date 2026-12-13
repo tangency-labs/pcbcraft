@@ -221,10 +221,13 @@ pub(crate) struct PairTool {
 }
 
 impl PairTool {
-    /// Arm the tool with no draft; the first click on a pair pad captures revision and layer.
+    /// Arm the tool with no draft; the first click on a pair pad captures revision and layer. The
+    /// size fields start from the current sizes: text left in one when the tool was put away,
+    /// and the field with it, is dropped.
     pub(super) fn start(&mut self) {
         self.cancel();
         self.tool = true;
+        self.editing = [false; 2];
     }
 
     /// Drop the tool, its draft and preview. Size choices remain.
@@ -285,6 +288,15 @@ impl PairTool {
         match size {
             Size::Width => self.width_nm,
             Size::Gap => self.gap_nm,
+        }
+    }
+
+    /// The explicit width or gap choice, if one was made.
+    #[cfg(test)]
+    pub(crate) fn chosen(&self, size: Size) -> Option<i64> {
+        match size {
+            Size::Width => self.width_override,
+            Size::Gap => self.gap_override,
         }
     }
 
@@ -415,7 +427,7 @@ fn distance2(a: Point, b: Point) -> i128 {
     dx * dx + dy * dy
 }
 
-/// The pad with copper on `layer` under the pointer, or else the nearest pad centre within the
+/// The pad with copper on `layer` under the pointer, or else the pad whose contact point is nearest within the
 /// snap radius. Pad copper actually under the pointer wins, as for single-track routing.
 fn pad_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, layer: Uuid) -> Option<Hit> {
     let free = camera.unsnapped(pointer, rect);
@@ -426,10 +438,11 @@ fn pad_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, layer
             let Some(land) = pad.copper_land_on(layer) else { continue };
             let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
             let over = egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free);
-            let distance = camera.screen(pad.center, rect).distance(pointer);
+            let Some(center) = pad.contact_on(layer) else { continue };
+            let distance = camera.screen(center, rect).distance(pointer);
             let rank = if over { 0. } else { distance };
             if (over || distance <= SNAP_PX) && best.as_ref().is_none_or(|(nearest, _)| rank < *nearest) {
-                let hit = Hit { pad: Pad { footprint: id.clone(), number: pad.number.clone(), center: pad.center }, membership: pad.net_membership };
+                let hit = Hit { pad: Pad { footprint: id.clone(), number: pad.number.clone(), center }, membership: pad.net_membership };
                 best = Some((rank, hit));
             }
         }
@@ -445,10 +458,8 @@ fn partner(view: BoardView<'_>, layer: Uuid, pad: &Pad, membership: usize) -> Re
     for footprint in view.footprints() {
         let id = footprint.id.clone();
         for candidate in footprint.pads {
-            if candidate.net_membership != Some(membership) || candidate.copper_land_on(layer).is_none() {
-                continue;
-            }
-            let found = (distance2(pad.center, candidate.center), Pad { footprint: id.clone(), number: candidate.number, center: candidate.center });
+            let Some(center) = candidate.contact_on(layer).filter(|_| candidate.net_membership == Some(membership)) else { continue };
+            let found = (distance2(pad.center, center), Pad { footprint: id.clone(), number: candidate.number, center });
             if id == pad.footprint { same.push(found) } else { other.push(found) }
         }
     }
