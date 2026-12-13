@@ -1,16 +1,12 @@
 //! Pictures of a schematic sheet made without a window, through the editor's own painters.
 
 use super::*;
-use crate::board_snapshot::Image;
+use crate::{board_snapshot::Image, canvas_camera::REGION_LIMIT_NM};
 
 /// Default size in pixels: an A4 sheet at a scale where the editor draws reference and value text.
 pub const DEFAULT_SIZE: [u32; 2] = [1600, 1131];
 /// A small sheet without paper is enlarged at most this much, so one part does not fill the image.
 const MAX_FIT_ZOOM: f32 = 4.0;
-
-/// The farthest a region's corner may lie from the origin along either axis: nothing on a sheet
-/// reaches farther, and the camera keeps its precision up to there.
-const REGION_LIMIT_NM: i64 = MAX_CENTER_NM + MAX_PIN_OFFSET_NM;
 
 /// A rendered sheet and what it shows.
 #[derive(Clone, Debug, PartialEq, Eq)]

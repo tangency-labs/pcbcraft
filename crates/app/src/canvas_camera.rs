@@ -12,6 +12,10 @@ use crate::preferences::{Navigation, ScrollAction, ZoomAround};
 use crate::schematic_canvas::grid_bounds;
 
 const MIN_ZOOM: f32 = 0.005;
+/// The farthest a corner of a picture's region may lie from the origin along either axis. Nothing
+/// on a sheet or a board reaches farther, and the camera keeps its precision up to there.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const REGION_LIMIT_NM: i64 = MAX_CENTER_NM + MAX_PIN_OFFSET_NM;
 /// The smallest zoom of a picture, which shows all that was asked for however small the image is.
 #[cfg(not(target_arch = "wasm32"))]
 const PICTURE_MIN_ZOOM: f32 = f32::MIN_POSITIVE;
