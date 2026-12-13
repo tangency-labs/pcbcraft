@@ -6,7 +6,8 @@ ratsnest, via inspection, short detection, shared clearance queries and DRC),
 exact integer transforms (`pcb.transform_arc_tracks`, `pcb.move_items`), board
 clipboard (`pcb.copy`, `pcb.cut`, `pcb.paste`, `pcb.delete_items` using
 `pcbcraft-clipboard/14`), arc-aware zone refill and native Gerber fabrication
-export are available. Curved routing remains follow-up work.
+export are available. [`pcb.round_track_corners`](round-corners.md) creates
+tangent arcs at corners of selected tracks. Curved routing remains follow-up work.
 
 `pcb.set_arc_tracks` replaces the complete arc list of the addressed board.
 Supply `board`, `expected_revision` and `arcs`; `dry_run: true` validates and

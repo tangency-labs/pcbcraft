@@ -311,6 +311,7 @@ Custom dimensions appear after choosing Custom. The pad modal also exposes
 Selected tracks and vias expose the editable fields under
 `copper_properties:VIEW_ID:SELECTION_KEY`. Discover the current selection
 key with `ui.handles` and keep it opaque. Fields include `width`,
+`corner_radius` (tracks that meet at a sharp corner; commits [corner rounding](../pcb/round-corners.md)),
 `via_pad`, `via_drill`, `via_net`, `via_protection` and `lock`. The lock
 choices use `lock:locked` and `lock:unlocked`. Open `via_protection` before
 clicking a choice: `via_protection:board_default` or

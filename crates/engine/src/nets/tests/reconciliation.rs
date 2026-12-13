@@ -705,6 +705,71 @@ fn disconnected_move_from_unnamed_net_onto_named_net_preserves_split_lineage() {
     round_trip(&s4);
 }
 
+/// The wiring graph a commit leaves cached is the one a fresh build gives: the same groups,
+/// authored names and display names, after a new net, a merge, a split and a label edit.
+/// Reconciling checks the records once, because the edited snapshot was checked already. A merge
+/// or split also hashes the earlier project for its history, and that encoding checks it again.
+#[test]
+fn a_commit_keeps_a_graph_equal_to_a_fresh_build_and_validates_once() {
+    let validations = || super::super::validation::RECORD_VALIDATIONS.with(std::cell::Cell::get);
+    let (mut s, pins) = circuit(6, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let check = |s: &Session, step: &str| {
+        let project = s.project().unwrap();
+        let cached = project.named_graph.get().unwrap_or_else(|| panic!("{step} left the graph cold"));
+        let fresh = project.build_named_graph(None);
+        assert_eq!(cached.nets, fresh.nets, "{step}");
+        assert_eq!(cached.names, fresh.names, "{step}");
+        assert_eq!(cached.display_names, fresh.display_names, "{step}");
+        assert!(project.net_registry.has_records_proof(project), "{step}");
+        project.net_registry.validate(project).unwrap();
+    };
+    check(&s, "first net");
+
+    let before = validations();
+    connect(&mut s, &pins[2], &pins[3]);
+    assert_eq!(validations() - before, 1, "new net");
+    check(&s, "new net");
+
+    let before = validations();
+    let middle = connect(&mut s, &pins[1], &pins[2]);
+    assert_eq!(validations() - before, 2, "merge");
+    check(&s, "merge");
+
+    let before = validations();
+    apply(&mut s, crate::DELETE_WIRE, json!({"wire": middle}));
+    assert_eq!(validations() - before, 2, "split");
+    check(&s, "split");
+
+    let project = s.project().unwrap();
+    let at = project.terminal_position(project.symbols()[4].terminals()[0]).unwrap();
+    apply(&mut s, crate::net_labels::ADD, json!({"name": "SENSE", "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm}));
+    check(&s, "label");
+    round_trip(&s);
+}
+
+/// An edit of a snapshot that was never validated still checks the registry it starts from.
+#[test]
+fn an_unproven_source_registry_is_validated_before_reconciling() {
+    let (mut s, pins) = circuit(4, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let before = s.snapshot().unwrap();
+    connect(&mut s, &pins[2], &pins[3]);
+    let mut after = Project::clone(&s.snapshot().unwrap());
+    after.net_registry = before.net_registry.clone();
+    after.named_graph = Arc::default();
+
+    let mut unproven = Project::clone(&before);
+    let mut records = unproven.net_registry.records.to_vec();
+    records[0].generated_number = Some(0);
+    Arc::make_mut(&mut unproven.net_registry).records = Arc::new(records);
+    unproven.named_graph = Arc::default();
+    assert!(!unproven.net_registry.has_records_proof(&unproven));
+    let error = after.clone().reconcile_nets(Some(&unproven)).unwrap_err();
+    assert!(error.to_string().contains("Generated net numbers must be positive"), "{error}");
+    after.reconcile_nets(Some(&before)).unwrap();
+}
+
 /// Build three resistors joined only by same-name local labels on their first pins, promote the
 /// net, delete its primary label and check that the surviving labels keep the ID; then move the
 /// freed resistor away and wire its pin back to a neighbouring label. With `partner`, the freed
