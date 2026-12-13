@@ -1,5 +1,5 @@
 use super::*;
-use crate::{PLACE_FOOTPRINT, PLACE_RESISTOR, error_codes::ErrorCode, persistence::encode_documents};
+use crate::{PLACE_FOOTPRINT, PLACE_RESISTOR, board::setup::LayerPurpose, error_codes::ErrorCode, persistence::encode_documents};
 
 const MM: i64 = 1_000_000;
 
