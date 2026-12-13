@@ -29,12 +29,21 @@ fn pick(h: &mut Harness<'_, PcbApp>) {
     }
 }
 
-/// Two close clicks at `point`, without letting the double-click window lapse between them.
+/// Double-click `point` and wait for the copper worker. The harness clock moves a quarter second
+/// per frame, so the double-click window is widened for these two clicks.
 fn double_click_route(h: &mut Harness<'_, PcbApp>, point: Point) {
+    let delay = h.ctx.options_mut(|options| std::mem::replace(&mut options.input_options.max_double_click_delay, 5.0));
     for _ in 0..2 {
         click_route_with_modifiers(h, point, Modifiers::NONE);
     }
-    h.run_steps(100);
+    h.ctx.options_mut(|options| options.input_options.max_double_click_delay = delay);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while h.state().views.active.board.tracks.committing() {
+        assert!(std::time::Instant::now() < deadline, "the bundle did not settle");
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.run();
 }
 
 /// Picking two pads, one corner and a double-click places exactly what `pcb.route_bundle`
@@ -118,9 +127,10 @@ fn a_refused_bundle_keeps_its_line() {
     let mut h = armed();
     let revision = h.state().session.revision();
     let set_gap = |h: &mut Harness<'_, PcbApp>, text: &str| {
-        click(h, "Gap between tracks");
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Gap between tracks").click();
+        h.run();
         h.key_press_modifiers(Modifiers::COMMAND, Key::A);
-        h.get_by_label("Gap between tracks").type_text(text);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Gap between tracks").type_text(text);
         h.run();
     };
     set_gap(&mut h, "0.01");
