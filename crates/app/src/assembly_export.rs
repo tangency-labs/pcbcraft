@@ -452,7 +452,7 @@ impl PcbApp {
             Some((sheet.target, symbols.iter().map(|symbol| symbol.id()).collect::<Vec<_>>(), at))
         });
         let Some((sheet, symbols, at)) = found else { return false };
-        let Some(id) = self.views.open_document(self.views.active.id, DocumentTarget::Sheet(sheet), &self.session) else { return false };
+        let Some(id) = self.views.open_document(self.views.active.id(), DocumentTarget::Sheet(sheet), &self.session) else { return false };
         let Some(view) = self.views.view_mut(id) else { return false };
         view.schematic.selection = Selection::default();
         view.schematic.selection.symbols.extend(symbols);
