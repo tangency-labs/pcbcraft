@@ -3,6 +3,7 @@ use crate::{
     ADD_TRACKS, ADD_VIA,
     board::{
         drc::tests::outline,
+        padstack::{CopperOverride, CopperSelector, LayerFeature, PadStack, SET_PAD_PROPERTIES},
         track::tests::{copper_layers, routed_fixture, view},
     },
     persistence::encode_documents,
@@ -135,6 +136,17 @@ fn rings_of_ordinary_plated_pads_are_measured() {
     let report = check(400_000);
     assert_eq!(verdict(&report, Limit::AnnularRing), &Verdict::Failed { count: 2 });
     assert_eq!(report.findings[0].message, "Plated pad annular ring is 0.350 mm, below the 0.400 mm minimum");
+
+    // Without copper on any layer the first pad has no ring to measure.
+    let footprint = view(&s).footprints().next().unwrap().id;
+    let mut properties = view(&s).pad_properties(&footprint, "1").unwrap().effective.clone();
+    let copper = [CopperSelector::Mounting, CopperSelector::Opposite].map(|layer| CopperOverride { layer, feature: LayerFeature::Omitted });
+    properties.pad_stack = Some(Box::new(PadStack { copper: copper.into(), ..PadStack::default() }));
+    let request = json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":s.revision()});
+    s.apply(SET_PAD_PROPERTIES, &request).unwrap();
+    let report = view(&s).check_capability(&read(json!({"holes":{"min_annular_ring_nm":350_000}})));
+    assert!(matches!(verdict(&report, Limit::AnnularRing), Verdict::Incomplete { count: 0, reason } if reason.contains(&format!("{footprint}:1"))));
+    assert_eq!(report.passed, None);
 }
 
 /// The distance from silkscreen to a mask opening is compared with the profile's value, not with

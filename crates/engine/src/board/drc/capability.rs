@@ -402,7 +402,9 @@ impl BoardView<'_> {
             let id = footprint.id;
             for pad in footprint.pads.into_iter().filter(|pad| pad.drill_nm.is_some() || pad.plated_slot.is_some()) {
                 let item = format!("{id}:{}", pad.number);
-                if crate::board::track::split_lands(&id, pad).next().is_none() {
+                // A layer whose copper is left out still has a land for its barrel, without a ring.
+                let measured = |land: crate::board::track::Land| land.plated_slot.is_some() || land.circular_ring_nm().is_some();
+                if !crate::board::track::split_lands(&id, pad).any(measured) {
                     outcome.leave_open(Limit::AnnularRing, &format!("The copper around the hole of {item} is not known."));
                 }
             }
