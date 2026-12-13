@@ -65,7 +65,7 @@ fn the_tool_places_what_the_command_plans_in_one_undo_step() {
     let report = h
         .state_mut()
         .session
-        .apply(ROUTE_BUNDLE, &json!({"layer":layer,"starts":addresses,"centerline":line,"gap_nm":gap,"dry_run":true,"expected_revision":revision}))
+        .execute(ROUTE_BUNDLE, &json!({"layer":layer,"starts":addresses,"centerline":line,"gap_nm":gap,"dry_run":true,"expected_revision":revision}))
         .unwrap();
     let mut planned = BTreeSet::new();
     for net in report["route_bundle"]["nets"].as_array().unwrap() {
