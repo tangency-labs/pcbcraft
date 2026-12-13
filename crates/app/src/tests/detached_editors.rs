@@ -2296,6 +2296,37 @@ fn arrangement_dialog_stays_in_its_host_when_main_enters_a_library_workspace() {
     assert!(peer.borrow().nodes.values().any(|n| n.role() == egui::accesskit::Role::TextInput));
 }
 
+/// A view preset form opens in the window of the view it saves, and a preset that is replaced or
+/// deleted is no longer marked in views that took the old one.
+#[test]
+fn view_presets_follow_their_window_and_their_latest_meaning() {
+    use crate::board_view_presets::{Action, Intent};
+    let (mut h, peer) = multi_window();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout in new window");
+    let child = h.state().views.hosts[&HostId(1)].focused;
+    h.state_mut().view_preset_action(child, Action::Open(Intent::Save));
+    h.run();
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("Save View Preset").is_none());
+    child_rect(&peer, "Name");
+    h.state_mut().dialog = Dialog::None;
+
+    let main = h.state().views.active.id();
+    let app = h.state_mut();
+    app.views.active.switch(crate::editor_view::Workspace::Board, &app.session);
+    h.run();
+    h.state_mut().save_view_preset(child, "Review", false).unwrap();
+    h.state_mut().apply_view_preset(main, "Review").unwrap();
+    let marked = |h: &Harness<'_, PcbApp>| [main, child].map(|view| h.state().views.view(view).unwrap().board.view_preset.is_some());
+    assert_eq!(marked(&h), [true, true]);
+    h.state_mut().apply_view_preset(child, "Top side").unwrap();
+    h.state_mut().save_view_preset(child, "review", true).unwrap();
+    assert_eq!(marked(&h), [false, true], "the main view shows the replaced preset");
+    h.state_mut().delete_view_preset("Review").unwrap();
+    assert_eq!(marked(&h), [false, false]);
+}
+
 /// Parts Library obeys the same arrangement-form owner as project and definition hosts.
 #[test]
 fn review_arrangement_dialog_owner_in_parts_library() {

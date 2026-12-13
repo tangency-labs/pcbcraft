@@ -1809,14 +1809,14 @@ fn filled_silkscreen_artwork_needs_and_keeps_format_23() {
     let mut outlined = (*basic_components("sot23").unwrap()).clone();
     outlined.format = CURRENT_FORMAT.into();
     outlined.artwork.push(pin_one_mark(Fill::None));
-    assert_eq!(write_format(&outlined.artwork), CURRENT_FORMAT);
+    assert_eq!(write_format(&outlined.artwork, &[]), CURRENT_FORMAT);
     let unfilled = write_saved(&outlined).unwrap();
     assert_eq!(write_saved(&read_saved(&unfilled).unwrap()).unwrap(), unfilled, "an unfilled format 22 footprint keeps its bytes");
 
     let mut filled = outlined.clone();
     filled.artwork[0].graphic.fill = Fill::Solid;
     assert_eq!(filled.validate().unwrap_err(), format!("filled silkscreen artwork requires footprint format {FILLED_SILK_FORMAT}"));
-    filled.format = write_format(&filled.artwork).into();
+    filled.format = write_format(&filled.artwork, &[]).into();
     assert_eq!(filled.format, FILLED_SILK_FORMAT);
     filled.validate().unwrap();
     let bytes = write_saved(&filled).unwrap();

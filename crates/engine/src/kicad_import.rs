@@ -24,6 +24,7 @@ mod drawings;
 pub mod hierarchy;
 mod notes;
 pub mod project_settings;
+pub mod symbol_library;
 mod symbols;
 mod text_variables;
 mod wiring;

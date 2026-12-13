@@ -366,6 +366,7 @@ fn pin_remap_pending_property_fields_refuse_preview_and_apply() {
     let token = app.preview_library_pin_remap(id, 0, swap()).unwrap();
     let mut h = Harness::builder().with_size(egui::vec2(1200.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
+    crate::tests::click(&mut h, "Expand Browser");
     crate::tests::click(&mut h, "Pin 1 · 1");
     h.get_by_label("Number").click();
     h.run();
