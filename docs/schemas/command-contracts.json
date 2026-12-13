@@ -17743,42 +17743,6 @@
                 "additionalProperties": false,
                 "properties": {
                   "command": {
-                    "const": "pcb.swap_footprints"
-                  },
-                  "params": {
-                    "additionalProperties": false,
-                    "properties": {
-                      "board": {
-                        "format": "uuid",
-                        "type": "string"
-                      },
-                      "footprints": {
-                        "items": {
-                          "pattern": "^footprint-[1-9][0-9]*$",
-                          "type": "string"
-                        },
-                        "maxItems": 4096,
-                        "minItems": 1,
-                        "type": "array",
-                        "uniqueItems": true
-                      }
-                    },
-                    "required": [
-                      "footprints"
-                    ],
-                    "type": "object"
-                  }
-                },
-                "required": [
-                  "command",
-                  "params"
-                ],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "command": {
                     "const": "pcb.add_drawing"
                   },
                   "params": {
@@ -18651,6 +18615,42 @@
                       "footprint",
                       "pad",
                       "properties"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "command",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "command": {
+                    "const": "pcb.swap_footprints"
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "board": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "footprints": {
+                        "items": {
+                          "pattern": "^footprint-[1-9][0-9]*$",
+                          "type": "string"
+                        },
+                        "maxItems": 4096,
+                        "minItems": 1,
+                        "type": "array",
+                        "uniqueItems": true
+                      }
+                    },
+                    "required": [
+                      "footprints"
                     ],
                     "type": "object"
                   }
