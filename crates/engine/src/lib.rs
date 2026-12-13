@@ -208,6 +208,8 @@ enum ParamKind {
     /// Where `pcb.place_near_pad` puts the part relative to its anchor.
     PlacementDirection,
     Relation(board::relations::commands::Parameter),
+    /// A `pcb.import_artwork` parameter with its own bounds.
+    Artwork(board::artwork_import::Parameter),
     PartTerminal,
     /// A bounded list of pin or wire-end no-connect targets for one bulk edit.
     NoConnectTargets,
@@ -587,6 +589,7 @@ impl ParamKind {
     fn schema(self) -> Value {
         match self {
             Self::Relation(kind) => kind.schema(),
+            Self::Artwork(kind) => kind.schema(),
             Self::Flag => json!({"type":"boolean"}),
             Self::ReferenceSides => board::reference_check::references_schema(),
             Self::ReferenceIntent => board::reference_intent::ReferenceIntent::schema(),
@@ -1060,6 +1063,7 @@ impl ParamKind {
     fn validate(self, value: &Value) -> Result<(), &'static str> {
         match self {
             Self::Relation(kind) => kind.validate(value),
+            Self::Artwork(kind) => kind.validate(value),
             Self::ReferenceSides if value.is_object() => Ok(()),
             Self::ReferenceSides => Err("must contain an above or below layer/net pair"),
             Self::ReviewReferenceBindings if value.is_array() => Ok(()),
@@ -4148,6 +4152,100 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::artwork_import::IMPORT_ARTWORK,
+        title: "Import Artwork",
+        summary: "Import SVG or DXF vector artwork onto a non-copper layer as board drawings, or closed contours as the Board Outline, in one undo step. Curves become straight pieces within tolerance_nm. Refuses, with locations, elements it can't represent (unless skip_unsupported), open or crossing outline contours and results beyond the board drawing limits. dry_run previews the placed geometry without changing the project; an applied import returns drawing_ids.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "format", required: true, summary: "svg or dxf", kind: ParamKind::Artwork(board::artwork_import::Parameter::Format) },
+            Param {
+                name: "text",
+                required: true,
+                summary: "The file's UTF-8 text, at most 4 MiB",
+                kind: ParamKind::Artwork(board::artwork_import::Parameter::Text),
+            },
+            Param {
+                name: "layer",
+                required: true,
+                summary: "Non-copper layer UUID from inspection; a Board Outline layer imports closed contours as the outline",
+                kind: ParamKind::DrawingId,
+            },
+            Param {
+                name: "units",
+                required: false,
+                summary: "What one file unit measures; omitted uses the DXF $INSUNITS or the SVG width and viewBox, else millimetres (DXF) or CSS pixels (SVG)",
+                kind: ParamKind::Artwork(board::artwork_import::Parameter::Units),
+            },
+            Param {
+                name: "scale",
+                required: false,
+                summary: "Scale factor applied after units, default 1",
+                kind: ParamKind::Artwork(board::artwork_import::Parameter::Scale),
+            },
+            Param {
+                name: "anchor",
+                required: false,
+                summary: "Point of the placed artwork put on origin: file_origin (default), center or a bounding-box corner",
+                kind: ParamKind::Artwork(board::artwork_import::Parameter::Anchor),
+            },
+            Param {
+                name: "origin",
+                required: false,
+                summary: "Board point for the anchor in integer nanometers, default (0, 0)",
+                kind: ParamKind::Artwork(board::artwork_import::Parameter::Origin),
+            },
+            Param {
+                name: "mirror",
+                required: false,
+                summary: "Mirror left to right about the anchor, as for the bottom side",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "fill",
+                required: false,
+                summary: "outline (default) strokes every contour; solid fills closed contours by their fill rule, keeping holes (silkscreen only)",
+                kind: ParamKind::Artwork(board::artwork_import::Parameter::Fill),
+            },
+            Param {
+                name: "stroke_nm",
+                required: false,
+                summary: "Line width in nanometers; required except on Board Outline",
+                kind: ParamKind::TrackWidth,
+            },
+            Param {
+                name: "tolerance_nm",
+                required: false,
+                summary: "Largest distance between a curve and its straight pieces, default 10000",
+                kind: ParamKind::Artwork(board::artwork_import::Parameter::Tolerance),
+            },
+            Param {
+                name: "source_layers",
+                required: false,
+                summary: "Import only these DXF layers or SVG layer groups (by label or ID); omitted imports every layer",
+                kind: ParamKind::Artwork(board::artwork_import::Parameter::SourceLayers),
+            },
+            Param {
+                name: "replace_outline",
+                required: false,
+                summary: "Remove the layer's existing drawings in the same step (Board Outline layers only)",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "skip_unsupported",
+                required: false,
+                summary: "Import the rest when the file has elements the import can't represent; the reply lists them",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Validate and return the preview without changing the project or undo history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
         id: SET_OUTLINE_DIMENSION,
         title: "Set Outline Dimension",
         summary: "Set one dimension of a closed outline drawing by moving its vertices: an edge length (the free vertex moves along the edge), the width or height (vertices past the midline on the free side move together), or one corner position. Keeps the vertex count and order. Refuses a result that collapses an edge, crosses itself or conflicts with another board outline or cut-out. One undo step; dry_run previews without changing history.",
@@ -7172,6 +7270,7 @@ impl Session {
             | SET_DRAWING
             | DELETE_DRAWING
             | EDIT_OUTLINE_CORNERS
+            | board::artwork_import::IMPORT_ARTWORK
             | SET_OUTLINE_DIMENSION
             | ALIGN_FOOTPRINTS
             | CHECK_DESIGN
@@ -7775,6 +7874,15 @@ impl Session {
             }
             return Ok(report);
         }
+        if id == board::artwork_import::IMPORT_ARTWORK {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let report = self.import_artwork(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(report);
+        }
         if id == MERGE_TRACKS {
             return self.merge_tracks(params);
         }
@@ -8222,12 +8330,12 @@ impl Session {
     }
 
     /// Tell the edit observer that `command` with `params` produced the current project. An
-    /// import's source text is reported as its SHA-256 and length: the resulting project already
+    /// import's source text (KiCad or artwork) is reported as its SHA-256 and length: the resulting project already
     /// carries everything a journal needs, and the file itself stays out of recovery records.
     pub(crate) fn report_committed(&self, command: &str, params: &Value) {
         if let (Some(observer), Some(project)) = (&self.observer, &self.project) {
             let mut params = params.clone();
-            if command == kicad_import::IMPORT
+            if matches!(command, kicad_import::IMPORT | board::artwork_import::IMPORT_ARTWORK)
                 && let Some(text) = params.get("text").and_then(Value::as_str).map(str::to_owned)
             {
                 params["text"] = json!({"sha256": format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(text.as_bytes())), "bytes": text.len()});
@@ -8319,6 +8427,8 @@ impl Session {
                     | board::replication::MATCH_BLOCK_TARGETS
                     // Reads the stackup and one track record only, never arc or teardrop copper.
                     | board::impedance::ESTIMATE_IMPEDANCE
+                    // Adds board drawings only, and refuses outlines on teardrop boards itself.
+                    | board::artwork_import::IMPORT_ARTWORK
             );
         if check_copper_geometry
             && !matches!(
@@ -8420,6 +8530,7 @@ impl Session {
                 | SET_DRAWING
                 | DELETE_DRAWING
                 | EDIT_OUTLINE_CORNERS
+                | board::artwork_import::IMPORT_ARTWORK
                 | SET_OUTLINE_DIMENSION
                 | ALIGN_FOOTPRINTS
                 | CHECK_DESIGN
@@ -8931,6 +9042,9 @@ impl Session {
             }
             EDIT_OUTLINE_CORNERS => {
                 self.edit_outline_corners(params)?;
+            }
+            board::artwork_import::IMPORT_ARTWORK => {
+                self.import_artwork(params)?;
             }
             SET_OUTLINE_DIMENSION => {
                 self.set_outline_dimension(params)?;
@@ -9711,7 +9825,7 @@ impl Session {
                 && !previous.board.teardrops.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
                 && previous.board.teardrops == project.board.teardrops
-                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
+                && Self::teardrop_surroundings_changed(previous, project)
             {
                 return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
             }
@@ -9821,7 +9935,7 @@ impl Session {
                 && !previous.board.teardrops.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
                 && previous.board.teardrops == project.board.teardrops
-                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
+                && Self::teardrop_surroundings_changed(previous, &project)
             {
                 return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
             }
@@ -10010,6 +10124,23 @@ impl Session {
         let mut candidate = (**after).clone();
         candidate.reference_intent = before.reference_intent.clone();
         before.as_ref() != &candidate
+    }
+
+    /// Whether an edit changes anything on the board that stored teardrops could depend on. They
+    /// are shaped within the Board Outline and around copper, so drawings on other layers are
+    /// left out of the comparison along with reference intent.
+    fn teardrop_surroundings_changed(before: &Project, after: &Project) -> bool {
+        if !Self::board_changed_beyond_reference_intent(&before.board, &after.board) {
+            return false;
+        }
+        let outlines = |project: &Project| project.boards().map(|view| view.authored_outline()).collect::<Vec<_>>();
+        if outlines(before) != outlines(after) {
+            return true;
+        }
+        let mut candidate = (*after.board).clone();
+        candidate.drawings = before.board.drawings.clone();
+        candidate.outline = before.board.outline.clone();
+        Self::board_changed_beyond_reference_intent(&before.board, &Arc::new(candidate))
     }
 
     /// A preview's private session captures one prepared candidate; ordinary callers publish

@@ -13027,6 +13027,131 @@
         "type": "object"
       }
     },
+    "pcb.import_artwork": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "anchor": {
+            "enum": [
+              "file_origin",
+              "center",
+              "top_left",
+              "top_right",
+              "bottom_left",
+              "bottom_right"
+            ],
+            "type": "string"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fill": {
+            "enum": [
+              "outline",
+              "solid"
+            ],
+            "type": "string"
+          },
+          "format": {
+            "enum": [
+              "svg",
+              "dxf"
+            ],
+            "type": "string"
+          },
+          "layer": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "mirror": {
+            "type": "boolean"
+          },
+          "origin": {
+            "additionalProperties": false,
+            "properties": {
+              "x_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              },
+              "y_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x_nm",
+              "y_nm"
+            ],
+            "type": "object"
+          },
+          "replace_outline": {
+            "type": "boolean"
+          },
+          "scale": {
+            "maximum": 1000,
+            "minimum": 0.001,
+            "type": "number"
+          },
+          "skip_unsupported": {
+            "type": "boolean"
+          },
+          "source_layers": {
+            "items": {
+              "maxLength": 256,
+              "type": "string"
+            },
+            "maxItems": 256,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "stroke_nm": {
+            "maximum": 10000000,
+            "minimum": 10000,
+            "type": "integer"
+          },
+          "text": {
+            "maxLength": 4194304,
+            "type": "string"
+          },
+          "tolerance_nm": {
+            "maximum": 1000000,
+            "minimum": 1000,
+            "type": "integer"
+          },
+          "units": {
+            "enum": [
+              "mm",
+              "cm",
+              "m",
+              "in",
+              "mil",
+              "ft",
+              "um",
+              "pt",
+              "px"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "format",
+          "text",
+          "layer"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.initialize_board_setup": {
       "params": {
         "additionalProperties": false,
