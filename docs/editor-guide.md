@@ -532,8 +532,8 @@ dropping it back onto those contacts reconnects them, including within the same 
 Ordinary drags of connected segments still anchor pins and shared junctions.
 **Delete Segment** removes just that leg,
 and **Delete Wire** the whole route. Hovering a row previews what it changes. An unconnected wire end shows a small square, a
-point where three or more wires meet shows a dot, and two wires meeting end to end read as one
-line. Agents use `schematic.slice_wire`, `schematic.break_wire` and
+point where three or more wires meet shows a dot sized to the connected wire. Two wires meeting
+end to end read as one line. Agents use `schematic.slice_wire`, `schematic.break_wire` and
 `schematic.delete_wire_segment` with a point on the wire.
 
 To connect two wires where they cross, select both (click one, Shift-click the other),
@@ -670,8 +670,9 @@ and docked cards float as separate rounded cards or join the window edge and
 each other; cards dragged over the canvas stay floating. The Symbol and Footprint editors use the same docking
 controls and panel style for Properties. **Preferences → Appearance → Panel placement**
 chooses where the focused PCB Layout, schematic or 3D workspace anchors its panels
-in a split view. **Window edges** uses the full window, while **Focused pane** keeps
-the panels inside the focused pane.
+in a split view. The default is **Focused pane** so Properties stays
+with its editor. Choose **Window edges** to use the full window. Hover over the
+focused view’s label for its pane controls.
 
 The schematic **Properties** card shows the focused selection's reference,
 value, orientation, X/Y position and footprint. Coordinates accept mm, mil or
@@ -824,18 +825,15 @@ in the PCB Layout Analyze tab.
 
 ## Project Browser and sheets
 
-The **Browser** floats over the left of the canvas and shows the project as
-**Sheets → Main → Symbols / Nets** and **Boards → Board → Footprints** under the
-project, using the same tree in schematic and PCB workspaces. Ordinary clicks
-never change workspaces: document rows navigate within the current workspace,
-or fold a branch belonging to the other workspace. Disclosure arrows only fold.
-Right-click a document for **Open in Schematic** or **Open in PCB layout**.
-Unfold **Symbols**, **Nets** or **Footprints** to inspect objects. An object click
-selects and centers within its workspace; **Show in…** in its context menu opens
-it explicitly in another workspace. A net row selects one of its wires. With one view open, the document path and count
-sit directly on the canvas beside the Browser, without a tab strip.
-Split views have one closable header above each canvas showing its document path, such as
-**Power controller › Main**. The chevron at the right of the Browser's header folds it.
+The **Browser** follows the focused pane. In Schematic, expand **Sheets → Main**
+to browse symbols and nets. Selecting a net centers one of its wires when available.
+In PCB Layout, expand **Boards → Board** to select a footprint, highlight a net
+connected to a pad or set the active layer. The **Layers** panel also controls visibility.
+
+Use the workspace picker to switch editors or select an open view in the title bar.
+Split schematic headers show the workspace and sheet name, such as **Schematic · Main**.
+Each tree remembers which branches you expanded. The chevron at the right of the
+Browser header folds the panel.
 With a Browser row focused, the Left and Right arrow keys fold and unfold it,
 and editor shortcuts still work for the active pane. Browsing never changes the
 project, and the canvas keeps its full size. **Fit** keeps the drawing clear of
@@ -1119,7 +1117,9 @@ other layers, so a pad on the far side cannot cover a track you are routing.
 **Dim inactive layers** fades fills, tracks and single-layer pads that are not on the
 active layer. They stay visible and selectable, and vias and through-hole pads, which
 reach the active layer, keep full strength. Each view keeps its own choice; silkscreen,
-mask and other technical layers are not dimmed. Click a layer color swatch to open the
+mask and other technical layers are not dimmed. **View presets** switches to a built-in or
+saved set of layers, overlays, selection filters and active layer in one click; see
+[View presets](pcb/view-presets.md). Click a layer color swatch to open the
 themed color form. Choose a color or enter **#RRGGBB**,
 then **Apply color**; **Cancel** discards the draft, and **Reset to default** removes
 that layer's override. Colors are local settings shared by every view of this
@@ -1493,6 +1493,9 @@ segment-dragging or deleting protected copper is refused for the whole edit,
 including changes carried by a footprint move or alignment. Unlock it first.
 Copy/duplicate/paste retain locks on the new objects; Cut refuses protected
 objects. Undo/redo and native saves preserve lock state.
+
+To change every via of one size or every track of one width, right-click one and choose
+**Select matching…**; see [Select objects that match](pcb/select-matching.md).
 
 Repeated edits can leave a straight run split into several segments, or one
 segment stacked on another. Select the segments and choose **Layout → Modify →

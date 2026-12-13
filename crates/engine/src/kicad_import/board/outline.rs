@@ -43,7 +43,8 @@ pub(super) fn import(
     let LocalOutline { closed: contours, open } = contours(edges, allow_open, report)?;
     let mut drawings = Drawings::default();
     for (points, closed) in contours.into_iter().map(|points| (points, true)).chain(open.into_iter().map(|points| (points, false))) {
-        let mut drawing = Drawing { id: uuid::Uuid::nil(), layer, points, closed, filled: false, stroke_nm: None, arcs: Vec::new(), text: None };
+        let mut drawing =
+            Drawing { id: uuid::Uuid::nil(), layer, points, closed, filled: false, stroke_nm: None, arcs: Vec::new(), text: None, code: None };
         drawing.id = ids.drawing("outline", &drawing)?;
         drawings.items.push(drawing);
     }

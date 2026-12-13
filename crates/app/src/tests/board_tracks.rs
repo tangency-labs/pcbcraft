@@ -3828,6 +3828,8 @@ fn drc_narrow_pane_defers_framing_until_space_clears() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     {
         use pcbcraft_chrome::editor::DockSide;
@@ -3930,6 +3932,8 @@ fn drc_closing_card_cancels_deferred_narrow_pane_frame() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     {
         use pcbcraft_chrome::editor::DockSide;
@@ -4006,6 +4010,8 @@ fn drc_page_turn_cancels_deferred_narrow_pane_frame() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     {
         use pcbcraft_chrome::editor::DockSide;
@@ -4094,6 +4100,8 @@ fn drc_browser_zoom_pick_survives_closing_drc_card() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     {
         use pcbcraft_chrome::editor::DockSide;
@@ -4166,6 +4174,8 @@ fn drc_stale_deferred_frame_cancelled_before_uncovering_layout() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     {
         use pcbcraft_chrome::editor::DockSide;
@@ -4240,6 +4250,8 @@ fn drc_stale_deferred_frame_cancelled_across_schematic_workspace_switch() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     let pcb = {
         use pcbcraft_chrome::editor::DockSide;
@@ -4336,6 +4348,8 @@ fn drc_schematic_browser_zoom_pick_preserves_parked_board_drc_ownership() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     let pcb = {
         use pcbcraft_chrome::editor::DockSide;
@@ -4438,6 +4452,8 @@ fn drc_escape_cancel_clears_focus_cue_and_cancels_deferred_frame() {
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":bottom,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
     }
+    // This fixture needs the right-edge cards to cover the entire narrow PCB pane.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     {
         use pcbcraft_chrome::editor::DockSide;
@@ -5675,6 +5691,72 @@ fn modify_menu_tidies_reference_text_in_one_undo_step() {
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Select matching… on one 0.6/0.3 mm via finds exactly the vias of that size, and one Properties
+/// edit then resizes them in one undo step.
+#[test]
+fn select_matching_finds_every_via_of_one_size() {
+    let mut h = routable();
+    let p = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    let sizes = [(600_000, 300_000), (600_000, 300_000), (600_000, 200_000), (800_000, 300_000)];
+    for (index, (diameter, drill)) in (0_i64..).zip(sizes) {
+        let revision = h.state().session.revision();
+        let at = p(1_270_000 + index * 2_540_000, 5_080_000);
+        h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at":at,"via_diameter_nm":diameter,"via_drill_nm":drill,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+    let same: BTreeSet<_> = {
+        let project = h.state().session.project().unwrap();
+        let board = project.boards().next().unwrap();
+        board.vias().iter().filter(|via| (via.diameter_nm, via.drill_nm) == sizes[0]).map(|via| via.id).collect()
+    };
+    assert_eq!(same.len(), 2);
+    let revision = h.state().session.revision();
+    right_click_route(&mut h, p(1_270_000, 5_080_000));
+    click(&mut h, "Select matching…");
+    assert!(h.query_by_label("2 vias match.").is_some());
+    assert!(h.query_by_label("This copper is not on one net.").is_some());
+    h.get_by_label_contains("Drill: ").click();
+    h.run();
+    assert!(h.query_by_label("3 vias match.").is_some(), "the count follows the choices");
+    h.get_by_label_contains("Drill: ").click();
+    h.run();
+    click(&mut h, "Select");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.board.tracks.selected, same);
+    assert_eq!(h.state().session.revision(), revision, "selecting changes nothing");
+}
+
+/// Locked matches follow the selection filter: counted apart, and left out of the selection.
+#[test]
+fn select_matching_counts_locked_and_hidden_objects_apart() {
+    let mut h = routable();
+    let layers = ["Top", "Bottom"].map(|name| layer_named(&h, name));
+    for (index, layer) in (0_i64..).zip([&layers[0], &layers[0], &layers[1]]) {
+        let revision = h.state().session.revision();
+        let y_nm = 5_080_000 + index * 1_270_000;
+        let points = [Point { x_nm: 1_270_000, y_nm }, Point { x_nm: 6_350_000, y_nm }];
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":250_000,"points":points,"expected_revision":revision}));
+    }
+    let drawn = tracks(&h);
+    let locked = drawn.iter().find(|track| track.start.y_nm == 6_350_000).unwrap().id;
+    let free = drawn.iter().find(|track| track.start.y_nm == 5_080_000).unwrap().id;
+    let board = h.state().session.project().unwrap().board_target().unwrap().board;
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::SET_COPPER_LOCKED, &json!({"board":board,"tracks":[locked],"locked":true,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.state_mut().views.active.filters.include_locked = false;
+    h.state_mut().views.active.board.hidden_layers.insert(layers[1].clone());
+    h.run();
+    right_click_route(&mut h, Point { x_nm: 2_540_000, y_nm: 5_080_000 });
+    click(&mut h, "Select matching…");
+    for line in ["3 tracks match.", "1 hidden, not selected.", "1 locked, not selected."] {
+        assert!(h.query_by_label(line).is_some(), "{line}");
+    }
+    click(&mut h, "Select");
+    assert_eq!(h.state().views.active.board.tracks.selected, BTreeSet::from([free]));
 }
 
 /// Modify › Merge Tracks joins a selected straight run into one segment through the shared

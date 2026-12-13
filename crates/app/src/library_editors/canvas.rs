@@ -800,7 +800,8 @@ impl Document {
         active: bool,
         keymap: &crate::keymap::Keymap,
     ) {
-        let item = self.session.snapshot();
+        let highlight = self.pin_highlight.clone();
+        let item = highlight.as_ref().and_then(|highlight| highlight.other_unit.clone()).unwrap_or_else(|| self.session.snapshot());
         let reference = self.reference_preview(&item).map(|(paths, _)| paths);
         let revision = self.session.revision();
         if self.user_artwork_paths.as_ref().is_none_or(|(cached, _)| *cached != revision) {
@@ -814,7 +815,8 @@ impl Document {
         // to selection, so the bar steps the zoom and fits.
         let cards = [&covered[..], &self.host_cards].concat();
         let bar = pcbcraft_chrome::canvas_navigation::layout(workspace::catalog::uncovered(area, &cards), false);
-        let covered = [covered[0], covered[1], bar.rect];
+        let dialog = highlight.as_ref().filter(|highlight| highlight.viewport == ui.ctx().viewport_id()).map(|highlight| highlight.dialog);
+        let covered: Vec<Rect> = covered.into_iter().chain([bar.rect]).chain(dialog).collect();
         self.navigation_bar = Some(bar);
         let response = ui.interact(area, ui.scope_id().with("library_canvas"), egui::Sense::click_and_drag());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::GenericContainer, ui.is_enabled(), "Library canvas"));
@@ -851,6 +853,17 @@ impl Document {
         }));
         let extents = extents.chain(self.reference_images.extents(&item));
         self.camera.navigate_definition(&response, area, extents, over, navigation);
+        if let Some(pin) = highlight.as_ref().and_then(|highlight| item.objects.get(&highlight.object)) {
+            let whole = bounds(pin, &self.camera, Rect::ZERO);
+            self.camera.reveal_bounds(whole);
+            // A pin longer than the canvas shows at least the end that connects.
+            if let Primitive::Pin { at, .. } = pin
+                && !self.camera.shows(bounds(pin, &self.camera, Rect::ZERO))
+            {
+                let end = self.camera.screen(*at, Rect::ZERO);
+                self.camera.reveal_bounds(Rect::from_min_max(end, end));
+            }
+        }
         let painter = ui.ctx().layer_painter(egui::LayerId::background()).with_clip_rect(area);
         painter.rect_filled(area, 0, if item.kind == Kind::Symbol { t.canvas } else { pcbcraft_chrome::canvas_scheme::active().background });
         self.reference_images.paint(&item, &painter, &self.camera, area);
@@ -1244,6 +1257,8 @@ impl Document {
                 }
                 if resized_in_place == Some(id) {
                     Some((Some(id), &preview[0], true))
+                } else if let Some(highlight) = &highlight {
+                    Some((Some(id), primitive, highlight.object == id))
                 } else if let Some(pin) = moved_pins.get(&id).filter(|_| resized_in_place.is_some()) {
                     Some((Some(id), pin, self.selection.contains(&id)))
                 } else if preview.is_empty() || path_preview != Some(id) && !replaced.contains(&id) {
@@ -1621,6 +1636,54 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
         Place::Text => Primitive::Text { at: end, text: "Text".into(), align: TextAlign::Start },
     })
 }
+/// A pin the open Pin table points at. The canvas marks it instead of the selection, which stays
+/// as it is, and pans to keep it clear of the dialog.
+#[derive(Clone, Debug)]
+pub(super) struct PinHighlight {
+    object: u64,
+    /// The document with the pin's unit shown, when that is not the active unit.
+    other_unit: Option<std::sync::Arc<Item>>,
+    /// Where the dialog is drawn, and the window it is drawn in.
+    dialog: Rect,
+    viewport: egui::ViewportId,
+}
+
+impl PinHighlight {
+    /// Point at pin `object` of `unit` in `item`, which the dialog at `dialog` covers. A view of
+    /// another unit made by `previous` is kept while it still applies; the caller drops `previous`
+    /// when the document changes. `None` when the unit has no such object.
+    pub(super) fn new(
+        item: &std::sync::Arc<Item>,
+        unit: &str,
+        object: u64,
+        dialog: Rect,
+        viewport: egui::ViewportId,
+        previous: Option<&Self>,
+    ) -> Option<Self> {
+        let other_unit = if unit == item.unit {
+            None
+        } else {
+            let kept = previous.and_then(|previous| previous.other_unit.clone()).filter(|shown| shown.unit == unit);
+            Some(kept.or_else(|| {
+                let mut shown = (**item).clone();
+                shown.show_unit(unit).then(|| shown.into())
+            })?)
+        };
+        other_unit.as_ref().unwrap_or(item).objects.contains_key(&object).then_some(Self { object, other_unit, dialog, viewport })
+    }
+
+    /// The other unit the canvas shows for the pin, if it is not in the active one.
+    #[cfg(test)]
+    pub(super) fn shown_unit(&self) -> Option<&str> {
+        self.other_unit.as_ref().map(|item| item.unit.as_str())
+    }
+
+    /// The pin and the rectangle kept clear of it, which decide what the canvas shows.
+    pub(super) fn place(&self) -> (u64, Rect) {
+        (self.object, self.dialog)
+    }
+}
+
 /// Project primitive bounds through the active definition camera.
 fn bounds(primitive: &Primitive, camera: &crate::canvas_camera::Camera, area: Rect) -> Rect {
     points(primitive).into_iter().fold(Rect::NOTHING, |rect, point| rect.union(Rect::from_pos(camera.screen(point, area))))
@@ -2218,7 +2281,7 @@ mod tests {
         let mut h =
             egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut crate::PcbApp| app.frame(ui), app);
         h.run();
-        let accent = Tokens::get().accent;
+        let accent = Tokens::drawing().accent;
         let labels = |h: &egui_kittest::Harness<'_, crate::PcbApp>| {
             painted(h)
                 .iter()
@@ -2381,7 +2444,7 @@ mod tests {
         h.run();
         let area = h.get_by_label("Library canvas").rect();
         let pos = h.state().library_editors.documents[&id].camera.screen(max, area);
-        let tokens = Tokens::get();
+        let tokens = Tokens::drawing();
         let shapes = painted(&h);
         let handle = shapes
             .iter()

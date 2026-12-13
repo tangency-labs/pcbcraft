@@ -109,6 +109,12 @@ impl ReferenceDrag {
     }
 }
 
+/// The selected track, arc, via or footprint when it is the only one.
+fn sole_selected(state: &BoardState) -> Option<String> {
+    let mut selected = state.selection.iter().cloned().chain(state.tracks.selected.iter().map(ToString::to_string));
+    selected.next().filter(|_| selected.next().is_none())
+}
+
 /// The exact board object whose contextual Properties card should open.
 #[derive(Clone, Debug)]
 pub(super) enum PropertiesTarget {
@@ -470,6 +476,9 @@ pub(super) fn show(
         None
     };
     let reference_pick = start.map(|(_, footprint)| footprint.id.clone());
+    if state.rotate_requested != 0 && state.drawing.rotate_code(camera.model_rotation(state.rotate_requested)) {
+        state.rotate_requested = 0;
+    }
     let reference_rotation = camera.model_rotation(state.rotate_requested);
     let (mut reference_consumed, mut reference_edit) =
         move_reference(&response, camera, state, source.filter(|_| reference_enabled), start, reference_press || drag_start, reference_rotation);
@@ -562,6 +571,15 @@ pub(super) fn show(
         filters.graphics,
     );
     let enabled = enabled && !edge.consumed && !route.consumed && !zone.consumed;
+    if secondary_click {
+        // Exposed copper is above a footprint's body, and a footprint's own pads above copper.
+        let on_pad = matches!(properties_hit, Some(PropertiesTarget::Pad(_)));
+        let copper = properties_pointer.filter(|_| context_click && !on_pad).and_then(|pointer| {
+            crate::board_tracks::copper_at(pointer, camera, rect, project, &state.hidden_layers, copper_kinds, state.active_layer.as_deref())
+        });
+        let footprint = || properties_pointer.filter(|_| context_click).and_then(&hit).map(|footprint| footprint.id.clone());
+        state.matching_menu = source.zip(copper.map(|id| id.to_string()).or_else(footprint).or_else(|| sole_selected(state)));
+    }
     let properties = if secondary_click {
         state.properties_menu = source.zip(properties_hit);
         None
@@ -1203,6 +1221,7 @@ pub(super) fn show(
                 }
                 pcbcraft_chrome::menu::separator(ui);
             }
+            let matching = state.matching_menu.as_ref().is_some_and(|(owner, _)| *owner == source);
             let zones = !state.zones.selection().is_empty();
             let portable = !zones && (!state.selection.is_empty() || !state.tracks.selected.is_empty() || !state.drawing.selection().is_empty());
             let copy_key = keymap.display_or_empty(crate::keymap::EDIT_COPY);
@@ -1220,6 +1239,7 @@ pub(super) fn show(
                 ("Duplicate", ToolIcon::Sheet, duplicate_key.as_str(), Action::Duplicate, portable),
                 ("Delete", ToolIcon::Delete, "Del", Action::Delete, portable || zones),
                 ("Select all", ToolIcon::Select, select_all_key.as_str(), Action::SelectAll, true),
+                ("Select matching…", ToolIcon::Select, "", Action::SelectMatching, matching),
             ]
             .into_iter()
             .find_map(|(label, icon, key, action, available)| {
@@ -2425,6 +2445,11 @@ fn geometry_for_box(
                 let paths = project.drawing_text_paths(d);
                 let mut hits = paths.iter().map(|points| stroke(points.iter().map(|p| camera.screen(*p, rect)).collect(), points.len() == 1, width));
                 return !paths.is_empty() && if crossing { hits.any(|hit| hit) } else { hits.all(|hit| hit) };
+            }
+            if let Some(area) = project.resolved_drawing(d).code_bounds() {
+                let corners = area.corners().map(|p| camera.screen(p, rect));
+                // A crossing box inside the square touches none of its edges.
+                return (crossing && egui::Rect::from_points(&corners).intersects(window)) || stroke(corners.to_vec(), true, 0.);
             }
             stroke(d.points.iter().map(|p| camera.screen(*p, rect)).collect(), d.closed, width)
         })
