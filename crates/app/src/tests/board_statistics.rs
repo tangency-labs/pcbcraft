@@ -1,7 +1,7 @@
 //! The board statistics window: figures from the engine's report, jumping to a feature and the
 //! file export.
 use super::{
-    assembly_export::{command, live_click, live_harness},
+    assembly_export::{live_click, live_harness},
     board_views::board_harness,
     *,
 };
@@ -9,7 +9,8 @@ use pcbcraft_engine::{board::statistics::STATISTICS, persistence::encode_documen
 
 /// Turn the wheel over the table until a row starting with `label` is in view.
 fn scroll_to(h: &mut Harness<'_, PcbApp>, label: &str) {
-    let over = h.get_by_label_contains("Width: ").rect().center();
+    // The dialog stands in the middle of the window, so its table is under this point.
+    let over = h.ctx.content_rect().center();
     h.hover_at(over);
     for _ in 0..40 {
         if h.query_by_label_contains(label).is_some() {
