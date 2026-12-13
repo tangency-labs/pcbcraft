@@ -117,6 +117,20 @@ fn exit_status_tells_findings_from_a_failed_run() {
     assert_eq!(run(dir.path(), &["check", "board.pc", "--fail-on", "info"]).status.code(), Some(2));
 }
 
+/// A report or summary that cannot be written is a failed run, not a panic and not a finding.
+#[cfg(target_os = "linux")]
+#[test]
+fn output_that_cannot_be_written_fails_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    save(&clean_board(), dir.path());
+    for args in [&["check", "board.pc"][..], &["check", "board.pc", "--json", "-"]] {
+        let full = fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).current_dir(dir.path()).args(args).stdout(full).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(text(&output.stderr).contains("could not write the output"), "{args:?}: {}", text(&output.stderr));
+    }
+}
+
 /// Unconnected pins are warnings: they fail the check only with `--fail-on warning`. A project
 /// without a board passes on its ERC alone, and `--drc` on it cannot run.
 #[test]

@@ -2,7 +2,13 @@
 //! saved output recipe, for scripts and continuous integration. Both open the project as a
 //! preview, without a lock, and run the read-only commands MCP runs, so the results are the same.
 
-use std::{collections::HashMap, ffi::OsStr, ffi::OsString, fmt::Write as _, path::Path};
+use std::{
+    collections::HashMap,
+    ffi::{OsStr, OsString},
+    fmt::Write as _,
+    io::{self, Write},
+    path::Path,
+};
 
 use pcbcraft_engine::{CHECK_DESIGN, EXPORT_FABRICATION, Project, Session, SessionScope, SheetTarget, erc, schematic::Point};
 use pcbcraft_storage::PreviewFolder;
@@ -168,16 +174,22 @@ pub fn check(project: &Path, options: &Options) -> Result<Verdict, String> {
         text.push('\n');
         match output {
             Some(output) => output.write(text.as_bytes())?,
-            None => print!("{text}"),
+            None => emit(io::stdout().lock(), &text)?,
         }
     }
     // Stdout carries only the report when the report goes there.
     if to_stdout {
-        eprint!("{summary}");
+        emit(io::stderr().lock(), &summary)?;
     } else {
-        print!("{summary}");
+        emit(io::stdout().lock(), &summary)?;
     }
     Ok(if failed { Verdict::Findings } else { Verdict::Passed })
+}
+
+/// Write `text` to stdout or stderr. A full disk or a closed pipe is an error like a file that
+/// cannot be written, where `print!` would panic.
+fn emit(mut stream: impl Write, text: &str) -> Result<(), String> {
+    stream.write_all(text.as_bytes()).and_then(|()| stream.flush()).map_err(|error| format!("could not write the output: {error}"))
 }
 
 /// Write the files of one saved output recipe to a new ZIP, the archive the editor saves. The
@@ -191,8 +203,7 @@ pub fn export(project: &Path, recipe: &OsStr, output: &Path) -> Result<(), Strin
     session.execute(EXPORT_FABRICATION, &params).map_err(|error| error.to_string())?;
     let archive = session.export_fabrication_archive(&params).map_err(|error| error.to_string())?;
     destination.write(archive.bytes())?;
-    println!("Files of recipe {name} written to {}", output.display());
-    Ok(())
+    emit(io::stdout().lock(), &format!("Files of recipe {name} written to {}\n", output.display()))
 }
 
 /// Open `path` as a preview in a read-only session, with the split project folder it was read from.
@@ -342,6 +353,7 @@ mod tests {
         }
     }
 
+    /// A finding fails the check when its severity is the chosen level or above; no findings never do.
     #[test]
     fn severities_fail_at_and_above_the_chosen_level() {
         for (level, errors_fail, warnings_fail) in [(FailOn::Error, true, false), (FailOn::Warning, true, true), (FailOn::Never, false, false)] {
