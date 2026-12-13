@@ -17,6 +17,8 @@
   assigns supported current nets and inspects effective values and conflicts without requiring a
   board. [Net-name pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
   preview matches for an explicit bulk assignment.
+- [Class thermal settings](../formats/net-classes.md#class-thermal-settings) set the zone connection,
+  thermal gap and spoke width for pads of a class's nets; pad and footprint overrides still win.
 ### Remaining scope
 
 - Advanced electrical and manufacturing analyses remain under #77.
