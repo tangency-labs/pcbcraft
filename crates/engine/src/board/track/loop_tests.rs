@@ -4841,4 +4841,74 @@ fn split_tail_external_copper_pair_cap_cancels_removal_without_cap_exceeded() {
     for orig_id in &orig_ids {
         assert!(after_tracks.contains(orig_id), "pair-cap cancellation must keep original track {orig_id}");
     }
+
+    // 2) Unindexed path (< TAIL_INDEX_THRESHOLD = 16): 15 surviving tails x 17,477 disjoint
+    //    external stubs inside the tails' shared bounding box (262,155 > MAX_CONTACT_PAIRS).
+    {
+        let u_rows = 15usize;
+        assert!(u_rows < loops::TAIL_INDEX_THRESHOLD);
+        let u_under = loops::MAX_CONTACT_PAIRS / u_rows; // 17,476 -> 262,140 <= 262,144
+        let u_over = u_under + 1; // 17,477 -> 262,155 > 262,144
+        assert!(u_rows * u_under <= loops::MAX_CONTACT_PAIRS);
+        assert!(u_rows * u_over > loops::MAX_CONTACT_PAIRS);
+
+        let (mut s, front, _) = blank_two_layer_board();
+        let mut project = s.project().unwrap().clone();
+        let board_data = std::sync::Arc::make_mut(&mut project.board);
+        let mut next_id = 1u128;
+        let mut mk_track = |start: Point, end: Point| -> Track {
+            let id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | next_id);
+            next_id += 1;
+            Track { id, layer: front, width_nm: w, start, end, locked: false }
+        };
+        let mut u_orig_ids = Vec::with_capacity(u_rows);
+        for i in 0..u_rows {
+            let y0 = -(i as i64) * pitch;
+            let end = at(240 * MM, y0 + 110 * MM);
+            let track = mk_track(at(-200 * MM, y0), end);
+            u_orig_ids.push(track.id);
+            board_data.tracks.push(track);
+            if i > 0 {
+                let prev_end = at(240 * MM, -((i - 1) as i64) * pitch + 110 * MM);
+                board_data.tracks.push(mk_track(prev_end, end));
+            }
+        }
+        // Disjoint 0.2 mm stubs in [-190mm, -70mm] x [65mm, 91.4mm]: strictly inside every
+        // left tail's AABB ([-200mm, 200mm] x [0, 97.2mm]) and > 30 mm away from all tails.
+        let stub = |j: usize| -> (Point, Point) {
+            let col = (j % 200) as i64;
+            let row = (j / 200) as i64;
+            let x = -190 * MM + col * 600_000;
+            let y = 65 * MM + row * 300_000;
+            (at(x, y), at(x + 200_000, y))
+        };
+        for j in 0..u_under {
+            let (start, end) = stub(j);
+            board_data.tracks.push(mk_track(start, end));
+        }
+        board_data.tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(std::sync::Arc::new(project));
+
+        let drop_y = (u_rows as i64) * pitch;
+        let u_pts = [at(200 * MM, 100 * MM), at(200 * MM, 100 * MM - drop_y), at(220 * MM, 105 * MM - drop_y), at(220 * MM, 105 * MM)];
+
+        let under = reroute(&mut s, front, w, &u_pts, true);
+        assert_eq!(under["changed"], true, "unindexed under-cap control must split all 15 rows: {under}");
+        let splits = under["split_tracks"].as_array().unwrap();
+        assert_eq!(splits.len(), u_rows, "{under}");
+        let kept_tails: usize = splits.iter().map(|entry| entry["kept_tracks"].as_array().unwrap().len()).sum();
+        assert_eq!(kept_tails, u_rows, "{under}");
+
+        let (extra_start, extra_end) = stub(u_under);
+        add(&mut s, front, w, &[extra_start, extra_end]);
+
+        let over = reroute(&mut s, front, w, &u_pts, false);
+        assert_eq!(over["changed"], false, "unindexed pair-cap apply must cancel removals without cap_exceeded: {over}");
+        assert_eq!(over["removed_tracks"], json!([]));
+        assert_eq!(over["split_tracks"], json!([]));
+        let after_tracks = all_tracks(&s);
+        for orig_id in &u_orig_ids {
+            assert!(after_tracks.contains(orig_id), "unindexed pair-cap cancellation must keep original track {orig_id}");
+        }
+    }
 }
