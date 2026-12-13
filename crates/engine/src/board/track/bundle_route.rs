@@ -211,7 +211,7 @@ fn arrange(members: &[Member], centerline: &[Point]) -> Result<Vec<usize>, Refus
 }
 
 /// Plan side-by-side tracks for `members` along `centerline`, with neighbours `gap_nm` apart
-/// edge to edge, and return them in the order of `members`. `between` is the clearance two
+/// edge to edge between their fans, and return them in the order of `members`. `between` is the clearance two
 /// members need by their indices; a gap below it for two neighbours is refused, and so are tracks
 /// that come closer than it elsewhere. Pure geometry: the caller checks the result against the
 /// rest of the board.
@@ -220,7 +220,8 @@ fn arrange(members: &[Member], centerline: &[Point]) -> Result<Vec<usize>, Refus
 /// depends on how far apart the starts are: wide starts close up best next to the starts, and
 /// starts closer together than the tracks spread best next to the bundle, clear of each other's
 /// pads. The shape that suits the starts and ends is tried first, then the others, first for
-/// keeping the whole gap and then for keeping just the clearance.
+/// keeping the whole gap and then for keeping just the clearance, as starts closer together than
+/// the gap leave no room for it. Between the fans the tracks always keep the whole gap.
 pub fn plan(members: &[Member], centerline: &[Point], gap_nm: i64, between: impl Fn(usize, usize) -> i64) -> Result<Vec<Planned>, Refusal> {
     if !(2..=MAX_NETS).contains(&members.len()) {
         return Err(Refusal::Count(members.len()));

@@ -624,14 +624,15 @@ a path.
   order their starts lie across its first segment, so no two have to cross. `lane` in the
   report counts them from 0. If the ends lie in another order, the command names two nets that
   would cross and refuses. It does not choose another order or change pin assignments.
-- **Spacing.** Neighbouring tracks are `gap_nm` apart, edge to edge, on every segment and
-  through 45° and 90° turns. The bundle is centred on the centerline. Positions round to whole
+- **Spacing.** Neighbouring tracks are `gap_nm` apart, edge to edge, along the whole
+  centerline, through 45° and 90° turns too. The bundle is centred on the centerline. Positions round to whole
   nanometres, which can widen a gap by a few nanometres and never narrows one.
 - **Width.** `width_nm` applies to every track. Without it each net uses its preferred width
   from its net classes or the board rules, so widths can differ within a bundle.
 - **Fans.** Each track joins its start, and its end, in at most two segments: a 45° leg and a
   straight one. The 45° legs go next to the pads, or next to the bundle when the pads are closer
-  together than the tracks.
+  together than the tracks. Where the pads do not leave room for `gap_nm`, the fans come closer
+  than that, but never within clearance.
 
 On the canvas, choose **PCB Layout → Layout → Route → Side by side**:
 
