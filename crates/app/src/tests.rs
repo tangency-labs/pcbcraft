@@ -3220,6 +3220,138 @@ fn opening_ai_settings_while_preferences_open_preserves_shortcut_snapshot() {
     assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("J"));
 }
 
+/// Finishing a project open (`Update::Opened` or `Update::OpenedExample`) while Preferences
+/// (or an Add Agent dialog waiting to return to it) is open restores the last-applied shortcut
+/// snapshot for `keymap.custom` and `pcbcraft.shortcuts` and stops active shortcut capture.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn finishing_project_open_dismisses_unapplied_preferences_and_stops_capture() -> Result<(), String> {
+    #[derive(Default)]
+    struct MemoryStorage(std::collections::HashMap<String, String>);
+
+    impl eframe::Storage for MemoryStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    fn click_target(h: &mut Harness<'_, PcbApp>, name: &str) -> Result<(), String> {
+        let target = pcbcraft_chrome::automation::targets(&h.ctx)
+            .into_iter()
+            .find(|target| target.name == name)
+            .ok_or_else(|| format!("automation target `{name}` not found"))?;
+        assert!(target.enabled, "automation target `{name}` should be enabled");
+        let pos = target.rect.center();
+        h.hover_at(pos);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(2);
+        Ok(())
+    }
+
+    fn record_unapplied_and_rearm_capture(h: &mut Harness<'_, PcbApp>, key: Key, expected: &str) -> Result<(), String> {
+        h.state_mut().help_action(Help::Shortcuts);
+        h.run_steps(2);
+        click_target(h, "keymap:filter")?;
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.key_press(Key::Backspace);
+        h.event(egui::Event::Text("schematic.draw_wire".to_owned()));
+        h.run_steps(4);
+
+        // Record a chord through the UI without clicking Apply.
+        click_target(h, "keymap:capture:schematic.draw_wire")?;
+        assert!(h.state().keymap.capturing());
+        h.event(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers: Modifiers::NONE });
+        h.step();
+        for _ in 0..12 {
+            h.step();
+        }
+        assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some(expected));
+
+        // Re-enter capture so recording is active when the project open completes.
+        click_target(h, "keymap:capture:schematic.draw_wire")?;
+        assert!(h.state().keymap.capturing());
+        Ok(())
+    }
+
+    let mut app = PcbApp::default();
+    app.set_automation_observing(true);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .with_step_dt(0.1)
+        .with_max_steps(40)
+        .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+
+    // Start from an already-applied binding so we verify both reverting the unapplied edit and
+    // keeping the last-applied snapshot.
+    assert_eq!(h.state_mut().keymap.bind(keymap::SCHEMATIC_DRAW_WIRE, "F6", false), Ok(()));
+    let applied_custom = h.state().keymap.custom.clone();
+    let expected_stored = keymap::Keymap::from_custom(applied_custom.clone()).to_text();
+
+    // Update::Opened while Dialog::Preferences is open and actively capturing.
+    let (_dir, project_entry) = dual_led_copy();
+    let revision = h.state().session.revision();
+    let deliver = h.state_mut().files.stall("open", Some("dual-led"), revision);
+    record_unapplied_and_rearm_capture(&mut h, Key::J, "J")?;
+    assert!(deliver(Some(&project_entry)));
+    recent_projects::finish_file(&mut h);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(!h.state().keymap.capturing());
+    assert_eq!(h.state().keymap.custom, applied_custom);
+    let mut opened_storage = MemoryStorage::default();
+    eframe::App::save(h.state_mut(), &mut opened_storage);
+    assert_eq!(opened_storage.0.get(keymap::STORAGE_KEY).map(String::as_str), Some(expected_stored.as_str()));
+
+    // Update::Opened while Dialog::Agent holds a suspended PreferencesWindow.
+    let (_dir2, project_entry2) = dual_led_copy();
+    let revision = h.state().session.revision();
+    let deliver_agent = h.state_mut().files.stall("open", Some("dual-led"), revision);
+    record_unapplied_and_rearm_capture(&mut h, Key::K, "K")?;
+    h.state_mut().open_assistant_settings(assistant::SettingsRequest::Add(Box::default()));
+    assert!(matches!(h.state().dialog, Dialog::Agent { return_to: Some(_), .. }));
+    assert!(!h.state().keymap.capturing());
+    assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("K"));
+    assert!(deliver_agent(Some(&project_entry2)));
+    recent_projects::finish_file(&mut h);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(!h.state().keymap.capturing());
+    assert_eq!(h.state().keymap.custom, applied_custom);
+    let mut agent_storage = MemoryStorage::default();
+    eframe::App::save(h.state_mut(), &mut agent_storage);
+    assert_eq!(agent_storage.0.get(keymap::STORAGE_KEY).map(String::as_str), Some(expected_stored.as_str()));
+
+    // Update::OpenedExample while Dialog::Preferences is open and actively capturing.
+    record_unapplied_and_rearm_capture(&mut h, Key::O, "O")?;
+    let ctx = h.ctx.clone();
+    let revision = h.state().session.revision();
+    let example = crate::example_projects::find("dual-led").ok_or_else(|| "missing dual-led example".to_owned())?;
+    h.state_mut().files.open_example(example, revision, &ctx)?;
+    recent_projects::finish_file(&mut h);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().file_notice.as_deref(), Some(crate::example_projects::notice()));
+    assert!(!h.state().keymap.capturing());
+    assert_eq!(h.state().keymap.custom, applied_custom);
+    let mut example_storage = MemoryStorage::default();
+    eframe::App::save(h.state_mut(), &mut example_storage);
+    assert_eq!(example_storage.0.get(keymap::STORAGE_KEY).map(String::as_str), Some(expected_stored.as_str()));
+    Ok(())
+}
+
 // Compile the native integration predicate here so app tests exercise the shipped patch.
 #[path = "../../../vendor/eframe/src/native/canvas_shortcut.rs"]
 mod native_canvas_shortcut;

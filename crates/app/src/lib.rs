@@ -3989,6 +3989,7 @@ impl PcbApp {
                     if let Dialog::Report(draft) = &mut self.dialog {
                         draft.refresh_details(details);
                     } else {
+                        self.dismiss_unapplied_preferences();
                         self.dialog = Dialog::None;
                     }
                     self.message = None;
