@@ -29,6 +29,7 @@ fn armed<'a>() -> Harness<'a, PcbApp> {
     h
 }
 
+/// Click both pads of the first resistor, so each becomes a start of the bundle.
 fn pick(h: &mut Harness<'_, PcbApp>) {
     for (_, at) in starts(h) {
         click_route(h, at);
@@ -170,4 +171,24 @@ fn a_refused_bundle_keeps_its_line() {
     double_click_route(&mut h, end);
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().session.revision(), revision + 1);
+}
+
+/// A width chosen after the starts were picked applies to the preview, as it does to the tracks.
+#[test]
+fn the_preview_follows_a_later_width() {
+    let mut h = armed();
+    pick(&mut h);
+    let end = Point { x_nm: 0, y_nm: -7_620_000 };
+    click_route(&mut h, Point { x_nm: 0, y_nm: -3_810_000 });
+    let end_at = at(&h, end);
+    h.hover_at(end_at);
+    h.run();
+    let first = h.state().views.active.board.tracks.bundle.preview_widths();
+    let wide = first[0] * 2;
+    h.state_mut().views.active.board.tracks.select_width(wide);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.bundle.preview_widths(), [wide; 2]);
+    double_click_route(&mut h, end);
+    assert_eq!(h.state().message, None);
+    assert!(tracks(&h).iter().all(|track| track.width_nm == wide));
 }

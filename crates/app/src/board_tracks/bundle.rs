@@ -20,6 +20,8 @@ pub(crate) struct Bundle {
     unit: units::Unit,
     captured: Option<(ViewInput, String)>,
     starts: Vec<Start>,
+    /// The width settings the starts' widths were resolved with.
+    widths_from: Option<(Option<i64>, i64)>,
     /// Fixed vertices of the bundle's middle line.
     path: Vec<Point>,
     preview: Vec<(Vec<Point>, i64)>,
@@ -59,6 +61,12 @@ impl Bundle {
         (self.starts.len(), self.path.len())
     }
 
+    /// Widths of the previewed tracks, in the order their starts were picked.
+    #[cfg(test)]
+    pub(crate) fn preview_widths(&self) -> Vec<i64> {
+        self.preview.iter().map(|(_, width_nm)| *width_nm).collect()
+    }
+
     /// Take back the last vertex, or the last start when no line has begun.
     fn step_back(&mut self) {
         if self.path.pop().is_none() {
@@ -68,6 +76,8 @@ impl Bundle {
         self.error = None;
     }
 
+    /// The gap field's length. `None` while the text is no length, not above zero or above the
+    /// widest track the command accepts.
     fn gap_nm(&self) -> Option<i64> {
         let text = self.gap.as_deref()?;
         units::parse_length(text, self.unit).ok().filter(|gap| (1..=pcbcraft_engine::board::track::MAX_WIDTH_NM).contains(gap))
@@ -134,6 +144,15 @@ fn explain(refusal: &Refusal) -> &'static str {
     }
 }
 
+/// The width the command gives the track that starts at `at`: the ribbon's width, else the one
+/// its net prefers. A width the net's rules refuse is drawn as asked; the command then says why.
+fn start_width(view: BoardView<'_>, state: &State, at: Point, layer: Uuid) -> i64 {
+    match view.route_rules_at(at, Some(layer)) {
+        Ok(Some(policy)) => policy.track_width(state.width_override).unwrap_or(state.width_nm),
+        _ => state.width_override.unwrap_or(view.effective_rules().values.preferred_track_width_nm),
+    }
+}
+
 /// Run one input pass of the armed tool. Starts and the line are tied to one revision and
 /// layer; losing either, or a disabled view, drops them. A placed bundle changes the revision,
 /// which leaves the tool ready for the next one.
@@ -166,12 +185,13 @@ pub(super) fn interact(
         }
         return out;
     }
-    if state.preparation.committing() {
-        return out;
-    }
+    // Like Escape, also while the tracks are being placed.
     if crate::board_canvas::secondary_pressed_here(response) {
         state.preparation.cancel();
         state.bundle.escape();
+        return out;
+    }
+    if state.preparation.committing() {
         return out;
     }
     if keys.posture {
@@ -195,11 +215,12 @@ pub(super) fn interact(
             } else if state.bundle.starts.len() >= bundle_route::MAX_NETS {
                 out.error = Some(format!("Up to {} nets can be routed together.", bundle_route::MAX_NETS));
             } else {
-                // The command resolves the same width; a conflict it would refuse shows there.
-                let width_nm = match view.route_rules_at(at, Some(layer_id)) {
-                    Ok(Some(policy)) => policy.track_width(state.width_override).unwrap_or(state.width_nm),
-                    _ => state.width_override.unwrap_or(view.effective_rules().values.preferred_track_width_nm),
-                };
+                let width_nm = start_width(view, state, at, layer_id);
+                let from = Some((state.width_override, state.width_nm));
+                // Starts picked with different widths set are all resolved again for the preview.
+                if state.bundle.starts.is_empty() || state.bundle.widths_from != from {
+                    state.bundle.widths_from = from.filter(|_| state.bundle.starts.is_empty());
+                }
                 state.bundle.captured = Some((source, layer.to_owned()));
                 state.bundle.starts.push(Start { address, member: Member { start: at, end: None, width_nm } });
             }
@@ -215,6 +236,15 @@ pub(super) fn interact(
         state.bundle.preview.clear();
         return out;
     };
+    // Resolving a width reads the whole board, so do it only after the width has changed.
+    let widths_from = Some((state.width_override, state.width_nm));
+    if state.bundle.widths_from != widths_from {
+        let widths: Vec<_> = state.bundle.starts.iter().map(|start| start_width(view, state, start.member.start, layer_id)).collect();
+        for (start, width_nm) in state.bundle.starts.iter_mut().zip(widths) {
+            start.member.width_nm = width_nm;
+        }
+        state.bundle.widths_from = widths_from;
+    }
     let path = extended(&state.bundle.path, at, state.diagonal_first);
     if path.len() < 2 {
         state.bundle.preview.clear();
