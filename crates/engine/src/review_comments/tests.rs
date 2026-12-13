@@ -109,6 +109,29 @@ fn a_comment_follows_its_part_and_outlives_it() {
     assert_eq!((&comment["exists"], &comment["at"]), (&json!(false), &written));
 }
 
+/// A comment on a symbol follows it to the sheet that splitting moves it to, while the stored
+/// comment stays as written. A new comment has to name the sheet its object is on.
+#[test]
+fn a_comment_follows_its_symbol_to_another_sheet() {
+    let mut session = fixture();
+    let project = session.snapshot().unwrap();
+    let (first, symbol) = (project.sheet_target().sheet, project.symbols()[0].id());
+    let id = add(&mut session, json!({"object":{"symbol":symbol}}));
+    run(&mut session, crate::sheets::CREATE_SHEET, json!({"name":"Power"})).unwrap();
+    let mut moved = session.snapshot().unwrap().as_ref().clone();
+    let sheets = Arc::make_mut(&mut moved.sheets);
+    let placed = Arc::make_mut(&mut sheets[0].symbols).remove(0);
+    let second = sheets[1].sheet_id;
+    Arc::make_mut(&mut sheets[1].symbols).push(placed);
+    let comment = moved.review_comments()[&Uuid::parse_str(&id).unwrap()].clone();
+    let location = moved.locate_comment(&comment.anchor);
+    assert_eq!((location.place, location.exists), (Place::Sheet(second), true));
+    assert_eq!(comment.anchor.place, Place::Sheet(first));
+
+    let error = run(&mut session, ADD, json!({"sheet":second,"object":{"symbol":symbol},"text":"Check","author":"Ada"})).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::NotFound);
+}
+
 /// Replies, the resolved state and deletion each take one undo step, and a state that already
 /// holds takes none.
 #[test]

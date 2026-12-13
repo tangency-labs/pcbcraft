@@ -53,7 +53,7 @@ pub(crate) const COMMANDS: [Command; 5] = [
             Param {
                 name: "sheet",
                 required: false,
-                summary: "Sheet the comment is on; the active sheet unless board is given",
+                summary: "Sheet the comment is on; may be left out when the project has one sheet",
                 kind: ParamKind::SheetId,
             },
             Param { name: "board", required: false, summary: "Board the comment is on, instead of a sheet", kind: ParamKind::BoardId },
@@ -209,6 +209,8 @@ struct Stored {
 /// What a comment points at in the current design.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Location {
+    /// The sheet or board the object is on, or where the comment was written.
+    pub place: Place,
     /// Current position of the object, or where the comment was written.
     pub at: Point,
     /// Whether the sheet or board, and the object if there is one, still exist.
@@ -310,6 +312,15 @@ impl Anchor {
 }
 
 impl Object {
+    /// The placed symbol this object is or belongs to.
+    fn symbol(&self) -> Option<u64> {
+        match self {
+            Self::Symbol(id) => parse_symbol_id(id),
+            Self::Pin(pin) => parse_symbol_id(&pin.symbol),
+            _ => None,
+        }
+    }
+
     /// The command schema: one object kind with its ID.
     pub(crate) fn schema() -> Value {
         let text = || json!({"type":"string","minLength":1,"maxLength":64});
@@ -374,19 +385,30 @@ impl Project {
         &self.review_comments
     }
 
-    /// Where a comment points now. Objects move and disappear without changing their comments.
+    /// Where a comment points now. Objects move and disappear without changing their comments. A
+    /// symbol is found on whichever sheet holds it, since splitting a sheet moves symbols.
     pub fn locate_comment(&self, anchor: &Anchor) -> Location {
+        let mut place = anchor.place;
         let (exists, at) = match anchor.place {
-            Place::Sheet(sheet) => match self.for_sheet(crate::SheetTarget { project: self.id, sheet }) {
-                Some(sheet) => sheet.locate_on_sheet(anchor),
-                None => (false, None),
-            },
+            Place::Sheet(written) => {
+                let sheet = anchor.object.as_ref().and_then(Object::symbol).and_then(|symbol| self.sheet_with_symbol(symbol)).unwrap_or(written);
+                place = Place::Sheet(sheet);
+                match self.for_sheet(crate::SheetTarget { project: self.id, sheet }) {
+                    Some(sheet) => sheet.locate_on_sheet(anchor),
+                    None => (false, None),
+                }
+            }
             Place::Board(id) => match self.board_target().filter(|target| target.board == id) {
                 Some(_) => self.locate_on_board(anchor),
                 None => (false, None),
             },
         };
-        Location { at: at.unwrap_or(anchor.at), exists }
+        Location { place, at: at.unwrap_or(anchor.at), exists }
+    }
+
+    /// The sheet a placed symbol is on.
+    fn sheet_with_symbol(&self, symbol: u64) -> Option<Uuid> {
+        self.sheets.iter().find(|sheet| sheet.symbols.iter().any(|placed| placed.ordinal == symbol)).map(|sheet| sheet.sheet_id)
     }
 
     /// Find the anchor's object on this snapshot's addressed sheet. A net has no position of its own.
@@ -434,7 +456,7 @@ impl Project {
         let location = self.locate_comment(&comment.anchor);
         let mut value = json!({
             "id":comment.id,"author":comment.author,"created":comment.created,"text":comment.text,"resolved":comment.resolved,
-            "place":comment.anchor.place,"at":location.at,"exists":location.exists,"replies":comment.replies,
+            "place":location.place,"at":location.at,"exists":location.exists,"replies":comment.replies,
         });
         if let Some(object) = &comment.anchor.object {
             value["object"] = json!(object);
@@ -560,7 +582,7 @@ fn new_comment(project: &Project, params: &Value) -> Result<Comment, CommandErro
     let mut anchor = Anchor { place, object, at: at.unwrap_or(Point { x_nm: 0, y_nm: 0 }) };
     anchor.validate().map_err(invalid)?;
     let location = project.locate_comment(&anchor);
-    if !location.exists {
+    if !location.exists || location.place != anchor.place {
         return Err(CommandError::NotFound("the comment's object is not on that sheet or board".into()));
     }
     if at.is_none() {

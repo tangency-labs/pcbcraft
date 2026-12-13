@@ -27,8 +27,8 @@ and is one undo step.
   "author": "Ada"}}
 ```
 
-`board` or `sheet` says where the comment is. With neither, it goes on the active sheet, and
-a project with several sheets needs `sheet`. `text` is 1 to 4000 characters and may have line
+`board` or `sheet` says where the comment is. Both can be left out when the project has one
+sheet and the comment is on it. `text` is 1 to 4000 characters and may have line
 breaks. `author` is a name of up to 100 characters. It is stored as given and not checked
 against any account.
 
@@ -44,9 +44,10 @@ against any account.
 Leave `object` out to comment on a spot. A spot or a net needs `at`, a point in sheet or
 board coordinates. For other objects `at` is optional.
 
-`comment.list` gives each comment's `text`, `author`, `created`, `resolved` state, `replies`,
-`place` and `object`, and:
+`comment.list` gives each comment's `text`, `author`, `created`, `resolved` state, `replies`
+and `object`, and:
 
+- `place`: the sheet or board. A symbol that moved to another sheet takes its comments along;
 - `at`: where the object is now. A track is marked at its middle and a zone at its first
   corner;
 - `exists`: false when the object, or its sheet or board, has been deleted. The comment
