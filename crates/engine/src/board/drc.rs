@@ -1516,7 +1516,10 @@ fn neighbours_cross(edge: ContourEdge, next: ContourEdge, corners: &[Point]) -> 
             let (r, s) = (first.radius(), second.radius());
             if distance <= SAME_CIRCLE_NM && (r - s).abs() <= SAME_CIRCLE_NM {
                 // Both run on one circle: on from the corner until a full turn, or straight back.
-                return first.direction() != second.direction() || first.sweep() + second.sweep() > std::f64::consts::TAU + 1e-6;
+                // Arcs that share both corners make up one turn, which centres a nanometre apart
+                // can measure as slightly more.
+                let full_turn = corners.iter().any(|at| *at != corner);
+                return first.direction() != second.direction() || (!full_turn && first.sweep() + second.sweep() > std::f64::consts::TAU + 1e-6);
             }
             if distance > r + s + TOUCH_NM || distance < (r - s).abs() - TOUCH_NM {
                 return false; // The circles lie apart, or one inside the other.
