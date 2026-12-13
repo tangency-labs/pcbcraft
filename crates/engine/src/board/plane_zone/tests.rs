@@ -1041,17 +1041,17 @@ fn tied_plane_refuses_curved_board_outline_atomically() {
 /// multi-exterior promotion, or curved-outline promotion atomically.
 #[test]
 fn tied_plane_syncs_and_refuses_on_board_setup_outline_layer_changes() {
-    use crate::board::{clipboard::DELETE, setup::preview::PREVIEW_BOARD_SETUP};
+    use crate::{DELETE_FOOTPRINTS, board::setup::preview::PREVIEW_BOARD_SETUP};
 
     let (mut s, layer, _, _) = fixture();
     let board = view(&s).target.board;
     // Clear footprints so `pcb.set_board_setup` allows reclassifying technical layer purposes
     // between `Outline` and `Mechanical` while the schematic keeps the plane's net active.
-    let footprints: Vec<_> = view(&s).footprints().iter().map(|f| f.id).collect();
+    let footprints: Vec<_> = view(&s).footprints().map(|f| f.id).collect();
     if !footprints.is_empty() {
-        s.apply(DELETE, &json!({"board":board,"expected_revision":s.revision(),"items":{"footprints":footprints}})).unwrap();
+        s.apply(DELETE_FOOTPRINTS, &json!({"board":board,"expected_revision":s.revision(),"footprints":footprints})).unwrap();
     }
-    assert!(view(&s).footprints().is_empty());
+    assert!(view(&s).footprints().next().is_none());
     drawing(&mut s, &STOCK, true);
     let outline_layer = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
     let mech_layer = Uuid::from_u128(0x5e70_0001);
