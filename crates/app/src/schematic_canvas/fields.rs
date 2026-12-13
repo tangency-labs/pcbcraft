@@ -1,6 +1,6 @@
 //! Paint and pick component fields using the same anchors used by independent text dragging.
 use super::*;
-use pcbcraft_engine::schematic::fields::{Layouts, VerticalAlign, drawn};
+use pcbcraft_engine::schematic::fields::{Drawn, Layouts, VerticalAlign, drawn, drawn_resolved};
 
 /// Display-only source values keyed by stable component ID.
 pub(crate) type SourceLabels = std::collections::BTreeMap<String, String>;
@@ -32,7 +32,12 @@ pub(super) struct Content<'a> {
 
 /// Paint read-only component text with the same layout as interactive canvas fields.
 pub(super) fn paint_labels(painter: &Painter, symbol: &SymbolPlacement, content: Content<'_>, center: Pos2, step: f32, color: egui::Color32) {
-    for ink in ink(painter, symbol, content, center, step, color) {
+    paint_drawn(painter, symbol, drawn(symbol, &symbol.display_reference(content.reference), content.value, content.metadata), center, step, color);
+}
+
+/// Paint precomputed field text with the same zoom-dependent placement as the editor.
+pub(super) fn paint_drawn(painter: &Painter, symbol: &SymbolPlacement, fields: Vec<Drawn>, center: Pos2, step: f32, color: egui::Color32) {
+    for ink in ink(painter, symbol, fields, center, step, color) {
         painter.add(ink.shape);
     }
 }
@@ -48,6 +53,9 @@ fn instance_ink(
     color: egui::Color32,
     sources: &SourceLabels,
 ) -> Vec<Ink> {
+    if camera.unit_step() < theme::SCHEMATIC_MIN_GRID_SPACING {
+        return Vec::new();
+    }
     let Some(component) = project.component(symbol) else { return Vec::new() };
     let value = if sources.is_empty() {
         component.display_value()
@@ -57,7 +65,7 @@ fn instance_ink(
     ink(
         ui.painter(),
         symbol,
-        Content { reference: component.reference(), value: &value, metadata: &component.metadata },
+        drawn_resolved(project, symbol, &symbol.display_reference(component.reference()), &value, &component.metadata),
         camera.screen(symbol.position, rect),
         camera.unit_step(),
         color,
@@ -68,14 +76,14 @@ fn instance_ink(
 /// canvas and project inspection agree. Zoomed far out, automatic text below or beside the body
 /// keeps a minimum screen gap from the symbol center, and a turned body's value clears its
 /// reference by a small screen nudge; neither changes the sheet geometry.
-fn ink(painter: &Painter, symbol: &SymbolPlacement, content: Content<'_>, center: Pos2, step: f32, color: egui::Color32) -> Vec<Ink> {
+#[allow(clippy::too_many_arguments)]
+fn ink(painter: &Painter, symbol: &SymbolPlacement, fields: Vec<Drawn>, center: Pos2, step: f32, color: egui::Color32) -> Vec<Ink> {
     if step < theme::SCHEMATIC_MIN_GRID_SPACING {
         return Vec::new();
     }
     let t = Tokens::drawing();
     let vertical = pcbcraft_engine::schematic::fields::side_fields(symbol);
-    let reference = symbol.display_reference(content.reference);
-    drawn(symbol, &reference, content.value, content.metadata)
+    fields
         .into_iter()
         .map(|field| {
             let mut anchor = center + grid_pos(field.offset).to_vec2() * step;

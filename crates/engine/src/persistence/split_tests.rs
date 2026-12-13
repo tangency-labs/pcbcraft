@@ -630,6 +630,18 @@ fn explicit_conversion_preserves_old_split_packages_and_validates_integrity() {
     assert!(decode_legacy_packed(&encode_packed_documents(expected).unwrap()).is_err());
 }
 
+/// Every sheet format that carries drawings is above sheet/17, the newest sheet format of the
+/// releases before drawings, so their reader (which checks the tag against that newest format
+/// before naming the unknown `graphics` field) refuses such a sheet as saved by a newer build.
+#[test]
+fn drawing_sheet_formats_are_newer_than_releases_without_drawings() {
+    use super::documents::{DRAWING_BUS_SHEET_FORMAT, DRAWING_LOCK_SHEET_FORMAT, DRAWING_SHEET_FORMAT, refuse_newer_format};
+    for format in [DRAWING_SHEET_FORMAT, DRAWING_BUS_SHEET_FORMAT, DRAWING_LOCK_SHEET_FORMAT] {
+        let refused = refuse_newer_format("sheets/s.json", format, "pcbcraft-sheet/17").unwrap_err();
+        assert!(refused.contains("saved by a newer PCBCraft"), "{format}: {refused}");
+    }
+}
+
 /// The refusal for a document written by a newer release, naming the found and newest formats.
 fn newer(path: &str, found: &str, newest: &str) -> String {
     format!("{path}: saved by a newer PCBCraft in format {found}; this version reads formats up to {newest}.")
@@ -649,10 +661,10 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => super::documents::STORAGE_PROJECT_FORMAT,
+        ENTRY_POINT => super::documents::CLASS_THERMAL_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::SLANTED_RELATION_BOARD_FORMAT,
-        path if path.starts_with("sheets/") => super::documents::LOCKED_BUS_SHEET_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::MASK_RULE_BOARD_FORMAT,
+        path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V11,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
         path => panic!("unexpected versioned document {path}"),
@@ -686,12 +698,18 @@ fn newer_document_formats_are_refused_as_newer() {
         value["format"] = json!("pcbcraft-board/99");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::SLANTED_RELATION_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::MASK_RULE_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
     edit(&mut skipped, &board, |value| value["format"] = json!("pcbcraft-board/30"));
     assert!(!decode_documents(&skipped).unwrap_err().contains("newer"));
+    // Sheet format 13 was reserved for drawings but never written; it is refused by name.
+    let sheet = saved.keys().find(|path| path.starts_with("sheets/")).unwrap().clone();
+    let mut unassigned = saved.clone();
+    edit(&mut unassigned, &sheet, |value| value["format"] = json!("pcbcraft-sheet/13"));
+    let refused = decode_documents(&unassigned).unwrap_err();
+    assert!(refused.contains("sheet format 13 is not a PCBCraft sheet format") && !refused.contains("newer"), "{refused}");
 
     // A packed project from a newer release names its container format the same way, whether
     // its files sit at the archive root or under one top-level folder, and when the newer
@@ -2127,4 +2145,39 @@ fn model_asset_bounds_are_counted_apart_from_documents() {
     documents.insert(path(5), vec![0; 1]);
     let error = super::documents::check_documents(&documents).unwrap_err();
     assert!(error.contains("model asset"), "{error}");
+}
+
+/// Reject aliased sheet UUIDs and unknown fields rather than silently dropping data.
+#[test]
+fn simulation_setup_documents_reject_ambiguous_or_unknown_fields() {
+    let mut s = session();
+    let target = s.project().unwrap().sheet_target();
+    let sheet = target.sheet.to_string();
+    apply(&mut s, crate::simulation_setup::SET_SETUP, json!({"sheet":target.id(), "configuration":{"playback_speed":2.0}}));
+    let original = documents(&s);
+    let mut duplicate = original.clone();
+    duplicate.insert(
+        SIMULATION_SETUP_PATH.into(),
+        format!(
+            r#"{{"format":"pcbcraft-project-simulation/1","sheets":{{"{sheet}":{{"playback_speed":2.0}},"{}":{{"playback_speed":3.0}}}}}}"#,
+            target.sheet.simple(),
+        )
+        .into_bytes(),
+    );
+    let error = decode_documents(&duplicate).unwrap_err();
+    assert!(error.contains("duplicate Simulation sheet UUID"), "{error}");
+
+    let pin = json!({"symbol":"symbol-1","number":"1","extra":true});
+    let wire = json!({"id":"wire-1","at":{"x_nm":0,"y_nm":0},"extra":true});
+    for invalid in [
+        json!({"setup":{"stop_ms":10,"stop_mss":20}}),
+        json!({"probes":[{"anchor":{"Pin":pin},"reading":{"Voltage":"n"}}]}),
+        json!({"probes":[{"anchor":{"WirePoint":wire},"reading":{"Voltage":"n"}}]}),
+        json!({"probes":[{"anchor":{"Wire":"wire-1"},"reading":{"Voltage":"n"},"extra":true}]}),
+    ] {
+        let mut documents = original.clone();
+        edit(&mut documents, SIMULATION_SETUP_PATH, |document| document["sheets"][&sheet] = invalid);
+        let error = decode_documents(&documents).unwrap_err();
+        assert!(error.contains("unknown field"), "{error}");
+    }
 }

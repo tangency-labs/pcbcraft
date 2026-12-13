@@ -163,6 +163,12 @@ impl PourRefusal {
     }
 }
 
+/// Advice to follow a pour refusal, with a leading space: names the zone setting that removes
+/// narrow strips and sharp corners while the zone does not use it, and is empty once it does.
+pub(crate) fn min_width_advice(min_width_nm: i64) -> &'static str {
+    if min_width_nm == 0 { " Setting Minimum width in the zone's Properties can remove narrow strips and sharp corners like this." } else { "" }
+}
+
 /// The board point nearest an analytic board point, saturating at the coordinate range.
 fn board_point([x, y]: [f64; 2]) -> Point {
     Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }
@@ -218,7 +224,7 @@ impl Pours {
     /// net is unavailable: a stale or missing pour is never exported as if it were current. A zone
     /// whose fill cannot be written safely is refused with the description `name` gives from its
     /// net and layer, the zone's UUID, the board location (mm) of the offending feature and the
-    /// rule that failed.
+    /// rule that failed, followed by [`min_width_advice`].
     pub(super) fn new(view: BoardView<'_>, zone_fill: CapturedZoneFill, frame: Frame, name: impl Fn(Uuid, Uuid) -> String) -> Result<Self, String> {
         if view.zones().is_empty() {
             return Ok(Self::default());
@@ -272,7 +278,11 @@ impl Pours {
                         }));
                     }
                 }
-                let contours = island_contours(&island.region, frame, &mut pours.stats).map_err(refuse)?;
+                let contours = island_contours(&island.region, frame, &mut pours.stats).map_err(|mut refusal| {
+                    let authored = view.zones().iter().find(|authored| authored.id == zone.id);
+                    refusal.reason += authored.map_or("", |authored| min_width_advice(authored.options.min_width_nm));
+                    refuse(refusal)
+                })?;
                 pours.layers.entry(zone.layer).or_default().push(Pour { net: zone.net, contours });
             }
         }

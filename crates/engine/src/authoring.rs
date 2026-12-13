@@ -51,6 +51,9 @@ const COURTYARD_HEIGHT_ITEM_FORMAT: &str = "pcbcraft-library-item/13";
 const SIMULATION_SYMBOL_FORMAT: &str = "pcbcraft-library-item/14";
 /// A version-11 symbol draft with semiconductor model parameters.
 const SEMICONDUCTOR_SYMBOL_FORMAT: &str = "pcbcraft-library-item/15";
+/// Library item format 13 plus solid fill on closed silkscreen footprint artwork, which it requires.
+/// It keeps every format 13 feature, all of them optional.
+const FILLED_SILK_ITEM_FORMAT: &str = "pcbcraft-library-item/16";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -944,9 +947,13 @@ impl Item {
 
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     /// Choose the authoring format that can retain the complete definition, including analytic lands and pad groups.
-    /// Courtyard height content selects format 13 (keeping every format 11 feature); separate paste openings select
-    /// format 11 (keeping every format 10 feature), so drafts without either keep their existing format and bytes.
+    /// Filled silkscreen artwork selects format 16, which keeps every format 13 feature. Courtyard height content
+    /// selects format 13 (keeping every format 11 feature); separate paste openings select format 11 (keeping every
+    /// format 10 feature), so drafts without any of them keep their existing format and bytes.
     fn footprint_format(&self) -> &'static str {
+        if self.objects.values().any(|object| matches!(object, Primitive::Artwork { artwork } if artwork.filled())) {
+            return FILLED_SILK_ITEM_FORMAT;
+        }
         if self.has_courtyard_height_content() {
             return COURTYARD_HEIGHT_ITEM_FORMAT;
         }
@@ -1118,14 +1125,15 @@ impl Item {
                 }
             }
             // Upgrade any legacy opposite-face land into a per-layer pad stack before writing
-            // format 22; an invalid pad carrying both representations stays untouched for validation.
+            // format 22 or 23; an invalid pad carrying both representations stays untouched for validation.
             for pad in &mut pads {
                 pad.adopt_legacy_stack();
             }
             let definition = footprint::FootprintDefinition {
                 // Every footprint the editor writes is a new revision in the current format, including
-                // a fork of a footprint saved in an earlier one. Existing files keep their format.
-                format: footprint::CURRENT_FORMAT.into(),
+                // a fork of a footprint saved in an earlier one: format 23 when it has filled
+                // artwork, otherwise format 22. Existing files keep their format.
+                format: footprint::write_format(&artwork).into(),
                 library: self.library.clone(),
                 id: self.id.clone(),
                 revision: self.revision,
@@ -1217,6 +1225,7 @@ impl Item {
                 | WINDOWED_PASTE_ITEM_FORMAT
                 | SOURCED_SYMBOL_FORMAT
                 | COURTYARD_HEIGHT_ITEM_FORMAT
+                | FILLED_SILK_ITEM_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
             || (self.kind == Kind::Symbol
                 && self.original_source.is_some()
@@ -1232,6 +1241,7 @@ impl Item {
                         | USER_ARTWORK_ITEM_FORMAT
                         | WINDOWED_PASTE_ITEM_FORMAT
                         | COURTYARD_HEIGHT_ITEM_FORMAT
+                        | FILLED_SILK_ITEM_FORMAT
                 ))
             || (self.kind != Kind::Footprint
                 && (!self.user_layers.is_empty()

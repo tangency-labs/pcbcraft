@@ -1333,3 +1333,40 @@ fn an_arc_board_route_reuses_its_budgeted_contacts_for_relation_islands() {
         assert_eq!(ignored, rebuilt);
     }
 }
+
+/// A rename that would separate touching live pads must fail in both edit and Save As paths.
+#[test]
+fn project_rename_refuses_a_new_short_in_a_relation_island() {
+    let mut s = bridged_split(Bridge::Pads);
+    s.apply("project.rename", &json!({"name":"Before"})).unwrap();
+    let reported = shorts(&s, 0);
+    let pads: Vec<_> = reported[0].items.iter().filter_map(|item| item.split_once(':')).collect();
+    assert_eq!(pads.len(), 2);
+    for ((id, pad_number), name) in pads.iter().zip(["${PROJECTNAME}", "Before"]) {
+        let p = s.project().unwrap();
+        let (component, terminal) = p.board.component_pin_for(crate::board::Pad::parse(id, pad_number).unwrap()).unwrap();
+        let pin = p
+            .all_symbols()
+            .find(|symbol| symbol.component == component)
+            .unwrap()
+            .terminals()
+            .into_iter()
+            .find(|pin| pin.number() == terminal)
+            .unwrap();
+        let at = p.terminal_position(pin).unwrap();
+        run(&mut s, crate::net_labels::ADD, json!({"name":name,"style":"global","x_nm":at.x_nm,"y_nm":at.y_nm})).unwrap();
+    }
+    // Remove the accepted snapshot in the test fixture to exercise the live-pad fallback.
+    let mut live = (*s.snapshot().unwrap()).clone();
+    Arc::make_mut(&mut live.board).baseline = None;
+    s.open_snapshot(Arc::new(live));
+    let index = view(&s).footprints().position(|footprint| footprint.id == pads[0].0).unwrap();
+    let reference = pick(&mut s, index, "fp.origin", None);
+    add(&mut s, "aligned", origin(), reference);
+    let before = s.snapshot().unwrap();
+    let error = s.apply("project.rename", &json!({"name":"After"})).unwrap_err();
+    assert_eq!(error.details()["reason"], "affected_short", "{error:?}");
+    let error = before.renamed("After").unwrap_err();
+    assert_eq!(error.details()["reason"], "affected_short", "{error:?}");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
