@@ -879,14 +879,15 @@ fn existing_contact(items: &[Drawing], existing: &[&Drawing]) -> Option<(usize, 
     None
 }
 
-/// The start of the first footprint cutout that isn't inside the board material of `outline`,
-/// when its closed contours are valid by themselves.
+/// The start of the first footprint cutout that begins outside the board material of `outline`,
+/// counting how many of its contours surround it. `None` when the outline has open paths or arcs,
+/// or when the cutouts are misplaced in another way. One pass over the points per cutout.
 fn misplaced_cutout(outline: &[Drawing], footprints: &[Drawing]) -> Option<Point> {
-    let closed = |drawings: &[Drawing]| drawings.iter().filter(|drawing| drawing.closed).map(outline_path).collect::<Vec<_>>();
-    let stock = closed(outline);
-    substrate::outline_contours(&stock).ok()?;
-    let misplaced = |cutout: &&Drawing| cutout.closed && substrate::validate_outline_cutouts(&stock, &[outline_path(cutout)]).is_err();
-    footprints.iter().find(misplaced).map(|cutout| cutout.points[0])
+    if outline.iter().any(|drawing| !drawing.closed || !drawing.arcs.is_empty()) {
+        return None;
+    }
+    let mut starts = footprints.iter().filter(|drawing| drawing.closed).map(|cutout| cutout.points[0]);
+    starts.find(|&start| outline.iter().filter(|contour| contains(&contour.points, start)).count() % 2 == 0)
 }
 
 /// `text` ending in a full stop.
