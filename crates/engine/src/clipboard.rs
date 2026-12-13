@@ -651,7 +651,7 @@ impl Fragment {
 /// anchor share one new free endpoint and stay connected to each other. `cursor` advances past
 /// every allocated ID; the caller records the high water. Wires in `selected` are skipped because
 /// the caller removes them. Fails without a usable result when IDs run out or an endpoint has no
-/// position in `project`; callers then discard `next`.
+/// position in `project` that can be stored as a junction; callers then discard `next`.
 pub(crate) fn detach_wire_ends(
     project: &Project,
     next: &mut Project,
@@ -679,7 +679,13 @@ pub(crate) fn detach_wire_ends(
         }
     }
     for (endpoint, id) in detached {
-        Arc::make_mut(&mut next.sheet_mut().junctions).insert(id, project.endpoint_position(endpoint).ok_or_else(|| invalid("missing endpoint"))?);
+        let point = project.endpoint_position(endpoint).ok_or_else(|| invalid("missing endpoint"))?;
+        if !crate::wire::valid_point(&point) {
+            return Err(invalid(
+                "Keeping this wire would leave an endpoint outside the schematic bounds. Move the symbol inward or include the wire in the selection.",
+            ));
+        }
+        Arc::make_mut(&mut next.sheet_mut().junctions).insert(id, point);
     }
     Ok(())
 }
