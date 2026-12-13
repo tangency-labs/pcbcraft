@@ -6,7 +6,7 @@ use pcbcraft_engine::{persistence::encode_documents, schematic::replace_text::RE
 /// Two sheets with a global `CLK` label each, and `SPI_A` and `SPI_B` on the first.
 fn project<'a>() -> Harness<'a, PcbApp> {
     let mut app = PcbApp::default();
-    app.run("project.new", &json!({"name":"Replace"}));
+    app.run("project.new", &json!({"name":"Labels"}));
     app.run("sheet.create", &json!({"name":"Memory","expected_revision":app.session.revision()}));
     let sheets: Vec<_> = app.session.project().unwrap().sheets().map(|sheet| sheet.target.id()).collect();
     for (row, (sheet, name, style)) in
@@ -118,10 +118,13 @@ fn replace_waits_for_text_typed_in_the_same_frame() {
     h.hover_at(pos);
     h.run();
     let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-    // A press moves the focus off the field, so the text has to come first in the same frame.
-    for event in [egui::Event::Text("Y".into()), button(true), button(false)] {
-        h.event(event);
-    }
+    // The press takes the focus off the field, so it gets the focus back before the release.
+    h.input_mut().events.push(button(true));
+    h.step();
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Replace with").focus();
+    h.step();
+    // Queued harness events get a frame each; these two have to share one.
+    h.input_mut().events.extend([egui::Event::Text("Y".into()), button(false)]);
     h.step();
     let Dialog::ReplaceText(edit) = &h.state().dialog else { panic!("the form closed") };
     assert!(format!("{edit:?}").contains("replace: \"XY\""), "{edit:?}");
