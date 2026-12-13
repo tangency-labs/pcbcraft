@@ -553,6 +553,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.mirror_symbol", EditWith(&["net_changes"]), json!({"symbol":a,"axis":"horizontal","expected_revision":null})),
             ("schematic.move_items", EditWith(&["net_changes"]), json!({"items":symbols,"dx_nm":0,"dy_nm":5_080_000,"expected_revision":null})),
             ("schematic.move_symbol", EditReport("net_changes"), json!({"symbol":a,"x_nm":0,"y_nm":5_080_000,"expected_revision":null})),
+            ("schematic.place_fields", Payload("field_placement"), json!({"symbols":[a, b],"dry_run":true,"expected_revision":null})),
             ("schematic.place_graphic", Edit, json!({"shape":rectangle,"style":"dashed","expected_revision":null})),
             ("schematic.place_resistor", Edit, json!({"x_nm":-25_400_000,"y_nm":0,"expected_revision":null})),
             ("schematic.place_symbol", Edit, json!({"definition":"resistor","x_nm":-25_400_000,"y_nm":0,"expected_revision":null})),
@@ -576,6 +577,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("sheet.rename", Edit, json!({"sheet":sheet,"name":"Control","expected_revision":null})),
             ("sheet.set_page", Edit, json!({"sheet":sheet,"paper":"a3","orientation":"portrait","expected_revision":null})),
             ("sheet.set_template", Edit, json!({"sheet":sheet,"template":null,"expected_revision":null})),
+            ("simulation.set_setup", Edit, json!({"sheet":sheet,"configuration":{"playback_speed":2.0},"expected_revision":null})),
             ("template.list", Read, json!({})),
         ],
     );
@@ -741,6 +743,20 @@ fn board_cases(coverage: &mut Coverage) {
             ),
             ("pcb.export_assembly_drawing", Payload("file"), json!({})),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
+            (
+                "pcb.import_artwork",
+                Payload("artwork_import"),
+                json!({
+                    "format":"svg",
+                    "text":"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10mm\" height=\"10mm\" viewBox=\"0 0 10 10\"><rect x=\"1\" y=\"1\" width=\"4\" height=\"3\"/></svg>",
+                    "layer":outline,
+                    "anchor":"center",
+                    "origin":{"x_nm":10_000_000,"y_nm":10_000_000},
+                    "replace_outline":true,
+                    "dry_run":true,
+                    "expected_revision":null
+                }),
+            ),
             ("pcb.move_items", Revision, json!({"items":items,"dx_nm":2_000_000,"dy_nm":0,"expected_revision":null})),
             (
                 "pcb.plan_route",
@@ -927,6 +943,11 @@ fn assembly_cases(coverage: &mut Coverage) {
                 VariantEdit,
                 json!({"variant":variant,"population":{component.as_str().unwrap():false},"expected_revision":null}),
             ),
+            (
+                "project.set_variant_overrides",
+                VariantEdit,
+                json!({"variant":variant,"overrides":{component.as_str().unwrap():{"value":"4.7k","description":"Lite build"}},"expected_revision":null}),
+            ),
             ("project.delete_variant", VariantEdit, json!({"variant":variant,"expected_revision":null})),
             ("project.inspect_variants", Payload("variants"), json!({})),
             ("project.set_model_storage", Revision, json!({"default":"embed","expected_revision":null})),
@@ -1100,10 +1121,12 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "library.remove_source",
             "library.resolve_part",
             "part.set_selection",
+            "project.set_variant_substitution",
         ],
     ),
     ("no synthetic ambiguous net lineage prepared", &["nets.resolve_ambiguity"]),
     ("no authored zone in the board fixture", &["pcb.delete_zones", "pcb.set_zone"]),
+    ("no authored differential pair in the board fixture; crates/mcp/src/tests.rs compares a pair route over both dispatchers", &["pcb.route_pair"]),
     (
         "desktop defers matching-group edits to its own edit worker; this harness does not compare that path",
         &["matching_groups.create", "matching_groups.remove", "matching_groups.update"],

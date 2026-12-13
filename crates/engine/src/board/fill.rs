@@ -403,10 +403,13 @@ fn zone_fill(
     check_cancel(canceled)?;
     let mut thermals = Vec::new();
     let mut thermal_pads = Vec::new();
+    // Net-class thermal intent replaces the zone's own connection, gap and spoke width; pad and
+    // footprint overrides still win in `Process::resolve`. Clearances above are unaffected.
+    let thermal_options = view.project().effective_zone_options(zone)?;
     let scope =
         objects.iter().enumerate().filter(|(_, obstacle)| obstacle.net == Some(zone.net) && obstacle.object.layers.contains(&layer) && obstacle.pad);
     for (index, pad) in scope {
-        let (connection, thermal_gap, spoke_width) = pad.process.resolve(&zone.options, pad.through_hole);
+        let (connection, thermal_gap, spoke_width) = pad.process.resolve(&thermal_options, pad.through_hole);
         if connection == Connection::Solid {
             continue;
         }
@@ -772,6 +775,8 @@ fn check_cancel(canceled: Option<&AtomicBool>) -> Result<(), String> {
     if canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) { Err("Zone fill canceled.".into()) } else { Ok(()) }
 }
 
+#[cfg(test)]
+mod class_thermal_tests;
 #[cfg(test)]
 pub(super) mod tests;
 
