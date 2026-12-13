@@ -10,6 +10,7 @@
 use super::{BoardView, object_attributes::RoutedNets};
 use crate::board::{
     Footprint,
+    fill::CapturedZoneFill,
     origin::Frame,
     setup::Side,
     slot::ResolvedPlatedSlot,
@@ -85,15 +86,13 @@ struct Probe {
 fn feature(land: &PadLand, frame: Frame) -> ((i64, i64), u16) {
     use crate::board::definition::PadShape;
     let boxed = || {
-        let corners = land.bounds_points();
-        let (xs, ys) = (corners.map(|at| at.x_nm), corners.map(|at| at.y_nm));
-        let span = |values: [i64; 4]| values.into_iter().max().unwrap_or(0) - values.into_iter().min().unwrap_or(0);
-        ((span(xs), span(ys)), 0)
+        let [left, top, right, bottom] = land.contour().bounds();
+        (((right - left).round() as i64, (bottom - top).round() as i64), 0)
     };
     if land.shape == PadShape::Circle {
         return ((land.size_nm.0, 0), 0);
     }
-    if land.analytic.is_some() {
+    if land.analytic.is_some() || land.shape.is_polygon() {
         return boxed();
     }
     let [a, b, c, _] = land.corners.map(|corner| frame.to_output(corner));
@@ -112,21 +111,62 @@ fn feature(land: &PadLand, frame: Frame) -> ((i64, i64), u16) {
     }
 }
 
-/// A point of the land a probe can touch: its centre, or the middle of its largest triangle
-/// when the copper leaves the centre open.
-fn touch_point(land: &PadLand) -> Point {
-    if land.contains_point(land.center) {
-        return land.center;
+/// Points inside a land, the likeliest place for a probe first: its centre, the middles of its
+/// triangles from the largest down, and for a polygon the middle of its widest stretch at each
+/// height between two corners.
+fn inner_points(land: &PadLand) -> Vec<Point> {
+    use crate::board::definition::PadShape;
+    let mut points = vec![land.center];
+    if let Some(mesh) = land.analytic_layout_mesh() {
+        let mut triangles: Vec<_> = mesh
+            .triangles
+            .iter()
+            .filter_map(|triangle| {
+                let [a, b, c] = triangle.map(|index| mesh.vertices_nm.get(index as usize).copied());
+                let (a, b, c) = (a?, b?, c?);
+                let area = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
+                let middle = |axis: usize| ((a[axis] + b[axis] + c[axis]) / 3.).round() as i64;
+                Some((area, Point { x_nm: middle(0), y_nm: middle(1) }))
+            })
+            .collect();
+        triangles.sort_by(|a, b| b.0.total_cmp(&a.0));
+        points.extend(triangles.into_iter().map(|(_, at)| at));
     }
-    let triangles = land.analytic_layout_mesh().into_iter().flat_map(|mesh| {
-        mesh.triangles.iter().filter_map(|triangle| {
-            let [a, b, c] = triangle.map(|index| mesh.vertices_nm.get(index as usize).copied());
-            let (a, b, c) = (a?, b?, c?);
-            let area = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
-            Some((area, [(a[0] + b[0] + c[0]) / 3., (a[1] + b[1] + c[1]) / 3.]))
-        })
-    });
-    triangles.max_by(|a, b| a.0.total_cmp(&b.0)).map_or(land.center, |(_, [x, y])| Point { x_nm: x.round() as i64, y_nm: y.round() as i64 })
+    if let PadShape::Polygon { points: corners, .. } = &land.shape {
+        let heights: Vec<i64> = corners.iter().map(|at| at.y_nm).collect::<BTreeSet<_>>().into_iter().collect();
+        let mut stretches: Vec<(f64, Point)> = heights
+            .windows(2)
+            .filter_map(|pair| {
+                let y = pair[0].midpoint(pair[1]) as f64;
+                let mut crossings: Vec<f64> = corners
+                    .iter()
+                    .zip(corners.iter().cycle().skip(1))
+                    .filter(|(a, b)| (a.y_nm as f64 > y) != (b.y_nm as f64 > y))
+                    .map(|(a, b)| a.x_nm as f64 + (y - a.y_nm as f64) / (b.y_nm - a.y_nm) as f64 * (b.x_nm - a.x_nm) as f64)
+                    .collect();
+                crossings.sort_by(f64::total_cmp);
+                let widest = crossings.as_chunks::<2>().0.iter().map(|[left, right]| (right - left, left.midpoint(*right)));
+                widest.max_by(|a, b| a.0.total_cmp(&b.0)).map(|(width, x)| (width, Point { x_nm: x.round() as i64, y_nm: y as i64 }))
+            })
+            .collect();
+        stretches.sort_by(|a, b| b.0.total_cmp(&a.0));
+        points.extend(stretches.into_iter().map(|(_, at)| at));
+    }
+    points
+}
+
+/// A point of the land a probe can touch, inside the mask opening when the two share one of the
+/// points tried. `None` when no tried point lies on the copper.
+fn touch_point(land: &PadLand, opening: Option<&PadLand>) -> Option<Point> {
+    let (copper, open) = (land.contour(), opening.map(PadLand::contour));
+    let exposed = |at: Point| open.as_ref().is_none_or(|open| open.covers_point(at));
+    if copper.covers_point(land.center) && exposed(land.center) {
+        return Some(land.center);
+    }
+    let mut on_copper = inner_points(land);
+    on_copper.extend(opening.map(inner_points).unwrap_or_default());
+    on_copper.retain(|&at| copper.covers_point(at));
+    on_copper.iter().copied().find(|&at| exposed(at)).or_else(|| on_copper.first().copied())
 }
 
 /// The middle of a slot.
@@ -136,10 +176,19 @@ fn slot_center(slot: ResolvedPlatedSlot) -> Point {
 }
 
 /// The records of one pad: one for a hole, or one per outer side that carries its land. A pad
-/// without copper on an outer side and without a hole cannot be reached and has none.
-fn pad_probes(pad: &PadView, reference: &str, faces: [Option<Uuid>; 2], frame: Frame) -> Vec<Probe> {
+/// without copper on an outer side and without a hole cannot be reached and has none. The mask
+/// state is the one at the record's own position.
+///
+/// # Errors
+///
+/// Refuses a land on which no point to probe was found.
+fn pad_probes(pad: &PadView, reference: &str, faces: [Option<Uuid>; 2], frame: Frame) -> Result<Vec<Probe>, String> {
     let sides = [Side::Front, Side::Back];
-    let covered: [bool; 2] = std::array::from_fn(|index| pad.solder_mask_opening(sides[index], faces[index]).is_none());
+    let openings: [Option<PadLand>; 2] = std::array::from_fn(|index| pad.solder_mask_opening(sides[index], faces[index]));
+    // Mask covers a side where no opening comes within `reach_nm` of the position.
+    let covered = |at: Point, reach_nm: i64| {
+        openings.each_ref().map(|opening| opening.as_ref().is_none_or(|opening| opening.contour().boundary_margin_nm(at) < -(reach_nm as f64)))
+    };
     let lands: [Option<PadLand>; 2] = std::array::from_fn(|index| pad.copper_land_on(faces[index]?));
     let probe = |at: Point, access, hole, (size_nm, rotation)| Probe {
         via: false,
@@ -150,7 +199,7 @@ fn pad_probes(pad: &PadView, reference: &str, faces: [Option<Uuid>; 2], frame: F
         hole,
         size_nm,
         rotation,
-        covered: Some(covered),
+        covered: Some(covered(at, hole.map_or(0, |hole: Hole| hole.diameter_nm / 2))),
     };
     let opening = match (pad.drill_nm, pad.plated_slot) {
         (Some(diameter), _) => Some((pad.center, diameter)),
@@ -164,13 +213,16 @@ fn pad_probes(pad: &PadView, reference: &str, faces: [Option<Uuid>; 2], frame: F
             _ => Access::Both,
         };
         let shape = lands.iter().flatten().next().map_or(((diameter_nm, 0), 0), |land| feature(land, frame));
-        return vec![probe(at, access, Some(Hole { diameter_nm, plated: true }), shape)];
+        return Ok(vec![probe(at, access, Some(Hole { diameter_nm, plated: true }), shape)]);
     }
-    lands
-        .iter()
-        .zip([Access::Front, Access::Back])
-        .filter_map(|(land, access)| land.as_ref().map(|land| probe(touch_point(land), access, None, feature(land, frame))))
-        .collect()
+    let mut probes = Vec::new();
+    for ((land, opening), access) in lands.iter().zip(&openings).zip([Access::Front, Access::Back]) {
+        let Some(land) = land else { continue };
+        let at = touch_point(land, opening.as_ref())
+            .ok_or_else(|| format!("The test netlist found no point to probe on the copper of pad {} of {reference}.", pad.number))?;
+        probes.push(probe(at, access, None, feature(land, frame)));
+    }
+    Ok(probes)
 }
 
 /// The unplated round holes and slots of one placement. They carry no copper, and a tester
@@ -271,6 +323,17 @@ impl Aliases {
     }
 }
 
+/// The name an alias record carries. A name too long for it is cut and ends with `\` and its
+/// stand-in, so two names that start alike stay apart; [`ascii`] never writes such an ending.
+fn aliased_name(alias: &str, name: &str) -> String {
+    let full = ascii(name);
+    if full.len() <= ALIASED_NAME_COLUMNS && !full.ends_with(' ') {
+        return full;
+    }
+    let kept: String = full.chars().take(ALIASED_NAME_COLUMNS - alias.len() - 1).collect();
+    format!("{kept}\\{alias}")
+}
+
 /// Spell a text in printable ASCII, with `\u{...}` for everything else and for the backslash,
 /// so it can be read back exactly.
 fn ascii(text: &str) -> String {
@@ -301,6 +364,15 @@ fn explain(out: &mut String, alias: &str, text: &str) {
     }
 }
 
+/// Write the alias record of a net name, and the full name where the record cannot carry it.
+fn list_alias(out: &mut String, alias: &str, name: &str) {
+    let shown = aliased_name(alias, name);
+    record(out, &format!("P  {alias:<10} {shown}"));
+    if shown != name {
+        explain(out, alias, name);
+    }
+}
+
 /// Round a length to file units, half away from zero.
 pub(super) fn units(nm: i64) -> i64 {
     (nm.abs() + UNIT_NM / 2) / UNIT_NM * nm.signum()
@@ -313,11 +385,23 @@ fn size(nm: i64) -> i64 {
 }
 
 /// Format one test record. `layers` is the copper layer count, which names the back side.
+///
+/// # Errors
+///
+/// Refuses a position or a hole size the fixed fields cannot hold.
 fn write_probe(out: &mut String, probe: &Probe, [net, reference, pin]: [&str; 3], layers: usize, frame: Frame) -> Result<(), String> {
     let at = frame.to_output(Point { x_nm: probe.at.0, y_nm: probe.at.1 });
     let (x, y) = (units(at.x_nm), units(at.y_nm));
     if x.abs() > MAX_COORDINATE || y.abs() > MAX_COORDINATE {
         return Err("The test netlist format holds positions up to 2.54 m from the origin. Choose an origin nearer the board.".into());
+    }
+    if probe.hole.is_some_and(|hole| units(hole.diameter_nm) > MAX_SIZE) {
+        return Err(format!(
+            "The test netlist format holds holes up to 25.39 mm, and the hole at {:.3}, {:.3} mm is larger. \
+             Draw it as a cut-out in the board outline, or turn the test netlist off.",
+            at.x_nm as f64 / 1e6,
+            at.y_nm as f64 / 1e6
+        ));
     }
     let code = match probe.hole {
         Some(Hole { plated: true, .. }) => "317",
@@ -360,26 +444,22 @@ impl BoardView<'_> {
         Err(format!("The board does not match the schematic: {}. Apply Update PCB, then generate the test netlist again.", reasons.join("; ")))
     }
 
-    /// Write the test netlist in `frame`, which `frame_id` names. Records are grouped by net
+    /// Write the test netlist in `frame`, which `frame_id` names, with the nets that `zone_fill`
+    /// joins: the same pours the Gerber files are written from. Records are grouped by net
     /// name, points without a net follow, and unplated holes come last.
     ///
     /// # Errors
     ///
-    /// Refuses a board that Update PCB would change, pours that have not been calculated, a via
-    /// whose copper names no single net, and names or positions the format cannot hold.
-    pub(super) fn test_netlist(self, frame: Frame, frame_id: &str) -> Result<String, String> {
+    /// Refuses a board that Update PCB would change, pours that are not ready (see
+    /// [`super::pours::ready_fill`]), a via whose copper names no single net, and names,
+    /// positions or hole sizes the format cannot hold.
+    pub(super) fn test_netlist(self, frame: Frame, frame_id: &str, zone_fill: CapturedZoneFill) -> Result<String, String> {
         self.require_current_netlist()?;
-        if !self.zones().is_empty() {
-            match self.filled_zones() {
-                Some(Ok(_)) => {}
-                Some(Err(error)) => return Err(format!("The test netlist needs the copper pours: {error}")),
-                None => return Err("The test netlist needs the copper pours. Pour copper, then generate again.".into()),
-            }
-        }
+        let fill = super::pours::ready_fill(self, zone_fill)?;
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
         let faces = super::aperture_copper_faces(setup);
         let layers = setup.copper_stack().count();
-        let copper = self.copper_presentation(false)?;
+        let copper = self.copper_presentation_from(fill.as_deref())?;
         let footprints: Vec<_> = self.footprints().collect();
         let mut nets = Nets { routed: RoutedNets::new(self), copper: &copper, floating: BTreeMap::new() };
 
@@ -410,7 +490,7 @@ impl BoardView<'_> {
             let reference = self.placement(&footprint.id).and_then(Footprint::schematic_owner).map_or("", |_| footprint.reference.as_ref());
             for pad in footprint.pads.iter().filter(|pad| pad.copper.is_some()) {
                 let net = nets.pad(&footprint.id, &pad.number);
-                probes.extend(pad_probes(pad, reference, faces, frame).into_iter().map(|probe| (net.clone(), probe)));
+                probes.extend(pad_probes(pad, reference, faces, frame)?.into_iter().map(|probe| (net.clone(), probe)));
             }
             probes.extend(opening_probes(footprint, reference).map(|probe| (None, probe)));
         }
@@ -453,11 +533,7 @@ impl BoardView<'_> {
             record(&mut out, parameter);
         }
         for (alias, name) in names.in_order() {
-            let shown: String = ascii(name).chars().take(ALIASED_NAME_COLUMNS).collect();
-            record(&mut out, &format!("P  {alias:<10} {shown}"));
-            if shown != name {
-                explain(&mut out, alias, name);
-            }
+            list_alias(&mut out, alias, name);
         }
         for (kind, given) in [("REF", &references), ("PIN", &pins)] {
             for (alias, text) in given.in_order() {
@@ -507,5 +583,79 @@ mod tests {
             assert_eq!(units(nm), expected, "{nm}");
         }
         assert_eq!((size(1), size(1_000_000), size(40_000_000)), (1, 394, 9_999));
+    }
+
+    /// Names that start alike, names outside ASCII and names ending in a space are told apart by
+    /// their alias records, and the package reviewer's reader gets every one back.
+    #[test]
+    fn every_stand_in_leads_back_to_its_full_name() {
+        use super::super::review::test_netlist::read;
+        let long = "x".repeat(90);
+        let names =
+            [format!("{long}A"), format!("{long}B"), "Å \\ signal".to_owned(), "has space".to_owned(), "has space ".to_owned(), "µ".repeat(40)];
+        let aliases: Vec<_> = (1..=names.len()).map(|number| format!("{ALIAS}{number}")).collect();
+        let mut out = String::new();
+        record(&mut out, &format!("{FRAME_COMMENT}Original"));
+        record(&mut out, "P  UNITS CUST 0");
+        let probe = Probe {
+            via: false,
+            reference: String::new(),
+            pin: String::new(),
+            at: (0, 0),
+            access: Access::Front,
+            hole: None,
+            size_nm: (1_000_000, 0),
+            rotation: 0,
+            covered: None,
+        };
+        let mut shown = BTreeSet::new();
+        for (alias, name) in aliases.iter().zip(&names) {
+            list_alias(&mut out, alias, name);
+            assert!(aliased_name(alias, name).len() <= ALIASED_NAME_COLUMNS);
+            assert!(shown.insert(aliased_name(alias, name)), "{name} has a record of its own");
+        }
+        for alias in &aliases {
+            write_probe(&mut out, &probe, [alias, "", ""], 2, Frame::BOARD_ZERO).unwrap();
+        }
+        record(&mut out, "999");
+        let (records, _) = read(&out, &mut 1_000).unwrap();
+        assert_eq!(records.into_iter().map(|record| record.net).collect::<Vec<_>>(), names);
+    }
+
+    /// A land at the origin whose copper is `points`, with a nominal size that says nothing
+    /// about them.
+    fn polygon(points: &[(i64, i64)], stroke_nm: i64) -> PadLand {
+        let at = |&(x, y): &(i64, i64)| Point { x_nm: x * 1_000, y_nm: y * 1_000 };
+        PadLand {
+            center: at(&(0, 0)),
+            corners: [(-500, -500), (500, -500), (500, 500), (-500, 500)].map(|corner| at(&corner)),
+            size_nm: (1_000_000, 1_000_000),
+            shape: crate::board::definition::PadShape::Polygon { points: points.iter().map(at).collect(), stroke_nm },
+            analytic: None,
+            corner_radius_nm: 0,
+            cardinal: true,
+        }
+    }
+
+    /// A polygon pad is stated by the box around its own outline, and probed on its copper even
+    /// when that leaves the anchor open. The probe goes into the mask opening where it can.
+    #[test]
+    fn polygon_pads_are_measured_and_probed_on_their_copper() {
+        let square = |left: i64, right: i64| polygon(&[(left, -1_000), (right, -1_000), (right, 1_000), (left, 1_000)], 0);
+        assert_eq!(feature(&square(-1_000, 1_000), Frame::BOARD_ZERO), ((2_000_000, 2_000_000), 0));
+        assert_eq!(feature(&polygon(&[(-1_000, -1_000), (1_000, -1_000), (1_000, 1_000)], 200_000), Frame::BOARD_ZERO).0, (2_200_000, 2_200_000));
+
+        assert_eq!(touch_point(&square(-1_000, 1_000), None), Some(Point { x_nm: 0, y_nm: 0 }));
+        assert_eq!(touch_point(&square(1_000, 2_000), None), Some(Point { x_nm: 1_500_000, y_nm: 0 }));
+        // A U, open at the anchor: the point lies on the bar, the widest part.
+        let u = polygon(
+            &[(-2_000, -1_000), (-1_000, -1_000), (-1_000, 1_000), (1_000, 1_000), (1_000, -1_000), (2_000, -1_000), (2_000, 2_000), (-2_000, 2_000)],
+            0,
+        );
+        assert_eq!(touch_point(&u, None), Some(Point { x_nm: 0, y_nm: 1_500_000 }));
+
+        let opening = square(400, 600);
+        assert_eq!(touch_point(&square(-1_000, 1_000), Some(&opening)), Some(Point { x_nm: 500_000, y_nm: 0 }), "inside the opening");
+        assert_eq!(touch_point(&square(-1_000, 1_000), Some(&square(3_000, 4_000))), Some(Point { x_nm: 0, y_nm: 0 }), "none shared");
     }
 }

@@ -74,11 +74,33 @@ fn record(line: &str, aliases: &BTreeMap<String, String>) -> Result<Record, Stri
     })
 }
 
+/// The stand-in, the sign (`=` for the first part, `+` for a continuation) and the text of a
+/// comment that spells a full net name.
+fn full_name(line: &str) -> Option<(&str, &str, &str)> {
+    let (alias, rest) = line.strip_prefix("C  ").filter(|rest| rest.starts_with(ALIAS))?.split_once(' ')?;
+    let (sign, quoted) = rest.split_once(' ')?;
+    Some((alias, sign, quoted.trim_end().strip_prefix('"')?.strip_suffix('"')?))
+}
+
+/// Undo the `\u{...}` spelling of characters outside printable ASCII.
+fn unescape(text: &str) -> Option<String> {
+    let mut parts = text.split("\\u{");
+    let mut out = parts.next()?.to_owned();
+    for part in parts {
+        let (code, rest) = part.split_once('}')?;
+        out.push(char::from_u32(u32::from_str_radix(code, 16).ok()?)?);
+        out.push_str(rest);
+    }
+    Some(out)
+}
+
 /// Read the whole file: its coordinate frame and its test records. Every line must have 80
 /// ASCII columns, lengths must be in 0.0001 inch, and nothing may follow the `999` record.
 pub(in crate::board::fabrication) fn read(text: &str, budget: &mut usize) -> Result<(Vec<Record>, CoordinateFrame), String> {
     let (mut records, mut frame, mut unit, mut ended) = (Vec::new(), None, false, false);
     let mut aliases = BTreeMap::new();
+    // Full names from the comments, still escaped; a long one continues on the next line.
+    let mut spelled: BTreeMap<String, String> = BTreeMap::new();
     for line in text.lines() {
         if ended {
             return Err("Records follow the end of the test netlist".into());
@@ -94,6 +116,15 @@ pub(in crate::board::fabrication) fn read(text: &str, budget: &mut usize) -> Res
                 {
                     return Err("Duplicate test netlist coordinate frame".into());
                 }
+                if let Some((alias, sign, part)) = full_name(line) {
+                    match (sign, spelled.get_mut(alias)) {
+                        ("=", None) => {
+                            spelled.insert(alias.to_owned(), part.to_owned());
+                        }
+                        ("+", Some(name)) => name.push_str(part),
+                        _ => return Err(format!("The full name of {alias} is out of order")),
+                    }
+                }
             }
             "P  " if line[3..].starts_with(ALIAS) => {
                 let (alias, name) = (line[3..13].trim_end().to_owned(), line[14..].trim_end().to_owned());
@@ -103,7 +134,13 @@ pub(in crate::board::fabrication) fn read(text: &str, budget: &mut usize) -> Res
             }
             "P  " if line[3..].starts_with("UNITS") => unit = line[3..].trim_end() == "UNITS CUST 0",
             "P  " => {}
-            "317" | "327" | "367" => records.push(record(line, &aliases)?),
+            "317" | "327" | "367" => {
+                for (alias, name) in std::mem::take(&mut spelled) {
+                    let name = unescape(&name).ok_or_else(|| format!("The full name of {alias} cannot be read"))?;
+                    aliases.insert(alias, name);
+                }
+                records.push(record(line, &aliases)?);
+            }
             "999" => ended = true,
             other => return Err(format!("Unsupported test netlist record {other:?}")),
         }

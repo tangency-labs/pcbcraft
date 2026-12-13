@@ -160,3 +160,38 @@ fn the_package_reviewer_checks_the_netlist_against_the_drill_files() {
     files[index].contents = written.replace("UNITS CUST 0", "UNITS CUST 1");
     assert!(open(&files).unwrap_err().contains("0.0001 inch"));
 }
+
+/// The format cannot state a hole above 25.39 mm, so the file is refused, naming the hole.
+#[test]
+fn a_hole_the_format_cannot_state_is_refused() {
+    let hole =
+        |diameter_nm| crate::board::definition::CircularNpth { center: Point { x_nm: 0, y_nm: 30_000_000 }, diameter_nm, machining: Vec::new() };
+    assert!(netlist(&drill_fixture(&[hole(25_000_000)])).is_ok());
+    let error = netlist(&drill_fixture(&[hole(30_000_000)])).unwrap_err();
+    assert!(error.contains("holes up to 25.39 mm") && error.contains("cut-out"), "{error}");
+}
+
+/// A zone on a net that no longer exists gets no copper, so the connections would be wrong.
+/// Without any Gerber copper selected, the netlist refuses it by itself.
+#[test]
+fn a_zone_left_without_copper_is_refused() {
+    let mut s = routed_fixture();
+    let edge = [(-100, -100), (100, -100), (100, 100), (-100, 100)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+    add_fabrication_drawing(&mut s, LayerPurpose::Outline, &edge, true);
+    let front = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
+    s.apply(crate::net_labels::ADD, &json!({"name":"GND","style":"global","x_nm":-50_000_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let label = s.project().unwrap().net_labels().iter().find(|label| label.name == "GND").unwrap().id;
+    let registry = s.project().unwrap().inspect_net_registry().unwrap();
+    let anchor = registry["nets"].as_array().unwrap().iter().find(|net| net["name"] == "GND").unwrap()["anchor"].clone();
+    let corners = [(-40, -40), (-35, -40), (-35, -35), (-40, -35)].map(|(x, y)| json!({"x_nm":x * 1_000_000,"y_nm":y * 1_000_000}));
+    s.apply(
+        crate::board::zones::ADD_ZONE,
+        &json!({"target":{"kind":"derived","anchor":anchor},"layer":front,"points":corners,"options":crate::board::zones::Options::default(),
+            "expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::net_labels::DELETE, &json!({"id":format!("net-label-{label}"),"expected_revision":s.revision()})).unwrap();
+    s.execute(crate::board::fill::REFILL_ZONES, &json!({})).unwrap();
+    let error = netlist(&s).unwrap_err();
+    assert!(error.contains("A copper zone has no fill"), "{error}");
+}

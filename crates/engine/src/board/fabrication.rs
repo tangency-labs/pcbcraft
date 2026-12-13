@@ -1064,9 +1064,9 @@ impl BoardView<'_> {
         let snapshot_header = selection.snapshot_header();
         let routed_nets = if has_copper { RoutedNets::new(self) } else { RoutedNets::default() };
         let nets = &routed_nets;
+        let zone_fill = selection.0.and_then(|configured| configured.zone_fill).cloned().unwrap_or_else(|| self.capture_zone_fill());
         let pours = if has_copper {
-            let zone_fill = selection.0.and_then(|configured| configured.zone_fill).cloned().unwrap_or_else(|| self.capture_zone_fill());
-            pours::Pours::new(self, zone_fill, frame, |net, layer| {
+            pours::Pours::new(self, zone_fill.clone(), frame, |net, layer| {
                 let layer = copper.iter().find(|candidate| candidate.id == layer).map_or("an unknown layer", |layer| layer.name.as_str());
                 match nets.zone(net).net.filter(|name| !name.is_empty()) {
                     Some(net) => format!("copper zone of net {net} on {layer}"),
@@ -1315,7 +1315,7 @@ impl BoardView<'_> {
             }
         }
         if selection.test_netlist() {
-            files.push(Output { name: format!("{base}{}", test_netlist::SUFFIX), contents: self.test_netlist(frame, &frame_id)? });
+            files.push(Output { name: format!("{base}{}", test_netlist::SUFFIX), contents: self.test_netlist(frame, &frame_id, zone_fill.clone())? });
         }
         if selection.assembly_layers() {
             // Same snapshot, origin and frame identity as the files above, so one package reads
