@@ -190,13 +190,16 @@ fn give_net_a_class(s: &mut Session, target: &Value, rules: Value) {
     run(s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
 }
 
-/// Two pads of one net joined by a detour on front copper, and the net as a command target.
+/// Two pads of one net joined on front copper by a route that runs 4 mm below them with a bump
+/// in the middle, and the net as a command target.
 fn detoured_net() -> (Session, [Point; 2], Value) {
     let mut s = routed_fixture();
     let (_, pads, target) = net_pads(&s);
     let (a, b) = (pads[0].2, pads[1].2);
-    let y_nm = a.y_nm.max(b.y_nm) + 8 * MM;
-    route(&mut s, &[a, Point { x_nm: a.x_nm, y_nm }, Point { x_nm: b.x_nm, y_nm }, b]);
+    let middle = (a.x_nm + b.x_nm) / 2;
+    let at = |x_nm: i64, down: i64| Point { x_nm, y_nm: a.y_nm + down * MM };
+    let bump = [at(middle - MM, 4), at(middle - MM, 8), at(middle + MM, 8), at(middle + MM, 4)];
+    route(&mut s, &[&[a, at(a.x_nm, 4)], bump.as_slice(), &[at(b.x_nm, 4), b]].concat());
     (s, [a, b], target)
 }
 
@@ -208,7 +211,7 @@ fn a_shortcut_keeps_its_net_class_edge_clearance() {
     crate::board::drc::tests::outline_square(&mut s, low(|at| at.x_nm), low(|at| at.y_nm), 60);
     let preview = |s: &mut Session| run(s, STRAIGHTEN_TRACKS, json!({"target":target,"dry_run":true}))["straighten_tracks"]["changed"].clone();
     assert_eq!(preview(&mut s), true, "the board's own edge clearance is met");
-    give_net_a_class(&mut s, &target, json!({"edge_clearance_nm":6 * MM}));
+    give_net_a_class(&mut s, &target, json!({"edge_clearance_nm":8 * MM}));
     assert_eq!(preview(&mut s), false);
 }
 
@@ -306,7 +309,7 @@ fn the_selection_is_checked() {
     for (mut params, reason) in [
         (json!({}), "either tracks or target"),
         (json!({"tracks":tracks,"target":target}), "either tracks or target"),
-        (json!({"tracks":[]}), "at least"),
+        (json!({"tracks":[]}), "unique"),
         (json!({"tracks":[Uuid::from_u128(7)]}), "00000000-0000-0000-0000-000000000007"),
         (json!({"tracks":tracks,"dry_run":"yes"}), "dry_run"),
     ] {

@@ -606,15 +606,19 @@ fn straightening_leaves_length_matched_paths_alone() {
     assert_eq!(report["skipped"], json!([{"reason":"length_matched","tracks":tracks}]));
 }
 
-/// A path that can no longer be followed, because another part joins its middle net, still
+/// A path that can no longer be followed, because two parts in parallel both lead on, still
 /// protects the copper between its parts.
 #[test]
 fn straightening_leaves_an_ambiguous_path_alone() {
     use crate::board::route_length::signal_path::tests::{chain_fixture, netted_pad, pad_on, resistor, route_u};
-    let links = [((0, "2"), (1, "1")), ((1, "2"), (2, "1")), ((2, "2"), (3, "1")), ((1, "2"), (4, "1"))];
-    let (mut session, footprints) = chain_fixture(&vec![resistor(); 5], &links);
-    let ends = (netted_pad(&session, &footprints[0]).0, netted_pad(&session, &footprints[3]).0);
-    let (_, middle, _) = netted_pad(&session, &footprints[4]);
+    let links = [((0, "2"), (1, "1")), ((1, "2"), (2, "1")), ((2, "2"), (3, "1")), ((0, "2"), (4, "1")), ((1, "2"), (4, "2")), ((5, "2"), (6, "1"))];
+    let (mut session, footprints) = chain_fixture(&vec![resistor(); 7], &links);
+    let pad = |index: usize| netted_pad(&session, &footprints[index]);
+    let ends = (pad(0).0, pad(3).0);
+    let other = (pad(5).0, pad(6).0);
+    let last = pad(3).1;
+    let third = view(&session).footprints().find(|footprint| footprint.id == footprints[2]).unwrap();
+    let middle = third.pads.iter().filter_map(|pad| pad.net_membership).find(|&net| net != last).unwrap();
     let (from, to) = (pad_on(&session, &footprints[1], middle).1, pad_on(&session, &footprints[2], middle).1);
     route_u(&mut session, from, to, 3_000_000);
     let tracks: Vec<_> = view(&session).tracks().iter().map(|track| track.id).collect();
@@ -623,7 +627,7 @@ fn straightening_leaves_an_ambiguous_path_alone() {
         session.execute(crate::STRAIGHTEN_TRACKS, &params).unwrap()["straighten_tracks"].clone()
     };
     assert_eq!(straighten(&mut session)["changed"], true);
-    let params = json!({"expected_revision":session.revision(),"name":"TX","members":[path(&ends)],
+    let params = json!({"expected_revision":session.revision(),"name":"TX","members":[path(&ends),path(&other)],
         "reference":null,"tolerance":{"kind":"absolute","length_nm":1_000_000}});
     session.execute(CREATE, &params).unwrap();
     assert_eq!(straighten(&mut session)["skipped"], json!([{"reason":"length_matched","tracks":tracks}]));
