@@ -5,9 +5,12 @@
 //! another track when it faces it, runs within 45° of its direction and their copper edges are
 //! closer than the rule's gap, measured in the plane of the board. For neighbouring copper
 //! layers the same distance is measured as if both were on one layer. The stretches of a pair of
-//! nets add up per layer or layer pair, counted once where several tracks cover them.
+//! nets add up per layer or pair of layers, counted once where several tracks cover them.
 //!
 //! This is a limit on geometry. It estimates no coupling or crosstalk.
+pub(super) mod path;
+
+use self::path::{Coverage, Path};
 use super::{Findings, Kind, Point, ShortNet, Violation, mm};
 use crate::board::{
     arc::geometry::ArcGeometry,
@@ -21,20 +24,17 @@ use std::{
 };
 use uuid::Uuid;
 
-/// Arcs are measured as chords no farther than this from the arc.
-const CHORD_NM: f64 = 1_000.;
 /// Float noise allowed when comparing distances and lengths, so equality passes a rule.
 const EPSILON_NM: f64 = 0.01;
 
-/// A straight stretch of one track's centreline, or one chord of an arc.
+/// The centreline of one track or arc.
 #[derive(Clone, Copy)]
 struct Piece {
     /// Snapshot-local net membership.
     net: usize,
     /// Position in the copper stack, from the front.
     layer: usize,
-    start: [f64; 2],
-    end: [f64; 2],
+    path: Path,
     half: f64,
     /// The geometry object it belongs to.
     item: usize,
@@ -43,51 +43,15 @@ struct Piece {
 impl Piece {
     /// Bounds of the copper, without the round ends' extra reach beyond its half width.
     fn bounds(&self) -> [f64; 4] {
-        let axis = |i: usize| (self.start[i].min(self.end[i]) - self.half, self.start[i].max(self.end[i]) + self.half);
-        let ((left, right), (top, bottom)) = (axis(0), axis(1));
-        [left, top, right, bottom]
+        self.path.bounds(self.half)
     }
 
-    /// Centreline direction and length; `None` for a piece without length.
-    fn direction(&self) -> Option<([f64; 2], f64)> {
-        let delta = [self.end[0] - self.start[0], self.end[1] - self.start[1]];
-        let length = delta[0].hypot(delta[1]);
-        (length > 0.).then(|| ([delta[0] / length, delta[1] / length], length))
-    }
-
-    /// The stretch of this centreline, in nanometres from its start, that faces `other` with
-    /// less than `gap` between their copper edges, and the smallest gap there. Centrelines 45°
-    /// or more apart cross rather than run along each other and have none.
-    fn faces(&self, other: &Self, gap: f64) -> Option<([f64; 2], f64)> {
-        let ((own, length), (along, other_length)) = (self.direction()?, other.direction()?);
-        let offset = [self.start[0] - other.start[0], self.start[1] - other.start[1]];
-        let cosine = own[0] * along[0] + own[1] * along[1];
-        if cosine.abs() <= std::f64::consts::FRAC_1_SQRT_2 + 1e-9 {
-            return None;
-        }
-        let (mut from, mut to) = (0_f64, length);
-        // Keep the part where low < base + slope * s < high.
-        let mut keep = |base: f64, slope: f64, low: f64, high: f64| {
-            if slope.abs() < 1e-12 {
-                if base <= low || base >= high {
-                    to = from;
-                }
-                return;
-            }
-            let (a, b) = ((low - base) / slope, (high - base) / slope);
-            from = from.max(a.min(b));
-            to = to.min(a.max(b));
-        };
-        keep(offset[0] * along[0] + offset[1] * along[1], cosine, 0., other_length);
-        let reach = gap + self.half + other.half - EPSILON_NM;
-        let (base, slope) = (along[0] * offset[1] - along[1] * offset[0], along[0] * own[1] - along[1] * own[0]);
-        keep(base, slope, -reach, reach);
-        if to - from <= EPSILON_NM {
-            return None;
-        }
-        let (a, b) = (base + slope * from, base + slope * to);
-        let nearest = if (a < 0.) == (b < 0.) { a.abs().min(b.abs()) } else { 0. };
-        Some(([from, to], (nearest - self.half - other.half).max(0.)))
+    /// The stretches of this centreline that face `other` with less than `gap` between their
+    /// copper edges, and the smallest gap there.
+    fn faces(&self, other: &Self, gap: f64) -> Option<(Vec<[f64; 2]>, f64)> {
+        let halves = self.half + other.half;
+        let (stretches, nearest) = self.path.facing(&other.path, gap + halves - EPSILON_NM)?;
+        Some((stretches, (nearest - halves).max(0.)))
     }
 }
 
@@ -99,7 +63,7 @@ struct Limit {
     length: f64,
 }
 
-/// Stretches found for one limit, one other net and one layer pair.
+/// Stretches found for one limit, one other net and one layer or pair of layers.
 #[derive(Default)]
 struct Runs {
     /// Stretches along the inspected net, then along the other one: piece, from, to.
@@ -107,7 +71,8 @@ struct Runs {
     gap: Option<f64>,
 }
 
-/// Limit, other net, and the copper stack positions of the inspected and the other net.
+/// Limit, other net, and the copper stack positions of the two layers, upper one first. Either
+/// net may be on either layer.
 type Key = (usize, usize, usize, usize);
 
 /// A resumable pass. Each step spends a bounded number of work units on candidate queries, pair
@@ -161,24 +126,24 @@ impl ParallelCheck {
         let mut classes = BTreeMap::<usize, BTreeSet<Uuid>>::new();
         let mut pieces = Vec::new();
         if !limits.is_empty() {
-            let mut add = |item: usize, layer: Uuid, width_nm: i64, points: &[[f64; 2]]| {
+            let mut add = |item: usize, layer: Uuid, width_nm: i64, path: Path| {
                 let (Some(object), Some(layer)) = (geometry.items.get(item), order.iter().position(|id| *id == layer)) else { return };
                 let [net] = object.intended_nets[..] else { return };
                 if let Some(policy) = context.and_then(|context| context.object(item)) {
                     classes.entry(net).or_default().extend(policy.bindings.iter().map(|binding| binding.class));
                 }
-                let half = width_nm as f64 / 2.;
-                pieces.extend(points.windows(2).map(|ends| Piece { net, layer, start: ends[0], end: ends[1], half, item }));
+                pieces.push(Piece { net, layer, path, half: width_nm as f64 / 2., item });
             };
             let tracks = geometry.lands.len();
             for (index, track) in view.tracks().iter().enumerate() {
-                let point = |at: Point| [at.x_nm as f64, at.y_nm as f64];
-                add(tracks + index, track.layer, track.width_nm, &[point(track.start), point(track.end)]);
+                if track.start != track.end {
+                    add(tracks + index, track.layer, track.width_nm, Path::Line(track.start, track.end));
+                }
             }
             let arcs = tracks + view.tracks().len() + view.vias().len();
             for (index, arc) in view.arc_tracks().iter().enumerate() {
                 if let Ok(shape) = ArcGeometry::from_track(arc) {
-                    add(arcs + index, arc.layer, arc.width_nm, &chords(&shape));
+                    add(arcs + index, arc.layer, arc.width_nm, Path::Arc(shape));
                 }
             }
             pieces.sort_by_key(|piece| piece.net);
@@ -275,34 +240,33 @@ impl ParallelCheck {
             }
             let sides = [(a, first.faces(&second, limit.gap)), (b, second.faces(&first, limit.gap))];
             for (side, (piece, facing)) in sides.into_iter().enumerate() {
-                let Some((stretch, gap)) = facing else { continue };
-                let runs = self.runs.entry((index, second.net, first.layer, second.layer)).or_default();
-                runs.stretches[side].push((piece, stretch));
+                let Some((stretches, gap)) = facing else { continue };
+                let key = (index, second.net, first.layer.min(second.layer), first.layer.max(second.layer));
+                let runs = self.runs.entry(key).or_default();
+                runs.stretches[side].extend(stretches.into_iter().map(|stretch| (piece, stretch)));
                 runs.gap = Some(runs.gap.map_or(gap, |known| known.min(gap)));
             }
         }
     }
 
-    /// Judge one pair of nets on one layer pair. The run is the longer of the two nets' own
-    /// covered lengths, and the marker is the middle of its longest unbroken stretch.
+    /// Judge one pair of nets on one layer or pair of layers. The run is the longer of the two
+    /// nets' own covered lengths, and the marker is the middle of the longest unbroken stretch.
     fn finding(&self, view: BoardView<'_>, geometry: &BoardGeometry, net: usize, key: Key, runs: &Runs) -> Option<Violation> {
-        let (index, other, own_layer, other_layer) = key;
+        let (index, other, upper, lower) = key;
         let limit = self.limits.get(index)?;
-        let covered = runs.stretches.each_ref().map(|stretches| union(stretches));
-        let total = |stretches: &[(usize, [f64; 2])]| stretches.iter().map(|(_, [from, to])| to - from).sum::<f64>();
-        let longer = if total(&covered[1]) > total(&covered[0]) { &covered[1] } else { &covered[0] };
-        let length = total(longer);
-        if length <= limit.length + EPSILON_NM * longer.len() as f64 {
+        let covered = runs.stretches.each_ref().map(|stretches| {
+            let placed = stretches.iter().filter_map(|(piece, stretch)| self.pieces.get(*piece).map(|piece| (piece.layer, piece.path, *stretch)));
+            Coverage::new(placed)
+        });
+        let [own, others] = covered.each_ref().map(Coverage::length);
+        let (length, noise) = if others.0 > own.0 { others } else { own };
+        if length <= limit.length + noise {
             return None;
         }
-        let (piece, [from, to]) = longer.iter().copied().max_by(|(_, a), (_, b)| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))?;
-        let piece = self.pieces.get(piece)?;
-        let (direction, _) = piece.direction()?;
-        let middle = (from + to) / 2.;
-        let at =
-            Point { x_nm: (piece.start[0] + direction[0] * middle).round() as i64, y_nm: (piece.start[1] + direction[1] * middle).round() as i64 };
+        let ([x, y], _) = covered.iter().filter_map(Coverage::longest).max_by(|(_, a), (_, b)| a.total_cmp(b))?;
+        let at = Point { x_nm: x.round() as i64, y_nm: y.round() as i64 };
         let items: BTreeSet<_> =
-            covered.iter().flatten().filter_map(|(piece, _)| Some(geometry.items.get(self.pieces.get(*piece)?.item)?.name.clone())).collect();
+            runs.stretches.iter().flatten().filter_map(|(piece, _)| Some(geometry.items.get(self.pieces.get(*piece)?.item)?.name.clone())).collect();
         let nets = [net, other].map(|net| ShortNet { net, name: view.net_membership_name(net).unwrap_or_default(), terminals: Vec::new() });
         let name = |net: &ShortNet| if net.name.is_empty() { "An unnamed net".to_owned() } else { net.name.clone() };
         let order = view.setup().map(crate::board::padstack::copper_order).unwrap_or_default();
@@ -312,9 +276,9 @@ impl ParallelCheck {
                 .and_then(|setup| setup.layers().iter().find(|layer| Some(&layer.id) == id))
                 .map_or_else(String::new, |layer| layer.name.clone())
         };
-        let place = if own_layer == other_layer { layer(own_layer) } else { format!("{} and {}", layer(own_layer), layer(other_layer)) };
+        let place = if upper == lower { layer(upper) } else { format!("{} and {}", layer(upper), layer(lower)) };
         let gap = runs.gap.unwrap_or_default();
-        let nearest = if gap > 0. || own_layer == other_layer { format!("{} apart at the closest", mm(gap)) } else { "overlapping".to_owned() };
+        let nearest = if gap > 0. || upper == lower { format!("{} apart at the closest", mm(gap)) } else { "overlapping".to_owned() };
         Some(Violation {
             kind: Kind::ParallelRun,
             message: format!(
@@ -332,54 +296,34 @@ impl ParallelCheck {
     }
 }
 
-/// The union of stretches, each piece's joined where they meet or overlap.
-fn union(stretches: &[(usize, [f64; 2])]) -> Vec<(usize, [f64; 2])> {
-    let mut sorted = stretches.to_vec();
-    sorted.sort_by(|(a, x), (b, y)| a.cmp(b).then(x[0].total_cmp(&y[0])));
-    let mut joined: Vec<(usize, [f64; 2])> = Vec::new();
-    for (piece, [from, to]) in sorted {
-        match joined.last_mut() {
-            Some((last, stretch)) if *last == piece && from <= stretch[1] => stretch[1] = stretch[1].max(to),
-            _ => joined.push((piece, [from, to])),
-        }
-    }
-    joined
-}
-
-/// Points along an arc's circular centreline whose chords stay within [`CHORD_NM`] of it.
-pub(super) fn chords(arc: &ArcGeometry) -> Vec<[f64; 2]> {
-    let step = 2. * (1. - (CHORD_NM / arc.radius()).min(1.)).acos();
-    let count = (arc.sweep() / step).ceil().max(1.);
-    let sign = match arc.direction() {
-        crate::board::arc::Direction::Clockwise => 1.,
-        crate::board::arc::Direction::Counterclockwise => -1.,
-    };
-    (0..=count as usize)
-        .map(|index| {
-            let (x, y) = arc.point_at_angle(arc.start_angle() + sign * arc.sweep() * index as f64 / count);
-            [x, y]
-        })
-        .collect()
-}
-
-/// The memberships of every differential pair whose two nets resolve on this board, in both
-/// orders. A pair awaiting review still names the nets its owner meant to run together.
+/// Both orders of every two memberships that the nets of one differential pair have on this
+/// board. They come from the accepted copper, as net classes do, so a schematic change that the
+/// board has not taken over yet does not turn a pair into two unrelated nets. A pair awaiting
+/// review still names the nets its owner meant to run together.
 fn pair_memberships(view: BoardView<'_>) -> BTreeSet<(usize, usize)> {
     let project = view.project();
     if project.differential_pairs().is_empty() {
         return BTreeSet::new();
     }
-    let counterparts = view.net_counterparts();
-    let member = |net: Uuid| {
-        let target = crate::nets::ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net };
-        crate::board::power::resolve_net_membership_using(project, &target, |index| counterparts.schematic_to_board(index))
-            .ok()
-            .map(|(index, _)| index)
-    };
-    project
-        .differential_pairs()
-        .iter()
-        .filter_map(|pair| Some((member(pair.positive)?, member(pair.negative)?)))
-        .flat_map(|(positive, negative)| [(positive, negative), (negative, positive)])
-        .collect()
+    let mut members = BTreeMap::<Uuid, BTreeSet<usize>>::new();
+    let accepted = project.board.baseline.as_ref().map(|baseline| baseline.terminal_net_index());
+    let graph = accepted.is_none().then(|| project.electrical_connectivity());
+    for ((component, terminal), net) in project.persistent_terminal_nets().unwrap_or_default() {
+        let member = match &accepted {
+            Some(accepted) => accepted.get(&(component, terminal.as_str())).copied(),
+            None => project.component_terminal(component, &terminal).and_then(|terminal| graph.as_ref()?.net_index_for(terminal)),
+        };
+        members.entry(net).or_default().extend(member);
+    }
+    for (net, member) in project.board_intent_memberships().ids {
+        members.entry(net).or_default().insert(member);
+    }
+    let mut pairs = BTreeSet::new();
+    for pair in project.differential_pairs() {
+        let (Some(positive), Some(negative)) = (members.get(&pair.positive), members.get(&pair.negative)) else { continue };
+        for &a in positive {
+            pairs.extend(negative.iter().filter(|&&b| b != a).flat_map(|&b| [(a, b), (b, a)]));
+        }
+    }
+    pairs
 }

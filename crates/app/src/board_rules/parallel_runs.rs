@@ -64,9 +64,19 @@ impl ParallelRuns {
     /// Capture the board's saved limits and the project's net classes.
     pub(super) fn capture(board: BoardView<'_>, unit: units::Unit) -> Self {
         let captured = board.effective_rules().parallel_runs;
-        let mut classes: Vec<_> = board.net_class_names().map(|(id, name)| (id, name.to_owned())).collect();
-        classes.sort_by_key(|(_, name)| name.to_lowercase());
-        Self { rows: captured.iter().map(|run| Row::new(*run, unit)).collect(), captured, classes, reveal: false }
+        Self { rows: captured.iter().map(|run| Row::new(*run, unit)).collect(), captured, classes: classes(board), reveal: false }
+    }
+
+    /// Take over the net classes and saved limits after a class command of the same window. An
+    /// unchanged list follows the saved limits, which rebinding a class changes; an edited one
+    /// keeps its text.
+    pub(super) fn refresh(&mut self, board: BoardView<'_>, unit: units::Unit) {
+        let edited = self.changed(unit);
+        self.captured = board.effective_rules().parallel_runs;
+        self.classes = classes(board);
+        if !edited {
+            self.revert(unit);
+        }
     }
 
     /// Return to the saved limits.
@@ -116,7 +126,7 @@ impl ParallelRuns {
                             }
                             sized(ui, CHOICE_WIDTH, |ui| settings::named_choice(ui, "Layers", &mut row.layers, &layers, &format!("{handle}:layers")));
                         });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for (label, name, text) in [("closer than", "gap", &mut row.gap), ("for at most", "length", &mut row.length)] {
                                 ui.label(label);
                                 let field = sized(ui, LENGTH_WIDTH, |ui| form::length_field(ui, text, enabled, format!("Parallel run {name}")));
@@ -144,6 +154,13 @@ impl ParallelRuns {
             }
         });
     }
+}
+
+/// The project's net classes with their names, in name order.
+fn classes(board: BoardView<'_>) -> Vec<(Uuid, String)> {
+    let mut classes: Vec<_> = board.net_class_names().map(|(id, name)| (id, name.to_owned())).collect();
+    classes.sort_by_key(|(_, name)| name.to_lowercase());
+    classes
 }
 
 /// Lay a control out in a fixed width, so the lines of a list align.

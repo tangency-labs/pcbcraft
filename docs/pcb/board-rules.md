@@ -106,17 +106,20 @@ Each limit has:
 DRC and `pcb.check_design` report a `parallel_run` finding for each pair of nets that exceeds a
 limit on a layer, or on a pair of neighbouring layers. It gives both nets, the layer or layers, the total
 length and the smallest gap, names the tracks, and marks the middle of the longest stretch.
-Separate stretches of the same two nets add up.
+Separate stretches of the same two nets add up, also where the nets change places between the
+two layers.
 
 What counts:
 
 - Tracks and arcs, each on one net. Pads, vias and zone fills do not, nor does copper that is on
   no net or joins several.
 - The part of a track that directly faces the other one, where the two run within 45° of each
-  other. A crossing at 45° or more is not a parallel run, whatever its gap.
+  other. A crossing at 45° or more is not a parallel run, whatever its gap. Arcs are measured
+  as exact circles. Where tracks of one net lie over each other, the length counts once.
 - The length along each of the two nets; the longer one is compared with the limit.
 
-The two nets of one differential pair are never compared with each other. A net class that a
+The two nets of one differential pair are never compared with each other, also while a schematic
+change waits for Update PCB. A net class that a
 limit names cannot be removed until the limit changes; rebinding the class to another one
 changes the limit too. A `parallel_run_unavailable` finding says that a limit was not checked
 because its class is missing.

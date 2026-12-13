@@ -10280,20 +10280,32 @@ impl Session {
     }
 
     /// The compatibility guard still rejects all other board changes when it cannot revalidate
-    /// existing arc or teardrop geometry. Reference intent and the dimension follow setting do not
-    /// affect physical copper, so compare the complete candidate with only those fields
-    /// temporarily restored to their old values.
+    /// existing arc or teardrop geometry. Reference intent, the dimension follow setting and
+    /// parallel run limits do not affect physical copper, so compare the complete candidate with
+    /// only those fields temporarily restored to their old values. Saving a first limit also
+    /// writes board defaults; they count as unchanged while they equal the built-in ones.
     /// The comparison runs on a private copy and never disturbs the shared board.
     fn board_changed_beyond_reference_intent(before: &Arc<board::Board>, after: &Arc<board::Board>) -> bool {
         if Arc::ptr_eq(before, after) {
             return false;
         }
-        if before.reference_intent == after.reference_intent && before.dimension_follow == after.dimension_follow {
+        if before.reference_intent == after.reference_intent && before.dimension_follow == after.dimension_follow && before.rules == after.rules {
             return before != after;
         }
         let mut candidate = (**after).clone();
         candidate.reference_intent = before.reference_intent.clone();
         candidate.dimension_follow = before.dimension_follow;
+        let copper = |rules: &Option<board::rules::Settings>| {
+            let rules = rules.as_ref();
+            (
+                rules.map(|rules| rules.values).unwrap_or_default(),
+                rules.and_then(|rules| rules.hole_spacing),
+                rules.and_then(|rules| rules.solder_mask),
+            )
+        };
+        if copper(&before.rules) == copper(&after.rules) {
+            candidate.rules = before.rules.clone();
+        }
         before.as_ref() != &candidate
     }
 

@@ -271,6 +271,15 @@ pub struct ParallelRun {
     pub length_nm: i64,
 }
 
+impl ParallelRun {
+    /// Whether two limits check the same thing: they are equal, or name their classes in the
+    /// opposite order.
+    fn repeats(&self, other: &Self) -> bool {
+        let [first, second] = other.classes;
+        self == other || *self == Self { classes: [second, first], ..*other }
+    }
+}
+
 /// Lengths are in the board range and the gap is above zero, so an empty limit cannot look like
 /// a check; a list holds at most [`MAX_PARALLEL_RUNS`] limits without a nil class or a repeat.
 pub fn validate_parallel_runs(runs: &[ParallelRun]) -> Result<(), String> {
@@ -283,7 +292,7 @@ pub fn validate_parallel_runs(runs: &[ParallelRun]) -> Result<(), String> {
         if run.classes.iter().flatten().any(Uuid::is_nil) {
             return Err("A parallel run limit names an invalid net class.".into());
         }
-        if runs[..index].contains(run) {
+        if runs[..index].iter().any(|earlier| earlier.repeats(run)) {
             return Err("Two parallel run limits are the same.".into());
         }
     }
@@ -329,14 +338,14 @@ impl Settings {
     }
 
     /// These rules with `class` replaced in every parallel run limit, or `None` when no limit
-    /// names it. Limits that become equal are kept once.
+    /// names it. Limits that come to check the same thing are kept once.
     pub(crate) fn with_class_replaced(&self, class: Uuid, replacement: Uuid) -> Option<Self> {
         self.names_class(class).then(|| {
             let mut parallel_runs: Vec<ParallelRun> = Vec::with_capacity(self.parallel_runs.len());
             for run in &self.parallel_runs {
                 let classes = run.classes.map(|own| if own == Some(class) { Some(replacement) } else { own });
                 let run = ParallelRun { classes, ..*run };
-                if !parallel_runs.contains(&run) {
+                if !parallel_runs.iter().any(|kept| kept.repeats(&run)) {
                     parallel_runs.push(run);
                 }
             }

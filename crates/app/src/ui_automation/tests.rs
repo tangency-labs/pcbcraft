@@ -2361,6 +2361,9 @@ fn named_board_defaults_edit_parallel_run_limits() {
     let limit = format!("{scope}:parallel_runs:0");
     click_handle(&mut h, &format!("{limit}:layers"));
     click_handle(&mut h, &format!("{limit}:layers:neighboring"));
+    replace_named_text(&mut h, &format!("{limit}:gap"), "wide");
+    let apply = |h: &mut Harness<'_, PcbApp>| command(h, "ui.at", json!({"window":0,"handle":"button:Apply board defaults"}));
+    assert!(apply(&mut h).unwrap_err().contains("disabled"));
     replace_named_text(&mut h, &format!("{limit}:gap"), "0.4 mm");
     replace_named_text(&mut h, &format!("{limit}:length"), "15 mm");
     click_handle(&mut h, "button:Apply board defaults");
@@ -2369,6 +2372,21 @@ fn named_board_defaults_edit_parallel_run_limits() {
     click_handle(&mut h, &format!("{limit}:remove"));
     click_handle(&mut h, "button:Apply board defaults");
     assert!(saved(&h).is_empty());
+
+    // A class made in the same window can be named at once, and the unsaved limit stays.
+    click_handle(&mut h, &format!("{scope}:parallel_runs:add"));
+    h.run();
+    replace_named_text(&mut h, &format!("{limit}:length"), "7 mm");
+    click_handle(&mut h, "board_setup:page:net_classes");
+    click_handle(&mut h, &format!("net_classes:{view}:class:new"));
+    replace_named_text(&mut h, &format!("net_classes:{view}:definition:new:name"), "Clocks");
+    click_handle(&mut h, "button:Save class");
+    let class = h.state().session.project().unwrap().net_classes().definitions[0].id;
+    click_handle(&mut h, "board_setup:page:board_defaults");
+    click_handle(&mut h, &format!("{limit}:class:0"));
+    click_handle(&mut h, &format!("{limit}:class:0:{class}"));
+    click_handle(&mut h, "button:Apply board defaults");
+    assert_eq!((saved(&h)[0].classes, saved(&h)[0].length_nm), ([Some(class), None], 7_000_000));
 }
 
 /// Rule page handles distinguish editable class fields, assignment targets and voltage owners.
