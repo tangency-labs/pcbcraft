@@ -4,7 +4,7 @@ use super::{
     Anchor, AnchorKind, Appearance, Lineage, MAX_RECORDS, Pair, PairState, Record, Registry, Retirement, Scope, State,
     graph::{Graph, Network},
 };
-use crate::{CommandError, Project, Terminal, WireEndpoint, board::update::SourceCapture};
+use crate::{CommandError, Project, Terminal, WireEndpoint, board::update::SourceCapture, schematic::Connectivity};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -435,7 +435,15 @@ impl Project {
         let mut old = crate::phase_timing::timed("graph_before", || Graph::build(before)).map_err(CommandError::InvalidParams)?;
         #[cfg(test)]
         crate::annotation::tests::count_work(|work| work.reconcile_graphs += 1);
-        let after = crate::phase_timing::timed("graph_after", || Graph::build(self)).map_err(CommandError::InvalidParams)?;
+        // Build the wiring once. Its display names depend on the registry, so they are assigned
+        // only when the registry is final. Only wiring built here is trusted for that: with a
+        // graph that was cached before this call, the result is rebuilt and validated in full.
+        let topology = self.named_graph.get().is_none().then(|| crate::phase_timing::timed("topology", || self.build_net_topology(None)));
+        let after = crate::phase_timing::timed("graph_after", || match &topology {
+            Some(topology) => Graph::build_over(self, topology),
+            None => Graph::build(self),
+        })
+        .map_err(CommandError::InvalidParams)?;
         let mut registry = crate::phase_timing::timed("registry_clone", || (*before.net_registry).clone());
         if old_scope != scope {
             old.requalify(scope);
@@ -454,16 +462,18 @@ impl Project {
             if explicit != *self.net_registry {
                 self.net_registry = Arc::new(explicit);
             }
+            let fresh = topology.is_some();
             if identity_changed {
-                self.invalidate_net_presentation();
+                self.rename_net_presentation(topology);
+            } else {
+                self.cache_net_presentation(topology);
             }
-            crate::phase_timing::timed("validate_after", || self.net_registry.validate(self)).map_err(CommandError::InvalidParams)?;
-            return Ok(());
+            return self.validate_reconciled(fresh.then_some(&after));
         }
         if !Arc::ptr_eq(&self.net_registry.pairs, &registry.pairs) && self.net_registry.pairs != registry.pairs {
             return Err(CommandError::InvalidParams("Differential pair edits cannot accompany net topology changes.".into()));
         }
-        crate::phase_timing::timed("validate_before", || before.net_registry.validate(before)).map_err(CommandError::InvalidParams)?;
+        crate::phase_timing::timed("validate_before", || before.net_registry.validate_source(before)).map_err(CommandError::InvalidParams)?;
         let plan =
             crate::phase_timing::timed("numbering", || super::numbering::plan(&registry, &old.networks)).map_err(CommandError::InvalidParams)?;
         crate::phase_timing::timed("adopt_numbers", || adopt_numbers(&mut registry, &old, &plan))?;
@@ -610,20 +620,52 @@ impl Project {
                 crate::phase_timing::timed("validate_records", || self.net_registry.validate_records_against(self, &after))
                     .map_err(CommandError::InvalidParams)?;
             }
+            self.cache_net_presentation(topology);
             return Ok(());
         }
         self.net_registry = Arc::new(next);
-        self.invalidate_net_presentation();
-        if !self.net_registry.records.is_empty() {
-            if self.layout.is_none() {
-                *self = self.with_board_folders(".").map_err(CommandError::InvalidParams)?;
-            }
-            if !self.has_sheet_occurrences() {
-                *self = self.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
-            }
-            crate::phase_timing::timed("validate_after", || self.net_registry.validate(self)).map_err(CommandError::InvalidParams)?;
+        // The first saved net adopts the layout and occurrences, which the graph's anchors
+        // refer to, so nothing built before that can be kept.
+        let adopts = !self.net_registry.records.is_empty() && (self.layout.is_none() || !self.has_sheet_occurrences());
+        let topology = topology.filter(|_| !adopts);
+        let fresh = topology.is_some();
+        self.rename_net_presentation(topology);
+        if self.net_registry.records.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        if self.layout.is_none() {
+            *self = self.with_board_folders(".").map_err(CommandError::InvalidParams)?;
+        }
+        if !self.has_sheet_occurrences() {
+            *self = self.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
+        }
+        self.validate_reconciled(fresh.then_some(&after))
+    }
+
+    /// Validate the reconciled registry against `after`, the graph of these same sheets, or
+    /// against a newly built graph without one.
+    fn validate_reconciled(&self, after: Option<&Graph>) -> Result<(), CommandError> {
+        crate::phase_timing::timed("validate_after", || match after {
+            Some(after) => self.net_registry.validate_with_graph(self, after),
+            None => self.net_registry.validate(self),
+        })
+        .map_err(CommandError::InvalidParams)
+    }
+
+    /// Cache `topology`, built from the current sheets, with the display names the current
+    /// registry gives it. Without one, the next reader builds the graph if it is missing.
+    fn cache_net_presentation(&self, topology: Option<Connectivity>) {
+        if let Some(mut graph) = topology {
+            crate::phase_timing::timed("display", || super::display::assign(self, &mut graph));
+            let _ = self.named_graph.set(graph);
+        }
+    }
+
+    /// Drop presentation derived from the previous registry, then name `topology` from the
+    /// current one so the next reader does not rebuild the wiring.
+    fn rename_net_presentation(&mut self, topology: Option<Connectivity>) {
+        self.invalidate_net_presentation();
+        self.cache_net_presentation(topology);
     }
 
     /// Number adoption changes presentation without changing electrical topology. Drop both

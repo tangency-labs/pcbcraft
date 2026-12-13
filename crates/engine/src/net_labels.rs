@@ -274,21 +274,25 @@ impl Project {
     /// per sheet rather than resolving each wire's geometry again for every label. A flat
     /// clipboard may supply its source page instead of using the fragment's page order.
     pub(crate) fn build_named_graph(&self, source_page: Option<(usize, usize)>) -> Connectivity {
-        crate::phase_timing::timed("named_graph", || self.build_named_graph_untimed(source_page))
+        crate::phase_timing::timed("named_graph", || {
+            let mut graph = self.build_net_topology(source_page);
+            crate::phase_timing::timed("display", || crate::nets::display::assign(self, &mut graph));
+            graph
+        })
     }
 
-    /// [`Self::build_named_graph`] without its phase timer: the local graph alone when no
-    /// sheet needs project-wide resolution, otherwise names and hierarchy joined across sheets.
-    fn build_named_graph_untimed(&self, source_page: Option<(usize, usize)>) -> Connectivity {
+    /// The groups and authored names of [`Self::build_named_graph`], before display names are
+    /// assigned: the local graph alone when no sheet needs project-wide resolution, otherwise
+    /// names and hierarchy joined across sheets. The net registry is not an input, so the result
+    /// stays valid when only the registry changes.
+    pub(crate) fn build_net_topology(&self, source_page: Option<(usize, usize)>) -> Connectivity {
         let (symbols, wires) = crate::phase_timing::timed("inputs", || {
             let symbols: Vec<_> = self.all_symbols().cloned().collect();
             let wires: Vec<_> = self.sheets.iter().flat_map(|s| s.wires.iter().cloned()).collect();
             (symbols, wires)
         });
         if !crate::phase_timing::timed("requires_project_graph", || self.requires_project_graph()) {
-            let mut graph = crate::phase_timing::timed("build", || Connectivity::build(&symbols, &wires));
-            crate::phase_timing::timed("display", || crate::nets::display::assign(self, &mut graph));
-            return graph;
+            return crate::phase_timing::timed("build", || Connectivity::build(&symbols, &wires));
         }
         let mut links = Vec::new();
         let mut names = BTreeMap::new();
@@ -347,8 +351,6 @@ impl Project {
         }
         let mut graph = Connectivity::build_linked(&symbols, &wires, links);
         graph.assign_names(&names);
-        crate::nets::display::assign(self, &mut graph);
-
         graph
     }
 }
