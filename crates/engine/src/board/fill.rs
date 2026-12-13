@@ -329,7 +329,8 @@ fn layer_message(view: BoardView<'_>, zone: &Zone, layer: Uuid, message: String)
 
 struct ZoneSources<'a> {
     objects: &'a [Obstacle],
-    footprint_keepouts: &'a [PourKeepout],
+    /// Pour exclusions on placed footprints, each with the nets it lets through.
+    footprint_keepouts: &'a [(PourKeepout, BTreeSet<Uuid>)],
 }
 
 /// Generate one zone on one of its copper layers, `(zone, layer)`, against an immutable board
@@ -354,7 +355,8 @@ fn zone_fill(
     let base = clip(&outline, inset, Operation::Intersection).map_err(|err| format!("clip zone to board: {err}"))?;
     let bounds = base.bounds_nm();
     let mut cuts = Vec::new();
-    for keepout in view.pour_keepouts().iter().chain(footprint_keepouts).filter(|area| area.layers.contains(&layer)) {
+    let excluded = footprint_keepouts.iter().filter(|(_, allowed)| !allowed.contains(&zone.net)).map(|(area, _)| area);
+    for keepout in view.pour_keepouts().iter().chain(excluded).filter(|area| area.layers.contains(&layer)) {
         check_cancel(canceled)?;
         let region = super::zones::material(&keepout.points, &keepout.holes).map_err(|e| format!("{}: {e}", keepout.name))?;
         if bounds.zip(region.bounds_nm()).is_some_and(|(stock, exclusion)| near(stock, exclusion, cuts::BOUND_RESERVE_NM)) {
@@ -635,8 +637,17 @@ pub(in crate::board) fn compute_cancellable(
         return Ok(Arc::new(fill));
     }
     use super::footprint_rule_area::Restriction;
-    let footprint_keepouts: Vec<_> =
-        super::footprint_rule_area::placed(view, |area| area.disallow.contains(&Restriction::Pours))?.into_iter().map(|placed| placed.area).collect();
+    let areas = super::footprint_rule_area::placed(view, |area| area.disallow.contains(&Restriction::Pours))?;
+    // Zones carry persistent nets, so an area's pad nets are matched in that form. A pad whose
+    // persistent net is missing or ambiguous lets no zone through.
+    let persistent = if areas.iter().any(|placed| !placed.exception.nets().is_empty()) { persistent_memberships(view)? } else { BTreeMap::new() };
+    let footprint_keepouts: Vec<_> = areas
+        .into_iter()
+        .map(|placed| {
+            let allowed: BTreeSet<_> = placed.exception.nets().iter().filter_map(|net| persistent.get(net).copied().flatten()).collect();
+            (placed.area, allowed)
+        })
+        .collect();
     let sources = ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts };
     let board = board_region(view)?;
     let inset = std::cell::OnceCell::new();

@@ -433,6 +433,7 @@ fn gui_definition_selection_remains_enabled_during_publication() {
     app.library_editors.publisher.pending = Some(receive);
     let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
+    crate::tests::click(&mut h, "Expand Browser");
     crate::tests::click(&mut h, "Pin 1 · 1");
     assert!(h.query_by_label("Length (mm)").is_some());
     assert!(h.state().library_editors.publisher.busy());
