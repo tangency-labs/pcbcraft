@@ -685,9 +685,9 @@ fn report_truncates_at_max_findings_with_exact_totals() {
     assert_eq!(pin_report.warning_count, NET_COUNT * 6);
     assert!(pin_report.truncated);
     assert!(pin_report.findings.iter().all(|f| !f.members_truncated), "truncation must be driven by MAX_FINDINGS, not members");
-    assert_eq!(erc_report.rules[2].rule, RULE_ID);
-    assert!(erc_report.rules[2].truncated);
-    assert_eq!(erc_report.rules[2].total_findings, NET_COUNT * 22);
+    assert_eq!(erc_report.rules[3].rule, RULE_ID);
+    assert!(erc_report.rules[3].truncated);
+    assert_eq!(erc_report.rules[3].total_findings, NET_COUNT * 22);
 }
 
 /// A net with more than `MAX_FINDING_MEMBERS` conflicting pins reports exact counts while
@@ -725,8 +725,8 @@ fn large_conflicting_net_keeps_exact_counts_with_bounded_members() {
     assert_eq!(pin_report.total_findings, 1);
     assert_eq!(pin_report.error_count, 1);
     assert!(pin_report.truncated);
-    assert_eq!(report.rules[2].rule, RULE_ID);
-    assert!(report.rules[2].truncated);
+    assert_eq!(report.rules[3].rule, RULE_ID);
+    assert!(report.rules[3].truncated);
 
     let finding = &pin_report.findings[0];
     assert_eq!(finding.cell, "output:output");

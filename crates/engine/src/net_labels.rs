@@ -17,6 +17,7 @@ const SHAPE_NEEDS_GLOBAL: &str = "only a global label has a shape";
 pub(crate) const BUS_WIRE_ENDPOINT_REFUSAL: &str = "a bus label cannot end a wire; connect its members through ordinary labels";
 
 pub mod bus;
+pub mod name_loss;
 
 /// Text labels are sheet-scoped, global or a sheet-scoped vector bus; power symbols use
 /// native definitions.
@@ -95,6 +96,69 @@ impl Label {
     }
 }
 impl Project {
+    /// Resolve scalar name variables for connectivity and presentation without rewriting the
+    /// authored label. Unknowns or values outside native net-name limits keep the literal name.
+    /// Formatting markers remain part of the net identity; this never strips an overbar.
+    pub fn resolved_net_name<'a>(&self, name: &'a str) -> std::borrow::Cow<'a, str> {
+        self.resolved_net_name_on_page(name, None)
+    }
+
+    /// Resolve electrical identity with an optional source instance page for a flat clipboard.
+    pub(crate) fn resolved_net_name_on_page<'a>(&self, name: &'a str, page: Option<(usize, usize)>) -> std::borrow::Cow<'a, str> {
+        if !name.contains("${") {
+            return std::borrow::Cow::Borrowed(name);
+        }
+        let sheet = self.sheet_target();
+        let resolved = match page {
+            Some((number, total)) => self.resolve_text_for_output_page(sheet, name, number, total),
+            None => self.resolve_text(Some(sheet), name),
+        };
+        if !resolved.unknown.is_empty()
+            || resolved.text.trim().is_empty()
+            || resolved.text.trim() != resolved.text
+            || resolved.text.chars().count() > MAX_NAME
+            || resolved.text.chars().any(char::is_control)
+        {
+            return std::borrow::Cow::Borrowed(name);
+        }
+        std::borrow::Cow::Owned(resolved.text)
+    }
+
+    /// Resolve a pin label in the child sheet that owns it.
+    pub fn resolved_sheet_pin_name<'a>(&self, block: &crate::hierarchy::SheetSymbol, name: &'a str) -> std::borrow::Cow<'a, str> {
+        if !name.contains("${") {
+            return std::borrow::Cow::Borrowed(name);
+        }
+        self.for_sheet(crate::SheetTarget { project: self.id, sheet: block.child })
+            .map_or(std::borrow::Cow::Borrowed(name), |child| child.resolved_net_name(name))
+    }
+
+    /// Compare variable-based electrical names before and after a metadata change.
+    /// Literal-only sheets need no projection or resolution.
+    pub(crate) fn electrical_names_change(&self, next: &Self) -> bool {
+        self.sheets().enumerate().any(|(index, info)| {
+            let sheet = &self.sheets[index];
+            let mut names = sheet
+                .net_labels
+                .iter()
+                .filter(|label| label.style.contact())
+                .map(|label| label.name.as_str())
+                .chain(sheet.labels.iter().map(|label| label.name.as_str()))
+                .chain(
+                    sheet
+                        .symbols
+                        .iter()
+                        .filter(|symbol| symbol.definition.power_terminal().is_some())
+                        .filter_map(|symbol| self.components.get(&symbol.component).map(|part| part.value())),
+                )
+                .filter(|name| name.contains("${"));
+            let Some(first) = names.next() else { return false };
+            let Some(before) = self.for_sheet(info.target) else { return false };
+            let Some(after) = next.for_sheet(info.target) else { return true };
+            std::iter::once(first).chain(names).any(|name| before.resolved_net_name(name) != after.resolved_net_name(name))
+        })
+    }
+
     /// Whether names, hierarchy or multi-unit parts require project-wide electrical resolution.
     pub(crate) fn requires_project_graph(&self) -> bool {
         self.sheets.iter().any(|sheet| {
@@ -175,7 +239,7 @@ impl Project {
     /// Resolve names and hierarchy project-wide before projecting back to a sheet. All
     /// aliases remain visible; display primary uses UTF-8 byte ordering.
     pub(crate) fn named_connectivity(&self, whole_project: bool) -> Connectivity {
-        let mut graph = self.named_graph.get_or_init(|| self.build_named_graph()).clone();
+        let mut graph = self.named_graph.get_or_init(|| self.build_named_graph(None)).clone();
         if !whole_project {
             let own: BTreeSet<_> = self
                 .symbols()
@@ -192,7 +256,7 @@ impl Project {
     /// Borrow the authoritative whole-project graph for bounded read-only report preparation.
     /// The cache remains attached to this immutable project; no second graph store is created.
     pub fn borrowed_electrical_connectivity(&self) -> &Connectivity {
-        self.named_graph.get_or_init(|| self.build_named_graph())
+        self.named_graph.get_or_init(|| self.build_named_graph(None))
     }
 
     /// Endpoints an ordinary named marker can join by exact coincidence on this sheet.
@@ -204,8 +268,9 @@ impl Project {
     }
 
     /// Build the full graph once per immutable snapshot. Cache pin positions and routes once
-    /// per sheet rather than resolving each wire's geometry again for every label.
-    fn build_named_graph(&self) -> Connectivity {
+    /// per sheet rather than resolving each wire's geometry again for every label. A flat
+    /// clipboard may supply its source page instead of using the fragment's page order.
+    pub(crate) fn build_named_graph(&self, source_page: Option<(usize, usize)>) -> Connectivity {
         let symbols: Vec<_> = self.all_symbols().cloned().collect();
         let wires: Vec<_> = self.sheets.iter().flat_map(|s| s.wires.iter().cloned()).collect();
         if !self.requires_project_graph() {
@@ -223,7 +288,7 @@ impl Project {
             for block in project.sheet_symbols() {
                 links.extend(project.sheet_pins(block).map(|pin| [WireEndpoint::SheetPin(pin.label.id), WireEndpoint::Label(pin.label.id)]));
             }
-            project.collect_sheet_named_links(&mut links, |end, name, global| {
+            project.collect_sheet_named_links(source_page, &mut links, |end, name, global| {
                 names.insert(end, (u8::from(!global), name.to_owned()));
                 if global { globals.insert(name.to_owned(), end) } else { None }
             });
@@ -239,13 +304,18 @@ impl Project {
     /// and logical pin aliases on other sheets can join otherwise separate local groups.
     pub(crate) fn sheet_local_named_connectivity(&self) -> Connectivity {
         let mut links = Vec::new();
-        self.collect_sheet_named_links(&mut links, |_, _, _| None);
+        self.collect_sheet_named_links(None, &mut links, |_, _, _| None);
         Connectivity::build_linked(self.symbols(), self.wires(), links)
     }
 
     /// Collect name joins and marker contacts. The whole-project builder may return an extra
     /// edge via the naming callback (the previous global marker); local builds omit that edge.
-    fn collect_sheet_named_links(&self, links: &mut Vec<[WireEndpoint; 2]>, mut named: impl FnMut(WireEndpoint, &str, bool) -> Option<WireEndpoint>) {
+    fn collect_sheet_named_links(
+        &self,
+        source_page: Option<(usize, usize)>,
+        links: &mut Vec<[WireEndpoint; 2]>,
+        mut named: impl FnMut(WireEndpoint, &str, bool) -> Option<WireEndpoint>,
+    ) {
         let mut contacts: BTreeMap<(i64, i64), Vec<WireEndpoint>> = BTreeMap::new();
         for (end, at) in self.named_contact_endpoints() {
             contacts.entry((at.x_nm, at.y_nm)).or_default().push(end);
@@ -257,8 +327,11 @@ impl Project {
         for label in self.hierarchical_labels() {
             let end = WireEndpoint::Label(label.id);
             links.push([end, end]);
-            let _ = named(end, &label.name, false);
-            local.insert(label.name.as_str(), end);
+            let name = self.resolved_net_name_on_page(&label.name, source_page);
+            let _ = named(end, name.as_ref(), false);
+            if let Some(previous) = local.insert(name, end) {
+                links.push([previous, end]);
+            }
         }
         // Bus labels name groups; they do not create an electrical contact.
         let markers = self
@@ -268,11 +341,12 @@ impl Project {
             .map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at, label.style.global()))
             .chain(self.power_terminals().map(|(end, name, at)| (end, name, at, true)));
         for (end, name, at, global) in markers {
+            let name = self.resolved_net_name_on_page(name, source_page);
             links.push([end, end]);
-            if let Some(previous) = local.insert(name, end) {
+            if let Some(previous) = named(end, name.as_ref(), global) {
                 links.push([previous, end]);
             }
-            if let Some(previous) = named(end, name, global) {
+            if let Some(previous) = local.insert(name, end) {
                 links.push([previous, end]);
             }
             // A label is an explicit contact marker. Ordinary coincident endpoints and

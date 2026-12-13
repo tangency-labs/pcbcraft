@@ -10,7 +10,10 @@ use egui::{Rect, Ui};
 use pcbcraft_chrome::{editor, grid, shell, workspace};
 use pcbcraft_engine::{
     Session, SheetTarget,
-    board::view::{BoardTarget, BoardView},
+    board::{
+        correspondence::{Source, Status},
+        view::{BoardTarget, BoardView},
+    },
     schematic::Point,
     selection::Selection,
 };
@@ -108,6 +111,10 @@ struct PendingReveal {
     target: ViewInput,
     policy: SelectionFollow,
     net: bool,
+    /// A selection reveal was queued from an inspection. It ends with that inspection, so a
+    /// pruned inspection never hands its camera move to a kept edit selection. Net reveals
+    /// follow the net probe and never set it.
+    inspection: bool,
 }
 
 impl Default for EditorViews {
@@ -249,7 +256,6 @@ impl EditorViews {
     }
 
     /// Inline drafts own text input until accepted or cancelled, including in a native host.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn editing_text(&self) -> bool {
         self.active.schematic.text_edit.is_some() || self.rest.values().any(|view| view.schematic.text_edit.is_some())
     }
@@ -777,7 +783,8 @@ impl EditorViews {
                 })
                 && let Some(target) = view.input(session)
             {
-                self.pending_reveal.insert(id, PendingReveal { source, target, policy, net });
+                let inspection = !net && self.view(source.view()).is_some_and(|view| !view.inspection.is_empty());
+                self.pending_reveal.insert(id, PendingReveal { source, target, policy, net, inspection });
             }
         }
     }
@@ -908,6 +915,43 @@ impl EditorViews {
         Some((source, workspace))
     }
 
+    /// Make a changed inspection the latest selection source, as an edit selection change does,
+    /// so the other views paint its exact counterparts, and queue Follow selection under `policy`
+    /// through the same one-shot reveals. Nothing is focused or selected.
+    pub(super) fn inspection_changed(&mut self, id: ViewId, session: &Session, policy: SelectionFollow) {
+        let Some(workspace) = self.view(id).map(|view| view.workspace) else { return };
+        self.selection_source = Some((id, workspace));
+        self.report_probe = None;
+        self.pending_reveal.clear();
+        if let Some(source) = self.view(id).and_then(|view| view.input(session)) {
+            self.schedule_follow(source, session, policy, false);
+        }
+    }
+
+    /// The inspection of the latest source that view `id` receives, empty when it receives none.
+    pub(super) fn probe_inspection(&self, id: ViewId, session: &Session) -> &[Source] {
+        self.probe_source(id, session).map_or(&[], |(source, _)| source.inspection.as_slice())
+    }
+
+    /// Exact pin/pad counterparts of the inspection view `id` receives, on any sheet or board.
+    /// Only identities the resolver returns are used, so an unavailable mapping gives nothing
+    /// and no owner or other pad stands in.
+    fn inspection_resolved<'a>(&'a self, id: ViewId, session: &'a Session) -> impl Iterator<Item = Source> + 'a {
+        self.probe_inspection(id, session).iter().flat_map(|target| {
+            let found = session.resolve_counterparts(*target, session.revision());
+            // An unavailable mapping keeps its source side in the result: it is not a counterpart.
+            let resolved = found.status == Status::Resolved;
+            found.terminals.into_iter().map(Source::Terminal).chain(found.pads.into_iter().map(Source::Pad)).filter(move |_| resolved)
+        })
+    }
+
+    /// Exact pin/pad counterparts of the latest source's inspection that view `id` shows: its
+    /// sheet's terminals or its board's visible lands.
+    pub(super) fn inspection_counterparts(&self, id: ViewId, session: &Session) -> Vec<Source> {
+        let Some(view) = self.view(id) else { return Vec::new() };
+        crate::inspection_selection::shown_among(view, session, self.inspection_resolved(id, session))
+    }
+
     /// Resolve an ordinary edit selection and whether it may reveal across sheets.
     fn schematic_probe(&self, id: ViewId, session: &Session) -> Option<(bool, Selection)> {
         let (source, workspace) = self.probe_source(id, session)?;
@@ -992,7 +1036,8 @@ impl EditorViews {
     }
 
     /// Consume a reveal once, after the target host supplies geometry. Stale inputs, changed
-    /// policies and closed hosts discard it, and each target uses its own coordinate system.
+    /// policies, closed hosts and a pruned source inspection discard it, and each target uses
+    /// its own coordinate system.
     fn reveal_for(&mut self, id: ViewId, session: &Session, policy: SelectionFollow, appearance: &crate::board_appearance::Appearance) -> bool {
         let Some(pending) = self.pending_reveal.remove(&id) else {
             return false;
@@ -1001,6 +1046,7 @@ impl EditorViews {
             || self.owner(id).is_none()
             || self.owner(pending.source.view()).is_none()
             || !self.view(pending.source.view()).is_some_and(|view| view.accepts(pending.source, session))
+            || pending.inspection && self.view(pending.source.view()).is_some_and(|view| view.inspection.is_empty())
             || !self.view(id).is_some_and(|view| view.accepts(pending.target, session))
         {
             return false;
@@ -1051,8 +1097,11 @@ impl EditorViews {
         }
     }
 
-    /// Reveal the counterpart without selecting it. PCB selections or report results may change
-    /// the sheet a schematic pane displays. Report that change so the host paints the pane again.
+    /// Reveal the counterpart without selecting it. PCB selections, inspected pads or report
+    /// results may change the sheet a schematic pane displays. Report that change so the host
+    /// paints the pane again. A board view frames the exact lands of an inspected pin, not their
+    /// footprint, and no footprint selected beside the inspection; an inspection without lands
+    /// moves nothing.
     pub(super) fn reveal_highlight(&mut self, id: ViewId, session: &Session, policy: SelectionFollow) -> bool {
         if let Some(probe) = self.report_probe_for(id, session) {
             return self.reveal_report(id, session, probe.source.view());
@@ -1060,12 +1109,24 @@ impl EditorViews {
         match self.view(id).map(|view| view.workspace) {
             Some(Workspace::Schematic) => self.reveal_schematic(id, session, policy),
             Some(Workspace::Board) => {
-                let highlight = self.board_selection_highlight(id, session);
+                let highlight =
+                    if self.probe_inspection(id, session).is_empty() { self.board_selection_highlight(id, session) } else { Default::default() };
+                let pads: Vec<_> = self
+                    .inspection_counterparts(id, session)
+                    .into_iter()
+                    .filter_map(|source| match source {
+                        Source::Pad(target) => {
+                            let address = target.pad.inspect();
+                            Some(format!("{}:{}", address["footprint"].as_str()?, address["pad"].as_str()?))
+                        }
+                        Source::Terminal(_) => None,
+                    })
+                    .collect();
                 if let Some(view) = self.view_mut(id)
                     && let Some(project) = view.snapshot(session)
                     && let Some(target) = view.board.target.and_then(|target| project.board_view(target))
                 {
-                    view.camera.reveal_board(target, &highlight);
+                    view.camera.reveal_board(target, &highlight, &pads, &view.board.hidden_layers);
                 }
                 false
             }
@@ -1113,6 +1174,10 @@ impl EditorViews {
     /// project order. Match the resolved unit IDs, never a reference, sheet name or definition.
     /// A sheet change shows that sheet's document in the same pane and reveals there on its next
     /// paint, once the pane has supplied geometry; the matching sheet then settles in place.
+    /// Exact pins of an inspected pad match the same way: by their placed terminal on a sheet.
+    /// While the source has an inspection, its resolved pins alone are framed and keep or choose
+    /// the sheet: an edit selection kept beside an added inspection is neither framed nor
+    /// followed, and an inspection without pins moves nothing.
     fn reveal_schematic(&mut self, id: ViewId, session: &Session, policy: SelectionFollow) -> bool {
         let Some((may_change_sheet, all)) = self.schematic_probe(id, session) else {
             return false;
@@ -1120,18 +1185,41 @@ impl EditorViews {
         let Some(current) = self.view(id).and_then(|view| view.snapshot(session)) else {
             return false;
         };
-        let mut matches = all.clone();
+        let pins: Vec<_> = self
+            .inspection_resolved(id, session)
+            .filter_map(|source| match source {
+                Source::Terminal(target) => Some(target),
+                Source::Pad(_) => None,
+            })
+            .collect();
+        let on_sheet: Vec<_> = self.view(id).map_or_else(Vec::new, |view| {
+            crate::inspection_selection::shown_among(view, session, pins.iter().copied().map(Source::Terminal))
+                .into_iter()
+                .filter_map(|source| match source {
+                    Source::Terminal(target) => current.terminal_position(target.terminal),
+                    Source::Pad(_) => None,
+                })
+                .collect()
+        });
+        let inspecting = !self.probe_inspection(id, session).is_empty();
+        let mut matches = if inspecting { Default::default() } else { all.clone() };
         matches.retain(&current);
-        if !matches.is_empty() {
+        let keep = if inspecting { !on_sheet.is_empty() } else { !matches.is_empty() };
+        if keep {
             if let Some(view) = self.view_mut(id) {
-                view.camera.reveal_selection(&current, &matches);
+                view.camera.reveal_selection(&current, &matches, &on_sheet);
             }
             return false;
         }
-        if !may_change_sheet || all.symbols.is_empty() {
+        if !may_change_sheet {
             return false;
         }
-        let Some(sheet) = current.first_sheet_for_symbols(&all) else {
+        let sheet = if inspecting {
+            current.sheets().map(|sheet| sheet.target).find(|sheet| pins.iter().any(|pin| pin.sheet == *sheet))
+        } else {
+            current.first_sheet_for_symbols(&all)
+        };
+        let Some(sheet) = sheet else {
             return false;
         };
         let Some(shown) = self.show_sheet_in_pane(id, sheet, session) else {
@@ -1141,7 +1229,7 @@ impl EditorViews {
             && let Some(source) = self.view(source).and_then(|view| view.input(session))
             && let Some(target) = self.view(shown).and_then(|view| view.input(session))
         {
-            self.pending_reveal.insert(shown, PendingReveal { source, target, policy, net: false });
+            self.pending_reveal.insert(shown, PendingReveal { source, target, policy, net: false, inspection: inspecting });
         }
         true
     }
@@ -1372,7 +1460,7 @@ impl PcbApp {
     pub(super) fn paint_ribbon_background(&self, ribbon: Option<workspace::RibbonBackground>) {
         let Some(ribbon) = ribbon else { return };
         let t = pcbcraft_chrome::Tokens::get();
-        let mut shapes = vec![egui::Shape::rect_filled(ribbon.area, 0, t.canvas)];
+        let mut shapes = vec![egui::Shape::rect_filled(ribbon.area, 0, t.backdrop)];
         if let Some(host) = self.views.hosts.get(&self.views.host) {
             let top = host.rects.iter().map(|(_, pane)| pane.top()).fold(f32::INFINITY, f32::min);
             for (id, pane) in host.rects.iter().filter(|(_, pane)| (pane.top() - top).abs() < 0.5) {
@@ -1787,7 +1875,14 @@ impl PcbApp {
                     .err();
                 self.repaint_editors(ui.ctx());
             }
-            properties_rect = if self.net_inspector.open { self.net_inspector.rect } else { self.selection_properties(ui, area, properties_area) };
+            self.drop_stale_graphic_draft();
+            properties_rect = if self.net_inspector.open {
+                self.net_inspector.rect
+            } else if self.views.active.is_simulation() && !self.views.active.any_selected() {
+                Rect::NOTHING
+            } else {
+                self.selection_properties(ui, area, properties_area)
+            };
             covered.push(properties_rect);
         }
         // Compact columns close up beneath the Properties or Net Inspector card drawn above.
@@ -1858,6 +1953,24 @@ impl PcbApp {
                 let trial_area = workspace::catalog::uncovered(area, &covered);
                 covered.push(self.voltage_drop_card(ui, trial_area, self.views.active.id()));
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.views.active.is_simulation() {
+            let mut simulation_area = area;
+            for obstacle in [self.browser.rect(), self.parts.rect(), properties_rect, filters_rect] {
+                if obstacle.is_positive() && obstacle.left() < area.left() + (area.width() * 0.4).min(270.0) {
+                    simulation_area.min.y = simulation_area.top().max(obstacle.bottom());
+                }
+            }
+            if simulation_area.height() < area.height().min(164.0) {
+                let beside = [self.browser.rect(), self.parts.rect()]
+                    .into_iter()
+                    .filter(|card| card.is_positive() && card.intersects(area) && card.left() < area.center().x)
+                    .map(|card| card.right())
+                    .fold(area.left(), f32::max);
+                simulation_area = Rect::from_min_max(egui::pos2(beside.min(area.right()), area.top()), area.max);
+            }
+            covered.push(self.simulation_controls(ui, simulation_area));
         }
         let mut previous_render_cards = None;
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {
@@ -2034,6 +2147,7 @@ impl PcbApp {
                         && !self.parts.is_modal()
                         && !egui::Popup::is_any_open(ui.ctx());
                     let highlight = self.views.schematic_paint_highlight(id, &self.session);
+                    let counterparts = self.views.inspection_counterparts(id, &self.session);
                     let net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.schematic.clone());
                     let label = format!("Schematic canvas {}", id.0 + 1);
                     let navigation = self.group_pan_navigation();
@@ -2047,9 +2161,13 @@ impl PcbApp {
                                 if let Some(point) = super::pointer_on_canvas(ui, &view.camera) {
                                     self.pointer_next = Some(point);
                                 }
+                                let sources = view.source_labels(&project);
+                                #[cfg(not(target_arch = "wasm32"))]
+                                let flow_rect = ui.available_rect_before_wrap();
                                 schematic_canvas::show(
                                     ui,
                                     &project,
+                                    &sources,
                                     self.session.revision(),
                                     view.id(),
                                     &mut view.camera,
@@ -2064,6 +2182,7 @@ impl PcbApp {
                                     &highlight,
                                     net.as_deref(),
                                     &view.inspection,
+                                    &counterparts,
                                     view.filters,
                                     false,
                                     navigation_enabled,
@@ -2077,6 +2196,10 @@ impl PcbApp {
                                     None,
                                     &self.keymap,
                                 );
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if let Some(flow) = &view.simulation {
+                                    flow.paint(ui, &project, &view.camera, flow_rect, self.session.revision());
+                                }
                             }
                         });
                     });

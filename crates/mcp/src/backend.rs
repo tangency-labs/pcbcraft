@@ -1,12 +1,11 @@
 //! Dispatch MCP tools to a headless session or an open desktop editor.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 
 use pcbcraft_engine::{
@@ -84,6 +83,7 @@ pub struct Catalog {
     /// Descriptor positions, most used first.
     by_rank: Vec<usize>,
     /// How long computing `revision` took, in nanoseconds, until a timed call takes it.
+    #[cfg(not(target_arch = "wasm32"))]
     hash_ns: AtomicU64,
 }
 
@@ -102,8 +102,6 @@ impl Catalog {
         let revision = catalog_revision(&commands);
         #[cfg(not(target_arch = "wasm32"))]
         let hash_ns = AtomicU64::new(elapsed_ns(started));
-        #[cfg(target_arch = "wasm32")]
-        let hash_ns = AtomicU64::new(0);
         let mut index = HashMap::with_capacity(commands.len());
         for (position, command) in commands.iter().enumerate() {
             if let Some(id) = command["id"].as_str() {
@@ -113,7 +111,16 @@ impl Catalog {
         let ranks: Vec<Option<u32>> = commands.iter().map(|command| command["id"].as_str().and_then(usage_rank)).collect();
         let mut by_rank: Vec<usize> = (0..commands.len()).collect();
         by_rank.sort_by_key(|&position| (ranks[position].unwrap_or(u32::MAX), position));
-        Self { commands, metadata, revision, index, ranks, by_rank, hash_ns }
+        Self {
+            commands,
+            metadata,
+            revision,
+            index,
+            ranks,
+            by_rank,
+            #[cfg(not(target_arch = "wasm32"))]
+            hash_ns,
+        }
     }
 
     /// The static usage rank of the descriptor at `position` in discovery order, from 1 (most
@@ -131,6 +138,7 @@ impl Catalog {
     /// The time hashing this catalog's revision took, the first time it is asked, and zero after:
     /// a timed call that built the catalog counts the hash once, and one that reuses a cached
     /// catalog hashed nothing.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn take_hash_ns(&self) -> u64 {
         self.hash_ns.swap(0, Ordering::Relaxed)
     }
@@ -537,39 +545,15 @@ impl Backend for Headless {
         self.call("engine.commands", json!({})).map(|commands| (commands, api_metadata(self.api_version)))
     }
 
+    /// Execute as [`Headless::execute_unwarned`] does; an edit adds its warnings about models it
+    /// newly pins in Embed without their bytes.
     fn execute(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
-        if !self.timing_enabled {
-            let result = match self.try_file_command(&request) {
-                Some(result) => result?,
-                None => serve_session(&mut self.session, "engine.execute", &request, self.api_version)?,
-            };
-            return Ok((result, execute_warnings(&request, self.deprecations)));
+        let revision = self.session.revision();
+        let (result, mut warnings) = self.execute_unwarned(request)?;
+        if self.session.revision() != revision {
+            warnings.extend_from_slice(self.session.model_notices());
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.last_timing = None;
-            let mut details = PhaseDetails::default();
-            let result = self.call_timed("engine.execute", &request, &mut details);
-            let output = match result {
-                Ok(value) => {
-                    let warnings_start = Instant::now();
-                    let warnings = execute_warnings(&request, self.deprecations);
-                    details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(warnings_start));
-                    Ok((value, warnings))
-                }
-                Err(error) => Err(error),
-            };
-            self.last_timing = Some(details);
-            output
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let result = match self.try_file_command(&request) {
-                Some(result) => result?,
-                None => serve_session(&mut self.session, "engine.execute", &request, self.api_version)?,
-            };
-            Ok((result, execute_warnings(&request, self.deprecations)))
-        }
+        Ok((result, warnings))
     }
 
     /// Enable or disable per-phase timing on this headless backend.
@@ -660,7 +644,6 @@ impl Headless {
 /// because a bare session has no window to act on. Clipboard/export queries, provisional
 /// property, annotation and pair previews, relation commands, connection unroute and the KiCad
 /// import's report retain their result data even when project inspection is suppressed.
-#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) fn call_session(session: &mut Session, method: &str, params: &Value) -> Result<Value, Failure> {
     serve_session(session, method, params, COMMAND_API_VERSION)
 }
@@ -707,6 +690,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
                 | pcbcraft_engine::board::route_length::MEASURE_ROUTES
                 | pcbcraft_engine::board::route_length::MEASURE_SIGNAL_PATH
+                | pcbcraft_engine::board::impedance::ESTIMATE_IMPEDANCE
                 | pcbcraft_engine::board::route::PLAN_ROUTE
                 | pcbcraft_engine::board::route_quality::ROUTE_QUALITY
                 | pcbcraft_engine::UNROUTE_CONNECTION
@@ -730,6 +714,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::COMPLETE_PACKAGES
                 | pcbcraft_engine::part_instances::SET_FIELDS
                 | pcbcraft_engine::JOIN_WIRES
+                | pcbcraft_engine::wire::route::ROUTE_WIRE
                 | pcbcraft_engine::no_connect::CHECK
                 | pcbcraft_engine::pin_functions::SET
                 | pcbcraft_engine::CHECK_DESIGN
@@ -742,6 +727,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::arc::TRANSFORM_ARCS
                 | pcbcraft_engine::MERGE_TRACKS
                 | pcbcraft_engine::EDIT_OUTLINE_CORNERS
+                | pcbcraft_engine::SET_OUTLINE_DIMENSION
                 | pcbcraft_engine::REPLACE_TRACK_PATH
                 | pcbcraft_engine::TUNE_TRACK_LENGTH
                 | pcbcraft_engine::board::radius_route::ROUTE_RADIUS
@@ -771,6 +757,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::library::sources::PREVIEW_PIN_REMAP
                 | pcbcraft_engine::library::sources::PREVIEW_PIN_TABLE
                 | pcbcraft_engine::library::sources::CHECK_LAND_PATTERN_DEVIATION
+                | pcbcraft_engine::library::sources::GENERATE_LAND_PATTERN_FOOTPRINT
                 | pcbcraft_engine::kicad_import::IMPORT
                 | pcbcraft_engine::library::check::CHECK
         )
@@ -976,5 +963,43 @@ fn cross_probe(session: &Session, params: &Value) -> Result<Value, Failure> {
             Ok(json!({"terminal": project.terminal_for_pad(pad).map(Terminal::inspect)}))
         }
         _ => Err(invalid("provide either a terminal or a pad")),
+    }
+}
+
+impl Headless {
+    /// Execute a command with only its deprecation warnings.
+    fn execute_unwarned(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
+        if !self.timing_enabled {
+            let result = match self.try_file_command(&request) {
+                Some(result) => result?,
+                None => serve_session(&mut self.session, "engine.execute", &request, self.api_version)?,
+            };
+            return Ok((result, execute_warnings(&request, self.deprecations)));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.last_timing = None;
+            let mut details = PhaseDetails::default();
+            let result = self.call_timed("engine.execute", &request, &mut details);
+            let output = match result {
+                Ok(value) => {
+                    let warnings_start = Instant::now();
+                    let warnings = execute_warnings(&request, self.deprecations);
+                    details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(warnings_start));
+                    Ok((value, warnings))
+                }
+                Err(error) => Err(error),
+            };
+            self.last_timing = Some(details);
+            output
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let result = match self.try_file_command(&request) {
+                Some(result) => result?,
+                None => serve_session(&mut self.session, "engine.execute", &request, self.api_version)?,
+            };
+            Ok((result, execute_warnings(&request, self.deprecations)))
+        }
     }
 }
