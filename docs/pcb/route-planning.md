@@ -640,7 +640,8 @@ On the canvas, choose **PCB Layout → Layout → Route → Side by side**:
 2. Set **Gap between tracks** in Router Settings. It starts at the board's clearance.
 3. Click empty board in front of the nets, then click at each corner. The preview shows every
    track. `/` swaps which leg of a corner runs at 45°, and Backspace takes back the last step.
-4. Double-click, or press Enter, to place all the tracks in one undo step.
+4. Double-click, click the last corner again or press Enter to place all the tracks in one undo
+   step.
 
 Escape or a right-click drops the line, then the nets, then leaves the tool. A refused route
 turns to the collision color, and a click reports why. The tool places tracks through

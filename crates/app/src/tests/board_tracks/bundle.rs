@@ -34,6 +34,11 @@ fn double_click_route(h: &mut Harness<'_, PcbApp>, point: Point) {
     for _ in 0..2 {
         click_route_with_modifiers(h, point, Modifiers::NONE);
     }
+    settle(h);
+}
+
+/// Wait for the copper worker to finish placing the tracks.
+fn settle(h: &mut Harness<'_, PcbApp>) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while h.state().views.active.board.tracks.committing() {
         assert!(std::time::Instant::now() < deadline, "the bundle did not settle");
@@ -81,6 +86,23 @@ fn the_tool_places_what_the_command_plans_in_one_undo_step() {
         }
     }
     assert_eq!(placed, planned);
+}
+
+/// A slow second click on the line's end places the tracks, since it would add no corner. The
+/// first click there only adds the corner.
+#[test]
+fn clicking_the_lines_end_again_places_the_tracks() {
+    let mut h = armed();
+    let revision = h.state().session.revision();
+    let end = Point { x_nm: 0, y_nm: -6_350_000 };
+    pick(&mut h);
+    click_route(&mut h, Point { x_nm: 0, y_nm: -2_540_000 });
+    click_route(&mut h, end);
+    assert_eq!(h.state().session.revision(), revision);
+    click_route(&mut h, end);
+    settle(&mut h);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
 }
 
 /// Backspace takes back one step; Escape drops the line and nets, then leaves the tool. None of

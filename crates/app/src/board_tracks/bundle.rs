@@ -237,7 +237,9 @@ pub(super) fn interact(
             return out;
         }
     }
-    let place = keys.finish || response.double_clicked();
+    // Clicking the line's end again adds nothing to it, so it finishes the line. egui counts clicks
+    // by time alone: a quick corner before a double-click turns that into a triple-click.
+    let place = keys.finish || response.double_clicked() || (clicked && path == state.bundle.path);
     let mut params = json!({"board":view.target.board,"expected_revision":source.revision,"layer":layer,"gap_nm":gap_nm,"centerline":path,
         "starts":state.bundle.starts.iter().map(|start| &start.address).collect::<Vec<_>>()});
     if let Some(width_nm) = state.width_override {
