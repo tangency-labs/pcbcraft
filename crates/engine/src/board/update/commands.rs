@@ -34,7 +34,7 @@ pub(crate) struct CachedPlan {
     proposed: Baseline,
     changes: Preview,
     selection: Selection,
-    target: Option<Baseline>,
+    target: Option<Box<Baseline>>,
     remap_choices: Vec<Choice>,
     payload: Payload,
 }
@@ -292,7 +292,16 @@ impl Session {
             let prepared = self.prepare_with(next, &RelationInput { review: true, choices: choices.clone(), ..RelationInput::default() })?;
             (Some(proposed.clone()), Payload::Checked { prepared, intent_digest: format!("{:x}", Sha256::digest(intent)) })
         };
-        let plan = CachedPlan { base, accepted, proposed, changes, selection, target: target_baseline, remap_choices: choices, payload };
+        let plan = CachedPlan {
+            base,
+            accepted,
+            proposed,
+            changes,
+            selection,
+            target: target_baseline.map(Box::new),
+            remap_choices: choices,
+            payload,
+        };
         if matches!(&plan.payload, Payload::Checked { .. }) {
             #[cfg(test)]
             relations::probes::hit(relations::probes::Op::CheckedReportBound);
@@ -323,7 +332,7 @@ impl Session {
         if let Some(ids) = params.get("exclude_changes") {
             let excluded = parse_exclude_changes(ids)?;
             let selected = plan.selection.baseline(&plan.accepted, &plan.proposed, &plan.changes, &excluded).map_err(CommandError::InvalidParams)?;
-            if matches!(plan.payload, Payload::Blocked) || selected != plan.target {
+            if matches!(plan.payload, Payload::Blocked) || selected.as_ref() != plan.target.as_deref() {
                 match selected {
                     None => {
                         Disclosure::default().consent(params, true)?;
@@ -365,7 +374,7 @@ impl Session {
                 return Err(CommandError::Unavailable(refusal));
             }
             Payload::Checked { prepared, .. } => {
-                let Some(target) = &plan.target else {
+                let Some(target) = plan.target.as_deref() else {
                     return Err(relations::commands::stale());
                 };
                 require_unlocked_removals(&plan.base.snapshot, &plan.accepted, target).map_err(CommandError::InvalidParams)?;
@@ -380,7 +389,7 @@ impl Session {
                 if plan.base.snapshot.board.relations.is_some() {
                     return Err(relations::commands::stale());
                 }
-                let Some(target) = &plan.target else {
+                let Some(target) = plan.target.as_deref() else {
                     return Err(relations::commands::stale());
                 };
                 if target == &plan.proposed {

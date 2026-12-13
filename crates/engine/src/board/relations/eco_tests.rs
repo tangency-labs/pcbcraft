@@ -380,8 +380,23 @@ fn a_eco_locked_removal_previews_with_relations_and_remap_choices_and_applies_re
     let mut locked = s.project().unwrap().clone();
     Arc::make_mut(&mut locked.board).footprints[2].locked = true;
     s.open_snapshot(Arc::new(locked));
-    let rel_0 = add(&mut s, "horizontal", origin(), pick(&mut s, 0, "fp.origin", None));
-    let rel_2 = add(&mut s, "horizontal", origin(), pick(&mut s, 2, "fp.origin", None));
+    // Even without relations, previewing with remap_choices reaches relation validation
+    // rather than failing early on the locked removal.
+    run(&mut s, crate::DELETE_SYMBOL, json!({"symbol":locked_symbol})).unwrap();
+    let err = unchanged(&mut s, |s| {
+        run(
+            s,
+            update::PREVIEW_UPDATE,
+            json!({"remap_choices":[{"relation":Uuid::from_u128(27),"pick":1,"choice":{"kind":"keep_lost"}}]}),
+        )
+    });
+    assert!(err.to_string().contains("no relation can use these remap choices"), "{err}");
+    s.apply("edit.undo", &Value::Null).unwrap();
+
+    let p0 = pick(&mut s, 0, "fp.origin", None);
+    let p2 = pick(&mut s, 2, "fp.origin", None);
+    let rel_0 = add(&mut s, "horizontal", origin(), p0);
+    let rel_2 = add(&mut s, "horizontal", origin(), p2);
     run(&mut s, crate::DELETE_SYMBOL, json!({"symbol":locked_symbol})).unwrap();
     assign_resistor(&mut s, changed_part, "resistor-0603");
     run(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":30_000_000,"y_nm":0})).unwrap();
@@ -452,9 +467,12 @@ fn a_eco_partial_apply_with_relation_consent_from_full_preview() {
         let fps = project.board.footprints();
         (fps[0].component, fps[1].component, fps[2].component, project.symbols[1].id(), project.symbols[2].id())
     };
-    let rel_0 = add(&mut s, "horizontal", origin(), pick(&mut s, 0, "fp.origin", None));
-    let rel_1 = add(&mut s, "horizontal", origin(), pick(&mut s, 1, "fp.origin", None));
-    let rel_2 = add(&mut s, "horizontal", origin(), pick(&mut s, 2, "fp.origin", None));
+    let p0 = pick(&mut s, 0, "fp.origin", None);
+    let p1 = pick(&mut s, 1, "fp.origin", None);
+    let p2 = pick(&mut s, 2, "fp.origin", None);
+    let rel_0 = add(&mut s, "horizontal", origin(), p0);
+    let rel_1 = add(&mut s, "horizontal", origin(), p1);
+    let rel_2 = add(&mut s, "horizontal", origin(), p2);
     assign_resistor(&mut s, part_0, "resistor-0603");
     run(&mut s, crate::DELETE_SYMBOL, json!({"symbol":sym_1})).unwrap();
     run(&mut s, crate::DELETE_SYMBOL, json!({"symbol":sym_2})).unwrap();
@@ -505,8 +523,10 @@ fn a_eco_subset_preview_for_blocked_or_altered_relations() {
         let project = s.project().unwrap();
         (project.board.footprints()[0].component, project.board.footprints()[2].component, project.symbols[2].id())
     };
-    let rel_0 = add(&mut s, "horizontal", origin(), pick(&mut s, 0, "fp.origin", None));
-    let rel_2 = add(&mut s, "horizontal", origin(), pick(&mut s, 2, "fp.origin", None));
+    let p0 = pick(&mut s, 0, "fp.origin", None);
+    let p2 = pick(&mut s, 2, "fp.origin", None);
+    let rel_0 = add(&mut s, "horizontal", origin(), p0);
+    let rel_2 = add(&mut s, "horizontal", origin(), p2);
     assign_resistor(&mut s, part_0, "resistor-0603");
     run(&mut s, crate::DELETE_SYMBOL, json!({"symbol":sym_2})).unwrap();
     run(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":30_000_000,"y_nm":0})).unwrap();
@@ -616,4 +636,11 @@ fn a_eco_subset_preview_all_excluded_or_blocked_is_noop() {
     assert_eq!(bytes(&s), before);
     assert!(observer.0.lock().unwrap().is_empty());
     unchanged(&mut s, |s| run(s, update::APPLY_UPDATE, json!({"plan_token":blocked["plan_token"],"exclude_changes":[]})));
+
+    // Previewing an all-blocked subset also yields a no-op token that consumes cleanly.
+    let noop_subset = preview(&mut s, json!({"exclude_changes":[]}), &SOURCE);
+    let (res, ops) = trace(|| run(&mut s, update::APPLY_UPDATE, token(&noop_subset)));
+    res.unwrap();
+    assert!(ops.is_empty() && s.board_update_report().is_none());
+    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
 }
