@@ -189,6 +189,7 @@ impl Project {
     /// Refuses what the command refuses while planning; project-wide checks run on apply.
     pub fn preview_pin_labels(&self, params: &Value) -> Result<Preview, CommandError> {
         let plan = self.pin_label_plan(params)?;
+        self.check_label_room(plan.length_nm, &plan.additions)?;
         Ok(Preview {
             labelled: plan.additions.iter().map(|addition| addition.terminal.number().to_owned()).collect(),
             skipped: plan.skipped.into_iter().map(|(pin, _, reason)| (pin, reason)).collect(),
@@ -197,9 +198,19 @@ impl Project {
         })
     }
 
+    /// The pins of `symbol` that cannot take a label whatever its name, and why, also on a sheet
+    /// without room for a label on every pin. Refuses an unknown symbol.
+    pub fn pins_without_label_place(&self, symbol: &str) -> Result<BTreeMap<String, Skip>, CommandError> {
+        let placed = self.symbols().iter().find(|placed| placed.id() == symbol);
+        let placed = placed.ok_or_else(|| CommandError::NotFound("unknown symbol on this sheet".into()))?;
+        let pins: Vec<_> = placed.unit_definition().pins().iter().map(|pin| json!({"pin":pin.number,"name":"-"})).collect();
+        let plan = self.pin_label_plan(&json!({"symbol":symbol,"style":Kind::Local,"length_nm":0,"pins":pins}))?;
+        Ok(plan.skipped.into_iter().map(|(pin, _, reason)| (pin, reason)).collect())
+    }
+
     /// Work out the labels for one request on this sheet. Refuses an unknown symbol or pin, a
-    /// pin listed twice, a given name a label cannot have, also for a pin that is then skipped,
-    /// and more labels or wires than fit. A sheet has one hierarchical label per name, so with
+    /// pin listed twice, and a given name a label cannot have, also for a pin that is then
+    /// skipped. Whether they fit is for [`Self::check_label_room`] to say. A sheet has one hierarchical label per name, so with
     /// that style further pins of the same name get a local label, which joins it.
     fn pin_label_plan(&self, params: &Value) -> Result<Plan, CommandError> {
         let invalid = |message: String| CommandError::InvalidParams(message);
@@ -281,7 +292,6 @@ impl Project {
             let kind = if kind == Kind::Hierarchical && !interfaces.insert(name.clone()) { Kind::Local } else { kind };
             additions.push(Addition { terminal, kind, name, direction: direction(electrical_type), from, at, rotation });
         }
-        self.check_label_room(length_nm, &additions)?;
         let (repeated, existing) = self.joined_names(kind, &additions);
         Ok(Plan { kind, length_nm, symbol: symbol.id(), additions, skipped, repeated, existing })
     }
@@ -439,6 +449,7 @@ impl Session {
         self.check_revision(params)?;
         let project = self.open_project()?;
         let plan = project.pin_label_plan(params)?;
+        project.check_label_room(plan.length_nm, &plan.additions)?;
         if plan.additions.is_empty() {
             return Ok(());
         }

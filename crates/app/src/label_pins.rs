@@ -186,14 +186,8 @@ impl PcbApp {
         let Some(project) = self.views.active.snapshot(&self.session) else { return };
         let Some(placed) = project.symbols().iter().find(|placed| placed.id() == symbol) else { return };
         let Some(part) = project.component(placed) else { return };
-        // What stands in the way of a pin whatever its label says: plan it with a stand-in name.
         let pins = placed.unit_definition().pins();
-        let all: Vec<_> = pins.iter().map(|pin| json!({"pin":pin.number,"name":"-"})).collect();
-        let fixed = match project.preview_pin_labels(&json!({"symbol":symbol,"style":Kind::Local,"length_nm":0,"pins":all})) {
-            Ok(preview) => preview.skipped,
-            // A sheet without room for a label on every pin can still take some.
-            Err(_) => BTreeMap::new(),
-        };
+        let Ok(fixed) = project.pins_without_label_place(&symbol) else { return };
         let rows = pins
             .iter()
             .map(|pin| {

@@ -269,3 +269,28 @@ fn refused_requests_change_nothing() {
         }
     }
 }
+
+/// A sheet with room for fewer labels than the symbol has pins still tells which pins can take
+/// one, while a request for all of them is refused.
+#[test]
+fn a_nearly_full_sheet_still_tells_which_pins_are_connected() {
+    let (mut s, id) = controller();
+    run(&mut s, CONNECT_PINS, json!({"from":{"symbol":id,"terminal":"1"},"to":{"symbol":id,"terminal":"2"}}));
+    let mut project = s.project().unwrap().clone();
+    let labels = (0..net_labels::MAX_LABELS as u64 - 1).map(|index| net_labels::Label {
+        id: 1_000_000 + index,
+        name: format!("N{index}"),
+        style: Style::Local,
+        shape: None,
+        at: Point { x_nm: 100 * GRID_NM, y_nm: (index as i64 + 100) * GRID_NM },
+        rotation: 0,
+        text: None,
+    });
+    Arc::make_mut(&mut project.sheet_mut().net_labels).extend(labels);
+    let connected = BTreeMap::from(["1", "2"].map(|pin| (pin.to_owned(), Skip::Connected)));
+    assert_eq!(project.pins_without_label_place(&id).unwrap(), connected);
+    let all = json!({"symbol":id,"style":"local"});
+    assert!(matches!(project.preview_pin_labels(&all), Err(CommandError::CapExceeded(_))));
+    let one = json!({"symbol":id,"style":"local","pins":[{"pin":"3"}]});
+    assert_eq!(project.preview_pin_labels(&one).unwrap().labelled, ["3"]);
+}
