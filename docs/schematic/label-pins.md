@@ -16,7 +16,8 @@ the grid when **Wire length** is a whole number of grid steps. It is 2.54 mm unl
 Length 0 puts a local or global label on the pin itself, without a wire.
 
 **Names from a list** fills in names you paste, one per line. A line that starts with a pin number,
-such as `12 SDA` or `12,SDA`, names that pin. Other lines name the free pins in order.
+such as `12 SDA` or `12,SDA`, names that pin; if that pin is left alone, so is its line. Other lines
+name the free pins in order. A list that names one pin twice is refused.
 
 ## Pins that are left alone
 
@@ -37,6 +38,10 @@ Labels with the same name connect. The form lists names that are on several of t
 names the labels would share with a net that exists already. That is often what you want, as for
 several GND pins. Change the name if it is not.
 
+A sheet can have one hierarchical label of each name. With the **Hierarchical** style, the first pin
+of a name gets the hierarchical label and the others get a local label, which joins it. The same
+applies when the sheet already has a hierarchical label of that name.
+
 ## Through MCP
 
 `schematic.label_pins` is the same command.
@@ -52,10 +57,10 @@ several GND pins. Change the name if it is not.
 | `sheet` | Sheet UUID; required when the project has several sheets. |
 | `expected_revision` | The revision the request was made for. |
 
-The reply's `pin_labels` has `labels` with each pin's `name`, `at` and `rotation`, and once applied
+The reply's `pin_labels` has `labels` with each pin's `name`, `style`, `at` and `rotation`, and once applied
 the new `label` and `wire` IDs; `skipped` with a `reason` (`connected`, `no_connect`, `unnamed`,
 `no_direction` or `blocked`); `repeated` with the pins that share a name; and `existing` with
-the names already in use. An unknown pin, a pin listed twice, a name a label cannot have, or more
+the names already in use. An unknown pin, a pin listed twice, a given name a label cannot have, or more
 labels than the sheet has room for refuses the whole request.
 
 A symbol of a multi-unit part labels the pins of the placed unit only.

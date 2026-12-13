@@ -186,10 +186,60 @@ fn hierarchical_and_zero_length_labels_connect_their_pins() {
     }
 }
 
+/// One sheet has one hierarchical label per name: further pins of that name, and pins named like
+/// a label that exists, get a local label that joins it.
+#[test]
+fn repeated_hierarchical_names_share_one_interface() {
+    let (mut s, id) = controller();
+    let request = |pins: Value| json!({"symbol":id,"pins":pins,"style":"hierarchical"});
+    let styles = |report: &Value| -> Vec<_> {
+        report["pin_labels"]["labels"].as_array().unwrap().iter().map(|label| label["style"].as_str().unwrap().to_owned()).collect()
+    };
+    let report = run(&mut s, LABEL_PINS, request(json!([{"pin":"39"},{"pin":"40"}])));
+    assert_eq!(styles(&report), ["hierarchical", "local"]);
+    assert_eq!(report["pin_labels"]["repeated"], json!([{"name":"GND","pins":["39", "40"]}]));
+    let report = run(&mut s, LABEL_PINS, request(json!([{"pin":"10","name":"GND"}])));
+    assert_eq!(styles(&report), ["local"]);
+    assert_eq!(report["pin_labels"]["existing"], json!(["GND"]));
+    let project = s.project().unwrap();
+    assert_eq!((project.hierarchical_labels().len(), project.net_labels().len()), (1, 2));
+    let graph = project.borrowed_electrical_connectivity();
+    let net = graph.net_index_for(pin(&s, "39").0);
+    assert!(net.is_some() && ["40", "10"].iter().all(|number| graph.net_index_for(pin(&s, number).0) == net));
+}
+
+/// A later wire does not run through a label planned before it, which would join the two pins.
+#[test]
+fn a_wire_through_a_new_label_is_blocked() {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({})).unwrap();
+    let pin_at = |id: &str, x: i64, y: i64, orientation: &str| {
+        json!({"terminal":id,"at_nm":[x * GRID_NM, y * GRID_NM],"appearance":{"orientation":orientation,"length_nm":GRID_NM,
+            "style":"line","show_name":true,"show_number":true,"name_height_nm":800_000,"number_height_nm":800_000}})
+    };
+    // Pin 1's wire runs right to (2, 0) and pin 2's runs down from (2, -1) through that point.
+    let symbol = json!({"format":"pcbcraft-symbol/1","id":"corner","revision":1,"name":"Corner","reference_prefix":"U","default_value":"X",
+        "terminals":[{"id":"1","name":"A","electrical_type":"passive"},{"id":"2","name":"B","electrical_type":"passive"}],
+        "units":[{"id":"main","drawing":[{"type":"rect","min_nm":[-4 * GRID_NM, -4 * GRID_NM],"max_nm":[-GRID_NM, -2 * GRID_NM]}],
+            "pins":[pin_at("1", 0, 0, "left"), pin_at("2", 2, -1, "up")]}]});
+    let library = json!({"format":"pcbcraft-library/1","id":"lab","name":"Lab","license":"MIT OR Apache-2.0"});
+    let documents = json!({"library.json":library.to_string(),"symbols/corner.json":symbol.to_string()});
+    s.execute(crate::library::sources::LOAD, &json!({"source":"lab","documents":documents})).unwrap();
+    let digest = crate::library::sources::symbol_digest(&s.libraries().latest_symbol("lab", "corner").unwrap()).unwrap();
+    let place = json!({"library":"lab","definition":"corner","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0});
+    run(&mut s, PLACE_SYMBOL, place);
+    let id = s.project().unwrap().symbols()[0].id();
+    let report = run(&mut s, LABEL_PINS, json!({"symbol":id,"style":"local","length_nm":2 * GRID_NM}));
+    assert_eq!(report["pin_labels"]["labels"][0]["at"], json!({"x_nm":2 * GRID_NM,"y_nm":0}));
+    assert_eq!(skipped(&report["pin_labels"]), [("2", "blocked")]);
+    assert!(names(&s, "2").is_empty());
+}
+
 /// Bad requests are refused whole, with the project, revision and history unchanged.
 #[test]
 fn refused_requests_change_nothing() {
     let (mut s, id) = controller();
+    run(&mut s, CONNECT_PINS, json!({"from":{"symbol":id,"terminal":"1"},"to":{"symbol":id,"terminal":"2"}}));
     for n in 0..(net_labels::MAX_LABELS - 3) as i64 {
         run(&mut s, net_labels::ADD, json!({"name":format!("N{n}"),"style":"local","x_nm":(60 + n % 16) * GRID_NM,"y_nm":(n / 16) * GRID_NM}));
     }
@@ -202,6 +252,9 @@ fn refused_requests_change_nothing() {
         (json!({"symbol":id,"style":"local","pins":pins(&["41"])}), "no pin 41"),
         (json!({"symbol":id,"style":"local","pins":pins(&["5", "5"])}), "listed twice"),
         (json!({"symbol":id,"style":"local","pins":pins(&["5"]),"prefix":" "}), "pin 5"),
+        (json!({"symbol":id,"style":"local","pins":[{"pin":"5"},{"pin":"6","name":"  "}]}), "pin 6"),
+        // A bad name refuses the request although its pin is connected and would be skipped.
+        (json!({"symbol":id,"style":"local","pins":[{"pin":"5"},{"pin":"1","name":"bad\nname"}]}), "pin 1"),
         (json!({"symbol":id,"style":"hierarchical","length_nm":0}), "above 0"),
         (json!({"symbol":id,"style":"local","pins":pins(&["5", "6", "7", "8"])}), "room for 3 more"),
     ] {

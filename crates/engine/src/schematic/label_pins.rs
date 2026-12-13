@@ -65,6 +65,8 @@ pub enum Skip {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Addition {
     terminal: Terminal,
+    /// The requested style, or local for a pin that joins a hierarchical label of the same name.
+    kind: Kind,
     name: String,
     direction: Direction,
     from: Point,
@@ -196,7 +198,9 @@ impl Project {
     }
 
     /// Work out the labels for one request on this sheet. Refuses an unknown symbol or pin, a
-    /// pin listed twice, a name a label cannot have and more labels or wires than fit.
+    /// pin listed twice, a given name a label cannot have, also for a pin that is then skipped,
+    /// and more labels or wires than fit. A sheet has one hierarchical label per name, so with
+    /// that style further pins of the same name get a local label, which joins it.
     fn pin_label_plan(&self, params: &Value) -> Result<Plan, CommandError> {
         let invalid = |message: String| CommandError::InvalidParams(message);
         let kind: Kind =
@@ -222,6 +226,7 @@ impl Project {
 
         let attached = self.attached_pins(symbol);
         let mut obstacles = Obstacles::new(self);
+        let mut interfaces: BTreeSet<_> = self.hierarchical_labels().iter().map(|label| label.name.clone()).collect();
         let (terminals, positions) = (symbol.terminals(), symbol.pins());
         let (mut additions, mut skipped, mut seen) = (Vec::new(), Vec::new(), BTreeSet::new());
         for Pin { pin: number, name } in requested {
@@ -231,6 +236,15 @@ impl Project {
             }
             let (pin, terminal, from) = (&unit.pins()[index], terminals[index], positions[index]);
             let (own, electrical_type) = self.effective_pin(part, pin);
+            let check = |name: &str| {
+                hierarchy::check_label_name(name).map_err(|_| {
+                    invalid(format!("pin {number}: a label name needs 1–200 characters without spaces at its ends or control characters"))
+                })
+            };
+            if let Some(name) = &name {
+                check(name)?;
+                check(&format!("{prefix}{name}{suffix}"))?;
+            }
             let name = name.or_else(|| own.map(str::to_owned)).filter(|name| !name.trim().is_empty()).map(|name| format!("{prefix}{name}{suffix}"));
             let mut skip = |reason| skipped.push((number.clone(), name.clone(), reason));
             if self.has_no_connect(terminal) || electrical_type == ElectricalType::NoConnect {
@@ -260,13 +274,14 @@ impl Project {
                 skip(Skip::Blocked);
                 continue;
             }
-            hierarchy::check_label_name(&name).map_err(|_| {
-                invalid(format!("pin {number}: a label name needs 1–200 characters without spaces at its ends or control characters"))
-            })?;
+            check(&name)?;
             obstacles.paths.push(vec![from, at]);
-            additions.push(Addition { terminal, name, direction: direction(electrical_type), from, at, rotation });
+            // The label connects whatever passes through it, so later wires keep clear of it.
+            obstacles.contacts.push((WireEndpoint::Terminal(terminal), at));
+            let kind = if kind == Kind::Hierarchical && !interfaces.insert(name.clone()) { Kind::Local } else { kind };
+            additions.push(Addition { terminal, kind, name, direction: direction(electrical_type), from, at, rotation });
         }
-        self.check_label_room(kind, length_nm, additions.len())?;
+        self.check_label_room(length_nm, &additions)?;
         let (repeated, existing) = self.joined_names(kind, &additions);
         Ok(Plan { kind, length_nm, symbol: symbol.id(), additions, skipped, repeated, existing })
     }
@@ -287,17 +302,19 @@ impl Project {
     }
 
     /// Refuse more labels or wires than the sheet and project can still take.
-    fn check_label_room(&self, kind: Kind, length_nm: i64, count: usize) -> Result<(), CommandError> {
-        let (used, limit, what) = match kind {
-            Kind::Hierarchical => (self.hierarchical_labels().len(), hierarchy::MAX_LABELS, "hierarchical labels"),
-            Kind::Local | Kind::Global => (self.net_labels().len(), net_labels::MAX_LABELS, "net labels"),
-        };
-        let room = limit.saturating_sub(used);
-        if count > room {
-            return Err(CommandError::CapExceeded(format!("{count} labels are needed, and this sheet has room for {room} more {what}")));
+    fn check_label_room(&self, length_nm: i64, additions: &[Addition]) -> Result<(), CommandError> {
+        let interfaces = additions.iter().filter(|addition| addition.kind == Kind::Hierarchical).count();
+        for (count, used, limit, what) in [
+            (interfaces, self.hierarchical_labels().len(), hierarchy::MAX_LABELS, "hierarchical labels"),
+            (additions.len() - interfaces, self.net_labels().len(), net_labels::MAX_LABELS, "net labels"),
+        ] {
+            let room = limit.saturating_sub(used);
+            if count > room {
+                return Err(CommandError::CapExceeded(format!("{count} labels are needed, and this sheet has room for {room} more {what}")));
+            }
         }
         let wires: usize = self.sheets.iter().map(|sheet| sheet.wires.len()).sum();
-        if length_nm > 0 && wires.saturating_add(count) > MAX_WIRES {
+        if length_nm > 0 && wires.saturating_add(additions.len()) > MAX_WIRES {
             return Err(CommandError::CapExceeded("the schematic wire limit has been reached".into()));
         }
         Ok(())
@@ -336,13 +353,13 @@ impl Plan {
             .iter()
             .enumerate()
             .map(|(index, addition)| {
-                let mut entry = json!({"pin":addition.terminal.number(),"name":addition.name,"at":addition.at,"rotation":addition.rotation});
-                if self.kind == Kind::Hierarchical {
+                let mut entry = json!({"pin":addition.terminal.number(),"name":addition.name,"style":addition.kind,"at":addition.at,"rotation":addition.rotation});
+                if addition.kind == Kind::Hierarchical {
                     entry["direction"] = json!(addition.direction);
                 }
                 if let Some(first) = first_id {
                     let (label, wire) = ids(first, index);
-                    let prefix = if self.kind == Kind::Hierarchical { "label" } else { "net-label" };
+                    let prefix = if addition.kind == Kind::Hierarchical { "label" } else { "net-label" };
                     entry["label"] = json!(format!("{prefix}-{label}"));
                     if self.length_nm > 0 {
                         entry["wire"] = json!(format!("wire-{wire}"));
@@ -432,10 +449,10 @@ impl Session {
         let mut project = project.clone();
         for (index, addition) in plan.additions.into_iter().enumerate() {
             let (id, wire) = ids(first, index);
-            let Addition { terminal, name, direction, from: _, at, rotation } = addition;
-            let end = match plan.kind {
+            let Addition { terminal, kind, name, direction, from: _, at, rotation } = addition;
+            let end = match kind {
                 Kind::Local | Kind::Global => {
-                    let style = if plan.kind == Kind::Global { Style::Global } else { Style::Local };
+                    let style = if kind == Kind::Global { Style::Global } else { Style::Local };
                     let label = net_labels::Label { id, name, style, shape: None, at, rotation, text: None };
                     Arc::make_mut(&mut project.sheet_mut().net_labels).push(label);
                     WireEndpoint::NetLabel(id)

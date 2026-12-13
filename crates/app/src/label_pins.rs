@@ -95,37 +95,48 @@ impl Edit {
         Ok(())
     }
 
-    /// Put the names of the pasted list into the rows and choose them.
+    /// Put the names of the pasted list into the rows and choose them. A list that names one pin
+    /// twice changes no row and is reported instead.
     fn fill_names(&mut self) {
-        let free: Vec<_> = self.rows.iter().filter(|row| row.fixed.is_none()).map(|row| row.pin.as_str()).collect();
-        let names = read_list(&self.list, &free);
-        for row in &mut self.rows {
-            if let Some(name) = names.get(&row.pin) {
-                row.name.clone_from(name);
-                row.chosen = row.fixed.is_none();
+        let pins: Vec<_> = self.rows.iter().map(|row| (row.pin.as_str(), row.fixed.is_none())).collect();
+        match read_list(&self.list, &pins) {
+            Ok(names) => {
+                for row in &mut self.rows {
+                    if let Some(name) = names.get(&row.pin) {
+                        row.name.clone_from(name);
+                        row.chosen = true;
+                    }
+                }
+                self.error = None;
             }
+            Err(error) => self.error = Some(error),
         }
     }
 }
 
-/// Read one name per line. A line that starts with a pin number and then a space, tab, comma or
-/// semicolon names that pin. Other lines name the pins of `free` in order, skipping those a line
-/// names itself; names past the last pin are dropped.
-fn read_list(text: &str, free: &[&str]) -> BTreeMap<String, String> {
-    let mut named = BTreeMap::new();
+/// Read one name per line for `pins`, each a pin number and whether it can take a label. A line
+/// that starts with a pin number and then a space, tab, comma or semicolon names that pin, and is
+/// dropped when the pin cannot take a label. Other lines name the remaining free pins in order;
+/// names past the last pin are dropped. Refuses a list that names one pin twice.
+fn read_list(text: &str, pins: &[(&str, bool)]) -> Result<BTreeMap<String, String>, String> {
+    let mut addressed = BTreeMap::new();
     let mut plain = Vec::new();
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let addressed = line.split_once([' ', '\t', ',', ';']).map(|(pin, name)| (pin, name.trim_matches([' ', '\t', ',', ';'])));
-        match addressed.filter(|(pin, name)| free.contains(pin) && !name.is_empty()) {
+        let parts = line.split_once([' ', '\t', ',', ';']).map(|(pin, name)| (pin, name.trim_matches([' ', '\t', ',', ';'])));
+        match parts.filter(|(pin, name)| pins.iter().any(|(number, _)| number == pin) && !name.is_empty()) {
             Some((pin, name)) => {
-                named.insert(pin.to_owned(), name.to_owned());
+                if addressed.insert(pin.to_owned(), name.to_owned()).is_some() {
+                    return Err(format!("The list names pin {pin} twice."));
+                }
             }
             None => plain.push(line.to_owned()),
         }
     }
-    let open: Vec<_> = free.iter().filter(|pin| !named.contains_key(**pin)).map(|pin| (*pin).to_owned()).collect();
-    named.extend(open.into_iter().zip(plain));
-    named
+    let free = |pin: &str| pins.iter().any(|(number, free)| *free && *number == pin);
+    let open: Vec<_> = pins.iter().filter(|(pin, free)| *free && !addressed.contains_key(*pin)).map(|(pin, _)| (*pin).to_owned()).collect();
+    addressed.retain(|pin, _| free(pin));
+    addressed.extend(open.into_iter().zip(plain));
+    Ok(addressed)
 }
 
 /// What a skipped pin's row says.
@@ -256,8 +267,9 @@ impl PcbApp {
                 cancel = dismiss.clicked();
             });
         });
-        if submit && ready {
-            let params = edit.preview.as_ref().map(|(request, _)| request.clone()).unwrap_or_default();
+        // A field changed in this same frame is not in the plan yet: show the new plan first.
+        let planned = edit.preview.as_ref().map(|(request, _)| request.clone()).filter(|planned| edit.request().is_ok_and(|now| now == *planned));
+        if let Some(params) = planned.filter(|_| submit && ready) {
             match self.session.apply(LABEL_PINS, &params) {
                 Ok(_) => {
                     self.views.sync(&self.session);
@@ -278,7 +290,7 @@ impl PcbApp {
 /// The label style, name parts, wire length and the list to read names from.
 fn choices(ui: &mut egui::Ui, edit: &mut Edit, scope: &str) {
     let kinds = [(Kind::Local, "local", "Local"), (Kind::Global, "global", "Global"), (Kind::Hierarchical, "hierarchical", "Hierarchical")];
-    let mut changed = false;
+    let (mut changed, mut filled) = (false, false);
     egui::Grid::new("label_pins_choices").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
         ui.label("Label style");
         changed |= settings::named_choice(ui, "Label style", &mut edit.kind, &kinds, &format!("{scope}:style"));
@@ -299,12 +311,15 @@ fn choices(ui: &mut egui::Ui, edit: &mut Edit, scope: &str) {
         let area = controls::text_area(ui, "Label names", ui.scope_id().with("label_pins_names"), &mut edit.list, 5, MAX_LIST_BYTES);
         automation::publish(ui, &area, format!("{scope}:names"));
         if controls::named_button(ui, !edit.list.trim().is_empty(), "Use These Names", format!("{scope}:fill")).clicked() {
-            edit.fill_names();
-            changed = true;
+            filled = true;
         }
+        changed |= area.changed();
     });
     if changed {
         edit.error = None;
+    }
+    if filled {
+        edit.fill_names();
     }
 }
 
@@ -377,14 +392,18 @@ mod tests {
     /// Addressed lines win over order, separators vary, and surplus names are dropped.
     #[test]
     fn a_list_names_pins_by_number_or_in_order() {
-        let free = ["3", "5", "A1"];
-        let read = |text: &str| read_list(text, &free).into_iter().collect::<Vec<_>>();
+        let pins = [("3", true), ("4", false), ("5", true), ("A1", true)];
+        let read = |text: &str| read_list(text, &pins).map(|names| names.into_iter().collect::<Vec<_>>());
         let pair = |pin: &str, name: &str| (pin.to_owned(), name.to_owned());
-        assert_eq!(read("SDA\n\n SCL \n"), [pair("3", "SDA"), pair("5", "SCL")]);
-        assert_eq!(read("5, SDA\nA1\tIRQ\nRESET"), [pair("3", "RESET"), pair("5", "SDA"), pair("A1", "IRQ")]);
-        assert_eq!(read("a\nb\nc\nd"), [pair("3", "a"), pair("5", "b"), pair("A1", "c")]);
-        // Pin 4 is not free, so the line is an ordinary name.
-        assert_eq!(read("4 X"), [pair("3", "4 X")]);
+        assert_eq!(read("SDA\n\n SCL \n"), Ok(vec![pair("3", "SDA"), pair("5", "SCL")]));
+        assert_eq!(read("5, SDA\nA1\tIRQ\nRESET"), Ok(vec![pair("3", "RESET"), pair("5", "SDA"), pair("A1", "IRQ")]));
+        assert_eq!(read("a\nb\nc\nd"), Ok(vec![pair("3", "a"), pair("5", "b"), pair("A1", "c")]));
+        // Pin 4 takes no label, and its name must not move to another pin.
+        assert_eq!(read("4 X\nSDA"), Ok(vec![pair("3", "SDA")]));
+        // There is no pin 6, so the line is an ordinary name.
+        assert_eq!(read("6 X"), Ok(vec![pair("3", "6 X")]));
+        assert_eq!(read("5 A\n5 B"), Err("The list names pin 5 twice.".into()));
+        assert_eq!(read("4 A\n4 B"), Err("The list names pin 4 twice.".into()));
     }
 
     /// Long lists of joined names are cut short and counted.
