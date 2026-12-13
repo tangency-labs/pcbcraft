@@ -220,11 +220,11 @@ fn names_far_from_their_owner_are_framed() {
         let label = project.net_labels().iter().find(|label| label.name == "FAR_AWAY").unwrap();
         let ctx = egui::Context::default();
         let mut name = None;
-        let _ = ctx.run_ui(begin(&ctx), |ui| {
+        shapes(ctx.run_ui(begin(&ctx), |ui| {
             let (at, step) = (camera.screen(label.at, rect), camera.unit_step());
             let (style, text) = (crate::net_labels::visual(label), crate::net_labels::visual_text(label, step));
             name = pcbcraft_chrome::net_label::name_ink(ui.painter(), at, &label.name, style, rotation, step, text.as_ref());
-        });
+        }));
         let bounds = name.unwrap().bounds;
         assert!(rect.contains_rect(bounds), "label turned {rotation}: {bounds:?}");
     }
