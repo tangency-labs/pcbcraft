@@ -193,8 +193,9 @@ fn arrange(members: &[Member], centerline: &[Point]) -> Result<Vec<usize>, Refus
 ///
 /// Each track has one 45° leg and one straight leg at either end. Where the 45° legs fit
 /// depends on how far apart the starts are: wide starts close up best next to the starts, and
-/// starts closer together than the tracks spread best next to the bundle. Both are tried, first
-/// for keeping the whole gap and then for keeping just the clearance.
+/// starts closer together than the tracks spread best next to the bundle, clear of each other's
+/// pads. The shape that suits the starts and ends is tried first, then the others, first for
+/// keeping the whole gap and then for keeping just the clearance.
 pub fn plan(members: &[Member], centerline: &[Point], gap_nm: i64, between: impl Fn(usize, usize) -> i64) -> Result<Vec<Planned>, Refusal> {
     geometry::check_centerline(centerline).map_err(Refusal::Centerline)?;
     let order = arrange(members, centerline)?;
@@ -206,12 +207,22 @@ pub fn plan(members: &[Member], centerline: &[Point], gap_nm: i64, between: impl
         needed_nm: tight.needed_nm,
     })?;
     let mut candidates = Vec::with_capacity(4);
-    for late in [[false, false], [true, false], [false, true], [true, true]] {
+    let bundle_nm: f64 = pitches.iter().sum();
+    let (left, right) = (members[order[0]], members[order[order.len() - 1]]);
+    let spreads = |ends: Option<[Point; 2]>, from: Point, to: Point| {
+        ends.is_some_and(|[left, right]| {
+            (lateral(from, geometry::direction(from, to), left) - lateral(from, geometry::direction(from, to), right)) as f64 + 1. < bundle_nm
+        })
+    };
+    let last = centerline.len() - 1;
+    let start = spreads(Some([left.start, right.start]), centerline[0], centerline[1]);
+    let end = spreads(left.end.zip(right.end).map(|(left, right)| [left, right]), centerline[last - 1], centerline[last]);
+    for late in [[start, end], [!start, end], [start, !end], [!start, !end]] {
         if !late[1] || members.iter().any(|member| member.end.is_some()) {
             candidates.push(fan_lanes(members, &order, &runs, late)?);
         }
     }
-    if let Some(index) = candidates.iter().position(|tracks| conflict(members, tracks, |_, _| gap_nm).is_none()) {
+    if let Some(index) = candidates.iter().position(|tracks| conflict(members, tracks, |a, b| gap_nm.max(between(a, b))).is_none()) {
         return Ok(candidates.swap_remove(index));
     }
     let mut refusal = None;
