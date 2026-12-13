@@ -105,7 +105,7 @@ fn a_controller_with_four_connected_pins_gets_36_labels_in_one_undo_step() {
     let graph = project.borrowed_electrical_connectivity();
     assert_eq!(graph.net_index_for(pin(&s, "39").0), graph.net_index_for(pin(&s, "40").0), "equal names join");
     assert_ne!(graph.net_index_for(pin(&s, "5").0), graph.net_index_for(pin(&s, "6").0));
-    run(&mut s, "edit.undo", json!({}));
+    s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
 }
 
