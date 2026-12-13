@@ -82,7 +82,8 @@ fn entities(text: &str) -> Vec<Entity> {
             entity.codes.push((*code, value.clone()));
         }
     }
-    found.retain(|entity| entity.kind != "ENDSEC");
+    // The end of the section and the start of the next one are not entities.
+    found.retain(|entity| !matches!(entity.kind.as_str(), "ENDSEC" | "SECTION"));
     found
 }
 
