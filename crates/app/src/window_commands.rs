@@ -211,7 +211,7 @@ impl PcbApp {
             let measure = |camera: &crate::canvas_camera::Camera| {
                 let labels = project.net_labels().iter().filter(|label| selection.net_labels.contains(&label.object_id()));
                 labels
-                    .map(|label| crate::net_labels::bounds(&painter, camera, egui::Rect::ZERO, label))
+                    .map(|label| crate::net_labels::bounds(&project, &painter, camera, egui::Rect::ZERO, label))
                     .chain(hierarchy.map(|(kind, id)| crate::hierarchy::bounds(&painter, &project, camera, egui::Rect::ZERO, kind, id)))
                     .fold(camera.selection_bounds(&project, selection), egui::Rect::union)
             };
@@ -1740,6 +1740,11 @@ mod live {
                 setting("schematic_grid_visible", "Show the schematic grid; true restores zero opacity", Kind::Bool),
                 setting("schematic_grid_outside_paper", "Continue the schematic grid on the canvas outside the sheet's paper", Kind::Bool),
                 setting("schematic_paper_background", "Uniform canvas, shaded paper, or a custom sheet color", Kind::Choice(PAPER_BACKGROUNDS)),
+                setting(
+                    "keep_wires_on_delete",
+                    "Keep a deleted symbol's wires, ending at its former pins, when the editor deletes it; MCP delete commands take keep_wires instead",
+                    Kind::Bool,
+                ),
                 setting("schematic_canvas_color_light", "Light-theme schematic canvas: opaque #RRGGBB or null to follow the theme", Kind::Color),
                 setting("schematic_canvas_color_dark", "Dark-theme schematic canvas: opaque #RRGGBB or null to follow the theme", Kind::Color),
                 setting("schematic_paper_color_light", "Light-theme custom sheet color: opaque #RRGGBB or null to follow the theme", Kind::Color),
@@ -1943,6 +1948,7 @@ mod live {
             "grid_opacity_percent": preferences.grid_opacity_percent,
             "schematic_grid_visible": preferences.schematic_grid_visible,
             "schematic_grid_outside_paper": preferences.schematic_grid_outside_paper,
+            "keep_wires_on_delete": preferences.keep_wires_on_delete,
             "schematic_paper_background": match preferences.schematic_paper_background { PaperBackground::Uniform => "uniform", PaperBackground::Shaded => "shaded", PaperBackground::Custom => "custom" },
             "schematic_canvas_color_light": preferences.schematic_canvas_color_light.map(|[r,g,b]|crate::board_appearance::hex(egui::Color32::from_rgb(r,g,b))),
             "schematic_canvas_color_dark": preferences.schematic_canvas_color_dark.map(|[r,g,b]|crate::board_appearance::hex(egui::Color32::from_rgb(r,g,b))),
@@ -2039,6 +2045,9 @@ mod live {
         }
         if let Some(outside) = params.get("schematic_grid_outside_paper").and_then(Value::as_bool) {
             preferences.schematic_grid_outside_paper = outside;
+        }
+        if let Some(keep) = params.get("keep_wires_on_delete").and_then(Value::as_bool) {
+            preferences.keep_wires_on_delete = keep;
         }
         if let Some(mode) = text("schematic_paper_background") {
             preferences.schematic_paper_background = match mode {
@@ -3798,10 +3807,11 @@ mod live {
             let update = |preferences: &Preferences, params: &Value| updated_preferences(preferences.clone(), params).unwrap();
             let changed = update(
                 &Preferences::default(),
-                &json!({"theme": "light", "units": "mm", "selection_follow": "both", "scroll": "pan", "zoom_around": "center", "middle_drag_zoom": true, "right_drag_pan": true, "grid_opacity_percent": 40, "board_grid_style": "dots", "panel_style": "compact", "panel_placement": "focused_pane", "schematic_grid_outside_paper": false, "schematic_paper_background":"custom", "schematic_canvas_color_dark":"#202832", "schematic_canvas_color_light":"#F0F3F7", "schematic_paper_color_dark":"#303840", "schematic_paper_color_light":"#FFFDF0"}),
+                &json!({"theme": "light", "units": "mm", "selection_follow": "both", "scroll": "pan", "zoom_around": "center", "middle_drag_zoom": true, "right_drag_pan": true, "grid_opacity_percent": 40, "board_grid_style": "dots", "panel_style": "compact", "panel_placement": "focused_pane", "schematic_grid_outside_paper": false, "keep_wires_on_delete": false, "schematic_paper_background":"custom", "schematic_canvas_color_dark":"#202832", "schematic_canvas_color_light":"#F0F3F7", "schematic_paper_color_dark":"#303840", "schematic_paper_color_light":"#FFFDF0"}),
             );
             assert_eq!(changed.panel_style, PanelStyle::Compact);
             assert!(!changed.schematic_grid_outside_paper);
+            assert!(!changed.keep_wires_on_delete);
             assert!(changed.navigation.middle_drag_zoom && changed.navigation.right_drag_pan);
             let inspected = inspect_preferences(&changed);
             assert_eq!(inspected["panel_style"], "compact");
@@ -3809,6 +3819,7 @@ mod live {
             assert_eq!(inspected["middle_drag_zoom"], true);
             assert_eq!(inspected["right_drag_pan"], true);
             assert_eq!(inspected["schematic_grid_outside_paper"], false);
+            assert_eq!(inspected["keep_wires_on_delete"], false);
             assert_eq!(inspected["schematic_paper_background"], "custom");
             assert_eq!(inspected["schematic_canvas_color_dark"], "#202832");
             assert_eq!(inspected["schematic_paper_color_light"], "#FFFDF0");

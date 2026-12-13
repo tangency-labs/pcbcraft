@@ -17,6 +17,8 @@
   assigns supported current nets and inspects effective values and conflicts without requiring a
   board. [Net-name pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
   preview matches for an explicit bulk assignment.
+- [Class thermal settings](../formats/net-classes.md#class-thermal-settings) set the zone connection,
+  thermal gap and spoke width for pads of a class's nets; pad and footprint overrides still win.
 ### Remaining scope
 
 - Advanced electrical and manufacturing analyses remain under #77.
@@ -98,8 +100,9 @@
   cannot be used with `replacements` or `via_moves`.
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
   clearance to resolved pad contours, width, annular ring, optional hole-to-hole and
-  hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), unrouted
-  connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
+  hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), an optional
+  minimum [solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) between same-side mask
+  openings, unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
   per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
   nets, from the accepted ratsnest, read-only, so
@@ -185,6 +188,9 @@
   layers. Board format 14 stores the side.
 - The view-only ruler (Inspect › Measure, Ctrl+Shift+M) snaps to pads, track ends and vias.
   Design › Flip view and `view.set_board_flipped` give a mirrored bottom view.
+- Place › Dimension picks the board origin or a feature of a part, then a feature of another part,
+  and adds a [placement dimension](../pcb/placement-dimensions.md#dimension-tool) through
+  `pcb.add_relation`, as a driving one when Driving is on.
 - Copper supports click selection and deletion. Completing a connection clears its airwire.
   A route is one Undo step. Board formats 12 and 13 added track and via persistence.
 - PCB workspace with the shared project Browser, grouped Layers, placement Properties and Board

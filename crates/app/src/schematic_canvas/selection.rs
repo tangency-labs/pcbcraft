@@ -28,15 +28,15 @@ pub(super) fn at(
 ) -> Selection {
     if let Some(target) = filters.no_connects.then(|| crate::no_connect::marker_at(project, camera, canvas, point)).flatten() {
         Selection::one_no_connect(target)
-    } else if let Some(label) = project
-        .net_labels()
+    } else if let Some(label) = project.net_labels().iter().rev().find(|label| {
+        filters.allows_net_label(label.style) && crate::net_labels::bounds(project, ui.painter(), camera, canvas, label).contains(point)
+    }) {
+        Selection::one_net_label(label.id)
+    } else if let Some(text) = project
+        .texts()
         .iter()
         .rev()
-        .find(|label| filters.allows_net_label(label.style) && crate::net_labels::bounds(ui.painter(), camera, canvas, label).contains(point))
-    {
-        Selection::one_net_label(label.id)
-    } else if let Some(text) =
-        project.texts().iter().rev().find(|text| filters.text && crate::sheet_text::bounds(ui.ctx(), camera, canvas, text).contains(point))
+        .find(|text| filters.text && crate::sheet_text::bounds(ui.ctx(), camera, canvas, &text.resolved(project)).contains(point))
     {
         Selection::one_text(text.id)
     } else if let Some(wire) = filters.wires.then(|| super::wires::at(project, camera, canvas, point, appearances)).flatten() {
@@ -67,14 +67,14 @@ pub(super) fn excluded_at(
     if !filters.no_connects && crate::no_connect::marker_at(project, camera, canvas, point).is_some() {
         excluded.push("no_connects");
     }
-    if project
-        .net_labels()
-        .iter()
-        .any(|label| !filters.allows_net_label(label.style) && crate::net_labels::bounds(ui.painter(), camera, canvas, label).contains(point))
-    {
+    if project.net_labels().iter().any(|label| {
+        !filters.allows_net_label(label.style) && crate::net_labels::bounds(project, ui.painter(), camera, canvas, label).contains(point)
+    }) {
         excluded.push("labels");
     }
-    if !filters.text && project.texts().iter().any(|text| crate::sheet_text::bounds(ui.ctx(), camera, canvas, text).contains(point)) {
+    if !filters.text
+        && project.texts().iter().any(|text| crate::sheet_text::bounds(ui.ctx(), camera, canvas, &text.resolved(project)).contains(point))
+    {
         excluded.push("text");
     }
     if !filters.symbols
@@ -142,13 +142,13 @@ pub(super) fn boxed(
         }
     }
     for label in project.net_labels().iter().filter(|label| filters.allows_net_label(label.style)) {
-        let bounds = crate::net_labels::bounds(ui.painter(), camera, canvas, label);
+        let bounds = crate::net_labels::bounds(project, ui.painter(), camera, canvas, label);
         if if crossing { window.intersects(bounds) } else { window.contains_rect(bounds) } {
             hits.net_labels.insert(label.object_id());
         }
     }
     for text in project.texts().iter().filter(|_| filters.text) {
-        let bounds = crate::sheet_text::bounds(ui.ctx(), camera, canvas, text);
+        let bounds = crate::sheet_text::bounds(ui.ctx(), camera, canvas, &text.resolved(project));
         if if crossing { window.intersects(bounds) } else { window.contains_rect(bounds) } {
             hits.texts.insert(text.object_id());
         }

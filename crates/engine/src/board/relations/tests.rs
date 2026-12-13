@@ -1933,15 +1933,16 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::board::transform::ALIGN_FOOTPRINTS | crate::SET_FOOTPRINT_TRANSFORM => {
                 assert!(props.remove("dry_run").is_some());
             }
-            // Optional report paging (#276) and drill-spacing (#906) inputs; every other check
-            // field is unchanged.
+            // Optional report paging (#276), drill-spacing (#906) and solder mask sliver (#1217)
+            // inputs; every other check field is unchanged.
             crate::board::drc::CHECK_DESIGN => {
-                for field in ["offset", "after", "limit", "fingerprint", "hole_to_hole_nm", "hole_to_copper_nm"] {
+                for field in ["offset", "after", "limit", "fingerprint", "hole_to_hole_nm", "hole_to_copper_nm", "min_mask_sliver_nm"] {
                     assert!(props.remove(field).is_some(), "{field}");
                 }
             }
             crate::board::rules::SET_RULES => {
                 assert!(props.remove("hole_spacing").is_some());
+                assert!(props.remove("solder_mask").is_some());
             }
             board::fabrication::EXPORT_FABRICATION => {
                 assert!(props.remove("recipe").is_some());
@@ -1994,6 +1995,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(!required.contains(&json!("target")));
                 required.insert(1, json!("target"));
             }
+            // Optional keep-wires choice on schematic Delete (#1215); omission keeps the cleanup.
+            crate::DELETE_ITEMS | crate::DELETE_SYMBOL => {
+                assert_eq!(props.remove("keep_wires"), Some(json!({"type": "boolean", "default": false})), "{name}");
+            }
             // Schematic moves reporting net changes (#963): optional `dry_run`, and every list of
             // the moved `items` optional. Nothing else changes.
             crate::MOVE_ITEMS | crate::MIRROR_ITEMS | crate::MOVE_SYMBOL | crate::ROTATE_SYMBOL | crate::MIRROR_SYMBOL => {
@@ -2017,6 +2022,20 @@ fn a_eco_compat_exact_base_command_contracts() {
             // pre-existing field and the original required list below.
             crate::SET_SYMBOL_FIELDS => {
                 assert_eq!(props.remove("simulation_source"), Some(crate::schematic::source::schema()));
+            }
+            // Optional zone connection settings of a net class (#304).
+            crate::net_classes::CREATE | crate::net_classes::UPDATE => {
+                let length = json!({"type": "integer", "minimum": 10_000, "maximum": 10_000_000});
+                let thermal = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "connection": {"enum": ["thermal", "solid", "none"]},
+                        "thermal_gap_nm": length.clone(),
+                        "spoke_width_nm": length,
+                    },
+                });
+                assert_eq!(props.remove("thermal"), Some(thermal), "{name}");
             }
             // Optional percent text for the standard tolerance requirement (#889).
             crate::part_instances::SET_FIELDS => {
@@ -2328,4 +2347,43 @@ fn placement_dimensions_follow_a_posed_footprint() {
     assert_eq!(posed(&format!("footprint-{f}")), vec![(pt(33, 6), pt(3, 2), pt(33, 2), Some(30_000_000), false)]);
     assert_eq!(posed("footprint-999999"), committed);
     assert_eq!(drawn(&s), committed);
+}
+
+/// A pair the first version cannot measure is refused, with nothing changed and the same
+/// `lost_reference` reason, in words that say what to pick instead: two features of one part,
+/// the board origin as second pick, features the kind does not take, or edges that are not parallel.
+#[test]
+fn an_unmeasurable_pair_is_refused_with_what_to_pick_instead() {
+    let mut s = fixture(false);
+    let refused = |s: &mut Session, kind: &str, a: &Value, b: &Value| {
+        let error = unchanged(s, |s| run(s, ADD, json!({"relation":{"kind":kind,"refs":[a,b]}})));
+        assert_eq!(error.details()["reason"], "lost_reference", "{error}");
+        error.to_string()
+    };
+    let edge = |s: &mut Session, index: usize, side: &str| {
+        let id = s.project().unwrap().board.footprints()[index].id;
+        let response = run(s, FEATURES, json!({"fp":format!("footprint-{id}")})).unwrap();
+        response["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["reference"].clone())
+            .find(|r| r["tag"] == "pad.edge" && r["side"] == side)
+            .unwrap()
+    };
+    let (pad, same) = (pick(&mut s, 0, "pad.center", Some("1")), pick(&mut s, 0, "pad.center", Some("2")));
+    let other = pick(&mut s, 1, "pad.center", Some("1"));
+    let (top, left) = (edge(&mut s, 0, "top"), edge(&mut s, 1, "left"));
+    let cases = [
+        ("horizontal", &pad, &same, "Both picks are on the same part. Pick a feature of a different part."),
+        ("horizontal", &pad, &origin(), "The board origin can only be the first pick."),
+        ("point_edge", &pad, &other, "A point-to-edge dimension takes one point and one edge."),
+        ("gap", &top, &other, "An edge-to-edge dimension takes two edges."),
+        ("horizontal", &top, &other, "This dimension takes two points"),
+        ("gap", &top, &left, "The two edges are not parallel. Pick an edge parallel to the first one."),
+    ];
+    for (kind, a, b, expected) in cases {
+        let message = refused(&mut s, kind, a, b);
+        assert!(message.contains(expected), "{kind}: {message}");
+    }
 }

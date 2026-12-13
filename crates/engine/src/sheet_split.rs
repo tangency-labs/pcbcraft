@@ -188,10 +188,10 @@ fn global_anchors(project: &Project) -> BTreeMap<WireEndpoint, (String, usize)> 
             continue;
         };
         for label in view.net_labels().iter().filter(|label| label.style.global()) {
-            anchors.insert(WireEndpoint::NetLabel(label.id), (label.name.clone(), view.sheet_index));
+            anchors.insert(WireEndpoint::NetLabel(label.id), (view.resolved_net_name(&label.name).into_owned(), view.sheet_index));
         }
         for (end, name, _) in view.power_terminals() {
-            anchors.insert(end, (name.to_owned(), view.sheet_index));
+            anchors.insert(end, (view.resolved_net_name(name).into_owned(), view.sheet_index));
         }
     }
     anchors

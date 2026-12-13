@@ -88,6 +88,7 @@ authored board-default restrictions still apply before class resolution.
 
 This slice changes no saved vocabulary or project version and adds no class-editor
 controls. [#303](https://github.com/tangency-labs/pcbcraft/issues/303) owns that
-workflow; repeated-instance/board-transfer qualification, pours/thermals,
+workflow; zone fill consumes [class thermal settings](net-classes.md#class-thermal-settings);
+repeated-instance/board-transfer qualification, required/prohibited pours,
 relationship/electrical intent, impedance and walkaround/shove routing remain in
 their respective follow-on issues.
