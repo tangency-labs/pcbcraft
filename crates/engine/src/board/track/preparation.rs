@@ -202,6 +202,12 @@ impl PreparedCopperEdit {
     pub fn command(&self) -> &'static str {
         self.command
     }
+    /// The command's report as prepared, before publication assigns `revision`: for example the
+    /// `route_pair` report of a `pcb.route_pair` dry run, which an editor preview draws. `None`
+    /// for commands that report nothing.
+    pub fn report(&self) -> Option<&Value> {
+        self.report.as_ref()
+    }
     /// Whether publishing this prepared edit mutates the open project.
     pub fn is_effectful(&self) -> bool {
         !self.dry_run && self.candidate.is_some()
@@ -209,11 +215,6 @@ impl PreparedCopperEdit {
     /// Loop-removal diff produced when `pcb.add_tracks` runs with `remove_loops` or `dry_run`.
     pub fn loop_removal(&self) -> Option<&LoopRemovalReport> {
         self.loop_removal.as_ref()
-    }
-    /// The command's own reply, as [`Session::commit_copper_edit_with_report`] returns it once
-    /// published. `None` for commands without a report of their own.
-    pub fn report(&self) -> Option<&Value> {
-        self.report.as_ref()
     }
     /// Whether this prepared edit is a dry run that must not publish or touch history.
     pub fn dry_run(&self) -> bool {
