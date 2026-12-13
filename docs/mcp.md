@@ -229,6 +229,10 @@ landings and connectivity changes; a move that joins, splits or renames a net ne
 `allow_connectivity_change: true`. See
 [align and distribute symbols](schematic/align-distribute.md).
 
+`schematic.place_fields` moves reference and value text that covers something to the first
+clear spot around its symbol, for the given `symbols` or the whole sheet, and lists text it
+cannot clear. `dry_run: true` previews it. See [place symbol fields](schematic/place-fields.md).
+
 `schematic.route_wire` joins two pins with a new wire routed on the grid around symbol
 bodies, labels, other pins and wires, and reports every crossing and whether two named nets
 join; `dry_run` previews it. See
@@ -575,7 +579,7 @@ with `inspect: false`; see [Route length](pcb/route-length.md).
 `pcb.matching_group_report` evaluates a board's
 [length-matching groups](formats/matching-groups.md#evaluating-groups), or one
 `group`, against routed lengths: each member net's routed length between its
-two pads, the target (the longest member, or the reference), each member's
+two pads, or a path member's length through its series parts, the target (the longest member, or the reference), each member's
 deviation and whether it is within tolerance, and the group's `pass`, `fail` or
 `incomplete` status. Members that cannot be measured keep a status and reasons.
 The read-only report is identical headless and live for the same board and

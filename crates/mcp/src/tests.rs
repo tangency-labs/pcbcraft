@@ -156,6 +156,35 @@ fn designator_lock_preview_and_apply_share_mcp_dispatch() {
     assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
+/// A variant override dry run keeps its preview under inspect:false and edits nothing; the
+/// same call without dry_run applies it and answers the revision only.
+#[test]
+fn variant_override_preview_survives_inspect_false() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let component = session.project().unwrap().components().next().unwrap().id();
+    let variant = "11111111-0000-4000-8000-000000000001";
+    session.apply(pcbcraft_engine::CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":session.revision()})).unwrap();
+    let revision = session.revision();
+    let before = session.snapshot().unwrap();
+    let mut params = json!({"command":pcbcraft_engine::SET_VARIANT_OVERRIDES,"params":{"variant":variant,
+        "overrides":{component.clone():{"description":"Lite build"}},"dry_run":true,"expected_revision":revision},"inspect":false});
+    let preview = crate::backend::call_session(&mut session, "engine.execute", &params).unwrap();
+    assert_eq!(preview["dry_run"], true, "{preview}");
+    assert_eq!(preview["variant"]["overrides"][0]["fields"]["description"], "Lite build", "{preview}");
+    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    let substitution = json!({"command":pcbcraft_engine::SET_VARIANT_SUBSTITUTION,"params":{"variant":variant,"component":component,
+        "substitute":null,"dry_run":true,"expected_revision":revision},"inspect":false});
+    let preview = crate::backend::call_session(&mut session, "engine.execute", &substitution).unwrap();
+    assert_eq!(preview["variant"]["substitutions"], json!([]), "{preview}");
+    assert_eq!(preview["dry_run"], true, "{preview}");
+    params["params"]["dry_run"] = json!(false);
+    let applied = crate::backend::call_session(&mut session, "engine.execute", &params).unwrap();
+    assert_eq!(applied, json!({"revision": session.revision()}));
+    assert!(session.revision() > revision);
+}
+
 /// A bus-label preview survives inspect:false and edits nothing; applying the same call places
 /// the bus label. A scoped query lists its members, and one Undo removes it.
 #[test]

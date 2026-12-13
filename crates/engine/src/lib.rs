@@ -40,7 +40,10 @@ pub mod part_authoring;
 pub mod part_groups;
 pub mod part_instances;
 pub mod persistence;
+pub mod phase_timing;
 pub mod pin_functions;
+#[cfg(feature = "plugins")]
+pub mod plugin_host;
 pub mod query;
 pub mod schematic;
 pub mod schematic_pdf;
@@ -54,7 +57,9 @@ pub mod simulation_setup;
 pub mod wire;
 pub use board::assembly::EXPORT_ASSEMBLY;
 pub use board::assembly::bom::{BOM, EXPORT_BOM};
-pub use board::assembly::variants::{CREATE_VARIANT, DELETE_VARIANT, INSPECT_VARIANTS, RENAME_VARIANT, SET_VARIANT_POPULATION};
+pub use board::assembly::variants::{
+    CREATE_VARIANT, DELETE_VARIANT, INSPECT_VARIANTS, RENAME_VARIANT, SET_VARIANT_OVERRIDES, SET_VARIANT_POPULATION, SET_VARIANT_SUBSTITUTION,
+};
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_DRAWING, SET_OUTLINE_DIMENSION};
 pub use board::drc::CHECK_DESIGN;
@@ -203,6 +208,8 @@ enum ParamKind {
     /// Where `pcb.place_near_pad` puts the part relative to its anchor.
     PlacementDirection,
     Relation(board::relations::commands::Parameter),
+    /// A `pcb.import_artwork` parameter with its own bounds.
+    Artwork(board::artwork_import::Parameter),
     PartTerminal,
     /// A bounded list of pin or wire-end no-connect targets for one bulk edit.
     NoConnectTargets,
@@ -462,6 +469,12 @@ enum ParamKind {
     BomFormat,
     /// Fitted choices by component ID: true, false, or null to follow Base again.
     VariantPopulation,
+    /// Field overrides by component ID: an object of field ID to text or null, or null to clear.
+    VariantOverrides,
+    /// One part instance as `component-N`.
+    ComponentId,
+    /// The exact library part, package and manufacturer record a variant substitutes, or null.
+    VariantSubstitute,
     /// A 3D model storage mode: link or embed.
     ModelStorageMode,
     /// Per-model storage choices, each an exact model record and link, embed or null.
@@ -576,6 +589,7 @@ impl ParamKind {
     fn schema(self) -> Value {
         match self {
             Self::Relation(kind) => kind.schema(),
+            Self::Artwork(kind) => kind.schema(),
             Self::Flag => json!({"type":"boolean"}),
             Self::ReferenceSides => board::reference_check::references_schema(),
             Self::ReferenceIntent => board::reference_intent::ReferenceIntent::schema(),
@@ -824,6 +838,16 @@ impl ParamKind {
                     "mode":{"enum":["link","embed",null]}}}}),
             Self::VariantPopulation => json!({"type":"object","minProperties":1,
                 "propertyNames":{"pattern":"^component-[1-9][0-9]*$"},"additionalProperties":{"type":["boolean","null"]}}),
+            Self::VariantOverrides => json!({"type":"object","minProperties":1,"maxProperties":MAX_SYMBOLS,
+                "propertyNames":{"pattern":"^component-[1-9][0-9]*$"},"additionalProperties":{"oneOf":[{"type":"null"},{"type":"object",
+                    "maxProperties":board::assembly::variants::MAX_OVERRIDES,"additionalProperties":{"type":["string","null"],"maxLength":2048}}]}}),
+            Self::ComponentId => json!({"type":"string","pattern":"^component-[1-9][0-9]*$"}),
+            Self::VariantSubstitute => json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,
+                "required":["library","definition","definition_revision","definition_digest"],
+                "properties":{"library":Self::LibrarySource.schema(),"definition":Self::LibrarySource.schema(),
+                    "definition_revision":Self::DefinitionRevision.schema(),"definition_digest":Self::LibraryDigest.schema(),
+                    "package":Self::LibrarySource.schema(),"manufacturer":Self::NativeReference.schema(),"manufacturer_digest":Self::LibraryDigest.schema()},
+                "if":{"required":["manufacturer"],"properties":{"manufacturer":{"type":"object"}}},"then":{"required":["manufacturer_digest"]}}]}),
             Self::OutputRecipeContent => board::output_recipe::schema(),
             Self::AssemblyProfile => board::assembly_profile::schema(),
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
@@ -1039,6 +1063,7 @@ impl ParamKind {
     fn validate(self, value: &Value) -> Result<(), &'static str> {
         match self {
             Self::Relation(kind) => kind.validate(value),
+            Self::Artwork(kind) => kind.validate(value),
             Self::ReferenceSides if value.is_object() => Ok(()),
             Self::ReferenceSides => Err("must contain an above or below layer/net pair"),
             Self::ReviewReferenceBindings if value.is_array() => Ok(()),
@@ -1576,6 +1601,54 @@ impl ParamKind {
                 Ok(())
             }
             Self::VariantPopulation => Err("must map one or more component IDs to true, false or null"),
+            Self::VariantOverrides
+                if value.as_object().is_some_and(|parts| {
+                    (1..=MAX_SYMBOLS).contains(&parts.len())
+                        && parts.iter().all(|(component, fields)| {
+                            schematic::wiring::parse_id(component, "component-").is_some()
+                                && (fields.is_null()
+                                    || fields.as_object().is_some_and(|fields| {
+                                        fields.len() <= board::assembly::variants::MAX_OVERRIDES
+                                            && fields
+                                                .values()
+                                                .all(|text| text.is_null() || text.as_str().is_some_and(|text| text.chars().count() <= 2048))
+                                    }))
+                        })
+                }) =>
+            {
+                Ok(())
+            }
+            Self::VariantOverrides => Err("must map one or more component IDs to null or an object of field IDs to text or null"),
+            Self::ComponentId if value.as_str().is_some_and(|id| schematic::wiring::parse_id(id, "component-").is_some()) => Ok(()),
+            Self::ComponentId => Err("must be a component ID such as component-1"),
+            Self::VariantSubstitute if value.is_null() => Ok(()),
+            Self::VariantSubstitute => {
+                let Some(fields) = value.as_object() else { return Err("must be null or an object naming the substitute part") };
+                let known = ["library", "definition", "definition_revision", "definition_digest", "package", "manufacturer", "manufacturer_digest"];
+                if fields.keys().any(|key| !known.contains(&key.as_str())) {
+                    return Err("takes library, definition, definition_revision, definition_digest, package, manufacturer and manufacturer_digest");
+                }
+                for (key, kind) in [
+                    ("library", Self::LibrarySource),
+                    ("definition", Self::LibrarySource),
+                    ("definition_revision", Self::DefinitionRevision),
+                    ("definition_digest", Self::LibraryDigest),
+                ] {
+                    let field = fields.get(key).ok_or("needs library, definition, definition_revision and definition_digest")?;
+                    kind.validate(field)?;
+                }
+                for (key, kind) in
+                    [("package", Self::LibrarySource), ("manufacturer", Self::NativeReference), ("manufacturer_digest", Self::LibraryDigest)]
+                {
+                    if let Some(field) = fields.get(key) {
+                        kind.validate(field)?;
+                    }
+                }
+                if fields.get("manufacturer").is_some_and(|record| !record.is_null()) && !fields.contains_key("manufacturer_digest") {
+                    return Err("needs manufacturer_digest with a manufacturer record");
+                }
+                Ok(())
+            }
             Self::ModelStorageMode if matches!(value.as_str(), Some("link" | "embed")) => Ok(()),
             Self::ModelStorageMode => Err("must be link or embed"),
             Self::ModelStorageChoices if valid_model_choices(value) => Ok(()),
@@ -3697,6 +3770,32 @@ const CATALOG: &[Command] = &[
         params: &[TRANSFORMED_ITEMS, MIRROR_AXIS, EXPECTED_REVISION, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
+        id: schematic::place_fields::PLACE_FIELDS,
+        title: "Place Symbol Fields",
+        summary: "Move reference and value text that covers a symbol body, pin, wire, label, note or other field to the first clear spot around its own symbol. Clear text, hidden fields and, unless include_moved is true, text with a saved offset stay put. Symbols are handled in ID order. Returns the moved fields and the ones with no clear spot, with what they cover; dry_run returns the same report without editing. One undo step.",
+        params: &[
+            Param {
+                required: false,
+                name: "symbols",
+                summary: "Unique symbol IDs on the addressed sheet; omitted checks every symbol on it",
+                kind: ParamKind::SymbolIds,
+            },
+            Param {
+                required: false,
+                name: "include_moved",
+                summary: "Also move text that already has a saved offset. Defaults to false",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                required: false,
+                name: "dry_run",
+                summary: "Plan and report the placement without editing the project or history",
+                kind: ParamKind::Flag,
+            },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
         id: schematic::align::ALIGN_SYMBOLS,
         title: "Align Symbols",
         summary: "Line symbol origins up on one grid coordinate, moving each symbol only along the given axis. Attached wiring stays orthogonal and connected: ground stubs and labels hanging off a pin move with it, a straight pin wire to a T-junction slides the junction along its rail, and other wires stretch. A move that joins, splits or renames a net is refused unless allow_connectivity_change is true. One undo step.",
@@ -4048,6 +4147,100 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "0-based corner vertex indices to edit; omit for every corner between two straight edges",
                 kind: ParamKind::OutlineCorners,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Validate and return the preview without changing the project or undo history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: board::artwork_import::IMPORT_ARTWORK,
+        title: "Import Artwork",
+        summary: "Import SVG or DXF vector artwork onto a non-copper layer as board drawings, or closed contours as the Board Outline, in one undo step. Curves become straight pieces within tolerance_nm. Refuses, with locations, elements it can't represent (unless skip_unsupported), open or crossing outline contours and results beyond the board drawing limits. dry_run previews the placed geometry without changing the project; an applied import returns drawing_ids.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "format", required: true, summary: "svg or dxf", kind: ParamKind::Artwork(board::artwork_import::Parameter::Format) },
+            Param {
+                name: "text",
+                required: true,
+                summary: "The file's UTF-8 text, at most 4 MiB",
+                kind: ParamKind::Artwork(board::artwork_import::Parameter::Text),
+            },
+            Param {
+                name: "layer",
+                required: true,
+                summary: "Non-copper layer UUID from inspection; a Board Outline layer imports closed contours as the outline",
+                kind: ParamKind::DrawingId,
+            },
+            Param {
+                name: "units",
+                required: false,
+                summary: "What one file unit measures; omitted uses the DXF $INSUNITS or the SVG width and viewBox, else millimetres (DXF) or CSS pixels (SVG)",
+                kind: ParamKind::Artwork(board::artwork_import::Parameter::Units),
+            },
+            Param {
+                name: "scale",
+                required: false,
+                summary: "Scale factor applied after units, default 1",
+                kind: ParamKind::Artwork(board::artwork_import::Parameter::Scale),
+            },
+            Param {
+                name: "anchor",
+                required: false,
+                summary: "Point of the placed artwork put on origin: file_origin (default), center or a bounding-box corner",
+                kind: ParamKind::Artwork(board::artwork_import::Parameter::Anchor),
+            },
+            Param {
+                name: "origin",
+                required: false,
+                summary: "Board point for the anchor in integer nanometers, default (0, 0)",
+                kind: ParamKind::Artwork(board::artwork_import::Parameter::Origin),
+            },
+            Param {
+                name: "mirror",
+                required: false,
+                summary: "Mirror left to right about the anchor, as for the bottom side",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "fill",
+                required: false,
+                summary: "outline (default) strokes every contour; solid fills closed contours by their fill rule, keeping holes (silkscreen only)",
+                kind: ParamKind::Artwork(board::artwork_import::Parameter::Fill),
+            },
+            Param {
+                name: "stroke_nm",
+                required: false,
+                summary: "Line width in nanometers; required except on Board Outline",
+                kind: ParamKind::TrackWidth,
+            },
+            Param {
+                name: "tolerance_nm",
+                required: false,
+                summary: "Largest distance between a curve and its straight pieces, default 10000",
+                kind: ParamKind::Artwork(board::artwork_import::Parameter::Tolerance),
+            },
+            Param {
+                name: "source_layers",
+                required: false,
+                summary: "Import only these DXF layers or SVG layer groups (by label or ID); omitted imports every layer",
+                kind: ParamKind::Artwork(board::artwork_import::Parameter::SourceLayers),
+            },
+            Param {
+                name: "replace_outline",
+                required: false,
+                summary: "Remove the layer's existing drawings in the same step (Board Outline layers only)",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "skip_unsupported",
+                required: false,
+                summary: "Import the rest when the file has elements the import can't represent; the reply lists them",
+                kind: ParamKind::Flag,
             },
             Param {
                 name: "dry_run",
@@ -5390,6 +5583,49 @@ const CATALOG: &[Command] = &[
                 required: true,
                 summary: "Object of component IDs from project inspection to true, false or null",
                 kind: ParamKind::VariantPopulation,
+            },
+        ],
+    },
+    Command {
+        id: SET_VARIANT_OVERRIDES,
+        title: "Set Variant Field Overrides",
+        summary: "Set or clear field overrides of a variant's parts. The variant lists them in its BOM. A value override also changes the placement file. One undo step: a text replaces value or a component field (a standard field ID or one of the part's custom field IDs) in this variant only; null clears one override, and null for a part clears all of its overrides. value takes the same typed check as a Base edit and is refused with the same error, except that an explicit override is always parsed with the listed part's typed parser (the substitute's, else Base's), even when its text equals the inherited value, which a Base edit keeps unparsed. A request that only clears overrides is applied without checking the rest. reference and footprint cannot be overridden. Overrides win over a substitute's own fields. An override for a deleted part is kept as stale and can only be cleared. Base fields, the board and connectivity are not changed. dry_run checks the edit and returns the variant as it would be, without editing. Save and recovery store overrides with the variant.",
+        params: &[
+            Param { required: true, ..EXPECTED_REVISION },
+            Param { name: "variant", required: true, summary: "Variant UUID from project.inspect_variants", kind: ParamKind::VariantId },
+            Param {
+                name: "overrides",
+                required: true,
+                summary: "Object of component IDs from project inspection to null or an object of field IDs (value, datasheet, description, manufacturer, manufacturer_part_number or a custom field ID) to text or null",
+                kind: ParamKind::VariantOverrides,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Check and return the variant as it would be, without editing",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: SET_VARIANT_SUBSTITUTION,
+        title: "Set Variant Substitution",
+        summary: "Set or clear one part's substitute in a variant. Substitute another orderable part, or clear it with null, in one undo step. The substitute is an exact library part revision with its digest, an optional package and an optional manufacturer record with its manufacturer_digest: a manufacturer alternative of the same library part or another pinned library part. It is accepted only when its package footprint, its terminal functions (each terminal's name and electrical type, and any alternate pin function selected on the Base part, which the substitute must declare with the same type) and its terminal-to-pad map equal those of the Base part and its accepted package (on a board with reviewed updates, the package Update PCB accepted; while a package change awaits Update PCB, every substitute is refused), and its footprint content equals the footprint pinned in the project; otherwise the first mismatch (package, terminal function or pad) is named and nothing changes. The Base part itself (the same library part and manufacturer record) is refused. The substituted row lists the substitute's manufacturer and MPN. A stored value override of the part must fit the part listed after the edit (the substitute, or the Base part when cleared). This is a mapping check only: inspection and the BOM report the substitution as mapping-compatible and its electrical suitability as not verified. The board, routing and connectivity are not changed. dry_run checks the edit and returns the variant as it would be, without editing. Save and recovery store substitutions with the variant and their pinned library records.",
+        params: &[
+            Param { required: true, ..EXPECTED_REVISION },
+            Param { name: "variant", required: true, summary: "Variant UUID from project.inspect_variants", kind: ParamKind::VariantId },
+            Param { name: "component", required: true, summary: "Component ID from project inspection", kind: ParamKind::ComponentId },
+            Param {
+                name: "substitute",
+                required: true,
+                summary: "library, definition, definition_revision and definition_digest from library.resolve_part or library.search, with optional package, manufacturer and manufacturer_digest; null clears the substitution",
+                kind: ParamKind::VariantSubstitute,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Check and return the variant as it would be, without editing",
+                kind: ParamKind::Flag,
             },
         ],
     },
@@ -7094,6 +7330,8 @@ impl Session {
             | CREATE_VARIANT
             | RENAME_VARIANT
             | SET_VARIANT_POPULATION
+            | SET_VARIANT_OVERRIDES
+            | SET_VARIANT_SUBSTITUTION
             | DELETE_VARIANT
             | INSPECT_VARIANTS
             | part_instances::model_storage::SET_MODEL_STORAGE
@@ -7109,6 +7347,7 @@ impl Session {
             | SET_DRAWING
             | DELETE_DRAWING
             | EDIT_OUTLINE_CORNERS
+            | board::artwork_import::IMPORT_ARTWORK
             | SET_OUTLINE_DIMENSION
             | ALIGN_FOOTPRINTS
             | CHECK_DESIGN
@@ -7163,6 +7402,7 @@ impl Session {
             | DELETE_WIRE
             | SLICE_WIRE
             | JOIN_WIRES
+            | schematic::place_fields::PLACE_FIELDS
             | wire::route::ROUTE_WIRE
             | BREAK_WIRE
             | DELETE_WIRE_SEGMENT
@@ -7428,6 +7668,9 @@ impl Session {
         if id == JOIN_WIRES {
             return self.join_wires(params);
         }
+        if id == schematic::place_fields::PLACE_FIELDS {
+            return self.place_fields(params);
+        }
         if id == wire::route::ROUTE_WIRE {
             return self.route_wire(params);
         }
@@ -7520,6 +7763,10 @@ impl Session {
         if id == INSPECT_VARIANTS {
             self.validate_project_command(id, params)?;
             return self.inspect_variants();
+        }
+        if matches!(id, SET_VARIANT_OVERRIDES | SET_VARIANT_SUBSTITUTION) && params["dry_run"].as_bool() == Some(true) {
+            self.validate_project_command(id, params)?;
+            return self.preview_variant(id, params);
         }
         if id == BOM || id == EXPORT_BOM {
             self.validate_project_command(id, params)?;
@@ -7705,6 +7952,15 @@ impl Session {
             }
             return Ok(report);
         }
+        if id == board::artwork_import::IMPORT_ARTWORK {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let report = self.import_artwork(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(report);
+        }
         if id == MERGE_TRACKS {
             return self.merge_tracks(params);
         }
@@ -7827,8 +8083,10 @@ impl Session {
     /// adds `placed_part` (see [`Self::placed_part`]). `pcb.add_tracks` with `remove_loops` or
     /// `dry_run` set to `true` returns the revision plus `loop_removal`: an applied edit also
     /// returns the published `track_ids`, `via_ids` and `replacement_track_ids`, while a preview
-    /// publishes nothing and returns no created IDs. Every other command returns the revision from
-    /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
+    /// publishes nothing and returns no created IDs. A dry run of `project.set_variant_overrides` or
+    /// `project.set_variant_substitution` returns its preview as `execute` does, which carries no
+    /// project inspection. Every other command returns the revision from [`Self::apply`].
+    /// Scope and stale-revision refusals come first, as in `execute`.
     /// A reply to an edit that left a named net connected but unnamed carries `net_names_lost`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         self.net_names_lost.clear();
@@ -7839,6 +8097,9 @@ impl Session {
 
     /// Route a command for [`Self::execute_without_inspection`], which adds `net_names_lost`.
     fn route_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if matches!(id, SET_VARIANT_OVERRIDES | SET_VARIANT_SUBSTITUTION) && params["dry_run"].as_bool() == Some(true) {
+            return self.execute(id, params);
+        }
         if id == ADD_TRACKS
             && (params.get("remove_loops").and_then(Value::as_bool) == Some(true) || params.get("dry_run").and_then(Value::as_bool) == Some(true))
         {
@@ -8014,8 +8275,8 @@ impl Session {
             self.cache_board_setup_preview(params, || Ok::<_, CommandError>(()))?;
             return Ok(self.revision);
         }
-        self.authorize_command(id)?;
-        self.refuse_stale(id, params)?;
+        phase_timing::timed("authorize", || self.authorize_command(id))?;
+        phase_timing::timed("refuse_stale", || self.refuse_stale(id, params))?;
         if board::relations::commands::handles(id) {
             if id == board::relations::commands::PREVIEW {
                 return Err(CommandError::Unavailable("Use Session::execute to preview a relation edit and receive its token.".into()));
@@ -8046,13 +8307,17 @@ impl Session {
             self.join_wires(params)?;
             return Ok(self.revision);
         }
+        if id == schematic::place_fields::PLACE_FIELDS {
+            self.place_fields(params)?;
+            return Ok(self.revision);
+        }
         if id == wire::route::ROUTE_WIRE {
             self.route_wire(params)?;
             return Ok(self.revision);
         }
         let before = self.revision;
         let named = net_labels::name_loss::may_remove_names(id, params).then(|| self.project.clone()).flatten();
-        let revision = self.apply_command(id, params)?;
+        let revision = phase_timing::timed("command", || self.apply_command(id, params))?;
         if revision != before
             && let (Some(old), Some(new)) = (&named, &self.project)
         {
@@ -8060,7 +8325,7 @@ impl Session {
         }
         // Copper edits, a length tuning included, report from their prepared publication path.
         if revision != before && !board::track::preparation::can_prepare_copper_edit(id, params) {
-            self.report_committed(id, params);
+            phase_timing::timed("report", || self.report_committed(id, params));
         }
         Ok(revision)
     }
@@ -8147,12 +8412,12 @@ impl Session {
     }
 
     /// Tell the edit observer that `command` with `params` produced the current project. An
-    /// import's source text is reported as its SHA-256 and length: the resulting project already
+    /// import's source text (KiCad or artwork) is reported as its SHA-256 and length: the resulting project already
     /// carries everything a journal needs, and the file itself stays out of recovery records.
     pub(crate) fn report_committed(&self, command: &str, params: &Value) {
         if let (Some(observer), Some(project)) = (&self.observer, &self.project) {
             let mut params = params.clone();
-            if command == kicad_import::IMPORT
+            if matches!(command, kicad_import::IMPORT | board::artwork_import::IMPORT_ARTWORK)
                 && let Some(text) = params.get("text").and_then(Value::as_str).map(str::to_owned)
             {
                 params["text"] = json!({"sha256": format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(text.as_bytes())), "bytes": text.len()});
@@ -8244,6 +8509,8 @@ impl Session {
                     | board::replication::MATCH_BLOCK_TARGETS
                     // Reads the stackup and one track record only, never arc or teardrop copper.
                     | board::impedance::ESTIMATE_IMPEDANCE
+                    // Adds board drawings only, and refuses outlines on teardrop boards itself.
+                    | board::artwork_import::IMPORT_ARTWORK
             );
         if check_copper_geometry
             && !matches!(
@@ -8345,6 +8612,7 @@ impl Session {
                 | SET_DRAWING
                 | DELETE_DRAWING
                 | EDIT_OUTLINE_CORNERS
+                | board::artwork_import::IMPORT_ARTWORK
                 | SET_OUTLINE_DIMENSION
                 | ALIGN_FOOTPRINTS
                 | CHECK_DESIGN
@@ -8531,6 +8799,7 @@ impl Session {
                 | DELETE_WIRE
                 | SLICE_WIRE
                 | JOIN_WIRES
+                | schematic::place_fields::PLACE_FIELDS
                 | wire::route::ROUTE_WIRE
                 | BREAK_WIRE
                 | DELETE_WIRE_SEGMENT
@@ -8559,7 +8828,7 @@ impl Session {
     /// Dispatch validated commands inside one atomic sheet transaction or the project session.
     /// External symbol placement names missing revision/digest guards before catalog resolution.
     fn apply_inner(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
-        self.validate_project_command(id, params)?;
+        phase_timing::timed("validate", || self.validate_project_command(id, params))?;
         match id {
             kicad_import::IMPORT => self.import_kicad(params).map(|_| ())?,
             "project.new" => {
@@ -8743,6 +9012,7 @@ impl Session {
             DELETE_WIRE => self.delete_wire(params)?,
             SLICE_WIRE => self.slice_wire(params)?,
             JOIN_WIRES => self.join_crossing(params)?,
+            schematic::place_fields::PLACE_FIELDS => self.place_fields_edit(params)?,
             wire::route::ROUTE_WIRE => self.route_wire_edit(params)?,
             MOVE_WIRE_SEGMENT => self.move_wire_segment(params)?,
             MOVE_WIRE_CORNER => self.move_wire_corner(params)?,
@@ -8834,7 +9104,9 @@ impl Session {
             SET_PLACEMENT_ORIGIN => self.set_placement_origin(params)?,
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
             SET_OUTPUT_RECIPE => self.set_output_recipe(params)?,
-            CREATE_VARIANT | RENAME_VARIANT | SET_VARIANT_POPULATION | DELETE_VARIANT => self.edit_variant(id, params)?,
+            CREATE_VARIANT | RENAME_VARIANT | SET_VARIANT_POPULATION | SET_VARIANT_OVERRIDES | SET_VARIANT_SUBSTITUTION | DELETE_VARIANT => {
+                self.edit_variant(id, params)?
+            }
             part_instances::model_storage::SET_MODEL_STORAGE => self.set_model_storage(params)?,
             INSPECT_VARIANTS => {
                 self.inspect_variants()?;
@@ -8853,6 +9125,9 @@ impl Session {
             }
             EDIT_OUTLINE_CORNERS => {
                 self.edit_outline_corners(params)?;
+            }
+            board::artwork_import::IMPORT_ARTWORK => {
+                self.import_artwork(params)?;
             }
             SET_OUTLINE_DIMENSION => {
                 self.set_outline_dimension(params)?;
@@ -9427,16 +9702,20 @@ impl Session {
         let project = self.open_project()?;
         let mut terminals = project.new_pin_wire(params)?;
         terminals.sort_unstable();
-        let bends = project.pin_route(terminals)?;
-        let mut project = project.clone();
-        Arc::make_mut(&mut project.sheet_mut().wires).push(Wire {
-            ordinal: self.next_object_id()?,
-            endpoints: terminals.map(WireEndpoint::Terminal),
-            bends,
-            locked: false,
+        let bends = phase_timing::timed("route", || project.pin_route(terminals))?;
+        let ordinal = self.next_object_id()?;
+        let project = phase_timing::timed("edit", || {
+            let mut project = project.clone();
+            Arc::make_mut(&mut project.sheet_mut().wires).push(Wire {
+                ordinal,
+                endpoints: terminals.map(WireEndpoint::Terminal),
+                bends,
+                locked: false,
+            });
+            project.sheet_mut().connectivity = Arc::default();
+            project
         });
-        project.sheet_mut().connectivity = Arc::default();
-        self.change(project)?;
+        phase_timing::timed("change", || self.change(project))?;
         Ok(())
     }
 
@@ -9633,7 +9912,7 @@ impl Session {
                 && !previous.board.teardrops.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
                 && previous.board.teardrops == project.board.teardrops
-                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
+                && Self::teardrop_surroundings_changed(previous, project)
             {
                 return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
             }
@@ -9701,20 +9980,25 @@ impl Session {
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
         use board::relations::{self, RelationStage};
-        if !source.is_some_and(|old| Arc::ptr_eq(&old.sheets, &project.sheets)) {
-            for (index, sheet) in project.sheets.iter().enumerate() {
-                if source.and_then(|old| old.sheets.get(index)).is_some_and(|old| Arc::ptr_eq(&old.symbols, &sheet.symbols)) {
-                    continue;
-                }
-                if let Some(symbol) = sheet.symbols.iter().find(|symbol| !symbol.pins_fit_sheet()) {
-                    return Err(CommandError::InvalidParams(format!("{} has a pin outside the schematic bounds", project.reference(symbol))));
+        phase_timing::timed("pin_bounds", || {
+            if !source.is_some_and(|old| Arc::ptr_eq(&old.sheets, &project.sheets)) {
+                for (index, sheet) in project.sheets.iter().enumerate() {
+                    if source.and_then(|old| old.sheets.get(index)).is_some_and(|old| Arc::ptr_eq(&old.symbols, &sheet.symbols)) {
+                        continue;
+                    }
+                    if let Some(symbol) = sheet.symbols.iter().find(|symbol| !symbol.pins_fit_sheet()) {
+                        return Err(CommandError::InvalidParams(format!("{} has a pin outside the schematic bounds", project.reference(symbol))));
+                    }
                 }
             }
-        }
-        project.prepare_no_connect_metadata().map_err(CommandError::InvalidParams)?;
-        if !source.is_some_and(|previous| previous.shares_part_instances(&project)) {
-            project.prune_part_group_memberships();
-        }
+            Ok(())
+        })?;
+        phase_timing::timed("no_connect", || project.prepare_no_connect_metadata()).map_err(CommandError::InvalidParams)?;
+        phase_timing::timed("part_groups", || {
+            if !source.is_some_and(|previous| previous.shares_part_instances(&project)) {
+                project.prune_part_group_memberships();
+            }
+        });
         if let Some(previous) = source.filter(|previous| previous.id == project.id) {
             if !Arc::ptr_eq(&previous.board, &project.board)
                 && let Some(nets) = project.board.local_nets.without_deleted_objects(&project.board)
@@ -9738,7 +10022,7 @@ impl Session {
                 && !previous.board.teardrops.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
                 && previous.board.teardrops == project.board.teardrops
-                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
+                && Self::teardrop_surroundings_changed(previous, &project)
             {
                 return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
             }
@@ -9762,6 +10046,26 @@ impl Session {
             }
         }
         project.refresh_board_folder();
+        phase_timing::timed("invalidate", || Self::invalidate_derived(source, &mut project));
+        let (highest, previous_highest) =
+            phase_timing::timed("ids", || (project.highest_id(), source.filter(|old| old.same_document(&project)).map_or(0, Project::highest_id)));
+        if project.numeric_id_high_water.is_some()
+            || highest != previous_highest
+            || phase_timing::timed("component_metadata", || project.components.values().any(|component| !component.metadata.is_empty()))
+        {
+            project.numeric_id_high_water = Some(project.numeric_id_high_water.unwrap_or(0).max(highest).max(previous_highest));
+        }
+        if !defer_net_reconciliation {
+            phase_timing::timed("reconcile", || reconcile(&mut project, source))?;
+        }
+        Ok((project, highest))
+    }
+
+    /// Drop the candidate's cached project graph when its sheet topology or net presentation
+    /// differs from `source`, and also every sheet's connectivity when presentation changed or
+    /// either snapshot needs project-wide named resolution (labels, hierarchy, power symbols or
+    /// multi-unit parts). A missing source always invalidates.
+    fn invalidate_derived(source: Option<&Project>, project: &mut Project) {
         // Whole-project presentation is snapshot-owned. Sheet caches may retain unchanged
         // topology/metadata, but component names and occurrence paths invalidate their labels.
         let topology_changed = source.is_none_or(|old| {
@@ -9812,18 +10116,6 @@ impl Session {
                 sheet.connectivity = Arc::default();
             }
         }
-        let highest = project.highest_id();
-        let previous_highest = source.filter(|old| old.same_document(&project)).map_or(0, Project::highest_id);
-        if project.numeric_id_high_water.is_some()
-            || highest != previous_highest
-            || project.components.values().any(|component| !component.metadata.is_empty())
-        {
-            project.numeric_id_high_water = Some(project.numeric_id_high_water.unwrap_or(0).max(highest).max(previous_highest));
-        }
-        if !defer_net_reconciliation {
-            reconcile(&mut project, source)?;
-        }
-        Ok((project, highest))
     }
 
     /// Stage 1 has no placement outputs. Reconcile native state, finalize reference rows, and
@@ -9866,20 +10158,24 @@ impl Session {
         use board::relations::{self, RelationStage};
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::Prepare(self.relation_stage));
-        let (mut project, highest) = Self::prepare_core_from_snapshot_with_arc_policy(
-            self.project.as_ref(),
-            self.defer_net_reconciliation,
-            self.relation_stage,
-            project,
-            allow_unchanged_arcs,
-            reconcile,
-        )?;
+        let (mut project, highest) = phase_timing::timed("core", || {
+            Self::prepare_core_from_snapshot_with_arc_policy(
+                self.project.as_ref(),
+                self.defer_net_reconciliation,
+                self.relation_stage,
+                project,
+                allow_unchanged_arcs,
+                reconcile,
+            )
+        })?;
         self.embed_new_model_pins(&mut project);
         let previous = self.project.as_deref().filter(|p| p.same_document(&project));
         let outer = self.relation_stage == RelationStage::Outer;
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
         let disclosure = if outer {
-            Self::finalize_relations(previous, &mut project, (self.revision + 1).max(highest), input, allow_unchanged_arcs)?
+            phase_timing::timed("relations", || {
+                Self::finalize_relations(previous, &mut project, (self.revision + 1).max(highest), input, allow_unchanged_arcs)
+            })?
         } else {
             relations::Disclosure::default()
         };
@@ -9887,14 +10183,14 @@ impl Session {
         let native = !outer || (!had_relations && project.board.relations.is_none());
         if native && !certify {
             // Preserve the native pre-watermark guard order for ordinary never-opted-in edits.
-            Self::check_snapshot_size(self.project.as_deref(), &project, outer)?;
+            phase_timing::timed("size_check", || Self::check_snapshot_size(self.project.as_deref(), &project, outer))?;
         }
-        let project = self.retain_allocation_watermark(Arc::new(project));
+        let project = phase_timing::timed("watermark", || self.retain_allocation_watermark(Arc::new(project)));
         let digest = if certify {
-            Some(relations::certify(project.clone())?)
+            Some(phase_timing::timed("certify", || relations::certify(project.clone()))?)
         } else {
             if !native {
-                Self::check_snapshot_size(self.project.as_deref(), &project, outer)?;
+                phase_timing::timed("size_check", || Self::check_snapshot_size(self.project.as_deref(), &project, outer))?;
             }
             None
         };
@@ -9915,6 +10211,23 @@ impl Session {
         let mut candidate = (**after).clone();
         candidate.reference_intent = before.reference_intent.clone();
         before.as_ref() != &candidate
+    }
+
+    /// Whether an edit changes anything on the board that stored teardrops could depend on. They
+    /// are shaped within the Board Outline and around copper, so drawings on other layers are
+    /// left out of the comparison along with reference intent.
+    fn teardrop_surroundings_changed(before: &Project, after: &Project) -> bool {
+        if !Self::board_changed_beyond_reference_intent(&before.board, &after.board) {
+            return false;
+        }
+        let outlines = |project: &Project| project.boards().map(|view| view.authored_outline()).collect::<Vec<_>>();
+        if outlines(before) != outlines(after) {
+            return true;
+        }
+        let mut candidate = (*after.board).clone();
+        candidate.drawings = before.board.drawings.clone();
+        candidate.outline = before.board.outline.clone();
+        Self::board_changed_beyond_reference_intent(&before.board, &Arc::new(candidate))
     }
 
     /// A preview's private session captures one prepared candidate; ordinary callers publish
@@ -10006,9 +10319,11 @@ impl Session {
             let prepared = self.prepare_with_arc_policy(project, &input, allow_unchanged_arcs)?;
             self.relation_capture = Some((input, Some(prepared)));
         } else {
-            let prepared = self.prepare_with_arc_policy(project, &board::relations::RelationInput::default(), allow_unchanged_arcs)?;
+            let prepared = phase_timing::timed("prepare", || {
+                self.prepare_with_arc_policy(project, &board::relations::RelationInput::default(), allow_unchanged_arcs)
+            })?;
             prepared.disclosure.require_no_decisions()?;
-            self.publish(prepared);
+            phase_timing::timed("publish", || self.publish(prepared));
         }
         Ok(())
     }
