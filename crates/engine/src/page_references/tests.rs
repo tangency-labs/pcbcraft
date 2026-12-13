@@ -111,7 +111,7 @@ fn showing_references_changes_only_the_setting() {
     let changed: Vec<_> = shown.iter().filter(|(path, bytes)| saved.get(*path) != Some(bytes)).map(|(path, _)| path.as_str()).collect();
     assert_eq!(changed, [persistence::ENTRY_POINT]);
     let entry: Value = serde_json::from_slice(&shown[persistence::ENTRY_POINT]).unwrap();
-    assert_eq!((&entry["format"], &entry["page_references"]), (&json!("pcbcraft-project/76"), &json!({"limit":5})));
+    assert_eq!((&entry["format"], &entry["page_references"]), (&json!("pcbcraft-project/78"), &json!({"limit":5})));
     let reopened = persistence::decode_documents(&shown).unwrap();
     assert_eq!(reopened.page_reference_settings(), Some(Settings { limit: 5 }));
     assert_eq!(persistence::encode_documents(reopened).unwrap(), shown);

@@ -76,7 +76,7 @@ pub(super) const SIMULATION_SETUP_PROJECT_FORMAT: &str = "pcbcraft-project/74";
 pub(crate) const CLASS_THERMAL_PROJECT_FORMAT: &str = "pcbcraft-project/75";
 /// Project/75 with every one of its records optional, plus the required `page_references`
 /// setting. Written only while page references are shown, so other projects keep their header.
-pub const PAGE_REFERENCE_PROJECT_FORMAT: &str = "pcbcraft-project/76";
+pub const PAGE_REFERENCE_PROJECT_FORMAT: &str = "pcbcraft-project/78";
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
 const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
@@ -410,7 +410,7 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75` and `/76` do when their `simulation_setup` field
+/// `pcbcraft-project/74` always does, and `/75` and `/78` do when their `simulation_setup` field
 /// is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -587,7 +587,7 @@ struct ProjectDocument {
     assembly_variants: Option<Vec<Uuid>>,
     #[serde(default, deserialize_with = "present")]
     model_storage: Option<crate::part_instances::model_storage::Stored>,
-    /// Project/76 only, which requires it: how page references are shown.
+    /// Project/78 only, which requires it: how page references are shown.
     #[serde(default, deserialize_with = "present")]
     page_references: Option<crate::page_references::Settings>,
     /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
@@ -1017,7 +1017,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Project/73 adds variable electrical names. Project/74 adds sheet Simulation setups.
     // Project/75 accepts every project/74 record, each of them optional, and requires a class
     // with thermal settings; its `simulation_setup` field says whether the setup document exists.
-    // Project/76 makes the thermal settings optional too and requires `page_references`.
+    // Project/78 makes the thermal settings optional too and requires `page_references`.
     let page_reference_format = project.format == PAGE_REFERENCE_PROJECT_FORMAT;
     let page_references = match (page_reference_format, project.page_references.take()) {
         (true, Some(settings)) => Some(settings.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?),
