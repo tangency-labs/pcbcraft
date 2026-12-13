@@ -72,6 +72,7 @@ impl RatsnestNets {
     }
 
     /// Count how many of `nets` this filter hides; IDs not in `nets` are not counted.
+    #[cfg(test)]
     pub(super) fn hidden_count(&self, nets: impl IntoIterator<Item = uuid::Uuid>) -> usize {
         nets.into_iter().filter(|net| self.hides(Some(*net))).count()
     }
