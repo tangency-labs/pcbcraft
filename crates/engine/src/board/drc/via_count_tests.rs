@@ -392,6 +392,74 @@ fn resumable_check_job_matches_sync_report_for_via_count() {
     assert_eq!(resumable, expected);
 }
 
+/// The resumable via count pass charges each net's copper pairs to the step budget: a budget
+/// smaller than one routed net's pairs checks one net per step instead of `budget` nets.
+#[test]
+fn resumable_via_count_charges_copper_pairs_to_the_budget() {
+    let mut s = routed_fixture();
+    super::tests::outline(&mut s);
+    let (from_a, to_a, target_a, net_a, _) = two_pad_net(&s);
+    let (spans_b, target_b, _, _) = other_net(&s, net_a);
+    route_with_vias(&mut s, from_a, to_a, from_a.y_nm.max(to_a.y_nm) + 3_000_000, 2);
+    let (from_b, to_b) = spans_b[0];
+    route_with_vias(&mut s, from_b, to_b, from_b.y_nm.min(to_b.y_nm) - 3_000_000, 0);
+    let class_id = create_class(&mut s, "MaxOne", Some(1));
+    for target in [target_a, target_b] {
+        s.apply(nets::SET_CLASSES, &json!({"target":target,"classes":[class_id],"expected_revision":s.revision()})).unwrap();
+    }
+    let expected = s.check_design(&json!({})).unwrap();
+
+    let mut job = s.design_check_job(&json!({})).unwrap();
+    while job.progress().stage != "Via count" {
+        assert!(!job.step(5));
+    }
+    assert!(!job.step(5));
+    assert_eq!(job.progress(), CheckProgress { stage: "Via count", completed: 1, total: 2 });
+    while !job.step(5) {}
+    assert_eq!(json!(job.take_report().unwrap()), expected);
+}
+
+/// An arc whose two ends sit in one pad and whose sweep crosses the net's other pad closes a
+/// copper loop through the first pad, so the net is not measured. The same arc ending in the
+/// second pad touches the first pad at one end only and stays measurable.
+#[test]
+fn arc_leaving_and_reentering_one_pad_is_a_copper_loop() {
+    let mut s = routed_fixture();
+    super::tests::outline(&mut s);
+    let layers = copper_layers(&s);
+    let (from, to, target, _, name) = two_pad_net(&s);
+    assert_eq!(from.y_nm, to.y_nm, "the fixture's two pads share one row");
+    let sign = (to.x_nm - from.x_nm).signum();
+    let radius = (to.x_nm - from.x_nm).abs() / 2;
+    let center = Point { x_nm: from.x_nm + sign * radius, y_nm: from.y_nm };
+    // Ends mirrored about the row share one radius exactly and stay inside the 0402 pads.
+    let rise = 150_000;
+    let run = ((radius * radius - rise * rise) as f64).sqrt().round() as i64;
+    let near = |dy: i64| Point { x_nm: center.x_nm - sign * run, y_nm: from.y_nm + dy };
+    let far = |dy: i64| Point { x_nm: center.x_nm + sign * run, y_nm: from.y_nm + dy };
+    // Increasing board angle (Y down) is clockwise; it sweeps from the first pad over the top.
+    let direction = if sign > 0 { "clockwise" } else { "counterclockwise" };
+    let set_arc = |s: &mut Session, end: Point| {
+        let arc = json!({"id":Uuid::from_u128(0x1390),"layer":layers[0],"width_nm":250_000,"center":center,"start":near(-rise),"end":end,"direction":direction});
+        s.apply(crate::board::arc::SET_ARCS, &json!({"board":view(s).target.board,"arcs":[arc],"expected_revision":s.revision()})).unwrap();
+    };
+    let class_id = create_class(&mut s, "NoVias", Some(0));
+    s.apply(nets::SET_CLASSES, &json!({"target":target,"classes":[class_id],"expected_revision":s.revision()})).unwrap();
+
+    set_arc(&mut s, near(rise));
+    let report = s.check_design(&json!({})).unwrap();
+    assert!(findings(&report, "via_count").is_empty(), "{report}");
+    let unavailable = findings(&report, "via_count_unavailable");
+    assert_eq!(unavailable.len(), 1, "{report}");
+    let message = unavailable[0]["message"].as_str().unwrap();
+    assert!(message.contains(&name) && message.contains("loop"), "{message}");
+
+    set_arc(&mut s, far(-rise));
+    let report = s.check_design(&json!({})).unwrap();
+    assert!(findings(&report, "via_count").is_empty(), "{report}");
+    assert!(findings(&report, "via_count_unavailable").is_empty(), "{report}");
+}
+
 /// `max_via_count` selects `pcbcraft-net-classes/3` and `pcbcraft-project/77` only while set,
 /// round-trips losslessly (including alongside class thermal settings), preserves on omitted
 /// update, clears with `null`, and refuses invalid formats/bounds.

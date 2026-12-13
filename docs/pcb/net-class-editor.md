@@ -25,6 +25,10 @@ unchecked row reads **Not specified** and leaves each zone's own setting in forc
 Pad and footprint overrides still win over the class. Saving invalidates the
 current pour; zones and their outlines are not changed.
 
+Check **Maximum via count** and enter a whole number to give the class a
+[maximum via count](../formats/net-classes.md#maximum-via-count). To remove a saved
+limit, clear the checkbox and choose **Save class**.
+
 Select a schematic wire or net label, or PCB tracks/vias, and use **Net rules…**
 in Properties to open **Effective net rules**. Alternatively, search the chooser for a
 current supported net. [Shared readable names](../schematic/net-labels.md#generated-names-and-copper-labels) help browsing; typed component, occurrence

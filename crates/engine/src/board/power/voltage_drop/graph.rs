@@ -1169,13 +1169,19 @@ fn join_pair(
                 // length starts at its end, never at a split near the land's center.
                 let other = &geometry.items[if item_index == a { b } else { a }];
                 if matches!(other.kind, ObjectKind::Pad | ObjectKind::Via) {
-                    let inside = [start, end]
-                        .into_iter()
-                        .map(|point| (point, other.contour.boundary_margin_nm(point)))
-                        .filter(|(_, margin)| *margin >= 0.)
-                        .max_by(|left, right| left.1.total_cmp(&right.1));
+                    let ends = [start, end].map(|point| (point, other.contour.boundary_margin_nm(point)));
+                    let inside = ends.into_iter().filter(|(_, margin)| *margin >= 0.).max_by(|left, right| left.1.total_cmp(&right.1));
                     if let Some((point, _)) = inside {
-                        return Ok(Some(builder.node(NodeKey::Point { layer, x: point.x_nm, y: point.y_nm })));
+                        let node = builder.node(NodeKey::Point { layer, x: point.x_nm, y: point.y_nm });
+                        // An arc with both ends in this land closes a loop through it once its
+                        // sweep meets other copper, so both ends join here. With no other
+                        // contact the arc compacts to a dropped self-edge.
+                        if arcs.contains_key(&id) && ends.iter().all(|(_, margin)| *margin >= 0.) {
+                            let other_end = if point == start { end } else { start };
+                            let second = builder.node(NodeKey::Point { layer, x: other_end.x_nm, y: other_end.y_nm });
+                            builder.join(node, second);
+                        }
+                        return Ok(Some(node));
                     }
                 }
                 // This item's junction is on its own core: the exact meet point or

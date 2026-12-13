@@ -213,7 +213,9 @@ impl ViaCountCheck {
         self.next
     }
 
-    /// Check at most `budget` target nets, returning `true` once every target has been checked.
+    /// Check target nets until their copper pairs reach `budget` (at least one net per call),
+    /// returning `true` once every target has been checked. One net's contact scan runs whole:
+    /// [`graph::MAX_NET_COPPER`] bounds it.
     pub(super) fn step(
         &mut self,
         view: BoardView<'_>,
@@ -222,17 +224,22 @@ impl ViaCountCheck {
         budget: usize,
         found: &mut Findings,
     ) -> bool {
-        if self.next >= self.targets.len() {
-            return true;
-        }
-        let end = self.next.saturating_add(budget.max(1)).min(self.targets.len());
         let mut copper: Option<BoardCopper<'_>> = None;
-        for index in self.next..end {
-            let target = &self.targets[index];
+        let mut spent = 0usize;
+        while spent < budget.max(1)
+            && let Some(target) = self.targets.get(self.next)
+        {
             self.check_target(view, geometry, fill, &mut copper, target, found);
+            spent = spent.saturating_add(self.pairs(target.membership));
+            self.next += 1;
         }
-        self.next = end;
         self.next >= self.targets.len()
+    }
+
+    /// Pairwise contact candidates of one target net's copper, the unit the job budget counts.
+    fn pairs(&self, membership: usize) -> usize {
+        let items = self.target_items.get(&membership).map_or(0, Vec::len);
+        (items.saturating_mul(items.saturating_sub(1)) / 2).max(1)
     }
 
     /// Evaluate one target net, reporting either `ViaCount` when above limit or

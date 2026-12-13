@@ -412,7 +412,8 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75` does when its `simulation_setup` field is true.
+/// `pcbcraft-project/74` always does, and `/75` and `/77` do when their `simulation_setup`
+/// field is true. In `/75` and `/77` that field is either true or omitted.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
     struct Header {
@@ -586,7 +587,7 @@ struct ProjectDocument {
     assembly_variants: Option<Vec<Uuid>>,
     #[serde(default, deserialize_with = "present")]
     model_storage: Option<crate::part_instances::model_storage::Stored>,
-    /// Project/75 only: true when the Simulation setup document exists, otherwise omitted.
+    /// Project/75 and /77 only: true when the Simulation setup document exists, otherwise omitted.
     #[serde(default, deserialize_with = "present")]
     simulation_setup: Option<bool>,
     sheets: Vec<SheetReference>,
