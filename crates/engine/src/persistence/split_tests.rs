@@ -1787,10 +1787,10 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
 }
 
 /// Phase 31 checks board drawings one item per step for curved-drawing write-format selection,
-/// short-circuits on the first curved drawing, matches `Project::board_write_format()` and
+/// reads past the first curved drawing, stops at the first code, matches `Project::board_write_format()` and
 /// `check_board_document_size`, and restores the lower precedence format once curved drawings are removed.
 #[test]
-fn metered_board_drawing_checks_select_curved_format_and_short_circuit() {
+fn metered_board_drawing_checks_select_curved_format_and_stop_at_a_code() {
     use crate::{ADD_DRAWING, DELETE_DRAWING, board::setup::LayerPurpose};
 
     let mut s = Session::default();
@@ -1863,13 +1863,37 @@ fn metered_board_drawing_checks_select_curved_format_and_short_circuit() {
         Ok(encoded)
     })
     .unwrap();
-    assert_eq!(seen_curved, vec![0, 1, 2], "phase 31 must short-circuit on the first curved drawing");
+    assert_eq!(seen_curved, vec![0, 1, 2, 3, 4, 5], "a code after the curved drawing would need a newer header");
     assert_eq!(curved_docs, encode_documents(curved.clone()).unwrap());
     let curved_board: Value = serde_json::from_slice(&curved_docs[&board_path(&curved_docs)]).unwrap();
     assert_eq!(curved_board["format"], super::documents::CURVED_DRAWING_BOARD_FORMAT);
     assert_eq!(curved.board_write_format(), super::documents::CURVED_DRAWING_BOARD_FORMAT);
     assert!(super::documents::check_board_document_size(&curved).is_ok());
     assert_eq!(encode_documents(decode_documents(&curved_docs).unwrap()).unwrap(), curved_docs);
+
+    // A code settles the highest header a drawing needs, so nothing after it is read.
+    let mut laid_out = Session::default();
+    laid_out.apply("project.new", &json!({"name":"Metered code check","create_board":true})).unwrap();
+    apply(&mut laid_out, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let layers = laid_out.project().unwrap().boards().next().unwrap().layers();
+    let silkscreen = layers.into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen).unwrap().id;
+    for index in 0..5_i64 {
+        apply(&mut laid_out, ADD_DRAWING, json!({"layer":silkscreen,"points":straight_points(index),"closed":false,"stroke_nm":150_000}));
+    }
+    let mut coded = (*laid_out.snapshot().unwrap()).clone();
+    let item = &mut Arc::make_mut(&mut coded.board).drawings.as_mut().unwrap().items[3];
+    item.points.truncate(1);
+    item.stroke_nm = None;
+    item.code = Some(serde_json::from_value(json!({"symbology":"qr","content":"A1","module_nm":250_000})).unwrap());
+    let mut encoder = DocumentsEncoder::new(Arc::new(coded));
+    let mut seen_code = Vec::new();
+    bounded_document_steps("code drawing check save", 2048, || {
+        let encoded = encoder.step(1)?;
+        seen_code.extend(encoder.board_drawing_checks_progress());
+        Ok(encoded)
+    })
+    .unwrap();
+    assert_eq!(seen_code, vec![0, 1, 2, 3], "the first code ends the check");
 
     // Curved drawings take precedence over board-only footprints and pad overrides, and revert once removed.
     apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
