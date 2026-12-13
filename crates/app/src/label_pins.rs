@@ -335,9 +335,11 @@ fn pin_table(ui: &mut egui::Ui, edit: &mut Edit, scope: &str) {
             let free = row.fixed.is_none();
             let handle = format!("{scope}:pin:{}", row.pin);
             // As tall as the name field, so that the row's cells share one center line.
-            let cell = egui::vec2(0.0, pcbcraft_chrome::Tokens::get().control_height);
+            let height = pcbcraft_chrome::Tokens::get().control_height;
+            let cell = egui::vec2(height * 2.0, height);
             ui.allocate_ui_with_layout(cell, egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_min_height(cell.y);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 if !free {
                     ui.disable();
                 }

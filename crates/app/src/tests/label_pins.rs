@@ -47,6 +47,8 @@ fn names_from_a_list_label_the_free_pins_in_one_undo_step() {
     open(&mut h);
     assert_eq!(h.get_all_by_label("Connected").count(), 2, "wired pins are listed, not offered");
     h.get_by_label("Choose at least one pin with a name.");
+    let number = h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "3").rect();
+    assert!(number.width() > number.height(), "the pin number stands beside its checkbox");
     fill(&mut h, "8 GND\nSDA\nSCL\nGND");
     h.get_by_label("GND is on pins 5, 8. These pins will be joined.");
     click(&mut h, "Cancel");
