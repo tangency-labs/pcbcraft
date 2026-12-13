@@ -213,7 +213,7 @@ impl Table {
             return last.shown.clone();
         }
         let shown = session.compare_bom(&params).map_err(|error| error.to_string()).map(|comparison| {
-            let (header, rows) = comparison.table();
+            let (header, rows) = without_empty_columns(comparison.table());
             let summary = match rows.len() {
                 0 => "No differences".to_owned(),
                 1 => "1 difference".to_owned(),
@@ -224,6 +224,17 @@ impl Table {
         self.compared = Some(Compared { project, revision, build: self.build.clone(), compare: self.compare.clone(), file, shown: shown.clone() });
         shown
     }
+}
+
+/// The table without the columns that are empty in every row, so that the changes have room. A
+/// table without rows keeps all its columns, and the saved file always has them.
+fn without_empty_columns((header, rows): (Vec<String>, Vec<Vec<String>>)) -> (Vec<String>, Vec<Vec<String>>) {
+    if rows.is_empty() {
+        return (header, rows);
+    }
+    let used: Vec<bool> = (0..header.len()).map(|column| rows.iter().any(|cells| cells.get(column).is_some_and(|cell| !cell.is_empty()))).collect();
+    let keep = |cells: Vec<String>| cells.into_iter().zip(&used).filter(|(_, used)| **used).map(|(cell, _)| cell).collect();
+    (keep(header), rows.into_iter().map(keep).collect())
 }
 
 impl PcbApp {
