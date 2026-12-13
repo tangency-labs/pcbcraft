@@ -118,10 +118,10 @@ fn replace_waits_for_text_typed_in_the_same_frame() {
     h.hover_at(pos);
     h.run();
     let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-    h.event(button(true));
-    h.step();
-    h.event(egui::Event::Text("Y".into()));
-    h.event(button(false));
+    // A press moves the focus off the field, so the text has to come first in the same frame.
+    for event in [egui::Event::Text("Y".into()), button(true), button(false)] {
+        h.event(event);
+    }
     h.step();
     let Dialog::ReplaceText(edit) = &h.state().dialog else { panic!("the form closed") };
     assert!(format!("{edit:?}").contains("replace: \"XY\""), "{edit:?}");
@@ -139,6 +139,7 @@ fn a_replacement_that_is_too_long_is_refused_in_the_form() {
     enter(&mut h, "Find", "SPI_B");
     enter(&mut h, "Replace with", &"x".repeat(201));
     h.get_by_label("Replace with takes one line of at most 200 characters.");
-    click(&mut h, "Replace");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Replace").click();
+    h.run();
     assert!(matches!(h.state().dialog, Dialog::ReplaceText(_)));
 }
