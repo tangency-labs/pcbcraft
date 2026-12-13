@@ -752,11 +752,13 @@ pub(super) fn show(
     // Per-net and per-class ratsnest filters and class colours resolve each airwire's persistent net.
     let style_airwires = ratsnest.is_some() && (!state.ratsnest_nets.is_default() || !state.ratsnest_classes.is_default());
     let live_routing = ratsnest.is_some() && state.tracks.routing();
+    let live_moving = ratsnest.is_some() && (state.draft.is_some() || out.edit.is_some());
     let connectivity = (!state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY)
         || requested
         || palette.is_some()
         || style_airwires
         || live_routing
+        || live_moving
         || highlighted_net.is_some()
         || state.tracks.route_contact().is_some())
     .then(|| state.copper_connectivity(project, source, palette.is_some() || style_airwires))
@@ -904,6 +906,7 @@ pub(super) fn show(
 
         let live_move_lines = if let Some((draft, footprint)) = draft {
             let mut moved_nets_set = BTreeSet::new();
+            moved_nets_set.extend(footprint.pads.iter().filter_map(|pad| pad.net_membership));
             if let Some(conn) = connectivity.as_deref() {
                 moved_nets_set.extend(footprint.pads.iter().filter_map(|pad| conn.pad_membership(&footprint.id, &pad.number)));
             }
