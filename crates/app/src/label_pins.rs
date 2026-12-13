@@ -240,11 +240,16 @@ impl PcbApp {
         let closing = shell::form_dialog_width(ctx, "label_pins_dialog", &title, 560.0, &mut edit, body, |ui, edit| {
             if !current {
                 ui.label(shell::error(STALE));
-            } else if let Some(reason) = edit.error.as_ref().or(refused.as_ref()) {
-                ui.label(shell::error(reason.as_str()));
-            } else if let Some((_, Ok(preview))) = &edit.preview {
-                for line in warnings(preview) {
-                    ui.label(line);
+            } else {
+                if let Some(reason) = edit.error.as_ref().or(refused.as_ref()) {
+                    ui.label(shell::error(reason.as_str()));
+                }
+                // A refused list leaves the names as they are and Add available, so what those
+                // names join stays in view.
+                if let Some((_, Ok(preview))) = edit.preview.as_ref().filter(|_| ready) {
+                    for line in warnings(preview) {
+                        ui.label(line);
+                    }
                 }
             }
             let label = match count {

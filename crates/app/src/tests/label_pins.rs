@@ -51,6 +51,11 @@ fn names_from_a_list_label_the_free_pins_in_one_undo_step() {
     assert!(number.width() > number.height(), "the pin number stands beside its checkbox");
     fill(&mut h, "8 GND\nSDA\nSCL\nGND");
     h.get_by_label("GND is on pins 5, 8. These pins will be joined.");
+    // A list that is refused changes no names, so Add still joins the same pins and says so.
+    fill(&mut h, "\n3 A\n3 B\n");
+    h.get_by_label("The list names pin 3 twice.");
+    h.get_by_label("GND is on pins 5, 8. These pins will be joined.");
+    h.get_by_label("Add 4 Labels");
     click(&mut h, "Cancel");
     assert_eq!(h.state().session.revision(), revision);
 
