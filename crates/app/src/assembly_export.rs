@@ -1,6 +1,8 @@
 //! The BOM table from Analyze > Reports in both design workspaces. It shows the engine's
 //! `project.bom` rows from the schematic, so no board is needed: per part or grouped, for Base
-//! or one assembly variant, sortable like the component fields table. It saves the same table
+//! or one assembly variant, sortable like the component fields table. Compared with another
+//! build or a BOM file saved earlier it lists the engine's `project.compare_bom` changes
+//! instead. It saves the shown table
 //! as a CSV, TSV, XLSX or HTML file, and, when a board exists, the BOM and placement ZIP, whose
 //! placement file can apply one of the board's adopted assembly profiles. Every file is captured
 //! from one engine snapshot and saved through the board output export slot.
@@ -13,15 +15,70 @@ use pcbcraft_chrome::{
 };
 use pcbcraft_engine::{
     BOM, Project,
+    board::assembly::bom::compare::MAX_TEXT_BYTES,
     board::{assembly::archive_name, view::BoardTarget},
 };
 use serde_json::{Value, json};
+use std::sync::{
+    Arc,
+    mpsc::{Receiver, TryRecvError},
+};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{io::Read as _, sync::mpsc};
 
 /// The tool's description, which is also its accessible name.
 pub(super) const BOM_DESCRIPTION: &str = "Show the bill of materials and export it";
 
 /// File formats offered by the table, as (engine key, label).
 const FORMATS: [(&str, &str); 4] = [("csv", "CSV"), ("tsv", "TSV"), ("xlsx", "Excel (XLSX)"), ("html", "HTML")];
+
+/// The "Compare with" keys beside the variant IDs: show the BOM itself, compare with Base, or
+/// compare with a saved file.
+const COMPARE_NONE: &str = "none";
+const COMPARE_BASE: &str = "base";
+const COMPARE_FILE: &str = "file";
+
+/// A BOM saved earlier, read from a file the user chose for the open project.
+#[derive(Clone, Debug)]
+struct Earlier {
+    name: String,
+    text: Arc<str>,
+    /// The project the file was chosen for, as its history root: another project starts over.
+    project: u64,
+}
+
+/// A file choice running off the editor loop: its name and text, or none when cancelled.
+#[derive(Debug)]
+pub(super) struct FileJob {
+    project: u64,
+    result: Receiver<Picked>,
+}
+
+#[cfg(test)]
+impl FileJob {
+    /// A file choice for the project open in `session` that already answered with `picked`.
+    pub(super) fn ready(session: &pcbcraft_engine::Session, picked: Result<(String, String), String>) -> Self {
+        let (send, result) = mpsc::sync_channel(1);
+        send.send(picked.map(Some)).expect("the receiver is open");
+        Self { project: session.history_root_revision(), result }
+    }
+}
+
+type Picked = Result<Option<(String, String)>, String>;
+
+/// What the open table shows: headers, rows and the line that sums them up, or why not.
+type Shown = Result<(Vec<String>, Vec<Vec<String>>, String), String>;
+
+/// The last comparison with everything it was made from, so an idle dialog doesn't repeat it.
+#[derive(Clone, Debug)]
+struct Compared {
+    project: u64,
+    revision: u64,
+    build: String,
+    compare: String,
+    file: Option<Arc<str>>,
+    shown: Shown,
+}
 
 /// Table state owned by the open dialog and kept for the session when it closes. The build, row
 /// mode, format, profile and sort never touch the project.
@@ -33,21 +90,79 @@ pub(super) struct Table {
     profile: String,
     /// `parts` or `grouped`.
     rows: String,
+    /// [`COMPARE_NONE`], [`COMPARE_BASE`], a variant ID or [`COMPARE_FILE`].
+    compare: String,
+    earlier: Option<Earlier>,
+    compared: Option<Compared>,
     format: String,
     sort: ColumnSort,
 }
 
 impl Default for Table {
     fn default() -> Self {
-        Self { build: String::new(), profile: String::new(), rows: "parts".into(), format: "csv".into(), sort: ColumnSort::default() }
+        Self {
+            build: String::new(),
+            profile: String::new(),
+            rows: "parts".into(),
+            compare: COMPARE_NONE.into(),
+            earlier: None,
+            compared: None,
+            format: "csv".into(),
+            sort: ColumnSort::default(),
+        }
     }
 }
 
 impl Table {
-    /// The engine parameters of the shown table: the row mode and the build, null for Base.
-    fn params(&self) -> Value {
-        let variant = (!self.build.is_empty()).then(|| self.build.clone());
-        json!({"grouped": self.rows == "grouped", "variant": variant})
+    fn comparing(&self) -> bool {
+        self.compare != COMPARE_NONE
+    }
+
+    /// The engine parameters of the shown table: the build, null for Base, with the row mode, or
+    /// with the earlier build or file it is compared with. None while no file is chosen.
+    fn params(&self) -> Option<Value> {
+        let variant = (!self.build.is_empty()).then_some(&self.build);
+        Some(match self.compare.as_str() {
+            COMPARE_NONE => json!({"grouped": self.rows == "grouped", "variant": variant}),
+            COMPARE_BASE => json!({"variant": variant}),
+            COMPARE_FILE => json!({"variant": variant, "before_bom": &*self.earlier.as_ref()?.text}),
+            other => json!({"variant": variant, "before_variant": other}),
+        })
+    }
+
+    /// The table's rows: the BOM, or its changes since the chosen build or file. A comparison is
+    /// kept until the project or a choice changes, because a saved file is read again for each.
+    fn shown(&mut self, session: &mut pcbcraft_engine::Session) -> Shown {
+        let Some(params) = self.params() else { return Err("Choose the BOM file to compare with.".into()) };
+        if !self.comparing() {
+            let reply = session.execute(BOM, &params).map_err(|error| error.to_string())?;
+            let rows: Vec<Vec<String>> = reply["rows"].as_array().map_or_else(Vec::new, |rows| rows.iter().map(strings).collect());
+            let quantity: usize = rows.iter().filter_map(|cells| cells.last()?.parse::<usize>().ok()).sum();
+            let summary = format!("{} rows · {quantity} parts", rows.len());
+            return Ok((strings(&reply["columns"]), rows, summary));
+        }
+        let (project, revision) = (session.history_root_revision(), session.revision());
+        let file = self.earlier.as_ref().filter(|_| self.compare == COMPARE_FILE).map(|earlier| earlier.text.clone());
+        if let Some(last) = &self.compared
+            && (last.project, last.revision, &last.build, &last.compare) == (project, revision, &self.build, &self.compare)
+            && match (&last.file, &file) {
+                (Some(last), Some(file)) => Arc::ptr_eq(last, file),
+                (last, file) => last.is_none() && file.is_none(),
+            }
+        {
+            return last.shown.clone();
+        }
+        let shown = session.compare_bom(&params).map_err(|error| error.to_string()).map(|comparison| {
+            let (header, rows) = comparison.table();
+            let summary = match rows.len() {
+                0 => "No differences".to_owned(),
+                1 => "1 difference".to_owned(),
+                count => format!("{count} differences"),
+            };
+            (header, rows, summary)
+        });
+        self.compared = Some(Compared { project, revision, build: self.build.clone(), compare: self.compare.clone(), file, shown: shown.clone() });
+        shown
     }
 }
 
@@ -102,47 +217,84 @@ impl PcbApp {
         if !profiles.iter().any(|(id, _)| *id == table.profile) {
             table.profile.clear();
         }
-        let reply = self.session.execute(BOM, &table.params());
-        let (headers, mut rows): (Vec<String>, Vec<Vec<String>>) = match &reply {
-            Ok(reply) => (strings(&reply["columns"]), reply["rows"].as_array().map_or_else(Vec::new, |rows| rows.iter().map(strings).collect())),
-            Err(_) => (Vec::new(), Vec::new()),
+        self.poll_bom_file(&mut table);
+        let mut compare_options = vec![(COMPARE_NONE.to_owned(), "Nothing".to_owned())];
+        compare_options.extend(
+            builds
+                .iter()
+                .filter(|(id, _)| *id != table.build)
+                .map(|(id, name)| (if id.is_empty() { COMPARE_BASE.to_owned() } else { id.clone() }, name.clone())),
+        );
+        compare_options.push((COMPARE_FILE.to_owned(), "Saved BOM file".to_owned()));
+        if !compare_options.iter().any(|(id, _)| *id == table.compare) {
+            table.compare = COMPARE_NONE.into();
+        }
+        let shown = table.shown(&mut self.session);
+        let (headers, mut rows, summary) = match &shown {
+            Ok((headers, rows, summary)) => (headers.clone(), rows.clone(), Ok(summary.clone())),
+            Err(error) => (Vec::new(), Vec::new(), Err(error.clone())),
         };
+        if table.sort.column().is_some_and(|column| column >= headers.len()) {
+            table.sort = ColumnSort::default();
+        }
         table.sort.apply(&mut rows, |cells, column| cells.get(column).map_or("", String::as_str));
         let entries: Vec<TableEntry> = rows
             .iter()
             .enumerate()
             .map(|(index, cells)| TableEntry { key: index.to_string(), cells: cells.clone(), selected: false, branch: None, nested: false })
             .collect();
-        let quantity: usize = rows.iter().filter_map(|cells| cells.last()?.parse::<usize>().ok()).sum();
         let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
         let build_options: Vec<(&str, String)> = builds.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
         let profile_options: Vec<(&str, String)> = profiles.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
         let row_options = [("parts", "Per part".to_owned()), ("grouped", "Grouped".to_owned())];
+        let compare_refs: Vec<(&str, String)> = compare_options.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
         let format_options: Vec<(&str, String)> = FORMATS.iter().map(|(key, label)| (*key, (*label).to_owned())).collect();
         let (idle, board) = (self.bom_save_idle(), self.bom_board().is_some());
-        let (mut export, mut assembly, mut close) = (false, false, false);
+        let (mut export, mut assembly, mut close, mut choose) = (false, false, false, false);
+        let choosing = self.bom_file.is_some();
+        let before = table.compare.clone();
         let closing = shell::dialog_width(ctx, "bom", "Bill of materials", 1040., |ui| {
             properties::named_choice(ui, "Build", "bom_build", &mut table.build, &build_options, crate::dialog_target!("bom", "build"));
-            properties::named_choice(ui, "Rows", "bom_rows", &mut table.rows, &row_options, crate::dialog_target!("bom", "rows"));
-            match &reply {
-                Ok(_) => {
-                    ui.label(format!("{} rows · {quantity} parts", rows.len()));
+            properties::named_choice(ui, "Compare", "bom_compare", &mut table.compare, &compare_refs, crate::dialog_target!("bom", "compare"));
+            if table.compare == COMPARE_FILE {
+                ui.horizontal(|ui| {
+                    choose = controls::named_button(ui, !choosing, "Choose file", crate::dialog_target!("bom", "compare_file")).clicked();
+                    ui.label(table.earlier.as_ref().map_or("No file chosen", |earlier| &earlier.name));
+                });
+            }
+            if !table.comparing() {
+                properties::named_choice(ui, "Rows", "bom_rows", &mut table.rows, &row_options, crate::dialog_target!("bom", "rows"));
+            }
+            match &summary {
+                Ok(summary) => {
+                    ui.label(summary);
+                }
+                Err(error) if table.compare == COMPARE_FILE && table.earlier.is_none() => {
+                    ui.label(shell::dim(error));
                 }
                 Err(error) => {
-                    ui.label(shell::error(error.to_string()));
+                    ui.label(shell::error(error));
                 }
             }
-            tables::sortable_table(ui, "bom_table", &header_refs, &mut table.sort, &entries, "No parts", 360.);
+            let empty = if table.comparing() { "No differences" } else { "No parts" };
+            tables::sortable_table(ui, "bom_table", &header_refs, &mut table.sort, &entries, empty, 360.);
             properties::named_choice(ui, "Format", "bom_format", &mut table.format, &format_options, crate::dialog_target!("bom", "format"));
             if board {
                 properties::named_choice(ui, "Profile", "bom_profile", &mut table.profile, &profile_options, crate::dialog_target!("bom", "profile"));
             }
             ui.horizontal(|ui| {
-                export = controls::named_button(ui, idle && reply.is_ok(), "Export file", crate::dialog_target!("bom", "export")).clicked();
+                export = controls::named_button(ui, idle && shown.is_ok(), "Export file", crate::dialog_target!("bom", "export")).clicked();
                 assembly = controls::named_button(ui, idle && board, "Export assembly ZIP", crate::dialog_target!("bom", "assembly")).clicked();
             });
             close = controls::named_button(ui, true, "Close", crate::dialog_target!("bom", "close")).clicked();
         });
+        if table.compare != before {
+            // The comparison has other columns than the BOM.
+            table.sort = ColumnSort::default();
+        }
+        if choose {
+            self.start_bom_file_choice(ctx);
+        }
         if export {
             self.message = self.start_bom_file(ctx, &table).err();
         }
@@ -156,11 +308,54 @@ impl PcbApp {
         }
     }
 
+    /// Ask for a BOM file saved earlier and read it without holding up the editor. The browser has
+    /// no file to ask for and says so.
+    fn start_bom_file_choice(&mut self, ctx: &egui::Context) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = ctx;
+            self.message = Some("Comparing with a saved file needs the desktop app.".into());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (send, result) = mpsc::sync_channel(1);
+            let ctx = ctx.clone();
+            let started = std::thread::Builder::new().name("bom-file".into()).spawn(move || {
+                let _ = send.send(pick_bom_file());
+                ctx.request_repaint();
+            });
+            match started {
+                Ok(_) => self.bom_file = Some(FileJob { project: self.session.history_root_revision(), result }),
+                Err(error) => self.message = Some(format!("Could not open the file chooser: {error}")),
+            }
+        }
+    }
+
+    /// Take a finished file choice into `table`, and drop a file chosen for another project.
+    fn poll_bom_file(&mut self, table: &mut Table) {
+        let project = self.session.history_root_revision();
+        table.earlier.take_if(|earlier| earlier.project != project);
+        let Some(job) = &self.bom_file else { return };
+        let picked = match job.result.try_recv() {
+            Ok(picked) => picked,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("The file chooser stopped before reporting its result.".into()),
+        };
+        let current = job.project == project;
+        self.bom_file = None;
+        match picked {
+            Ok(Some((name, text))) if current => table.earlier = Some(Earlier { name, text: text.into(), project }),
+            Ok(_) => {}
+            Err(error) => self.message = Some(error),
+        }
+    }
+
     /// Capture the shown table in the chosen format and start its save.
     fn start_bom_file(&mut self, ctx: &egui::Context, table: &Table) -> Result<(), String> {
-        let mut params = table.params();
+        let mut params = table.params().ok_or("Choose the BOM file to compare with.")?;
         params["format"] = json!(table.format);
-        let file = self.session.export_bom(&params).map_err(|error| error.to_string())?;
+        let file = if table.comparing() { self.session.export_bom_changes(&params) } else { self.session.export_bom(&params) };
+        let file = file.map_err(|error| error.to_string())?;
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.file_notice = None;
         self.fabrication_exports.start_file(ctx, board_outputs::Kind::Bom, file.name, file.bytes, directory)
@@ -185,6 +380,31 @@ impl PcbApp {
         self.file_notice = None;
         self.fabrication_exports.start(ctx, source, name, archive, directory)
     }
+}
+
+/// The desktop file chooser for a saved BOM.
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_bom_file() -> Picked {
+    let Some(path) = rfd::FileDialog::new().set_title("Compare with BOM").add_filter("BOM (CSV, TSV)", &["csv", "tsv"]).pick_file() else {
+        return Ok(None);
+    };
+    read_bom_file(&path).map(Some)
+}
+
+/// The name and text of a regular UTF-8 file no longer than a comparison reads.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn read_bom_file(path: &std::path::Path) -> Result<(String, String), String> {
+    if !std::fs::metadata(path).map_err(|error| error.to_string())?.is_file() {
+        return Err("Choose a CSV or TSV file.".into());
+    }
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_TEXT_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_TEXT_BYTES {
+        return Err(format!("A BOM file is at most {} MiB.", MAX_TEXT_BYTES >> 20));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "The BOM file isn't UTF-8 text. Export it again as CSV (UTF-8).".to_owned())?;
+    Ok((path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned()), text))
 }
 
 /// The placement profile choices: generic rows (an empty ID), then each assembly profile the

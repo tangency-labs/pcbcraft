@@ -955,6 +955,7 @@ fn assembly_cases(coverage: &mut Coverage) {
             ("project.set_model_storage", Revision, json!({"default":"embed","expected_revision":null})),
             ("project.bom", Payload("rows"), json!({"variant":variant})),
             ("project.export_bom", Payload("file"), json!({"variant":variant,"format":"csv"})),
+            ("project.compare_bom", Payload("changes"), json!({"variant":variant})),
         ],
     );
 }

@@ -1,0 +1,181 @@
+use super::super::tests::{LITE, Schematic, schematic};
+use super::{COMPARE_BOM, Side, compare, read};
+use crate::{
+    CommandError, EXPORT_BOM, PLACE_RESISTOR, Session,
+    board::assembly::{
+        tests::{apply, component_of},
+        variants::{CREATE_VARIANT, SET_VARIANT_OVERRIDES, SET_VARIANT_POPULATION},
+    },
+};
+use serde_json::{Value, json};
+
+fn changes(s: &mut Session, params: Value) -> Value {
+    s.execute(COMPARE_BOM, &params).unwrap()
+}
+
+fn saved(s: &mut Session, format: &str, grouped: bool) -> String {
+    let file = s.execute(EXPORT_BOM, &json!({"format":format,"grouped":grouped})).unwrap();
+    file["file"]["contents"].as_str().unwrap().to_owned()
+}
+
+/// The kind, designators before and designators after of every change.
+fn brief(reply: &Value) -> Vec<(String, String, String)> {
+    let references = |side: &Value| {
+        assert_eq!(side["quantity"], side["references"].as_array().unwrap().len());
+        side["references"].as_array().unwrap().iter().map(|text| text.as_str().unwrap()).collect::<Vec<_>>().join(",")
+    };
+    let entry = |change: &Value| (change["kind"].as_str().unwrap().to_owned(), references(&change["before"]), references(&change["after"]));
+    reply["changes"].as_array().unwrap().iter().map(entry).collect()
+}
+
+fn own(entries: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
+    entries.iter().map(|(kind, before, after)| ((*kind).into(), (*before).into(), (*after).into())).collect()
+}
+
+/// Two per-part CSV texts compared without a project.
+fn texts(before: &str, after: &str) -> Vec<(String, String, String)> {
+    let side = |text| Side::new(read(text).unwrap()).unwrap();
+    brief(&json!({"changes": compare(side(before), side(after)).reply().1}))
+}
+
+/// A variant with one part left out and one value changed gives exactly those two differences:
+/// a smaller quantity and a changed part that names the field. A build compared with itself
+/// gives none, and the comparison edits nothing.
+#[test]
+fn a_variant_differs_from_base_by_its_own_choices() {
+    let Schematic { mut s, parts: [_, r2, r3] } = schematic();
+    apply(&mut s, CREATE_VARIANT, json!({"variant":LITE,"name":"Lite"}));
+    apply(&mut s, SET_VARIANT_POPULATION, json!({"variant":LITE,"population":{r2: false}}));
+    apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{r3: {"value":"5k1"}}}));
+    let revision = s.revision();
+    let reply = changes(&mut s, json!({"variant":LITE}));
+    assert_eq!(brief(&reply), own(&[("quantity", "R1,R2", "R1"), ("changed", "R3", "R3")]));
+    assert_eq!(reply["same"], false);
+    assert_eq!(reply["counts"], json!({"added":0,"removed":0,"changed":1,"quantity":1,"designators":0,"renumbered":0}));
+    assert_eq!(reply["changes"][1]["fields"], json!([{"column":"Value","before":"4k7","after":"5k1"}]));
+    assert_eq!(reply["changes"][0]["cells"]["MPN"], "RC0402FR-0710KL");
+    assert!(reply.get("file").is_none());
+
+    let back = changes(&mut s, json!({"before_variant":LITE}));
+    assert_eq!(brief(&back), own(&[("quantity", "R1", "R1,R2"), ("changed", "R3", "R3")]));
+    for params in [json!({}), json!({"variant":LITE,"before_variant":LITE})] {
+        let same = changes(&mut s, params);
+        assert_eq!((&same["same"], &same["changes"]), (&json!(true), &json!([])));
+    }
+    assert_eq!(s.revision(), revision);
+}
+
+/// The exported list names the later build and holds one row per difference, with the quantities
+/// last; a workbook comes as base64.
+#[test]
+fn the_changes_export_as_a_file() {
+    let Schematic { mut s, parts: [_, r2, r3] } = schematic();
+    apply(&mut s, CREATE_VARIANT, json!({"variant":LITE,"name":"Lite"}));
+    apply(&mut s, SET_VARIANT_POPULATION, json!({"variant":LITE,"population":{r2: false}}));
+    apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{r3: {"value":"5k1"}}}));
+    let file = changes(&mut s, json!({"variant":LITE,"format":"csv"}))["file"].clone();
+    assert_eq!((&file["name"], &file["encoding"]), (&json!("Sensor-Lite-BOM_Changes.csv"), &json!("utf-8")));
+    let contents = file["contents"].as_str().unwrap();
+    let lines: Vec<_> = contents.split_terminator("\r\n").collect();
+    assert_eq!(
+        lines[0],
+        "Change,References before,References after,What changed,Value,Footprint,Manufacturer,MPN,Datasheet,Description,LCSC,Quantity before,Quantity after,Difference"
+    );
+    assert!(lines[1].starts_with("Quantity changed,\"R1,R2\",R1,Removed R2,10k,") && lines[1].ends_with(",2,1,-1"), "{contents}");
+    assert!(lines[2].starts_with("Part changed,R3,R3,Value: 4k7 -> 5k1,5k1,") && lines[2].ends_with(",1,1,0"), "{contents}");
+    assert_eq!(lines.len(), 3);
+    assert_eq!(changes(&mut s, json!({"variant":LITE,"format":"xlsx"}))["file"]["encoding"], "base64");
+}
+
+/// Every text format this project saves compares as the same BOM until the project changes; a
+/// part added since then is one added line, or one more of a part already listed.
+#[test]
+fn a_saved_bom_is_the_earlier_side() {
+    let Schematic { mut s, .. } = schematic();
+    let files: Vec<_> = [("csv", false), ("csv", true), ("tsv", false), ("tsv", true)].map(|(format, grouped)| saved(&mut s, format, grouped)).into();
+    for text in &files {
+        assert_eq!(changes(&mut s, json!({"before_bom":text}))["same"], true, "{text}");
+    }
+    for value in ["4k7", "1M"] {
+        let x = if value == "1M" { 40_000_000 } else { 30_000_000 };
+        apply(&mut s, PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
+        let symbol = s.project().unwrap().symbols().last().unwrap().id();
+        apply(&mut s, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"value":value}));
+        assert!(!component_of(&s, &symbol).is_empty());
+    }
+    for text in &files {
+        let reply = changes(&mut s, json!({"before_bom":text}));
+        assert_eq!(brief(&reply), own(&[("quantity", "R3", "R3,R4"), ("added", "", "R5")]), "{text}");
+    }
+}
+
+/// New designators on the same parts are one renumbered row, not parts added and removed, and
+/// stay apart from a real change of the same line.
+#[test]
+fn renumbered_designators_are_told_apart() {
+    let head = "Reference,Value,Component ID,Quantity\n";
+    let before = format!("{head}R1,10k,component-1,1\nR2,10k,component-2,1\nC1,1u,component-3,1\n");
+    let after = format!("{head}R11,10k,component-1,1\nR12,10k,component-2,1\nC1,1u,component-3,1\n");
+    assert_eq!(texts(&before, &after), own(&[("renumbered", "R1,R2", "R11,R12")]));
+    // Two swapped designators on equal parts changed nothing else.
+    let swapped = format!("{head}R2,10k,component-1,1\nR1,10k,component-2,1\nC1,1u,component-3,1\n");
+    assert_eq!(texts(&before, &swapped), own(&[("renumbered", "R1,R2", "R1,R2")]));
+    let side = |text: &str| Side::new(read(text).unwrap()).unwrap();
+    let comparison = compare(side(&before), side(&swapped));
+    assert_eq!(comparison.reply().1[0]["renamed"], json!([{"before":"R1","after":"R2"},{"before":"R2","after":"R1"}]));
+    assert_eq!(comparison.table().1[0][3], "R1 -> R2; R2 -> R1");
+    let more = format!("{after}R13,10k,component-4,1\n");
+    assert_eq!(texts(&before, &more), own(&[("quantity", "R1,R2", "R11,R12,R13"), ("renumbered", "R1,R2", "R11,R12")]));
+    // Copies edited apart gave one ID to a resistor and a capacitor: two separate parts.
+    let resistor = format!("{before}R3,1M,component-4,1\n");
+    let capacitor = format!("{before}C2,10n,component-4,1\n");
+    assert_eq!(texts(&resistor, &capacitor), own(&[("added", "", "C2"), ("removed", "R3", "")]));
+}
+
+/// Parts that trade values keep every quantity but change designators; a line whose parts went to
+/// two new lines pairs with the one that took most of them.
+#[test]
+fn moved_parts_pair_with_the_line_most_of_them_joined() {
+    let head = "Reference,Value,DNP,Quantity\n";
+    let before = format!("{head}R1,10k,,1\nR2,1k,,1\n");
+    let after = format!("{head}R1,1k,,1\nR2,10k,,1\n");
+    assert_eq!(texts(&before, &after), own(&[("designators", "R2", "R1"), ("designators", "R1", "R2")]));
+    let before = format!("{head}R1,10k,,1\nR2,10k,,1\nR3,10k,,1\nR4,5k,DNP,1\n");
+    let after = format!("{head}R1,22k,,1\nR2,12k,,1\nR3,12k,,1\nR4,5k,DNP,1\n");
+    assert_eq!(texts(&before, &after), own(&[("added", "", "R1"), ("changed", "R1,R2,R3", "R2,R3")]));
+}
+
+/// A spreadsheet's byte order mark, semicolons and short rows are read, the quote that guards a
+/// formula-like cell is dropped, and a column only one side has counts as blank on the other.
+#[test]
+fn a_file_saved_again_by_a_spreadsheet_still_reads() {
+    let before = "\u{feff}References;Value;MPN;Quantity\r\n\"R1,R2\";'=1+1;\"a\"\"b;c\";2\r\n";
+    let after = "Reference,value,MPN,Rating,Quantity\nR1,'=1+1,\"a\"\"b;c\",,1\nR2,'=1+1,\"a\"\"b;c\",1%,1\n";
+    let side = |text| Side::new(read(text).unwrap()).unwrap();
+    let comparison = compare(side(before), side(after));
+    assert_eq!(brief(&json!({"changes": comparison.reply().1})), own(&[("quantity", "R1,R2", "R1"), ("added", "", "R2")]));
+    assert_eq!(comparison.columns, ["value", "MPN", "Rating"]);
+    assert_eq!(comparison.changes[0].cells, ["=1+1", "a\"b;c", ""]);
+}
+
+/// Text that isn't a BOM is refused with its reason, as are two earlier sides at once.
+#[test]
+fn unreadable_files_are_refused_with_the_reason() {
+    let Schematic { mut s, .. } = schematic();
+    for (text, reason) in [
+        ("", "It is empty."),
+        ("Part,Count\nR1,1\n", "It has no Reference column. Choose a BOM saved from the BOM table."),
+        ("Reference,Value\nR1,1k\n", "It has no Quantity column. Choose a BOM saved from the BOM table."),
+        ("Reference,Quantity\nR1,1\n", "It has no Value column. Choose a BOM saved from the BOM table."),
+        ("Reference,Value,value,Quantity\nR1,1k,1k,1\n", "It has two \"value\" columns."),
+        ("References,Value,Quantity\n\"R1,R2\",1k,3\n", "R1,R2 has 2 designators but a quantity of \"3\"."),
+        ("Reference,Value,Quantity\nR1,1k,1,9\n", "Line 2 has more cells than the header."),
+        ("Reference,Value,Quantity\n\"R1,1k,1\n", "Line 2 has a misplaced double quote."),
+    ] {
+        let error = s.execute(COMPARE_BOM, &json!({"before_bom":text})).unwrap_err();
+        assert_eq!(error, CommandError::InvalidParams(format!("Could not read the BOM file. {reason}")), "{text}");
+    }
+    apply(&mut s, CREATE_VARIANT, json!({"variant":LITE,"name":"Lite"}));
+    let both = s.execute(COMPARE_BOM, &json!({"before_bom":"x","before_variant":LITE})).unwrap_err();
+    assert_eq!(both, CommandError::InvalidParams("give `before_variant` or `before_bom`, not both".into()));
+}

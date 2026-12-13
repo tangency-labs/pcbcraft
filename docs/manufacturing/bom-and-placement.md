@@ -231,6 +231,39 @@ manufacturer record and any pinned 3D model record) in the project, as it does f
 the parts placed in the design. A reopened project lists and exports the variant
 without the source library. Desktop recovery keeps them the same way.
 
+## Compare two BOMs
+
+**Compare** in the BOM table lists what changed instead of the BOM itself, so a buyer sees
+what a new build needs that the last one did not. Choose the new build as the **Build**,
+then compare it with:
+
+- **Base** or another variant of the project; or
+- **Saved BOM file**: a CSV or TSV file saved from the BOM table or the assembly ZIP earlier,
+  per part or grouped, read with **Choose file**. Save a BOM with each order and it can be
+  compared with any later state of the project. A file that a spreadsheet saved again, with
+  semicolons or a byte order mark, is read too. Choosing a file needs the desktop app.
+
+Both sides are read as the grouped BOM lists them: only fitted parts, with equal parts on
+one line. Each row is one difference:
+
+| Change | Meaning |
+| --- | --- |
+| **Added**, **Removed** | A line only one side has |
+| **Part changed** | The parts of a line now have other values; **What changed** names each field with its old and new text. The quantity may differ as well |
+| **Quantity changed** | The same part, another count, with the designators added and removed |
+| **Designators changed** | The same part and count, used in other places of the design |
+| **Renumbered** | The same parts of the design under new designators; nothing else about them changed |
+
+When the parts of one line went to several new lines, the line that took most of them is the
+changed one and the others are added. Parts are matched by their component ID and then by
+designator. A grouped file has no component IDs, so compare with a per-part file to have
+renumbered designators told apart.
+
+The columns after that are the part's cells and the two quantities with their difference.
+Substitution notes are not compared; a substitute shows through its value, package and part
+number. **Export file** saves the shown list in the chosen format as
+`<project>[-<variant>]-BOM_Changes`.
+
 ## When the export is refused
 
 The BOM table and its file exports never need the board. For the assembly ZIP, the
@@ -252,6 +285,15 @@ optional `variant`. `project.export_bom` takes a required `format` (`csv`, `tsv`
 suggested `name`, its `encoding` (`utf-8`, or `base64` for `xlsx`) and its
 `contents`. The caller writes the file. Neither needs a board; both are read
 commands, so read-only sessions may run them and `inspect: false` keeps the result.
+
+`project.compare_bom` returns [the changes](#compare-two-boms) between an earlier build and
+`variant`. The earlier build is `before_variant` (absent or `null` is Base) or, with
+`before_bom`, the text of a saved CSV or TSV BOM of at most 8 MiB. The reply has `same`,
+`counts` per kind and `changes`, each with its `kind` (`added`, `removed`, `changed`,
+`quantity`, `designators` or `renumbered`), `before` and `after` (`references` and
+`quantity`) and the line's `cells`; a changed line also lists `fields` with `column`,
+`before` and `after`, and a renumbered one `renamed`. An optional `format` adds the list as a
+`file`, as `project.export_bom` returns it. It is a read command too.
 
 `pcb.export_assembly` takes an optional `board` and an optional `variant`, the
 variant ID; absent or `null` exports Base. An unknown variant is refused as

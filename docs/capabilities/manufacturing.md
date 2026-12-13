@@ -42,6 +42,8 @@
 - **BOM table** from **Analyze → Reports → BOM** in both design workspaces, with or without a
   board: per part or grouped, for Base or a variant, sortable, and saved as CSV, TSV, XLSX or
   HTML; agents read the same rows with `project.bom` and the files with `project.export_bom`.
+  **Compare** lists what changed since another build or a BOM file saved earlier, with
+  quantities, changed parts and renumbered designators apart (`project.compare_bom`).
   See [BOM and placement files](../manufacturing/bom-and-placement.md).
 - **BOM and placement ZIP** from the BOM table's **Export assembly ZIP**
   and [`pcb.export_assembly`](../manufacturing/bom-and-placement.md): a per-part BOM, a grouped
