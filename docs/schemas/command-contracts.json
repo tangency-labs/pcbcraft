@@ -9841,7 +9841,7 @@
                           "dk_source": {
                             "enum": [
                               "request",
-                              "stackup_mask_965"
+                              "stackup_mask"
                             ],
                             "type": "string"
                           },
@@ -9853,7 +9853,7 @@
                           "height_source": {
                             "enum": [
                               "request",
-                              "stackup_mask_965"
+                              "stackup_mask"
                             ],
                             "type": "string"
                           }

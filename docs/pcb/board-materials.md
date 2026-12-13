@@ -43,8 +43,9 @@ and Cancel discards it.
 No electrical value, supplier property or manufacturing qualification is inferred.
 [`pcb.estimate_impedance`](impedance.md) reads the outer dielectric, copper and
 [solder mask](#solder-mask-entries) entries for an outer-layer microstrip estimate.
-The [read-only `pcb.calculate_impedance` interface](../capabilities/pcb.md) can resolve
-inputs from pinned reports but does not yet calculate a number.
+The [read-only `pcb.calculate_impedance` interface](../capabilities/pcb.md) shares
+the same report contract (`status`, `reasons`, `inputs`, `method`, `estimate`) and can
+resolve inputs from pinned reports, but does not yet register a numeric solver.
 Other impedance calculations and manufacturing-profile/rule editors remain follow-up work.
 The standalone [fabrication profile document and codec](../formats/fabrication-profiles.md)
 are available. Attaching, adopting and pinning profiles on a board remain planned. See

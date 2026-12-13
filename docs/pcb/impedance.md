@@ -103,6 +103,12 @@ error bound by default.
 
 ## Report
 
+`pcb.estimate_impedance` and the general-purpose `pcb.calculate_impedance`
+interface share this report contract (`version`, `board`, `status`, `reasons`,
+`inputs`, `method`, and `estimate` only when a number exists);
+`pcb.calculate_impedance` also carries `qualified` and `external` states, its
+typed `cross_section`, `trial`, and structured `missing_inputs`.
+
 `impedance` carries:
 
 - `status`: `estimated`, `missing_input` or `unsupported`, with `reasons`.

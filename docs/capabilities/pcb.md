@@ -111,30 +111,33 @@
   `inverse_gap` requires a differential topology with `width_nm` and `target_zdiff_milliohm`. A missing
   or invalid request parameter, such as `width_nm` in `forward` mode or an inverse target, is refused
   with an invalid-parameters error naming it. Missing or ambiguous stackup, material or cover inputs
-  return `unresolved`, with each one named and no number. A request gives either `cross_section` or
-  `signal_layer`, `reference_layers` and `topology`, never both; the published schema states the two forms.
-  Surface microstrip requires an outer signal layer; stripline references must bracket the signal.
-  Each reference must be separated from the signal by exactly one dielectric gap and no copper.
-  Stripline provenance identifies each reference and gap by physical side, with separate heights;
-  symmetric stripline requires equal heights. Crossed spans and embedded microstrip (which needs
-  the other side's dielectric model) do not reach a solver. Even with complete supported inputs,
-  the command currently returns `unsupported`: this interface does not yet ship a numeric solver.
-  A complete result returns the typed `cross_section` it used: signal copper thickness, Dk, one
-  dielectric span per reference side, and for surface topologies the cover. Pass that
-  `cross_section` back with a new `width_nm` or `gap_nm` to try another trial without resolving the
-  stackup again; it replaces `signal_layer`, `reference_layers`, `topology`, `selector` and the cover
-  inputs, and a missing or invalid field is refused by name. Over a surface signal the cover height
-  and Dk come from `cover_height_nm` and `cover_dk_millionths` when given (source `request`),
-  otherwise from that side's solder mask recorded in the [stackup](../pcb/board-materials.md)
-  (source `stackup_mask_965`); an unrecorded mask is `unresolved`, never zero. A cover value that is
-  known keeps its value and source in `inputs.cover` even while the other is missing. Set `uncoated` to
-  declare a bare surface. Each result has one `status`: `calculated` (a built-in estimate),
-  `qualified` (field-solved for this cross-section), `external` (an imported value), `unresolved` or
-  `unsupported`; only the first three carry a number. Its `method` block lists the method's name,
-  sources, assumptions, numeric error limits, supported structures, validity range, accuracy and the
-  laminate-to-cover rule; a structure the method does not list is `unsupported` without running it,
-  and a section the method reports outside its validity range is `unsupported` with no number.
-  An optional `model` input is returned separately as `requested_model`; it does not select a method.
+  return `missing_input` with `reasons`, structured `missing_inputs` and no `estimate`. A request gives
+  either `cross_section` or `signal_layer`, `reference_layers` and `topology`, never both; the published
+  schema states the two forms. Surface microstrip requires an outer signal layer; stripline references
+  must bracket the signal. Each reference must be separated from the signal by exactly one dielectric
+  gap and no copper. Stripline provenance identifies each reference and gap by physical side, with
+  separate heights; symmetric stripline requires equal heights. Crossed spans and embedded microstrip
+  (which needs the other side's dielectric model) do not reach a solver. Even with complete supported
+  inputs, the command currently returns `unsupported`: this interface does not yet ship a numeric
+  solver. A complete result returns the typed `cross_section` it used: signal copper thickness, Dk, one
+  dielectric span per reference side, and for surface topologies the cover. Pass that `cross_section`
+  back with a new `width_nm` or `gap_nm` to try another trial without resolving the stackup again; it
+  replaces `signal_layer`, `reference_layers`, `topology`, `selector` and the cover inputs, and a
+  missing or invalid field is refused by name. Over a surface signal the cover height and Dk come from
+  `cover_height_nm` and `cover_dk_millionths` when given (source `request`), otherwise from that side's
+  solder mask recorded in the [stackup](../pcb/board-materials.md) (source `stackup_mask`, rule
+  `recorded_mask_thickness_as_cover_over_copper`); an unrecorded mask is `missing_input`, never zero.
+  A cover value that is known keeps its value and source in `inputs.cover` (with `source: "unknown"`)
+  even while the other is missing. Set `uncoated` to declare a bare surface (`inputs.cover.source: "none"`).
+  `pcb.calculate_impedance` shares the same result contract as `pcb.estimate_impedance` (`version`,
+  `board`, `status`, `reasons`, `inputs`, `method`, `estimate`): `status` is one of `estimated` (a
+  built-in closed-form estimate), `qualified` (field-solved for this cross-section), `external` (an
+  imported value), `missing_input` or `unsupported`; only the first three carry an `estimate`. Its
+  `method` block lists the method's name, sources, assumptions, scope/validity, numeric error limits,
+  supported structures, accuracy and the laminate-to-cover rule; a structure the method does not list
+  is `unsupported` without running it, and a section the method reports outside its validity range is
+  `unsupported` with no `estimate`. An optional `model` input is returned separately as
+  `requested_model`; it does not select a method.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
   per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
   nets, from the accepted ratsnest, read-only, so

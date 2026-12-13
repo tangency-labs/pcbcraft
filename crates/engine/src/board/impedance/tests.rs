@@ -125,19 +125,20 @@ fn missing_dk_returns_unresolved_with_no_number() {
     assert!(Arc::ptr_eq(&before_snapshot, &fixture.session.snapshot().unwrap()));
 
     let imp = &reply["impedance"];
-    assert_eq!(imp["status"], "unresolved");
+    assert_eq!(imp["version"], REPORT_VERSION);
+    assert_eq!(imp["board"]["board"], json!(fixture.board));
+    assert_eq!(imp["status"], "missing_input");
     assert_eq!(imp["unverified"], true);
     assert_eq!(imp["label"], UNVERIFIED_LABEL);
-    assert!(imp.get("z0_ohm").is_none());
-    assert!(imp.get("zdiff_ohm").is_none());
-    assert!(imp.get("width_nm").is_none());
-    assert!(imp.get("gap_nm").is_none());
-    assert!(imp["inputs"].get("dk_millionths").is_none());
-    assert_eq!(imp["unresolved"][0]["kind"], "missing_dielectric_report");
-    assert_eq!(imp["unresolved"][0]["stratum_id"], json!(fixture.gap));
-    assert_eq!(imp["unresolved"][0]["material"], json!(mat_ref));
+    assert!(imp.get("estimate").is_none());
+    assert!(imp["reasons"].as_array().is_some_and(|reasons| !reasons.is_empty()));
+    assert_eq!(imp["inputs"]["substrate_dk"]["dk_millionths"], Value::Null);
+    assert_eq!(imp["inputs"]["substrate_dk"]["source"], "unknown");
+    assert_eq!(imp["missing_inputs"][0]["kind"], "missing_dielectric_report");
+    assert_eq!(imp["missing_inputs"][0]["stratum_id"], json!(fixture.gap));
+    assert_eq!(imp["missing_inputs"][0]["material"], json!(mat_ref));
 
-    // A Df-only report (no Dk) must also return unresolved with no number.
+    // A Df-only report (no Dk) must also return missing_input with no estimate.
     let df_only = material_with_reports("FR4-DfOnly", vec![dielectric_report(None, Some(15_000), Some(1_000_000_000))]);
     let df_ref = df_only.reference();
     setup_json["materials"] = json!([df_only]);
@@ -160,10 +161,10 @@ fn missing_dk_returns_unresolved_with_no_number() {
         )
         .unwrap();
     let imp_df = &reply_df["impedance"];
-    assert_eq!(imp_df["status"], "unresolved");
-    assert!(imp_df.get("z0_ohm").is_none());
-    assert_eq!(imp_df["unresolved"][0]["kind"], "missing_dk_value");
-    assert_eq!(imp_df["unresolved"][0]["material"], json!(df_ref));
+    assert_eq!(imp_df["status"], "missing_input");
+    assert!(imp_df.get("estimate").is_none());
+    assert_eq!(imp_df["missing_inputs"][0]["kind"], "missing_dk_value");
+    assert_eq!(imp_df["missing_inputs"][0]["material"], json!(df_ref));
 
     let unselected = fixture
         .session
@@ -175,8 +176,8 @@ fn missing_dk_returns_unresolved_with_no_number() {
             }),
         )
         .unwrap();
-    assert_eq!(unselected["impedance"]["unresolved"][0]["kind"], "missing_dk_value");
-    assert!(unselected["impedance"].get("z0_ohm").is_none());
+    assert_eq!(unselected["impedance"]["missing_inputs"][0]["kind"], "missing_dk_value");
+    assert!(unselected["impedance"].get("estimate").is_none());
 }
 
 /// Missing dielectric thickness, missing copper thickness and mixed-ply prepreg gaps with no
@@ -213,9 +214,11 @@ fn missing_thickness_and_mixed_ply_return_unresolved_with_no_number() {
         )
         .unwrap();
     let imp = &reply["impedance"];
-    assert_eq!(imp["status"], "unresolved");
-    assert!(imp.get("z0_ohm").is_none());
-    let kinds: Vec<&str> = imp["unresolved"].as_array().unwrap().iter().map(|entry| entry["kind"].as_str().unwrap()).collect();
+    assert_eq!(imp["status"], "missing_input");
+    assert!(imp.get("estimate").is_none());
+    assert_eq!(imp["inputs"]["copper_thickness_nm"], json!({"value": null, "source": "unknown"}));
+    assert_eq!(imp["inputs"]["height_nm"], json!({"value": null, "source": "unknown"}));
+    let kinds: Vec<&str> = imp["missing_inputs"].as_array().unwrap().iter().map(|entry| entry["kind"].as_str().unwrap()).collect();
     assert!(kinds.contains(&"missing_copper_thickness"), "{kinds:?}");
     assert!(kinds.contains(&"missing_dielectric_thickness"), "{kinds:?}");
     assert!(kinds.contains(&"mixed_ply_no_combining_rule"), "{kinds:?}");
@@ -257,9 +260,9 @@ fn ambiguous_dk_reports_require_explicit_selector_and_explicit_match_populates_p
             }),
         )
         .unwrap();
-    assert_eq!(ambiguous["impedance"]["status"], "unresolved");
-    assert_eq!(ambiguous["impedance"]["unresolved"][0]["kind"], "ambiguous_dielectric_report");
-    assert!(ambiguous["impedance"].get("z0_ohm").is_none());
+    assert_eq!(ambiguous["impedance"]["status"], "missing_input");
+    assert_eq!(ambiguous["impedance"]["missing_inputs"][0]["kind"], "ambiguous_dielectric_report");
+    assert!(ambiguous["impedance"].get("estimate").is_none());
 
     // Selecting 10 GHz uniquely resolves Dk 4.05 and populates full provenance; base interface
     // returns unsupported (no closed-form model registered yet) with no guessed number.
@@ -282,14 +285,22 @@ fn ambiguous_dk_reports_require_explicit_selector_and_explicit_match_populates_p
     assert_eq!(imp["status"], "unsupported");
     assert_eq!(imp["unverified"], true);
     assert_eq!(imp["label"], UNVERIFIED_LABEL);
-    assert!(imp.get("z0_ohm").is_none());
-    assert_eq!(imp["inputs"]["dk_millionths"], 4_050_000);
+    assert!(imp.get("estimate").is_none());
+    assert!(imp["reasons"].as_array().is_some_and(|reasons| !reasons.is_empty()));
+    assert_eq!(imp["inputs"]["substrate_dk"]["dk_millionths"], 4_050_000);
+    assert_eq!(imp["inputs"]["substrate_dk"]["source"], "stackup");
+    assert_eq!(imp["inputs"]["copper_thickness_nm"]["value"], 35_000);
+    assert_eq!(imp["inputs"]["height_nm"]["value"], 180_000);
+    assert_eq!(imp["inputs"]["cover"]["source"], "stackup_mask");
+    assert_eq!(imp["inputs"]["cover"]["rule"], MASK_RULE);
+    assert_eq!(imp["inputs"]["cover"]["thickness_nm"], 20_000);
+    assert_eq!(imp["inputs"]["cover"]["dk_millionths"], 3_800_000);
     assert_eq!(imp["inputs"]["dielectric_gaps"][0]["frequency_hz"], 10_000_000_000u64);
     assert_eq!(imp["inputs"]["dielectric_gaps"][0]["material_refs"], json!([mat_ref]));
     assert_eq!(imp["section_source"], "board_stackup");
     assert_eq!(
         imp["cross_section"]["cover"],
-        json!({"coated": {"height_nm": 20_000, "height_source": "stackup_mask_965", "dk_millionths": 3_800_000, "dk_source": "stackup_mask_965"}})
+        json!({"coated": {"height_nm": 20_000, "height_source": "stackup_mask", "dk_millionths": 3_800_000, "dk_source": "stackup_mask"}})
     );
     assert_eq!(imp["method"]["cover_rule"], LAMINATE_TO_COVER_RULE);
 }
@@ -298,7 +309,11 @@ fn ambiguous_dk_reports_require_explicit_selector_and_explicit_match_populates_p
 fn stub_method() -> MethodBlock {
     MethodBlock {
         name: "stub-microstrip (test only)".to_owned(),
+        topology: None,
+        formula: Some("synthetic constant stub".to_owned()),
         sources: vec!["unit test fixture".to_owned()],
+        scope: Some(json!({"width_to_height": [0.5, 5.0]})),
+        sampled_deviation: None,
         assumptions: vec!["synthetic constant result".to_owned()],
         error_limits: Some(ErrorLimits { max_relative_error_ppm: 50_000, reference: "unit test fixture".to_owned() }),
         supported_structures: Topology::ALL.to_vec(),
@@ -313,6 +328,7 @@ fn stub_method() -> MethodBlock {
     }
 }
 
+/// Synthetic solver for tests: returns 50 ohms inside 0.5 <= w/h <= 5.0 and `unsupported` outside.
 struct StubRangeSolver;
 
 impl ImpedanceSolver for StubRangeSolver {
@@ -332,9 +348,9 @@ impl ImpedanceSolver for StubRangeSolver {
             };
         }
         SolverOutput {
-            status: Some(CalculationStatus::Calculated),
+            status: Some(CalculationStatus::Estimated),
             in_range: Some(true),
-            z0_ohm: Some(50.0),
+            z0_ohms: Some(50.0),
             width_nm: trial.width_nm,
             ..SolverOutput::default()
         }
@@ -342,7 +358,7 @@ impl ImpedanceSolver for StubRangeSolver {
 }
 
 /// Pluggable solver implementations receive the resolved cross-section, carry full provenance,
-/// the method block and disclaimers on `calculated`, and return `unsupported` with no number when
+/// the method block and disclaimers on `estimated`, and return `unsupported` with no estimate when
 /// out of range. The returned cross-section is reused with only the width changed.
 #[test]
 fn pluggable_solver_interface_supports_calculated_and_out_of_range_unsupported() {
@@ -374,7 +390,8 @@ fn pluggable_solver_interface_supports_calculated_and_out_of_range_unsupported()
         uncoated: false,
     };
     let ok = calculate_impedance(setup, &in_range_req, &StubRangeSolver).unwrap();
-    assert_eq!(ok.status, CalculationStatus::Calculated);
+    assert_eq!(ok.status, CalculationStatus::Estimated);
+    assert!(ok.reasons.is_empty());
     assert_eq!(ok.version, REPORT_VERSION);
     assert_eq!(ok.method.name, "stub-microstrip (test only)");
     assert_eq!(ok.method.supported_structures, Topology::ALL.to_vec());
@@ -382,9 +399,10 @@ fn pluggable_solver_interface_supports_calculated_and_out_of_range_unsupported()
     assert_eq!(ok.requested_model.as_deref(), Some("caller preference"));
     assert!(ok.unverified);
     assert_eq!(ok.label, UNVERIFIED_LABEL);
-    assert_eq!(ok.z0_ohm, Some(50.0));
+    assert_eq!(ok.estimate.as_ref().and_then(|est| est.z0_ohms), Some(50.0));
     assert_eq!(ok.method.validity.in_range, Some(true));
-    assert_eq!(ok.inputs.as_ref().unwrap().dk_millionths, Some(4_200_000));
+    assert_eq!(ok.inputs.substrate_dk.dk_millionths, Some(4_200_000));
+    assert_eq!(ok.inputs.substrate_dk.source, "stackup");
     assert_eq!(ok.section_source, SectionSource::BoardStackup);
     assert_eq!(ok.trial, in_range_req.trial());
     let (lower, upper) = ok.method.error_limits.as_ref().unwrap().interval(50.0).unwrap().endpoints();
@@ -393,20 +411,22 @@ fn pluggable_solver_interface_supports_calculated_and_out_of_range_unsupported()
     let out_of_range_req = ImpedanceRequest { width_nm: Some(2_000_000), ..in_range_req.clone() };
     let unsupported = calculate_impedance(setup, &out_of_range_req, &StubRangeSolver).unwrap();
     assert_eq!(unsupported.status, CalculationStatus::Unsupported);
-    assert_eq!(unsupported.z0_ohm, None);
+    assert!(unsupported.estimate.is_none());
     assert_eq!(unsupported.method.validity.in_range, Some(false));
-    assert!(unsupported.unsupported_reason.is_some());
+    assert!(!unsupported.reasons.is_empty());
 
     // Confirm once, then vary one input: the returned cross-section with only the width changed
-    // gives the same answer as resolving the stackup again.
+    // gives the same answer as resolving the stackup again, and still reports `inputs`.
     let section = ok.cross_section.clone().unwrap();
     let varied = calculate_cross_section(&section, &out_of_range_req.trial(), &StubRangeSolver).unwrap();
     assert_eq!(varied.status, CalculationStatus::Unsupported);
     assert_eq!(varied.cross_section.as_ref(), Some(&section));
     assert_eq!(varied.section_source, SectionSource::Request);
-    assert!(varied.inputs.is_none());
+    assert_eq!(varied.inputs.copper_thickness_nm.source, "request");
+    assert_eq!(varied.inputs.substrate_dk.source, "request");
+    assert_eq!(varied.inputs.cover.as_ref().map(|c| c.source.as_str()), Some("stackup_mask"));
     let again = calculate_cross_section(&section, &in_range_req.trial(), &StubRangeSolver).unwrap();
-    assert_eq!((again.status, again.z0_ohm, again.width_nm), (ok.status, ok.z0_ohm, ok.width_nm));
+    assert_eq!((again.status, &again.estimate), (ok.status, &ok.estimate));
 }
 
 /// Record exactly what the numerically capable stub sees, including any unexpected dispatch.
@@ -493,7 +513,7 @@ fn requested_model_is_separate_on_unresolved_and_unsupported_results() {
     let mut request = forward_request(layers[0], vec![layers[1]], Topology::SurfaceMicrostrip);
     request.model = Some("Hammerstad-Jensen 1980".to_owned());
     let mut params = serde_json::to_value(request).unwrap();
-    for (selector, status) in [(json!({"frequency_hz": 1}), "unresolved"), (json!({"report_index": 0}), "unsupported")] {
+    for (selector, status) in [(json!({"frequency_hz": 1}), "missing_input"), (json!({"report_index": 0}), "unsupported")] {
         params["selector"] = selector;
         let reply = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();
         let result = &reply["impedance"];
@@ -502,9 +522,8 @@ fn requested_model_is_separate_on_unresolved_and_unsupported_results() {
         assert_eq!(result["requested_model"], "Hammerstad-Jensen 1980");
         assert_eq!(result["method"]["validity"]["checked"], false);
         assert!(result["method"].get("accuracy").is_none(), "{status}: unexpected accuracy");
-        for output in ["z0_ohm", "zdiff_ohm", "width_nm", "gap_nm"] {
-            assert!(result.get(output).is_none(), "{status}: unexpected {output}");
-        }
+        assert!(result.get("estimate").is_none(), "{status}: unexpected estimate");
+        assert!(result["reasons"].as_array().is_some_and(|reasons| !reasons.is_empty()), "{status}: expected reasons");
     }
     params.as_object_mut().unwrap().remove("model");
     let omitted = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();
@@ -730,12 +749,12 @@ fn differential_inverse_width_positive_dimensions_and_u32_report_index_bounds() 
     let diff_cmd_reply = session.execute(CALCULATE_IMPEDANCE, &diff_params).unwrap();
     assert_eq!(diff_cmd_reply["impedance"]["status"], "unsupported");
 
-    // Portable u32 selector.report_index boundary: u32::MAX yields Unresolved, u32::MAX + 1 is InvalidParams.
+    // Portable u32 selector.report_index boundary: u32::MAX yields missing_input, u32::MAX + 1 is InvalidParams.
     let mut boundary_params = serde_json::to_value(&valid_se_inv_width).unwrap();
     boundary_params["selector"] = json!({"report_index": u32::MAX});
     let max_u32_reply = session.execute(CALCULATE_IMPEDANCE, &boundary_params).unwrap();
-    assert_eq!(max_u32_reply["impedance"]["status"], "unresolved");
-    assert_eq!(max_u32_reply["impedance"]["unresolved"][0]["kind"], "missing_dielectric_report");
+    assert_eq!(max_u32_reply["impedance"]["status"], "missing_input");
+    assert_eq!(max_u32_reply["impedance"]["missing_inputs"][0]["kind"], "missing_dielectric_report");
 
     let overflow_selector = json!({"report_index": u64::from(u32::MAX) + 1});
     assert!(matches!(serde_json::from_value::<DielectricSelector>(overflow_selector.clone()), Err(error) if error.is_data()));
@@ -765,17 +784,16 @@ fn invalid_reference_geometry_never_reaches_numeric_solver() {
     ] {
         let request = forward_request(layers[signal], references.into_iter().map(|i| layers[i]).collect(), topology);
         let reply = calculate_impedance(Some(setup), &request, &solver).unwrap();
-        assert_eq!(reply.status, CalculationStatus::Unresolved, "{topology:?}");
-        assert_eq!(reply.z0_ohm, None);
-        assert_eq!(reply.zdiff_ohm, None);
-        assert!(reply.unresolved.iter().any(|entry| entry.kind == reason), "{reply:?}");
+        assert_eq!(reply.status, CalculationStatus::MissingInput, "{topology:?}");
+        assert!(reply.estimate.is_none());
+        assert!(reply.missing_inputs.iter().any(|entry| entry.kind == reason), "{reply:?}");
     }
     assert!(solver.0.borrow().is_empty());
 
     // The same stack supports surface microstrip on its back face with the adjacent reference.
     let back_surface = forward_request(layers[3], vec![layers[2]], Topology::SurfaceMicrostrip);
     let valid = calculate_impedance(Some(setup), &back_surface, &solver).unwrap();
-    assert_eq!(valid.z0_ohm, Some(50.0));
+    assert_eq!(valid.estimate.as_ref().and_then(|est| est.z0_ohms), Some(50.0));
     assert_eq!(solver.0.borrow()[0][0].side, ReferenceSide::Front);
 }
 
@@ -793,7 +811,7 @@ fn stripline_keeps_the_height_and_gap_for_each_physical_side() {
     let request = forward_request(layers[1], vec![layers[2], layers[0]], Topology::AsymmetricStripline);
     let solver = RecordingSolver::default();
     let result = calculate_impedance(Some(setup), &request, &solver).unwrap();
-    assert_eq!(result.status, CalculationStatus::Calculated);
+    assert_eq!(result.status, CalculationStatus::Estimated);
     assert_eq!(
         solver.0.into_inner(),
         vec![vec![
@@ -803,7 +821,7 @@ fn stripline_keeps_the_height_and_gap_for_each_physical_side() {
     );
     let section = result.cross_section.as_ref().unwrap();
     assert_eq!((section.signal_copper_thickness_nm, section.dk_millionths, section.cover.as_ref()), (35_000, 4_200_000, None));
-    let gaps = &result.inputs.as_ref().unwrap().dielectric_gaps;
+    let gaps = &result.inputs.dielectric_gaps;
     assert_eq!((gaps[0].side, gaps[0].reference_layer, gaps[0].stratum_id), (ReferenceSide::Front, layers[0], *front_gap));
     assert_eq!((gaps[1].side, gaps[1].reference_layer, gaps[1].stratum_id), (ReferenceSide::Back, layers[2], *back_gap));
 }
@@ -819,9 +837,9 @@ fn one_dk_report_still_requires_an_explicit_selector() {
     let solver = RecordingSolver::default();
     request.selector = DielectricSelector::default();
     let unselected = calculate_impedance(Some(setup), &request, &solver).unwrap();
-    assert_eq!(unselected.status, CalculationStatus::Unresolved);
-    assert_eq!(unselected.unresolved[0].kind, UnresolvedReason::DielectricSelectorRequired);
-    assert_eq!(unselected.z0_ohm, None);
+    assert_eq!(unselected.status, CalculationStatus::MissingInput);
+    assert_eq!(unselected.missing_inputs[0].kind, UnresolvedReason::DielectricSelectorRequired);
+    assert!(unselected.estimate.is_none());
     assert!(solver.0.borrow().is_empty());
 
     for selector in [
@@ -830,16 +848,16 @@ fn one_dk_report_still_requires_an_explicit_selector() {
     ] {
         request.selector = selector;
         let explicit = calculate_impedance(Some(setup), &request, &solver).unwrap();
-        assert_eq!(explicit.z0_ohm, Some(50.0));
-        let inputs = explicit.inputs.as_ref().unwrap();
+        assert_eq!(explicit.estimate.as_ref().and_then(|est| est.z0_ohms), Some(50.0));
+        let inputs = &explicit.inputs;
         assert_eq!(inputs.dielectric_gaps[0].report_index, Some(0));
-        assert_eq!(inputs.dk_millionths, Some(4_200_000));
+        assert_eq!(inputs.substrate_dk.dk_millionths, Some(4_200_000));
     }
     assert_eq!(solver.0.borrow().len(), 2);
     let mut params = serde_json::to_value(request).unwrap();
     params.as_object_mut().unwrap().remove("selector");
     let omitted = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();
-    assert_eq!(omitted["impedance"]["unresolved"][0]["kind"], "dielectric_selector_required");
+    assert_eq!(omitted["impedance"]["missing_inputs"][0]["kind"], "dielectric_selector_required");
 }
 
 /// Reject zero Hz on the typed route, and reject zero and explicitly null criteria at the
@@ -874,7 +892,7 @@ fn selector_rejects_zero_frequency_and_explicit_null_members() {
     }
     params["selector"] = json!({"frequency_hz": 1, "report_index": 0, "axis": "z"});
     let reply = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();
-    assert_eq!(reply["impedance"]["unresolved"][0]["kind"], "missing_dielectric_report");
+    assert_eq!(reply["impedance"]["missing_inputs"][0]["kind"], "missing_dielectric_report");
     params["selector"]["frequency_hz"] = json!(1_000_000_000);
     let reply = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();
     assert_eq!(reply["impedance"]["status"], "unsupported");
@@ -909,14 +927,18 @@ fn hand_built_cross_section_needs_no_project_and_refuses_missing_fields_by_name(
     let section = hand_section();
     let solver = RecordingSolver::default();
     let first = calculate_cross_section(&section, &width_trial(300_000), &solver).unwrap();
-    assert_eq!(first.status, CalculationStatus::Calculated);
-    assert_eq!((first.z0_ohm, first.width_nm), (Some(50.0), Some(300_000)));
+    assert_eq!(first.status, CalculationStatus::Estimated);
+    let est = first.estimate.as_ref().unwrap();
+    assert_eq!((est.z0_ohms, est.width_nm), (Some(50.0), Some(300_000)));
     assert_eq!(first.section_source, SectionSource::Request);
     assert_eq!(first.cross_section.as_ref(), Some(&section));
-    assert!(first.inputs.is_none());
+    assert_eq!(first.inputs.copper_thickness_nm, LengthInput::from_request(35_000));
+    assert_eq!(first.inputs.height_nm, Some(LengthInput::from_request(200_000)));
+    assert_eq!(first.inputs.substrate_dk, DkInput::from_request(4_200_000));
+    assert_eq!(first.inputs.cover.as_ref().map(|c| c.source.as_str()), Some("request"));
     let second = calculate_cross_section(&section, &width_trial(2_000_000), &solver).unwrap();
     assert_eq!(second.status, CalculationStatus::Unsupported);
-    assert_eq!(second.z0_ohm, None);
+    assert!(second.estimate.is_none());
     assert_eq!(second.trial, width_trial(2_000_000));
     assert_eq!(second.cross_section.as_ref(), Some(&section));
     assert_eq!(solver.0.borrow().as_slice(), [section.reference_spans.clone(), section.reference_spans.clone()]);
@@ -978,7 +1000,9 @@ fn hand_built_cross_section_needs_no_project_and_refuses_missing_fields_by_name(
     // A declared uncoated surface is a complete cover assumption.
     let uncoated = CrossSection { cover: Some(CoverState::Uncoated), ..section };
     assert_eq!(serde_json::to_value(&uncoated).unwrap()["cover"], "uncoated");
-    assert_eq!(calculate_cross_section(&uncoated, &width_trial(300_000), &solver).unwrap().status, CalculationStatus::Calculated);
+    let bare_result = calculate_cross_section(&uncoated, &width_trial(300_000), &solver).unwrap();
+    assert_eq!(bare_result.status, CalculationStatus::Estimated);
+    assert_eq!(bare_result.inputs.cover.as_ref().map(|c| c.source.as_str()), Some("none"));
 }
 
 /// The cover used lands in the result with the source of each value: the stackup mask through the
@@ -992,12 +1016,16 @@ fn cover_height_and_dk_report_their_source_and_missing_values_are_named() {
     let cover_of = |result: &ImpedanceResult| result.cross_section.as_ref().and_then(|section| section.cover.clone());
     let coated =
         |height_nm, height_source, dk_millionths, dk_source| Some(CoverState::Coated(Cover { height_nm, height_source, dk_millionths, dk_source }));
-    let (mask, request) = (CoverSource::StackupMask965, CoverSource::Request);
+    let (mask, request) = (CoverSource::StackupMask, CoverSource::Request);
 
     let from_mask = calculate_impedance(Some(setup), &front, &StubRangeSolver).unwrap();
-    assert_eq!(from_mask.status, CalculationStatus::Calculated);
+    assert_eq!(from_mask.status, CalculationStatus::Estimated);
     assert_eq!(cover_of(&from_mask), coated(20_000, mask, 3_800_000, mask));
     assert_eq!(from_mask.method.cover_rule, LAMINATE_TO_COVER_RULE);
+    let mask_input = from_mask.inputs.cover.as_ref().unwrap();
+    assert_eq!(mask_input.source, "stackup_mask");
+    assert_eq!(mask_input.rule.as_deref(), Some(MASK_RULE));
+    assert_eq!((mask_input.mask_thickness_nm, mask_input.thickness_nm, mask_input.dk_millionths), (Some(20_000), Some(20_000), Some(3_800_000)));
 
     let back = forward_request(layers[1], vec![layers[0]], Topology::SurfaceMicrostrip);
     assert_eq!(cover_of(&calculate_impedance(Some(setup), &back, &StubRangeSolver).unwrap()), coated(25_000, mask, 3_500_000, mask));
@@ -1005,10 +1033,20 @@ fn cover_height_and_dk_report_their_source_and_missing_values_are_named() {
     let height_override = ImpedanceRequest { cover_height_nm: Some(15_000), ..front.clone() };
     let overridden = calculate_impedance(Some(setup), &height_override, &StubRangeSolver).unwrap();
     assert_eq!(cover_of(&overridden), coated(15_000, request, 3_800_000, mask));
-    let mixed_sources = CoverInputs { height_nm: Some(15_000), height_source: Some(request), dk_millionths: Some(3_800_000), dk_source: Some(mask) };
-    assert_eq!(overridden.inputs.as_ref().unwrap().cover.as_ref(), Some(&mixed_sources));
+    let mixed_sources = CoverInputs {
+        source: "mixed".to_owned(),
+        rule: Some(MASK_RULE.to_owned()),
+        rule_text: Some(LAMINATE_TO_COVER_RULE.to_owned()),
+        mask_thickness_nm: Some(20_000),
+        thickness_nm: Some(15_000),
+        height_source: Some(request),
+        dk_millionths: Some(3_800_000),
+        dk_source: Some(mask),
+        reason: None,
+    };
+    assert_eq!(overridden.inputs.cover.as_ref(), Some(&mixed_sources));
     let bare = calculate_impedance(Some(setup), &ImpedanceRequest { uncoated: true, ..front.clone() }, &StubRangeSolver).unwrap();
-    assert_eq!(bare.inputs.as_ref().unwrap().cover, None);
+    assert_eq!(bare.inputs.cover.as_ref().map(|c| c.source.as_str()), Some("none"));
     let both = ImpedanceRequest { cover_height_nm: Some(15_000), cover_dk_millionths: Some(3_300_000), ..front.clone() };
     assert_eq!(cover_of(&calculate_impedance(Some(setup), &both, &StubRangeSolver).unwrap()), coated(15_000, request, 3_300_000, request));
     let uncoated = ImpedanceRequest { uncoated: true, ..front.clone() };
@@ -1018,43 +1056,43 @@ fn cover_height_and_dk_report_their_source_and_missing_values_are_named() {
     let pair = forward_request(layers[0], vec![layers[1]], Topology::EdgeCoupledMicrostrip);
     assert_eq!(cover_of(&calculate_impedance(Some(setup), &pair, &StubRangeSolver).unwrap()), coated(20_000, mask, 3_800_000, mask));
 
-    // With no mask recorded, each missing cover value is named and no number is produced.
+    // With no mask recorded, each missing cover value is named and no estimate is produced.
     let unmasked_session = stack_with_masks(2, false);
     let unmasked = unmasked_session.project().unwrap().board_setup().unwrap();
     let layers = copper_layers(unmasked);
     let front = forward_request(layers[0], vec![layers[1]], Topology::SurfaceMicrostrip);
     let solver = RecordingSolver::default();
     let missing = calculate_impedance(Some(unmasked), &front, &solver).unwrap();
-    assert_eq!(missing.status, CalculationStatus::Unresolved);
-    assert_eq!(missing.z0_ohm, None);
+    assert_eq!(missing.status, CalculationStatus::MissingInput);
+    assert!(missing.estimate.is_none());
     assert!(missing.cross_section.is_none());
-    let kinds: Vec<_> = missing.unresolved.iter().map(|entry| entry.kind).collect();
+    let kinds: Vec<_> = missing.missing_inputs.iter().map(|entry| entry.kind).collect();
     assert_eq!(kinds, [UnresolvedReason::MissingCoverHeight, UnresolvedReason::MissingCoverDk]);
-    assert!(missing.unresolved.iter().all(|entry| entry.stratum_id == Some(layers[0])));
-    assert_eq!(missing.inputs.as_ref().unwrap().cover, None);
-    // A known cover value keeps its source on an unresolved result; the cross-section stays absent.
+    assert!(missing.missing_inputs.iter().all(|entry| entry.stratum_id == Some(layers[0])));
+    assert_eq!(missing.inputs.cover.as_ref(), Some(&CoverInputs { source: "unknown".to_owned(), ..CoverInputs::default() }));
+    // A known cover value keeps its source on a missing_input result; the cross-section stays absent.
     let half = calculate_impedance(Some(unmasked), &ImpedanceRequest { cover_height_nm: Some(15_000), ..front.clone() }, &solver).unwrap();
-    assert_eq!(half.status, CalculationStatus::Unresolved);
-    assert_eq!(half.unresolved.iter().map(|entry| entry.kind).collect::<Vec<_>>(), [UnresolvedReason::MissingCoverDk]);
+    assert_eq!(half.status, CalculationStatus::MissingInput);
+    assert_eq!(half.missing_inputs.iter().map(|entry| entry.kind).collect::<Vec<_>>(), [UnresolvedReason::MissingCoverDk]);
     assert!(half.cross_section.is_none());
-    let half_cover = CoverInputs { height_nm: Some(15_000), height_source: Some(request), dk_millionths: None, dk_source: None };
-    assert_eq!(half.inputs.as_ref().unwrap().cover.as_ref(), Some(&half_cover));
+    let half_cover = CoverInputs { source: "unknown".to_owned(), thickness_nm: Some(15_000), height_source: Some(request), ..CoverInputs::default() };
+    assert_eq!(half.inputs.cover.as_ref(), Some(&half_cover));
     let half_json = serde_json::to_value(&half).unwrap();
-    assert_eq!(half_json["inputs"]["cover"], json!({"height_nm": 15_000, "height_source": "request"}));
+    assert_eq!(half_json["inputs"]["cover"], json!({"source": "unknown", "thickness_nm": 15_000, "height_source": "request"}));
     let dk_only = calculate_impedance(Some(unmasked), &ImpedanceRequest { cover_dk_millionths: Some(3_300_000), ..front.clone() }, &solver).unwrap();
-    assert_eq!(dk_only.unresolved.iter().map(|entry| entry.kind).collect::<Vec<_>>(), [UnresolvedReason::MissingCoverHeight]);
+    assert_eq!(dk_only.missing_inputs.iter().map(|entry| entry.kind).collect::<Vec<_>>(), [UnresolvedReason::MissingCoverHeight]);
     assert!(dk_only.cross_section.is_none());
-    let dk_cover = CoverInputs { height_nm: None, height_source: None, dk_millionths: Some(3_300_000), dk_source: Some(request) };
-    assert_eq!(dk_only.inputs.as_ref().unwrap().cover.as_ref(), Some(&dk_cover));
+    let dk_cover = CoverInputs { source: "unknown".to_owned(), dk_millionths: Some(3_300_000), dk_source: Some(request), ..CoverInputs::default() };
+    assert_eq!(dk_only.inputs.cover.as_ref(), Some(&dk_cover));
     // With no board setup, the request's own cover values are still reported.
     let no_setup = calculate_impedance(None, &ImpedanceRequest { cover_height_nm: Some(15_000), ..front.clone() }, &solver).unwrap();
-    assert_eq!(no_setup.status, CalculationStatus::Unresolved);
-    assert_eq!(no_setup.inputs.as_ref().unwrap().cover.as_ref(), Some(&half_cover));
+    assert_eq!(no_setup.status, CalculationStatus::MissingInput);
+    assert_eq!(no_setup.inputs.cover.as_ref(), Some(&half_cover));
     assert!(solver.0.borrow().is_empty());
     let given = ImpedanceRequest { cover_height_nm: Some(15_000), cover_dk_millionths: Some(3_300_000), ..front.clone() };
     assert_eq!(cover_of(&calculate_impedance(Some(unmasked), &given, &solver).unwrap()), coated(15_000, request, 3_300_000, request));
     let declared = calculate_impedance(Some(unmasked), &ImpedanceRequest { uncoated: true, ..front }, &solver).unwrap();
-    assert_eq!(declared.status, CalculationStatus::Calculated);
+    assert_eq!(declared.status, CalculationStatus::Estimated);
     assert_eq!(solver.0.borrow().len(), 2);
 }
 
@@ -1072,7 +1110,7 @@ fn command_round_trips_the_cross_section_read_only() {
     let section = first["impedance"]["cross_section"].clone();
     assert_eq!(first["impedance"]["status"], "unsupported");
     assert_eq!(first["impedance"]["section_source"], "board_stackup");
-    assert_eq!(section["cover"]["coated"]["height_source"], "stackup_mask_965");
+    assert_eq!(section["cover"]["coated"]["height_source"], "stackup_mask");
 
     let trial = json!({"cross_section": section, "mode": "forward", "width_nm": 250_000, "model": "caller preference"});
     let again = session.execute(CALCULATE_IMPEDANCE, &trial).unwrap();
@@ -1083,7 +1121,10 @@ fn command_round_trips_the_cross_section_read_only() {
     assert_eq!(result["trial"], json!({"mode": "forward", "width_nm": 250_000}));
     assert_eq!(result["requested_model"], "caller preference");
     assert_eq!(result["method"]["name"], UNREGISTERED_METHOD);
-    assert!(result.get("inputs").is_none());
+    assert_eq!(result["inputs"]["copper_thickness_nm"], json!({"value": 35_000, "source": "request"}));
+    assert_eq!(result["inputs"]["height_nm"], json!({"value": 120_000, "source": "request"}));
+    assert_eq!(result["inputs"]["substrate_dk"], json!({"dk_millionths": 4_200_000, "source": "request"}));
+    assert_eq!(result["inputs"]["cover"]["source"], "stackup_mask");
 
     for (field, value) in [
         ("signal_layer", json!(layers[0])),
@@ -1122,7 +1163,7 @@ fn command_round_trips_the_cross_section_read_only() {
 /// A solver that returns one fixed state with a number, for the listed structures only.
 struct FixedSolver {
     status: Option<CalculationStatus>,
-    z0_ohm: Option<f64>,
+    z0_ohms: Option<f64>,
     in_range: Option<bool>,
     method_in_range: Option<bool>,
     supported: Vec<Topology>,
@@ -1131,7 +1172,7 @@ struct FixedSolver {
 
 impl FixedSolver {
     fn new(status: Option<CalculationStatus>) -> Self {
-        Self { status, z0_ohm: Some(50.0), in_range: None, method_in_range: None, supported: Topology::ALL.to_vec(), calls: RefCell::new(0) }
+        Self { status, z0_ohms: Some(50.0), in_range: None, method_in_range: None, supported: Topology::ALL.to_vec(), calls: RefCell::new(0) }
     }
 }
 
@@ -1144,41 +1185,48 @@ impl ImpedanceSolver for FixedSolver {
 
     fn solve(&self, _section: &CrossSection, trial: &Trial) -> SolverOutput {
         *self.calls.borrow_mut() += 1;
-        SolverOutput { status: self.status, in_range: self.in_range, z0_ohm: self.z0_ohm, width_nm: trial.width_nm, ..SolverOutput::default() }
+        SolverOutput { status: self.status, in_range: self.in_range, z0_ohms: self.z0_ohms, width_nm: trial.width_nm, ..SolverOutput::default() }
     }
 }
 
-/// Calculated, qualified and external results are distinct states with their own labels; any
+/// Estimated, qualified and external results are distinct states with their own labels; any
 /// other answer, a number state without a number or outside the method's validity range, or a
-/// structure outside the method's supported structures is `unsupported` with no number.
+/// structure outside the method's supported structures is `unsupported` with no estimate.
 #[test]
 fn result_states_are_distinct_and_unsupported_structures_never_reach_the_solver() {
     let section = hand_section();
     let trial = width_trial(300_000);
     for (status, unverified, label) in [
-        (CalculationStatus::Calculated, true, UNVERIFIED_LABEL),
+        (CalculationStatus::Estimated, true, UNVERIFIED_LABEL),
         (CalculationStatus::Qualified, false, QUALIFIED_LABEL),
         (CalculationStatus::External, false, EXTERNAL_LABEL),
     ] {
         let result = calculate_cross_section(&section, &trial, &FixedSolver::new(Some(status))).unwrap();
-        assert_eq!((result.status, result.unverified, result.label.as_str(), result.z0_ohm), (status, unverified, label, Some(50.0)));
+        let z0 = result.estimate.as_ref().and_then(|est| est.z0_ohms);
+        assert_eq!((result.status, result.unverified, result.label.as_str(), z0), (status, unverified, label, Some(50.0)));
+        assert!(result.reasons.is_empty());
         let wire = serde_json::to_value(&result).unwrap();
         assert_eq!(wire["status"], serde_json::to_value(status).unwrap());
+        assert_eq!(wire["reasons"], json!([]));
+        assert_eq!(wire["estimate"]["z0_ohms"], json!(50.0));
         assert!(wire.get("trust").is_none() && wire.get("model").is_none());
         let in_range = calculate_cross_section(&section, &trial, &FixedSolver { in_range: Some(true), ..FixedSolver::new(Some(status)) }).unwrap();
-        assert_eq!((in_range.status, in_range.z0_ohm, in_range.method.validity.in_range), (status, Some(50.0), Some(true)));
+        assert_eq!(
+            (in_range.status, in_range.estimate.as_ref().and_then(|est| est.z0_ohms), in_range.method.validity.in_range),
+            (status, Some(50.0), Some(true))
+        );
 
-        // A number state the solver marks outside its validity range never carries a number.
+        // A number state the solver marks outside its validity range never carries an estimate.
         let outside = FixedSolver { in_range: Some(false), ..FixedSolver::new(Some(status)) };
         let result = calculate_cross_section(&section, &trial, &outside).unwrap();
         assert_eq!(result.status, CalculationStatus::Unsupported);
-        assert_eq!((result.z0_ohm, result.zdiff_ohm, result.width_nm, result.gap_nm), (None, None, None, None));
+        assert!(result.estimate.is_none());
         assert_eq!(result.method.validity.in_range, Some(false));
         assert!(result.unverified);
-        assert!(result.unsupported_reason.as_deref().is_some_and(|text| text.contains("outside its validity range")), "{result:?}");
+        assert!(result.reasons.iter().any(|text| text.contains("outside its validity range")), "{result:?}");
         assert_eq!(*outside.calls.borrow(), 1);
         let wire = serde_json::to_value(&result).unwrap();
-        assert!(wire.get("z0_ohm").is_none() && wire.get("width_nm").is_none(), "{wire}");
+        assert!(wire.get("estimate").is_none(), "{wire}");
 
         // Range membership comes only from the solver's answer for this section: a static flag in the
         // method block is never reported, so a number state never sits beside `in_range: false`.
@@ -1187,37 +1235,123 @@ fn result_states_are_distinct_and_unsupported_structures_never_reach_the_solver(
             let result = calculate_cross_section(&section, &trial, &solver).unwrap();
             assert_eq!(result.method.validity.in_range, answer, "{method_flag:?} {answer:?}");
             if answer == Some(false) {
-                assert_eq!((result.status, result.z0_ohm, result.width_nm), (CalculationStatus::Unsupported, None, None));
+                assert_eq!((result.status, &result.estimate), (CalculationStatus::Unsupported, &None));
             } else {
-                assert_eq!((result.status, result.z0_ohm), (status, Some(50.0)));
+                assert_eq!((result.status, result.estimate.as_ref().and_then(|est| est.z0_ohms)), (status, Some(50.0)));
             }
             assert!(!(result.status.has_number() && result.method.validity.in_range == Some(false)), "{result:?}");
         }
     }
     for (solver, reason) in [
         (FixedSolver::new(Some(CalculationStatus::Unsupported)), "the method gave no reason"),
-        (FixedSolver::new(Some(CalculationStatus::Unresolved)), "no result state"),
+        (FixedSolver::new(Some(CalculationStatus::MissingInput)), "no result state"),
         (FixedSolver::new(None), "no result state"),
-        (FixedSolver { z0_ohm: None, ..FixedSolver::new(Some(CalculationStatus::Qualified)) }, "no finite positive result"),
-        (FixedSolver { z0_ohm: Some(f64::NAN), ..FixedSolver::new(Some(CalculationStatus::External)) }, "no finite positive result"),
+        (FixedSolver { z0_ohms: None, ..FixedSolver::new(Some(CalculationStatus::Qualified)) }, "no finite positive result"),
+        (FixedSolver { z0_ohms: Some(f64::NAN), ..FixedSolver::new(Some(CalculationStatus::External)) }, "no finite positive result"),
     ] {
         let result = calculate_cross_section(&section, &trial, &solver).unwrap();
         assert_eq!(result.status, CalculationStatus::Unsupported);
-        assert_eq!((result.z0_ohm, result.width_nm), (None, None));
+        assert!(result.estimate.is_none());
         assert!(result.unverified);
-        assert!(result.unsupported_reason.as_deref().is_some_and(|text| text.contains(reason)), "{result:?}");
+        assert!(result.reasons.iter().any(|text| text.contains(reason)), "{result:?}");
         assert_eq!(*solver.calls.borrow(), 1);
     }
     let stripline_only = FixedSolver { supported: vec![Topology::SymmetricStripline], ..FixedSolver::new(Some(CalculationStatus::Qualified)) };
     let result = calculate_cross_section(&section, &trial, &stripline_only).unwrap();
-    assert_eq!((result.status, result.z0_ohm), (CalculationStatus::Unsupported, None));
-    assert!(result.unsupported_reason.as_deref().is_some_and(|text| text.contains("does not support surface_microstrip")), "{result:?}");
+    assert_eq!((result.status, &result.estimate), (CalculationStatus::Unsupported, &None));
+    assert!(result.reasons.iter().any(|text| text.contains("does not support surface_microstrip")), "{result:?}");
     assert_eq!(*stripline_only.calls.borrow(), 0);
 
     // The base interface registers no method: every structure is unsupported and nothing is computed.
     let base = calculate_cross_section(&section, &trial, &UnimplementedModelSolver).unwrap();
-    assert_eq!((base.status, base.z0_ohm, base.method.name.as_str()), (CalculationStatus::Unsupported, None, UNREGISTERED_METHOD));
+    assert_eq!((base.status, &base.estimate, base.method.name.as_str()), (CalculationStatus::Unsupported, &None, UNREGISTERED_METHOD));
     assert!(base.method.supported_structures.is_empty());
+}
+
+/// Both `pcb.estimate_impedance` and `pcb.calculate_impedance` share the same result envelope,
+/// status vocabulary, `reasons`, `inputs` provenance keys and cover rule, `method` keys and
+/// `estimate` shape.
+#[test]
+fn calculate_impedance_and_estimate_impedance_share_result_contract() {
+    let mut masked_session = complete_stack(2);
+    // Use h = 300 um so t/h = 35/300 (0.117) and c/h = 20/300 (0.067) lie inside
+    // `pcb.estimate_impedance`'s validated scope.
+    let mut setup_json = serde_json::to_value(masked_session.project().unwrap().board_setup().unwrap()).unwrap();
+    setup_json["stackup"]["strata"][1]["thickness_nm"] = json!(300_000);
+    apply_setup(&mut masked_session, setup_json);
+    let board = masked_session.project().unwrap().board_target().unwrap().board;
+    let layers = copper_layers(masked_session.project().unwrap().board_setup().unwrap());
+
+    let est_reply = masked_session.execute(ESTIMATE_IMPEDANCE, &json!({"board": board, "side": "front", "width_nm": 450_000})).unwrap();
+    let mut calc_req = forward_request(layers[0], vec![layers[1]], Topology::SurfaceMicrostrip);
+    calc_req.width_nm = Some(450_000);
+    let calc_reply = masked_session.execute(CALCULATE_IMPEDANCE, &serde_json::to_value(&calc_req).unwrap()).unwrap();
+    // Both commands return the same top-level envelope: {revision, impedance}.
+    assert_eq!(est_reply.as_object().unwrap().len(), 2);
+    assert_eq!(calc_reply.as_object().unwrap().len(), 2);
+    assert!(est_reply.get("revision").is_some() && calc_reply.get("revision").is_some());
+
+    let (est, calc) = (&est_reply["impedance"], &calc_reply["impedance"]);
+    assert_eq!((&est["version"], &calc["version"]), (&json!(REPORT_VERSION), &json!(REPORT_VERSION)));
+    assert_eq!(est["board"], calc["board"]);
+    assert_eq!(calc["board"]["board"], json!(board));
+    assert_eq!(est["status"], "estimated");
+    assert_eq!(est["reasons"], json!([]));
+    assert_eq!(calc["status"], "unsupported");
+    assert!(calc["reasons"].as_array().is_some_and(|reasons| !reasons.is_empty()));
+    assert!(est["estimate"]["z0_ohms"].is_f64());
+    assert!(calc.get("estimate").is_none());
+
+    // With a plugged-in solver, `calculate_impedance` also uses `status: "estimated"`,
+    // `reasons: []`, and `estimate.z0_ohms`.
+    let solved =
+        serde_json::to_value(calculate_impedance(masked_session.project().unwrap().board_setup(), &calc_req, &StubRangeSolver).unwrap()).unwrap();
+    assert_eq!(solved["status"], "estimated");
+    assert_eq!(solved["reasons"], json!([]));
+    assert!(solved["estimate"]["z0_ohms"].is_f64());
+
+    // Shared `inputs` provenance keys and stackup/mask values agree on the same board setup.
+    for key in ["height_nm", "copper_thickness_nm", "substrate_dk", "cover"] {
+        assert!(est["inputs"].get(key).is_some(), "estimate missing inputs.{key}");
+        assert!(calc["inputs"].get(key).is_some(), "calculate missing inputs.{key}");
+    }
+    assert_eq!(est["inputs"]["height_nm"]["value"], calc["inputs"]["height_nm"]["value"]);
+    assert_eq!(est["inputs"]["height_nm"]["source"], calc["inputs"]["height_nm"]["source"]);
+    assert_eq!(est["inputs"]["copper_thickness_nm"]["value"], calc["inputs"]["copper_thickness_nm"]["value"]);
+    assert_eq!(est["inputs"]["copper_thickness_nm"]["source"], calc["inputs"]["copper_thickness_nm"]["source"]);
+    assert_eq!(est["inputs"]["substrate_dk"]["dk_millionths"], calc["inputs"]["substrate_dk"]["dk_millionths"]);
+    assert_eq!(est["inputs"]["substrate_dk"]["source"], calc["inputs"]["substrate_dk"]["source"]);
+    assert_eq!(est["inputs"]["cover"]["source"], "stackup_mask");
+    assert_eq!(calc["inputs"]["cover"]["source"], "stackup_mask");
+    assert_eq!(est["inputs"]["cover"]["rule"], MASK_RULE);
+    assert_eq!(calc["inputs"]["cover"]["rule"], MASK_RULE);
+    assert_eq!(est["inputs"]["cover"]["thickness_nm"], calc["inputs"]["cover"]["thickness_nm"]);
+    assert_eq!(est["inputs"]["cover"]["dk_millionths"], calc["inputs"]["cover"]["dk_millionths"]);
+
+    // Shared `method` keys exist on both reports.
+    for key in ["name", "sources", "assumptions"] {
+        assert!(est["method"].get(key).is_some(), "estimate missing method.{key}");
+        assert!(calc["method"].get(key).is_some(), "calculate missing method.{key}");
+    }
+
+    // With no recorded mask, both commands report `missing_input`, `reasons` and `inputs.cover.source == "unknown"`.
+    let mut unmasked_session = stack_with_masks(2, false);
+    let unmasked_board = unmasked_session.project().unwrap().board_target().unwrap().board;
+    let unmasked_layers = copper_layers(unmasked_session.project().unwrap().board_setup().unwrap());
+    let est_missing = unmasked_session.execute(ESTIMATE_IMPEDANCE, &json!({"board": unmasked_board, "side": "front", "width_nm": 200_000})).unwrap();
+    let calc_missing = unmasked_session
+        .execute(
+            CALCULATE_IMPEDANCE,
+            &serde_json::to_value(forward_request(unmasked_layers[0], vec![unmasked_layers[1]], Topology::SurfaceMicrostrip)).unwrap(),
+        )
+        .unwrap();
+    assert_eq!((&est_missing["impedance"]["status"], &calc_missing["impedance"]["status"]), (&json!("missing_input"), &json!("missing_input")));
+    assert_eq!(
+        (&est_missing["impedance"]["inputs"]["cover"]["source"], &calc_missing["impedance"]["inputs"]["cover"]["source"]),
+        (&json!("unknown"), &json!("unknown"))
+    );
+    assert!(est_missing["impedance"].get("estimate").is_none());
+    assert!(calc_missing["impedance"].get("estimate").is_none());
 }
 
 /// Compare `x * denominator` with `numerator` exactly, for a positive finite `x`.

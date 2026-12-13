@@ -79,12 +79,14 @@ fn headless_and_live_mcp_expose_matching_impedance_query() {
     assert_ne!(result["isError"], true, "{result}");
     let headless_reply = body(&result);
     assert_eq!(headless_reply, expected);
-    assert_eq!(headless_reply["impedance"]["status"], "unresolved");
+    assert_eq!(headless_reply["impedance"]["board"]["board"], json!(board));
+    assert_eq!(headless_reply["impedance"]["status"], "missing_input");
     assert_eq!(headless_reply["impedance"]["unverified"], true);
     assert_eq!(headless_reply["impedance"]["label"], UNVERIFIED_LABEL);
     assert_eq!(headless_reply["impedance"]["method"]["name"], UNREGISTERED_METHOD);
     assert_eq!(headless_reply["impedance"]["requested_model"], "Hammerstad-Jensen 1980");
-    assert!(headless_reply["impedance"].get("z0_ohm").is_none());
+    assert!(headless_reply["impedance"].get("estimate").is_none());
+    assert!(headless_reply["impedance"]["reasons"].as_array().is_some_and(|reasons| !reasons.is_empty()));
     assert_eq!(body(&call(&mut headless, "inspect_project", json!({}))), before);
 
     let mut live_session = Session::default();

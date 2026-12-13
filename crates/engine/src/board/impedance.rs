@@ -1,7 +1,7 @@
 //! Read-only impedance calculation interface: a typed cross-section, one trial input, an
-//! explicit status and a method block; project-independent comparison of an impedance
-//! interval against a band; and the closed-form outer-layer microstrip estimate behind
-//! `pcb.estimate_impedance`.
+//! explicit status and a method block sharing the [`pcb.estimate_impedance`](ESTIMATE_IMPEDANCE)
+//! result contract; project-independent comparison of an impedance interval against a band; and
+//! the closed-form outer-layer microstrip estimate behind `pcb.estimate_impedance`.
 //!
 //! The workflow is "confirm once, then vary one input": [`calculate_impedance`] resolves a
 //! [`CrossSection`] from the board stackup once and returns it in the result; the caller then
@@ -10,12 +10,12 @@
 //!
 //! Closed-form models, field solvers and imported values plug into [`ImpedanceSolver`]; this
 //! interface registers no formula. [`microstrip`] is the separate estimate behind
-//! `pcb.estimate_impedance`; it states its own scope and applies no default error bound. Stackup resolution uses only explicitly authored strata, thicknesses,
-//! pinned material dielectric reports and the recorded solder mask (through
-//! [`LAMINATE_TO_COVER_RULE`]). It does not interpolate frequencies or combine mixed dielectric
-//! plies. The band comparison types ([`ImpedanceInterval`], [`BandDecision`], [`compare_to_band`])
-//! do not assume a method or an error budget; [`ErrorLimits::interval`] derives an interval from a
-//! method's stated bound.
+//! `pcb.estimate_impedance`; it states its own scope and applies no default error bound. Stackup
+//! resolution uses only explicitly authored strata, thicknesses, pinned material dielectric
+//! reports and the recorded solder mask (through [`MASK_RULE`] / [`LAMINATE_TO_COVER_RULE`]). It
+//! does not interpolate frequencies or combine mixed dielectric plies. The band comparison types
+//! ([`ImpedanceInterval`], [`BandDecision`], [`compare_to_band`]) do not assume a method or an
+//! error budget; [`ErrorLimits::interval`] derives an interval from a method's stated bound.
 
 use std::num::NonZeroU64;
 
@@ -26,6 +26,7 @@ use uuid::Uuid;
 use super::{
     materials::{Construction, DielectricReport, DielectricValueKind, Material, MaterialRef, MeasurementAxis, ReportBasis, Source as MaterialSource},
     setup::{BoardSetup, Side, Stratum, ThicknessBasis},
+    view::BoardTarget,
 };
 use crate::{CommandError, Session, schematic::MAX_CENTER_NM};
 
@@ -43,8 +44,11 @@ pub(crate) use command::{
 /// Read-only command evaluating trace impedance inputs and invoking the registered solver.
 pub const CALCULATE_IMPEDANCE: &str = "pcb.calculate_impedance";
 
-/// Version of the [`ImpedanceResult`] report shape.
+/// Version of the shared impedance report contract (`pcb.estimate_impedance` and `pcb.calculate_impedance`).
 pub const REPORT_VERSION: u32 = 1;
+
+/// Identifier of the stated laminate-to-cover rule applied to a stackup solder mask entry.
+pub const MASK_RULE: &str = "recorded_mask_thickness_as_cover_over_copper";
 
 /// Disclaimer on every result that is not qualified or external, including results with no number.
 pub const UNVERIFIED_LABEL: &str = "estimate, not field-solved, not externally qualified";
@@ -59,10 +63,10 @@ pub const EXTERNAL_LABEL: &str = "imported external value for this cross-section
 /// Every result's method block states this rule.
 pub const LAMINATE_TO_COVER_RULE: &str = "Each cover value the request gives is used as given (source request). \
 Otherwise the cover over a surface signal is read from the board stackup's solder mask entry for that surface \
-(front mask over front copper, back mask over back copper; source stackup_mask_965): cover height above the copper \
-is the mask's nominal finished thickness_nm and cover Dk is the mask's dk_millionths. No thinning over the trace, \
-no fill between traces and no Dk adjustment is applied. An unrecorded mask is reported as missing, never as zero \
-thickness or a default Dk; an uncoated surface must be declared by the request.";
+(front mask over front copper, back mask over back copper; source stackup_mask, rule recorded_mask_thickness_as_cover_over_copper): \
+cover height above the copper is the mask's nominal finished thickness_nm and cover Dk is the mask's dk_millionths. \
+No thinning over the trace, no fill between traces and no Dk adjustment is applied. An unrecorded mask is reported as \
+missing_input, never as zero thickness or a default Dk; an uncoated surface must be declared by the request.";
 
 /// Largest layer thickness accepted in a cross-section, matching the board setup's limit (100 mm).
 const MAX_LAYER_THICKNESS_NM: i64 = 100_000_000;
@@ -124,26 +128,27 @@ impl CalculationMode {
     pub(crate) const ALL: [Self; 3] = [Self::Forward, Self::InverseWidth, Self::InverseGap];
 }
 
-/// The one state of a result. A number exists only for `calculated`, `qualified` and `external`.
+/// The one state of a result, shared with `pcb.estimate_impedance`. A number exists only for
+/// `estimated`, `qualified` and `external`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CalculationStatus {
     /// Computed here by a built-in method (a closed-form estimate); unverified.
-    Calculated,
+    Estimated,
     /// Computed by a field solver for this exact cross-section, within the method's stated limits.
     Qualified,
     /// Imported from outside PCBCraft (for example a fabricator's impedance table) for this cross-section.
     External,
-    /// A needed input is missing or ambiguous; `unresolved` names each one.
-    Unresolved,
-    /// The inputs are complete but the method does not cover them; `unsupported_reason` says why.
+    /// A needed stackup, material or cover input is missing or ambiguous; `reasons` and `missing_inputs` name each one.
+    MissingInput,
+    /// The inputs are complete but the method does not cover them; `reasons` says why.
     Unsupported,
 }
 
 impl CalculationStatus {
     /// Whether this state carries a number.
     pub fn has_number(self) -> bool {
-        matches!(self, Self::Calculated | Self::Qualified | Self::External)
+        matches!(self, Self::Estimated | Self::Qualified | Self::External)
     }
 
     /// Whether a result in this state is unverified, and the label it carries.
@@ -151,7 +156,7 @@ impl CalculationStatus {
         match self {
             Self::Qualified => (false, QUALIFIED_LABEL),
             Self::External => (false, EXTERNAL_LABEL),
-            Self::Calculated | Self::Unresolved | Self::Unsupported => (true, UNVERIFIED_LABEL),
+            Self::Estimated | Self::MissingInput | Self::Unsupported => (true, UNVERIFIED_LABEL),
         }
     }
 }
@@ -206,15 +211,15 @@ pub struct Trial {
     pub target_zdiff_milliohm: Option<u64>,
 }
 
-/// Where one cover value came from.
+/// Where one cover value came from, matching `pcb.estimate_impedance`'s `request` and `stackup_mask` sources.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CoverSource {
     /// Given explicitly in the request.
     #[serde(rename = "request")]
     Request,
-    /// Read from the stackup's recorded solder mask through [`LAMINATE_TO_COVER_RULE`].
-    #[serde(rename = "stackup_mask_965")]
-    StackupMask965,
+    /// Read from the stackup's recorded solder mask through [`MASK_RULE`] / [`LAMINATE_TO_COVER_RULE`].
+    #[serde(rename = "stackup_mask")]
+    StackupMask,
 }
 
 /// The cover over a coated surface signal: its height above the copper and its Dk, each with its source.
@@ -227,28 +232,70 @@ pub struct Cover {
     pub dk_source: CoverSource,
 }
 
-/// The cover values known over a coated surface signal, each with its source. Stackup provenance
-/// keeps them even while the other value is missing and the result is `unresolved`.
+/// The cover assumption and known cover values over a surface signal, matching
+/// `pcb.estimate_impedance`'s `inputs.cover` contract (`source`, `rule`, `rule_text`,
+/// `mask_thickness_nm`, `thickness_nm`, `dk_millionths`, `reason`) plus per-value sources so a
+/// known height or Dk is preserved even while the other value is missing.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoverInputs {
+    /// `request`, `stackup_mask`, `mixed`, `none` (declared uncoated) or `unknown` (incomplete).
+    pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub height_nm: Option<i64>,
+    pub rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_thickness_nm: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thickness_nm: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height_source: Option<CoverSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dk_millionths: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dk_source: Option<CoverSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl CoverInputs {
-    /// The known values of a height and a Dk, each with its source.
-    fn known(height: Option<(i64, CoverSource)>, dk: Option<(u32, CoverSource)>) -> Self {
+    /// Declared uncoated surface, matching `pcb.estimate_impedance`.
+    fn uncoated() -> Self {
+        Self { source: "none".to_owned(), reason: Some("the request asked for an uncoated trace".to_owned()), ..Self::default() }
+    }
+
+    /// Build `inputs.cover` from known height and Dk values (each with its source) and any
+    /// recorded stackup mask thickness. Incomplete covers report `source: "unknown"` while keeping
+    /// whichever value and source is already known.
+    fn from_known(height: Option<(i64, CoverSource)>, dk: Option<(u32, CoverSource)>, mask_thickness_nm: Option<i64>) -> Self {
+        let uses_mask = matches!(height, Some((_, CoverSource::StackupMask))) || matches!(dk, Some((_, CoverSource::StackupMask)));
+        let source = match (height, dk) {
+            (Some((_, CoverSource::Request)), Some((_, CoverSource::Request))) => "request",
+            (Some((_, CoverSource::StackupMask)), Some((_, CoverSource::StackupMask))) => "stackup_mask",
+            (Some(_), Some(_)) => "mixed",
+            _ => "unknown",
+        };
         Self {
-            height_nm: height.map(|(value, _)| value),
+            source: source.to_owned(),
+            rule: uses_mask.then(|| MASK_RULE.to_owned()),
+            rule_text: uses_mask.then(|| LAMINATE_TO_COVER_RULE.to_owned()),
+            mask_thickness_nm: uses_mask.then_some(mask_thickness_nm).flatten(),
+            thickness_nm: height.map(|(value, _)| value),
             height_source: height.map(|(_, source)| source),
             dk_millionths: dk.map(|(value, _)| value),
             dk_source: dk.map(|(_, source)| source),
+            reason: None,
+        }
+    }
+
+    /// Build `inputs.cover` from a confirmed [`CoverState`].
+    fn from_state(state: &CoverState) -> Self {
+        match state {
+            CoverState::Uncoated => Self::uncoated(),
+            CoverState::Coated(cover) => {
+                let mask_thickness_nm = (cover.height_source == CoverSource::StackupMask).then_some(cover.height_nm);
+                Self::from_known(Some((cover.height_nm, cover.height_source)), Some((cover.dk_millionths, cover.dk_source)), mask_thickness_nm)
+            }
         }
     }
 }
@@ -387,12 +434,23 @@ impl ErrorLimits {
     }
 }
 
-/// The method block carried with every result: what the method is, where it comes from, what it
-/// assumes, how far it can be off, which structures it covers, and the cover rule used.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The method block carried with every result, sharing `pcb.estimate_impedance`'s shape: what the
+/// method is, where it comes from, what it assumes, its scope and limits, how far it can be off,
+/// which structures it covers, and the cover rule used.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MethodBlock {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology: Option<Topology>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
     pub sources: Vec<String>,
+    /// Numeric validity scope table when the method publishes one (matching `pcb.estimate_impedance`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Value>,
+    /// Sampled deviation statement when the method publishes one (matching `pcb.estimate_impedance`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_deviation: Option<String>,
     pub assumptions: Vec<String>,
     /// Absent when the method states no numeric bound; then no interval can be derived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -405,6 +463,72 @@ pub struct MethodBlock {
     /// Set by the interface to [`LAMINATE_TO_COVER_RULE`] on every result.
     pub cover_rule: String,
     pub not_checked: Vec<String>,
+}
+
+/// One resolved length input and its source, matching `pcb.estimate_impedance`'s `inputs.height_nm`
+/// and `inputs.copper_thickness_nm` contract.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LengthInput {
+    pub value: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance_nm: Option<i64>,
+    /// `stackup`, `request`, or `unknown`.
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<ThicknessBasis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dielectric: Option<Uuid>,
+}
+
+impl LengthInput {
+    fn from_request(value: i64) -> Self {
+        Self { value: Some(value), tolerance_nm: None, source: "request".to_owned(), basis: None, dielectric: None }
+    }
+
+    fn from_stackup(value: i64, tolerance_nm: Option<i64>, basis: Option<ThicknessBasis>, dielectric: Option<Uuid>) -> Self {
+        Self { value: Some(value), tolerance_nm, source: "stackup".to_owned(), basis, dielectric }
+    }
+
+    fn unknown() -> Self {
+        Self { value: None, tolerance_nm: None, source: "unknown".to_owned(), basis: None, dielectric: None }
+    }
+}
+
+/// Resolved substrate Dk and its source, matching `pcb.estimate_impedance`'s `inputs.substrate_dk`
+/// contract.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DkInput {
+    pub dk_millionths: Option<u32>,
+    /// `stackup`, `request`, or `unknown`.
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<MaterialRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_hz: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<ReportBasis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl DkInput {
+    fn from_request(dk_millionths: u32) -> Self {
+        Self {
+            dk_millionths: Some(dk_millionths),
+            source: "request".to_owned(),
+            material: None,
+            report_index: None,
+            frequency_hz: None,
+            basis: None,
+            reason: None,
+        }
+    }
+
+    fn unknown(reason: Option<String>) -> Self {
+        Self { dk_millionths: None, source: "unknown".to_owned(), material: None, report_index: None, frequency_hz: None, basis: None, reason }
+    }
 }
 
 /// The reference's direction from the signal, in physical front-to-back stack order.
@@ -423,6 +547,8 @@ pub struct ResolvedDielectricGap {
     pub side: ReferenceSide,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thickness_nm: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thickness_tolerance_nm: Option<i64>,
     pub material_refs: Vec<MaterialRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_index: Option<u32>,
@@ -442,24 +568,54 @@ pub struct ResolvedDielectricGap {
     pub source: Option<MaterialSource>,
 }
 
-/// Stackup and material inputs a cross-section was resolved from.
+/// Resolved inputs and their provenance, sharing `pcb.estimate_impedance`'s `inputs` keys
+/// (`height_nm`, `copper_thickness_nm`, `substrate_dk`, `cover`) plus stackup stratum details when
+/// resolved from the board stackup.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvenanceInputs {
-    pub signal_layer: Uuid,
+    /// Single-span dielectric height (matching `pcb.estimate_impedance`); omitted for two-span
+    /// stripline topologies, whose per-side heights live in `dielectric_gaps` and `cross_section`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signal_copper_thickness_nm: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signal_copper_basis: Option<ThicknessBasis>,
-    pub reference_layers: Vec<Uuid>,
-    pub strata_ids: Vec<Uuid>,
-    pub dielectric_gaps: Vec<ResolvedDielectricGap>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dk_millionths: Option<u32>,
-    pub selector: DielectricSelector,
-    /// The cover values known over a coated surface signal and their sources, also when the other
-    /// value is missing; absent for buried topologies and declared-uncoated surfaces.
+    pub height_nm: Option<LengthInput>,
+    pub copper_thickness_nm: LengthInput,
+    pub substrate_dk: DkInput,
+    /// Cover assumption and known cover values over a surface signal, also when one value is
+    /// missing (`source: "unknown"`), or `source: "none"` when declared uncoated; absent for buried
+    /// topologies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<CoverInputs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_layer: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_layers: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strata_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dielectric_gaps: Vec<ResolvedDielectricGap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<DielectricSelector>,
+}
+
+impl ProvenanceInputs {
+    /// Build `inputs` from a caller-supplied [`CrossSection`], so request-sourced runs carry the
+    /// same `inputs` contract as stackup-resolved runs.
+    fn from_cross_section(section: &CrossSection) -> Self {
+        let height_nm = match section.reference_spans.as_slice() {
+            [span] => Some(LengthInput::from_request(span.dielectric_thickness_nm)),
+            _ => None,
+        };
+        Self {
+            height_nm,
+            copper_thickness_nm: LengthInput::from_request(section.signal_copper_thickness_nm),
+            substrate_dk: DkInput::from_request(section.dk_millionths),
+            cover: section.cover.as_ref().map(CoverInputs::from_state),
+            signal_layer: None,
+            reference_layers: Vec::new(),
+            strata_ids: Vec::new(),
+            dielectric_gaps: Vec::new(),
+            selector: None,
+        }
+    }
 }
 
 /// Classification of a missing, unspecified or ambiguous stack input.
@@ -505,50 +661,66 @@ pub enum SectionSource {
     Request,
 }
 
-/// Complete impedance result: one state, the method block, the cross-section and the trial.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ImpedanceResult {
-    pub version: u32,
-    pub status: CalculationStatus,
-    pub unverified: bool,
-    pub label: String,
-    pub topology: Topology,
-    pub method: MethodBlock,
-    /// Caller-supplied model preference, separate from the method that ran.
+/// Calculated figures returned under `estimate` only when `status` carries a number (`estimated`,
+/// `qualified`, or `external`), sharing `pcb.estimate_impedance`'s `estimate` keys.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ImpedanceEstimate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub requested_model: Option<String>,
+    pub z0_ohms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub z0_ohm: Option<f64>,
+    pub zdiff_ohms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zdiff_ohm: Option<f64>,
+    pub effective_dk: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ps_per_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width_nm: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_nm: Option<i64>,
-    /// The confirmed cross-section, including the cover assumption; absent while inputs are unresolved.
+}
+
+/// Complete impedance result sharing `pcb.estimate_impedance`'s contract (`version`, `board`,
+/// `status`, `reasons`, `inputs`, `method`, `estimate`) plus the typed `cross_section` and `trial`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImpedanceResult {
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<BoardTarget>,
+    pub status: CalculationStatus,
+    pub reasons: Vec<String>,
+    pub unverified: bool,
+    pub label: String,
+    pub topology: Topology,
+    pub inputs: ProvenanceInputs,
+    pub method: MethodBlock,
+    /// Caller-supplied model preference, separate from the method that ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
+    /// Present only when `status` is `estimated`, `qualified`, or `external`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<ImpedanceEstimate>,
+    /// The confirmed cross-section, including the cover assumption; absent while inputs are incomplete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_section: Option<CrossSection>,
     pub section_source: SectionSource,
     /// The trial input, as requested.
     pub trial: Trial,
-    /// Stackup provenance; present when the cross-section is resolved from the board stackup.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inputs: Option<ProvenanceInputs>,
+    /// Structured per-input missing/ambiguous causes when `status` is `missing_input`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unresolved: Vec<UnresolvedInput>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unsupported_reason: Option<String>,
+    pub missing_inputs: Vec<UnresolvedInput>,
 }
 
-/// What a solver returns. The interface keeps numbers only for `calculated`, `qualified` and
+/// What a solver returns. The interface keeps numbers only for `estimated`, `qualified` and
 /// `external`, and turns a number state without a usable number for the mode, or one the solver
 /// marks outside its validity range (`in_range: Some(false)`), into `unsupported`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SolverOutput {
     pub status: Option<CalculationStatus>,
     pub in_range: Option<bool>,
-    pub z0_ohm: Option<f64>,
-    pub zdiff_ohm: Option<f64>,
+    pub z0_ohms: Option<f64>,
+    pub zdiff_ohms: Option<f64>,
+    pub effective_dk: Option<f64>,
+    pub delay_ps_per_mm: Option<f64>,
     pub width_nm: Option<i64>,
     pub gap_nm: Option<i64>,
     pub unsupported_reason: Option<String>,
@@ -578,7 +750,11 @@ impl ImpedanceSolver for UnimplementedModelSolver {
     fn method(&self) -> MethodBlock {
         MethodBlock {
             name: UNREGISTERED_METHOD.to_owned(),
+            topology: None,
+            formula: None,
             sources: Vec::new(),
+            scope: None,
+            sampled_deviation: None,
             assumptions: Vec::new(),
             error_limits: None,
             supported_structures: Vec::new(),
@@ -729,7 +905,7 @@ pub fn validate_cross_section(section: &CrossSection) -> Result<(), CommandError
 /// JSON schema of the command's `cross_section` parameter.
 pub(crate) fn cross_section_schema() -> Value {
     let thickness = json!({"type":"integer","minimum":1,"maximum":MAX_LAYER_THICKNESS_NM});
-    let source = json!({"type":"string","enum":["request","stackup_mask_965"]});
+    let source = json!({"type":"string","enum":["request","stackup_mask"]});
     json!({
         "type":"object",
         "properties":{
@@ -1022,7 +1198,7 @@ fn inspect_dielectric_gap(
     selector: &DielectricSelector,
     unresolved: &mut Vec<UnresolvedInput>,
 ) -> Option<ResolvedDielectricGap> {
-    let Stratum::Dielectric { id, construction, thickness_nm, .. } = &setup.stackup().strata[span.gap_index] else {
+    let Stratum::Dielectric { id, construction, thickness_nm, thickness_tolerance_nm, .. } = &setup.stackup().strata[span.gap_index] else {
         return None;
     };
     if thickness_nm.is_none() {
@@ -1113,6 +1289,7 @@ fn inspect_dielectric_gap(
         reference_layer: span.reference_layer,
         side: span.side,
         thickness_nm: *thickness_nm,
+        thickness_tolerance_nm: *thickness_tolerance_nm,
         material_refs,
         report_index: selected.map(|(index, _)| index),
         dk_millionths: selected.and_then(|(_, report)| report.dk_millionths),
@@ -1135,40 +1312,40 @@ fn reported_method(solver: &dyn ImpedanceSolver) -> MethodBlock {
     method
 }
 
-/// Construct an unresolved result carrying provenance, named causes and no number.
-fn unresolved_result(
+/// Construct a `missing_input` result carrying provenance, human-readable reasons, structured causes
+/// and no `estimate` or `cross_section`.
+fn missing_input_result(
     topology: Topology,
     trial: Trial,
     solver: &dyn ImpedanceSolver,
     inputs: ProvenanceInputs,
-    unresolved: Vec<UnresolvedInput>,
+    missing_inputs: Vec<UnresolvedInput>,
 ) -> ImpedanceResult {
-    let status = CalculationStatus::Unresolved;
+    let status = CalculationStatus::MissingInput;
     let (unverified, label) = status.label();
+    let reasons = missing_inputs.iter().map(|item| item.detail.clone()).collect();
     ImpedanceResult {
         version: REPORT_VERSION,
+        board: None,
         status,
+        reasons,
         unverified,
         label: label.to_owned(),
         topology,
+        inputs,
         method: reported_method(solver),
         requested_model: None,
-        z0_ohm: None,
-        zdiff_ohm: None,
-        width_nm: None,
-        gap_nm: None,
+        estimate: None,
         cross_section: None,
         section_source: SectionSource::BoardStackup,
         trial,
-        inputs: Some(inputs),
-        unresolved,
-        unsupported_reason: None,
+        missing_inputs,
     }
 }
 
-/// A finite, strictly positive impedance.
-fn positive_ohms(value: Option<f64>) -> Option<f64> {
-    value.filter(|ohms| ohms.is_finite() && *ohms > 0.)
+/// A finite, strictly positive real number.
+fn positive_finite(value: Option<f64>) -> Option<f64> {
+    value.filter(|number| number.is_finite() && *number > 0.)
 }
 
 /// A positive length within the board coordinate range.
@@ -1181,15 +1358,15 @@ fn topology_name(topology: Topology) -> String {
     serde_json::to_value(topology).ok().and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_default()
 }
 
-/// Run one trial on a complete cross-section and wrap the solver's answer in the result envelope.
-/// A topology outside the method's supported structures never reaches the solver, and an answer
-/// outside the method's validity range never carries a number.
+/// Run one trial on a complete cross-section and wrap the solver's answer in the shared result
+/// contract. A topology outside the method's supported structures never reaches the solver, and an
+/// answer outside the method's validity range never carries an `estimate`.
 fn evaluate(
     section: CrossSection,
     trial: Trial,
     solver: &dyn ImpedanceSolver,
     section_source: SectionSource,
-    inputs: Option<ProvenanceInputs>,
+    inputs: ProvenanceInputs,
 ) -> ImpedanceResult {
     let mut method = reported_method(solver);
     let topology = section.topology;
@@ -1202,77 +1379,87 @@ fn evaluate(
             ..SolverOutput::default()
         }
     };
-    let SolverOutput { status, in_range, z0_ohm, zdiff_ohm, width_nm, gap_nm, unsupported_reason } = output;
+    let SolverOutput { status, in_range, z0_ohms, zdiff_ohms, effective_dk, delay_ps_per_mm, width_nm, gap_nm, unsupported_reason } = output;
     method.validity.in_range = in_range;
-    let (z0_ohm, zdiff_ohm, width_nm, gap_nm) = (positive_ohms(z0_ohm), positive_ohms(zdiff_ohm), board_length(width_nm), board_length(gap_nm));
+    let (z0_ohms, zdiff_ohms, effective_dk, delay_ps_per_mm, width_nm, gap_nm) = (
+        positive_finite(z0_ohms),
+        positive_finite(zdiff_ohms),
+        positive_finite(effective_dk),
+        positive_finite(delay_ps_per_mm),
+        board_length(width_nm),
+        board_length(gap_nm),
+    );
     let usable = match trial.mode {
-        CalculationMode::Forward if topology.is_differential() => zdiff_ohm.is_some(),
-        CalculationMode::Forward => z0_ohm.is_some(),
+        CalculationMode::Forward if topology.is_differential() => zdiff_ohms.is_some(),
+        CalculationMode::Forward => z0_ohms.is_some(),
         CalculationMode::InverseWidth => width_nm.is_some(),
         CalculationMode::InverseGap => gap_nm.is_some(),
     };
-    let (status, reason) = match status {
-        Some(CalculationStatus::Calculated | CalculationStatus::Qualified | CalculationStatus::External) if in_range == Some(false) => {
-            (CalculationStatus::Unsupported, Some("the method reported the section outside its validity range".to_owned()))
+    let (status, reasons) = match status {
+        Some(CalculationStatus::Estimated | CalculationStatus::Qualified | CalculationStatus::External) if in_range == Some(false) => {
+            (CalculationStatus::Unsupported, vec!["the method reported the section outside its validity range".to_owned()])
         }
-        Some(status @ (CalculationStatus::Calculated | CalculationStatus::Qualified | CalculationStatus::External)) => {
+        Some(status @ (CalculationStatus::Estimated | CalculationStatus::Qualified | CalculationStatus::External)) => {
             if usable {
-                (status, None)
+                (status, Vec::new())
             } else {
-                (CalculationStatus::Unsupported, Some("the method returned no finite positive result for this mode".to_owned()))
+                (CalculationStatus::Unsupported, vec!["the method returned no finite positive result for this mode".to_owned()])
             }
         }
         Some(CalculationStatus::Unsupported) => {
-            (CalculationStatus::Unsupported, Some(unsupported_reason.unwrap_or_else(|| "the method gave no reason".to_owned())))
+            (CalculationStatus::Unsupported, vec![unsupported_reason.unwrap_or_else(|| "the method gave no reason".to_owned())])
         }
-        Some(CalculationStatus::Unresolved) | None => (CalculationStatus::Unsupported, Some("the method returned no result state".to_owned())),
+        Some(CalculationStatus::MissingInput) | None => (CalculationStatus::Unsupported, vec!["the method returned no result state".to_owned()]),
     };
-    let numbers = status.has_number();
+    let estimate = status.has_number().then_some(ImpedanceEstimate { z0_ohms, zdiff_ohms, effective_dk, delay_ps_per_mm, width_nm, gap_nm });
     let (unverified, label) = status.label();
     ImpedanceResult {
         version: REPORT_VERSION,
+        board: None,
         status,
+        reasons,
         unverified,
         label: label.to_owned(),
         topology,
+        inputs,
         method,
         requested_model: None,
-        z0_ohm: z0_ohm.filter(|_| numbers),
-        zdiff_ohm: zdiff_ohm.filter(|_| numbers),
-        width_nm: width_nm.filter(|_| numbers),
-        gap_nm: gap_nm.filter(|_| numbers),
+        estimate,
         cross_section: Some(section),
         section_source,
         trial,
-        inputs,
-        unresolved: Vec::new(),
-        unsupported_reason: reason,
+        missing_inputs: Vec::new(),
     }
 }
 
-/// The cover values a request gives for a coated surface topology, with source `request`; `None`
-/// for a buried topology, a declared-uncoated surface or a request that gives neither value.
+/// The cover provenance a request gives for a surface topology: `none` when declared uncoated,
+/// otherwise `CoverInputs::from_known` carrying any request-given height/Dk with `source: request`
+/// (or `source: unknown` while either value is absent). Returns `None` for buried topologies.
 fn requested_cover(request: &ImpedanceRequest) -> Option<CoverInputs> {
-    let given = request.cover_height_nm.is_some() || request.cover_dk_millionths.is_some();
-    (request.topology.is_surface() && !request.uncoated && given).then(|| {
-        CoverInputs::known(
-            request.cover_height_nm.map(|height| (height, CoverSource::Request)),
-            request.cover_dk_millionths.map(|dk| (dk, CoverSource::Request)),
-        )
-    })
+    if !request.topology.is_surface() {
+        return None;
+    }
+    if request.uncoated {
+        return Some(CoverInputs::uncoated());
+    }
+    Some(CoverInputs::from_known(
+        request.cover_height_nm.map(|height| (height, CoverSource::Request)),
+        request.cover_dk_millionths.map(|dk| (dk, CoverSource::Request)),
+        None,
+    ))
 }
 
 /// Resolve the cover over a surface signal from the request, else from the stackup's solder mask
-/// on that surface through [`LAMINATE_TO_COVER_RULE`]; name each missing value. Also return the
-/// values that are known, with their sources, for the result's provenance even when one is missing.
+/// on that surface through [`MASK_RULE`] / [`LAMINATE_TO_COVER_RULE`]; name each missing value.
+/// Also return `inputs.cover` with every known value and its source even when one value is missing.
 fn resolve_cover(setup: &BoardSetup, request: &ImpedanceRequest, unresolved: &mut Vec<UnresolvedInput>) -> (Option<CoverState>, Option<CoverInputs>) {
     if request.uncoated {
-        return (Some(CoverState::Uncoated), None);
+        return (Some(CoverState::Uncoated), Some(CoverInputs::uncoated()));
     }
     let side = match copper_stratum_index(setup, request.signal_layer) {
         Some(0) => Side::Front,
         Some(index) if index + 1 == setup.stackup().strata.len() => Side::Back,
-        // An inner or unknown signal layer is already reported as unresolved; no mask applies.
+        // An inner or unknown signal layer is already reported as missing_input; no mask applies.
         _ => return (None, requested_cover(request)),
     };
     let side_name = if side == Side::Front { "front" } else { "back" };
@@ -1280,11 +1467,9 @@ fn resolve_cover(setup: &BoardSetup, request: &ImpedanceRequest, unresolved: &mu
     let height = request
         .cover_height_nm
         .map(|height| (height, CoverSource::Request))
-        .or_else(|| mask.map(|mask| (mask.thickness_nm, CoverSource::StackupMask965)));
-    let dk = request
-        .cover_dk_millionths
-        .map(|dk| (dk, CoverSource::Request))
-        .or_else(|| mask.map(|mask| (mask.dk_millionths, CoverSource::StackupMask965)));
+        .or_else(|| mask.map(|mask| (mask.thickness_nm, CoverSource::StackupMask)));
+    let dk =
+        request.cover_dk_millionths.map(|dk| (dk, CoverSource::Request)).or_else(|| mask.map(|mask| (mask.dk_millionths, CoverSource::StackupMask)));
     if height.is_none() {
         unresolved.push(UnresolvedInput {
             kind: UnresolvedReason::MissingCoverHeight,
@@ -1305,21 +1490,23 @@ fn resolve_cover(setup: &BoardSetup, request: &ImpedanceRequest, unresolved: &mu
             ),
         });
     }
-    let known = CoverInputs::known(height, dk);
+    let known = CoverInputs::from_known(height, dk, mask.map(|mask| mask.thickness_nm));
     let cover = height.zip(dk).map(|((height_nm, height_source), (dk_millionths, dk_source))| {
         CoverState::Coated(Cover { height_nm, height_source, dk_millionths, dk_source })
     });
-    (cover, (height.is_some() || dk.is_some()).then_some(known))
+    (cover, Some(known))
 }
 
 /// Resolve a [`CrossSection`] from the board stackup once and evaluate the request's trial on it.
 ///
 /// Missing stackup setup, missing copper/dielectric thickness, missing or ambiguous Dk reports,
 /// mixed-ply dielectric gaps with no combining rule and a missing cover height or Dk over a surface
-/// signal return `CalculationStatus::Unresolved` with each missing input named and no number.
-/// A complete result carries the cross-section; pass it to [`calculate_cross_section`] to try
-/// another width or gap without resolving the stackup again. The supplied solver determines the
-/// method; the optional request preference is reported separately and never selects the solver.
+/// signal return `CalculationStatus::MissingInput` with `reasons`, structured `missing_inputs`,
+/// `inputs` provenance (including any known cover value and its source), and no `estimate` or
+/// `cross_section`. A complete result carries the cross-section; pass it to
+/// [`calculate_cross_section`] to try another width or gap without resolving the stackup again.
+/// The supplied solver determines the method; the optional request preference is reported
+/// separately and never selects the solver.
 pub fn calculate_impedance(
     setup: Option<&BoardSetup>,
     request: &ImpedanceRequest,
@@ -1330,15 +1517,15 @@ pub fn calculate_impedance(
     let mut unresolved = Vec::new();
     let Some(setup) = setup else {
         let inputs = ProvenanceInputs {
-            signal_layer: request.signal_layer,
-            signal_copper_thickness_nm: None,
-            signal_copper_basis: None,
+            height_nm: (!request.topology.requires_two_references()).then(LengthInput::unknown),
+            copper_thickness_nm: LengthInput::unknown(),
+            substrate_dk: DkInput::unknown(Some("board has no initialized stackup setup".to_owned())),
+            cover: requested_cover(request),
+            signal_layer: Some(request.signal_layer),
             reference_layers: request.reference_layers.clone(),
             strata_ids: Vec::new(),
             dielectric_gaps: Vec::new(),
-            dk_millionths: None,
-            selector: request.selector.clone(),
-            cover: requested_cover(request),
+            selector: Some(request.selector.clone()),
         };
         unresolved.push(UnresolvedInput {
             kind: UnresolvedReason::MissingBoardSetup,
@@ -1346,14 +1533,16 @@ pub fn calculate_impedance(
             material: None,
             detail: "board has no initialized stackup setup".to_owned(),
         });
-        let mut result = unresolved_result(request.topology, trial, solver, inputs, unresolved);
+        let mut result = missing_input_result(request.topology, trial, solver, inputs, unresolved);
         result.requested_model.clone_from(&request.model);
         return Ok(result);
     };
 
     let signal_copper = setup.copper(request.signal_layer);
-    let signal_copper_thickness_nm = signal_copper.and_then(|facts| facts.finished.map(|t| t.thickness_nm));
-    let signal_copper_basis = signal_copper.and_then(|facts| facts.finished.and_then(|t| t.basis));
+    let signal_copper_finished = signal_copper.and_then(|facts| facts.finished);
+    let signal_copper_thickness_nm = signal_copper_finished.map(|t| t.thickness_nm);
+    let signal_copper_tolerance_nm = signal_copper_finished.and_then(|t| t.tolerance_nm);
+    let signal_copper_basis = signal_copper_finished.and_then(|t| t.basis);
     if signal_copper.is_some() && signal_copper_thickness_nm.is_none() {
         unresolved.push(UnresolvedInput {
             kind: UnresolvedReason::MissingCopperThickness,
@@ -1388,6 +1577,7 @@ pub fn calculate_impedance(
     }
 
     let mut resolved_dk: Option<u32> = None;
+    let mut dk_mixed = false;
     for gap in &dielectric_gaps {
         if let Some(dk) = gap.dk_millionths {
             match resolved_dk {
@@ -1400,6 +1590,7 @@ pub fn calculate_impedance(
                         detail: "multiple dielectric strata between signal and reference have different Dk values with no combining rule".to_owned(),
                     });
                     resolved_dk = None;
+                    dk_mixed = true;
                     break;
                 }
                 Some(_) => {}
@@ -1407,18 +1598,78 @@ pub fn calculate_impedance(
         }
     }
 
-    let effective_dk = if unresolved.is_empty() { resolved_dk } else { None };
+    let effective_dk = if !dk_mixed
+        && unresolved.iter().all(|item| {
+            !matches!(
+                item.kind,
+                UnresolvedReason::MissingDielectricConstruction
+                    | UnresolvedReason::MissingMaterialReference
+                    | UnresolvedReason::MissingDielectricReport
+                    | UnresolvedReason::MissingDkValue
+                    | UnresolvedReason::DielectricSelectorRequired
+                    | UnresolvedReason::AmbiguousDielectricReport
+                    | UnresolvedReason::MixedPlyNoCombiningRule
+            )
+        }) {
+        resolved_dk
+    } else {
+        None
+    };
     let (cover, cover_inputs) = if request.topology.is_surface() { resolve_cover(setup, request, &mut unresolved) } else { (None, None) };
+    let height_nm = (!request.topology.requires_two_references()).then(|| match dielectric_gaps.as_slice() {
+        [gap] => match gap.thickness_nm {
+            Some(value) => LengthInput::from_stackup(value, gap.thickness_tolerance_nm, None, Some(gap.stratum_id)),
+            None => LengthInput::unknown(),
+        },
+        _ => LengthInput::unknown(),
+    });
+    let copper_thickness_nm = match signal_copper_thickness_nm {
+        Some(value) => LengthInput::from_stackup(value, signal_copper_tolerance_nm, signal_copper_basis, None),
+        None => LengthInput::unknown(),
+    };
+    let substrate_dk = match effective_dk {
+        Some(dk) => {
+            let first = dielectric_gaps.first();
+            let same_material = dielectric_gaps.iter().all(|gap| gap.material_refs == first.map(|g| g.material_refs.as_slice()).unwrap_or(&[]));
+            DkInput {
+                dk_millionths: Some(dk),
+                source: "stackup".to_owned(),
+                material: same_material.then(|| first.and_then(|gap| gap.material_refs.first().copied())).flatten(),
+                report_index: (dielectric_gaps.len() == 1).then(|| first.and_then(|gap| gap.report_index)).flatten(),
+                frequency_hz: (dielectric_gaps.len() == 1).then(|| first.and_then(|gap| gap.frequency_hz)).flatten(),
+                basis: (dielectric_gaps.len() == 1).then(|| first.and_then(|gap| gap.basis)).flatten(),
+                reason: None,
+            }
+        }
+        None => {
+            let dk_reason = unresolved
+                .iter()
+                .find(|item| {
+                    matches!(
+                        item.kind,
+                        UnresolvedReason::MissingDielectricConstruction
+                            | UnresolvedReason::MissingMaterialReference
+                            | UnresolvedReason::MissingDielectricReport
+                            | UnresolvedReason::MissingDkValue
+                            | UnresolvedReason::DielectricSelectorRequired
+                            | UnresolvedReason::AmbiguousDielectricReport
+                            | UnresolvedReason::MixedPlyNoCombiningRule
+                    )
+                })
+                .map(|item| item.detail.clone());
+            DkInput::unknown(dk_reason)
+        }
+    };
     let provenance = ProvenanceInputs {
-        signal_layer: request.signal_layer,
-        signal_copper_thickness_nm,
-        signal_copper_basis,
+        height_nm,
+        copper_thickness_nm,
+        substrate_dk,
+        cover: cover_inputs,
+        signal_layer: Some(request.signal_layer),
         reference_layers: request.reference_layers.clone(),
         strata_ids,
         dielectric_gaps,
-        dk_millionths: effective_dk,
-        selector: request.selector.clone(),
-        cover: cover_inputs,
+        selector: Some(request.selector.clone()),
     };
 
     let reference_spans: Option<Vec<_>> =
@@ -1433,18 +1684,18 @@ pub fn calculate_impedance(
                 detail: "stackup did not yield complete copper thickness, dielectric thickness and Dk".to_owned(),
             });
         }
-        let mut result = unresolved_result(request.topology, trial, solver, provenance, unresolved);
+        let mut result = missing_input_result(request.topology, trial, solver, provenance, unresolved);
         result.requested_model.clone_from(&request.model);
         return Ok(result);
     };
     if !unresolved.is_empty() {
-        let mut result = unresolved_result(request.topology, trial, solver, provenance, unresolved);
+        let mut result = missing_input_result(request.topology, trial, solver, provenance, unresolved);
         result.requested_model.clone_from(&request.model);
         return Ok(result);
     }
 
     let section = CrossSection { topology: request.topology, signal_copper_thickness_nm, dk_millionths, reference_spans, cover };
-    let mut result = evaluate(section, trial, solver, SectionSource::BoardStackup, Some(provenance));
+    let mut result = evaluate(section, trial, solver, SectionSource::BoardStackup, provenance);
     result.requested_model.clone_from(&request.model);
     Ok(result)
 }
@@ -1457,7 +1708,8 @@ pub fn calculate_impedance(
 pub fn calculate_cross_section(section: &CrossSection, trial: &Trial, solver: &dyn ImpedanceSolver) -> Result<ImpedanceResult, CommandError> {
     validate_cross_section(section)?;
     validate_trial(section.topology, trial)?;
-    Ok(evaluate(section.clone(), trial.clone(), solver, SectionSource::Request, None))
+    let inputs = ProvenanceInputs::from_cross_section(section);
+    Ok(evaluate(section.clone(), trial.clone(), solver, SectionSource::Request, inputs))
 }
 
 #[derive(Deserialize)]
@@ -1509,17 +1761,18 @@ impl Session {
             target_z0_milliohm: parsed.target_z0_milliohm,
             target_zdiff_milliohm: parsed.target_zdiff_milliohm,
         };
-        let result = if let Some(section) = parsed.cross_section {
-            let given = [
-                parsed.signal_layer.is_some(),
-                parsed.reference_layers.is_some(),
-                parsed.topology.is_some(),
-                parsed.selector.is_some(),
-                parsed.cover_height_nm.is_some(),
-                parsed.cover_dk_millionths.is_some(),
-                parsed.uncoated.is_some(),
+        let mut result = if let Some(section) = parsed.cross_section {
+            let stack_fields = [
+                ("signal_layer", parsed.signal_layer.is_some()),
+                ("reference_layers", parsed.reference_layers.is_some()),
+                ("topology", parsed.topology.is_some()),
+                ("selector", parsed.selector.is_some()),
+                ("cover_height_nm", parsed.cover_height_nm.is_some()),
+                ("cover_dk_millionths", parsed.cover_dk_millionths.is_some()),
+                ("uncoated", parsed.uncoated.is_some()),
             ];
-            if let Some((name, _)) = STACK_INPUTS.iter().zip(given).find(|(_, given)| *given) {
+            debug_assert!(stack_fields.iter().map(|(name, _)| *name).eq(STACK_INPUTS));
+            if let Some((name, _)) = stack_fields.iter().find(|(_, given)| *given) {
                 return Err(CommandError::InvalidParams(format!(
                     "{name} cannot be combined with cross_section, which already fixes the stack inputs"
                 )));
@@ -1546,9 +1799,9 @@ impl Session {
             };
             calculate_impedance(project.board_setup(), &request, &UnimplementedModelSolver)?
         };
+        result.board = Some(target);
         Ok(json!({
             "revision": self.revision(),
-            "board": target,
             "impedance": result,
         }))
     }
