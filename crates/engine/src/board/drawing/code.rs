@@ -108,24 +108,22 @@ impl Code {
         self.symbol().map(|_| ())
     }
 
-    /// Whether the code around `centre`, quiet zone included, lies in the board coordinate range.
-    /// The centre is checked first, because a saved file may hold any value there.
-    pub(crate) fn fits(&self, centre: Point) -> bool {
-        crate::wire::valid_point(&centre)
-            && self.bounds(centre).is_some_and(|area| crate::wire::valid_point(&area.min) && crate::wire::valid_point(&area.max))
-    }
-
-    /// This code around `centre` with the project parameters in its text filled in. The original
-    /// is kept when there is nothing to fill in, or when the result fits no symbol or would
-    /// reach outside the board coordinate range there.
-    pub(crate) fn resolved(&self, project: &crate::Project, centre: Point) -> std::borrow::Cow<'_, Self> {
+    /// This code with the project parameters in its text filled in. The original is kept when
+    /// the result cannot be encoded or does not fit at the supplied board position.
+    pub(super) fn resolved(&self, project: &crate::Project, centre: Option<Point>) -> std::borrow::Cow<'_, Self> {
         if crate::parameters::needs_resolution(&self.content) {
             let shown = Self { content: project.resolve_text(None, &self.content).text, ..self.clone() };
-            if shown != *self && shown.validate().is_ok() && shown.fits(centre) {
+            if shown != *self && shown.validate().is_ok() && centre.is_none_or(|at| shown.fits_at(at)) {
                 return std::borrow::Cow::Owned(shown);
             }
         }
         std::borrow::Cow::Borrowed(self)
+    }
+
+    pub(super) fn fits_at(&self, centre: Point) -> bool {
+        // Check the centre before adding offsets to coordinates read from a file.
+        crate::wire::valid_point(&centre)
+            && self.bounds(centre).is_some_and(|area| crate::wire::valid_point(&area.min) && crate::wire::valid_point(&area.max))
     }
 
     /// Encode the text at the smallest symbol that holds it and orient the modules.

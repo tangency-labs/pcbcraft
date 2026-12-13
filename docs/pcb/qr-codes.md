@@ -32,7 +32,8 @@ other legend, but do not check that a code is readable.
 The text can hold [project parameters](../design/sheet-frames-and-parameters.md), such as `${REVISION}`. The
 printed code holds the current value, which the form shows after **Reads:**, while the project
 keeps the expression. An unknown parameter stays in the code as typed, and so does the whole text
-when its filled-in value is longer than 512 bytes or does not fit one code.
+when its filled-in value exceeds 512 bytes, cannot be encoded, or would extend beyond the board's
+supported coordinate range.
 
 ## Commands and storage
 
