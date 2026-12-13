@@ -712,6 +712,34 @@ fn format_hidden_layers_hint(hidden_layers: &[String]) -> Option<String> {
 }
 
 impl crate::PcbApp {
+    /// Select the objects a report names in the active board view and frame them, or center on
+    /// `at` when they have no drawable bounds. Filters, tools in use and hidden layers are
+    /// treated as for a design check finding. A view that shows another board is left alone.
+    pub(super) fn focus_reported_items(&mut self, at: Point, board: BoardTarget, items: &[String]) {
+        let Some(view) = self.session.project().and_then(|project| project.board_view(board)) else { return };
+        if self.views.active.board.target != Some(board) {
+            return;
+        }
+        let mut editable = finding_selection(items, view);
+        let bounds = self.views.active.camera.board_finding_bounds(view, items);
+        let hidden = finding_hidden_layers(items, view, &self.views.active.board.hidden_layers);
+        let filters = self.views.active.filters;
+        let excluded = filters.retain_board(view, &mut editable);
+        if !crate::board_clipboard::busy(&self.views.active.board) {
+            self.select_board_items(editable);
+            self.views.active.board.filter_hint = filters.excluded_hint(crate::editor_view::Workspace::Board, excluded);
+        }
+        let camera = &mut self.views.active.camera;
+        if !bounds.is_finite() {
+            camera.center_on(at);
+        } else if !camera.frame_bounds(bounds) {
+            camera.request_frame(bounds);
+        }
+        if !hidden.is_empty() {
+            self.message = Some(format!("Shown objects are on hidden layers: {}.", hidden.join(", ")));
+        }
+    }
+
     /// Select a finding's objects in the active board view, which owns the results card, and
     /// frame their exact reported bounds with Zoom to selection's margin and zoom limits. The
     /// editable selection keeps only what the view's selection filters allow, with the click

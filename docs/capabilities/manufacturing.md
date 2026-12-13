@@ -45,6 +45,10 @@
   board: per part or grouped, for Base or a variant, sortable, and saved as CSV, TSV, XLSX or
   HTML; agents read the same rows with `project.bom` and the files with `project.export_bom`.
   See [BOM and placement files](../manufacturing/bom-and-placement.md).
+- **Board statistics** from **Analyze → Reports → Statistics** in PCB Layout: board size and area,
+  thickness, holes by size, parts per side, object counts and the smallest track, drill, annular
+  ring and clearance, saved as CSV or JSON; agents use `pcb.board_statistics`. The clearance
+  leaves out zone copper. See [Board statistics](../pcb/board-statistics.md).
 - **BOM and placement ZIP** from the BOM table's **Export assembly ZIP**
   and [`pcb.export_assembly`](../manufacturing/bom-and-placement.md): a per-part BOM, a grouped
   BOM and a placement CSV in one ZIP with a manifest, honoring do-not-populate and the BOM,

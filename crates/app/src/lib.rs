@@ -40,6 +40,7 @@ mod board_reference;
 mod board_reference_check;
 mod board_rules;
 mod board_setup;
+mod board_statistics;
 mod board_tracks;
 mod board_update;
 mod board_voltage_drop;
@@ -352,6 +353,8 @@ enum Dialog {
     Variants(Box<assembly_variants::Table>),
     /// The BOM table with its build, row mode and export format.
     Bom(Box<assembly_export::Table>),
+    /// Board size, counts and smallest features, captured when the window opened.
+    Statistics(Box<board_statistics::Report>),
     AddLibrary(Option<String>),
     DeleteLibrary(native_sources::lifecycle::DeleteDraft),
     #[cfg(not(target_arch = "wasm32"))]
@@ -1508,6 +1511,7 @@ impl PcbApp {
             .or_else(|| match &self.dialog {
                 Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
                 Dialog::OutlineCorners(edit) => self.views.owner(edit.source.view()),
+                Dialog::Statistics(report) => self.views.owner(report.view),
                 Dialog::Code(edit) => self.views.owner(edit.source.view()),
                 _ => None,
             })
@@ -3518,6 +3522,7 @@ impl PcbApp {
             Dialog::ComponentTable(table) => self.component_table_dialog(ctx, table),
             Dialog::Variants(table) => self.variants_dialog(ctx, table),
             Dialog::Bom(table) => self.bom_dialog(ctx, table),
+            Dialog::Statistics(report) => self.statistics_dialog(ctx, report),
             Dialog::NativePart(edit) => self.native_part_properties_dialog(ctx, *edit),
             Dialog::AddLibrary(source) => self.add_library_dialog(ctx, source),
             Dialog::DeleteLibrary(draft) => self.delete_library_dialog(ctx, draft),

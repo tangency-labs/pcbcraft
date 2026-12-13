@@ -541,7 +541,7 @@ fn midpoint(a: Point, b: Point) -> Point {
 
 /// Mark a clearance finding in the gap itself, halfway between the nearest copper of the two
 /// objects, or at the sweep midpoint for circular copper. Canonical name order breaks ties.
-fn clearance_marker(a: &Item, b: &Item) -> Point {
+pub(super) fn clearance_marker(a: &Item, b: &Item) -> Point {
     let (first, second) = if a.name <= b.name { (a, b) } else { (b, a) };
     first.contour.gap_midpoint(&second.contour)
 }
@@ -1335,6 +1335,47 @@ pub(super) struct OutlineContour {
     curved: bool,
 }
 
+impl OutlineContour {
+    /// The enclosed area along true arcs, or `None` when two edges meet anywhere but at the
+    /// corner neighbours share or an arc does not resolve. Coordinates are taken from the first corner, which
+    /// keeps the products small on boards drawn far from the origin.
+    fn area_nm2(&self) -> Option<f64> {
+        let count = self.edges.len();
+        for (i, &edge) in self.edges.iter().enumerate() {
+            let next = self.edges[(i + 1) % count];
+            // Two edges close a contour between them and share both corners.
+            let corners = if count == 2 { [edge.start(), next.start()] } else { [next.start(); 2] };
+            if neighbours_cross(edge, next, &corners) {
+                return None;
+            }
+            for (j, &other) in self.edges.iter().enumerate().skip(i + 2) {
+                let neighbours = i == 0 && j + 1 == count;
+                if !neighbours && bounds_meet(edge.bounds(), other.bounds()) && contour_edges_meet(edge, other) {
+                    return None;
+                }
+            }
+        }
+        let origin = self.edges.first()?.start();
+        let mut doubled = 0.;
+        for (i, &edge) in self.edges.iter().enumerate() {
+            let (a, b) = (edge.start(), self.edges[(i + 1) % count].start());
+            let cross = i128::from(a.x_nm - origin.x_nm) * i128::from(b.y_nm - origin.y_nm)
+                - i128::from(b.x_nm - origin.x_nm) * i128::from(a.y_nm - origin.y_nm);
+            doubled += cross as f64;
+            if let ContourEdge::Arc(arc) = edge {
+                // The arc adds the circular segment between itself and its chord.
+                let circle = super::arc::geometry::ArcGeometry::from_edge(arc).ok()?;
+                let segment = circle.radius().powi(2) * (circle.sweep() - circle.sweep().sin());
+                doubled += match circle.direction() {
+                    super::arc::Direction::Clockwise => segment,
+                    super::arc::Direction::Counterclockwise => -segment,
+                };
+            }
+        }
+        Some(doubled.abs() / 2.)
+    }
+}
+
 #[cfg(test)]
 impl OutlineContour {
     /// Build a straight-edged closed outline contour and its bounding box for DRC tests.
@@ -1424,6 +1465,50 @@ fn contour_edges_meet(u: ContourEdge, v: ContourEdge) -> bool {
             (ContourEdge::Line(p, q), ContourEdge::Arc(arc)) | (ContourEdge::Arc(arc), ContourEdge::Line(p, q)) => segment_meets_arc(p, q, arc),
             (ContourEdge::Arc(x), ContourEdge::Arc(y)) => arcs_meet(x, y),
         }
+}
+
+/// Whether an edge and the one that follows it meet anywhere but at their shared `corners`. An
+/// arc that does not resolve counts as meeting.
+fn neighbours_cross(edge: ContourEdge, next: ContourEdge, corners: &[Point]) -> bool {
+    /// Meeting points closer than this to a corner are that corner after rounding.
+    const CORNER_TOLERANCE_NM: f64 = 1000.;
+    let corner = next.start();
+    let resolve = super::arc::geometry::ArcGeometry::from_edge;
+    let apart = |(x, y): (f64, f64)| corners.iter().all(|at| (x - at.x_nm as f64).hypot(y - at.y_nm as f64) > CORNER_TOLERANCE_NM);
+    let on_arc = |arc: &super::arc::geometry::ArcGeometry, (x, y): (f64, f64)| arc.contains_angle((y - arc.center().1).atan2(x - arc.center().0));
+    // A line through the corner meets the arc's circle at one more point.
+    let line_meets_arc = |far: Point, arc: ArcEdge| {
+        let Ok(arc) = resolve(arc) else { return true };
+        let (cx, cy) = arc.center();
+        let (x, y) = (corner.x_nm as f64, corner.y_nm as f64);
+        let (dx, dy) = ((far.x_nm - corner.x_nm) as f64, (far.y_nm - corner.y_nm) as f64);
+        let along = -2. * ((x - cx) * dx + (y - cy) * dy) / (dx * dx + dy * dy);
+        let at = (x + along * dx, y + along * dy);
+        (0. ..=1.).contains(&along) && apart(at) && on_arc(&arc, at)
+    };
+    match (edge, next) {
+        // Straight neighbours only overlap when the second runs back along the first.
+        (ContourEdge::Line(a, _), ContourEdge::Line(_, b)) => {
+            let [ax, ay, bx, by] = [a.x_nm - corner.x_nm, a.y_nm - corner.y_nm, b.x_nm - corner.x_nm, b.y_nm - corner.y_nm].map(i128::from);
+            ax * by == ay * bx && ax * bx + ay * by > 0
+        }
+        (ContourEdge::Line(far, _), ContourEdge::Arc(arc)) | (ContourEdge::Arc(arc), ContourEdge::Line(_, far)) => line_meets_arc(far, arc),
+        (ContourEdge::Arc(first), ContourEdge::Arc(second)) => {
+            let (Ok(first), Ok(second)) = (resolve(first), resolve(second)) else { return true };
+            let ((ax, ay), (bx, by)) = (first.center(), second.center());
+            let (dx, dy) = (bx - ax, by - ay);
+            let distance = dx.hypot(dy);
+            if distance <= CORNER_TOLERANCE_NM {
+                // Both run on one circle: on from the corner until a full turn, or straight back.
+                return first.direction() != second.direction() || first.sweep() + second.sweep() > std::f64::consts::TAU + 1e-6;
+            }
+            // The circles' other meeting point mirrors the corner over the line of centres.
+            let (x, y) = (corner.x_nm as f64 - ax, corner.y_nm as f64 - ay);
+            let along = (x * dx + y * dy) / (distance * distance);
+            let at = (ax + 2. * along * dx - x, ay + 2. * along * dy - y);
+            apart(at) && on_arc(&first, at) && on_arc(&second, at)
+        }
+    }
 }
 
 /// Whether two closed contours cross, touch or share any boundary point. Only edges that reach
@@ -1552,6 +1637,38 @@ impl Outline {
             .boolean(&board, Operation::Difference)
             .map_err(|error| error.to_string())?;
         Ok((board, holes))
+    }
+
+    /// The area of the board material in square nanometres, cut-outs removed. Straight outlines
+    /// use [`Self::closed_material`]. A curved outline is measured contour by contour along its
+    /// true arcs, so it needs contours that neither meet each other nor cross themselves.
+    ///
+    /// # Errors
+    ///
+    /// A sentence saying why the area is not available: no closed outline, an outline that does
+    /// not resolve, or curved contours that meet or cross.
+    pub(super) fn material_area_nm2(&self) -> Result<f64, String> {
+        if self.polygons.is_empty() && self.cutout_error.is_none() {
+            return Err("The board has no closed Board Outline.".into());
+        }
+        if !self.polygons.iter().any(|contour| contour.curved) {
+            let (material, _) = self.closed_material()?;
+            return material.area().map(|area| area.value_nm2).map_err(|error| error.to_string());
+        }
+        if let Some((_, _, error)) = &self.cutout_error {
+            return Err(error.clone());
+        }
+        if self.component_count != self.polygons.len() {
+            return Err("Curved Board Outline drawings meet, so their area is ambiguous.".into());
+        }
+        let mut total = 0.;
+        for (index, contour) in self.polygons.iter().enumerate() {
+            let area = contour.area_nm2().ok_or("A curved Board Outline drawing crosses itself.")?;
+            let Some(start) = contour.edges.first().map(|edge| edge.start()) else { continue };
+            let depth = self.polygons.iter().enumerate().filter(|(other, around)| *other != index && in_contour(start, around)).count();
+            total += if depth % 2 == 0 { area } else { -area };
+        }
+        Ok(total)
     }
 
     /// Whether every core anchor of the copper lies on the board. A point is on the board when
