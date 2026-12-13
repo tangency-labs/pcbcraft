@@ -300,6 +300,41 @@ fn a_via_is_not_detached_from_its_track_on_an_arc_board() {
     assert_eq!(board.vias()[0].at, board.tracks().iter().find(|t| t.id == track).unwrap().start, "the pair stays joined");
 }
 
+/// A via that touches the middle of an unselected arc or straight track can be nudged while it
+/// still touches, but not off it.
+#[test]
+fn a_via_is_not_detached_from_the_middle_of_a_track() {
+    let (mut h, arc) = arc_board();
+    let middle = crate::board_tracks::arc_snap_points(&arc).nth(2).unwrap();
+    let (start, end) = (Point { x_nm: 2_540_000, y_nm: 2_540_000 }, Point { x_nm: 2_540_000, y_nm: 7_620_000 });
+    add_track(&mut h, start, end);
+    for at_nm in [middle, Point { x_nm: start.x_nm, y_nm: 5_080_000 }] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at":at_nm,"expected_revision":revision}));
+        h.run();
+        assert_eq!(h.state().message, None);
+        let via = h.state().session.project().unwrap().boards().next().unwrap().vias().iter().find(|via| via.at == at_nm).unwrap().id;
+        let revision = h.state().session.revision();
+        h.state_mut().views.active.board.tracks.selected = BTreeSet::from([via]);
+        let over = at(&h, arc.center);
+        h.hover_at(over);
+        h.run();
+        for _ in 0..40 {
+            h.key_press(egui::Key::ArrowRight);
+            h.run();
+            if h.state().message.is_some() {
+                break;
+            }
+        }
+        assert_eq!(h.state().message.as_deref(), Some(crate::board_canvas::ARC_VIA_NOTICE));
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let moved = board.vias().iter().find(|other| other.id == via).unwrap();
+        assert!(moved.at.x_nm > at_nm.x_nm && h.state().session.revision() > revision, "it moves while it still touches");
+        assert!(crate::board_tracks::detaches_via_track(board, &BTreeSet::from([via]), None), "it stops while it still touches");
+        h.state_mut().message = None;
+    }
+}
+
 /// A via on the end of an unselected arc isn't nudged away from it; with the arc selected too,
 /// both move.
 #[test]

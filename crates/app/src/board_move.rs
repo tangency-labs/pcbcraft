@@ -290,7 +290,7 @@ impl PcbApp {
             self.message = Some(crate::board_canvas::ARC_FOOTPRINT_NOTICE.into());
             return false;
         }
-        if crate::board_tracks::detaches_via_track(board, &crate::board_clipboard::copper(&items)) {
+        if crate::board_tracks::detaches_via_track(board, &crate::board_clipboard::copper(&items), None) {
             self.message = Some(crate::board_canvas::ARC_VIA_NOTICE.into());
             return false;
         }

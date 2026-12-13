@@ -129,7 +129,7 @@ impl PcbApp {
             }
             // One frame can hold several presses, so check the board each one starts from.
             let board = self.session.project().and_then(|project| project.board_view(target));
-            if board.is_some_and(|board| crate::board_tracks::detaches_via_track(board, &copper)) {
+            if board.is_some_and(|board| crate::board_tracks::detaches_via_track(board, &copper, Some(delta))) {
                 self.message = Some(crate::board_canvas::ARC_VIA_NOTICE.into());
                 break;
             }

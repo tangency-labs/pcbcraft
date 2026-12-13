@@ -162,7 +162,9 @@ arcs are selected and edited on the canvas through the same commands as MCP:
   selected alongside them) rigidly in one
   `pcb.move_items` edit. On a board with arcs, moving a via without the track or arc
   attached to it is refused, because contact-preserving moves cover straight
-  copper only; select what is attached as well.
+  copper only; select what is attached as well. That covers copper ending on
+  the via and copper it touches along the way. An arrow key may still shift a
+  via that only touches a track or arc, as long as they keep touching.
 - **Rotate.** **R** and **Shift+R** (or Layout › Modify › Rotate) turn a
   selection of arcs alone a quarter turn about the centre of their bounds in
   one `pcb.transform_arc_tracks` edit.

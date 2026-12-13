@@ -2020,7 +2020,7 @@ pub(super) fn interact(
         state.moving = Some(MoveDraft { source, anchor: camera.snap(origin, rect), offset: (0, 0), drag: true });
         state.contact = if holds_arc(&state.selected) { None } else { contact_preview(tracks, vias, &state.selected) };
     }
-    if state.moving.as_ref().is_some_and(|moving| moving.offset == (0, 0)) && detaches_via_track(view, &state.selected) {
+    if state.moving.as_ref().is_some_and(|moving| moving.offset == (0, 0)) && detaches_via_track(view, &state.selected, None) {
         state.moving = None;
         state.contact = None;
         out.error = Some(crate::board_canvas::ARC_VIA_NOTICE.into());
@@ -2135,17 +2135,44 @@ pub(super) fn holds_track_end(anchors: &BTreeSet<(i64, i64)>, tracks: &[Track], 
             .any(|track| anchors.contains(&(track.start.x_nm, track.start.y_nm)) || anchors.contains(&(track.end.x_nm, track.end.y_nm)))
 }
 
-/// Whether moving `moving` copper on a board with circular arcs would leave an unselected track
-/// or arc end behind on a moved via. `moving` holds the IDs of all moved copper, arcs too. The contact-preserving move refuses such boards, so callers refuse the
-/// gesture with [`crate::board_canvas::ARC_VIA_NOTICE`] instead of detaching the track.
-pub(super) fn detaches_via_track(board: BoardView<'_>, moving: &BTreeSet<Uuid>) -> bool {
+/// Whether moving `moving` copper on a board with circular arcs would detach an unselected track
+/// or arc from a moved via: one that ends on the via's centre, or one the via touches anywhere
+/// along it and no longer touches after the move `by`. Without `by`, as when a drag begins, any
+/// touch counts. `moving` holds the IDs of all moved copper, arcs too. The contact-preserving
+/// move refuses such boards, so callers refuse the gesture with
+/// [`crate::board_canvas::ARC_VIA_NOTICE`] instead of detaching that copper.
+pub(super) fn detaches_via_track(board: BoardView<'_>, moving: &BTreeSet<Uuid>, by: Option<Point>) -> bool {
     if board.arc_tracks().is_empty() {
         return false;
     }
+    let vias: Vec<&Via> = board.vias().iter().filter(|via| moving.contains(&via.id)).collect();
     let anchors = via_anchors(moving, board.vias());
-    let on_via = |end: Point| anchors.contains(&(end.x_nm, end.y_nm));
-    holds_track_end(&anchors, board.tracks(), moving)
-        || board.arc_tracks().iter().any(|arc| !moving.contains(&arc.id) && (on_via(arc.start) || on_via(arc.end)))
+    let ends_on_via = |ends: [Point; 2]| ends.iter().any(|end| anchors.contains(&(end.x_nm, end.y_nm)));
+    // `touches` tests one via position and radius against the copper left behind.
+    let loses = |touches: &dyn Fn(Point, f64) -> bool| {
+        vias.iter().any(|via| {
+            let radius = via.diameter_nm as f64 / 2.;
+            touches(via.at, radius)
+                && by
+                    .is_none_or(|by| !touches(Point { x_nm: via.at.x_nm.saturating_add(by.x_nm), y_nm: via.at.y_nm.saturating_add(by.y_nm) }, radius))
+        })
+    };
+    board.tracks().iter().filter(|track| !moving.contains(&track.id)).any(|track| {
+        ends_on_via([track.start, track.end])
+            || loses(&|at, radius| segment_distance_nm(at, track.start, track.end) <= radius + track.width_nm as f64 / 2.)
+    }) || board.arc_tracks().iter().filter(|arc| !moving.contains(&arc.id)).any(|arc| {
+        ends_on_via([arc.start, arc.end])
+            || ArcGeometry::from_track(arc).is_ok_and(|geometry| loses(&|at, radius| geometry.touches_segment_radius(at, at, radius)))
+    })
+}
+
+/// Distance in nanometres from `point` to the nearest point of the segment from `a` to `b`.
+fn segment_distance_nm(point: Point, a: Point, b: Point) -> f64 {
+    let delta = |from: Point, to: Point| ((to.x_nm - from.x_nm) as f64, (to.y_nm - from.y_nm) as f64);
+    let ((x, y), (u, v)) = (delta(a, point), delta(a, b));
+    let length = u * u + v * v;
+    let along = if length > 0. { ((x * u + y * v) / length).clamp(0., 1.) } else { 0. };
+    (x - along * u).hypot(y - along * v)
 }
 
 /// Resolve the layer's personal or default color, falling back to board ink for unknown IDs.
