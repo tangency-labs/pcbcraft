@@ -329,7 +329,11 @@ impl State {
                     ui.label(shell::dim("Comparing…"));
                 }
                 if self.shown == Shown::Earlier
-                    && self.earlier.as_ref().and_then(|earlier| earlier.project.board_view(report.target)).is_some_and(|board| !board.teardrops().is_empty())
+                    && self
+                        .earlier
+                        .as_ref()
+                        .and_then(|earlier| earlier.project.board_view(report.target))
+                        .is_some_and(|board| !board.teardrops().is_empty())
                 {
                     ui.add(egui::Label::new("The earlier version has teardrops, which are not drawn.").wrap());
                 }

@@ -26,7 +26,9 @@ fn edit(h: &mut App, command: &str, params: impl FnOnce(BoardView<'_>) -> Value)
     let project = session.project().unwrap();
     let mut params = params(project.board_view(project.board_target().unwrap()).unwrap());
     params["expected_revision"] = json!(session.revision());
-    session.apply(command, &params).unwrap();
+    let report = session.execute(command, &params).unwrap();
+    let accepted = report["teardrops"]["rejected"].as_array().is_none_or(Vec::is_empty);
+    assert!(accepted, "{command}: {report}");
 }
 
 /// Start a comparison with `path` as a live client does.
@@ -186,6 +188,8 @@ fn an_earlier_board_with_teardrops_is_drawn() {
     use egui_kittest::kittest::Queryable;
     use pcbcraft_engine::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record};
     let (mut h, folder, _) = board_and_copy();
+    let rules = pcbcraft_engine::board::rules::Values { clearance_nm: 35_000, ..Default::default() };
+    edit(&mut h, pcbcraft_engine::SET_RULES, |board| json!({"board":board.target.board,"rules":rules}));
     edit(&mut h, pcbcraft_engine::ADD_VIA, |_| json!({"at":{"x_nm":2_000_000,"y_nm":2_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000}));
     edit(&mut h, EDIT_TEARDROPS, |board| {
         let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None };
