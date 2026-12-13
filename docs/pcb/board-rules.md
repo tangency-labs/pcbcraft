@@ -213,8 +213,8 @@ bytes, and clearing it restores them. A board that also has a
 
 Parallel run limits are a `parallel_runs` list after `solder_mask`, only when there is one. A
 board that has them saves as [`pcbcraft-board/92`](../formats/native-project-storage.md#parallel-run-limits),
-and removing the last one restores the format its other data needs. The bytes are the earlier
-ones too when the board already had authored rules. When adding the limit created the rule
+and removing the last one restores the format its other data needs. If nothing else
+changed and the board already had authored rules, the bytes are the earlier ones too. When adding the limit created the rule
 record, an empty list keeps that record with its ID; resetting to built-in defaults removes it.
 
 An unchanged canonical board without authored rules round-trips byte-for-byte
