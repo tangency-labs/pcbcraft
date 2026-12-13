@@ -279,12 +279,14 @@ fn layers_with_one_purpose_stay_apart() {
     let lines = only(&s, json!({"layers":[second],"holes":false}));
     assert_eq!((lines.len(), lines.iter().all(|line| line.values(70) == [0.])), (4, true));
 
-    let mut s = routed_fixture();
+    // The openings of the pads belong to every mask layer on their side.
+    let mut s = Session::default();
+    s.open_snapshot(crate::persistence::decode_packed(include_bytes!("../../../../../examples/dual-led.pc")).unwrap().project);
     let mask = layer(&s, LayerPurpose::Mask);
     let before = only(&s, json!({"layers":[mask.id],"holes":false})).len();
     assert!(before > 0);
     let second = add_layer(&mut s, &mask);
-    edit(&mut s, ADD_DRAWING, json!({"layer":second,"closed":false,"stroke_nm":200_000,"points":[at(30, 30), at(35, 30)]}));
+    edit(&mut s, ADD_DRAWING, json!({"layer":second,"closed":false,"stroke_nm":200_000,"points":[at(300, 300), at(305, 300)]}));
     assert_eq!(only(&s, json!({"layers":[mask.id],"holes":false})).len(), before);
     assert_eq!(only(&s, json!({"layers":[second],"holes":false})).len(), before + 1);
 }
