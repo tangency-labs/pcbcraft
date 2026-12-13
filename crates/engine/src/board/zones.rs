@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
+pub mod reshape;
+
 /// Create zone intent and promote an eligible net in one transaction.
 pub const ADD_ZONE: &str = "pcb.add_zone";
 /// Replace the addressed zone properties while retaining its UUID.

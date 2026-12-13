@@ -24,6 +24,9 @@ undo step as creation; inspection reports authored zone records and current net
 identity state. These commands do not create conductive fill. `pcb.add_zone`
 adds the new zone's UUID to its result as `zone_id`; `pcb.set_zone` and
 `pcb.delete_zones` take that ID.
+`pcb.split_zone`, `pcb.subtract_from_zone`, `pcb.merge_zones` and `pcb.copy_zone`
+change whole outlines and list the `changed`, `created` and `removed` zone UUIDs
+under `zones` in their result.
 
 `pcb.inspect_zone_fill` reports the current fill without starting a pour. With
 `geometry: true` it also returns each zone's filled copper as outer loops and

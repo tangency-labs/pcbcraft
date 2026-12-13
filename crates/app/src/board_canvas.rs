@@ -1203,6 +1203,21 @@ pub(super) fn show(
                 }
                 pcbcraft_chrome::menu::separator(ui);
             }
+            if filters.zones
+                && let Some(action) = crate::board_zones::menu(ui, project, &state.zones, &state.hidden_layers, source, unit)
+            {
+                match action {
+                    crate::board_zones::MenuAction::Run(command) => {
+                        out.zone_edit = Some(command);
+                        out.vertex_menu_edit = true;
+                    }
+                    crate::board_zones::MenuAction::Draw(zone, reshape) => {
+                        let layer = state.active_layer.clone();
+                        state.zones.start_reshape(zone, reshape, source, layer);
+                    }
+                }
+                return;
+            }
             let zones = !state.zones.selection().is_empty();
             let portable = !zones && (!state.selection.is_empty() || !state.tracks.selected.is_empty() || !state.drawing.selection().is_empty());
             let copy_key = keymap.display_or_empty(crate::keymap::EDIT_COPY);
