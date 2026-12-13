@@ -423,7 +423,9 @@ fn match_corners(edges: &[(usize, usize)], count: usize, required: &[usize]) -> 
 /// Pair up corners on the two nets of each differential pair whose nets both have corners in the
 /// selection. Partners must bend in parallel. When a corner has several candidates, the matching
 /// whose farthest partners are closest together is chosen, so one near pair cannot leave the
-/// remaining corners with a far one. Every corner to round must find its partner, otherwise
+/// remaining corners with a far one. The radius plays no part: which corners bend together is a
+/// property of the routing, and a radius that does not fit them is refused by [`shorten`] instead
+/// of coupling corners further apart. Every corner to round must find its partner, otherwise
 /// the whole edit is refused at that corner: rounding one conductor alone would break the
 /// constant gap. A corner whose partner stays sharp is marked [`Skip::PairPartner`] and stays
 /// sharp too. Corners of a pair are reoriented so both travel the same way. Returns the bends

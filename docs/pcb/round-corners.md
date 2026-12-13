@@ -62,8 +62,9 @@ Where they bend in parallel at a constant pitch, both get arcs around one
 centre. The inner conductor gets the requested radius and the outer one
 that radius plus the pitch, so the gap stays the same through the bend.
 When several corners could match, the pairing that keeps the farthest partners
-closest together is used. If one corner of a bend stays sharp, such as at a
-via, the other one does too.
+closest together is used. The radius does not change the pairing: when it does not
+fit those partners, the request is refused with `radius_does_not_fit`. If one
+corner of a bend stays sharp, such as at a via, the other one does too.
 Selecting only one conductor rounds it alone. If both conductors have
 selected corners and one of them has no parallel partner, the request is
 refused with `pair_corner_unmatched`.
