@@ -5,7 +5,7 @@ use crate::{
     PcbApp, ViewInput,
     schematic_canvas::{Camera, Click, Tool},
 };
-use egui::{Key, Modifiers, Pos2, Rect, Response, Ui};
+use egui::{Key, Modifiers, Painter, Pos2, Rect, Response, Ui};
 use pcbcraft_chrome::{MenuItem, Tokens, shell, units};
 use pcbcraft_engine::{
     Project, SheetTarget,
@@ -183,8 +183,15 @@ fn preview(draft: &Draft, pointer: Point) -> Option<SheetGraphic> {
 /// editable points, and the active gesture's preview at the snapped pointer. The drawings share
 /// one [`FRAME_PIECES`] budget in sheet order, and the preview takes what they leave, so a
 /// moving preview never changes how the other drawings look.
-pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, tool: Option<&Tool>, pointer: Option<Point>, selected: &Selection) {
-    let painter = ui.painter_at(rect);
+pub(crate) fn paint(
+    painter: &Painter,
+    rect: Rect,
+    camera: &Camera,
+    project: &Project,
+    tool: Option<&Tool>,
+    pointer: Option<Point>,
+    selected: &Selection,
+) {
     let tokens = Tokens::drawing();
     let editing = match tool {
         Some(Tool::Graphic { draft: Draft::Handle { graphic, .. }, .. }) => Some(graphic.id),
@@ -193,7 +200,7 @@ pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, too
     let mut budget = FRAME_PIECES;
     for graphic in project.graphics().iter().filter(|graphic| Some(graphic.id) != editing) {
         let ink = if selected.graphics.contains(&graphic.object_id()) { tokens.accent } else { tokens.text };
-        stroke(&painter, camera, rect, graphic, ink, &mut budget);
+        stroke(painter, camera, rect, graphic, ink, &mut budget);
     }
     if let Some(Tool::Graphic { draft, .. }) = tool {
         let pending = match (draft, pointer) {
@@ -202,7 +209,7 @@ pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, too
             (Draft::Draw { .. }, None) => None,
         };
         if let Some(graphic) = pending {
-            stroke(&painter, camera, rect, &graphic, tokens.accent, &mut budget);
+            stroke(painter, camera, rect, &graphic, tokens.accent, &mut budget);
         }
         if let (Draft::Draw { points, .. }, Some(pointer)) = (draft, pointer) {
             for point in points.iter().chain(std::iter::once(&pointer)) {

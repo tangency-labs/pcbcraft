@@ -714,6 +714,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::COMPLETE_PACKAGES
                 | pcbcraft_engine::part_instances::SET_FIELDS
                 | pcbcraft_engine::JOIN_WIRES
+                | pcbcraft_engine::schematic::place_fields::PLACE_FIELDS
                 | pcbcraft_engine::wire::route::ROUTE_WIRE
                 | pcbcraft_engine::no_connect::CHECK
                 | pcbcraft_engine::pin_functions::SET
@@ -727,9 +728,11 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::arc::TRANSFORM_ARCS
                 | pcbcraft_engine::MERGE_TRACKS
                 | pcbcraft_engine::EDIT_OUTLINE_CORNERS
+                | pcbcraft_engine::board::artwork_import::IMPORT_ARTWORK
                 | pcbcraft_engine::SET_OUTLINE_DIMENSION
                 | pcbcraft_engine::REPLACE_TRACK_PATH
                 | pcbcraft_engine::TUNE_TRACK_LENGTH
+                | pcbcraft_engine::ROUTE_PAIR
                 | pcbcraft_engine::board::radius_route::ROUTE_RADIUS
                 | pcbcraft_engine::board::circular_guide::ROUTE_GUIDE
                 | pcbcraft_engine::board::circular_guide::INSPECT_GUIDES
@@ -764,8 +767,9 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
 }
 
 /// Dispatch with the serving backend's version before invoking engine handlers.
-/// Symbol-field, net-label, pair and symbol-arrangement previews return the engine result even when
-/// inspection is disabled.
+/// Symbol-field, net-label, pair, symbol-arrangement and variant override/substitution previews
+/// return the engine result even when inspection is disabled (the engine's
+/// `execute_without_inspection` answers a variant dry run with its preview).
 /// Other commands with `inspect: false` answer the engine's inspection-free result: the revision,
 /// plus `dragged_tracks` and `courtyard_overlaps` for footprint moves. `project.inspect` reads an
 /// optional `board_view` projection and refuses an unknown one as invalid parameters.

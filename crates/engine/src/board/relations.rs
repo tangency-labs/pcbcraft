@@ -1,7 +1,7 @@
 //! Board-local placement dimensions. A reference row only measures; a driving row places its
 //! second pick through its edit command (see `driving`). A native move or turn keeps driving
-//! rows and edge-to-edge rows by moving the connected parts with it (see `follow`). Nothing is
-//! re-solved on any other edit.
+//! rows and edge-to-edge rows by moving the connected parts with it (see `follow`); a canvas drag
+//! moves the whole connected group. Nothing is re-solved on any other edit.
 
 pub(super) mod advisory;
 mod catalog;

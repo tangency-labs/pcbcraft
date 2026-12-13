@@ -88,7 +88,8 @@
   rotations, flips and alignments carry attached track ends and refuse new shorts.
 - On a board with placement dimensions, footprint moves, turns and alignments keep the driving
   and edge-to-edge dimensions: the [connected parts follow](../pcb/placement-dimensions.md#turn-and-move-that-keep-dimensions),
-  and a part held to the board origin refuses the edit with that dimension named.
+  and a part held to the board origin refuses the edit with that dimension named. Dragging a
+  part on the canvas [moves its whole dimension-connected group](../pcb/placement-dimensions.md#drag-that-moves-the-whole-group).
 - Modify › Merge Tracks and `pcb.merge_tracks` merge collinear and stacked duplicate segments with
   free shared ends in one undo step.
 - `pcb.replace_track_path` replaces one connected run of segments with a new path between the
@@ -139,6 +140,11 @@
 - `pcb.tune_track_length` replaces one straight segment with a 45° meander that adds a length
   or reaches a net or pad-to-pad target, in one undo step, refusing bumps that would break
   clearance. No canvas tool or differential-pair tuning yet. See [Length tuning](../pcb/length-tuning.md).
+- `pcb.route_pair` routes both tracks of a saved differential pair along a 45° centerline at a
+  constant gap, with fan-in from the start pads and optional fan-out to end pads, in one undo
+  step. Pads off the pair's nets, a gap below the nets' clearance, too-tight bends and copper
+  within clearance are refused. No canvas tool, vias or automatic path search yet. See
+  [Differential pairs](../pcb/route-planning.md#differential-pairs).
 - `pcb.route_quality_report` lists, per net, routed length against the pads' minimum spanning
   distance, closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay on one
   layer and via pairs that hop to another layer and back, each with object IDs and a location.
@@ -381,9 +387,10 @@ retain explicit positive and negative net UUIDs and stored review intent.
 [Rules](../pcb/net-class-editor.md#differential-pairs) and shared MCP commands can create,
 edit and remove them, with one Undo per change. Pairs do not affect routing yet.
 [Length-matching groups](../formats/matching-groups.md) record board-scoped sets of
-persistent nets with an optional reference member and an absolute or reference-relative
+persistent nets, or of signal paths through series parts, with an optional reference member and an absolute or reference-relative
 tolerance, authored through shared headless/live MCP commands with Undo, dry runs and
-named refusals. They are saved in `board.json` without a format change.
+named refusals. They are saved in `board.json`. Groups of nets leave the format unchanged;
+a group with a signal path needs `pcbcraft-board/89`, which earlier versions refuse to open.
 `pcb.matching_group_report` evaluates them read-only against routed lengths: each
 member's length, the target, the deviation and pass/fail, with unmeasurable members
 named. DRC and the router do not use them yet.

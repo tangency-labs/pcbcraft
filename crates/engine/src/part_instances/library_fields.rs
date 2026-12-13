@@ -79,9 +79,32 @@ fn find(metadata: &Metadata, slot: &Slot) -> Option<String> {
 /// :return: the IDs of removed fields, whose saved layouts the caller must drop.
 /// :raises: only when a new field identity cannot be allocated.
 pub(crate) fn fill(metadata: &mut Metadata, previous: Option<&Selection>, next: Option<&Selection>) -> Result<Vec<String>, String> {
+    fill_with(metadata, previous, next, &mut fields::new_id).map(|filled| filled.removed)
+}
+
+/// What [`fill_with`] did besides the values it stored.
+pub(crate) struct Filled {
+    /// The IDs of removed fields, whose saved layouts the caller must drop.
+    pub(crate) removed: Vec<String>,
+    /// Each supplied value that was not stored because it would break field validation, as the
+    /// field's name and the validation error, in slot order.
+    pub(crate) skipped: Vec<(String, String)>,
+}
+
+/// [`fill`] with the caller's identities for new custom fields; a variant's substituted part
+/// uses fixed ones, so its listed fields are the same each time. Values skipped by field
+/// validation are reported in [`Filled::skipped`], so a caller that must list every supplied
+/// field can refuse instead of dropping one.
+pub(crate) fn fill_with(
+    metadata: &mut Metadata,
+    previous: Option<&Selection>,
+    next: Option<&Selection>,
+    new_id: &mut dyn FnMut() -> Result<String, String>,
+) -> Result<Filled, String> {
     let old = supplied(previous);
     let new = supplied(next);
     let mut removed = Vec::new();
+    let mut skipped = Vec::new();
     let slots: std::collections::BTreeSet<_> = old.keys().chain(new.keys()).cloned().collect();
     // Removals first, so freed fields make room under the field limit for the additions.
     let (gone, kept): (Vec<_>, Vec<_>) = slots.into_iter().partition(|slot| !new.contains_key(slot));
@@ -103,11 +126,12 @@ pub(crate) fn fill(metadata: &mut Metadata, previous: Option<&Selection>, next: 
         let id = match (id, &slot) {
             (Some(id), _) => id,
             (None, Slot::Standard(id)) => (*id).to_owned(),
-            (None, Slot::Custom(_)) => fields::new_id()?,
+            (None, Slot::Custom(_)) => new_id()?,
         };
         let name = current.map_or_else(|| name.clone(), |field| field.name.clone());
-        let before = metadata.fields.insert(id.clone(), Field { name, value: value.clone() });
-        if metadata.validate().is_err() {
+        let before = metadata.fields.insert(id.clone(), Field { name: name.clone(), value: value.clone() });
+        if let Err(error) = metadata.validate() {
+            skipped.push((name, error));
             match before.filter(|field| Some(&field.value) != old_value) {
                 Some(field) => {
                     metadata.fields.insert(id, field);
@@ -121,5 +145,5 @@ pub(crate) fn fill(metadata: &mut Metadata, previous: Option<&Selection>, next: 
             }
         }
     }
-    Ok(removed)
+    Ok(Filled { removed, skipped })
 }
