@@ -11,6 +11,7 @@ pub mod fields;
 pub mod net_changes;
 pub mod overlaps;
 pub mod pins;
+pub mod place_fields;
 pub mod sheet_inspect;
 pub mod source;
 pub use pins::{PinAppearance, PinOrientation, PinStyle};
@@ -118,6 +119,29 @@ pub enum TextAlign {
     Middle,
     /// The text ends at the anchor.
     End,
+}
+
+impl TextAlign {
+    /// Swap the leading and trailing edges; a centered anchor stays.
+    pub(crate) fn reversed(self) -> Self {
+        match self {
+            Self::Start => Self::End,
+            Self::End => Self::Start,
+            Self::Middle => Self::Middle,
+        }
+    }
+
+    /// How a symbol's [`Shape::Text`] sits on its anchor once the symbol is mirrored and turned.
+    /// The text stays upright: a mirror or a half turn swaps start and end, so a label inside a
+    /// body edge stays inside, and a quarter turn centers it.
+    #[must_use]
+    pub fn in_pose(self, turns: u8, mirrored: bool) -> Self {
+        match (turns % 4, mirrored) {
+            (1 | 3, _) => Self::Middle,
+            (0, true) | (2, false) => self.reversed(),
+            _ => self,
+        }
+    }
 }
 
 /// An alternate logical function uses the existing pin electrical-type vocabulary.

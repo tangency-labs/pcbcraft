@@ -1,18 +1,18 @@
 //! Read-only evaluation of a board's matching groups against routed lengths.
 //!
-//! Each member net is measured between its two pads by
+//! Each net member is measured between its two pads by
 //! [`crate::board::route_length::measure_two_pad_net_in`], the same path measurement
-//! `pcb.measure_routes` reports. The comparison itself, [`evaluate`], is a pure function of the
+//! `pcb.measure_routes` reports; each path member by
+//! [`crate::board::route_length::measure_path_member`], as `pcb.measure_signal_path` reports it. The comparison itself, [`evaluate`], is a pure function of the
 //! group and its members' lengths, so it is tested without copper. A member that cannot be
 //! measured is listed with its reason and never guessed; it leaves the group `incomplete`
 //! unless the measured members already prove a mismatch.
 
 use super::{MatchingGroup, Member, Tolerance};
-use crate::{CommandError, Session, board::route_length::NetLength};
+use crate::{CommandError, Session, board::route_length::MemberLength};
 use serde_json::{Value, json};
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
-use uuid::Uuid;
 
 /// Evaluate a board's matching groups, or one group, against the routed lengths.
 pub const REPORT: &str = "pcb.matching_group_report";
@@ -34,7 +34,7 @@ fn verdict(deviation: i64, tolerance: i64, certain: bool) -> Option<bool> {
 
 /// Compare one group's members against its tolerance.
 ///
-/// `lengths` holds the measurement of every member net. With an `absolute` tolerance the
+/// `lengths` holds the measurement of every member. With an `absolute` tolerance the
 /// target is the longest measured member and each deviation is the member minus that target,
 /// so it is zero or negative; a member is proven out when it is further than the tolerance
 /// from a measured member, and proven within only when every member is measured. With
@@ -42,8 +42,8 @@ fn verdict(deviation: i64, tolerance: i64, certain: bool) -> Option<bool> {
 /// signed; without a measured reference no member is judged. The group is `fail` when any
 /// member is proven out, `incomplete` when a member is unmeasured or unjudged, and `pass`
 /// otherwise. Lengths compared are routed track and arc lengths, without via barrels.
-pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Uuid, NetLength>) -> Value {
-    let length = |member: &Member| lengths.get(&member.net()).and_then(|length| length.length_nm);
+pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Member, MemberLength>) -> Value {
+    let length = |member: &Member| lengths.get(member).and_then(|length| length.length_nm);
     let measured: Vec<i64> = group.members.iter().filter_map(length).collect();
     let all_measured = measured.len() == group.members.len();
     let spread = measured.iter().max().zip(measured.iter().min()).map(|(max, min)| max - min);
@@ -58,7 +58,7 @@ pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Uuid, NetLength
         .members
         .iter()
         .map(|member| {
-            let measurement = lengths.get(&member.net());
+            let measurement = lengths.get(member);
             let own = length(member);
             let deviation = own.zip(target).map(|(own, target)| own - target);
             let within = deviation.and_then(|deviation| match group.tolerance {
@@ -77,6 +77,7 @@ pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Uuid, NetLength
                 "length_nm": own,
                 "with_vias_nm": measurement.and_then(|length| length.with_vias_nm),
                 "stubs": measurement.map_or(0, |length| length.stubs),
+                "series_parts": measurement.map_or_else(Vec::new, |length| length.series_parts.clone()),
                 "deviation_nm": deviation,
                 "within_tolerance": within
             })
@@ -106,6 +107,7 @@ pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Uuid, NetLength
 fn conventions() -> Value {
     json!({
         "member_length": "a net member is the routed path between the net's only two pads, measured as pcb.measure_routes measures path; other pad counts are unsupported",
+        "path_length": "a path member is measured as pcb.measure_signal_path measures it without through: each net crossed between its pads plus each series part's pad-centre span",
         "compared_length": "routed track and arc length_nm; via barrels are reported in with_vias_nm but not compared",
         "absolute": "target is the longest measured member; deviation_nm is the member minus the target",
         "relative_to_reference": "target is the reference member's length; deviation_nm is the member minus the reference",
@@ -117,7 +119,7 @@ impl Session {
     /// Evaluate every matching group on the addressed board, or one `group`, against routed
     /// lengths without changing revision, history or saved bytes.
     ///
-    /// Each member net is measured once per request even when several groups share it, from
+    /// Each member is measured once per request even when several groups share it, from
     /// board-wide inputs prepared once per request. An
     /// unknown `group` is `NotFound`; members that cannot be measured are reported with their
     /// status and reasons rather than refused. A board without groups reports an empty list.
@@ -139,13 +141,22 @@ impl Session {
             None => project.board.matching_groups.iter().collect(),
         };
         let inputs = OnceCell::new();
-        let mut lengths: BTreeMap<Uuid, NetLength> = BTreeMap::new();
+        let mut lengths: BTreeMap<Member, MemberLength> = BTreeMap::new();
         for member in groups.iter().flat_map(|group| group.members.iter()) {
-            let net = member.net();
-            lengths.entry(net).or_insert_with(|| {
+            lengths.entry(*member).or_insert_with(|| {
                 let (copper, counterparts) =
                     inputs.get_or_init(|| (crate::board::power::voltage_drop::graph::BoardCopper::prepare(view), view.net_counterparts()));
-                crate::board::route_length::measure_two_pad_net_in(project, view, copper.as_ref(), counterparts, net)
+                match *member {
+                    Member::Net { net } => crate::board::route_length::measure_two_pad_net_in(project, view, copper.as_ref(), counterparts, net),
+                    Member::Path { from, to } => crate::board::route_length::measure_path_member(
+                        project,
+                        view,
+                        copper.as_ref(),
+                        counterparts,
+                        &from.geometry_name(),
+                        &to.geometry_name(),
+                    ),
+                }
             });
         }
         let reports: Vec<Value> = groups.iter().map(|group| evaluate(group, &lengths)).collect();

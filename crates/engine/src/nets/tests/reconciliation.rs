@@ -769,3 +769,77 @@ fn an_unproven_source_registry_is_validated_before_reconciling() {
     assert!(error.to_string().contains("Generated net numbers must be positive"), "{error}");
     after.reconcile_nets(Some(&before)).unwrap();
 }
+
+/// Build three resistors joined only by same-name local labels on their first pins, promote the
+/// net, delete its primary label and check that the surviving labels keep the ID; then move the
+/// freed resistor away and wire its pin back to a neighbouring label. With `partner`, the freed
+/// pin also stays wired to a fourth resistor, so the delete leaves an unnamed two-pin branch.
+fn delete_primary_label_then_rejoin(board: bool, partner: bool) {
+    let (mut s, pins) = circuit(4, board);
+    let mut labels = Vec::new();
+    for pin in &pins[..3] {
+        let at = s.project().unwrap().terminal_position(crate::Terminal::parse(pin).unwrap()).unwrap();
+        apply(&mut s, crate::net_labels::ADD, json!({"name": "SIG", "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm}));
+        labels.push(s.project().unwrap().net_labels().last().unwrap().id);
+    }
+    let original = promote(&mut s, &pins[0]);
+    let primary = s.project().unwrap().net_registry.record(original).unwrap().primary.clone();
+    assert_eq!(primary.kind, AnchorKind::Label);
+    let (index, deleted) = labels.iter().enumerate().find(|(_, label)| primary.object == **label).map(|(i, l)| (i, *l)).unwrap();
+    if partner {
+        connect(&mut s, &pins[index], &pins[3]);
+        assert_eq!(id_for(&s, &pins[3]), original);
+    }
+
+    apply(&mut s, crate::net_labels::DELETE, json!({"id": format!("net-label-{deleted}")}));
+    for label in labels.iter().filter(|label| **label != deleted) {
+        let target = json!({"net_label": format!("net-label-{label}")});
+        assert_eq!(id_for(&s, &target), original, "a surviving same-name label lost the net ID when the primary label was deleted");
+    }
+    let record = s.project().unwrap().net_registry.record(original).unwrap().clone();
+    assert!(matches!(record.state, State::Active {}));
+    assert_ne!(record.primary, primary);
+    if partner {
+        let branch = id_for(&s, &pins[3]);
+        assert_ne!(branch, original, "the unnamed branch left by the deleted label must not take the net ID");
+        let lineage = &s.project().unwrap().net_registry.record(branch).unwrap().lineage;
+        assert!(lineage.iter().any(|source| source.net == Some(original)));
+    }
+    round_trip(&s);
+
+    let freed = pins[index]["symbol"].as_str().unwrap().to_owned();
+    apply(&mut s, crate::MOVE_SYMBOL, json!({"symbol": freed, "x_nm": index as i64 * 25_400_000, "y_nm": 20_000_000}));
+    // Route to the label of a neighbouring resistor through the gap between the two columns.
+    let neighbour = if index == 0 { 1 } else { index - 1 };
+    let target = json!({"net_label": format!("net-label-{}", labels[neighbour])});
+    let terminal_at = |s: &Session, pin: &Value| s.project().unwrap().terminal_position(crate::Terminal::parse(pin).unwrap()).unwrap();
+    let (from, to) = (terminal_at(&s, &pins[index]), terminal_at(&s, &pins[neighbour]));
+    let middle = (from.x_nm + to.x_nm) / 2;
+    let bends = json!([{"x_nm": middle, "y_nm": from.y_nm}, {"x_nm": middle, "y_nm": to.y_nm}]);
+    apply(&mut s, crate::DRAW_WIRE, json!({"from": pins[index], "to": target, "bends": bends}));
+    let joined = if partner { &pins[..] } else { &pins[..3] };
+    for pin in joined {
+        assert_eq!(id_for(&s, pin), original, "wiring the freed pin back to a same-name label changed the net ID");
+    }
+    assert!(matches!(s.project().unwrap().net_registry.record(original).unwrap().state, State::Active {}));
+    round_trip(&s);
+}
+
+/// Deleting the primary label of a label-only net keeps the ID on the other same-name labels.
+#[test]
+fn deleting_the_primary_label_keeps_the_id_on_same_name_labels() {
+    delete_primary_label_then_rejoin(false, false);
+}
+
+/// The same edit on a project with a board keeps the ID in board scope too.
+#[test]
+fn deleting_the_primary_label_keeps_the_id_on_a_board_project() {
+    delete_primary_label_then_rejoin(true, false);
+}
+
+/// A freed pin that stays wired to another part leaves an unnamed branch; the same-name labels
+/// still keep the ID and the later re-join is a continuation, not a fresh merge.
+#[test]
+fn deleting_the_primary_label_of_a_wired_pin_keeps_the_id_on_same_name_labels() {
+    delete_primary_label_then_rejoin(false, true);
+}

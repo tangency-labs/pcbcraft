@@ -245,6 +245,10 @@ fn paint_reference_location(
 /// through the visible selectable items at the pointer.
 /// `navigation_enabled` grants pan and zoom alone, so an unfocused pane follows the pointer.
 /// Inspection overlays are paint-only; they cannot select an object or take canvas input.
+/// A footprint drag also takes every part that placement dimensions tie to the dragged parts,
+/// selects them and hands the group to the group move; when a tied part is not visible it stays
+/// the ordinary drag, whose native move keeps the dimensions where it can. A tied part that the
+/// selection filters leave out as locked refuses the drag with that part named.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     ui: &mut Ui,
@@ -644,15 +648,39 @@ pub(super) fn show(
                 None
             };
             // Dragging a member of a larger selection keeps it and moves the whole group, as Move does.
+            // A drag also carries every part that placement dimensions tie to a dragged part, and
+            // selects it, so the group moves as one body.
+            let mut refusal = None;
             let group = if let Some(press) = drag_origin
-                && picked.is_some_and(|footprint| state.selection.contains(&footprint.id))
+                && let Some(footprint) = picked
             {
-                let items = crate::board_clipboard::selection_with_vias(state, project.vias().iter().map(|v| v.id));
+                let mut items = if state.selection.contains(&footprint.id) {
+                    crate::board_clipboard::selection_with_vias(state, project.vias().iter().map(|v| v.id))
+                } else {
+                    pcbcraft_engine::board::clipboard::BoardSelection { footprints: BTreeSet::from([footprint.id.clone()]), ..Default::default() }
+                };
+                let tied = project.dimension_group(&items.footprints);
+                let locked: Vec<&str> =
+                    tied.iter().filter(|id| !filters.permits_lock(project.footprint_locked(id) == Some(true))).map(String::as_str).collect();
+                // A locked tied part refuses the drag, as the group move refuses it, so the group keeps
+                // its shape. The group move takes only visible parts (`all_visible`); a hidden tied
+                // part keeps the ordinary drag instead of a group drag that would not start.
+                if !locked.is_empty() {
+                    refusal = Some(format!(
+                        "Locked footprints: {}. A placement dimension ties them to the dragged part; unlock them before dragging it.",
+                        locked.join(", ")
+                    ));
+                } else if tied != items.footprints && tied.is_subset(&all_visible(project, state, filters, appearance).footprints) {
+                    items.footprints = tied;
+                    out.items = Some(items.clone());
+                }
                 (items.len() > 1).then_some((press, items))
             } else {
                 None
             };
-            if let Some((press, items)) = group {
+            if let Some(message) = refusal {
+                out.error = Some((source, message));
+            } else if let Some((press, items)) = group {
                 state.movement.request_drag(source, camera.snap(press, rect), items);
                 ui.ctx().request_repaint();
             } else if let Some(footprint) = picked {
