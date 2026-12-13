@@ -95,6 +95,7 @@ fn ten_edits_survive_a_kill() {
         return;
     }
     let work = tempfile::tempdir().unwrap();
+    let spawning = crate::spawning();
     let mut process = Command::new(std::env::current_exe().unwrap())
         .args([KILL_TEST, "--exact", "--nocapture", "--test-threads=1"])
         .env(CHILD, work.path())
@@ -111,6 +112,7 @@ fn ten_edits_survive_a_kill() {
     let ready = receiver.recv_timeout(CHILD_LIMIT).unwrap_or(false);
     process.kill().unwrap();
     assert!(!process.wait().unwrap().success());
+    drop(spawning);
     assert!(ready, "the child did not journal its edits within {CHILD_LIMIT:?}");
 
     let project = work.path().join("project");
@@ -955,6 +957,28 @@ fn a_snapshot_can_restore_the_base_when_the_journal_records_later_edits() {
 
 /// A recorder's snapshot holds the session's current state with an empty journal after it, the
 /// saved project is untouched, and discarding the recorder deletes the entry.
+/// A test that runs a child process holds the lock interlock until the child is reaped. A
+/// discard in another test meanwhile must still remove its entry within its own deadline.
+#[test]
+fn discard_removes_the_entry_while_a_test_runs_a_child() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("recovery");
+    let recorder = Arc::new(JournalRecorder::start(dir.clone(), "entry".to_owned()).unwrap());
+    let mut session = Session::default();
+    session.observe_edits(Some(recorder.clone()));
+    session.apply("project.new", &json!({"name":"Discarded"})).unwrap();
+    recorder.sync().unwrap();
+    session.observe_edits(None);
+    assert!(entry_file(&dir, "entry", "lock").exists());
+
+    let spawning = crate::spawning();
+    let discarded = Arc::into_inner(recorder).unwrap().discard();
+    drop(spawning);
+    discarded.unwrap();
+    let left: Vec<_> = fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, vec![std::ffi::OsString::from(".entries.lock")], "only the folder gate stays after discarding");
+}
+
 #[test]
 fn a_recorder_snapshot_holds_the_current_state() {
     let work = tempfile::tempdir().unwrap();
@@ -2000,11 +2024,11 @@ fn pruning_holds_at_most_one_entry_lock_at_a_time() {
         |current| {
             scanned += 1;
             let current_lock = open_entry_lock(&entry_file(dir.path(), current, "lock"), false).unwrap();
-            assert!(current_lock.try_lock().is_err(), "{current} should be locked while scanned");
+            assert!(crate::try_lock(&current_lock).is_err(), "{current} should be locked while scanned");
             for other in ids {
                 if other != current {
                     let other_lock = open_entry_lock(&entry_file(dir.path(), other, "lock"), false).unwrap();
-                    assert!(other_lock.try_lock().is_ok(), "{other} should not remain locked while scanning {current}");
+                    assert!(crate::try_lock(&other_lock).is_ok(), "{other} should not remain locked while scanning {current}");
                 }
             }
         },
