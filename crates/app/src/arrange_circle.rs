@@ -39,7 +39,7 @@ struct Preview {
 
 #[derive(Debug)]
 pub(super) struct Edit {
-    view: ViewId,
+    pub(super) view: ViewId,
     board: BoardTarget,
     footprints: Vec<String>,
     unit: Unit,
