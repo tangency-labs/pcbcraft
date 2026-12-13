@@ -1125,7 +1125,8 @@ fn moved_names(project: &Project) -> Vec<[Point; 2]> {
             270 => Point { x_nm: -y_nm, y_nm: x_nm },
             _ => Point { x_nm, y_nm },
         };
-        let name = if text.show_name { format!("Net name: {}", label.name) } else { label.name.clone() };
+        let shown = project.resolved_net_name(&label.name);
+        let name = if text.show_name { format!("Net name: {shown}") } else { shown.to_string() };
         Some(moved(label.at, offset, name, text.rotation, text.height_nm, text.align))
     });
     let placed = |symbol: &&pcbcraft_engine::schematic::SymbolPlacement| symbol.field_layout.values().any(|layout| layout.offset.is_some());
