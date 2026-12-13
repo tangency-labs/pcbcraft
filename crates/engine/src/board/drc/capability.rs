@@ -343,7 +343,7 @@ impl BoardView<'_> {
         self.check_dimensions(rules, None, &mut found);
         if rules.min_annular_ring_nm > 0 {
             self.check_plated_rings(&geometry.lands, rules, None, &mut found);
-            self.check_plain_rings(rules.min_annular_ring_nm, &mut found, outcome);
+            self.find_unmeasured_rings(outcome);
         }
         if rules.clearance_nm > 0 {
             for decision in geometry.clearance_pairs(rules.clearance_nm, None) {
@@ -395,31 +395,15 @@ impl BoardView<'_> {
         outcome.counts.extend(counted);
     }
 
-    /// Measure the ring of every plated round hole whose land is the same on all layers. The design
-    /// check's own pass covers slots and pads with a land per layer. A hole without a land on any
-    /// copper layer leaves the limit open.
-    fn check_plain_rings(self, least: i64, found: &mut Findings, outcome: &mut Outcome) {
+    /// Leave the ring limit open for a plated hole without copper on any layer, which the ring pass
+    /// cannot measure.
+    fn find_unmeasured_rings(self, outcome: &mut Outcome) {
         for footprint in self.footprints() {
             let id = footprint.id;
-            for pad in footprint.pads {
-                let Some(drill) = pad.drill_nm.filter(|drill| *drill > 0 && pad.plated_slot.is_none()) else { continue };
-                if pad.stack.as_ref().is_some_and(|stack| !stack.copper.is_empty()) {
-                    continue;
-                }
-                let (hole, item) = (pad.center, format!("{id}:{}", pad.number));
-                let Some(land) = crate::board::track::split_lands(&id, pad).next() else {
+            for pad in footprint.pads.into_iter().filter(|pad| pad.drill_nm.is_some() || pad.plated_slot.is_some()) {
+                let item = format!("{id}:{}", pad.number);
+                if crate::board::track::split_lands(&id, pad).next().is_none() {
                     outcome.leave_open(Limit::AnnularRing, &format!("The copper around the hole of {item} is not known."));
-                    continue;
-                };
-                let ring = land.contour().boundary_margin_nm(hole) - drill as f64 / 2.;
-                if ring < least as f64 {
-                    found.push(Violation {
-                        kind: Kind::AnnularRing,
-                        message: format!("Plated pad annular ring is {}, below the {} minimum", mm(ring), mm(least as f64)),
-                        at: hole,
-                        items: vec![item],
-                        nets: Vec::new(),
-                    });
                 }
             }
         }
