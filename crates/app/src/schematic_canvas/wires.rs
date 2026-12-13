@@ -503,14 +503,12 @@ pub(super) fn paint(
     let ends = junction_ends(project);
     for (id, point) in project.junctions() {
         let pos = camera.screen(point, rect);
-        if !rect.contains(pos) {
-            continue;
-        }
         match ends.get(&id).copied() {
             Some((2, _)) => {}
             // A wire ending on a bus entry is not dangling; the entry draws its own open end.
             None | Some((1, _)) => {
-                if !project.net_labels().iter().any(|label| label.style.contact() && label.at == point)
+                if rect.contains(pos)
+                    && !project.net_labels().iter().any(|label| label.style.contact() && label.at == point)
                     && !project.bus_entry_wire_ends().any(|end| end == point)
                 {
                     paint_dangling(painter, pos, tokens.schematic_wire);
@@ -520,8 +518,13 @@ pub(super) fn paint(
                 let appearance = (!appearances.is_empty()).then(|| appearances.get(&wire.id())).flatten();
                 let ink = Stroke::new(wire_width(camera, appearance), wire_color(appearance));
                 let radius = junction_radius(ink.width);
-                if let Some(underlay) = surface_underlay(ink, paper) {
-                    painter.circle_filled(pos, radius + (underlay.width - ink.width) / 2.0, underlay.color);
+                let underlay = surface_underlay(ink, paper);
+                let outer_radius = underlay.map_or(radius, |stroke| radius + (stroke.width - ink.width) / 2.0);
+                if !rect.expand(outer_radius).contains(pos) {
+                    continue;
+                }
+                if let Some(underlay) = underlay {
+                    painter.circle_filled(pos, outer_radius, underlay.color);
                 }
                 painter.circle_filled(pos, radius, ink.color);
             }

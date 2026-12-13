@@ -903,6 +903,41 @@ fn junction_dot_tracks_zoom_and_wire_appearance() {
             assert!((2.0 * dot.radius - expected_diameter).abs() < 0.001, "junction diameter at zoom {zoom}, width {width}",);
         }
     }
+
+    let paper = h.state().preferences.paper();
+    let ink = paper.canvas;
+    let width_cp = pcbcraft_engine::nets::MAX_WIDTH_CP;
+    let session = &mut h.state_mut().session;
+    session
+        .apply(
+            pcbcraft_engine::nets::SET_APPEARANCE,
+            &json!({
+                "target":target,"appearance":{"color":[ink.r(),ink.g(),ink.b()],"width_cp":width_cp},"expected_revision":session.revision()
+            }),
+        )
+        .unwrap();
+    let width = f32::from(width_cp) / 100.0 * h.state().views.active.camera.zoom();
+    let radius = super::junction_radius(width);
+    let underlay = super::surface_underlay(egui::Stroke::new(width, ink), paper).unwrap();
+    let outer_radius = radius + (underlay.width - width) / 2.0;
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let center = screen(&h, at);
+    // Place the dot just far enough outside that only its underlay overlaps the canvas.
+    let edge_center = canvas.left() - (radius + outer_radius) / 2.0;
+    h.state_mut().views.active.camera.pan_by(vec2(edge_center - center.x, 0.0));
+    h.run();
+    let center = screen(&h, at);
+    assert!(center.x + radius < canvas.left() && center.x + outer_radius > canvas.left());
+    assert!(h.output().shapes.iter().any(|shape| matches!(
+        &shape.shape,
+        egui::Shape::Circle(dot) if dot.center == center && dot.radius == outer_radius && dot.fill == underlay.color
+    )));
+
+    h.state_mut().views.active.camera.pan_by(vec2(-outer_radius, 0.0));
+    h.run();
+    let center = screen(&h, at);
+    assert!(center.x + outer_radius < canvas.left());
+    assert!(!h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(dot) if dot.center == center)));
 }
 
 /// Assert both the saved ink and its wider contrasting underlay were painted on the unselected

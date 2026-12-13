@@ -196,8 +196,8 @@ impl Thumbnail {
     }
 
     /// Paint the part of the drawing inside `frame`, in grid steps, fitted to `rect`.
-    /// Junction dots scale with the drawing. Net labels follow the canvas zoom threshold for
-    /// label text, so a card that fits a whole sheet stays free of unreadable names; with
+    /// Junction dots are sized relative to the fixed preview wire stroke. Net labels follow the
+    /// canvas zoom threshold for label text so a whole-sheet card stays free of unreadable names. With
     /// `markers`, a label below that threshold is drawn as a small diamond on its anchor.
     fn paint_frame(
         &self,
