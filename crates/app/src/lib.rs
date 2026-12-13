@@ -40,9 +40,11 @@ mod board_reference;
 #[cfg(not(target_arch = "wasm32"))]
 mod board_reference_check;
 mod board_rules;
+mod board_select_matching;
 mod board_setup;
 mod board_tracks;
 mod board_update;
+mod board_view_presets;
 mod board_voltage_drop;
 mod board_workspace;
 mod board_zones;
@@ -396,8 +398,11 @@ enum Dialog {
     ViaZoneNet(Box<board_net_choice::ZoneChoice>),
     /// Custom tool dimensions and optional reusable presets, independent of board setup.
     RoutingSize(board_presets::Edit),
+    ViewPreset(board_view_presets::Edit),
     /// Board outline corner chamfer preview and commit dialog.
     OutlineCorners(Box<board_outline_corners::Edit>),
+    /// Choice of the properties other board objects must share to be selected.
+    SelectMatching(Box<board_select_matching::Edit>),
     /// Settings of a new QR code, before the click that places it.
     Code(Box<board_code::Edit>),
     /// SVG or DXF artwork import onto a board layer, previewed by the engine before commit.
@@ -525,6 +530,7 @@ pub struct PcbApp {
     board_appearance: board_appearance::Appearance,
     board_profile_files: board_setup::profile_io::Files,
     routing_presets: board_presets::Presets,
+    view_presets: board_view_presets::Presets,
     outline_corner_memory: board_outline_corners::Memory,
     /// The one fabrication export that may be saving at a time.
     fabrication_exports: board_outputs::Exports,
@@ -751,6 +757,9 @@ impl PcbApp {
                 cc.storage.and_then(|storage| storage.get_string(board_appearance::STORAGE_KEY)),
             ),
             routing_presets: board_presets::Presets::from_storage(cc.storage.and_then(|storage| storage.get_string(board_presets::STORAGE_KEY))),
+            view_presets: board_view_presets::Presets::from_storage(
+                cc.storage.and_then(|storage| storage.get_string(board_view_presets::STORAGE_KEY)),
+            ),
             outline_corner_memory: board_outline_corners::Memory::from_storage(
                 cc.storage.and_then(|storage| storage.get_string(board_outline_corners::STORAGE_KEY)),
             ),
@@ -1512,7 +1521,9 @@ impl PcbApp {
             .or_else(|| match &self.dialog {
                 Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
                 Dialog::OutlineCorners(edit) => self.views.owner(edit.source.view()),
+                Dialog::SelectMatching(edit) => self.views.owner(edit.source.view()),
                 Dialog::Code(edit) => self.views.owner(edit.source.view()),
+                Dialog::ViewPreset(edit) => self.views.owner(edit.view),
                 _ => None,
             })
             .or_else(|| self.copper_pour_host())
@@ -3272,6 +3283,7 @@ impl PcbApp {
             if self.keymap.consume(ctx, keymap::BOARD_MEASURE) {
                 self.start_measure();
             }
+            self.view_preset_shortcuts(ctx, self.views.active.id());
             self.views.active.board.tracks.connected_requested = self.keymap.consume(ctx, keymap::BOARD_SELECT_CONNECTED);
             self.views.active.board.tracks.drag_segment_requested = self.keymap.consume(ctx, keymap::BOARD_DRAG_TRACK);
             if self.views.active.board.tracks.tool {
@@ -3594,7 +3606,9 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
+            Dialog::ViewPreset(edit) => self.view_preset_dialog(ctx, edit),
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
+            Dialog::SelectMatching(edit) => self.select_matching_dialog(ctx, edit),
             Dialog::Code(edit) => self.code_dialog(ctx, edit),
             Dialog::ArtworkImport(edit) => self.artwork_import_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
@@ -4097,6 +4111,7 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_model_previews(&ctx);
         let before = self.frame_state();
+        self.end_library_pin_highlight();
         self.sync_style(&ctx);
         // The window showing open command search draws it in place of its ribbon control.
         pcbcraft_chrome::controls::set_command_search_window(
@@ -4417,6 +4432,7 @@ impl eframe::App for PcbApp {
             || self.library_preferences != previous_libraries
             || self.board_appearance.dirty
             || self.routing_presets.dirty
+            || self.view_presets.dirty
             || self.outline_corner_memory.dirty;
         #[cfg(not(target_arch = "wasm32"))]
         let changed = self.assistant.take_settings_changed() || changed;
@@ -4448,6 +4464,10 @@ impl eframe::App for PcbApp {
         if let Some(text) = self.routing_presets.storage_text() {
             storage.set_string(board_presets::STORAGE_KEY, text);
             self.routing_presets.dirty = false;
+        }
+        if let Some(text) = self.view_presets.storage_text() {
+            storage.set_string(board_view_presets::STORAGE_KEY, text);
+            self.view_presets.dirty = false;
         }
         if let Some(text) = self.outline_corner_memory.storage_text() {
             storage.set_string(board_outline_corners::STORAGE_KEY, text);

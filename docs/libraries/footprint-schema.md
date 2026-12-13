@@ -21,7 +21,9 @@ mix of pads and holes, with or without an [assembly orientation](#assembly-orien
 statement, [assembly label](#assembly-label) settings, or
 [courtyard heights and requirements](#courtyard-heights-and-required-courtyards).
 A footprint with [filled silkscreen artwork](#filled-silkscreen-artwork) uses
-`pcbcraft-footprint/23` instead.
+`pcbcraft-footprint/23` instead, and one with a rule area that
+[allows the nets of some pads](footprint-schema-v14.md#allow-the-nets-of-some-pads)
+uses `pcbcraft-footprint/24`.
 Published and project-pinned revisions retain their original formats and addresses.
 
 | Document | Format | Machine-readable schema |
@@ -39,6 +41,7 @@ Published and project-pinned revisions retain their original formats and address
 | Historical footprint definition, including the format 14 records and windowed paste openings, with optional assembly label settings | `pcbcraft-footprint/21` | [Format 21 schema](../schemas/footprint-v21.schema.json) |
 | Current write format for any footprint without filled artwork: format 21 plus optional courtyard height bands and courtyard requirement | `pcbcraft-footprint/22` | [Format 22 schema](../schemas/footprint-v22.schema.json) |
 | Current write format for a footprint with filled silkscreen artwork: format 22 plus solid fill on closed silkscreen shapes | `pcbcraft-footprint/23` | [Format 23 schema](../schemas/footprint-v23.schema.json) |
+| Current write format for a footprint with a rule area that allows pad nets: format 22 plus `allow_pad_nets`, with optional filled silkscreen | `pcbcraft-footprint/24` | [Format 24 schema](../schemas/footprint-v24.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).
@@ -518,7 +521,8 @@ extended footprint records use `pcbcraft-library-item/10`, and windowed paste
 openings use `pcbcraft-library-item/11`.
 A courtyard height band or `courtyard_required` moves the draft to
 `pcbcraft-library-item/13`, which also carries every format-11 feature, and
-filled silkscreen artwork moves it to `pcbcraft-library-item/16`.
+filled silkscreen artwork moves it to `pcbcraft-library-item/16`. A rule area that
+allows pad nets moves it to `pcbcraft-library-item/17`, which carries all of these.
 Each format keeps stable primitive IDs, draft state and revision allocation. Drafts may have
 no pads; a footprint with at least one non-plated hole can also be exported with
 zero pads. Export validates the published definition against the footprint contract.

@@ -875,15 +875,16 @@ fn object_name(name: &str) -> String {
     if Uuid::parse_str(name).is_ok() { format!("copper {name}") } else { name.to_owned() }
 }
 
-/// Refuse a new arc that enters a footprint area forbidding tracks, naming its corner.
+/// Refuse a new arc that enters a footprint area forbidding tracks, naming its corner. An arc on
+/// the net of a pad the area allows may enter.
 fn refuse_keepouts(after: BoardView<'_>, arcs: &[(Uuid, Point, [Uuid; 2])]) -> Result<(), CommandError> {
-    use super::footprint_rule_area::refuse_added_copper;
-    let refused = match refuse_added_copper(after, &arcs.iter().map(|(id, _, _)| *id).collect()) {
+    let added = super::footprint_rule_area::AddedCopper::new(after);
+    let refused = match added.refuse(&arcs.iter().map(|(id, _, _)| *id).collect()) {
         Err(CommandError::InvalidParams(message)) => message,
         other => return other,
     };
     for (id, corner, _) in arcs {
-        if let Err(CommandError::InvalidParams(message)) = refuse_added_copper(after, &BTreeSet::from([*id])) {
+        if let Err(CommandError::InvalidParams(message)) = added.refuse(&BTreeSet::from([*id])) {
             return Err(CommandError::InvalidValue {
                 reason: "corner_keepout",
                 message: format!("the corner at {} cannot be rounded at this radius: {message}", at(*corner)),
@@ -896,7 +897,8 @@ fn refuse_keepouts(after: BoardView<'_>, arcs: &[(Uuid, Point, [Uuid; 2])]) -> R
 /// Check the candidate `after` against the source `before`: every new arc keeps the effective
 /// clearance (board rules and net-class rules) to copper of other nets, unless the sharp corner
 /// it replaces was already at least as close to that object. The same holds for edge clearance to
-/// each edge of the outline and its cutouts, and no new arc enters a footprint area that forbids tracks. No
+/// each edge of the outline and its cutouts, and no new arc enters a footprint area that forbids tracks, unless the area allows the net of a
+/// pad the arc is on. No
 /// two objects that shared a copper island before are separated afterwards, and neither is
 /// anything from the arc that replaces its corner. Zone fill is ignored on both sides, so a pour
 /// that has gone stale with the edit cannot decide the result. Refuses naming the corner.
