@@ -35,7 +35,7 @@ reason means the board has nothing of that kind.
 | `area_nm2` | Board material inside the outline, less its cutouts. Arcs count exactly. Drilled holes are not subtracted. |
 | `finished_thickness_nm`, `laminate_thickness_nm` | The thickness entered for the board, and the sum of its copper and dielectric layers when every one is specified. |
 | `holes` | The holes the [drill files](../manufacturing/fabrication-mcp.md) hold, by plating and finished size. Slots are counted apart, by width. |
-| `counts.front_parts`, `counts.back_parts` | A part with at least one drilled or slotted pad is through-hole. Any other part with pads is surface-mount. Placements without copper pads, such as logos or parts placed before the board was set up, are counted apart. |
+| `counts.front_parts`, `counts.back_parts` | A part with at least one drilled or slotted pad is through-hole. Any other part with pads is surface-mount. Placements without copper pads, such as logos or the generic two-pin footprint, are counted apart. |
 | `counts.test_points` | Pads and vias marked for an assembly or fabrication test, each counted once. |
 | `smallest.track_width` | Narrowest straight or arc track. |
 | `smallest.drill` | Smallest finished hole diameter or slot width, plated or not. |

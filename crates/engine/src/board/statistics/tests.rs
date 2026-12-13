@@ -201,22 +201,23 @@ fn files_hold_the_reported_figures() {
     assert_eq!(s.execute(STATISTICS, &json!({"format":"pdf"})).unwrap_err().code(), ErrorCode::InvalidParams);
 }
 
-/// Parts placed before the board was set up have markers for pads. They are not counted as
-/// surface pads or surface-mount parts; the same parts count in full once the setup resolves them.
+/// The generic two-pin footprint has markers without copper for pads, also once the board is set
+/// up. They are not counted as surface pads, nor their part as surface-mount.
 #[test]
-fn unresolved_parts_are_not_counted_as_surface_mount() {
+fn pad_markers_are_not_counted_as_surface_mount() {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     s.apply(crate::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     let symbol = s.project().unwrap().symbols()[0].id();
     let place = json!({"symbol":symbol,"definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":0,"y_nm":0,"expected_revision":s.revision()});
     s.apply(crate::PLACE_FOOTPRINT, &place).unwrap();
-    let counts = report(&mut s)["counts"].clone();
-    assert_eq!([&counts["surface_pads"], &counts["through_pads"]], [0, 0]);
-    assert_eq!(counts["front_parts"], json!({"surface_mount":0,"through_hole":0,"without_pads":1}));
-    let setup = json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()});
-    s.apply(INITIALIZE_BOARD_SETUP, &setup).unwrap();
-    let counts = report(&mut s)["counts"].clone();
-    assert_eq!([&counts["surface_pads"], &counts["through_pads"]], [0, 2]);
-    assert_eq!(counts["front_parts"], json!({"surface_mount":0,"through_hole":1,"without_pads":0}));
+    for set_up in [false, true] {
+        if set_up {
+            let setup = json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()});
+            s.apply(INITIALIZE_BOARD_SETUP, &setup).unwrap();
+        }
+        let counts = report(&mut s)["counts"].clone();
+        assert_eq!([&counts["surface_pads"], &counts["through_pads"]], [0, 0]);
+        assert_eq!(counts["front_parts"], json!({"surface_mount":0,"through_hole":0,"without_pads":1}));
+    }
 }

@@ -57,8 +57,8 @@ pub struct HoleRow {
 pub struct SideParts {
     pub surface_mount: usize,
     pub through_hole: usize,
-    /// Placements with no copper pads, such as logos and mechanical holes, or a part placed
-    /// before the board was set up.
+    /// Placements with no copper pads, such as logos, mechanical holes and the generic two-pin
+    /// footprint.
     pub without_pads: usize,
 }
 
@@ -303,7 +303,7 @@ impl BoardView<'_> {
             ..Counts::default()
         };
         for footprint in self.footprints() {
-            // A placement made before the board was set up has markers in place of pads.
+            // A placement of the generic two-pin footprint has markers without copper in place of pads.
             let pads = footprint.pads.iter().filter(|pad| pad.copper.is_some());
             let total = pads.clone().count();
             let through = pads.filter(|pad| pad.through_hole || pad.drill_nm.is_some() || pad.plated_slot.is_some()).count();
