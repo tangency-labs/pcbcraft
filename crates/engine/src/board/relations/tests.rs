@@ -1946,9 +1946,17 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             board::fabrication::EXPORT_FABRICATION => {
                 assert!(props.remove("recipe").is_some());
+                // The optional bare-board test netlist (#1425) adds one switch to the export settings.
+                let configuration = props["configuration"]["oneOf"][1]["properties"].as_object_mut().unwrap();
+                assert_eq!(configuration.remove("test_netlist"), Some(json!({"type": "boolean"})));
                 let params = now["params"].as_object_mut().unwrap();
                 assert_eq!(params.remove("if"), Some(json!({"required": ["recipe"]})));
                 assert_eq!(params.remove("then"), Some(json!({"properties": {"configuration": {"type": "null"}}})));
+            }
+            // The saved export settings take the same optional test netlist switch (#1425).
+            crate::SET_OUTPUT_RECIPE => {
+                let content = props["content"]["oneOf"][1]["properties"].as_object_mut().unwrap();
+                assert_eq!(content.remove("test_netlist"), Some(json!({"type": "boolean"})));
             }
             // Optional solder mask entries added to the shared stackup schema (#907). Reference
             // intent ships as optional ECO inputs on the two setup commands.

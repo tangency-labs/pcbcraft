@@ -2582,7 +2582,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::FILLED_SILK_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::PAD_NET_AREA_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
@@ -5484,12 +5484,12 @@ impl BoardChecks {
                 }
                 return Ok(self.enter_drawings(board));
             }
-            // One drawing per step gathers the write-format facts; the first circular-arc edge
-            // settles the curved header, so the scan stops there.
+            // One drawing per step gathers the write-format facts; the first code settles the
+            // highest header a drawing needs, so the scan stops there.
             BOARD_DRAWING_CHECK_PHASE => {
                 if let Some(item) = board.drawings.as_ref().and_then(|data| data.items.get(self.index)) {
                     self.drawing_format.observe(item);
-                    if self.drawing_format.has_curved {
+                    if self.drawing_format.has_code {
                         return Ok(true);
                     }
                     self.index += 1;

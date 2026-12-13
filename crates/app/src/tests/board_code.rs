@@ -124,6 +124,7 @@ fn escape_cancels_and_empty_text_is_not_placed() {
     h.key_press(Key::Escape);
     h.run();
     assert!(h.state().views.active.board.drawing.tool.is_none());
+    assert!(h.state().views.active.board.drawing.source().is_none(), "nothing is left waiting or previewed");
     let cursor = at(&h, 0, 0);
     click_canvas_at(&mut h, cursor);
     assert!(placed(&h).is_none());
