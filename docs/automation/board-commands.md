@@ -142,11 +142,10 @@ describes the saved records and compatibility.
 
 Execute `pcb.export_test_points` with the board UUID and `purpose: "assembly"`
 or `purpose: "fabrication"`. The result includes `test_points.header`, `test_points.findings`,
-and `test_points.files` with three named UTF-8 outputs: the marked pads and vias CSV,
-the accepted nets with no marked point CSV, and a structured JSON file with the same
-header, rows, uncovered nets, and findings. `dry_run: true` returns the same header,
-file names, and findings without file text. Neither mode writes files or advances
-project history, so a read-only session can run both.
+and `test_points.files` with two named UTF-8 outputs: the marked pads and vias CSV,
+and a structured JSON file with the same header, rows, and findings. `dry_run: true`
+returns the same header, file names, and findings without file text. Neither mode
+writes files or advances project history, so a read-only session can run both.
 
 The test-point columns are `net_index,net,kind,object,reference,pad,side,x_mm,y_mm,width_mm,height_mm,under_part,nearest_part_gap_mm,nearest_probe_gap_mm`.
 Pads are ordered by footprint identity and pad label (string order, e.g. `1`,
@@ -158,7 +157,7 @@ the pad's nominal land width and height or the via diameter in both columns.
 Via rows leave `reference` and `pad` empty. CSV text fields are quoted when
 needed and rows end with CRLF. By default, an apostrophe prefixes authored
 text that resembles a spreadsheet formula. Use `raw_csv: true` only for
-interchange that needs exact text; both CSV file names then end in `-raw.csv`.
+interchange that needs exact text; the CSV file name then ends in `-raw.csv`.
 Do not open raw CSVs from untrusted projects as spreadsheets with formula
 interpretation enabled. Import authored text columns as text if your spreadsheet
 does not honor the apostrophe prefix.
@@ -180,32 +179,35 @@ populated while `probe_under_part` findings are omitted. At most 1,000
 when additional violating pairs exist, `header.probes_too_close_truncated` is
 `true` while every row still reports its exact `nearest_probe_gap_mm`.
 
-The report header records `board_revision` (current session revision) and a
-canonical `board_digest` (SHA-256 of board inputs) so staleness can be checked
-both in-session and across saves (`header.stale: true` once the board revision
+The report header records `purpose`, `units` (`mm`), `origin`, `board_revision`
+(current session revision), and a canonical `board_digest` (SHA-256 of board
+inputs) so positions can be reproduced and staleness can be checked both
+in-session and across saves (`header.stale: true` once the board revision
 advances or board inputs change).
 
-The second CSV has `net_index,net` columns in accepted-net order. The one-based
-index distinguishes nets that happen to have identical names and is local to
-the accepted snapshot. A point without a resolved net still appears, with both
-net fields blank. A via's net comes from physical copper contact with accepted
-pads; an explicit via net assignment alone gives no coverage. A via connected
-to several accepted nets is reported as ambiguous and counts for none of them. Pending schematic connections are not
-counted. A board with placements and no accepted baseline, or with an unresolved
-placement origin, cannot produce the report. When a marked via needs net
-resolution, both export and dry run refuse boards with more than 256 total
-pads, tracks and vias (legacy placeholders and zero-pad footprints count as one per placement). This
-bounds the report's synchronous connectivity work; pad-only reports do not apply
-that copper limit. All reports (pad-only, via-only, and mixed, in both export
-and dry run) enforce a synchronous cap of at most 8,192 marked test points and a
-deterministic probe-access work budget (8,000,000 units across part-outline
-projection and spatial clearance/spacing queries), refusing boards that exceed
-either limit rather than blocking the caller. Stored circular copper arcs or straight via teardrops also
-prevent via net resolution in either mode. A purpose that does not need a via
-walk can still report from accepted pad membership.
+The one-based `net_index` distinguishes accepted nets that happen to have
+identical names and is local to the accepted snapshot. A point without a
+resolved net still appears, with both net fields blank. A via's net comes from
+physical copper contact with accepted pads; an explicit via net assignment alone
+is not used. A via connected to several accepted nets is reported as
+`ambiguous_via_net` with its net fields left blank. Pending schematic
+connections are not used. A board with placements and no accepted baseline, or
+with an unresolved placement origin, cannot produce the report. When a marked
+via needs net resolution, both export and dry run refuse boards with more than
+256 total pads, tracks and vias (legacy placeholders and zero-pad footprints
+count as one per placement). This bounds the report's synchronous connectivity
+work; pad-only reports do not apply that copper limit. All reports (pad-only,
+via-only, and mixed, in both export and dry run) enforce a synchronous cap of at
+most 8,192 marked test points and a deterministic probe-access work budget
+(8,000,000 units across part-outline projection and spatial clearance/spacing
+queries), refusing boards that exceed either limit rather than blocking the
+caller. Stored circular copper arcs or straight via teardrops also prevent via
+net resolution in either mode. A purpose that does not need a via walk can still
+report from accepted pad membership.
 
-This covers authored test-point coverage and geometric probe access, not copper
-exposure or assembly variants. It does not generate a bare-board electrical netlist.
+This covers marked test-point export and geometric probe access, not per-net
+coverage, copper exposure, or assembly variants. It does not generate a
+bare-board electrical netlist.
 
 ## Via protection
 

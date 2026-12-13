@@ -82,7 +82,7 @@ pub mod silkscreen;
 pub mod slot;
 pub mod stitch;
 pub mod teardrop;
-pub(crate) mod test_point_report;
+pub mod test_point_report;
 pub mod test_points;
 pub mod track;
 pub(crate) mod transform;

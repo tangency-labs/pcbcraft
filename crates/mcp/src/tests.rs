@@ -3772,7 +3772,7 @@ fn fabrication_files_survive_suppressed_project_inspection() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
-/// The headless MCP tool returns the same CSVs as the engine dispatcher without changing history.
+/// The headless MCP tool returns the same CSV and JSON report as the engine dispatcher without changing history.
 #[test]
 fn test_point_report_uses_the_shared_dispatcher() {
     let mut session = Session::default();

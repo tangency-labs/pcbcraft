@@ -57,10 +57,10 @@ fn mark(session: &mut Session, target: Value, purpose: &str, sides: &str) {
     apply(session, SET_TEST_POINT, json!({"board":board,"target":target,"purpose":purpose,"sides":sides}));
 }
 
-/// Three assembly points cover three of five accepted nets, including a routed via and a
-/// two-sided pad counted once. Fabrication marks do not contribute to assembly coverage.
+/// Three assembly points export cleanly as CSV and JSON, including a routed via and a
+/// two-sided pad counted once, with no uncovered-net list. Fabrication marks do not appear in assembly output.
 #[test]
-fn test_point_report_covers_three_of_five_nets_and_is_read_only() {
+fn test_point_report_exports_marked_points_and_is_read_only() {
     let mut session = five_nets(NET_NAMES);
     let board = view(&session).target.board;
     let footprints: Vec<_> = view(&session).footprints().collect();
@@ -85,8 +85,9 @@ fn test_point_report_covers_three_of_five_nets_and_is_read_only() {
     let output = session.execute(EXPORT_TEST_POINTS, &request).unwrap();
     assert_eq!(output, session.execute(EXPORT_TEST_POINTS, &request).unwrap());
     let report = &output["test_points"];
+    assert_eq!(report["findings"].as_array().unwrap().len(), 0);
     let files = report["files"].as_array().unwrap();
-    assert_eq!(files.len(), 3);
+    assert_eq!(files.len(), 2);
     let rows: Vec<_> = files[0]["contents"].as_str().unwrap().split_terminator("\r\n").collect();
     assert_eq!(rows.len(), 4);
     assert_eq!(
@@ -102,21 +103,21 @@ fn test_point_report_covers_three_of_five_nets_and_is_read_only() {
     let cols: Vec<_> = rows[3].split(',').collect();
     assert_eq!(&cols[1..11], &["THREE", "via", &via.to_string(), "", "", "bottom", "0.525000", "-2.999999", "0.600000", "0.600000"]);
     assert_eq!(cols[11], "");
-    let gaps: Vec<_> = files[1]["contents"].as_str().unwrap().split_terminator("\r\n").collect();
-    assert_eq!(gaps.len(), 3);
-    assert_eq!(gaps[0], "net_index,net");
-    assert_eq!(gaps[1..].iter().map(|row| row.split_once(',').unwrap().1).collect::<BTreeSet<_>>(), BTreeSet::from(["FOUR", "FIVE"]));
-    let json_doc: Value = serde_json::from_str(files[2]["contents"].as_str().unwrap()).unwrap();
+    let json_doc: Value = serde_json::from_str(files[1]["contents"].as_str().unwrap()).unwrap();
+    assert_eq!(json_doc["header"]["purpose"], "assembly");
+    assert_eq!(json_doc["header"]["units"], "mm");
+    assert_eq!(json_doc["header"]["origin"]["at"], json!({"x_nm":20_000_000,"y_nm":2_000_001}));
     assert_eq!(json_doc["header"]["board_revision"], revision);
     assert_eq!(json_doc["header"]["part_outline"], "courtyard");
     assert_eq!(json_doc["header"]["stale"], false);
     assert_eq!(json_doc["test_points"].as_array().unwrap().len(), 3);
-    assert_eq!(json_doc["nets_without_test_point"].as_array().unwrap().len(), 2);
+    assert!(json_doc.get("nets_without_test_point").is_none());
+    assert_eq!(json_doc["findings"].as_array().unwrap().len(), 0);
 
     let dry = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","dry_run":true})).unwrap();
     assert_eq!(dry["test_points"]["findings"], report["findings"]);
     assert_eq!(dry["test_points"]["header"], report["header"]);
-    assert_eq!(dry["test_points"]["files"], json!([{"name":files[0]["name"]},{"name":files[1]["name"]},{"name":files[2]["name"]}]));
+    assert_eq!(dry["test_points"]["files"], json!([{"name":files[0]["name"]},{"name":files[1]["name"]}]));
     let fabrication = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"fabrication"})).unwrap();
     let points = fabrication["test_points"]["files"][0]["contents"].as_str().unwrap();
     assert_eq!(points.lines().count(), 3);
@@ -146,10 +147,10 @@ fn test_point_report_runs_in_read_only_sessions() {
         // Even the generated JSON file repeats the live revision; compare the other content.
         let without_revision = |mut report: Value| {
             report["header"].as_object_mut().unwrap().remove("board_revision");
-            if let Some(contents) = report["files"][2]["contents"].as_str() {
+            if let Some(contents) = report["files"][1]["contents"].as_str() {
                 let mut document: Value = serde_json::from_str(contents).unwrap();
                 document["header"].as_object_mut().unwrap().remove("board_revision");
-                report["files"][2]["contents"] = json!(document);
+                report["files"][1]["contents"] = json!(document);
             }
             report
         };
@@ -160,8 +161,8 @@ fn test_point_report_runs_in_read_only_sessions() {
     assert!(std::sync::Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
 }
 
-/// A loose via remains one row with no assigned net and does not give any net coverage,
-/// whether it is automatic or explicitly assigned: an assignment makes no copper contact.
+/// A loose via remains one row with no assigned net, whether it is automatic or explicitly
+/// assigned: an assignment makes no copper contact.
 #[test]
 fn test_point_report_leaves_a_floating_via_unassigned() {
     for explicit in [false, true] {
@@ -179,32 +180,44 @@ fn test_point_report_leaves_a_floating_via_unassigned() {
         mark(&mut session, json!({"kind":"via","via":via}), "assembly", "top");
         let report = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).unwrap();
         let report = &report["test_points"];
-        let csv = report["files"][0]["contents"].as_str().unwrap();
+        let files = report["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2, "explicit: {explicit}");
+        let csv = files[0]["contents"].as_str().unwrap();
         assert_eq!(csv.lines().nth(1).unwrap().split(',').take(3).collect::<Vec<_>>(), ["", "", "via"], "explicit: {explicit}");
-        assert_eq!(report["files"][1]["contents"].as_str().unwrap().lines().count(), 6, "explicit: {explicit}");
+        let json_doc: Value = serde_json::from_str(files[1]["contents"].as_str().unwrap()).unwrap();
+        assert!(json_doc["test_points"][0]["net"].is_null(), "explicit: {explicit}");
+        assert!(json_doc["test_points"][0]["net_index"].is_null(), "explicit: {explicit}");
+        assert!(json_doc.get("nets_without_test_point").is_none(), "explicit: {explicit}");
+        assert!(report["findings"].as_array().unwrap().is_empty(), "explicit: {explicit}");
     }
 }
 
-/// Spreadsheet-oriented CSV escapes the marked and uncovered names, while exact interchange preserves both.
+/// Spreadsheet-oriented CSV escapes formula-like authored names, while exact interchange preserves them.
 #[test]
-fn test_point_report_escapes_authored_text_in_both_csvs() {
+fn test_point_report_escapes_authored_text_in_csv() {
     let mut session = five_nets(["=ONE", "+TWO", "THREE", "FOUR", "FIVE"]);
     let board = view(&session).target.board;
-    let footprint = view(&session).footprint_ids().next().unwrap();
-    mark(&mut session, json!({"kind":"pad","footprint":footprint,"pad":"2"}), "assembly", "top");
+    let footprints: Vec<_> = view(&session).footprint_ids().collect();
+    mark(&mut session, json!({"kind":"pad","footprint":footprints[0],"pad":"2"}), "assembly", "top");
+    mark(&mut session, json!({"kind":"pad","footprint":footprints[1],"pad":"2"}), "assembly", "top");
     let safe = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).unwrap();
     let raw = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","raw_csv":true})).unwrap();
     let dry = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","raw_csv":true,"dry_run":true})).unwrap();
     let (safe, raw, dry) = (&safe["test_points"], &raw["test_points"], &dry["test_points"]);
-    for (index, name) in ["=ONE", "+TWO"].into_iter().enumerate() {
-        let safe_csv = safe["files"][index]["contents"].as_str().unwrap();
-        let raw_csv = raw["files"][index]["contents"].as_str().unwrap();
+    let safe_csv = safe["files"][0]["contents"].as_str().unwrap();
+    let raw_csv = raw["files"][0]["contents"].as_str().unwrap();
+    for name in ["=ONE", "+TWO"] {
         assert!(safe_csv.contains(&format!(",'{name}")) && !safe_csv.contains(&format!(",{name}")));
         assert!(raw_csv.contains(&format!(",{name}")) && !raw_csv.contains(&format!(",'{name}")));
-        let file = &raw["files"][index]["name"];
-        assert!(file.as_str().unwrap().ends_with("-raw.csv"));
-        assert_eq!(dry["files"][index], json!({"name":file}));
     }
+    let raw_csv_name = &raw["files"][0]["name"];
+    let json_name = &raw["files"][1]["name"];
+    assert!(raw_csv_name.as_str().unwrap().ends_with("-raw.csv"));
+    assert!(json_name.as_str().unwrap().ends_with("-test-points.json"));
+    assert_eq!(dry["files"], json!([{"name":raw_csv_name},{"name":json_name}]));
+    let safe_json: Value = serde_json::from_str(safe["files"][1]["contents"].as_str().unwrap()).unwrap();
+    assert_eq!(safe_json["test_points"][0]["net"], "=ONE");
+    assert_eq!(safe_json["test_points"][1]["net"], "+TWO");
     assert_eq!(safe["findings"], raw["findings"]);
     assert_eq!(raw["findings"], dry["findings"]);
 }
@@ -221,13 +234,14 @@ fn test_point_report_does_not_credit_a_via_on_a_short() {
     let dry = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","dry_run":true})).unwrap();
     let full = &full["test_points"];
     let findings = full["findings"].as_array().unwrap();
-    assert_eq!(findings[0], json!({"kind":"ambiguous_via_net","object":via}));
-    assert_eq!(findings.len(), 3);
-    assert!(findings[1..].iter().all(|finding| finding["kind"] == "net_without_test_point"));
+    assert_eq!(findings, &[json!({"kind":"ambiguous_via_net","object":via})]);
     assert_eq!(dry["test_points"]["findings"], full["findings"]);
-    let points = full["files"][0]["contents"].as_str().unwrap();
+    let files = full["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    let points = files[0]["contents"].as_str().unwrap();
     assert_eq!(points.lines().nth(1).unwrap().split(',').take(3).collect::<Vec<_>>(), ["", "", "via"]);
-    assert_eq!(full["files"][1]["contents"].as_str().unwrap().lines().count(), 3);
+    let json_doc: Value = serde_json::from_str(files[1]["contents"].as_str().unwrap()).unwrap();
+    assert!(json_doc["test_points"][0]["net"].is_null());
 }
 
 /// The exact copper-walk budget is accepted; adding one track refuses both report modes only
@@ -279,16 +293,17 @@ fn assert_report_copper_guard(session: &mut Session, via: Uuid, unsupported: &st
         let fabrication = json!({"board":board,"purpose":"fabrication","dry_run":dry_run});
         let output = session.execute(EXPORT_TEST_POINTS, &fabrication).unwrap();
         let report = &output["test_points"];
-        assert_eq!(report["findings"].as_array().unwrap().len(), 4);
+        assert!(report["findings"].as_array().unwrap().is_empty());
         let files = report["files"].as_array().unwrap();
-        assert_eq!(files.len(), 3);
+        assert_eq!(files.len(), 2);
         if dry_run {
             assert!(files.iter().all(|file| file.get("contents").is_none()));
         } else {
             let points: Vec<_> = files[0]["contents"].as_str().unwrap().lines().collect();
             assert_eq!(points.len(), 2);
             assert_eq!(points[1].split(',').nth(2), Some("pad"));
-            assert_eq!(files[1]["contents"].as_str().unwrap().lines().count(), 5);
+            let json_doc: Value = serde_json::from_str(files[1]["contents"].as_str().unwrap()).unwrap();
+            assert_eq!(json_doc["test_points"].as_array().unwrap().len(), 1);
         }
         assert_eq!(session.apply(EXPORT_TEST_POINTS, &fabrication).unwrap(), revision);
     }
@@ -419,14 +434,14 @@ fn report_probe_under_part() {
     assert_eq!(cols[11], "U1");
     assert_eq!(cols[12], "0.000000");
 
-    let json_doc: Value = serde_json::from_str(report["files"][2]["contents"].as_str().unwrap()).unwrap();
+    let json_doc: Value = serde_json::from_str(report["files"][1]["contents"].as_str().unwrap()).unwrap();
     assert_eq!(json_doc["test_points"][0]["under_part"], "U1");
     assert_eq!(json_doc["test_points"][0]["nearest_part_gap_mm"], "0.000000");
 
     let allowed = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","allow_under_part":true})).unwrap();
     let allowed_report = &allowed["test_points"];
     assert!(!allowed_report["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "probe_under_part"));
-    let allowed_json: Value = serde_json::from_str(allowed_report["files"][2]["contents"].as_str().unwrap()).unwrap();
+    let allowed_json: Value = serde_json::from_str(allowed_report["files"][1]["contents"].as_str().unwrap()).unwrap();
     assert_eq!(allowed_json["test_points"][0]["under_part"], "U1");
 }
 
@@ -473,7 +488,7 @@ fn report_open_paths_enclose_the_body() {
         assert_eq!(findings[0]["part"], "U1");
         assert_eq!(findings[0]["part_outline"], "body");
         assert_eq!(report["header"]["part_outline"], "body");
-        let json_doc: Value = serde_json::from_str(report["files"][2]["contents"].as_str().unwrap()).unwrap();
+        let json_doc: Value = serde_json::from_str(report["files"][1]["contents"].as_str().unwrap()).unwrap();
         assert_eq!(json_doc["test_points"][0]["under_part"], "U1");
         assert_eq!(json_doc["test_points"][0]["nearest_part_gap_mm"], "0.000000");
     }
@@ -502,7 +517,7 @@ fn report_probe_too_close_to_part() {
         vec![&json!({"kind":"probe_too_close_to_part","object":via,"pad":"","part":"U1","part_outline":"courtyard",
         "side":"top","x_mm":mm(x),"y_mm":"0.000000","gap_mm":"0.250000","min_part_gap_mm":"0.500000"})]
     );
-    let json_doc: Value = serde_json::from_str(report["files"][2]["contents"].as_str().unwrap()).unwrap();
+    let json_doc: Value = serde_json::from_str(report["files"][1]["contents"].as_str().unwrap()).unwrap();
     assert!(json_doc["test_points"][0]["under_part"].is_null());
     assert_eq!(json_doc["test_points"][0]["nearest_part_gap_mm"], "0.250000");
     let csv = report["files"][0]["contents"].as_str().unwrap();
@@ -531,7 +546,7 @@ fn report_probes_too_close() {
     assert!(findings[0]["first"]["x_mm"].is_string() && findings[0]["second"]["x_mm"].is_string());
     let xs: BTreeSet<&str> = [findings[0]["first"]["x_mm"].as_str().unwrap(), findings[0]["second"]["x_mm"].as_str().unwrap()].into_iter().collect();
     assert_eq!(xs, BTreeSet::from(["0.000000", "0.800000"]));
-    let json_doc: Value = serde_json::from_str(output["test_points"]["files"][2]["contents"].as_str().unwrap()).unwrap();
+    let json_doc: Value = serde_json::from_str(output["test_points"]["files"][1]["contents"].as_str().unwrap()).unwrap();
     assert_eq!(json_doc["test_points"][0]["nearest_probe_gap_mm"], "0.800000");
     assert_eq!(json_doc["test_points"][1]["nearest_probe_gap_mm"], "0.800000");
 }
@@ -629,7 +644,7 @@ fn report_side_separated() {
     let output = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).unwrap();
     let findings = output["test_points"]["findings"].as_array().unwrap();
     assert!(!findings.iter().any(|f| matches!(f["kind"].as_str(), Some("probe_under_part" | "probe_too_close_to_part"))));
-    let json_doc: Value = serde_json::from_str(output["test_points"]["files"][2]["contents"].as_str().unwrap()).unwrap();
+    let json_doc: Value = serde_json::from_str(output["test_points"]["files"][1]["contents"].as_str().unwrap()).unwrap();
     assert!(json_doc["test_points"][0]["under_part"].is_null());
     assert!(json_doc["test_points"][0]["nearest_part_gap_mm"].is_null());
 }
@@ -644,7 +659,7 @@ fn report_stale_after_edit() {
 
     let mut output = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).unwrap();
     let mut inner = output["test_points"].clone();
-    let mut json_doc: Value = serde_json::from_str(inner["files"][2]["contents"].as_str().unwrap()).unwrap();
+    let mut json_doc: Value = serde_json::from_str(inner["files"][1]["contents"].as_str().unwrap()).unwrap();
     assert_eq!(json_doc["header"]["board_revision"], session.revision());
     for report in [&mut json_doc, &mut inner, &mut output] {
         assert!(!session.check_test_point_report_staleness(Some(&board.to_string()), report).unwrap());
@@ -684,13 +699,12 @@ fn report_staleness_covers_geometry_and_membership_after_reopen() {
     let board_id = view(&original).target.board;
     let footprint = view(&original).footprint_ids().nth(1).unwrap();
     mark(&mut original, json!({"kind":"pad","footprint":footprint,"pad":"1"}), "assembly", "top");
-    let mut request = json!({"board":board_id,"purpose":"assembly"});
+    let request = json!({"board":board_id,"purpose":"assembly"});
     // Change only origin metadata a few times so the export revision exceeds the next history root.
     for x in 0..8 {
         apply(&mut original, SET_PLACEMENT_ORIGIN, json!({"board":board_id,"origin":{"kind":"point","x_nm":x,"y_nm":0}}));
     }
     let exported = original.execute(EXPORT_TEST_POINTS, &request).unwrap();
-    request["dry_run"] = json!(true);
     for change in ["none", "courtyard", "membership"] {
         let mut snapshot = original.snapshot().unwrap();
         let board = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
@@ -718,17 +732,12 @@ fn report_staleness_covers_geometry_and_membership_after_reopen() {
         assert_eq!(old["test_points"]["header"]["stale"], change != "none");
         if change == "membership" {
             let current = reopened.execute(EXPORT_TEST_POINTS, &request).unwrap();
-            let names_without_access = |report: &Value| -> Vec<String> {
-                report["test_points"]["findings"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|f| f["kind"] == "net_without_test_point")
-                    .map(|f| f["net"].as_str().unwrap().to_owned())
-                    .collect()
+            let point_net = |report: &Value| -> Option<String> {
+                let doc: Value = serde_json::from_str(report["test_points"]["files"][1]["contents"].as_str().unwrap()).unwrap();
+                doc["test_points"][0]["net"].as_str().map(str::to_owned)
             };
-            assert_eq!(names_without_access(&exported), NET_NAMES);
-            assert_eq!(names_without_access(&current), &NET_NAMES[1..]);
+            assert_eq!(point_net(&exported), None);
+            assert_eq!(point_net(&current).as_deref(), Some("ONE"));
         }
     }
 }
@@ -768,7 +777,7 @@ fn report_both_side_probes_and_boundary_thresholds() {
 }
 
 /// Build synthetic rows and parts for oracle and scale verification.
-fn synthetic_probe_scene(count: usize) -> (Vec<Row>, Vec<PartOutline>) {
+fn synthetic_probe_scene(count: usize) -> (Vec<ProbePoint>, Vec<PartOutline>) {
     let mut rows = Vec::with_capacity(count);
     let mut parts = Vec::with_capacity(count);
     let cols = (count as f64).sqrt().ceil() as usize;
@@ -783,7 +792,8 @@ fn synthetic_probe_scene(count: usize) -> (Vec<Row>, Vec<PartOutline>) {
             _ => Sides::Both,
         };
         let pos = Point { x_nm: x + if i % 17 == 0 { 100_000 } else { 0 }, y_nm: y };
-        rows.push(Row {
+        rows.push(ProbePoint {
+            target: ProbeTarget::Via(Uuid::from_u128(0x2000_0000 + i as u128)),
             object: format!("via-{i}"),
             owner_footprint: (i % 5 == 0).then(|| format!("footprint-{i}")),
             pad: String::new(),
@@ -791,8 +801,9 @@ fn synthetic_probe_scene(count: usize) -> (Vec<Row>, Vec<PartOutline>) {
             sides,
             board_at: pos,
             at: pos,
-            size: (500_000, 500_000),
+            size_nm: (500_000, 500_000),
             net: None,
+            ambiguous_via_net: false,
             under_part: None,
             nearest_part_gap_nm: None,
             nearest_probe_gap_nm: None,
@@ -850,7 +861,8 @@ fn report_spatial_index_matches_linear_scan_across_sides_and_ties() {
         bounds: tie_bounds,
         shapes: vec![Shape::Bounds(tie_bounds)],
     });
-    indexed_rows.push(Row {
+    indexed_rows.push(ProbePoint {
+        target: ProbeTarget::Via(Uuid::from_u128(0x3000_0001)),
         object: "tie-probe-1".into(),
         owner_footprint: None,
         pad: String::new(),
@@ -858,13 +870,15 @@ fn report_spatial_index_matches_linear_scan_across_sides_and_ties() {
         sides: Sides::Both,
         board_at: Point { x_nm: 500_000, y_nm: 500_000 },
         at: Point { x_nm: 500_000, y_nm: 500_000 },
-        size: (500_000, 500_000),
+        size_nm: (500_000, 500_000),
         net: None,
+        ambiguous_via_net: false,
         under_part: None,
         nearest_part_gap_nm: None,
         nearest_probe_gap_nm: None,
     });
-    indexed_rows.push(Row {
+    indexed_rows.push(ProbePoint {
+        target: ProbeTarget::Via(Uuid::from_u128(0x3000_0002)),
         object: "tie-probe-2".into(),
         owner_footprint: None,
         pad: String::new(),
@@ -872,17 +886,19 @@ fn report_spatial_index_matches_linear_scan_across_sides_and_ties() {
         sides: Sides::Both,
         board_at: Point { x_nm: 1_000_000, y_nm: 500_000 },
         at: Point { x_nm: 1_000_000, y_nm: 500_000 },
-        size: (500_000, 500_000),
+        size_nm: (500_000, 500_000),
         net: None,
+        ambiguous_via_net: false,
         under_part: None,
         nearest_part_gap_nm: None,
         nearest_probe_gap_nm: None,
     });
 
     let options = ProbeOptions::parse(&json!({"min_probe_spacing_mm": 1.27, "min_part_gap_mm": 1.0})).unwrap();
-    let mut linear_rows: Vec<Row> = indexed_rows
+    let mut linear_rows: Vec<ProbePoint> = indexed_rows
         .iter()
-        .map(|r| Row {
+        .map(|r| ProbePoint {
+            target: r.target.clone(),
             object: r.object.clone(),
             owner_footprint: r.owner_footprint.clone(),
             pad: r.pad.clone(),
@@ -890,8 +906,9 @@ fn report_spatial_index_matches_linear_scan_across_sides_and_ties() {
             sides: r.sides,
             board_at: r.board_at,
             at: r.at,
-            size: r.size,
+            size_nm: r.size_nm,
             net: r.net,
+            ambiguous_via_net: r.ambiguous_via_net,
             under_part: None,
             nearest_part_gap_nm: None,
             nearest_probe_gap_nm: None,
@@ -1011,7 +1028,7 @@ fn report_uses_placed_pad_overrides_in_csv_and_json() {
     mark(&mut session, json!({"kind":"pad","footprint":footprint,"pad":"2"}), "assembly", "top");
 
     let mut before = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).unwrap();
-    let before_json: Value = serde_json::from_str(before["test_points"]["files"][2]["contents"].as_str().unwrap()).unwrap();
+    let before_json: Value = serde_json::from_str(before["test_points"]["files"][1]["contents"].as_str().unwrap()).unwrap();
     assert_eq!(before_json["test_points"][0]["width_mm"], "0.600000");
     assert_eq!(before_json["test_points"][0]["height_mm"], "0.600000");
 
@@ -1028,7 +1045,7 @@ fn report_uses_placed_pad_overrides_in_csv_and_json() {
     assert_eq!(cols[9], "0.720000");
     assert_eq!(cols[10], "0.840000");
 
-    let after_json: Value = serde_json::from_str(files[2]["contents"].as_str().unwrap()).unwrap();
+    let after_json: Value = serde_json::from_str(files[1]["contents"].as_str().unwrap()).unwrap();
     assert_eq!(after_json["test_points"][0]["width_mm"], "0.720000");
     assert_eq!(after_json["test_points"][0]["height_mm"], "0.840000");
 
@@ -1074,7 +1091,7 @@ fn report_emits_board_reference_for_board_only_footprints() {
     assert_eq!(cols[4], "TP1");
     assert_eq!(cols[5], "1");
 
-    let json_doc: Value = serde_json::from_str(files[2]["contents"].as_str().unwrap()).unwrap();
+    let json_doc: Value = serde_json::from_str(files[1]["contents"].as_str().unwrap()).unwrap();
     assert_eq!(json_doc["test_points"][0]["object"], tp_id);
     assert_eq!(json_doc["test_points"][0]["reference"], "TP1");
     assert!(json_doc["test_points"][0]["net"].is_null());
@@ -1230,7 +1247,7 @@ fn report_caps_probes_too_close_findings_at_exact_limit() {
         assert_eq!(close.len(), MAX_PROBE_SPACING_FINDINGS, "dry_run={dry_run}");
         assert_eq!(report["header"]["probes_too_close_truncated"], false, "dry_run={dry_run}");
         if !dry_run {
-            let doc: Value = serde_json::from_str(report["files"][2]["contents"].as_str().unwrap()).unwrap();
+            let doc: Value = serde_json::from_str(report["files"][1]["contents"].as_str().unwrap()).unwrap();
             assert_eq!(doc["header"]["probes_too_close_truncated"], false);
             assert_eq!(doc["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "probes_too_close").count(), MAX_PROBE_SPACING_FINDINGS);
         }
@@ -1248,7 +1265,7 @@ fn report_caps_probes_too_close_findings_at_exact_limit() {
         assert_eq!(close.len(), MAX_PROBE_SPACING_FINDINGS, "dry_run={dry_run}");
         assert_eq!(report["header"]["probes_too_close_truncated"], true, "dry_run={dry_run}");
         if !dry_run {
-            let doc: Value = serde_json::from_str(report["files"][2]["contents"].as_str().unwrap()).unwrap();
+            let doc: Value = serde_json::from_str(report["files"][1]["contents"].as_str().unwrap()).unwrap();
             assert_eq!(doc["header"]["probes_too_close_truncated"], true);
             assert_eq!(doc["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "probes_too_close").count(), MAX_PROBE_SPACING_FINDINGS);
         }
@@ -1266,7 +1283,7 @@ fn report_caps_probes_too_close_findings_at_exact_limit() {
         assert_eq!(close.len(), MAX_PROBE_SPACING_FINDINGS, "dry_run={dry_run}");
         assert_eq!(report["header"]["probes_too_close_truncated"], true, "dry_run={dry_run}");
         if !dry_run {
-            let doc: Value = serde_json::from_str(report["files"][2]["contents"].as_str().unwrap()).unwrap();
+            let doc: Value = serde_json::from_str(report["files"][1]["contents"].as_str().unwrap()).unwrap();
             let rows = doc["test_points"].as_array().unwrap();
             assert_eq!(rows.len(), 1_024);
             assert!(rows.iter().all(|row| row["nearest_probe_gap_mm"] == "1.000000"));
@@ -1338,7 +1355,8 @@ fn report_enforces_synchronous_probe_access_work_budget() {
         })
         .collect();
     let make_rows = || {
-        vec![Row {
+        vec![ProbePoint {
+            target: ProbeTarget::Via(Uuid::from_u128(0x4000_0000)),
             object: "probe-0".into(),
             owner_footprint: None,
             pad: String::new(),
@@ -1346,8 +1364,9 @@ fn report_enforces_synchronous_probe_access_work_budget() {
             sides: Sides::Top,
             board_at: Point { x_nm: 0, y_nm: 0 },
             at: Point { x_nm: 0, y_nm: 0 },
-            size: (500_000, 500_000),
+            size_nm: (500_000, 500_000),
             net: None,
+            ambiguous_via_net: false,
             under_part: None,
             nearest_part_gap_nm: None,
             nearest_probe_gap_nm: None,
@@ -1435,4 +1454,92 @@ fn report_enforces_synchronous_probe_access_work_budget() {
         let err = session.execute(EXPORT_TEST_POINTS, &json!({"board":board_id,"purpose":"assembly","dry_run":dry_run})).unwrap_err();
         assert!(matches!(&err, CommandError::Unavailable(msg) if msg.contains("synchronous work budget")), "dry_run={dry_run}: {err:?}");
     }
+}
+
+/// Reusable `evaluate_probe_access` returns exact per-point obstruction, spacing, and resolved-net
+/// results matching `pcb.export_test_points`, and works with `Frame::BOARD_ZERO` even without a
+/// resolvable placement origin so DRC net-coverage checks can reuse the geometry directly.
+#[test]
+fn probe_access_api_exposes_per_point_accessibility_for_drc_reuse() {
+    let (mut session, board) = board_with_u1();
+    let part = view(&session).footprints().next().unwrap();
+    let u1_id = part.id.clone();
+    let edge = part.graphics.iter().filter(|g| g.purpose == GraphicPurpose::Courtyard).flat_map(|g| &g.points).map(|p| p.x_nm).max().unwrap();
+
+    // Pad 1 on U1: own footprint is excluded from same-side obstruction, clear of other probes -> accessible.
+    mark(&mut session, json!({"kind":"pad","footprint":u1_id,"pad":"1"}), "assembly", "top");
+    // Via 0 at (0, 0): under U1's courtyard -> obstructed unless allow_under_part is true.
+    // Via 1 at (edge + 0.25 mm, 0): too close to U1 -> obstructed.
+    // Via 2 & 3 at (10.0 mm, 0) and (10.8 mm, 0): clear of U1, too close to each other -> inaccessible.
+    // Via 4 at (20.0 mm, 0): clear of U1 and all other probes -> accessible.
+    let via_points = [
+        Point { x_nm: 0, y_nm: 0 },
+        Point { x_nm: edge + 250_000, y_nm: 0 },
+        Point { x_nm: 10_000_000, y_nm: 0 },
+        Point { x_nm: 10_800_000, y_nm: 0 },
+        Point { x_nm: 20_000_000, y_nm: 0 },
+    ];
+    for at in via_points {
+        apply(&mut session, ADD_VIA, json!({"at":at,"via_diameter_nm":500_000,"via_drill_nm":250_000}));
+    }
+    let vias: Vec<_> = view(&session).vias().iter().map(|v| v.id).collect();
+    for &via in &vias {
+        mark(&mut session, json!({"kind":"via","via":via}), "assembly", "top");
+    }
+
+    let options = ProbeOptions::default();
+    assert_eq!(options.min_probe_spacing_mm(), DEFAULT_MIN_PROBE_SPACING_MM);
+    assert_eq!(options.min_part_gap_mm(), DEFAULT_MIN_PART_GAP_MM);
+    assert!(!options.allow_under_part());
+    assert!(options.with_min_probe_spacing_mm(-0.1).is_err());
+    assert!(options.with_min_part_gap_mm(-0.1).is_err());
+    assert!(options.with_max_probes_per_cm2(Some(0.0)).is_err());
+    assert!(options.with_density_cell_mm(0.0).is_err());
+
+    let exported = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).unwrap();
+    let access = evaluate_probe_access(view(&session), Purpose::Assembly, Frame::BOARD_ZERO, options).unwrap();
+    assert_eq!(access.part_outline, "courtyard");
+    assert_eq!(access.findings, *exported["test_points"]["findings"].as_array().unwrap());
+    assert_eq!(access.points.len(), 6);
+
+    let by_via = |id: Uuid| access.points.iter().find(|p| p.target == ProbeTarget::Via(id)).unwrap();
+    let under = by_via(vias[0]);
+    assert!(under.is_under_part());
+    assert_eq!(under.under_part.as_deref(), Some("U1"));
+    assert!(under.is_part_obstructed(&options));
+    assert!(!under.is_accessible(&options));
+    let relaxed = options.with_allow_under_part(true).with_min_probe_spacing_mm(0.0).unwrap();
+    assert!(!under.is_part_obstructed(&relaxed));
+    assert!(under.is_accessible(&relaxed));
+
+    let close_part = by_via(vias[1]);
+    assert!(!close_part.is_under_part());
+    assert_eq!(close_part.nearest_part_gap_nm, Some(250_000));
+    assert!(close_part.is_part_obstructed(&options));
+    assert!(!close_part.is_accessible(&options));
+
+    let pair_a = by_via(vias[2]);
+    let pair_b = by_via(vias[3]);
+    assert!(!pair_a.is_part_obstructed(&options));
+    assert!(pair_a.is_probe_too_close(&options));
+    assert!(!pair_a.is_accessible(&options));
+    assert_eq!(pair_a.nearest_probe_gap_nm, Some(800_000));
+    assert_eq!(pair_b.nearest_probe_gap_nm, Some(800_000));
+    let wide_spacing = options.with_min_probe_spacing_mm(0.8).unwrap();
+    assert!(!pair_a.is_probe_too_close(&wide_spacing));
+    assert!(pair_a.is_accessible(&wide_spacing));
+
+    let clear = by_via(vias[4]);
+    assert!(!clear.is_under_part());
+    assert!(!clear.is_part_obstructed(&options));
+    assert!(!clear.is_probe_too_close(&options));
+    assert!(clear.is_accessible(&options));
+
+    // Even when placement origin is unresolvable (outline_lower_left with no board outline),
+    // DRC callers using `Frame::BOARD_ZERO` still get the exact same geometry results.
+    apply(&mut session, SET_PLACEMENT_ORIGIN, json!({"board":board,"origin":{"kind":"outline_lower_left"}}));
+    assert!(session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).is_err());
+    let without_origin = evaluate_probe_access(view(&session), Purpose::Assembly, Frame::BOARD_ZERO, options).unwrap();
+    assert_eq!(without_origin.points.len(), 6);
+    assert_eq!(without_origin.points, access.points);
 }

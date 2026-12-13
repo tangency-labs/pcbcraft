@@ -5059,7 +5059,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: EXPORT_TEST_POINTS,
         title: "Export Test-Point Report",
-        summary: "Export test-point coverage CSV and JSON reports. Covers marked points, uncovered nets, and probe-access checks; edits nothing.",
+        summary: "Export marked test points as CSV and JSON. Includes same-side probe-access checks and staleness metadata; edits nothing.",
         params: &[
             Param { required: true, ..BOARD },
             Param { name: "purpose", required: true, summary: "Assembly or fabrication test", kind: ParamKind::TestPointPurpose },

@@ -1,11 +1,11 @@
-//! Read-only fixture CSV and JSON reports for one board and one test purpose, including
-//! same-side probe-access checks and revision/digest staleness metadata.
+//! Read-only fixture CSV and JSON export of marked test points for one board and one test purpose,
+//! including reusable same-side probe-access checks and revision/digest staleness metadata.
 
 use super::{
     Board, Pad,
     definition::GraphicPurpose,
     fabrication::{Output, file_part},
-    origin::Resolved,
+    origin::{Frame, Resolved},
     test_points::{Flags, Purpose, Sides},
     track,
     update::Baseline,
@@ -25,7 +25,7 @@ use std::{
 };
 use uuid::Uuid;
 
-/// Generate the marked test points, uncovered nets, probe-access findings, and JSON/CSV reports.
+/// Export marked test points as CSV and JSON with same-side probe-access checks.
 pub const EXPORT_TEST_POINTS: &str = "pcb.export_test_points";
 
 // The copper walk runs on the command caller, including the live editor. Limit its
@@ -64,16 +64,17 @@ impl WorkBudget {
 }
 
 /// Default minimum center-to-center spacing between same-side probes, in millimeters (50 mil).
-pub(crate) const DEFAULT_MIN_PROBE_SPACING_MM: f64 = 1.27;
+pub const DEFAULT_MIN_PROBE_SPACING_MM: f64 = 1.27;
 /// Default minimum clearance between a probe center and a same-side part outline, in millimeters.
-pub(crate) const DEFAULT_MIN_PART_GAP_MM: f64 = 0.5;
+pub const DEFAULT_MIN_PART_GAP_MM: f64 = 0.5;
 /// Default square cell width for probe density checks, in millimeters.
-pub(crate) const DEFAULT_DENSITY_CELL_MM: f64 = 10.0;
+pub const DEFAULT_DENSITY_CELL_MM: f64 = 10.0;
 /// Upper bound accepted for millimeter and density request parameters.
-pub(crate) const MAX_PARAM_VALUE: f64 = 1_000_000.0;
+pub const MAX_PARAM_VALUE: f64 = 1_000_000.0;
 
-#[derive(Clone, Copy, Debug)]
-struct ProbeOptions {
+/// Explicit, configurable limits for same-side probe-access checks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProbeOptions {
     min_probe_spacing_mm: f64,
     min_probe_spacing_nm: i64,
     min_part_gap_mm: f64,
@@ -83,9 +84,23 @@ struct ProbeOptions {
     density_cell_nm: i64,
 }
 
+impl Default for ProbeOptions {
+    fn default() -> Self {
+        Self {
+            min_probe_spacing_mm: DEFAULT_MIN_PROBE_SPACING_MM,
+            min_probe_spacing_nm: mm_to_nm(DEFAULT_MIN_PROBE_SPACING_MM),
+            min_part_gap_mm: DEFAULT_MIN_PART_GAP_MM,
+            min_part_gap_nm: mm_to_nm(DEFAULT_MIN_PART_GAP_MM),
+            allow_under_part: false,
+            max_probes_per_cm2: None,
+            density_cell_nm: mm_to_nm(DEFAULT_DENSITY_CELL_MM).max(1),
+        }
+    }
+}
+
 impl ProbeOptions {
     /// Parse optional probe-access parameters with default thresholds.
-    fn parse(params: &Value) -> Result<Self, CommandError> {
+    pub fn parse(params: &Value) -> Result<Self, CommandError> {
         let min_probe_spacing_mm = parse_non_negative(params, "min_probe_spacing_mm", DEFAULT_MIN_PROBE_SPACING_MM)?;
         let min_part_gap_mm = parse_non_negative(params, "min_part_gap_mm", DEFAULT_MIN_PART_GAP_MM)?;
         let allow_under_part = params.get("allow_under_part").and_then(Value::as_bool).unwrap_or(false);
@@ -108,6 +123,81 @@ impl ProbeOptions {
         })
     }
 
+    /// Set the minimum center-to-center spacing between probes on the same side, in millimeters.
+    pub fn with_min_probe_spacing_mm(mut self, value: f64) -> Result<Self, CommandError> {
+        let valid = validate_non_negative("min_probe_spacing_mm", value)?;
+        self.min_probe_spacing_mm = valid;
+        self.min_probe_spacing_nm = mm_to_nm(valid);
+        Ok(self)
+    }
+
+    /// Set the minimum gap from a probe center to another same-side part outline, in millimeters.
+    pub fn with_min_part_gap_mm(mut self, value: f64) -> Result<Self, CommandError> {
+        let valid = validate_non_negative("min_part_gap_mm", value)?;
+        self.min_part_gap_mm = valid;
+        self.min_part_gap_nm = mm_to_nm(valid);
+        Ok(self)
+    }
+
+    /// Set whether probes under a same-side part are allowed (suppresses `probe_under_part` findings).
+    pub fn with_allow_under_part(mut self, allow: bool) -> Self {
+        self.allow_under_part = allow;
+        self
+    }
+
+    /// Set or clear the optional maximum probe density per square centimeter.
+    pub fn with_max_probes_per_cm2(mut self, value: Option<f64>) -> Result<Self, CommandError> {
+        self.max_probes_per_cm2 = value.map(|v| validate_positive("max_probes_per_cm2", v)).transpose()?;
+        Ok(self)
+    }
+
+    /// Set the square grid cell size in millimeters used for probe density checks.
+    pub fn with_density_cell_mm(mut self, value: f64) -> Result<Self, CommandError> {
+        let valid = validate_positive("density_cell_mm", value)?;
+        self.density_cell_nm = mm_to_nm(valid).max(1);
+        Ok(self)
+    }
+
+    /// Minimum center-to-center spacing between same-side probes, in millimeters.
+    pub fn min_probe_spacing_mm(&self) -> f64 {
+        self.min_probe_spacing_mm
+    }
+
+    /// Minimum center-to-center spacing between same-side probes, in nanometres.
+    pub fn min_probe_spacing_nm(&self) -> i64 {
+        self.min_probe_spacing_nm
+    }
+
+    /// Minimum clearance from a probe center to another same-side part outline, in millimeters.
+    pub fn min_part_gap_mm(&self) -> f64 {
+        self.min_part_gap_mm
+    }
+
+    /// Minimum clearance from a probe center to another same-side part outline, in nanometres.
+    pub fn min_part_gap_nm(&self) -> i64 {
+        self.min_part_gap_nm
+    }
+
+    /// True when probes inside another same-side part outline are permitted.
+    pub fn allow_under_part(&self) -> bool {
+        self.allow_under_part
+    }
+
+    /// Optional maximum probe density per square centimeter.
+    pub fn max_probes_per_cm2(&self) -> Option<f64> {
+        self.max_probes_per_cm2
+    }
+
+    /// Effective square cell width for probe density checks, in nanometres (at least 1 nm).
+    pub fn density_cell_nm(&self) -> i64 {
+        self.density_cell_nm
+    }
+
+    /// Effective square cell width for probe density checks, in millimeters.
+    pub fn density_cell_mm(&self) -> f64 {
+        self.density_cell_nm as f64 / 1_000_000.0
+    }
+
     /// Serialize effective probe-access settings into the report header.
     fn inspect(&self) -> Value {
         json!({
@@ -115,7 +205,7 @@ impl ProbeOptions {
             "min_part_gap_mm": self.min_part_gap_mm,
             "allow_under_part": self.allow_under_part,
             "max_probes_per_cm2": self.max_probes_per_cm2,
-            "density_cell_mm": self.density_cell_nm as f64 / 1_000_000.0,
+            "density_cell_mm": self.density_cell_mm(),
         })
     }
 }
@@ -125,23 +215,41 @@ fn mm_to_nm(value: f64) -> i64 {
     (value * 1_000_000.0).round() as i64
 }
 
+/// Validate a non-negative finite number within `[0, MAX_PARAM_VALUE]`.
+fn validate_non_negative(name: &str, value: f64) -> Result<f64, CommandError> {
+    if value.is_finite() && (0.0..=MAX_PARAM_VALUE).contains(&value) {
+        Ok(value)
+    } else {
+        Err(CommandError::InvalidParams(format!("`{name}` must be a finite number between 0 and {MAX_PARAM_VALUE}")))
+    }
+}
+
+/// Validate a strictly positive finite number within `(0, MAX_PARAM_VALUE]`.
+fn validate_positive(name: &str, value: f64) -> Result<f64, CommandError> {
+    if value.is_finite() && value > 0.0 && value <= MAX_PARAM_VALUE {
+        Ok(value)
+    } else {
+        Err(CommandError::InvalidParams(format!("`{name}` must be a finite positive number up to {MAX_PARAM_VALUE}")))
+    }
+}
+
 /// Read an optional non-negative finite number, rejecting out-of-range inputs.
 fn parse_non_negative(params: &Value, name: &str, default: f64) -> Result<f64, CommandError> {
     let Some(value) = params.get(name) else {
         return Ok(default);
     };
-    let Some(number) = value.as_f64().filter(|number| number.is_finite() && *number >= 0.0 && *number <= MAX_PARAM_VALUE) else {
+    let Some(number) = value.as_f64() else {
         return Err(CommandError::InvalidParams(format!("`{name}` must be a finite number between 0 and {MAX_PARAM_VALUE}")));
     };
-    Ok(number)
+    validate_non_negative(name, number)
 }
 
 /// Read a strictly positive finite number within the supported range.
 fn parse_positive_value(name: &str, value: &Value) -> Result<f64, CommandError> {
-    let Some(number) = value.as_f64().filter(|number| number.is_finite() && *number > 0.0 && *number <= MAX_PARAM_VALUE) else {
+    let Some(number) = value.as_f64() else {
         return Err(CommandError::InvalidParams(format!("`{name}` must be a finite positive number up to {MAX_PARAM_VALUE}")));
     };
-    Ok(number)
+    validate_positive(name, number)
 }
 
 #[derive(Clone, Debug)]
@@ -175,34 +283,115 @@ struct PartOutline {
     shapes: Vec<Shape>,
 }
 
-struct Row {
-    object: String,
-    owner_footprint: Option<String>,
-    pad: String,
-    reference: String,
-    sides: Sides,
-    board_at: Point,
-    at: Point,
-    size: (i64, i64),
-    net: Option<usize>,
-    under_part: Option<String>,
-    nearest_part_gap_nm: Option<i64>,
-    nearest_probe_gap_nm: Option<i64>,
+/// Physical board object backing a marked test point.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbeTarget {
+    /// A marked pad on a placed footprint.
+    Pad { footprint: u64, pad: String },
+    /// A marked via.
+    Via(Uuid),
 }
 
-struct Report {
-    board: Uuid,
-    purpose: Purpose,
-    origin: Resolved,
-    board_revision: u64,
-    board_digest: String,
-    part_outline: &'static str,
-    probes_too_close_truncated: bool,
-    options: ProbeOptions,
-    nets: Vec<String>,
-    rows: Vec<Row>,
-    uncovered: Vec<usize>,
-    findings: Vec<Value>,
+/// One marked test point with its resolved accepted net and same-side probe-access metrics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbePoint {
+    /// Physical board object backing this test point.
+    pub target: ProbeTarget,
+    /// Stable object identifier (`footprint-<id>` for pads, UUID string for vias).
+    pub object: String,
+    pub(crate) owner_footprint: Option<String>,
+    /// Pad label on the owning footprint, or empty for a via.
+    pub pad: String,
+    /// Footprint reference designator, or empty for a via.
+    pub reference: String,
+    /// Board face(s) marked for the selected purpose.
+    pub sides: Sides,
+    /// Center position in board coordinates (integer nanometres, Y down).
+    pub board_at: Point,
+    /// Center position in the output coordinate frame (integer nanometres, Y up).
+    pub at: Point,
+    /// Nominal land `(width_nm, height_nm)` for pads or `(diameter_nm, diameter_nm)` for vias.
+    pub size_nm: (i64, i64),
+    /// Zero-based index into [`ProbeAccess::nets`] when uniquely resolved to an accepted net.
+    pub net: Option<usize>,
+    /// True when a marked via contacts multiple distinct accepted nets.
+    pub ambiguous_via_net: bool,
+    /// Reference of the nearest same-side obstructing part when `nearest_part_gap_nm == Some(0)`.
+    pub under_part: Option<String>,
+    /// Distance in nanometres to the nearest other same-side part outline (`0` when under a part).
+    pub nearest_part_gap_nm: Option<i64>,
+    /// Distance in nanometres to the nearest other marked probe sharing a board side.
+    pub nearest_probe_gap_nm: Option<i64>,
+}
+
+impl ProbePoint {
+    /// True when the probe center lies inside or on another same-side part outline.
+    pub fn is_under_part(&self) -> bool {
+        self.under_part.is_some()
+    }
+
+    /// True when this probe violates the same-side part obstruction or clearance limits in `options`.
+    pub fn is_part_obstructed(&self, options: &ProbeOptions) -> bool {
+        if self.under_part.is_some() {
+            !options.allow_under_part
+        } else {
+            self.nearest_part_gap_nm.is_some_and(|gap| gap < options.min_part_gap_nm)
+        }
+    }
+
+    /// True when another marked probe sharing a board side is closer than `options.min_probe_spacing_nm`.
+    pub fn is_probe_too_close(&self, options: &ProbeOptions) -> bool {
+        self.nearest_probe_gap_nm.is_some_and(|gap| gap < options.min_probe_spacing_nm)
+    }
+
+    /// True when this probe clears both same-side part obstruction/gap and probe-spacing checks.
+    pub fn is_accessible(&self, options: &ProbeOptions) -> bool {
+        !self.is_part_obstructed(options) && !self.is_probe_too_close(options)
+    }
+}
+
+/// Reusable same-side probe-access evaluation for one board and one test purpose.
+///
+/// Shared by [`EXPORT_TEST_POINTS`] and callers such as DRC per-net test-point checks that need
+/// per-point probe accessibility without regenerating CSV/JSON files or requiring a placement origin.
+#[derive(Clone, Debug)]
+pub struct ProbeAccess {
+    /// Summary of part outlines used across footprints (`courtyard`, `body`, `mixed`, or `none`).
+    pub part_outline: &'static str,
+    /// True when additional `probes_too_close` pairs exist beyond the 1,000-pair cap.
+    pub probes_too_close_truncated: bool,
+    /// Effective probe-access limits used for this evaluation.
+    pub options: ProbeOptions,
+    /// Accepted net names in baseline order, indexed by [`ProbePoint::net`].
+    pub nets: Vec<String>,
+    /// Marked test points for the selected purpose with resolved nets and probe-access metrics.
+    pub points: Vec<ProbePoint>,
+    /// Structured probe-access and via-ambiguity findings for the marked points.
+    pub findings: Vec<Value>,
+}
+
+impl ProbeAccess {
+    /// Return the accepted net name for `point`, if uniquely resolved.
+    pub fn net_name(&self, point: &ProbePoint) -> Option<&str> {
+        point.net.and_then(|index| self.nets.get(index).map(String::as_str))
+    }
+}
+
+/// Read-only test-point export carrying header metadata, probe-access results, and file encoders.
+#[derive(Clone, Debug)]
+pub struct TestPointReport {
+    /// Addressed board UUID.
+    pub board: Uuid,
+    /// Selected test purpose (`assembly` or `fabrication`).
+    pub purpose: Purpose,
+    /// Resolved coordinate origin used for output coordinates.
+    pub origin: Resolved,
+    /// Session revision at the time the report was collected.
+    pub board_revision: u64,
+    /// Canonical SHA-256 digest of board inputs for cross-save staleness checks.
+    pub board_digest: String,
+    /// Probe-access geometry evaluation and marked points.
+    pub access: ProbeAccess,
 }
 
 /// The authored faces for this purpose only. `both` still produces one row.
@@ -851,137 +1040,133 @@ fn digest_error(error: serde_json::Error) -> String {
     format!("Cannot hash test-point board inputs: {error}")
 }
 
-impl Report {
-    /// Resolve positions, accepted membership, and probe-access checks without writing,
-    /// allocating design IDs, or treating pending schematic edits as fixture coverage.
-    fn collect(view: BoardView<'_>, purpose: Purpose, board_revision: u64, options: ProbeOptions) -> Result<Self, String> {
-        let project = view.project();
-        let board = &project.board;
-        let baseline = board.baseline.as_deref();
-        if baseline.is_none() && !board.footprints().is_empty() {
-            return Err("Initialize the board's accepted baseline before exporting test points; its accepted nets are unknown.".into());
+/// Evaluate marked test points, accepted net assignments, and same-side probe-access geometry
+/// for one board and test purpose without writing, allocating design IDs, or treating pending
+/// schematic edits as accepted net assignments.
+pub fn evaluate_probe_access(view: BoardView<'_>, purpose: Purpose, frame: Frame, options: ProbeOptions) -> Result<ProbeAccess, String> {
+    let project = view.project();
+    let board = &project.board;
+    let baseline = board.baseline.as_deref();
+    if baseline.is_none() && !board.footprints().is_empty() {
+        return Err("Initialize the board's accepted baseline before exporting test points; its accepted nets are unknown.".into());
+    }
+    let membership = baseline.map(Baseline::terminal_net_index).unwrap_or_default();
+    let pad_net = |pad| membership.get(&board.component_pin_for(pad)?).copied();
+    let mut points = Vec::new();
+    let mut findings = Vec::new();
+    let mut budget = WorkBudget::new(MAX_PROBE_ACCESS_WORK);
+    let too_many_probes = || format!("Test-point reports support at most {MAX_REPORT_PROBES} marked test points.");
+    for footprint in board.footprints().iter().filter(|footprint| !footprint.test_points.is_empty()) {
+        budget.consume(footprint.test_points.len())?;
+        if !footprint.test_points.values().any(|flags| marked_sides(*flags, purpose).is_some()) {
+            continue;
         }
-        let origin = view.placement_origin()?;
-        let frame = origin.frame();
-        let membership = baseline.map(Baseline::terminal_net_index).unwrap_or_default();
-        let pad_net = |pad| membership.get(&board.component_pin_for(pad)?).copied();
-        let mut rows = Vec::new();
-        let mut findings = Vec::new();
-        let mut budget = WorkBudget::new(MAX_PROBE_ACCESS_WORK);
-        let too_many_probes = || format!("Test-point reports support at most {MAX_REPORT_PROBES} marked test points.");
-        for footprint in board.footprints().iter().filter(|footprint| !footprint.test_points.is_empty()) {
-            budget.consume(footprint.test_points.len())?;
-            if !footprint.test_points.values().any(|flags| marked_sides(*flags, purpose).is_some()) {
-                continue;
-            }
-            let object = format!("footprint-{}", footprint.id);
-            let def_pads = board.definition_for(footprint).map_or(0, |def| def.pads.len());
-            budget.consume(def_pads)?;
-            let pad_map: HashMap<&str, _> = board
-                .definition_for(footprint)
-                .map(|def| {
-                    def.pads.iter().map(|land| (land.number.as_str(), footprint.pad_overrides.get(land.number.as_str()).unwrap_or(land))).collect()
-                })
-                .unwrap_or_default();
-            let reference = footprint.reference_on(project).unwrap_or_default();
-            for (pad, flags) in &footprint.test_points {
-                let Some(sides) = marked_sides(*flags, purpose) else { continue };
-                if rows.len() >= MAX_REPORT_PROBES {
-                    return Err(too_many_probes());
-                }
-                let number = PinNumber::new(pad).ok_or("Invalid marked pad number")?;
-                let land = pad_map.get(pad.as_str()).copied().ok_or("Cannot resolve the marked pad's land")?;
-                let board_at = footprint.point(land.center);
-                rows.push(Row {
-                    object: object.clone(),
-                    owner_footprint: Some(object.clone()),
-                    pad: pad.clone(),
-                    reference: reference.into(),
-                    sides,
-                    board_at,
-                    at: frame.to_output(board_at),
-                    size: (land.width_nm, land.height_nm),
-                    net: pad_net(Pad { board: Some(view.target.board), footprint: footprint.id, number }),
-                    under_part: None,
-                    nearest_part_gap_nm: None,
-                    nearest_probe_gap_nm: None,
-                });
-            }
-        }
-        let vias = view.vias().iter().filter_map(|via| Some((via, marked_sides(via.test_points, purpose)?)));
-        let via_nets = if baseline.is_some() && vias.clone().next().is_some() {
-            // Circular copper has no supported contour yet; a straight-only walk could miss its joins.
-            view.require_linear_copper()?;
-            check_via_workload(board)?;
-            via_nets(view, pad_net)
-        } else {
-            BTreeMap::new()
-        };
-        for (via, sides) in vias {
-            if rows.len() >= MAX_REPORT_PROBES {
+        let object = format!("footprint-{}", footprint.id);
+        let def_pads = board.definition_for(footprint).map_or(0, |def| def.pads.len());
+        budget.consume(def_pads)?;
+        let pad_map: HashMap<&str, _> = board
+            .definition_for(footprint)
+            .map(|def| {
+                def.pads.iter().map(|land| (land.number.as_str(), footprint.pad_overrides.get(land.number.as_str()).unwrap_or(land))).collect()
+            })
+            .unwrap_or_default();
+        let reference = footprint.reference_on(project).unwrap_or_default();
+        for (pad, flags) in &footprint.test_points {
+            let Some(sides) = marked_sides(*flags, purpose) else { continue };
+            if points.len() >= MAX_REPORT_PROBES {
                 return Err(too_many_probes());
             }
-            let object = via.id.to_string();
-            let net = match via_nets.get(&via.id) {
-                Some(ViaNet::Assigned(net)) => Some(*net),
-                Some(ViaNet::Ambiguous) => {
-                    findings.push(json!({"kind":"ambiguous_via_net","object":object}));
-                    None
-                }
-                None => None,
-            };
-            rows.push(Row {
-                object,
-                owner_footprint: None,
-                pad: String::new(),
-                reference: String::new(),
+            let number = PinNumber::new(pad).ok_or("Invalid marked pad number")?;
+            let land = pad_map.get(pad.as_str()).copied().ok_or("Cannot resolve the marked pad's land")?;
+            let board_at = footprint.point(land.center);
+            points.push(ProbePoint {
+                target: ProbeTarget::Pad { footprint: footprint.id, pad: pad.clone() },
+                object: object.clone(),
+                owner_footprint: Some(object.clone()),
+                pad: pad.clone(),
+                reference: reference.into(),
                 sides,
-                board_at: via.at,
-                at: frame.to_output(via.at),
-                size: (via.diameter_nm, via.diameter_nm),
-                net,
+                board_at,
+                at: frame.to_output(board_at),
+                size_nm: (land.width_nm, land.height_nm),
+                net: pad_net(Pad { board: Some(view.target.board), footprint: footprint.id, number }),
+                ambiguous_via_net: false,
                 under_part: None,
                 nearest_part_gap_nm: None,
                 nearest_probe_gap_nm: None,
             });
         }
-        let nets: Vec<_> = baseline
-            .into_iter()
-            .flat_map(|baseline| (0..baseline.nets.len()).map(move |index| baseline.net_name(index).ok_or("Cannot resolve an accepted net")))
-            .collect::<Result<_, _>>()?;
-        if rows.iter().filter_map(|row| row.net).any(|index| nets.get(index).is_none()) {
-            return Err("Cannot resolve an accepted net".into());
+    }
+    let vias = view.vias().iter().filter_map(|via| Some((via, marked_sides(via.test_points, purpose)?)));
+    let via_nets = if baseline.is_some() && vias.clone().next().is_some() {
+        // Circular copper has no supported contour yet; a straight-only walk could miss its joins.
+        view.require_linear_copper()?;
+        check_via_workload(board)?;
+        via_nets(view, pad_net)
+    } else {
+        BTreeMap::new()
+    };
+    for (via, sides) in vias {
+        if points.len() >= MAX_REPORT_PROBES {
+            return Err(too_many_probes());
         }
-        let covered: BTreeSet<_> = rows.iter().filter_map(|row| row.net).collect();
-        let uncovered: Vec<_> = (0..nets.len()).filter(|index| !covered.contains(index)).collect();
-        for (index, net) in nets.iter().enumerate().filter(|(index, _)| !covered.contains(index)) {
-            findings.push(json!({"kind":"net_without_test_point","net_index":index + 1,"net":net}));
+        let object = via.id.to_string();
+        let (net, ambiguous_via_net) = match via_nets.get(&via.id) {
+            Some(ViaNet::Assigned(net)) => (Some(*net), false),
+            Some(ViaNet::Ambiguous) => {
+                findings.push(json!({"kind":"ambiguous_via_net","object":object}));
+                (None, true)
+            }
+            None => (None, false),
+        };
+        points.push(ProbePoint {
+            target: ProbeTarget::Via(via.id),
+            object,
+            owner_footprint: None,
+            pad: String::new(),
+            reference: String::new(),
+            sides,
+            board_at: via.at,
+            at: frame.to_output(via.at),
+            size_nm: (via.diameter_nm, via.diameter_nm),
+            net,
+            ambiguous_via_net,
+            under_part: None,
+            nearest_part_gap_nm: None,
+            nearest_probe_gap_nm: None,
+        });
+    }
+    let nets: Vec<_> = baseline
+        .into_iter()
+        .flat_map(|baseline| (0..baseline.nets.len()).map(move |index| baseline.net_name(index).ok_or("Cannot resolve an accepted net")))
+        .collect::<Result<_, _>>()?;
+    if points.iter().filter_map(|point| point.net).any(|index| nets.get(index).is_none()) {
+        return Err("Cannot resolve an accepted net".into());
+    }
+
+    let (parts, part_outline) = capture_part_outlines(view, &mut budget)?;
+    evaluate_part_clearance(&mut points, &parts, &options, &mut findings, &mut budget)?;
+    let probes_too_close_truncated = evaluate_probe_spacing(&mut points, &options, &mut findings, &mut budget)?;
+    evaluate_probe_density(&points, &options, &mut findings, &mut budget)?;
+
+    Ok(ProbeAccess { part_outline, probes_too_close_truncated, options, nets, points, findings })
+}
+
+impl TestPointReport {
+    /// Collect the full read-only test-point report for one board, purpose, and session revision.
+    pub fn collect(view: BoardView<'_>, purpose: Purpose, board_revision: u64, options: ProbeOptions) -> Result<Self, String> {
+        let board = &view.project().board;
+        if board.baseline.is_none() && !board.footprints().is_empty() {
+            return Err("Initialize the board's accepted baseline before exporting test points; its accepted nets are unknown.".into());
         }
-
-        let (parts, part_outline) = capture_part_outlines(view, &mut budget)?;
-        evaluate_part_clearance(&mut rows, &parts, &options, &mut findings, &mut budget)?;
-        let probes_too_close_truncated = evaluate_probe_spacing(&mut rows, &options, &mut findings, &mut budget)?;
-        evaluate_probe_density(&rows, &options, &mut findings, &mut budget)?;
-
+        let origin = view.placement_origin()?;
+        let access = evaluate_probe_access(view, purpose, origin.frame(), options)?;
         let board_digest = board_content_digest(view, Some(origin)).map_err(digest_error)?;
-        Ok(Self {
-            board: view.target.board,
-            purpose,
-            origin,
-            board_revision,
-            board_digest,
-            part_outline,
-            probes_too_close_truncated,
-            options,
-            nets,
-            rows,
-            uncovered,
-            findings,
-        })
+        Ok(Self { board: view.target.board, purpose, origin, board_revision, board_digest, access })
     }
 
     /// Build the structured report header carried in both the JSON output and command reply.
-    fn header(&self, stale: bool) -> Value {
+    pub fn header(&self, stale: bool) -> Value {
         json!({
             "board": self.board,
             "purpose": purpose_name(self.purpose),
@@ -989,23 +1174,28 @@ impl Report {
             "origin": self.origin,
             "board_revision": self.board_revision,
             "board_digest": self.board_digest,
-            "part_outline": self.part_outline,
+            "part_outline": self.access.part_outline,
             "stale": stale,
-            "probes_too_close_truncated": self.probes_too_close_truncated,
-            "parameters": self.options.inspect(),
+            "probes_too_close_truncated": self.access.probes_too_close_truncated,
+            "parameters": self.access.options.inspect(),
         })
     }
 
-    /// Serialize each point once into CSV, the uncovered nets CSV, and a structured JSON report.
-    fn files(&self, points: String, gaps: String, json_name: String, raw_csv: bool) -> [Output; 3] {
+    /// Serialize each marked test point once into CSV and a structured JSON report.
+    pub fn files(&self, points: String, json_name: String, raw_csv: bool) -> [Output; 2] {
         let mut contents = String::from(
             "net_index,net,kind,object,reference,pad,side,x_mm,y_mm,width_mm,height_mm,under_part,nearest_part_gap_mm,nearest_probe_gap_mm\r\n",
         );
-        let mut json_rows = Vec::with_capacity(self.rows.len());
-        for row in &self.rows {
-            let (index, name) =
-                row.net.and_then(|index| Some(((index + 1).to_string(), self.nets.get(index)?.as_str()))).unwrap_or_else(|| (String::new(), ""));
-            let kind = if row.pad.is_empty() { "via" } else { "pad" };
+        let mut json_rows = Vec::with_capacity(self.access.points.len());
+        for row in &self.access.points {
+            let (index, name) = row
+                .net
+                .and_then(|index| Some(((index + 1).to_string(), self.access.nets.get(index)?.as_str())))
+                .unwrap_or_else(|| (String::new(), ""));
+            let kind = match row.target {
+                ProbeTarget::Pad { .. } => "pad",
+                ProbeTarget::Via(_) => "via",
+            };
             let side = side_name(row.sides);
             let under_part = row.under_part.as_deref().unwrap_or("");
             let part_gap = row.nearest_part_gap_nm.map(mm).unwrap_or_default();
@@ -1022,8 +1212,8 @@ impl Report {
                     side,
                     &mm(row.at.x_nm),
                     &mm(row.at.y_nm),
-                    &mm(row.size.0),
-                    &mm(row.size.1),
+                    &mm(row.size_nm.0),
+                    &mm(row.size_nm.1),
                     &csv_text(under_part, raw_csv),
                     &part_gap,
                     &probe_gap,
@@ -1031,7 +1221,7 @@ impl Report {
             );
             json_rows.push(json!({
                 "net_index": row.net.map(|i| i + 1),
-                "net": row.net.and_then(|index| self.nets.get(index).map(String::as_str)),
+                "net": self.access.net_name(row),
                 "kind": kind,
                 "object": row.object,
                 "reference": row.reference,
@@ -1039,34 +1229,27 @@ impl Report {
                 "side": side,
                 "x_mm": mm(row.at.x_nm),
                 "y_mm": mm(row.at.y_nm),
-                "width_mm": mm(row.size.0),
-                "height_mm": mm(row.size.1),
+                "width_mm": mm(row.size_nm.0),
+                "height_mm": mm(row.size_nm.1),
                 "under_part": row.under_part,
                 "nearest_part_gap_mm": row.nearest_part_gap_nm.map(mm),
                 "nearest_probe_gap_mm": row.nearest_probe_gap_nm.map(mm),
             }));
         }
-        let mut missing = String::from("net_index,net\r\n");
-        let mut json_uncovered = Vec::with_capacity(self.uncovered.len());
-        for (index, net) in self.uncovered.iter().filter_map(|&index| Some((index, self.nets.get(index)?))) {
-            csv_row(&mut missing, &[&(index + 1).to_string(), &csv_text(net, raw_csv)]);
-            json_uncovered.push(json!({"net_index": index + 1, "net": net}));
-        }
         let json_doc = json!({
             "header": self.header(false),
             "test_points": json_rows,
-            "nets_without_test_point": json_uncovered,
-            "findings": self.findings,
+            "findings": self.access.findings,
         });
         let json_text = serde_json::to_string_pretty(&json_doc).unwrap_or_else(|_| "{}".into());
-        [Output { name: points, contents }, Output { name: gaps, contents: missing }, Output { name: json_name, contents: json_text }]
+        [Output { name: points, contents }, Output { name: json_name, contents: json_text }]
     }
 }
 
 /// Compare each probe against other footprints on the same board side using per-side 2D BVHs,
 /// recording `under_part`, `nearest_part_gap_nm`, and `probe_under_part` / `probe_too_close_to_part` findings.
 fn evaluate_part_clearance(
-    rows: &mut [Row],
+    rows: &mut [ProbePoint],
     parts: &[PartOutline],
     options: &ProbeOptions,
     findings: &mut Vec<Value>,
@@ -1150,7 +1333,12 @@ fn evaluate_part_clearance(
 /// Compare every pair of probes sharing a board side using per-side 2D BVHs, updating
 /// `nearest_probe_gap_nm` and emitting up to [`MAX_PROBE_SPACING_FINDINGS`] `probes_too_close`
 /// findings in deterministic `(i, j)` order. Returns `true` when additional violating pairs exist.
-fn evaluate_probe_spacing(rows: &mut [Row], options: &ProbeOptions, findings: &mut Vec<Value>, budget: &mut WorkBudget) -> Result<bool, String> {
+fn evaluate_probe_spacing(
+    rows: &mut [ProbePoint],
+    options: &ProbeOptions,
+    findings: &mut Vec<Value>,
+    budget: &mut WorkBudget,
+) -> Result<bool, String> {
     if rows.len() < 2 {
         return Ok(false);
     }
@@ -1239,7 +1427,7 @@ fn evaluate_probe_spacing(rows: &mut [Row], options: &ProbeOptions, findings: &m
 
 /// Bucket probes per board face into square cells of `density_cell_mm` and emit one
 /// `density_exceeded` finding per cell exceeding `max_probes_per_cm2 * cell_area_cm2`.
-fn evaluate_probe_density(rows: &[Row], options: &ProbeOptions, findings: &mut Vec<Value>, budget: &mut WorkBudget) -> Result<(), String> {
+fn evaluate_probe_density(rows: &[ProbePoint], options: &ProbeOptions, findings: &mut Vec<Value>, budget: &mut WorkBudget) -> Result<(), String> {
     let Some(max_per_cm2) = options.max_probes_per_cm2 else {
         return Ok(());
     };
@@ -1335,18 +1523,17 @@ impl Session {
         let purpose: Purpose = serde_json::from_value(params.get("purpose").cloned().unwrap_or_default())
             .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
         let options = ProbeOptions::parse(params)?;
-        let report = Report::collect(view, purpose, self.revision, options).map_err(CommandError::Unavailable)?;
+        let report = TestPointReport::collect(view, purpose, self.revision, options).map_err(CommandError::Unavailable)?;
         let label = purpose_name(purpose);
         let prefix = format!("{}-{}-{label}", file_part(&project.name), file_part(view.name()));
         let raw_csv = params.get("raw_csv").and_then(Value::as_bool) == Some(true);
         let suffix = if raw_csv { "-raw.csv" } else { ".csv" };
         let points = format!("{prefix}-test-points{suffix}");
-        let gaps = format!("{prefix}-nets-without-test-points{suffix}");
         let json_name = format!("{prefix}-test-points.json");
         let files = if include_contents && params.get("dry_run").and_then(Value::as_bool) != Some(true) {
-            json!(report.files(points, gaps, json_name, raw_csv))
+            json!(report.files(points, json_name, raw_csv))
         } else {
-            json!([{"name":points},{"name":gaps},{"name":json_name}])
+            json!([{"name":points},{"name":json_name}])
         };
         Ok(json!({
             "board": target.board,
@@ -1354,7 +1541,7 @@ impl Session {
             "units": "mm",
             "header": report.header(false),
             "files": files,
-            "findings": report.findings,
+            "findings": report.access.findings,
         }))
     }
 

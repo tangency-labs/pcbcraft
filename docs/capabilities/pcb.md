@@ -241,10 +241,10 @@
 - [Shared command](../automation/board-commands.md#test-point-marks) to mark placed pads and vias
   for assembly or bare-board testing, independently by board face, with undo/redo and native
   save/reopen.
-- [MCP CSV and JSON reports](../automation/board-commands.md#test-point-csv-and-json-report)
-  list marked points and accepted nets without a marked point for each test purpose. The JSON
-  includes same-side probe clearance and spacing findings, optional density findings, and
-  revision and digest metadata for checking staleness.
+- [Shared CSV and JSON reports](../automation/board-commands.md#test-point-csv-and-json-report)
+  list marked test points for each test purpose with board revision, coordinate origin, units,
+  same-side probe clearance and spacing findings, optional density findings, and digest
+  metadata for checking staleness.
 
 ### Remaining scope
 
