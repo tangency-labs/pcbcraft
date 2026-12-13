@@ -123,70 +123,140 @@ fn resolve(view: BoardView<'_>, query: &ClearanceQuery, key: &str, joint: &Joint
     }
 }
 
-/// One net's place in the bundle, in lane order from the left of the centerline to its right.
-struct Lane {
-    /// This net's position in the request's `starts`.
-    index: usize,
-    start: Resolved,
-    end: Option<Resolved>,
-    width_nm: i64,
+/// Where one track starts and ends, and how wide it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Member {
+    pub start: Point,
+    pub end: Option<Point>,
+    pub width_nm: i64,
 }
 
-/// One net's finished track.
-struct Routed {
-    fan_in: Vec<Point>,
-    run: Vec<Point>,
-    fan_out: Vec<Point>,
-    points: Vec<Point>,
+/// One planned track: the leg from its start, its part beside the other tracks, and the leg to
+/// its end. Adjacent parts share their joining point.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Planned {
+    /// The track's place in the bundle, counted from 0 at the left of the centerline.
+    pub lane: usize,
+    pub fan_in: Vec<Point>,
+    pub run: Vec<Point>,
+    pub fan_out: Vec<Point>,
 }
 
-/// How far `at` lies to the left of the line through `origin` along `onward`.
-fn lateral(origin: Point, onward: Vector, at: Point) -> f64 {
+impl Planned {
+    /// The whole track's vertices.
+    pub fn points(&self) -> Vec<Point> {
+        super::pair_route::join(&[self.fan_in.as_slice(), self.run.as_slice(), self.fan_out.as_slice()])
+    }
+}
+
+/// Why members cannot run side by side along a centerline. Members are named by their index.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Refusal {
+    /// The centerline itself is unusable.
+    Centerline(String),
+    /// The ends of two members lie in the opposite order to their starts.
+    Cross([usize; 2]),
+    /// A centerline segment is too short for the bundle to bend around.
+    Tight { segment: usize, length_nm: i64, needed_nm: i64 },
+    /// A member's start, or its end, lies behind that end of the centerline.
+    Behind { member: usize, end: bool },
+    /// Two tracks come within the clearance between them.
+    Close { members: [usize; 2], gap_nm: f64, at: Point, clearance_nm: i64 },
+}
+
+/// How far `at` lies to the left of the line through `origin` along `onward`, to the nanometre.
+fn lateral(origin: Point, onward: Vector, at: Point) -> i64 {
     let normal = geometry::left_normal(onward);
-    geometry::dot(normal, ((at.x_nm - origin.x_nm) as f64, (at.y_nm - origin.y_nm) as f64))
+    geometry::dot(normal, ((at.x_nm - origin.x_nm) as f64, (at.y_nm - origin.y_nm) as f64)).round() as i64
 }
 
-/// Put the lanes in the order their starts lie across the bundle's first segment, leftmost
-/// first. Starts level with each other follow their ends, then the order given. Refuses, naming
-/// both nets, when two ends lie the other way round across the last segment, because those
-/// tracks would have to cross.
-fn arrange(lanes: &mut [Lane], centerline: &[Point]) -> Result<(), CommandError> {
+/// The member indices in the order their starts lie across the bundle's first segment,
+/// leftmost first. Starts level with each other follow their ends, then the order given.
+fn arrange(members: &[Member], centerline: &[Point]) -> Result<Vec<usize>, Refusal> {
     let last = centerline.len() - 1;
     let onward = geometry::direction(centerline[0], centerline[1]);
     let arriving = geometry::direction(centerline[last - 1], centerline[last]);
-    let start = |lane: &Lane| lateral(centerline[0], onward, lane.start.at);
-    let end = |lane: &Lane| lane.end.as_ref().map_or(0., |end| lateral(centerline[last], arriving, end.at));
-    // Whole nanometres: two starts on one 45° line may differ by rounding alone.
-    let key = |value: f64| value.round() as i64;
-    lanes.sort_by_key(|lane| (-key(start(lane)), -key(end(lane)), lane.index));
-    for pair in lanes.windows(2) {
-        if key(end(&pair[0])) < key(end(&pair[1])) {
-            return Err(CommandError::InvalidParams(format!(
-                "{} and {} would cross: their ends lie in the opposite order to their starts across the route; swap the ends or route them separately",
-                pair[0].start.label, pair[1].start.label
-            )));
+    let start = |index: usize| lateral(centerline[0], onward, members[index].start);
+    let end = |index: usize| members[index].end.map_or(0, |at| lateral(centerline[last], arriving, at));
+    let mut order: Vec<usize> = (0..members.len()).collect();
+    order.sort_by_key(|index| (-start(*index), -end(*index), *index));
+    match order.windows(2).find(|pair| end(pair[0]) < end(pair[1])) {
+        Some(pair) => Err(Refusal::Cross([pair[0], pair[1]])),
+        None => Ok(order),
+    }
+}
+
+/// Plan side-by-side tracks for `members` along `centerline`, with neighbours `gap_nm` apart
+/// edge to edge, and return them in the order of `members`. `between` is the clearance two
+/// members need by their indices; only tracks closer than that are refused. Pure geometry: the
+/// caller checks the result against the rest of the board.
+///
+/// Each track has one 45° leg and one straight leg at either end. Where the 45° legs fit
+/// depends on how far apart the starts are: wide starts close up best next to the starts, and
+/// starts closer together than the tracks spread best next to the bundle. Both are tried, first
+/// for keeping the whole gap and then for keeping just the clearance.
+pub fn plan(members: &[Member], centerline: &[Point], gap_nm: i64, between: impl Fn(usize, usize) -> i64) -> Result<Vec<Planned>, Refusal> {
+    geometry::check_centerline(centerline).map_err(Refusal::Centerline)?;
+    let order = arrange(members, centerline)?;
+    let pitches: Vec<f64> =
+        order.windows(2).map(|pair| gap_nm as f64 + (members[pair[0]].width_nm + members[pair[1]].width_nm) as f64 / 2.).collect();
+    let runs = geometry::lanes(centerline, &pitches).map_err(|tight| Refusal::Tight {
+        segment: tight.segment,
+        length_nm: tight.length_nm,
+        needed_nm: tight.needed_nm,
+    })?;
+    let mut candidates = Vec::with_capacity(4);
+    for late in [[false, false], [true, false], [false, true], [true, true]] {
+        if !late[1] || members.iter().any(|member| member.end.is_some()) {
+            candidates.push(fan_lanes(members, &order, &runs, late)?);
         }
     }
-    Ok(())
+    if let Some(index) = candidates.iter().position(|tracks| conflict(members, tracks, |_, _| gap_nm).is_none()) {
+        return Ok(candidates.swap_remove(index));
+    }
+    let mut refusal = None;
+    for tracks in candidates {
+        match conflict(members, &tracks, &between) {
+            None => return Ok(tracks),
+            Some(found) => refusal = refusal.or(Some(found)),
+        }
+    }
+    Err(refusal.unwrap_or_else(|| Refusal::Centerline("the bundle needs at least two tracks".into())))
 }
 
-/// Two lanes that come too close to each other.
-struct Conflict {
-    lanes: [usize; 2],
-    gap_nm: f64,
-    at: Point,
-    clearance_nm: i64,
+/// Join every lane to its member's start and end, taking each 45° leg next to the start or end,
+/// or next to the bundle where `late` is set for the start side or the end side.
+fn fan_lanes(members: &[Member], order: &[usize], runs: &[Vec<Point>], late: [bool; 2]) -> Result<Vec<Planned>, Refusal> {
+    let mut tracks = Vec::with_capacity(members.len());
+    for (lane, (&member, run)) in order.iter().zip(runs).enumerate() {
+        let last = run.len() - 1;
+        let fan = |at: Point, from: Point, next: Point, end: bool| {
+            geometry::fan_with(at, from, geometry::direction(from, next), late[usize::from(end)]).ok_or(Refusal::Behind { member, end })
+        };
+        let fan_in = fan(members[member].start, run[0], run[1], false)?;
+        let fan_out = match members[member].end {
+            Some(at) => {
+                let mut out = fan(at, run[last], run[last - 1], true)?;
+                out.reverse();
+                out
+            }
+            None => vec![run[last]],
+        };
+        tracks.push((member, Planned { lane, fan_in, run: run.clone(), fan_out }));
+    }
+    tracks.sort_by_key(|(member, _)| *member);
+    Ok(tracks.into_iter().map(|(_, track)| track).collect())
 }
 
-/// The first pair of tracks that come within the clearance between their nets, if any.
+/// The first two tracks that come within the clearance `between` gives for them, if any.
 /// Bounding boxes settle most segment pairs without measuring them.
-fn conflict(lanes: &[Lane], tracks: &[Routed], between: impl Fn(usize, usize) -> i64) -> Option<Conflict> {
-    let copper: Vec<Vec<([f64; 4], PadContour)>> = lanes
+fn conflict(members: &[Member], tracks: &[Planned], between: impl Fn(usize, usize) -> i64) -> Option<Refusal> {
+    let copper: Vec<Vec<([f64; 4], PadContour)>> = members
         .iter()
         .zip(tracks)
-        .map(|(lane, track)| {
-            let capsule = |pair: &[Point]| PadContour::capsule(pair[0], pair[1], lane.width_nm as f64 / 2.);
-            track.points.windows(2).map(capsule).map(|contour| (contour.bounds(), contour)).collect()
+        .map(|(member, track)| {
+            let capsule = |pair: &[Point]| PadContour::capsule(pair[0], pair[1], member.width_nm as f64 / 2.);
+            track.points().windows(2).map(capsule).map(|contour| (contour.bounds(), contour)).collect()
         })
         .collect();
     for (first, left) in copper.iter().enumerate() {
@@ -200,7 +270,7 @@ fn conflict(lanes: &[Lane], tracks: &[Routed], between: impl Fn(usize, usize) ->
                     }
                     let gap_nm = left.gap(right);
                     if gap_nm + 1e-3 < reach {
-                        return Some(Conflict { lanes: [first, second], gap_nm, at: left.gap_midpoint(right), clearance_nm });
+                        return Some(Refusal::Close { members: [first, second], gap_nm, at: left.gap_midpoint(right), clearance_nm });
                     }
                 }
             }
@@ -209,36 +279,50 @@ fn conflict(lanes: &[Lane], tracks: &[Routed], between: impl Fn(usize, usize) ->
     None
 }
 
-/// Join every lane to its start and end, taking each fan's 45° leg at the pads or, when
-/// `late` is set for that end, at the bundle. Starts further apart than the lanes close up
-/// best at the pads, and starts closer together spread best at the bundle.
-fn fan_lanes(lanes: &[Lane], runs: &[Vec<Point>], late: [bool; 2]) -> Result<Vec<Routed>, CommandError> {
-    let fan = |key: &str, lane: &Lane, at: Point, run: [Point; 2], late: bool| {
-        geometry::fan_with(at, run[0], geometry::direction(run[0], run[1]), late).ok_or_else(|| {
-            CommandError::InvalidParams(format!(
-                "{key}[{}]: {} lies behind that end of the centerline, so its track would turn back; start or end the centerline farther from it",
-                lane.index, lane.start.label
-            ))
-        })
-    };
-    lanes
-        .iter()
-        .zip(runs)
-        .map(|(lane, run)| {
-            let last = run.len() - 1;
-            let fan_in = fan("starts", lane, lane.start.at, [run[0], run[1]], late[0])?;
-            let fan_out = match &lane.end {
-                Some(end) => {
-                    let mut out = fan("ends", lane, end.at, [run[last], run[last - 1]], late[1])?;
-                    out.reverse();
-                    out
-                }
-                None => vec![run[last]],
-            };
-            let points = super::pair_route::join(&[fan_in.as_slice(), run.as_slice(), fan_out.as_slice()]);
-            Ok(Routed { fan_in, run: run.clone(), fan_out, points })
-        })
-        .collect()
+/// One net of the request, resolved on the board.
+struct Lane {
+    start: Resolved,
+    end: Option<Resolved>,
+    width_nm: i64,
+}
+
+/// Phrase a planning refusal with the nets' names. A gap below the clearance is the cause of
+/// every conflict it makes, so it is reported as such.
+fn explain(refusal: Refusal, asked_nm: i64, lanes: &[Lane]) -> CommandError {
+    let name = |index: usize| lanes.get(index).map_or("", |lane| lane.start.label.as_str());
+    CommandError::InvalidParams(match refusal {
+        Refusal::Centerline(reason) => reason,
+        Refusal::Cross([first, second]) => format!(
+            "{} and {} would cross: their ends lie in the opposite order to their starts across the route; swap the ends or route them separately",
+            name(first),
+            name(second)
+        ),
+        Refusal::Tight { segment, length_nm, needed_nm } => format!(
+            "the bend at centerline segment {segment} (points {segment} and {}) is too tight for {} tracks: the segment is {length_nm} nm and needs at least {needed_nm} nm; lengthen it, or use a smaller gap or width",
+            segment + 1,
+            lanes.len()
+        ),
+        Refusal::Behind { member, end } => format!(
+            "{}[{member}]: {} lies behind that end of the centerline, so its track would turn back; start or end the centerline farther from it",
+            if end { "ends" } else { "starts" },
+            name(member)
+        ),
+        Refusal::Close { members: [first, second], clearance_nm, .. } if asked_nm < clearance_nm => format!(
+            "gap_nm {asked_nm} is below the {clearance_nm} nm clearance between {} and {}; widen the gap or relax the rule",
+            name(first),
+            name(second)
+        ),
+        Refusal::Close { members: [first, second], gap_nm, at, clearance_nm } => {
+            let how = if gap_nm <= 0. { "touch".to_owned() } else { format!("come {gap_nm:.0} nm apart") };
+            format!(
+                "the tracks of {} and {} would {how} near ({}, {}), inside the {clearance_nm} nm clearance between them; start the centerline farther from the pads, or across them",
+                name(first),
+                name(second),
+                at.x_nm,
+                at.y_nm
+            )
+        }
+    })
 }
 
 /// Plan the bundle against the copper job's captured snapshot and build its candidate: one
@@ -250,7 +334,7 @@ fn fan_lanes(lanes: &[Lane], runs: &[Vec<Point>], late: [bool; 2]) -> Result<Vec
 /// match `starts` in number; a joint is missing, not on the layer or not on exactly one net;
 /// two starts share a net, or an end is on another net than its start; `gap_nm` is below the
 /// clearance between two neighbouring nets; a width breaks a net-class or board minimum; the
-/// centerline is malformed (see [`geometry::check_centerline`]) or a bend too tight for the
+/// centerline is malformed (see `check_centerline`) or a bend too tight for the
 /// bundle; two nets would have to cross; a fan would turn back; or a track would come within
 /// clearance of another one, of other copper or of the board edge, which is named.
 pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit, CommandError> {
@@ -273,15 +357,14 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     if gap_nm <= 0 {
         return Err(CommandError::InvalidParams("gap_nm must be above zero; the tracks may not touch".into()));
     }
-    geometry::check_centerline(&centerline).map_err(CommandError::InvalidParams)?;
 
     let rules = source.effective.values;
     let query = ClearanceQuery::for_source(source)?;
     let mut lanes: Vec<Lane> = Vec::with_capacity(starts.len());
     for (index, joint) in starts.iter().enumerate() {
         let start = resolve(view, &query, &format!("starts[{index}]"), joint, layer)?;
-        if let Some(other) = lanes.iter().find(|lane| lane.start.membership == start.membership) {
-            return Err(CommandError::InvalidParams(format!("starts[{}] and starts[{index}] are both on {}", other.index, start.label)));
+        if let Some(other) = lanes.iter().position(|lane| lane.start.membership == start.membership) {
+            return Err(CommandError::InvalidParams(format!("starts[{other}] and starts[{index}] are both on {}", start.label)));
         }
         let end = match &ends {
             Some(ends) => {
@@ -304,65 +387,18 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 start.label, rules.min_track_width_nm
             )));
         }
-        lanes.push(Lane { index, start, end, width_nm });
+        lanes.push(Lane { start, end, width_nm });
     }
-    arrange(&mut lanes, &centerline)?;
     let between = |first: usize, second: usize| query.membership_clearance(&[lanes[first].start.membership], &[lanes[second].start.membership]);
-    for first in 0..lanes.len() - 1 {
-        let clearance = between(first, first + 1);
-        if gap_nm < clearance {
-            return Err(CommandError::InvalidParams(format!(
-                "gap_nm {gap_nm} is below the {clearance} nm clearance between {} and {}; widen the gap or relax the rule",
-                lanes[first].start.label,
-                lanes[first + 1].start.label
-            )));
-        }
-    }
-
-    let pitches: Vec<f64> = lanes.windows(2).map(|pair| gap_nm as f64 + (pair[0].width_nm + pair[1].width_nm) as f64 / 2.).collect();
-    let runs = geometry::lanes(&centerline, &pitches).map_err(|tight| {
-        CommandError::InvalidParams(format!(
-            "the bend at centerline segment {} (points {} and {}) is too tight for {} tracks: the segment is {} nm and needs at least {} nm; lengthen it, or use a smaller gap or width",
-            tight.segment,
-            tight.segment,
-            tight.segment + 1,
-            lanes.len(),
-            tight.length_nm,
-            tight.needed_nm
-        ))
-    })?;
-    // Where the 45° legs fit depends on how far apart the pads are, so try both ends of the fan.
-    let mut first_conflict = None;
-    let mut planned = None;
-    for late in [[false, false], [true, false], [false, true], [true, true]] {
-        if late[1] && ends.is_none() {
-            continue;
-        }
-        let tracks = fan_lanes(&lanes, &runs, late)?;
-        match conflict(&lanes, &tracks, between) {
-            None => {
-                planned = Some(tracks);
-                break;
-            }
-            Some(found) => first_conflict = first_conflict.or(Some(found)),
-        }
-    }
-    let tracks = match (planned, first_conflict) {
-        (Some(tracks), _) => tracks,
-        (None, Some(Conflict { lanes: [first, second], gap_nm, at, clearance_nm })) => {
-            let how = if gap_nm <= 0. { "touch".to_owned() } else { format!("come {gap_nm:.0} nm apart") };
-            return Err(CommandError::InvalidParams(format!(
-                "the tracks of {} and {} would {how} near ({}, {}), inside the {clearance_nm} nm clearance between them; start the centerline farther from the pads, or across them",
-                lanes[first].start.label, lanes[second].start.label, at.x_nm, at.y_nm
-            )));
-        }
-        (None, None) => return Err(CommandError::Unavailable("The bundle could not be planned.".into())),
-    };
+    let members: Vec<Member> =
+        lanes.iter().map(|lane| Member { start: lane.start.at, end: lane.end.as_ref().map(|end| end.at), width_nm: lane.width_nm }).collect();
+    let tracks = plan(&members, &centerline, gap_nm, between).map_err(|refusal| explain(refusal, gap_nm, &lanes))?;
+    let points: Vec<Vec<Point>> = tracks.iter().map(Planned::points).collect();
 
     // Every track against all other copper and the board edge, as DRC checks them.
     let outline = view.outline_edges();
-    for (lane, track) in lanes.iter().zip(&tracks) {
-        for pair in track.points.windows(2) {
+    for (lane, points) in lanes.iter().zip(&points) {
+        for pair in points.windows(2) {
             let contour = PadContour::capsule(pair[0], pair[1], lane.width_nm as f64 / 2.);
             let probe = query.probe_membership(&contour, &[layer], &[lane.start.membership], None)?;
             let edge_clearance = probe.probe_rules.as_ref().map_or(rules, |applied| applied.hard_values(rules)).edge_clearance_nm;
@@ -386,13 +422,13 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     // The candidate: the tracks appended in path order, one net after the other.
     let mut board_tracks = project.board.tracks.clone();
     let mut vias = project.board.vias.clone();
-    let count: usize = tracks.iter().map(|track| track.points.len() - 1).sum();
+    let count: usize = points.iter().map(|points| points.len() - 1).sum();
     validate_counts(board_tracks.len() + count, vias.len()).map_err(CommandError::InvalidParams)?;
     let mut added = BTreeSet::new();
     let mut reports = Vec::with_capacity(lanes.len());
-    for (place, (lane, track)) in lanes.iter().zip(&tracks).enumerate() {
-        let mut ids = Vec::with_capacity(track.points.len() - 1);
-        for pair in track.points.windows(2) {
+    for (index, ((lane, track), points)) in lanes.iter().zip(&tracks).zip(&points).enumerate() {
+        let mut ids = Vec::with_capacity(points.len() - 1);
+        for pair in points.windows(2) {
             let id = crate::fresh_id()?;
             added.insert(id);
             ids.push(id);
@@ -400,20 +436,18 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         }
         let length = |points: &[Point]| geometry::path_length(points).round() as i64;
         reports.push(json!({
-            "index": lane.index,
-            "lane": place,
+            "lane": track.lane,
             "net": view.net_membership_name(lane.start.membership),
-            "start": starts[lane.index],
-            "end": ends.as_ref().map(|ends| &ends[lane.index]),
+            "start": starts[index],
+            "end": ends.as_ref().map(|ends| &ends[index]),
             "width_nm": lane.width_nm,
-            "points": track.points,
-            "length_nm": length(&track.points),
+            "points": points,
+            "length_nm": length(points),
             "parallel_nm": length(&track.run),
             "fan_in_nm": {"start": length(&track.fan_in), "end": lane.end.as_ref().map(|_| length(&track.fan_out))},
             "track_ids": if dry_run { Vec::new() } else { ids },
         }));
     }
-    reports.sort_by_key(|report| report["index"].as_u64());
     let lengths = || reports.iter().filter_map(|report| report["length_nm"].as_i64());
     let report = json!({"route_bundle": {
         "dry_run": dry_run,

@@ -123,7 +123,7 @@ fn eight_nets_route_around_two_corners_in_one_step() {
     assert_eq!(nets.len(), 8);
     let points = |row: &Value| serde_json::from_value::<Vec<Point>>(row["points"].clone()).unwrap();
     for (row, (net, planned)) in nets.iter().zip(preview["route_bundle"]["nets"].as_array().unwrap()).enumerate() {
-        assert_eq!(net["index"], row);
+        assert_eq!(net["start"], f.starts[row], "the report keeps the order of the request");
         assert_eq!(net["lane"], row, "the top pad takes the left lane of a route to the right");
         assert_eq!(net["points"], planned["points"], "the preview shows the routed tracks");
         assert_eq!(planned["track_ids"], json!([]));
