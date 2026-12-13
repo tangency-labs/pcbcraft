@@ -3753,7 +3753,7 @@ impl DocumentsEncoder {
                     if !p.model_storage.is_default() {
                         writeln!(self.bytes, "  \"model_storage\": {},", p.model_storage.encode()?).map_err(|e| e.to_string())?;
                     }
-                    if matches!(format, CLASS_THERMAL_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT) && !p.simulation_setups.is_empty() {
+                    if (p.net_classes.has_thermal() || !p.review_comments.is_empty()) && !p.simulation_setups.is_empty() {
                         self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
                     }
                     write_parameters(&mut self.bytes, &p.parameters)?;

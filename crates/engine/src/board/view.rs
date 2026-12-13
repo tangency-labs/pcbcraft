@@ -605,7 +605,7 @@ impl<'a> BoardView<'a> {
 
     /// The stored position of one canonical placement, without resolving its geometry.
     pub(crate) fn footprint_position(self, id: &str) -> Option<crate::schematic::Point> {
-        self.placement(id).map(|footprint| footprint.position)
+        self.placement(id).map(|footprint| footprint.reference_point())
     }
 
     /// Read the stored lock of a canonical placement without resolving geometry or net membership.
