@@ -152,8 +152,7 @@ fn keep_layout_moves_parts_as_least_movement_does() {
 }
 
 /// Least movement is the default and is never saved, so boards keep their bytes. Keep layout
-/// is one undo step, shows in the board inspection and saves as board format 89, which only
-/// accepts the setting with that header.
+/// is one undo step, appears in board inspection, and saves as board format 90.
 #[test]
 fn the_follow_mode_is_a_board_setting_saved_only_for_keep_layout() {
     let mut s = fixture(false);
