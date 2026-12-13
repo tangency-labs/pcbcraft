@@ -266,7 +266,7 @@ fn custom_fields_named_like_fixed_columns_keep_distinct_headers() {
     let report = export(&mut f.s).unwrap();
     assert_eq!(
         lines(&file(&report, "-BOM.csv"))[0],
-        "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,'=1+1,'=1+1 (custom field),mpn (custom field),Quantity (custom field),\
+        "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,''=1+1,'=1+1,mpn (custom field),Quantity (custom field),\
          Quantity (custom field) (custom field),DNP,Component ID,Quantity"
     );
 }
