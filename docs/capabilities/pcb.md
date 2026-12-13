@@ -98,6 +98,9 @@
 - `pcb.replace_track_path` replaces one connected run of segments with a new path between the
   same two ends, such as a meander, in one undo step, with the short, lock and rule-area checks
   of `pcb.add_tracks`. It has no canvas tool yet.
+- Properties › Corner radius and `pcb.round_track_corners` replace corners between selected
+  segments with tangent arcs in one undo step; differential pairs bend concentrically with a
+  constant gap and the report gives each bend's skew. See [Round track corners](../pcb/round-corners.md).
 - Loop removal after re-route in the same undo step: `pcb.add_tracks` with `remove_loops` and
   optional `dry_run` keeps and reports wider old paths, paths with locked copper, paths that
   touch a copper pour that may carry the same net, and paths with internal vias that have an explicit net assignment or a test-point mark. The flags
