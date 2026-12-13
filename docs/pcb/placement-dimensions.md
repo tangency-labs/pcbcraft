@@ -225,7 +225,10 @@ dimension-connected group as one rigid body:
   turns as in Least movement, by any angle.
 - A dimension from the board origin does not turn. When the turn would change
   it, the turn is refused with that dimension named (`held_by_origin`). A turn
-  about the picked feature itself, such as a part's origin, keeps it.
+  about the picked feature itself, such as a part's origin, keeps it. A turn
+  that keeps its value is refused the same way when a turned dimension would set
+  the same axis of the same part, because each placement axis keeps one driving
+  dimension.
 - Reference dimensions in the group only measure: they keep their kind.
 - Moves, alignments and flips are the same in both modes.
 
