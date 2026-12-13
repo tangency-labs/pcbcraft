@@ -15,6 +15,7 @@ use pcbcraft_engine::board::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use uuid::Uuid;
 
 /// A creation chooser retains its exact view/revision and typed net targets until armed or cancelled.
 #[derive(Debug)]
@@ -150,13 +151,9 @@ pub(super) fn menu(
                 }
             } else {
                 item.submenu(ui, |ui| {
-                    let mut offered = BTreeSet::new();
-                    for zone in several {
-                        let settings = format!("Keep {}", described(&zone.options, &differing, unit));
-                        if offered.insert(settings.clone())
-                            && MenuItem::new(&settings).named(&format!("canvas_menu:{}:board:merge_keep:{}", source.view().0, zone.id)).show(ui)
-                        {
-                            action = run(MERGE_ZONES, json!({"zones":ids,"keep":zone.id}));
+                    for (zone, settings) in merge_choices(several, &differing, unit) {
+                        if MenuItem::new(&settings).named(&format!("canvas_menu:{}:board:merge_keep:{zone}", source.view().0)).show(ui) {
+                            action = run(MERGE_ZONES, json!({"zones":ids,"keep":zone}));
                         }
                     }
                 });
@@ -167,9 +164,27 @@ pub(super) fn menu(
     action
 }
 
-/// The named settings of a zone in words, such as `priority 3, spoke width 0.4 mm`.
-fn described(options: &Options, names: &BTreeSet<String>, unit: pcbcraft_chrome::units::Unit) -> String {
-    let length = |nm: i64| pcbcraft_chrome::units::label(nm, unit);
+/// The settings a merge of `zones` can keep: for each distinct set the first zone that has it,
+/// and its row. Sets that read the same in `unit` show their exact lengths.
+fn merge_choices(zones: &[&Zone], differing: &BTreeSet<String>, unit: pcbcraft_chrome::units::Unit) -> Vec<(Uuid, String)> {
+    let mut kept: Vec<&Zone> = Vec::new();
+    for zone in zones {
+        if !kept.iter().any(|other| other.options == zone.options) {
+            kept.push(zone);
+        }
+    }
+    let rows: Vec<_> = kept.iter().map(|zone| described(&zone.options, differing, Some(unit))).collect();
+    let row = |(zone, text): (&&Zone, &String)| {
+        let shared = rows.iter().filter(|other| *other == text).count() > 1;
+        (zone.id, format!("Keep {}", if shared { described(&zone.options, differing, None) } else { text.clone() }))
+    };
+    kept.iter().zip(&rows).map(row).collect()
+}
+
+/// The named settings of a zone in words, such as `priority 3, spoke width 0.4 mm`. Lengths are
+/// rounded for display in `unit`, or exact in millimetres without one.
+fn described(options: &Options, names: &BTreeSet<String>, unit: Option<pcbcraft_chrome::units::Unit>) -> String {
+    let length = |nm: i64| unit.map_or_else(|| format!("{} mm", nm as f64 / 1e6), |unit| pcbcraft_chrome::units::label(nm, unit));
     let area = |nm2: u64| format!("{} mm²", nm2 as f64 / 1e12);
     let words = names.iter().map(|name| match name.as_str() {
         "priority" => format!("priority {}", options.priority),
@@ -535,4 +550,27 @@ fn scalar(
         }
     });
     (result, pending)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Equal settings share a row, and settings that only read the same stay apart.
+    #[test]
+    fn a_merge_offers_every_distinct_set_of_settings() {
+        let zone = |id: u128, thermal_gap_nm: i64| Zone {
+            id: Uuid::from_u128(id),
+            layers: vec![Uuid::from_u128(9)],
+            net: Uuid::from_u128(8),
+            points: Vec::new(),
+            holes: Vec::new(),
+            options: Options { thermal_gap_nm, ..Options::default() },
+        };
+        let zones = [zone(1, 300_000), zone(2, 300_040), zone(3, 300_000), zone(4, 400_000)];
+        let zones: Vec<_> = zones.iter().collect();
+        let rows = merge_choices(&zones, &differing_settings(&zones), pcbcraft_chrome::units::Unit::Mm);
+        let expected = [(1, "Keep thermal gap 0.3 mm"), (2, "Keep thermal gap 0.30004 mm"), (4, "Keep thermal gap 0.4 mm")];
+        assert_eq!(rows, expected.map(|(id, text)| (Uuid::from_u128(id), text.to_owned())));
+    }
 }

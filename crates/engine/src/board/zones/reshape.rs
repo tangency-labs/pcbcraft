@@ -4,7 +4,7 @@
 //! are combined by the planar kernel and rounded back to whole nanometres; a corner that the
 //! cut creates on a slanted edge can therefore lie up to a nanometre beside that edge, and
 //! [`tidy`] removes it again when the pieces are merged. Fills are derived from the new outlines.
-use super::{MAX_LAYERS, MAX_POINTS, MAX_ZONES, Zone, intersects, material, orient, validate, validate_outline};
+use super::{MAX_LAYERS, MAX_POINTS, MAX_ZONES, Zone, intersects, material, orient, validate, validate_outline, validate_outline_edges};
 use crate::{CommandError, Project, Session, schematic::Point};
 use pcbcraft_geometry::planar::{Edge, Operation, Regions};
 use serde_json::{Value, json};
@@ -118,10 +118,17 @@ fn shapes(material: &Regions, kept: &[&Vec<Point>]) -> Result<Vec<Shape>, Comman
                 Edge::Arc { .. } => Err(invalid("The zone outline could not be calculated.")),
             })
             .collect::<Result<_, _>>()?;
+        let same = |ring: &[Point]| {
+            let corners: BTreeSet<_> = ring.iter().map(|point| (point.x_nm, point.y_nm)).collect();
+            let old = kept.iter().find(|old| old.len() == ring.len() && old.iter().all(|point| corners.contains(&(point.x_nm, point.y_nm))));
+            old.map(|old| (*old).clone())
+        };
+        // An untouched ring keeps its authored corners, also one `tidy` would drop.
+        if let Some(old) = same(&points) {
+            return Ok(old);
+        }
         let ring = tidy(points);
-        let corners: BTreeSet<_> = ring.iter().map(|point| (point.x_nm, point.y_nm)).collect();
-        let same = kept.iter().find(|old| old.len() == ring.len() && old.iter().all(|point| corners.contains(&(point.x_nm, point.y_nm))));
-        Ok(same.map_or(ring, |old| (*old).clone()))
+        Ok(same(&ring).unwrap_or(ring))
     };
     let solid = |ring: &Vec<Point>| ring.len() >= 3 && twice_area(ring) != 0;
     let mut found = Vec::new();
@@ -167,35 +174,72 @@ fn leaves(rings: &[Vec<Point>], from: Point, far: Point) -> bool {
     })
 }
 
+/// The box a dividing line is closed along, clear of the zone and the line.
+struct Frame {
+    left: i64,
+    right: i64,
+    top: i64,
+    bottom: i64,
+}
+
+impl Frame {
+    /// The box [`MARGIN_NM`] outside all `points`.
+    fn around<'a>(points: impl Iterator<Item = &'a Point> + Clone) -> Self {
+        let least = |axis: fn(&Point) -> i64| points.clone().map(axis).min().unwrap_or_default() - MARGIN_NM;
+        let most = |axis: fn(&Point) -> i64| points.clone().map(axis).max().unwrap_or_default() + MARGIN_NM;
+        Self { left: least(|p| p.x_nm), right: most(|p| p.x_nm), top: least(|p| p.y_nm), bottom: most(|p| p.y_nm) }
+    }
+
+    /// Where the way from `from`, inside the box, in the direction `(dx, dy)` meets the box.
+    fn reached(&self, from: Point, (dx, dy): (f64, f64)) -> Point {
+        let steps = |step: f64, at: i64, low: i64, high: i64| {
+            let room = if step < 0. { at - low } else { high - at };
+            if step == 0. { f64::INFINITY } else { room as f64 / step.abs() }
+        };
+        let (across, down) = (steps(dx, from.x_nm, self.left, self.right), steps(dy, from.y_nm, self.top, self.bottom));
+        let side = |step: f64, low: i64, high: i64| if step < 0. { low } else { high };
+        let moved = |at: i64, by: f64, low: i64, high: i64| (at + by.round() as i64).clamp(low, high);
+        if across <= down {
+            Point { x_nm: side(dx, self.left, self.right), y_nm: moved(from.y_nm, dy * across, self.top, self.bottom) }
+        } else {
+            Point { x_nm: moved(from.x_nm, dx * down, self.left, self.right), y_nm: side(dy, self.top, self.bottom) }
+        }
+    }
+}
+
+/// Points on `frame` that a straight way from `from` reaches without meeting the zone. The eight
+/// main directions come first. When all of them meet the zone, such as in a narrow notch, the
+/// middle of every gap between the directions to neighbouring corners is tried, which finds a
+/// way wherever there is one.
+fn exits(rings: &[Vec<Point>], frame: &Frame, from: Point) -> Vec<Point> {
+    /// Ways out that are kept; each is combined with those of the line's other end.
+    const KEPT: usize = 8;
+    let open = |direction: (f64, f64)| Some(frame.reached(from, direction)).filter(|far| leaves(rings, from, *far));
+    let main = [(1., 0.), (0., 1.), (-1., 0.), (0., -1.), (1., 1.), (-1., 1.), (-1., -1.), (1., -1.)];
+    let found: Vec<_> = main.into_iter().filter_map(open).collect();
+    if !found.is_empty() {
+        return found;
+    }
+    let corners = rings.iter().flatten().filter(|corner| **corner != from);
+    let mut angles: Vec<_> = corners.map(|corner| ((corner.y_nm - from.y_nm) as f64).atan2((corner.x_nm - from.x_nm) as f64)).collect();
+    angles.sort_by(f64::total_cmp);
+    let around = angles.first().map(|first| first + std::f64::consts::TAU);
+    let next = angles.iter().copied().skip(1).chain(around);
+    angles.iter().zip(next).map(|(angle, next)| f64::midpoint(*angle, next)).filter_map(|angle| open((angle.cos(), angle.sin()))).take(KEPT).collect()
+}
+
 /// A simple polygon on one side of `line`, closed by a box around everything. Both ends of the
-/// line continue in one of eight directions that does not meet the zone, so only the drawn
-/// line divides it.
+/// line continue straight to the box without meeting the zone, so only the drawn line divides it.
+/// The box may lie outside the coordinates a zone can have.
 fn one_side(shape: &Shape, line: &[Point]) -> Result<Vec<Point>, CommandError> {
     let (Some(&first), Some(&last)) = (line.first(), line.last()) else { return Err(invalid("A dividing line needs two points.")) };
-    let around = || shape.points.iter().chain(line);
-    let least = |axis: fn(&Point) -> i64| around().map(axis).min().unwrap_or_default() - MARGIN_NM;
-    let most = |axis: fn(&Point) -> i64| around().map(axis).max().unwrap_or_default() + MARGIN_NM;
-    let (left, right, top, bottom) = (least(|p| p.x_nm), most(|p| p.x_nm), least(|p| p.y_nm), most(|p| p.y_nm));
+    let frame = Frame::around(shape.points.iter().chain(line));
     let rings: Vec<_> = shape.rings().collect();
-    let exits = |from: Point| -> Vec<Point> {
-        let reach = |step: i64, at: i64, low: i64, high: i64| match step {
-            1 => high - at,
-            -1 => at - low,
-            _ => i64::MAX,
-        };
-        [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (-1, -1), (1, -1)]
-            .into_iter()
-            .map(|(dx, dy)| {
-                let length = reach(dx, from.x_nm, left, right).min(reach(dy, from.y_nm, top, bottom));
-                Point { x_nm: from.x_nm + dx * length, y_nm: from.y_nm + dy * length }
-            })
-            .filter(|far| leaves(&rings, from, *far))
-            .collect()
-    };
-    let (before, after) = (exits(first), exits(last));
+    let (before, after) = (exits(&rings, &frame, first), exits(&rings, &frame, last));
     if before.is_empty() || after.is_empty() {
         return Err(invalid("Draw the line across the zone, from outside or on its edge to outside or on its edge."));
     }
+    let Frame { left, right, top, bottom } = frame;
     let (width, height) = (right - left, bottom - top);
     let corners = [(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
     // How far along the box a point on it lies, from the first corner.
@@ -212,12 +256,20 @@ fn one_side(shape: &Shape, line: &[Point]) -> Result<Vec<Point>, CommandError> {
             let mut walked: Vec<_> = corners.into_iter().filter(|corner| (1..offset(*start)).contains(&offset(*corner))).collect();
             walked.sort_by_key(|corner| offset(*corner));
             let side: Vec<_> = std::iter::once(*start).chain(line.iter().copied()).chain([*end]).chain(walked).collect();
-            if validate_outline(&side).is_ok() {
+            if is_simple(&side) {
                 return Ok(side);
             }
         }
     }
     Err(invalid("The dividing line cannot cross or touch itself."))
+}
+
+/// Whether a closed ring has distinct corners, an area and no edges that cross or touch. Its
+/// corners may lie outside the coordinates a zone can have.
+fn is_simple(ring: &[Point]) -> bool {
+    let mut area = 0;
+    let distinct: BTreeSet<_> = ring.iter().map(|point| (point.x_nm, point.y_nm)).collect();
+    distinct.len() == ring.len() && validate_outline_edges(ring, 0, ring.len(), &mut area).is_ok() && area != 0
 }
 
 /// Build kernel material from one ring.

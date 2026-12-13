@@ -125,7 +125,10 @@ fn slanted_cuts_round_the_same_on_both_sides() {
 fn lines_divide_only_where_they_are_drawn() {
     let square = mm(&[(0, 0), (10, 0), (10, 10), (0, 10)]);
     let channel = mm(&[(0, 0), (30, 0), (30, 20), (20, 20), (20, 10), (10, 10), (10, 20), (0, 20)]);
+    // No multiple of 45° leaves this notch from its inner corner.
+    let notched = mm(&[(0, 0), (100, 0), (100, 40), (10, 5), (100, 60), (100, 100), (0, 100)]);
     let cases = [
+        (&notched, mm(&[(0, 5), (10, 5)]), vec![14_050, 4_150]),
         (&square, mm(&[(0, 0), (10, 10)]), vec![100, 100]),
         (&square, mm(&[(0, 4), (10, 4)]), vec![120, 80]),
         (&square, mm(&[(5, 0), (5, 5), (10, 5)]), vec![150, 50]),
@@ -233,4 +236,33 @@ fn zones_copy_to_and_split_by_layer() {
     let reply = run(&mut s, SPLIT_ZONE, json!({"zone":id,"by_layer":true})).unwrap();
     let layers = std::iter::once(id).chain(listed(&reply, "created")).map(|id| zone(&s, id).layers);
     assert_eq!(layers.collect::<Vec<_>>(), [[stack[0]], [stack[1]], [stack[3]]]);
+}
+
+/// A zone as large as the coordinate range is divided, though the box that closes the line lies
+/// outside the range.
+#[test]
+fn the_largest_zone_can_be_split() {
+    let mut s = board();
+    let far = crate::schematic::MAX_CENTER_NM;
+    let at = |x_nm, y_nm| Point { x_nm, y_nm };
+    let id = add(&mut s, 0, &[at(-far, -far), at(far, -far), at(far, far), at(-far, far)]);
+    let reply = run(&mut s, SPLIT_ZONE, json!({"zone":id,"line":[at(0, -far), at(0, far)]})).unwrap();
+    let other = listed(&reply, "created")[0];
+    assert_eq!([area(&zone(&s, id)), area(&zone(&s, other))], [4 * i128::from(far).pow(2); 2]);
+}
+
+/// A cutout the edit does not touch keeps a corner that bends its outline by one nanometre.
+#[test]
+fn untouched_rings_keep_nearly_straight_corners() {
+    let mut s = board();
+    let id = add(&mut s, 0, &mm(&[(0, 0), (40, 0), (40, 40), (0, 40)]));
+    let mut cutout = mm(&[(10, 10), (15, 10), (20, 10), (20, 20), (10, 20)]);
+    cutout[1].y_nm -= 1;
+    run(&mut s, SUBTRACT_FROM_ZONE, json!({"zone":id,"points":cutout})).unwrap();
+    let mut kept = zone(&s, id);
+    kept.holes = vec![cutout];
+    let shape = Shape { points: kept.points, holes: kept.holes };
+    let pieces = remainder(&shape, &mm(&[(30, 30), (45, 30), (45, 45), (30, 45)])).unwrap();
+    assert_eq!(pieces.len(), 1);
+    assert_eq!(pieces[0].holes, shape.holes);
 }
