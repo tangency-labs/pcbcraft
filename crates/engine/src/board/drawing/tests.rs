@@ -936,12 +936,12 @@ fn a_code_beside_an_arc_saves_in_either_order() {
     let mut first = BTreeSet::new();
     for _ in 0..2 {
         let mut project = (*s.snapshot().unwrap()).clone();
-        let items = &mut Arc::make_mut(&mut project.board).drawings.as_mut().unwrap().items;
+        let items = &mut std::sync::Arc::make_mut(&mut project.board).drawings.as_mut().unwrap().items;
         let [one, two] = &mut items[..] else { panic!("two drawings") };
         std::mem::swap(&mut one.id, &mut two.id);
         items.sort_by_key(|drawing| drawing.id);
         first.insert(items[0].code.is_some());
-        s.open_snapshot(Arc::new(project));
+        s.open_snapshot(std::sync::Arc::new(project));
         let saved = encode_documents(s.snapshot().unwrap()).unwrap();
         let board: Value = serde_json::from_slice(&saved[&crate::persistence::test_board_path(&saved)]).unwrap();
         assert_eq!(board["format"], "pcbcraft-board/91");
