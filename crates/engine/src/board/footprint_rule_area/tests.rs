@@ -107,7 +107,7 @@ fn added_tracks_pass_only_on_the_nets_of_the_named_pads() {
 
     let project = s.snapshot().unwrap();
     let documents = encode_documents(project.clone()).unwrap();
-    assert_eq!(decode_documents(&documents).unwrap().project.board, project.board);
+    assert_eq!(decode_documents(&documents).unwrap().board, project.board);
 }
 
 /// An overlapping area without the exception keeps vias out of the net that may route there.
