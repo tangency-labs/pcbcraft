@@ -148,7 +148,9 @@ fn rings_of_ordinary_plated_pads_are_measured() {
     s.apply(SET_PAD_PROPERTIES, &request).unwrap();
     for least in [0, 350_000] {
         let report = check(&s, least);
-        assert!(matches!(verdict(&report, Limit::AnnularRing), Verdict::Incomplete { count: 0, reason } if reason.contains(&format!("{footprint}:1"))));
+        assert!(
+            matches!(verdict(&report, Limit::AnnularRing), Verdict::Incomplete { count: 0, reason } if reason.contains(&format!("{footprint}:1")))
+        );
         assert_eq!(report.passed, None);
     }
 }
