@@ -26,6 +26,7 @@ impl PcbApp {
         let input = self.views.active.input(&self.session);
         let inspection_labels = crate::inspection_selection::labels(&self.session, &self.views.active.inspection);
         let can_close_project = self.can_close_document();
+        let comments_enabled = self.comments_enabled();
         let state = &mut self.views.active.board;
         let browser_selection = state.probe_footprints();
         let Some(target) = state.target.and_then(|target| project.board_view(target)) else {
@@ -70,11 +71,11 @@ impl PcbApp {
         if collapse {
             state.browser_collapsed = !state.browser_collapsed;
         }
-        // The Net Inspector takes a right-docked Properties slot while open, as in the schematic,
+        // The Net Inspector or Comments takes a right-docked Properties slot while open, as in the schematic,
         // so a floating Properties card neither gives it the whole canvas nor lets it overlap
         // the cards below. The saved Properties position is untouched and returns when it closes.
         let mut slot_panels = self.views.active.panels.clone();
-        if self.net_inspector.open {
+        if self.net_inspector.open || self.comments.open {
             slot_panels[crate::workspace_panels::PROPERTIES] = workspace::panels::Panel::new(workspace::panels::Position::Right);
         }
         let slots = crate::workspace_panels::areas(
@@ -213,7 +214,7 @@ impl PcbApp {
             let side = slot_panels[PROPERTIES].position();
             follow(slots[PROPERTIES], [on_side(&slot_panels, LAYERS, side, layers)], compact)
         };
-        // The Net Inspector takes the Properties slot while open, as it does in the schematic.
+        // The Net Inspector or Comments takes the Properties slot while open, as in the schematic.
         let mut inspector_action = None;
         let (properties, collapse) = if self.net_inspector.open {
             inspector_action = self.net_inspector.show_board(
@@ -226,6 +227,10 @@ impl PcbApp {
                 properties_dock,
             );
             (self.net_inspector.rect, false)
+        } else if self.comments.open {
+            let author = &mut self.preferences.comment_author;
+            self.comments.show(ui, view_id, properties_dock, author, unit, comments_enabled);
+            (self.comments.rect, false)
         } else {
             self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
                 ui,

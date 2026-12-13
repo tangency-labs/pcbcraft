@@ -54,6 +54,7 @@ mod canvas_scheme_files;
 mod circuit_flow;
 mod clipboard;
 mod command_search;
+mod comments;
 mod component_table;
 mod definition_graphics;
 #[cfg(not(target_arch = "wasm32"))]
@@ -531,6 +532,7 @@ pub struct PcbApp {
     /// The one fabrication export that may be saving at a time.
     fabrication_exports: board_outputs::Exports,
     net_inspector: net_inspector::NetInspector,
+    comments: comments::Comments,
     parts: parts_browser::PartsBrowser,
     library_preferences: placement_filters::Settings,
     browser: project_browser::ProjectBrowser,
@@ -1866,6 +1868,15 @@ impl PcbApp {
                 menu_check: Some(CheckKind::Toggle),
             },
             RibbonTool {
+                icon: ToolIcon::Text,
+                label: "Comments",
+                description: "Toggle Comments",
+                shortcut: "",
+                enabled: has_project && (schematic || board_nets),
+                active: has_project && self.comments.open,
+                menu_check: Some(CheckKind::Toggle),
+            },
+            RibbonTool {
                 icon: ToolIcon::Settings,
                 label: "Properties",
                 description: "Toggle Properties",
@@ -1888,8 +1899,9 @@ impl PcbApp {
             Some(0) => Some(Panel::Browser),
             Some(1) => Some(Panel::Parts),
             Some(2) => Some(Panel::Nets),
-            Some(3) => Some(Panel::Properties),
-            Some(4) => Some(Panel::Filters),
+            Some(3) => Some(Panel::Comments),
+            Some(4) => Some(Panel::Properties),
+            Some(5) => Some(Panel::Filters),
             _ => None,
         };
         if let Some(panel) = toggled

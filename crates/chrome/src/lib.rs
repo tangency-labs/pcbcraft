@@ -18,6 +18,7 @@ pub mod canvas_scheme_themes;
 pub mod canvas_text;
 pub mod canvas_warning;
 pub mod catalog;
+pub mod comment_marker;
 pub mod controls;
 pub mod cursor;
 pub mod editor;

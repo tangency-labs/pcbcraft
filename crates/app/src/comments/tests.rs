@@ -1,0 +1,156 @@
+use super::*;
+use crate::tests::{board_harness, click, same_frame_click};
+use egui_kittest::{Harness, kittest::Queryable};
+
+/// Put a comment on the fixture's footprint and open the card.
+fn commented<'a>() -> Harness<'a, PcbApp> {
+    let mut h = board_harness();
+    let app = h.state_mut();
+    let board = app.session.project().and_then(Project::board_target).unwrap().board;
+    let footprint = app.session.project().unwrap().board_view(app.views.active.board.target.unwrap()).unwrap().footprint_ids()[0].clone();
+    let params = json!({"board":board,"object":{"footprint":footprint},"text":"Move this closer","author":"Ada"});
+    assert!(app.run_comment(review_comments::ADD, params), "{:?}", app.message);
+    app.comments.open = true;
+    h.run();
+    h
+}
+
+fn only(h: &Harness<'_, PcbApp>) -> Uuid {
+    *h.state().session.project().unwrap().review_comments().keys().next().unwrap()
+}
+
+/// Where the first listed comment's bubble is on the active canvas.
+fn bubble(h: &Harness<'_, PcbApp>) -> egui::Pos2 {
+    let camera = &h.state().views.active.camera;
+    let at = camera.screen(h.state().comments.rows[0].at, camera.schematic_rect().unwrap());
+    pcbcraft_chrome::comment_marker::bounds(at, 0).center()
+}
+
+#[test]
+fn the_list_filters_by_state_and_resolving_is_one_undo_step() {
+    let mut h = commented();
+    let id = only(&h);
+    let subject = h.state().comments.rows[0].subject.clone();
+    click(&mut h, &format!("{subject} · Move this closer"));
+    assert_eq!(h.state().comments.selected, Some(id));
+    let revision = h.state().session.revision();
+    click(&mut h, "Resolve");
+    assert!(h.state().session.project().unwrap().review_comments()[&id].resolved);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    h.get_by_label("Reopen");
+
+    // The chosen thread stays in view until another is chosen, though the filter excludes it.
+    h.state_mut().comments.selected = None;
+    h.run();
+    h.get_by_label("No open comments");
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert!(!h.state().session.project().unwrap().review_comments()[&id].resolved);
+    assert!(h.query_by_label("No open comments").is_none());
+}
+
+#[test]
+fn a_marker_opens_its_thread_without_changing_the_selection() {
+    let mut h = commented();
+    h.state_mut().comments.open = false;
+    h.run();
+    let before = h.state().views.active.board.selection.clone();
+    let at = bubble(&h);
+    same_frame_click(&mut h, at);
+    h.run();
+    assert!(h.state().comments.open);
+    assert_eq!(h.state().comments.selected, Some(only(&h)));
+    assert_eq!(h.state().views.active.board.selection, before);
+
+    // Hidden markers leave the same click to the canvas.
+    let state = &mut h.state_mut().comments;
+    (state.markers, state.open, state.selected) = (false, false, None);
+    h.run();
+    let at = bubble(&h);
+    same_frame_click(&mut h, at);
+    assert!(!h.state().comments.open);
+}
+
+#[test]
+fn a_new_comment_attaches_to_the_selection_or_the_clicked_spot() {
+    let mut h = commented();
+    click(&mut h, "Add comment…");
+    h.get_by_label("Click an object or a spot on the canvas");
+    let footprint = h.state().session.project().unwrap().board_view(h.state().views.active.board.target.unwrap()).unwrap().footprint_ids()[0].clone();
+    let camera = &h.state().views.active.camera;
+    let canvas = camera.schematic_rect().unwrap();
+    // An empty part of the canvas, clear of the cards and the footprint.
+    let empty = egui::pos2(canvas.center().x, canvas.bottom() - 140.);
+    let spot = camera.snap(empty, canvas);
+    same_frame_click(&mut h, empty);
+    h.run();
+    assert!(h.state().comments.subject.as_ref().is_some_and(|subject| subject.object.is_none() && subject.at == Some(spot)));
+
+    h.state_mut().views.active.board.selection = [footprint.clone()].into();
+    h.run();
+    assert!(
+        h.state().comments.subject.as_ref().is_some_and(|subject| matches!(&subject.object, Some(Object::Footprint(id)) if *id == footprint)),
+        "a selected object comes before the spot"
+    );
+
+    h.state_mut().views.active.board.selection.clear();
+    h.state_mut().preferences.comment_author = "Grace".into();
+    h.state_mut().comments.draft.as_mut().unwrap().text = "Keep this clear".into();
+    h.run();
+    click(&mut h, "Add");
+    let project = h.state().session.project().unwrap();
+    let added = project.review_comments().values().find(|comment| comment.author == "Grace").unwrap();
+    assert_eq!((added.text.as_str(), added.anchor.at, added.anchor.object.is_none()), ("Keep this clear", spot, true));
+    assert!(h.state().comments.draft.is_none());
+    assert_eq!(h.state().comments.selected, Some(added.id));
+}
+
+#[test]
+fn a_refused_comment_keeps_the_typed_text() {
+    let mut h = commented();
+    let state = &mut h.state_mut().comments;
+    state.draft = Some(Draft { text: "Keep me".into(), spot: None });
+    state.action = Some(Action::Add(json!({"sheet":Uuid::from_u128(1),"at":{"x_nm":0,"y_nm":0},"text":"Keep me","author":"Ada"})));
+    h.run();
+    assert!(h.state().message.is_some());
+    assert_eq!(h.state().comments.draft.as_ref().unwrap().text, "Keep me");
+    assert_eq!(h.state().session.project().unwrap().review_comments().len(), 1);
+}
+
+#[test]
+fn a_deleted_object_stays_listed_as_missing() {
+    let mut h = commented();
+    let board = h.state().views.active.board.target.unwrap();
+    let footprint = h.state().session.project().unwrap().board_view(board).unwrap().footprint_ids()[0].clone();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::DELETE_FOOTPRINT, &json!({"footprint":footprint,"expected_revision":revision}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    h.get_by_label("Deleted footprint · Move this closer");
+}
+
+/// Choosing a comment of another document opens that document in the same pane group.
+#[test]
+fn choosing_a_comment_on_a_sheet_shows_that_sheet() {
+    let mut h = commented();
+    let sheet = h.state().session.project().unwrap().sheet_target().id();
+    let params = json!({"sheet":sheet,"at":{"x_nm":0,"y_nm":0},"text":"Check this net","author":"Ada"});
+    assert!(h.state_mut().run_comment(review_comments::ADD, params));
+    h.run();
+    click(&mut h, "Spot · Check this net");
+    h.run();
+    assert_eq!(view_place(&h.state().views.active), Some(Place::Sheet(sheet)));
+    assert!(h.state().comments.open && h.state().message.is_none());
+}
+
+/// The Net Inspector and Comments share one place, so opening one closes the other.
+#[test]
+fn the_card_takes_turns_with_the_net_inspector() {
+    use crate::window_commands::Panel;
+    let mut h = commented();
+    let ctx = h.ctx.clone();
+    h.state_mut().set_panel(&ctx, Panel::Nets, true).unwrap();
+    assert!(h.state().net_inspector.open && !h.state().comments.open);
+    h.state_mut().set_panel(&ctx, Panel::Comments, true).unwrap();
+    assert!(!h.state().net_inspector.open && h.state().comments.open);
+}

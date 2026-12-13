@@ -19,6 +19,7 @@ fn view_ribbon_buttons_have_consistent_sizes() {
                 ("Toggle Browser", "Browser"),
                 ("Open Parts Catalog", "Parts Catalog"),
                 ("Toggle Net Inspector", "Nets"),
+                ("Toggle Comments", "Comments"),
                 ("Toggle Properties", "Properties"),
                 ("Toggle Selection filters", "Selection filters"),
             ];
