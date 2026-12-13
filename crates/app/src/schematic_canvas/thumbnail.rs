@@ -78,7 +78,8 @@ impl Thumbnail {
             wires.push(path);
         }
         let ends = wires::junction_ends(project);
-        let junctions = project.junctions().filter(|(id, _)| ends.get(id).is_some_and(|ends| *ends >= 3)).map(|(_, at)| grid_pos(at)).collect();
+        let junctions =
+            project.junctions().filter(|(id, _)| ends.get(id).is_some_and(|(count, _)| *count >= 3)).map(|(_, at)| grid_pos(at)).collect();
         let attached = crate::net_labels::attached(project);
         let mut net_labels = Vec::new();
         for label in project.net_labels() {
@@ -276,7 +277,7 @@ impl Thumbnail {
             ));
         }
         // Dots go on top so a junction on an emphasized route stays visible.
-        let dot = (theme::SCHEMATIC_JUNCTION_RADIUS * step / theme::SCHEMATIC_GRID_SPACING).max(theme::SCHEMATIC_PREVIEW_STROKE);
+        let dot = theme::SCHEMATIC_PREVIEW_STROKE * theme::SCHEMATIC_JUNCTION_RADIUS_RATIO;
         for at in &self.junctions {
             painter.circle_filled(screen(*at), dot, t.schematic_wire);
         }
