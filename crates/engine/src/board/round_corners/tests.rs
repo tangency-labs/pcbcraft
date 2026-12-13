@@ -438,6 +438,11 @@ fn corner_matching_gives_up_a_near_partner_for_a_complete_match() {
     let edges = [(0, 10), (1, 10), (0, 11)];
     let mate = match_corners(&edges, 3, &[0, 1, 10, 11]).unwrap();
     assert_eq!((mate[&0], mate[&1], mate[&10], mate[&11]), (11, 10, 1, 0));
+    // Only corner 2 needs a partner, so the nearer pair of two optional corners gives way; 3 keeps
+    // its partner when it is needed too.
+    let optional = [(3, 12), (2, 12)];
+    assert_eq!(match_corners(&optional, 2, &[2]).unwrap(), [(2, 12), (12, 2)].into_iter().collect());
+    assert_eq!(match_corners(&optional, 2, &[3, 2]), Err(2));
     assert_eq!(match_corners(&edges, 2, &[0, 1, 10]), Err(1));
     assert_eq!(match_corners(&edges, 1, &[0]).unwrap(), [(0, 10), (10, 0)].into_iter().collect());
 }
@@ -556,17 +561,26 @@ fn a_branch_with_many_legs_keeps_its_pair_partner_sharp() {
     );
 }
 
-/// Corner pairs are counted before they are kept, and a selection over the limit is refused.
+/// Tests between corners and the pairs they give are both limited, and a selection over either
+/// limit is refused.
 #[test]
 fn too_many_parallel_corner_pairs_are_refused() {
     let layer = Uuid::from_u128(1);
     let corner = |x: f64, y: f64| Corner::new(p(x, y), layer, 250_000, (0, p(x - 5., y)), (1, p(x, y + 5.))).unwrap();
     let corners: Vec<Corner> = (0..6).map(|step| corner(f64::from(step), -f64::from(step))).collect();
     let (positive, negative) = ([0, 2, 4], [1, 3, 5]);
-    let edges = parallel_pairs(&corners, &positive, &negative, 9).unwrap();
+    let pairs = |corners: &[Corner], mut budget: usize, limit: usize| parallel_pairs(corners, &positive, &negative, &mut budget, limit);
+    let edges = pairs(&corners, 9, 9).unwrap();
     assert_eq!((edges.len(), edges[0], edges[8]), (9, (0, 1), (0, 5)));
-    let error = parallel_pairs(&corners, &positive, &negative, 8).unwrap_err();
-    refusal(Err(error), "too_many_corners");
+    refusal(pairs(&corners, 9, 8).map(|_| Value::Null), "too_many_corners");
+    refusal(pairs(&corners, 8, 9).map(|_| Value::Null), "too_many_corners");
+
+    // Corners on different layers are never tested, so they cost nothing.
+    let mut split = corners;
+    for index in negative {
+        split[index].layer = Uuid::from_u128(2);
+    }
+    assert!(pairs(&split, 0, 9).unwrap().is_empty());
 }
 
 /// What is left of a segment too short to keep counts once in the length its arc replaces, and

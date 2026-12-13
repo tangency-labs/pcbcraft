@@ -108,7 +108,7 @@ a message that names the corner in nanometres:
 | `corner_keepout` | An arc would enter a footprint area that forbids tracks. |
 | `arc_too_short` | The corner turns so little that the arc's ends would be less than 2 µm apart, which Gerber export refuses. The message gives a rough radius that would be long enough when one is within the limits; the segments may not have room for it. |
 | `corner_disconnects` | Rounding would drop a contact, such as a pad under the corner or a via beside a segment the arc replaces. |
-| `too_many_corners` | The selection has more than 262,144 segment or corner combinations to compare. Round fewer tracks at a time. |
+| `too_many_corners` | The selection has too many corners to compare: over 262,144 segment pairs or parallel corner pairs, or over 4,194,304 tests between the conductors of its pairs. Round fewer tracks at a time. |
 | `pair_corner_unmatched` | A pair corner has no parallel partner, or the partner does not share its bend centre. |
 
 Locked or unknown tracks, boards with teardrops, and edits that would short

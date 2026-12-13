@@ -42,6 +42,8 @@ const MIN_REMAINING_NM: f64 = 2.0;
 /// Most segment pairs at joints, and most parallel corner pairs across a differential pair's
 /// conductors, that one request may compare. Both grow with the square of the selection.
 const MAX_CANDIDATES: usize = 1 << 18;
+/// Most corners of two conductors one request may test against each other for parallel bends.
+const MAX_COMPARISONS: usize = 1 << 22;
 
 type Vec2 = (f64, f64);
 
@@ -341,7 +343,8 @@ fn find_corners(
     Ok((corners, skipped))
 }
 
-/// Refuse a selection whose corners cannot be compared within [`MAX_CANDIDATES`].
+/// Refuse a selection whose corners cannot be compared within [`MAX_CANDIDATES`] and
+/// [`MAX_COMPARISONS`].
 fn too_many_corners() -> CommandError {
     CommandError::InvalidValue {
         reason: "too_many_corners",
@@ -398,7 +401,8 @@ fn partner(a: &Corner, b: &Corner) -> Option<(Corner, f64, bool)> {
 /// Match the first `count` of `edges` (pairs of corner indices, nearest first) so that every
 /// corner of `required` has a partner, and return each matched corner's partner. Near pairs are
 /// taken first; a corner left over then gets one along a shortest alternating path, which moves
-/// other corners to another of their edges but leaves none of them without a partner. Returns the
+/// other corners to another of their edges and may leave one outside `required` without a
+/// partner, but never one of `required` that already has one. Returns the
 /// first corner of `required` that cannot get a partner as the error.
 fn match_corners(edges: &[(usize, usize)], count: usize, required: &[usize]) -> Result<BTreeMap<usize, usize>, usize> {
     let mut mate: BTreeMap<usize, usize> = BTreeMap::new();
@@ -411,6 +415,7 @@ fn match_corners(edges: &[(usize, usize)], count: usize, required: &[usize]) -> 
             mate.insert(b, a);
         }
     }
+    let needed: BTreeSet<usize> = required.iter().copied().collect();
     for &corner in required {
         if mate.contains_key(&corner) {
             continue;
@@ -426,8 +431,12 @@ fn match_corners(edges: &[(usize, usize)], count: usize, required: &[usize]) -> 
                 }
                 reached.insert(to, from);
                 match mate.get(&to) {
-                    Some(&next) => queue.push_back(next),
-                    None => {
+                    Some(&next) if needed.contains(&next) => queue.push_back(next),
+                    // A free corner ends the search, and so does one whose partner can go without.
+                    released => {
+                        if let Some(&next) = released {
+                            mate.remove(&next);
+                        }
                         free = Some(to);
                         break 'search;
                     }
@@ -444,12 +453,26 @@ fn match_corners(edges: &[(usize, usize)], count: usize, required: &[usize]) -> 
     Ok(mate)
 }
 
-/// Every parallel pair of a `positive` and a `negative` corner, nearest first. Refuses more than
-/// `limit` of them before they are collected.
-fn parallel_pairs(corners: &[Corner], positive: &[usize], negative: &[usize], limit: usize) -> Result<Vec<(usize, usize)>, CommandError> {
+/// Every parallel pair of a `positive` and a `negative` corner, nearest first. Only corners on
+/// one layer are tested against each other. Those tests are taken from `budget` before any of
+/// them runs; a request over it, or with more than `limit` parallel pairs, is refused.
+fn parallel_pairs(
+    corners: &[Corner],
+    positive: &[usize],
+    negative: &[usize],
+    budget: &mut usize,
+    limit: usize,
+) -> Result<Vec<(usize, usize)>, CommandError> {
+    let mut layers: BTreeMap<Uuid, Vec<usize>> = BTreeMap::new();
+    for &n in negative {
+        layers.entry(corners[n].layer).or_default().push(n);
+    }
+    let opposite = |p: usize| layers.get(&corners[p].layer).map_or(&[][..], Vec::as_slice);
+    let tests = positive.iter().fold(0_usize, |sum, &p| sum.saturating_add(opposite(p).len()));
+    *budget = budget.checked_sub(tests).ok_or_else(too_many_corners)?;
     let mut edges: Vec<(i128, usize, usize)> = Vec::new();
     for &p in positive {
-        for &n in negative {
+        for &n in opposite(p) {
             if partner(&corners[p], &corners[n]).is_none() {
                 continue;
             }
@@ -475,13 +498,14 @@ fn parallel_pairs(corners: &[Corner], positive: &[usize], negative: &[usize], li
 /// with indices into `corners`.
 fn match_pairs(project: &Project, corners: &mut [Corner]) -> Result<Vec<Bend>, CommandError> {
     let mut bends = Vec::new();
+    let mut budget = MAX_COMPARISONS;
     for pair in project.differential_pairs() {
         let on = |net: Uuid| corners.iter().enumerate().filter(move |(_, c)| c.net == Some(net)).map(|(i, _)| i).collect::<Vec<_>>();
         let (positive, negative) = (on(pair.positive), on(pair.negative));
         if positive.is_empty() || negative.is_empty() {
             continue;
         }
-        let edges = parallel_pairs(corners, &positive, &negative, MAX_CANDIDATES)?;
+        let edges = parallel_pairs(corners, &positive, &negative, &mut budget, MAX_CANDIDATES)?;
         let required: Vec<usize> = positive.iter().chain(&negative).copied().filter(|&index| corners[index].skip.is_none()).collect();
         let mut mate = match_corners(&edges, edges.len(), &required).map_err(|index| no_partner(&corners[index], &pair.name))?;
         // Find the shortest list of near candidates that still gives every corner a partner.
