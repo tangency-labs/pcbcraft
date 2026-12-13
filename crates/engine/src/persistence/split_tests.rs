@@ -1878,7 +1878,7 @@ fn metered_board_drawing_checks_select_curved_format_and_stop_at_a_code() {
     let layers = laid_out.project().unwrap().boards().next().unwrap().layers();
     let silkscreen = layers.into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen).unwrap().id;
     for index in 0..5_i64 {
-        apply(&mut laid_out, ADD_DRAWING, json!({"layer":silkscreen,"points":straight_points(index),"closed":false}));
+        apply(&mut laid_out, ADD_DRAWING, json!({"layer":silkscreen,"points":straight_points(index),"closed":false,"stroke_nm":150_000}));
     }
     let mut coded = (*laid_out.snapshot().unwrap()).clone();
     let item = &mut Arc::make_mut(&mut coded.board).drawings.as_mut().unwrap().items[3];
