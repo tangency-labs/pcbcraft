@@ -213,7 +213,8 @@ impl Tone {
         match self {
             Self::Added => tokens.schematic_wire,
             Self::Removed => tokens.error,
-            Self::Before | Self::After => tokens.accent,
+            // Not the accent, which is the colour of back copper and the selection.
+            Self::Before | Self::After => tokens.schematic_highlight,
         }
     }
 

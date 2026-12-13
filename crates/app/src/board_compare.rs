@@ -280,7 +280,8 @@ impl State {
             workspace::named_floating_card_width(ui, id, "Compare boards", area, self.collapsed, true, CARD_WIDTH, "board_compare:collapse", |ui| {
                 properties::inspector_body(ui);
                 if let Some(earlier) = &self.earlier {
-                    ui.add(egui::Label::new(shell::dim(format!("Earlier version: {}", earlier.path.display()))).wrap());
+                    ui.add(egui::Label::new(shell::dim(format!("Earlier version: {}", short_path(&earlier.path)))).truncate())
+                        .on_hover_text(earlier.path.display().to_string());
                 }
                 ui.horizontal_wrapped(|ui| {
                     let label = if self.earlier.is_some() { "Choose another copy…" } else { "Choose a copy…" };
@@ -363,8 +364,10 @@ impl State {
                     for row in &rows[first..last] {
                         let id = (row.change.kind, row.change.id);
                         let text = format!("{} · {}", object_name(&row.change, board), change_name(&row.change));
-                        let response =
-                            ui.add_sized([ui.available_width(), height], egui::Button::selectable(self.chosen == Some(id), text).truncate());
+                        let size = egui::vec2(ui.available_width(), height);
+                        let left = egui::Layout::top_down_justified(egui::Align::Min);
+                        let button = egui::Button::selectable(self.chosen == Some(id), text).truncate();
+                        let response = ui.allocate_ui_with_layout(size, left, |ui| ui.add(button)).inner;
                         automation::publish(ui, &response, format!("board_compare:change:{key}:{}", row.change.id));
                         if response.clicked() {
                             clicked = Some(id);
@@ -375,6 +378,15 @@ impl State {
             }
         });
         clicked
+    }
+}
+
+/// The file with its folder, which tells apart two copies of a project with the same file name.
+fn short_path(path: &Path) -> String {
+    let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().into_owned());
+    match (path.parent().and_then(name), name(path)) {
+        (Some(folder), Some(file)) => Path::new(&folder).join(file).display().to_string(),
+        _ => path.display().to_string(),
     }
 }
 

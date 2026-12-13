@@ -178,3 +178,10 @@ fn marks_follow_arcs_and_values_use_the_display_unit() {
     assert_eq!(text("layer", json!(front.id)), front.name);
     assert_eq!(property_name("diameter_nm"), "Diameter");
 }
+
+#[test]
+fn the_card_names_the_copy_by_its_folder_and_file() {
+    let copy = Path::new("backup").join("monday").join("board.pc");
+    assert_eq!(short_path(&copy), Path::new("monday").join("board.pc").display().to_string());
+    assert_eq!(short_path(Path::new("board.pc")), "board.pc");
+}
