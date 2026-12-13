@@ -122,7 +122,7 @@ pub fn row(ui: &mut Ui, id: egui::Id, row: &Row<'_>, accessible_label: &str, han
     let t = Tokens::get();
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().max(1.0), ROW_HEIGHT), Sense::hover());
     let response = ui.interact(rect, id, Sense::click());
-    response.widget_info(|| WidgetInfo::selected(Role::Button, true, row.highlighted, accessible_label));
+    response.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), row.highlighted, accessible_label));
     if let Some(handle) = handle {
         automation::publish(ui, &response, handle);
     }

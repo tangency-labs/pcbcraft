@@ -246,7 +246,7 @@ impl State {
         let width = area.width().clamp(240.0, chrome::CARD_WIDTH);
         let mut clicked_row: Option<PourKey> = None;
         let mut close_clicked = false;
-        let (rect, collapsed) = workspace::floating_card_width(
+        let (rect, toggle) = workspace::floating_card_width(
             ui,
             Id::unique(("pour_inspector", view_id.0)),
             "Pour Inspector",
@@ -314,11 +314,13 @@ impl State {
                 });
             },
         );
-        self.collapsed = collapsed;
-        if let Some(key) = clicked_row {
+        if enabled && toggle {
+            self.collapsed = !self.collapsed;
+        }
+        if enabled && let Some(key) = clicked_row {
             self.highlighted = Some(key);
         }
-        if close_clicked {
+        if enabled && close_clicked {
             self.set_open(false);
             return Rect::NOTHING;
         }
@@ -330,7 +332,11 @@ impl State {
 impl crate::PcbApp {
     /// Render the active board view's floating Pour Inspector card.
     pub(crate) fn pour_inspector_panel(&mut self, ui: &Ui, area: Rect) -> Rect {
-        let enabled = matches!(self.dialog, crate::Dialog::None) && !self.project_action_pending() && !self.files.busy();
+        let enabled = ui.is_enabled()
+            && matches!(self.dialog, crate::Dialog::None)
+            && !self.parts.is_modal()
+            && !self.project_action_pending()
+            && !self.files.busy();
         let Some(project) = self.session.snapshot() else {
             return Rect::NOTHING;
         };
@@ -568,14 +574,35 @@ mod tests {
             format!("Pour {} on {} priority 5 pieces 1 coverage {} stitching vias 1", rows[1].net, rows[1].layer, chrome::format_coverage(cov_b));
         assert_eq!(h.get_by_label(&label_a).accesskit_node().toggled(), Some(Toggled::False));
         assert_eq!(h.get_by_label(&label_b).accesskit_node().toggled(), Some(Toggled::False));
+        assert!(!h.get_by_label(&label_a).accesskit_node().is_disabled());
+        assert!(!h.get_by_label(&label_b).accesskit_node().is_disabled());
 
-        // Select a footprint on the board to prove Up/Down steps pours instead of nudging copper.
+        // Select a footprint on the board and hover an uncovered point on the PCB canvas so
+        // `board_nudge` is genuinely armed and would move copper unless Pour Inspector consumes
+        // Up/Down first.
         let (fp_id, fp_pos_before) = {
             let p = h.state().session.project().unwrap();
             let fp = p.board_view(p.board_target().unwrap()).unwrap().footprints().next().unwrap();
             (fp.id.clone(), fp.position)
         };
+        let fp_pos = |h: &Harness<'_, PcbApp>| {
+            let p = h.state().session.project().unwrap();
+            p.board_view(p.board_target().unwrap()).unwrap().footprints().find(|f| f.id == fp_id).unwrap().position
+        };
         h.state_mut().views.active.board.selection.insert(fp_id.clone());
+        let canvas_rect = h.get_by_label("PCB canvas").rect();
+        let main = h.state().views.main;
+        let covered_cards = h.state().views.hosts.get(&main).map(|host| host.workspace_cards.clone()).unwrap_or_default();
+        let canvas_point = [
+            canvas_rect.center(),
+            egui::pos2(canvas_rect.center().x, canvas_rect.bottom() - 24.0),
+            egui::pos2(canvas_rect.left() + canvas_rect.width() * 0.35, canvas_rect.center().y),
+        ]
+        .into_iter()
+        .find(|point| canvas_rect.contains(*point) && !covered_cards.iter().any(|card| card.contains(*point)))
+        .expect("expected an uncovered point inside PCB canvas");
+        assert!(!h.state().views.active.board.pour_inspector.rect.contains(canvas_point));
+        h.hover_at(canvas_point);
         h.run();
 
         // Step Down -> highlights Pour A on canvas.
@@ -615,11 +642,49 @@ mod tests {
         assert_eq!(painted_pour_highlights(&h), highlights_b);
 
         // Verify the selected footprint did not move while stepping pours with Up/Down.
-        let fp_pos_after = {
-            let p = h.state().session.project().unwrap();
-            p.board_view(p.board_target().unwrap()).unwrap().footprints().find(|f| f.id == fp_id).unwrap().position
-        };
-        assert_eq!(fp_pos_after, fp_pos_before);
+        assert_eq!(fp_pos(&h), fp_pos_before);
+
+        // Modal Parts Catalog disables Pour Inspector rows (including accessible state) and stops
+        // Up/Down stepping even while `Dialog::None`.
+        let ctx = h.ctx.clone();
+        h.state_mut().parts.set_compact(&ctx, false);
+        h.run();
+        assert!(h.state().parts.is_modal());
+        assert!(matches!(h.state().dialog, crate::Dialog::None));
+        assert!(h.get_by_label(&label_a).accesskit_node().is_disabled());
+        assert!(h.get_by_label(&label_b).accesskit_node().is_disabled());
+        h.key_press(Key::ArrowDown);
+        h.run();
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_b, layer: top }));
+        assert_eq!(fp_pos(&h), fp_pos_before);
+        h.state_mut().parts.close(&ctx);
+        h.run();
+        assert!(!h.state().parts.is_modal());
+        assert!(!h.get_by_label(&label_a).accesskit_node().is_disabled());
+
+        // Collapsing Pour Inspector must persist across subsequent frames and stop Up/Down from
+        // stepping pours while collapsed.
+        h.state_mut().views.active.board.selection.clear();
+        h.get_by_label("Collapse Pour Inspector").click();
+        h.run();
+        h.run();
+        assert!(h.state().views.active.board.pour_inspector.collapsed, "collapsed state must persist across frames");
+        h.key_press(Key::ArrowDown);
+        h.run();
+        assert_eq!(
+            h.state().views.active.board.pour_inspector.active_highlight(),
+            Some(PourKey { zone: zone_b, layer: top }),
+            "collapsed Pour Inspector must not step pours on Up/Down"
+        );
+
+        // Expanding Pour Inspector must also persist across frames and resume Up/Down stepping.
+        h.get_by_label("Expand Pour Inspector").click();
+        h.run();
+        h.run();
+        assert!(!h.state().views.active.board.pour_inspector.collapsed, "expanded state must persist across frames");
+        h.key_press(Key::ArrowDown);
+        h.run();
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_a, layer: top }));
 
         // Close Pour Inspector -> clears highlight on panel and canvas.
         h.get_by_label("Close").click();
@@ -629,9 +694,75 @@ mod tests {
         assert!(painted_pour_highlights(&h).is_empty());
 
         // Board document, revision, undo history and dirty state are completely unchanged.
+        assert_eq!(fp_pos(&h), fp_pos_before);
         assert_eq!(h.state().session.revision(), revision);
         assert_eq!(h.state().session.available("edit.undo"), undo_before);
         assert_eq!(h.state().files.dirty(&h.state().session), dirty_before);
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
+
+        // Confirm `canvas_point` genuinely arms `board_nudge` when Pour Inspector is collapsed:
+        // reopening and collapsing Pour Inspector yields ArrowDown to `board_nudge`, moving the
+        // selected footprint without stepping the Pour Inspector highlight.
+        h.state_mut().views.active.board.pour_inspector.set_open(true);
+        h.run();
+        h.get_by_label("Collapse Pour Inspector").click();
+        h.run();
+        h.run();
+        assert!(h.state().views.active.board.pour_inspector.collapsed);
+        h.state_mut().views.active.board.selection.insert(fp_id.clone());
+        h.hover_at(canvas_point);
+        h.run();
+        h.key_press(Key::ArrowDown);
+        h.run();
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), None);
+        assert_ne!(fp_pos(&h), fp_pos_before, "collapsed Pour Inspector must yield ArrowDown to board_nudge");
+    }
+
+    /// When an enclosing `Ui` is disabled (such as behind a window, arrangement, or rule dialog
+    /// where `Dialog::None` may still hold on the inspected host), `pour_inspector_panel` disables
+    /// rows and refuses Up/Down stepping.
+    #[test]
+    fn pour_inspector_respects_disabled_parent_ui() {
+        let (mut h, top, zone_a, _zone_b) = two_pour_three_piece_fixture();
+        h.state_mut().views.active.board.pour_inspector.set_open(true);
+        h.run();
+        h.key_press(Key::ArrowDown);
+        h.run();
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_a, layer: top }));
+        let row = h.state().views.active.board.pour_inspector.rows[0].clone();
+        let label_a = format!(
+            "Pour {} on {} priority {} pieces {} coverage {} stitching vias {}",
+            row.net,
+            row.layer,
+            row.priority,
+            chrome::format_count(row.pieces),
+            chrome::format_coverage(row.coverage_percent.unwrap()),
+            chrome::format_count(row.stitching_vias)
+        );
+        let app = std::mem::take(h.state_mut());
+        let mut disabled_harness = Harness::builder()
+            .with_context_setup(pcbcraft_chrome::install)
+            .with_max_steps(16)
+            .with_size(egui::vec2(1400.0, 900.0))
+            .build_ui_state(
+                |ui, app: &mut PcbApp| {
+                    let area = ui.available_rect_before_wrap();
+                    ui.add_enabled_ui(false, |ui| {
+                        app.pour_inspector_panel(ui, area);
+                    });
+                },
+                app,
+            );
+        disabled_harness.run();
+        assert!(matches!(disabled_harness.state().dialog, crate::Dialog::None));
+        assert!(!disabled_harness.state().parts.is_modal());
+        assert!(disabled_harness.get_by_label(&label_a).accesskit_node().is_disabled());
+        disabled_harness.key_press(Key::ArrowDown);
+        disabled_harness.run();
+        assert_eq!(
+            disabled_harness.state().views.active.board.pour_inspector.active_highlight(),
+            Some(PourKey { zone: zone_a, layer: top }),
+            "disabled parent Ui must stop Up/Down stepping"
+        );
     }
 }
