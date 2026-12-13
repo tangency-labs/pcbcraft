@@ -256,7 +256,7 @@ fn saved_mask_rule_round_trips_and_unset_keeps_bytes() {
     let start = plain_text.find("pcbcraft-board/").unwrap();
     let end = start + plain_text[start..].find('"').unwrap();
     relabelled.insert(path.clone(), format!("{}pcbcraft-board/88{}", &plain_text[..start], &plain_text[end..]).into_bytes());
-    assert!(decode_documents(&relabelled).unwrap_err().contains("and pcbcraft-board/88 requires one"));
+    assert!(decode_documents(&relabelled).unwrap_err().contains("pcbcraft-board/88 requires one"));
     for mask in ["\"solder_mask\":{}", "\"solder_mask\":null", "\"solder_mask\":{\"min_mask_sliver_nm\":-5}"] {
         let mut documents = saved.clone();
         documents.insert(path.clone(), text.replace(authored, mask).into_bytes());
@@ -352,7 +352,7 @@ fn a_code_over_an_open_via_is_found_and_shares_the_mask_rule_format() {
     assert_job_matches(&s, &json!({}));
 
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
-    assert!(String::from_utf8_lossy(&saved[&crate::persistence::test_board_path(&saved)]).contains("pcbcraft-board/89"));
+    assert!(String::from_utf8_lossy(&saved[&crate::persistence::test_board_path(&saved)]).contains("pcbcraft-board/90"));
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     s.apply(crate::board::drawing::DELETE_DRAWING, &json!({"drawing":id,"expected_revision":s.revision()})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), ruled);

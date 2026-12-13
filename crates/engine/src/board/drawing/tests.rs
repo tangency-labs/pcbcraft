@@ -773,7 +773,7 @@ fn a_code_survives_storage_and_reaches_the_silkscreen_gerber() {
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     let path = crate::persistence::test_board_path(&saved);
     let board: Value = serde_json::from_slice(&saved[&path]).unwrap();
-    assert_eq!(board["format"], "pcbcraft-board/89");
+    assert_eq!(board["format"], "pcbcraft-board/90");
     let relabelled = |documents: &BTreeMap<String, Vec<u8>>, format: &str| {
         let mut documents = documents.clone();
         let mut board: Value = serde_json::from_slice(&documents[&path]).unwrap();
@@ -781,8 +781,8 @@ fn a_code_survives_storage_and_reaches_the_silkscreen_gerber() {
         documents.insert(path.clone(), serde_json::to_vec(&board).unwrap());
         decode_documents(&documents).unwrap_err()
     };
-    assert!(relabelled(&saved, "pcbcraft-board/85").contains("code drawings require board format pcbcraft-board/89"));
-    assert!(relabelled(&empty, "pcbcraft-board/89").contains("code drawings require board format pcbcraft-board/89"));
+    assert!(relabelled(&saved, "pcbcraft-board/85").contains("code drawings require board format pcbcraft-board/90"));
+    assert!(relabelled(&empty, "pcbcraft-board/90").contains("code drawings require board format pcbcraft-board/90"));
 
     let view = s.project().unwrap().boards().next().unwrap();
     let drawing = view.drawings().into_iter().find(|drawing| drawing.code.is_some()).unwrap();
