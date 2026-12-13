@@ -1581,10 +1581,11 @@ impl PcbApp {
     }
 
     /// Whether the panes' navigation bars are blocked: Home, a pending project action, a dialog
-    /// or the modal Parts browser owns input. A dialog drawn only in another window leaves this
-    /// one enabled, so the bars check it here as the project canvases do.
+    /// other than Preferences, or the modal Parts browser owns input. Preferences is not modal,
+    /// so the bars stay usable beside it, while the project canvases still take input only with
+    /// no dialog open. A dialog drawn only in another window leaves this one enabled.
     pub(super) fn navigation_blocked(&self) -> bool {
-        self.home || self.project_action_pending() || !matches!(self.dialog, Dialog::None) || self.parts.is_modal()
+        self.home || self.project_action_pending() || !matches!(self.dialog, Dialog::None | Dialog::Preferences(_)) || self.parts.is_modal()
     }
 
     /// Note a workspace pane's navigation bar so a press on it next frame leaves focus alone.
@@ -2349,7 +2350,7 @@ impl PcbApp {
         if let Some(pick) = catalog_pick {
             match pick {
                 crate::parts_browser::Pick::Filters => {
-                    self.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_libraries(self.preferences.clone()));
+                    self.open_preferences_with(crate::preferences::PreferencesWindow::at_libraries);
                 }
                 crate::parts_browser::Pick::Place(placement) => self.begin_template(placement),
                 crate::parts_browser::Pick::Unit { definition, component, unit, value } => {

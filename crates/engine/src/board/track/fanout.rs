@@ -562,10 +562,10 @@ impl<'q> Planner<'q> {
             return block("outside_plane", view.zones()[zone].id.to_string(), None, None);
         }
         let authority = self.query.authority();
-        if let Some(area) = authority.restricted_area(via, &self.copper, Restriction::Vias)? {
+        if let Some(area) = authority.restricted_area(via, &self.copper, Restriction::Vias, &source.intended_nets)? {
             return block("rule_area", area, None, None);
         }
-        if let Some(area) = authority.restricted_area(stub, &[layer], Restriction::Tracks)? {
+        if let Some(area) = authority.restricted_area(stub, &[layer], Restriction::Tracks, &source.intended_nets)? {
             return block("rule_area", area, None, None);
         }
         for (contour, layers) in [(via, &self.copper[..]), (stub, std::slice::from_ref(&layer))] {
