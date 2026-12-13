@@ -346,12 +346,8 @@ fn a_eco_lazy_checked_both_stale_directions_and_cross_route_replacement() {
 
 /// Find the preview-local choice ID for one component change row.
 fn choice_for(report: &Value, kind: &str, component: u64) -> u64 {
-    let index = report["changes"]["components"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .position(|change| change == &json!({"kind":kind,"component":component}))
-        .unwrap();
+    let index =
+        report["changes"]["components"].as_array().unwrap().iter().position(|change| change == &json!({"kind":kind,"component":component})).unwrap();
     report["change_choices"][index]["id"].as_u64().unwrap()
 }
 

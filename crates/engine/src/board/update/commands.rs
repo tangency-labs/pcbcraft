@@ -296,16 +296,8 @@ impl Session {
             let prepared = self.prepare_with(next, &RelationInput { review: true, choices: choices.clone(), ..RelationInput::default() })?;
             (Some(proposed.clone()), Payload::Checked { prepared, intent_digest: format!("{:x}", Sha256::digest(intent)) })
         };
-        let plan = CachedPlan {
-            base,
-            accepted,
-            proposed,
-            changes,
-            selection,
-            target: target_baseline.map(Box::new),
-            remap_choices: choices,
-            payload,
-        };
+        let plan =
+            CachedPlan { base, accepted, proposed, changes, selection, target: target_baseline.map(Box::new), remap_choices: choices, payload };
         if matches!(&plan.payload, Payload::Checked { .. }) {
             #[cfg(test)]
             relations::probes::hit(relations::probes::Op::CheckedReportBound);
