@@ -387,6 +387,12 @@ hides the others and cancels unfinished drawing in that view.
 `view.set_dim_inactive_layers` takes `view` and `dim` and uses the same handler as
 **Layers → Dim inactive layers**. It fades copper off the active layer in that view
 only, without changing project revision or undo; `inspect_editor` reports the choice in `board.dim_inactive_layers`.
+`view.apply_preset` takes `view` and `preset`, a built-in or saved
+[view preset](../pcb/view-presets.md)'s name in any letter case, and uses the same handler as
+**Layers → View presets**. `view.save_preset` takes `view`, `name` and optional `replace`,
+`view.rename_preset` takes `preset` and `name`, and `view.delete_preset` takes `preset`.
+Presets are the person's settings, so these change no project data, revision or undo;
+`inspect_editor` lists the names in `view_presets.built_in` and `view_presets.saved`.
 `view.set_relation_visibility` takes `view` and `dimensions`, `relations` or both, and
 uses the same handler as **View → Display → Show dimensions / Show relations**. It shows
 or hides the board's [placement dimensions](../pcb/placement-dimensions.md#on-the-canvas)

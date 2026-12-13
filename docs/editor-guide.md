@@ -1117,7 +1117,9 @@ other layers, so a pad on the far side cannot cover a track you are routing.
 **Dim inactive layers** fades fills, tracks and single-layer pads that are not on the
 active layer. They stay visible and selectable, and vias and through-hole pads, which
 reach the active layer, keep full strength. Each view keeps its own choice; silkscreen,
-mask and other technical layers are not dimmed. Click a layer color swatch to open the
+mask and other technical layers are not dimmed. **View presets** switches to a built-in or
+saved set of layers, overlays, selection filters and active layer in one click; see
+[View presets](pcb/view-presets.md). Click a layer color swatch to open the
 themed color form. Choose a color or enter **#RRGGBB**,
 then **Apply color**; **Cancel** discards the draft, and **Reset to default** removes
 that layer's override. Colors are local settings shared by every view of this

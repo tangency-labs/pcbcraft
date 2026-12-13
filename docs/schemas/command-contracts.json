@@ -35996,6 +35996,28 @@
       },
       "scope": "window"
     },
+    "view.apply_preset": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "preset": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "preset"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "view.center": {
       "params": {
         "additionalProperties": false,
@@ -36044,6 +36066,23 @@
         },
         "required": [
           "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.delete_preset": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "preset": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "preset"
         ],
         "type": "object"
       },
@@ -36386,6 +36425,29 @@
       },
       "scope": "window"
     },
+    "view.rename_preset": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
+          "preset": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "preset",
+          "name"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "view.reorder": {
       "params": {
         "additionalProperties": false,
@@ -36402,6 +36464,31 @@
         "required": [
           "view",
           "target"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.save_preset": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
+          "replace": {
+            "type": "boolean"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "name"
         ],
         "type": "object"
       },

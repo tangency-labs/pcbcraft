@@ -26,7 +26,7 @@ const RELATIONS_KEY: &str = "relations";
 
 /// Whether a saved presentation key is a view overlay setting rather than a physical layer ID.
 /// Layer actions and layer-list refreshes keep these keys while replacing layer visibility.
-fn view_overlay(id: &str) -> bool {
+pub(super) fn view_overlay(id: &str) -> bool {
     matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY | DIMENSIONS_KEY | RELATIONS_KEY)
 }
 
@@ -447,6 +447,8 @@ pub(super) struct BoardState {
     pub(super) airwire_nets: AirwireNets,
     pub(super) selection: std::collections::BTreeSet<String>,
     pub(super) hidden_layers: std::collections::BTreeSet<String>,
+    /// The view preset last applied here, for the menu's check mark. Not saved with the view.
+    pub(super) view_preset: Option<crate::board_view_presets::Applied>,
     /// Nets whose airwires this view hides, by persistent net ID; saved with the view.
     pub(super) ratsnest_nets: RatsnestNets,
     /// The Layers panel's pending offer to finish hiding or showing one copper layer's side.
@@ -615,12 +617,18 @@ impl BoardState {
     /// Ratsnest visibility is independent of physical layer actions. Neither document revision
     /// nor saved files change, and unfinished drawing gestures expire.
     pub(super) fn set_layer_visibility(&mut self, layers: impl IntoIterator<Item = String>, active_only: bool) {
+        let mut hidden: std::collections::BTreeSet<_> = self.hidden_layers.iter().filter(|id| view_overlay(id)).cloned().collect();
+        hidden.extend(layers.into_iter().filter(|id| active_only && self.active_layer.as_ref() != Some(id)));
+        self.replace_hidden_layers(hidden);
+    }
+
+    /// Replace the whole hidden set, overlay keys included. Unfinished drawing gestures are
+    /// cancelled, and pending side offers end because their sets no longer describe the view.
+    pub(super) fn replace_hidden_layers(&mut self, hidden: std::collections::BTreeSet<String>) {
         self.drawing.cancel();
         self.zones.cancel();
         self.tracks.cancel();
-        let overlays: Vec<_> = self.hidden_layers.iter().filter(|id| view_overlay(id)).cloned().collect();
-        self.hidden_layers = layers.into_iter().filter(|id| active_only && self.active_layer.as_ref() != Some(id)).collect();
-        self.hidden_layers.extend(overlays);
+        self.hidden_layers = hidden;
         self.side_offer = None;
         self.side_hidden.clear();
     }
