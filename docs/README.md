@@ -63,6 +63,7 @@ before treating an older plan as implemented behavior.
 | Round track and differential-pair corners into arcs | [Round track corners](pcb/round-corners.md) |
 | Remove one routed arm | [Unroute one connection](pcb/unroute.md#unroute-one-connection) |
 | Connect pads to inner-layer planes | [Fan out pads to planes](pcb/fanout.md#fan-out-pads-to-planes) |
+| Switch between saved layer views of a board | [View presets](pcb/view-presets.md) |
 | Space footprints or protect placed copper | [Set-pitch distribution](pcb/set-pitch-distribution.md) · [PCB locks](pcb/locks.md) |
 | Align footprints to one that stays fixed | [Align to a reference footprint](pcb/align-to-reference-footprint.md) |
 | Place a footprint by a dimension's value | [Placement dimensions](pcb/placement-dimensions.md) |

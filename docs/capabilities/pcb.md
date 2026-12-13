@@ -42,6 +42,8 @@
 - Core-resolved physical pad-layer membership with per-layer copper rendering, editable
   copper/technical layer swatches, ribbon color patches, keyboard layer navigation and a local
   palette shared across views.
+- Built-in and personal [view presets](../pcb/view-presets.md) that set a view's layer visibility,
+  overlays, selection filters and active layer on any board.
 - Layer-addressed Board Outline lines and rectangles with canvas creation, selection,
   vertex/whole-graphic movement and deletion, shared GUI/live/headless MCP transactions, undo,
   stable folder/archive persistence, layer visibility and Fit.
