@@ -257,7 +257,7 @@ fn add_layer(s: &mut Session, like: &Layer) -> Uuid {
     let mut setup = serde_json::to_value(view(s).setup().unwrap()).unwrap();
     let id = Uuid::from_u128(0x1315);
     setup["layers"].as_array_mut().unwrap().push(json!(Layer { id, name: "Second".into(), ..like.clone() }));
-    edit(s, crate::SET_BOARD_SETUP, json!({"setup":setup}));
+    edit(s, crate::SET_BOARD_SETUP, json!({"setup":setup,"resolve_existing_footprints":true}));
     id
 }
 
