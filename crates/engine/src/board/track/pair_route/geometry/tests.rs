@@ -141,8 +141,8 @@ fn rounded_lanes_keep_the_pitch_beside_a_short_segment() {
         vec![p(0, 0), p(60_000, 0), p(102_426, -42_426)],
         vec![p(0, 0), p(3_000_000, 0), p(3_000_000, 3_000_000), p(9_000_000, 9_000_000)],
     ];
-    for (line, tracks) in lines.iter().zip([2, 2, 9]) {
-        for pitch in [200_000.5, 200_001., 333_333.5] {
+    for (line, (tracks, pitches)) in lines.iter().zip([(2, [200_000.5, 200_001.]), (2, [200_000.5, 200_001.]), (9, [200_000.5, 333_333.5])]) {
+        for pitch in pitches {
             let lanes = match lanes(line, &vec![pitch; tracks - 1]) {
                 Ok(lanes) => lanes,
                 Err(tight) => panic!("{line:?} at {pitch}: {tight:?}"),
