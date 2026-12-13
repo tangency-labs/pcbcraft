@@ -190,7 +190,7 @@ fn an_earlier_board_with_teardrops_is_drawn() {
     edit(&mut h, EDIT_TEARDROPS, |board| {
         let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None };
         let record = Record { id: uuid::Uuid::from_u128(7), via: board.vias()[0].id, track: board.tracks()[0].id, parameters };
-        json!({"board":board.target().board,"edits":{"add":[record],"remove":[]}})
+        json!({"board":board.target.board,"edits":{"add":[record],"remove":[]}})
     });
     let copy = std::fs::canonicalize(folder.path()).unwrap().join("teardrops.pc");
     pcbcraft_storage::conversion::create(h.state().session.snapshot().unwrap(), &copy, Encoding::Zip).unwrap();
