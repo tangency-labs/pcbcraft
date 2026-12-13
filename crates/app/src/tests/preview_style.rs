@@ -781,7 +781,7 @@ fn pcb_board_move_hatches_follower_footprint_and_carried_track_when_enabled() {
     let d1 = Point { x_nm: fp0_pad.x_nm - 3_000_000, y_nm: fp0_pad.y_nm - 3_000_000 };
     h.state_mut().run(
         pcbcraft_engine::ADD_DRAWING,
-        &json!({"layer": silk_layer, "points": [d0, {"x_nm": d1.x_nm, "y_nm": d0.y_nm}, d1, {"x_nm": d0.x_nm, "y_nm": d1.y_nm}], "closed": true, "expected_revision": rev}),
+        &json!({"layer": silk_layer, "points": [d0, {"x_nm": d1.x_nm, "y_nm": d0.y_nm}, d1, {"x_nm": d0.x_nm, "y_nm": d1.y_nm}], "closed": true, "stroke_nm": 250_000, "expected_revision": rev}),
     );
     assert_eq!(h.state().message, None);
     h.run();
@@ -880,12 +880,12 @@ fn schematic_no_connect_markers_hatch_in_move_and_paste_when_enabled() {
     let rev = h.state().session.revision();
     h.state_mut().run(
         pcbcraft_engine::PLACE_SYMBOL,
-        &json!({"symbol":"resistor","x_nm":0,"y_nm":0,"expected_revision":rev}),
+        &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":rev}),
     );
     let rev = h.state().session.revision();
     h.state_mut().run(
         pcbcraft_engine::PLACE_SYMBOL,
-        &json!({"symbol":"resistor","x_nm":-20_320_000,"y_nm":0,"expected_revision":rev}),
+        &json!({"definition":"resistor","x_nm":-20_320_000,"y_nm":0,"expected_revision":rev}),
     );
     assert_eq!(h.state().message, None);
     let (r1_id, r1_part, r1_pin, r2_part, r2_pin) = {
@@ -979,28 +979,26 @@ fn schematic_wire_reshape_selected_leg_hatches_when_enabled() {
     let schem_at = |h: &Harness<'_, PcbApp>, point: Point| h.state().views.active.camera.screen(point, h.get_by_label("Schematic canvas").rect());
 
     // Author a 2-leg L-shaped wire: (-5.08 mm, 0) -> (5.08 mm, 0) -> (5.08 mm, 5.08 mm).
-    h.key_press(Key::W);
-    h.run();
-    let w0 = schem_at(&h, Point { x_nm: -5_080_000, y_nm: 0 });
-    let w1 = schem_at(&h, Point { x_nm: 5_080_000, y_nm: 0 });
-    let w2 = schem_at(&h, Point { x_nm: 5_080_000, y_nm: 5_080_000 });
-    click_canvas_at(&mut h, w0);
-    click_canvas_at(&mut h, w1);
-    click_canvas_at(&mut h, w2);
-    h.key_press(Key::Escape);
-    h.run();
-    h.key_press(Key::Escape);
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::DRAW_WIRE,
+        &json!({
+            "from": Point { x_nm: -5_080_000, y_nm: 0 },
+            "to": Point { x_nm: 5_080_000, y_nm: 5_080_000 },
+            "bends": [Point { x_nm: 5_080_000, y_nm: 0 }],
+            "expected_revision": rev
+        }),
+    );
+    assert_eq!(h.state().message, None);
     h.run();
     assert_eq!(h.state().session.project().unwrap().wires().len(), 1);
 
     // Drag the horizontal leg downward without releasing so Tool::Reshape is active.
     let grab = schem_at(&h, Point { x_nm: 0, y_nm: 0 });
     let drag_to = schem_at(&h, Point { x_nm: 0, y_nm: 2_540_000 });
-    h.hover_at(grab);
+    h.drag_at(grab);
     h.run();
-    h.event(egui::Event::PointerButton { pos: grab, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
-    h.step();
-    h.event(egui::Event::PointerMoved(drag_to));
+    h.hover_at(drag_to);
     h.run();
     assert!(matches!(h.state().views.active.schematic.tool, Some(crate::Tool::Reshape { .. })), "dragging wire leg must start Reshape");
 
