@@ -51,6 +51,7 @@ pub(super) fn import(
         let thin = polygon.filled && polygon.stroke_nm.is_some_and(|width| width < crate::board::track::MIN_WIDTH_NM);
         let mut drawing = Drawing {
             id: uuid::Uuid::nil(),
+            code: None,
             layer: layer.id,
             points: polygon.points.iter().map(|&point| local(point, false)).collect(),
             closed: true,
@@ -71,6 +72,7 @@ pub(super) fn import(
                 for piece in pieces {
                     let mut piece = Drawing {
                         id: uuid::Uuid::nil(),
+                        code: None,
                         layer: layer.id,
                         points: piece.into_iter().map(|BoardPoint([x_nm, y_nm])| crate::Point { x_nm, y_nm }).collect(),
                         closed: true,
@@ -116,6 +118,7 @@ pub(super) fn import(
         use crate::schematic::TextAlign;
         let mut drawing = Drawing {
             id: uuid::Uuid::nil(),
+            code: None,
             layer: layer.id,
             points: vec![local(label.at, false)],
             closed: false,

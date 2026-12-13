@@ -2218,7 +2218,7 @@ mod tests {
         let mut h =
             egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut crate::PcbApp| app.frame(ui), app);
         h.run();
-        let accent = Tokens::get().accent;
+        let accent = Tokens::drawing().accent;
         let labels = |h: &egui_kittest::Harness<'_, crate::PcbApp>| {
             painted(h)
                 .iter()
@@ -2381,7 +2381,7 @@ mod tests {
         h.run();
         let area = h.get_by_label("Library canvas").rect();
         let pos = h.state().library_editors.documents[&id].camera.screen(max, area);
-        let tokens = Tokens::get();
+        let tokens = Tokens::drawing();
         let shapes = painted(&h);
         let handle = shapes
             .iter()
