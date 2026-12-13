@@ -877,13 +877,13 @@ fn object_name(name: &str) -> String {
 
 /// Refuse a new arc that enters a footprint area forbidding tracks, naming its corner.
 fn refuse_keepouts(after: BoardView<'_>, arcs: &[(Uuid, Point, [Uuid; 2])]) -> Result<(), CommandError> {
-    use super::footprint_rule_area::refuse_added_copper;
-    let refused = match refuse_added_copper(after, &arcs.iter().map(|(id, _, _)| *id).collect()) {
+    let added = super::footprint_rule_area::AddedCopper::new(after);
+    let refused = match added.refuse(&arcs.iter().map(|(id, _, _)| *id).collect()) {
         Err(CommandError::InvalidParams(message)) => message,
         other => return other,
     };
     for (id, corner, _) in arcs {
-        if let Err(CommandError::InvalidParams(message)) = refuse_added_copper(after, &BTreeSet::from([*id])) {
+        if let Err(CommandError::InvalidParams(message)) = added.refuse(&BTreeSet::from([*id])) {
             return Err(CommandError::InvalidValue {
                 reason: "corner_keepout",
                 message: format!("the corner at {} cannot be rounded at this radius: {message}", at(*corner)),

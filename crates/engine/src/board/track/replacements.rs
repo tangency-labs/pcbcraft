@@ -529,7 +529,7 @@ impl Validation {
             }
             use crate::board::footprint_rule_area::Restriction;
             if let Some(restriction) = Restriction::for_copper(object.kind)
-                && let Some(area) = query.authority().restricted_area(&object.contour, &object.layers, restriction)?
+                && let Some(area) = query.authority().restricted_area(&object.contour, &object.layers, restriction, &object.intended_nets)?
             {
                 return Err(CommandError::InvalidParams(format!("The compound route violates {area}.")));
             }
