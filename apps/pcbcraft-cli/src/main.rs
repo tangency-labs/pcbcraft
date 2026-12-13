@@ -1,6 +1,6 @@
 //! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout (including
 //! headless 3D board snapshots via `pcb.render_snapshot`); `pcbcraft-cli snapshot` writes a PNG
-//! of a named 3D view.
+//! of a named 3D view; `pcbcraft-cli check` and `export` run the checks and a saved output recipe.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -30,7 +30,11 @@ use serde_json::{Value, json};
 
 const RENDER_SNAPSHOT_COMMAND: &str = "pcb.render_snapshot";
 
+mod checks;
+mod new_output;
 mod recovery;
+
+use new_output::NewOutput;
 
 const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FOLDER]
        pcbcraft-cli mcp --recovery
@@ -62,6 +66,15 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         Copper pours are filled as in the 3D view; removed pours stay removed.
                         Use a new output path outside the input project folder, if any.
                         The default size is 800x600.
+       pcbcraft-cli check PROJECT [--erc] [--drc] [--fail-on error|warning|none] [--json FILE]
+                        Run the electrical and design rules checks and print a summary. --erc or
+                        --drc runs only that check. --json writes the full reports to a new file,
+                        or to stdout for -. The project is read without a lock and never changed.
+                        Exits with 0 when nothing reaches --fail-on (default error), 3 when a
+                        finding does, 1 when the check could not run and 2 for a usage error.
+       pcbcraft-cli export PROJECT RECIPE OUTPUT.zip
+                        Write the files of a saved output recipe, named by its name or ID, to a new
+                        ZIP. Copper zones are poured in memory first. The project is never changed.
        pcbcraft-cli timing-summary FILE
                         Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
        pcbcraft-cli --help, -h
@@ -94,6 +107,18 @@ fn main() -> ExitCode {
             Some((view, size)) => write_snapshot(Path::new(project), view, size, Path::new(output)),
             None => Err(format!("unrecognized snapshot view or options\n{}", usage())),
         },
+        [command, project, options @ ..] if command == "check" => {
+            let Some(options) = checks::Options::parse(options) else {
+                eprintln!("{}", usage());
+                return ExitCode::from(2);
+            };
+            match checks::check(Path::new(project), &options) {
+                Ok(checks::Verdict::Passed) => Ok(()),
+                Ok(checks::Verdict::Findings) => return ExitCode::from(checks::FINDINGS_EXIT),
+                Err(error) => Err(error),
+            }
+        }
+        [command, project, recipe, output] if command == "export" => checks::export(Path::new(project), recipe, Path::new(output)),
         [command, file] if command == "timing-summary" => timing_summary(Path::new(file)),
         [command, options @ ..] if command == "recovery" => {
             let Some(action) = recovery_options(options) else {
@@ -632,37 +657,17 @@ fn snapshot_options(view: &std::ffi::OsStr, options: &[OsString]) -> Option<(Sta
 }
 
 /// Render the project's board from a no-lock preview and create a new output file outside the
-/// input's split project folder (see [`pcbcraft_storage::ExternalOutput::write_new`] for the
-/// platform concurrency contract on Windows vs Unix).
+/// input's split project folder, as [`NewOutput`] does.
 fn write_snapshot(project: &Path, view: StandardView, size: [u32; 2], output: &Path) -> Result<(), String> {
     check_size(size)?;
-    if pcbcraft_storage::output_filename(output).is_none() {
-        return Err("snapshot output must have an ordinary filename".to_owned());
-    }
     let (opened, folder_root) =
         pcbcraft_storage::preview_with_folder_root(project).map_err(|error| format!("could not open {}: {error}", project.display()))?;
-    let destination = folder_root
-        .as_ref()
-        .map(|root| pcbcraft_storage::ExternalOutput::bind(output, root))
-        .transpose()
-        .map_err(|error| format!("could not select {}: {error}", output.display()))?;
+    let destination = NewOutput::bind(output, folder_root.as_ref(), "snapshot output")?;
     let target = opened.board_target().ok_or("the project has no addressed board")?;
     let board = opened.board_view(target).ok_or("the project has no addressed board")?;
     let snapshot = render_board(board, view, size)?;
     let png = snapshot.image.to_png()?;
-    match destination {
-        Some(bound) => bound.write_new(&png).map_err(|error| match error.kind() {
-            ErrorKind::AlreadyExists => format!("snapshot output already exists: {}", output.display()),
-            _ => format!("could not write {}: {error}", output.display()),
-        })?,
-        None => {
-            let mut file = fs::File::create_new(output).map_err(|error| match error.kind() {
-                ErrorKind::AlreadyExists => format!("snapshot output already exists: {}", output.display()),
-                _ => format!("could not create {}: {error}", output.display()),
-            })?;
-            file.write_all(&png).map_err(|error| format!("could not write {}: {error}", output.display()))?;
-        }
-    }
+    destination.write(&png)?;
     let nominal = if snapshot.thickness == Thickness::NominalFallback { " (thickness nominal)" } else { "" };
     println!("{} view written to {}{nominal}", board_snapshot::view_slug(view), output.display());
     match &snapshot.pours {

@@ -22,6 +22,10 @@
   changes, and `pcb.export_netlist` writes one board's accepted components, pads and nets as JSON
   format 2.
 
+- `pcbcraft-cli check` runs ERC and DRC with exit statuses for CI and an optional JSON report, and
+  `pcbcraft-cli export` writes a saved output recipe's ZIP. Both leave the project unchanged. See
+  [checks and outputs from the command line](../automation/command-line-checks.md).
+
 ### Remaining scope
 
 - Headless sessions are separate from the open GUI.
