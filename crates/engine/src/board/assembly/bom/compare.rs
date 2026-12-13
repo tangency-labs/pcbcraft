@@ -252,6 +252,9 @@ impl Side {
         let mut parts = Vec::new();
         let mut bytes = 0_usize;
         for mut row in grid.rows {
+            if dnp.and_then(|column| row.get(column)).is_some_and(|mark| !mark.trim().is_empty()) {
+                continue;
+            }
             // Counted before a cell is copied, from the row as written.
             let named = if grouped { row.get(reference).map_or(1, |cell| cell.split(',').count()) } else { 1 };
             let text = kept.iter().filter_map(|column| row.get(*column)).map(String::len).sum();
@@ -260,9 +263,6 @@ impl Side {
                 return Err(TOO_LARGE.into());
             }
             row.resize(grid.header.len(), String::new());
-            if dnp.is_some_and(|column| !row[column].trim().is_empty()) {
-                continue;
-            }
             let references: Vec<_> = if grouped { row[reference].split(',').map(str::trim).collect() } else { vec![row[reference].trim()] };
             let count = row[quantity].trim();
             if count.parse() != Ok(references.len()) {

@@ -195,7 +195,7 @@ fn an_authored_leading_quote_survives_a_saved_file() {
 }
 
 /// A small grouped file that names many parts with long cells, or a wide header, is refused
-/// before its cells are copied.
+/// before its cells are copied. Parts that are not fitted don't count.
 #[test]
 fn a_file_that_expands_too_far_is_refused() {
     let references = vec!["R1"; 50_000].join(",");
@@ -205,6 +205,10 @@ fn a_file_that_expands_too_far_is_refused() {
         assert!(text.len() < MAX_TEXT_BYTES);
         assert_eq!(Side::new(read(&text).unwrap()).unwrap_err(), TOO_LARGE);
     }
+    // Parts that are not fitted need no cells, however many there are.
+    let columns = (0..12_000).map(|index| format!(",c{index}")).collect::<String>();
+    let left_out = format!("Reference,Value,DNP,Quantity{columns}\n{}", "R1,1k,DNP,1\n".repeat(1_000));
+    assert!(Side::new(read(&left_out).unwrap()).unwrap().parts.is_empty());
     let many = (1..=20_000).map(|index| format!("R{index}")).collect::<Vec<_>>().join(",");
     assert_eq!(Side::new(read(&format!("References,Value,Quantity\n\"{many}\",1k,20000\n")).unwrap()).unwrap().parts.len(), 20_000);
     let side = |header: &str, rows: usize| Side {
