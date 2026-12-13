@@ -6690,9 +6690,9 @@ impl Session {
             | FANOUT_PADS
             | SET_COPPER_LOCKED
             | SET_TEST_POINT
-            | SET_VIA_PROTECTION
             | SET_VIA_STITCH_GROUP
             | REMOVE_STITCH_GROUP
+            | SET_VIA_PROTECTION
             | STITCH_ZONES
             | DRAW_WIRE
             | DELETE_WIRE
@@ -7828,9 +7828,9 @@ impl Session {
                 | FANOUT_PADS
                 | SET_COPPER_LOCKED
                 | SET_TEST_POINT
-                | SET_VIA_PROTECTION
                 | SET_VIA_STITCH_GROUP
                 | REMOVE_STITCH_GROUP
+                | SET_VIA_PROTECTION
                 | STITCH_ZONES
         ) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;

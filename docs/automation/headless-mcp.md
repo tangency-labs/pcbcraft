@@ -347,6 +347,7 @@ run, including the transaction checks an applied edit passes, `added` is empty a
 nothing changes. The reply is the same with
 `inspect: false`, and an open editor prepares it off the editor thread like the other
 track edits.
+
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
 `via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
 that would join two nets, or a via inside a footprint rule area that forbids vias. Its result adds the new via's UUID as `via_id`. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
