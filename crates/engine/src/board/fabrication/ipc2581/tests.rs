@@ -22,6 +22,13 @@ fn child<'a, 'i>(node: Node<'a, 'i>, tag: &str) -> Node<'a, 'i> {
     node.children().find(|child| child.tag_name().name() == tag).unwrap_or_else(|| panic!("{} has no {tag}", node.tag_name().name()))
 }
 
+/// The function of the layer a drawn shape is on.
+fn function<'a>(document: &'a Document<'_>, node: Node<'_, '_>) -> &'a str {
+    let feature = node.ancestors().find(|node| node.has_tag_name((NAMESPACE, "LayerFeature"))).unwrap();
+    let layer = all(document, "Layer").into_iter().find(|layer| layer.attribute("name") == feature.attribute("layerRef")).unwrap();
+    layer.attribute("layerFunction").unwrap()
+}
+
 /// A millimetre attribute.
 fn number(node: Node<'_, '_>, name: &str) -> f64 {
     node.attribute(name).unwrap().parse().unwrap()
@@ -151,9 +158,13 @@ fn holes_and_the_stackup_are_written() {
     assert_eq!(all(&document, "StackupLayer").len(), 7);
     let unknown = report["findings"].as_array().unwrap().iter().find(|finding| finding["kind"] == "unknown_thickness").unwrap();
     assert_eq!(unknown["count"], 7);
-    // Both outer layers and both inner layers have the two plated lands.
-    let lands = all(&document, "Pad").into_iter().filter(|pad| child(*pad, "Circle").attribute("diameter") == Some("2.000000")).count();
-    assert_eq!(lands, 4 * 2 + 2 * 2, "copper layers and mask openings");
+    // Both outer layers and both inner layers have the two plated lands, and each mask opens over them.
+    let lands = |tag| {
+        let circles = all(&document, tag).into_iter().filter(|shape| shape.children().any(|child| child.attribute("diameter") == Some("2.000000")));
+        circles.map(|shape| function(&document, shape)).collect::<Vec<_>>()
+    };
+    assert_eq!(lands("Pad"), ["CONDUCTOR"; 4 * 2]);
+    assert_eq!(lands("Features"), ["SOLDERMASK"; 2 * 2]);
 }
 
 /// A variant that does not exist is refused.
@@ -199,6 +210,7 @@ fn poured_copper_has_cut_outs_and_nets() {
     let areas: Vec<_> = all(&document, "Contour")
         .into_iter()
         .filter(|area| area.parent().is_some_and(|parent| parent.has_tag_name((NAMESPACE, "Features"))))
+        .filter(|area| function(&document, *area) == "CONDUCTOR")
         .collect();
     assert!(areas.iter().any(|area| area.children().any(|child| child.has_tag_name((NAMESPACE, "Cutout")))));
     for area in areas {
