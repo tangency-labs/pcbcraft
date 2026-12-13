@@ -123,7 +123,7 @@ fn a_deleted_object_stays_listed_as_missing() {
     let board = h.state().views.active.board.target.unwrap();
     let footprint = h.state().session.project().unwrap().board_view(board).unwrap().footprint_ids()[0].clone();
     let revision = h.state().session.revision();
-    h.state_mut().run(pcbcraft_engine::DELETE_FOOTPRINT, &json!({"footprint":footprint,"expected_revision":revision}));
+    h.state_mut().run(pcbcraft_engine::DELETE_FOOTPRINTS, &json!({"footprints":[footprint],"expected_revision":revision}));
     h.run();
     assert_eq!(h.state().message, None);
     h.get_by_label("Deleted footprint · Move this closer");
