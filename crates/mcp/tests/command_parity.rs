@@ -906,6 +906,8 @@ fn placement_cases(coverage: &mut Coverage) {
     let footprints: Vec<_> = state["project"]["board"]["footprints"].as_array().unwrap().iter().map(|footprint| &footprint["id"]).collect();
     let align = json!({"footprints":footprints,"mode":"top","expected_revision":null});
     coverage.run(&s, &[("pcb.align_footprints", EditWith(&["dragged_tracks", "courtyard_overlaps"]), align)]);
+    let circle = json!({"footprints":footprints,"center":{"x_nm":0,"y_nm":0},"radius_nm":20_000_000,"facing":"center","expected_revision":null});
+    coverage.run(&s, &[("pcb.arrange_on_circle", EditWith(&["dragged_tracks", "courtyard_overlaps", "placement"]), circle)]);
 
     // Two footprints stacked at one point put each reference over the other's pads and
     // reference, so tidying them moves at least one reference.

@@ -7,6 +7,7 @@ pub(super) mod editing;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod export_tests;
 mod form;
+pub(super) use form::parse_mdeg;
 mod io;
 pub(super) mod land_pattern;
 pub(super) mod pin_list;

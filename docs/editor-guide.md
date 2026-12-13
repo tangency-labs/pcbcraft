@@ -1014,7 +1014,8 @@ bounds (pads, courtyard and fabrication outlines, not silkscreen): **Align to Le
 (the middle of the selection). With three or more, **Distribute Horizontally** or
 **Vertically** keeps the physical outermost parts fixed and makes the gaps between
 them equal to nanometer precision. Overlapping selections are refused if distribution
-would move an outermost part or change the selection's span. Each is one
+would move an outermost part or change the selection's span. **Arrange on Circle…** puts
+them at even angles around a point ([details](pcb/arrange-on-circle.md)). Each is one
 undo step. With one footprint selected, Properties edits its **X**, **Y** and
 **Rotation** exactly (in the display units and whole degrees) and switches its **Side**
 between Top and Bottom; each change is one undo step through the same transform command
