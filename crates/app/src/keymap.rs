@@ -118,6 +118,7 @@ pub const ASSISTANT_NEW_CHAT: &str = "assistant.new_chat";
 pub const RESERVED: &[&str] = &[
     "Escape",
     "Enter",
+    "End",
     "Tab",
     "Shift+Tab",
     "Backspace",
