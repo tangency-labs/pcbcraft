@@ -364,7 +364,8 @@ fn footprint_editor_keeps_the_pads_a_rule_area_allows() {
     let graphic = Graphic { geometry: Geometry::Circle { center: p(0, 0), radius_nm: 2_000_000 }, stroke_nm: 50_000, fill: Fill::None };
     let mut artwork = footprint::Artwork::new(footprint::GraphicPurpose::Courtyard, graphic);
     artwork.height_min_nm = Some(1_000_000);
-    raised.objects.insert(raised.objects.keys().next_back().unwrap() + 1, Primitive::Artwork { artwork });
+    raised.allocation.object += 1;
+    raised.objects.insert(raised.allocation.object, Primitive::Artwork { artwork });
     let text = serde_json::to_string(&raised).unwrap();
     let with_null = text.replace("\"height_min_nm\":1000000", "\"height_min_nm\":1000000,\"height_max_nm\":null");
     assert_ne!(with_null, text);

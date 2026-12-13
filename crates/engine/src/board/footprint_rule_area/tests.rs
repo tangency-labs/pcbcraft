@@ -123,7 +123,7 @@ fn compound_edits_use_the_final_nets() {
         s.apply(crate::ADD_TRACKS, &params)
     };
     let error = toward(&mut s, "2").unwrap_err().to_string();
-    assert!(error.contains("rule area SHIELD, which allows only the net of pad 1."), "{error}");
+    assert!(error.contains("rule area SHIELD (owner footprint-") && error.contains("which forbids tracks except on the net of pad 1."), "{error}");
     toward(&mut s, "1").expect("the new track is on the net of pad 1");
 
     let [top, low] = down(pad(&s, 8, "1"));
