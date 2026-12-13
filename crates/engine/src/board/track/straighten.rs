@@ -110,9 +110,11 @@ impl Route {
         length(&self.points)
     }
 
-    /// Points where the route changes direction.
+    /// Points where the route changes direction without a contact. A bend at a contact stays
+    /// anyway, and whether a route passes it or ends there can change with the route.
     fn corners(&self) -> usize {
-        self.points.windows(3).filter(|p| cross(p[0], p[1], p[2]) != 0).count()
+        let inner = self.points.windows(3).zip(self.fixed.iter().skip(1));
+        inner.filter(|(p, fixed)| !**fixed && cross(p[0], p[1], p[2]) != 0).count()
     }
 }
 

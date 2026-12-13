@@ -152,10 +152,17 @@ fn one_run_settles_whole_boards() {
         s.open_snapshot(crate::persistence::decode_packed(example).unwrap().project);
         let tracks = |s: &Session| view(s).tracks().iter().map(|track| track.id).collect::<Vec<_>>();
         let all = tracks(&s);
-        assert_eq!(straighten(&mut s, &all)["changed"], true);
+        let first = straighten(&mut s, &all);
+        assert_eq!(first["changed"], true);
         assert!(!conflicts(&s));
         let all = tracks(&s);
-        assert_eq!(straighten(&mut s, &all)["changed"], false);
+        let second = straighten(&mut s, &all);
+        assert_eq!(second["changed"], false);
+        // The second run measures the routes as the first one left them.
+        let side = |report: &Value, side: &str| -> Vec<Value> {
+            report["nets"].as_array().unwrap().iter().map(|net| json!([net["name"], net[side]])).collect()
+        };
+        assert_eq!(side(&first, "after"), side(&second, "before"));
     }
 }
 
