@@ -820,25 +820,40 @@ fn move_preview_recomputes_net_when_moved_pad_is_routed_to_airwire_pad() {
 
     // Start dragging footprint A (routed to B, carrying no committed airwire) toward x = 18 mm,
     // right beside C (x = 20 mm) -> preview airwire must switch to A–C (~2 mm) before commit!
-    let rev_before = h.state().session.revision();
-    h.hover_at(to_screen(&h, fp_a_pos));
+    let verify_live_move_preview = |h: &mut Harness<'_, PcbApp>| {
+        let rev_before = h.state().session.revision();
+        h.hover_at(to_screen(h, fp_a_pos));
+        h.run();
+        h.key_press(Key::M);
+        h.run();
+        assert!(h.state().views.active.board.draft.is_some(), "footprint move draft active");
+        let target = to_screen(h, Point { x_nm: fp_a_pos.x_nm + 18_000_000, y_nm: fp_a_pos.y_nm });
+        h.hover_at(target);
+        h.run();
+        assert_eq!(h.state().session.revision(), rev_before, "move preview has not committed");
+        assert!(h.state().views.active.board.copper_connectivity_cache.is_some(), "move preview caches copper connectivity");
+        let preview_lines = airwires(h);
+        assert_eq!(preview_lines.len(), 1);
+        let preview_len = preview_lines[0][0].distance(preview_lines[0][1]);
+        assert!(
+            preview_len < committed_len * 0.4,
+            "live move preview must recompute net MST to A-C (~2 mm), got {preview_len}px vs committed B-C {committed_len}px"
+        );
+        h.key_press(Key::Escape);
+        h.run();
+    };
+    verify_live_move_preview(&mut h);
+
+    // Repeat with "Show Net Names" hidden and default net/class filters so connectivity is only
+    // triggered by the active move preview.
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_net_names_visibility", &json!({"view":view,"visible":false})).unwrap();
+    h.state_mut().views.active.board.copper_connectivity_cache = None;
     h.run();
-    h.key_press(Key::M);
-    h.run();
-    assert!(h.state().views.active.board.draft.is_some(), "footprint move draft active");
-    let target = to_screen(&h, Point { x_nm: fp_a_pos.x_nm + 18_000_000, y_nm: fp_a_pos.y_nm });
-    h.hover_at(target);
-    h.run();
-    assert_eq!(h.state().session.revision(), rev_before, "move preview has not committed");
-    let preview_lines = airwires(&h);
-    assert_eq!(preview_lines.len(), 1);
-    let preview_len = preview_lines[0][0].distance(preview_lines[0][1]);
-    assert!(
-        preview_len < committed_len * 0.4,
-        "live move preview must recompute net MST to A-C (~2 mm), got {preview_len}px vs committed B-C {committed_len}px"
-    );
-    h.key_press(Key::Escape);
-    h.run();
+    assert!(h.state().views.active.board.hidden_layers.contains("net_names"));
+    assert!(h.state().views.active.board.copper_connectivity_cache.is_none());
+    verify_live_move_preview(&mut h);
 }
 
 /// `view.set_ratsnest_net` with `action: "all"` clears both per-net and per-class visibility
