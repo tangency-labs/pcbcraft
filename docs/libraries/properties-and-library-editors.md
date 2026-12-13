@@ -109,7 +109,7 @@ acceptance evidence.
 
 ## Authoring basics
 
-[![An editable copy of the Resistor 0603 footprint, showing numbered pads, the reference text, and its Properties.](../book/images/footprint-editor.png)](../book/images/footprint-editor.png)
+[![An editable copy of the Resistor 0603 footprint in the Footprint Editor, with its pads and reference text on the canvas, its items in the Browser, and its Properties.](../book/images/footprint-editor.png)](../book/images/footprint-editor.png)
 
 Choose **Symbol Editor** or **Footprint Editor** from the workspace picker.
 The picker remains accessible in compact headers, and each editor's **Library → New**

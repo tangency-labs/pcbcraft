@@ -722,8 +722,8 @@ exclusion prevents new placement. With reviewed board updates enabled, excluding
 an existing placement stages its removal for Apply; otherwise remove its footprint before excluding
 its component. **Exclude from bill of materials** leaves the part out of both
 [BOM files](manufacturing/bom-and-placement.md) and **Exclude from pick-and-place files** out of
-the placement file only; the
-simulation flag is retained intent for a future consumer.
+the placement file only. **Exclude from simulation** leaves the part's model out of
+[Simulation](schematic/simulation.md) while its wires still define their nets.
 
 **Reset changes** discards the compact draft, and **Cancel** discards the
 expanded draft. Attached wires follow coordinate changes through the same contact
@@ -1535,6 +1535,10 @@ one definition share its history while retaining independent navigation and
 selection. Closing a pane retains the definition and any unapplied fields.
 Definition placements currently last for the session, with the last saved project
 arrangement retained while definition panes are open.
+
+On the desktop, the picker also offers **Simulation** for a schematic view: DC, AC and
+transient analyses with current flow, probes and waveforms on the open sheet. See
+[Simulate a schematic](schematic/simulation.md).
 
 In either library canvas, select a polyline or polygon to show its vertices.
 Right-click an edge to add a vertex or right-click a corner to remove one.

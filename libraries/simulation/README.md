@@ -1,5 +1,8 @@
 # Simulation library
 
+For running analyses, probes and waveforms, see
+[Simulate a schematic](../../docs/schematic/simulation.md).
+
 In the Symbol picker, choose **Simulation** alongside **Basic components** and
 **Power**. Place a **Voltage source** or **Current source** and connect it to the circuit. PCBcraft saves
 the placed symbol definition with the project. To remove the collection from the
