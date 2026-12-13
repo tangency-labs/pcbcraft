@@ -970,6 +970,47 @@ fn split_zone_divides_along_the_drawn_line() {
     assert_eq!(zones(&h), before);
 }
 
+/// A zone in view can be split while the active layer is another, hidden one. Hiding the zone's
+/// own layer leaves the tool.
+#[test]
+fn split_zone_needs_the_zone_in_view_not_the_active_layer() {
+    let mut h = fixture();
+    draw(&mut h, true);
+    let edge = at(&h, 5_080_000, 0);
+    click_canvas_at(&mut h, edge);
+    let before = zones(&h);
+    let own = before[0].layers[0];
+    let other = {
+        let view = h.state().session.project().unwrap().boards().next().unwrap();
+        view.setup().unwrap().copper_stack().map(|copper| copper.layer).find(|layer| *layer != own).unwrap()
+    };
+    let board = &mut h.state_mut().views.active.board;
+    board.active_layer = Some(other.to_string());
+    board.hidden_layers.insert(other.to_string());
+    h.run();
+    for hide in [true, false] {
+        zone_menu(&mut h, edge);
+        click(&mut h, "Split zone");
+        for (x, y) in [(5_080_000, -2_540_000), (5_080_000, 12_700_000)] {
+            let p = at(&h, x, y);
+            click_canvas_at(&mut h, p);
+        }
+        assert!(h.state().views.active.board.zones.reshape().is_some());
+        if hide {
+            h.state_mut().views.active.board.hidden_layers.insert(own.to_string());
+            h.run();
+            assert!(h.state().views.active.board.zones.reshape().is_none());
+            h.state_mut().views.active.board.hidden_layers.remove(&own.to_string());
+            h.run();
+            click_canvas_at(&mut h, edge);
+        }
+    }
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert_eq!(zones(&h).len(), 2);
+}
+
 /// Subtract shape from zone closes the drawn corners, and a refused shape stays on the canvas.
 #[test]
 fn subtract_shape_removes_the_drawn_area() {

@@ -492,7 +492,8 @@ fn create_path(
 }
 
 /// Route canvas-only drawing/selection/vertex and whole-graphic movement. Release over chrome,
-/// right-click, stale input or a hidden/changed layer cannot commit an unfinished edit.
+/// right-click, stale input or a hidden/changed layer cannot commit an unfinished edit. A line or
+/// shape that changes a zone needs that zone in view, not the active layer.
 /// `selectable` gates existing graphics; explicitly chosen creation tools remain available.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn interact(
@@ -587,11 +588,20 @@ pub(super) fn interact(
     }
     if let Some(tool) = state.tool {
         out.consumed = true;
-        if !can_draw(view, active, hidden)
-            || (state.zone
-                && state.reshape.is_none()
-                && !view.layers().iter().any(|layer| Some(layer.id.to_string()).as_deref() == active && layer.purpose == LayerPurpose::Copper))
-        {
+        let allowed = match state.reshape {
+            // The shape goes to the zone's own layers, so only the zone has to be in view.
+            Some((zone, _)) => {
+                let shown = |layer: &uuid::Uuid| !hidden.contains(&layer.to_string());
+                view.zones().iter().any(|record| record.id == zone && record.layers.iter().any(shown))
+            }
+            None => {
+                let copper = |layer: &pcbcraft_engine::board::setup::Layer| {
+                    Some(layer.id.to_string()).as_deref() == active && layer.purpose == LayerPurpose::Copper
+                };
+                can_draw(view, active, hidden) && (!state.zone || view.layers().iter().any(copper))
+            }
+        };
+        if !allowed {
             state.cancel();
             return out;
         }
