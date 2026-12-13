@@ -617,12 +617,16 @@ impl Session {
     }
 }
 impl CopperEditJob {
-    /// Whether this replacement, pair-route or radius-route job is a dry run, whose validated candidate is dropped
+    /// Whether this replacement, straightening, pair-route or radius-route job is a dry run, whose validated candidate is dropped
     /// before the result so committing it changes no board, revision or history.
     fn is_replacement_dry_run(&self) -> bool {
         matches!(
             self.command,
-            REPLACE_TRACK_PATH | super::pair_route::ROUTE_PAIR | crate::board::radius_route::ROUTE_RADIUS | crate::board::circular_guide::ROUTE_GUIDE
+            REPLACE_TRACK_PATH
+                | super::straighten::STRAIGHTEN_TRACKS
+                | super::pair_route::ROUTE_PAIR
+                | crate::board::radius_route::ROUTE_RADIUS
+                | crate::board::circular_guide::ROUTE_GUIDE
         ) && self.params["dry_run"].as_bool() == Some(true)
     }
 

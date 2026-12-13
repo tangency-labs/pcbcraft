@@ -183,8 +183,82 @@ fn locked_and_unselected_segments_stay() {
     assert!(segments(&s).contains(&[(0, 40 * MM), (6 * MM, 40 * MM)]), "{:?}", segments(&s));
 }
 
-/// `target` takes every track of one net, reports the net's name and leaves others alone. A
-/// route is not moved out of a zone of its own net, which it can be the only link to.
+/// Put the fixture's three-pad net in a class with these rules.
+fn give_net_a_class(s: &mut Session, target: &Value, rules: Value) {
+    run(s, crate::net_classes::CREATE, json!({"name":"Strict","rules":rules}));
+    let class = s.project().unwrap().net_classes().definitions[0].id;
+    run(s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
+}
+
+/// Two pads of one net joined by a detour on front copper, and the net as a command target.
+fn detoured_net() -> (Session, [Point; 2], Value) {
+    let mut s = routed_fixture();
+    let (_, pads, target) = net_pads(&s);
+    let (a, b) = (pads[0].2, pads[1].2);
+    let y_nm = a.y_nm.max(b.y_nm) + 8 * MM;
+    route(&mut s, &[a, Point { x_nm: a.x_nm, y_nm }, Point { x_nm: b.x_nm, y_nm }, b]);
+    (s, [a, b], target)
+}
+
+/// A shortcut keeps the edge clearance of its net class, not only the board's own.
+#[test]
+fn a_shortcut_keeps_its_net_class_edge_clearance() {
+    let (mut s, ends, target) = detoured_net();
+    let low = |pick: fn(&Point) -> i64| ends.iter().map(pick).min().unwrap().div_euclid(MM) - 2;
+    crate::board::drc::tests::outline_square(&mut s, low(|at| at.x_nm), low(|at| at.y_nm), 60);
+    let preview = |s: &mut Session| run(s, STRAIGHTEN_TRACKS, json!({"target":target,"dry_run":true}))["straighten_tracks"]["changed"].clone();
+    assert_eq!(preview(&mut s), true, "the board's own edge clearance is met");
+    give_net_a_class(&mut s, &target, json!({"edge_clearance_nm":6 * MM}));
+    assert_eq!(preview(&mut s), false);
+}
+
+/// A dry run is refused when applying the same change would be.
+#[test]
+fn a_dry_run_passes_the_checks_of_an_edit() {
+    let (mut s, _, target) = detoured_net();
+    give_net_a_class(&mut s, &target, json!({"min_track_width_nm":MM}));
+    let revision = s.revision();
+    let mut attempt = |dry_run: bool| {
+        let params = json!({"target":target,"dry_run":dry_run,"expected_revision":s.revision()});
+        s.execute(STRAIGHTEN_TRACKS, &params).unwrap_err().to_string()
+    };
+    assert_eq!(attempt(true), attempt(false));
+    assert_eq!(s.revision(), revision);
+}
+
+/// A shortcut may meet other copper of its net only where the route already held a point.
+#[test]
+fn a_shortcut_adds_no_contact_to_its_own_net() {
+    let points = vec![p(0, 40), p(0, 46), p(10, 46)];
+    let route =
+        Route { unit: 0, chain: Chain::default(), bounds: bounds(&points), points, fixed: vec![true, false, true], legs: Vec::new(), changed: false };
+    let leg = [p(0, 40), p(4, 40)];
+    assert!(joins_openly(&route, leg, [p(0, 40), p(0, 36)]), "a branch at the end of the route stays");
+    assert!(!joins_openly(&route, leg, [p(4, 40), p(4, 36)]), "nothing held the new corner");
+    assert!(apart(bounds(&leg), bounds(&[p(6, 40), p(6, 50)]), 1.9 * MM as f64));
+    assert!(!apart(bounds(&leg), bounds(&[p(6, 40), p(6, 50)]), 2. * MM as f64));
+}
+
+/// A closed loop is left alone and named, and two segments on one line become one.
+#[test]
+fn loops_are_named_and_split_lines_are_joined() {
+    let mut s = routed_fixture();
+    let square = route(&mut s, &[p(0, 40), p(6, 40), p(6, 46), p(0, 46), p(0, 40)]);
+    let report = straighten(&mut s, &square);
+    let mut sorted = square.clone();
+    sorted.sort_unstable();
+    let mut named: Vec<Uuid> = serde_json::from_value(report["skipped"][0]["tracks"].clone()).unwrap();
+    named.sort_unstable();
+    assert_eq!((&report["changed"], &report["skipped"][0]["reason"], named), (&json!(false), &json!("unsupported_route"), sorted));
+
+    let line = route(&mut s, &[p(0, 60), p(5, 60)]).into_iter().chain(route(&mut s, &[p(5, 60), p(9, 60)])).collect::<Vec<_>>();
+    let report = straighten(&mut s, &line);
+    assert_eq!(report["nets"][0]["before"], json!({"length_nm":9 * MM,"corners":0,"segments":2}));
+    assert_eq!(report["nets"][0]["after"], json!({"length_nm":9 * MM,"corners":0,"segments":1}));
+}
+
+/// `target` takes every track of one net, reports the net's name and leaves others alone.
+/// Tracks that touch a zone of their own net stay, as they can join parts of it.
 #[test]
 fn a_whole_net_is_addressed_by_target_and_stays_in_its_zone() {
     let mut s = routed_fixture();
@@ -216,8 +290,10 @@ fn a_whole_net_is_addressed_by_target_and_stays_in_its_zone() {
     let outline =
         [corner(left - MM, middle - MM / 2), corner(right + MM, middle - MM / 2), corner(right + MM, middle + MM), corner(left - MM, middle + MM)];
     run(&mut s, crate::board::zones::ADD_ZONE, json!({"layer":layer,"target":target,"points":outline}));
-    let report = run(&mut s, STRAIGHTEN_TRACKS, params)["straighten_tracks"].clone();
-    assert!(reaches(&report), "the route still connects the zone: {report}");
+    let report = run(&mut s, STRAIGHTEN_TRACKS, json!({"target":target}))["straighten_tracks"].clone();
+    assert_eq!(report["skipped"][0]["reason"], "own_zone", "{report}");
+    assert_eq!(report["skipped"][0]["tracks"].as_array().unwrap().len(), 3, "the far track and the two that lead to it: {report}");
+    assert!(view(&s).tracks().iter().any(|track| track.start.y_nm == y_nm && track.end.y_nm == y_nm), "{:?}", segments(&s));
 }
 
 /// A request names tracks or one net, not both, and unknown tracks are refused unchanged.
@@ -227,14 +303,16 @@ fn the_selection_is_checked() {
     let tracks = route(&mut s, &[p(0, 40), p(5, 40)]);
     let (_, _, target) = net_pads(&s);
     let revision = s.revision();
-    for params in [
-        json!({}),
-        json!({"tracks":tracks,"target":target}),
-        json!({"tracks":[]}),
-        json!({"tracks":[Uuid::from_u128(7)]}),
-        json!({"tracks":tracks,"dry_run":"yes"}),
+    for (mut params, reason) in [
+        (json!({}), "either tracks or target"),
+        (json!({"tracks":tracks,"target":target}), "either tracks or target"),
+        (json!({"tracks":[]}), "at least"),
+        (json!({"tracks":[Uuid::from_u128(7)]}), "00000000-0000-0000-0000-000000000007"),
+        (json!({"tracks":tracks,"dry_run":"yes"}), "dry_run"),
     ] {
-        assert!(s.execute(STRAIGHTEN_TRACKS, &params).is_err(), "{params}");
+        params["expected_revision"] = json!(revision);
+        let error = s.execute(STRAIGHTEN_TRACKS, &params).unwrap_err().to_string();
+        assert!(error.contains(reason), "{params}: {error}");
     }
     assert_eq!(s.revision(), revision);
 }

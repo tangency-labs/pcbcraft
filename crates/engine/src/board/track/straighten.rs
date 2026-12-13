@@ -62,13 +62,16 @@ struct Route {
     fixed: Vec<bool>,
     legs: Vec<Leg>,
     changed: bool,
+    /// The box around `points`, for a quick look at whether other copper is near.
+    bounds: [Point; 2],
 }
 
 impl Route {
     /// Lay out a chain from end to end, with a point at every contact partway along a segment.
     fn new(chains: &Chains, unit: usize, selected: &BTreeSet<usize>) -> Option<Self> {
         let chain = chains.units.get(&unit)?.held_by_ends();
-        let mut route = Self { unit, chain, points: Vec::new(), fixed: Vec::new(), legs: Vec::new(), changed: false };
+        let mut route =
+            Self { unit, chain, points: Vec::new(), fixed: Vec::new(), legs: Vec::new(), changed: false, bounds: [Point { x_nm: 0, y_nm: 0 }; 2] };
         let chain = &route.chain;
         for (position, &(source, reverse)) in chain.members.iter().enumerate() {
             let track = &chains.tracks[&source];
@@ -102,7 +105,14 @@ impl Route {
         if let Some(last) = route.fixed.last_mut() {
             *last = true;
         }
+        route.bounds = bounds(&route.points);
         (!route.legs.is_empty()).then_some(route)
+    }
+
+    /// Whether a contact or the end of the route holds this point. Nothing moved there, so other
+    /// copper that touches the route at it already did so before.
+    fn holds(&self, at: Point) -> bool {
+        self.points.iter().zip(&self.fixed).any(|(&point, &fixed)| fixed && point == at)
     }
 }
 
@@ -123,10 +133,24 @@ fn length(points: &[Point]) -> f64 {
     points.windows(2).map(|p| ((p[1].x_nm - p[0].x_nm) as f64).hypot((p[1].y_nm - p[0].y_nm) as f64)).sum()
 }
 
-/// Whether two segments of one net may touch: they share a point that ends `leg`, and leave it
-/// at 45° or more, so neither runs along the other.
-fn joins_openly(leg: [Point; 2], other: [Point; 2]) -> bool {
-    [(leg[0], leg[1]), (leg[1], leg[0])].into_iter().any(|(at, away)| {
+/// The smallest box around `points`, as its least and greatest coordinates.
+fn bounds(points: &[Point]) -> [Point; 2] {
+    let first = points.first().copied().unwrap_or(Point { x_nm: 0, y_nm: 0 });
+    points.iter().fold([first; 2], |[low, high], at| {
+        [Point { x_nm: low.x_nm.min(at.x_nm), y_nm: low.y_nm.min(at.y_nm) }, Point { x_nm: high.x_nm.max(at.x_nm), y_nm: high.y_nm.max(at.y_nm) }]
+    })
+}
+
+/// Whether two boxes are farther apart than `reach` along either axis.
+fn apart(a: [Point; 2], b: [Point; 2], reach: f64) -> bool {
+    let gap = |low: i64, high: i64| (low - high) as f64 > reach;
+    gap(a[0].x_nm, b[1].x_nm) || gap(b[0].x_nm, a[1].x_nm) || gap(a[0].y_nm, b[1].y_nm) || gap(b[0].y_nm, a[1].y_nm)
+}
+
+/// Whether two segments of one net may touch: they share a point that ends `leg` and was already
+/// part of the route, and leave it at 45° or more, so neither runs along the other.
+fn joins_openly(route: &Route, leg: [Point; 2], other: [Point; 2]) -> bool {
+    [(leg[0], leg[1]), (leg[1], leg[0])].into_iter().filter(|&(at, _)| route.holds(at)).any(|(at, away)| {
         let on = cross(other[0], other[1], at) == 0 && dot(at, other[0], at, other[1]) <= 0.;
         on && other.into_iter().filter(|&end| end != at).all(|end| {
             let reach = length(&[at, away]) * length(&[at, end]);
@@ -140,7 +164,7 @@ struct Scene<'a> {
     query: &'a ClearanceQuery,
     chains: &'a Chains,
     outline: Outline,
-    edge_clearance_nm: i64,
+    rules: crate::board::rules::Values,
     /// Outline edges of each copper zone, with its layers and net.
     zones: Vec<(Vec<Uuid>, usize, Vec<PadContour>)>,
     view: BoardView<'a>,
@@ -161,12 +185,11 @@ impl Scene<'_> {
         let track = &self.chains.tracks[&source];
         let contour = PadContour::capsule(leg[0], leg[1], track.width_nm as f64 / 2.);
         let layers = [track.layer];
-        if !self.outline.allows_copper(&contour, self.edge_clearance_nm)
-            || self.query.authority().restricted_area(&contour, &layers, Restriction::Tracks, &self.query.objects()[source].intended_nets)?.is_some()
-        {
+        if self.query.authority().restricted_area(&contour, &layers, Restriction::Tracks, &self.query.objects()[source].intended_nets)?.is_some() {
             return Ok(false);
         }
-        let unit = routes[index].unit;
+        let route = &routes[index];
+        let unit = route.unit;
         let contacts = &self.chains.units[&unit].contacts;
         let nets = &self.query.objects()[source].intended_nets;
         // Routes that already changed are no longer where the board query has them. They are left
@@ -175,7 +198,13 @@ impl Scene<'_> {
             let owner = self.chains.owner[index];
             self.chains.tracks.contains_key(&index) && (owner == unit || changed.contains_key(&owner))
         };
-        for decision in self.query.probe_membership_excluding(&contour, &layers, nets, moved)?.decisions {
+        let probe = self.query.probe_membership_excluding(&contour, &layers, nets, moved)?;
+        // The edge clearance is the net class's when it has one, as in DRC.
+        let edge_clearance = probe.probe_rules.as_ref().map_or(self.rules, |applied| applied.hard_values(self.rules)).edge_clearance_nm;
+        if !self.outline.allows_copper(&contour, edge_clearance) {
+            return Ok(false);
+        }
+        for decision in probe.decisions {
             let is_track = self.chains.tracks.get(&decision.second);
             let object = &self.query.objects()[decision.second];
             // Copper without a net is never exempt from clearance, not even to the copper it
@@ -185,7 +214,7 @@ impl Scene<'_> {
                 return Ok(false);
             }
             let keeps = match is_track {
-                Some(other) => joins_openly(leg, [other.start, other.end]),
+                Some(other) => joined && joins_openly(route, leg, [other.start, other.end]),
                 None => object.kind != ObjectKind::Track && contacts.contains(&object.name),
             };
             if decision.touches && !keeps {
@@ -193,18 +222,28 @@ impl Scene<'_> {
             }
         }
         // The changed routes count where they are now.
-        for (&other, &at) in changed.iter().filter(|&(&other, _)| other != unit) {
+        let reach = track.width_nm as f64 / 2.;
+        let around = bounds(&leg);
+        for (count, (&other, &at)) in changed.iter().filter(|&(&other, _)| other != unit).enumerate() {
+            if count % 256 == 255 {
+                yield_unit().await;
+            }
             let Some(&(member, _)) = self.chains.units[&other].members.first() else { continue };
             let record = &self.chains.tracks[&member];
             if record.layer != track.layer {
                 continue;
             }
             let theirs = &self.query.objects()[member].intended_nets;
-            let same = !nets.is_empty() && nets == theirs;
             let clearance = self.query.membership_clearance(nets, theirs) as f64;
-            for pair in routes[at].points.windows(2) {
+            let wide = reach + record.width_nm as f64 / 2. + clearance;
+            if apart(around, routes[at].bounds, wide) {
+                continue;
+            }
+            let same = !nets.is_empty() && nets == theirs;
+            let met = same && self.chains.contact(unit, other);
+            for pair in routes[at].points.windows(2).filter(|pair| !apart(around, bounds(pair), wide)) {
                 let gap = contour.gap(&PadContour::capsule(pair[0], pair[1], record.width_nm as f64 / 2.));
-                if if same { gap <= 0. && !joins_openly(leg, [pair[0], pair[1]]) } else { gap <= 0. || gap < clearance } {
+                if if same { gap <= 0. && !(met && joins_openly(route, leg, [pair[0], pair[1]])) } else { gap <= 0. || gap < clearance } {
                     return Ok(false);
                 }
             }
@@ -212,25 +251,21 @@ impl Scene<'_> {
         Ok(true)
     }
 
-    /// The zones of the route's own net that this copper reaches. A route must not leave one,
-    /// because it can be the zone's only connection.
-    fn zones_reached(&self, source: usize, points: &[Point]) -> BTreeSet<usize> {
+    /// Whether this copper touches the outline or the area of a zone of its own net. Copper of
+    /// other nets can divide such a zone, and then this route can be what joins the parts.
+    fn reaches_own_zone(&self, source: usize, points: &[Point]) -> bool {
         let track = &self.chains.tracks[&source];
         let nets = &self.query.objects()[source].intended_nets;
         let zones = self.view.zones();
-        let reaches = |index: usize, edges: &[PadContour]| {
-            points.iter().any(|&at| zones[index].contains(at))
-                || points.windows(2).any(|leg| {
-                    let contour = PadContour::capsule(leg[0], leg[1], track.width_nm as f64 / 2.);
-                    edges.iter().any(|edge| contour.gap(edge) <= 0.)
-                })
-        };
-        self.zones
-            .iter()
-            .enumerate()
-            .filter(|(index, (layers, net, edges))| layers.contains(&track.layer) && nets.contains(net) && reaches(*index, edges))
-            .map(|(index, _)| index)
-            .collect()
+        self.zones.iter().enumerate().filter(|(_, (layers, net, _))| layers.contains(&track.layer) && nets.contains(net)).any(
+            |(index, (_, _, edges))| {
+                points.iter().any(|&at| zones[index].contains(at))
+                    || points.windows(2).any(|leg| {
+                        let contour = PadContour::capsule(leg[0], leg[1], track.width_nm as f64 / 2.);
+                        edges.iter().any(|edge| contour.gap(edge) <= 0.)
+                    })
+            },
+        )
     }
 
     /// Try to replace the points `from..=to` of one route with a shorter or plainer path.
@@ -256,7 +291,7 @@ impl Scene<'_> {
             points.extend_from_slice(&route.points[to + 1..]);
             // No turn sharper than 90° that the route did not have.
             let sharp = |points: &[Point]| points.windows(3).filter(|p| dot(p[0], p[1], p[1], p[2]) < 0.).count();
-            if sharp(&points) > sharp(&route.points) || self.zones_reached(source, old) != self.zones_reached(source, &path) {
+            if sharp(&points) > sharp(&route.points) || self.reaches_own_zone(source, &path) {
                 continue;
             }
             let mut clear = true;
@@ -303,6 +338,7 @@ async fn straighten(scene: &Scene<'_>, routes: &mut [Route], changed: &mut BTree
         route.fixed.splice(from + 1..to, std::iter::repeat_n(false, inner));
         route.legs.splice(from..to, std::iter::repeat_n(Leg { source, new: true, free: true }, legs));
         route.changed = true;
+        route.bounds = bounds(&route.points);
         changed.insert(route.unit, index);
         any = true;
         // An earlier corner may now reach farther.
@@ -317,6 +353,8 @@ enum Skip {
     Locked,
     DifferentialPair,
     LengthMatched,
+    /// The track touches a zone of its own net.
+    OwnZone,
     /// The track is part of a loop or of a route too long to check.
     Unsupported,
 }
@@ -328,6 +366,7 @@ impl Skip {
             Self::Locked => "locked",
             Self::DifferentialPair => "differential_pair",
             Self::LengthMatched => "length_matched",
+            Self::OwnZone => "own_zone",
             Self::Unsupported => "unsupported_route",
         }
     }
@@ -372,6 +411,11 @@ impl Reserved {
                     };
                     let names = report["segments"].as_array().into_iter().flatten().filter_map(|segment| segment["net"]["name"].as_str());
                     reserved.matched_names.extend(names.map(str::to_owned));
+                    // A path that can no longer be followed names the parts it may run through.
+                    let parts: BTreeSet<&str> = report["candidates"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                    let on_path = |name: &str| name.split_once(':').is_some_and(|(footprint, _)| parts.contains(footprint));
+                    let pads = query.objects().iter().filter(|object| on_path(&object.name));
+                    reserved.matched.extend(pads.flat_map(|object| object.intended_nets.iter().copied()));
                 }
             }
         }
@@ -478,29 +522,12 @@ fn records(chains: &Chains, route: &Route) -> Result<Records, CommandError> {
     Ok(result)
 }
 
-/// Plan the straightening of the addressed tracks on one board snapshot and, unless this is a
-/// preview or nothing improves, build the board with the new tracks. Nothing is published here.
+/// Plan the straightening of the addressed tracks on one board snapshot and, unless nothing
+/// improves, build the board with the new tracks. A preview builds it too, so that it is refused
+/// when applying it would be. Nothing is published here.
 pub(super) async fn prepare(project: &Project, target: BoardTarget, query: &ClearanceQuery, params: &Value) -> Result<PreparedMerge, CommandError> {
     let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let chains = super::chains::capture(query).await?;
-    let mut skipped: BTreeMap<Skip, Vec<Uuid>> = BTreeMap::new();
-    let mut selected = BTreeSet::new();
-    let reserved = Reserved::new(project, view, query);
-    for index in addressed(project, view, query, &chains, params)? {
-        yield_unit().await;
-        let track = &chains.tracks[&index];
-        let skip = if track.locked { Some(Skip::Locked) } else { reserved.skip(&query.objects()[index]) };
-        let skip = skip.or_else(|| (!chains.units.contains_key(&chains.owner[index])).then_some(Skip::Unsupported));
-        match skip {
-            Some(skip) => skipped.entry(skip).or_default().push(track.id),
-            None => {
-                selected.insert(index);
-            }
-        }
-    }
-    let units: BTreeSet<usize> = selected.iter().map(|&index| chains.owner[index]).collect();
-    let mut routes: Vec<Route> = units.into_iter().filter_map(|unit| Route::new(&chains, unit, &selected)).collect();
-
     let mut zones = Vec::new();
     for zone in view.zones() {
         yield_unit().await;
@@ -511,8 +538,27 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, query: &Clea
         let edges = rings.flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1))).map(|(a, b)| PadContour::capsule(*a, *b, 0.));
         zones.push((zone.layers.clone(), net, edges.collect()));
     }
-    let edge_clearance_nm = query.authority().rules().values.edge_clearance_nm;
-    let scene = Scene { query, chains: &chains, outline: view.outline_edges(), edge_clearance_nm, zones, view };
+    let scene = Scene { query, chains: &chains, outline: view.outline_edges(), rules: query.authority().rules().values, zones, view };
+
+    let mut skipped: BTreeMap<Skip, Vec<Uuid>> = BTreeMap::new();
+    let mut selected = BTreeSet::new();
+    let reserved = Reserved::new(project, view, query);
+    for index in addressed(project, view, query, &chains, params)? {
+        yield_unit().await;
+        let track = &chains.tracks[&index];
+        let skip = if track.locked { Some(Skip::Locked) } else { reserved.skip(&query.objects()[index]) };
+        let unsupported = || chains.unsupported.contains(&index) || !chains.units.contains_key(&chains.owner[index]);
+        let skip = skip.or_else(|| unsupported().then_some(Skip::Unsupported));
+        let skip = skip.or_else(|| scene.reaches_own_zone(index, &[track.start, track.end]).then_some(Skip::OwnZone));
+        match skip {
+            Some(skip) => skipped.entry(skip).or_default().push(track.id),
+            None => {
+                selected.insert(index);
+            }
+        }
+    }
+    let units: BTreeSet<usize> = selected.iter().map(|&index| chains.owner[index]).collect();
+    let mut routes: Vec<Route> = units.into_iter().filter_map(|unit| Route::new(&chains, unit, &selected)).collect();
 
     let net_of = |route: &Route| query.objects()[route.unit].net.clone();
     let stored = |route: &Route| chains.units[&route.unit].members.iter().map(|member| chains.tracks[&member.0].clone());
@@ -581,7 +627,7 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, query: &Clea
     envelope.insert("revision".into(), json!(query.authority().revision()));
     envelope.insert("straighten_tracks".into(), report);
     let report = Value::Object(envelope);
-    if dry_run || changed.is_empty() {
+    if changed.is_empty() {
         return Ok(PreparedMerge { candidate: None, added: BTreeSet::new(), report });
     }
 

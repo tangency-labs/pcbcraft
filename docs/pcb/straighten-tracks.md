@@ -18,7 +18,6 @@ These points stay where they are:
 - both ends of the route;
 - every contact with a pad, via, branch or locked track.
 
-A route that reaches a copper zone of its own net still reaches it afterwards.
 Widths, layers and nets stay the same. Other nets and parts never move, so a route
 that another net holds in place stays as it is. Vias are not removed.
 
@@ -29,6 +28,7 @@ that another net holds in place stays as it is. Vias are not removed.
 | `locked` | Locked tracks |
 | `differential_pair` | Tracks of a net in a differential pair |
 | `length_matched` | Tracks of a net in a matching group, also as part of a signal path |
+| `own_zone` | Tracks that touch a zone of their own net. Other copper can divide the zone, and the track can be what joins the parts |
 | `unsupported_route` | Tracks in a loop, or in a route too long to check |
 
 A net tuned by hand without a matching group has nothing that says its length
@@ -36,7 +36,7 @@ matters. Lock its tracks, or put it in a matching group, before straightening.
 
 ## Review first
 
-The dialog lists each net that changes, with its length and corners before and
+The dialog lists each net that changes, with its length, corners and segments before and
 after, and the canvas shows the new routes in the accent colour. Nothing changes until you press
 **Straighten**, which is one undo step. A corner is a point where two segments meet at an angle;
 a branch is not one. If the project changes while the dialog is

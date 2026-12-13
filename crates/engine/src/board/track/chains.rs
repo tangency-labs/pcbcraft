@@ -37,6 +37,7 @@ pub(crate) struct Anchor {
 }
 
 /// Uniform open trace, oriented from one stable end to the other.
+#[derive(Default)]
 pub(crate) struct Chain {
     pub members: Vec<(usize, bool)>,
     pub anchors: Vec<Anchor>,
@@ -77,6 +78,8 @@ pub(crate) struct Chains {
     pub owner: Vec<usize>,
     pub units: BTreeMap<usize, Chain>,
     pub tracks: BTreeMap<usize, Track>,
+    /// Tracks of a closed loop or of a run over [`MAX_MEMBERS`], which stand as units of their own.
+    pub unsupported: BTreeSet<usize>,
     touching: BTreeSet<(usize, usize)>,
 }
 
@@ -197,6 +200,7 @@ async fn build(query: ClearanceQuery) -> Result<Chains, CommandError> {
         }
     }
     let mut owner: Vec<_> = (0..query.objects().len()).collect();
+    let mut unsupported = BTreeSet::new();
     let mut units = BTreeMap::new();
     let mut contact_nodes = Vec::new();
     let mut seen = BTreeSet::<usize>::new();
@@ -220,6 +224,7 @@ async fn build(query: ClearanceQuery) -> Result<Chains, CommandError> {
         seen.extend(component.iter().copied());
         let start = component.iter().flat_map(|i| [(*i, false), (*i, true)]).filter(|key| !joins.contains_key(key)).min();
         let groups = if component.len() > MAX_MEMBERS || start.is_none() {
+            unsupported.extend(component.iter().copied());
             component.into_iter().map(|i| vec![(i, false)]).collect::<Vec<_>>()
         } else {
             let mut members = Vec::new();
@@ -271,7 +276,7 @@ async fn build(query: ClearanceQuery) -> Result<Chains, CommandError> {
             }
         }
     }
-    Ok(Chains { owner, units, tracks, touching })
+    Ok(Chains { owner, units, tracks, unsupported, touching })
 }
 
 /// An endpoint walk can come back into contact with its own copper. Isolate both

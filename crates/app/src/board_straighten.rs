@@ -30,6 +30,7 @@ struct Row {
     net: String,
     length_nm: [i64; 2],
     corners: [u64; 2],
+    segments: [u64; 2],
 }
 
 /// A prepared edit with what the dialog and the canvas show of it.
@@ -51,9 +52,10 @@ impl Review {
                 net: net["name"].as_str().map_or_else(|| "No net".to_owned(), str::to_owned),
                 length_nm: ["before", "after"].map(|side| net[side]["length_nm"].as_i64().unwrap_or_default()),
                 corners: ["before", "after"].map(|side| net[side]["corners"].as_u64().unwrap_or_default()),
+                segments: ["before", "after"].map(|side| net[side]["segments"].as_u64().unwrap_or_default()),
             })
             // The report has every net of the selection; a net without a change is no news.
-            .filter(|row| row.length_nm[0] != row.length_nm[1] || row.corners[0] != row.corners[1])
+            .filter(|row| [row.corners, row.segments].iter().any(|[before, after]| before != after) || row.length_nm[0] != row.length_nm[1])
             .collect();
         let notes = list("skipped").filter_map(|skip| Some(skipped_note(skip["reason"].as_str()?, skip["tracks"].as_array()?.len()))).collect();
         let route = list("after")
@@ -73,6 +75,7 @@ fn skipped_note(reason: &str, count: usize) -> String {
         "locked" => "locked",
         "differential_pair" => "part of a differential pair",
         "length_matched" => "on a length-matched net",
+        "own_zone" => "touching a zone of their own net",
         "unsupported_route" => "part of a loop or of a route too long to check",
         other => other,
     };
@@ -227,16 +230,19 @@ impl PcbApp {
 /// The length and corner change of each net, in the board's display unit.
 fn net_table(ui: &mut egui::Ui, rows: &[Row], unit: Unit) {
     egui::ScrollArea::vertical().id_salt("straighten_tracks_nets").max_height(NET_LIST_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
-        egui::Grid::new("straighten_tracks_grid").num_columns(3).striped(true).spacing([24.0, 4.0]).show(ui, |ui| {
+        egui::Grid::new("straighten_tracks_grid").num_columns(4).striped(true).spacing([24.0, 4.0]).show(ui, |ui| {
             ui.strong("Net");
             ui.strong("Length");
             ui.strong("Corners");
+            ui.strong("Segments");
             ui.end_row();
             for row in rows {
                 ui.label(&row.net);
                 let [before, after] = row.length_nm.map(|length| units::label(length, unit));
                 ui.label(format!("{before} → {after}"));
-                ui.label(format!("{} → {}", row.corners[0], row.corners[1]));
+                for [before, after] in [row.corners, row.segments] {
+                    ui.label(format!("{before} → {after}"));
+                }
                 ui.end_row();
             }
         });
