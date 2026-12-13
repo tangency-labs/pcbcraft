@@ -419,6 +419,55 @@ fn resumable_via_count_charges_copper_pairs_to_the_budget() {
     assert_eq!(json!(job.take_report().unwrap()), expected);
 }
 
+/// The synchronous check prepares board copper once, even when one net's copper pairs exceed
+/// the resumable job's per-step budget.
+#[test]
+fn synchronous_via_count_prepares_board_copper_once() {
+    let mut s = routed_fixture();
+    super::tests::outline(&mut s);
+    let layers = copper_layers(&s);
+    let (from_a, to_a, target_a, net_a, _) = two_pad_net(&s);
+    let (spans_b, target_b, _, _) = other_net(&s, net_a);
+    // Each net gets long legs carrying 110 vias: about 6,500 copper pairs, more than one
+    // 4,096 slice. Net A runs down from its pads, net B up, so their copper stays apart.
+    let long_net = |s: &mut Session, from: Point, to: Point, down: i64| {
+        let corner = |x_nm: i64| Point { x_nm, y_nm: from.y_nm + down * 60_000_000 };
+        s.apply(
+            ADD_TRACKS,
+            &json!({"layer":layers[0],"width_nm":250_000,"points":[from, corner(from.x_nm), corner(to.x_nm), to],"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        for step in 0..55 {
+            for x_nm in [from.x_nm, to.x_nm] {
+                let at = Point { x_nm, y_nm: from.y_nm + down * (3_000_000 + step * 1_000_000) };
+                s.apply(ADD_VIA, &json!({"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
+            }
+        }
+    };
+    long_net(&mut s, from_a, to_a, 1);
+    // Net B has several airwires: the first carries the vias, the rest only complete the net
+    // so it reaches the copper build whatever its outcome.
+    long_net(&mut s, spans_b[0].0, spans_b[0].1, -1);
+    for (index, &(from, to)) in spans_b.iter().enumerate().skip(1) {
+        route_with_vias(&mut s, from, to, from.y_nm.min(to.y_nm) - 3_000_000 * (index as i64 + 1), 0);
+    }
+    let class_id = create_class(&mut s, "MaxOne", Some(1));
+    for target in [target_a, target_b] {
+        s.apply(nets::SET_CLASSES, &json!({"target":target,"classes":[class_id],"expected_revision":s.revision()})).unwrap();
+    }
+
+    let prepared = || crate::board::power::voltage_drop::graph::PREPARED.with(std::cell::Cell::get);
+    let before = prepared();
+    let report = s.check_design(&json!({})).unwrap();
+    let over = findings(&report, "via_count");
+    assert!(over.iter().any(|finding| finding["message"].as_str().unwrap().contains("110 vias")), "{report}");
+    assert!(
+        findings(&report, "via_count_unavailable").iter().all(|finding| !finding["message"].as_str().unwrap().contains("incomplete")),
+        "{report}"
+    );
+    assert_eq!(prepared() - before, 1, "board copper prepared more than once");
+}
+
 /// An arc whose two ends sit in one pad and whose sweep crosses the net's other pad closes a
 /// copper loop through the first pad, so the net is not measured. The same arc ending in the
 /// second pad touches the first pad at one end only and stays measurable.

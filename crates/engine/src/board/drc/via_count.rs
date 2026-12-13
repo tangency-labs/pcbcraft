@@ -62,7 +62,8 @@ pub(super) struct ViaCountCheck {
     targets: Vec<TargetNet>,
     shorted: BTreeSet<usize>,
     incomplete: RatsnestSummary,
-    /// Representative copper item indices per target membership, for unavailable findings.
+    /// Non-mechanical copper item indices per target membership, ascending: the markers of
+    /// unavailable findings and the membership index the topology build reuses every slice.
     target_items: BTreeMap<usize, Vec<usize>>,
     next: usize,
 }
@@ -224,15 +225,20 @@ impl ViaCountCheck {
         budget: usize,
         found: &mut Findings,
     ) -> bool {
-        let mut copper: Option<BoardCopper<'_>> = None;
-        let mut spent = 0usize;
-        while spent < budget.max(1)
-            && let Some(target) = self.targets.get(self.next)
+        let mut next = self.next;
         {
-            self.check_target(view, geometry, fill, &mut copper, target, found);
-            spent = spent.saturating_add(self.pairs(target.membership));
-            self.next += 1;
+            let this = &*self;
+            let mut copper: Option<BoardCopper<'_>> = None;
+            let mut spent = 0usize;
+            while spent < budget.max(1)
+                && let Some(target) = this.targets.get(next)
+            {
+                this.check_target(view, geometry, fill, &mut copper, target, found);
+                spent = spent.saturating_add(this.pairs(target.membership));
+                next += 1;
+            }
         }
+        self.next = next;
         self.next >= self.targets.len()
     }
 
@@ -246,7 +252,7 @@ impl ViaCountCheck {
     /// `ViaCountUnavailable` whenever measurement is blocked by shorts, pours, loops, or
     /// incomplete routing.
     fn check_target<'a>(
-        &self,
+        &'a self,
         view: BoardView<'a>,
         geometry: &'a BoardGeometry,
         fill: Option<&Arc<Fill>>,
@@ -276,7 +282,7 @@ impl ViaCountCheck {
             RatsnestSummary::Ready(_) => {}
         }
 
-        let copper = copper_cache.get_or_insert_with(|| BoardCopper::from_geometry(view, geometry, fill.cloned()));
+        let copper = copper_cache.get_or_insert_with(|| BoardCopper::from_geometry(view, geometry, fill.cloned(), &self.target_items));
         let primary_persistent = target.persistent_nets.first().copied();
         let mut topology = match graph::topology_in(copper, target.membership, primary_persistent, ZoneCopper::TouchedFillOrOutline) {
             Ok(topology) => topology,

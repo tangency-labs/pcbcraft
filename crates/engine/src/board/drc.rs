@@ -825,7 +825,7 @@ impl BoardView<'_> {
         let mut drills = holes::HoleCheck::new(self, &geometry, holes, &effective.hole_spacing);
         while !drills.step(&geometry, 4096, &mut found) {}
         let mut via_counts = via_count::ViaCountCheck::new(self, &geometry, members, ratsnest_summary);
-        while !via_counts.step(self, &geometry, fill.as_ref(), 4096, &mut found) {}
+        while !via_counts.step(self, &geometry, fill.as_ref(), usize::MAX, &mut found) {}
 
         found.finish(self, effective, class_rules)
     }

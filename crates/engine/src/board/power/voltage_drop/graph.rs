@@ -454,30 +454,24 @@ pub(crate) struct BoardCopper<'a> {
     arcs: BTreeMap<Uuid, &'a ArcTrack>,
     vias: BTreeMap<Uuid, &'a Via>,
     /// Indices of the non-mechanical geometry items of each intended net membership, ascending.
-    by_membership: BTreeMap<usize, Vec<usize>>,
+    by_membership: std::borrow::Cow<'a, BTreeMap<usize, Vec<usize>>>,
     /// Every authored zone's outline, built by [`BoardCopper::outlines`] when a net without a
     /// current fill first needs [`ZoneCopper::TouchedFillOrOutline`] contacts.
     outlines: OnceCell<Vec<ZoneOutline<'a>>>,
 }
 
 impl<'a> BoardCopper<'a> {
-    /// Index non-mechanical items by intended net membership for fast per-net topology lookups.
-    fn index_memberships(geometry: &BoardGeometry) -> BTreeMap<usize, Vec<usize>> {
+    /// Build the board geometry and indexes once; refuses a board whose geometry is invalid.
+    pub(crate) fn prepare(view: BoardView<'a>) -> Result<Self, CommandError> {
+        #[cfg(test)]
+        PREPARED.with(|count| count.set(count.get() + 1));
+        let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
         let mut by_membership: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (index, item) in geometry.items.iter().enumerate().filter(|(_, item)| !item.mechanical) {
             for &net in &item.intended_nets {
                 by_membership.entry(net).or_default().push(index);
             }
         }
-        by_membership
-    }
-
-    /// Build the board geometry and indexes once; refuses a board whose geometry is invalid.
-    pub(crate) fn prepare(view: BoardView<'a>) -> Result<Self, CommandError> {
-        #[cfg(test)]
-        PREPARED.with(|count| count.set(count.get() + 1));
-        let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
-        let by_membership = Self::index_memberships(&geometry);
         Ok(Self {
             view,
             fill: view.filled_zones().and_then(|result| result.ok()),
@@ -485,18 +479,22 @@ impl<'a> BoardCopper<'a> {
             arcs: view.arc_tracks().iter().map(|arc| (arc.id, arc)).collect(),
             vias: view.vias().iter().map(|via| (via.id, via)).collect(),
             geometry: CopperGeometry::Owned(geometry),
-            by_membership,
+            by_membership: std::borrow::Cow::Owned(by_membership),
             outlines: OnceCell::new(),
         })
     }
 
-    /// Reuse board geometry and optional zone fill already prepared by the caller (such as DRC).
+    /// Reuse board geometry, optional zone fill and the caller's index of non-mechanical item
+    /// indices per membership (ascending, as [`Self::prepare`] builds it) already prepared by
+    /// the caller (such as DRC). Only memberships in that index can be examined.
     pub(in crate::board) fn from_geometry(
         view: BoardView<'a>,
         geometry: &'a BoardGeometry,
         fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
+        by_membership: &'a BTreeMap<usize, Vec<usize>>,
     ) -> Self {
-        let by_membership = Self::index_memberships(geometry);
+        #[cfg(test)]
+        PREPARED.with(|count| count.set(count.get() + 1));
         Self {
             view,
             fill,
@@ -504,7 +502,7 @@ impl<'a> BoardCopper<'a> {
             arcs: view.arc_tracks().iter().map(|arc| (arc.id, arc)).collect(),
             vias: view.vias().iter().map(|via| (via.id, via)).collect(),
             geometry: CopperGeometry::Borrowed(geometry),
-            by_membership,
+            by_membership: std::borrow::Cow::Borrowed(by_membership),
             outlines: OnceCell::new(),
         }
     }
