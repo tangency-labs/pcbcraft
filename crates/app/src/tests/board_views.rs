@@ -5,7 +5,7 @@ use pcbcraft_engine::{persistence::encode_documents, schematic::Point};
 
 /// Create a resolved starter placement through the same engine commands as MCP. Panels are
 /// closed so point clicks exercise the canvas instead of an overlaid card.
-pub(super) fn board_harness<'a>() -> Harness<'a, PcbApp> {
+pub(crate) fn board_harness<'a>() -> Harness<'a, PcbApp> {
     let mut h = harness();
     h.set_size(egui::vec2(1400.0, 900.0));
     resistor_with_board_at_origin(&mut h);

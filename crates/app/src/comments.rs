@@ -4,10 +4,13 @@
 use egui::{Rect, Ui};
 use pcbcraft_chrome::{controls, properties, shell, units::Unit, workspace};
 use pcbcraft_engine::{
-    BoardTarget, Project, Session, SheetTarget,
-    board::{correspondence::Source, view::BoardView},
+    Project, Session, SheetTarget,
+    board::{
+        correspondence::Source,
+        view::{BoardTarget, BoardView},
+    },
     review_comments::{self, MAX_AUTHOR, MAX_TEXT, Object, PadAddress, PinAddress, Place, Reply},
-    schematic::{Point, parse_symbol_id},
+    schematic::Point,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -117,8 +120,7 @@ impl Default for Comments {
 /// The name of an object, or `None` when it no longer exists.
 fn object_name(project: &Project, object: &Object) -> Option<String> {
     let symbol = |id: &str| {
-        let ordinal = parse_symbol_id(id)?;
-        let placed = project.sheets().find_map(|sheet| project.for_sheet(sheet.target)?.symbols().iter().find(|s| s.ordinal == ordinal).cloned())?;
+        let placed = project.sheets().find_map(|sheet| project.for_sheet(sheet.target)?.symbols().iter().find(|s| s.id() == id).cloned())?;
         let name = placed.display_reference(&project.reference(&placed));
         Some(if name.is_empty() { id.to_owned() } else { name })
     };

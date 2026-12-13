@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::{board_harness, click, same_frame_click};
+use crate::tests::{board_views::board_harness, click, same_frame_click};
 use egui_kittest::{Harness, kittest::Queryable};
 
 /// Put a comment on the fixture's footprint and open the card.
@@ -7,7 +7,7 @@ fn commented<'a>() -> Harness<'a, PcbApp> {
     let mut h = board_harness();
     let app = h.state_mut();
     let board = app.session.project().and_then(Project::board_target).unwrap().board;
-    let footprint = app.session.project().unwrap().board_view(app.views.active.board.target.unwrap()).unwrap().footprint_ids()[0].clone();
+    let footprint = app.session.project().unwrap().board_view(app.views.active.board.target.unwrap()).unwrap().footprint_ids().next().unwrap();
     let params = json!({"board":board,"object":{"footprint":footprint},"text":"Move this closer","author":"Ada"});
     assert!(app.run_comment(review_comments::ADD, params), "{:?}", app.message);
     app.comments.open = true;
@@ -76,7 +76,7 @@ fn a_new_comment_attaches_to_the_selection_or_the_clicked_spot() {
     let mut h = commented();
     click(&mut h, "Add comment…");
     h.get_by_label("Click an object or a spot on the canvas");
-    let footprint = h.state().session.project().unwrap().board_view(h.state().views.active.board.target.unwrap()).unwrap().footprint_ids()[0].clone();
+    let footprint = h.state().session.project().unwrap().board_view(h.state().views.active.board.target.unwrap()).unwrap().footprint_ids().next().unwrap();
     let camera = &h.state().views.active.camera;
     let canvas = camera.schematic_rect().unwrap();
     // An empty part of the canvas, clear of the cards and the footprint.
@@ -121,7 +121,7 @@ fn a_refused_comment_keeps_the_typed_text() {
 fn a_deleted_object_stays_listed_as_missing() {
     let mut h = commented();
     let board = h.state().views.active.board.target.unwrap();
-    let footprint = h.state().session.project().unwrap().board_view(board).unwrap().footprint_ids()[0].clone();
+    let footprint = h.state().session.project().unwrap().board_view(board).unwrap().footprint_ids().next().unwrap();
     let revision = h.state().session.revision();
     h.state_mut().run(pcbcraft_engine::DELETE_FOOTPRINTS, &json!({"footprints":[footprint],"expected_revision":revision}));
     h.run();
