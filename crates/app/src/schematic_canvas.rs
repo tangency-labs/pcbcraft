@@ -697,12 +697,8 @@ pub(crate) fn show(
         if preview_selection || moving_items {
             preview_nc_symbols.extend(selected.symbols.iter().cloned());
             preview_nc_attachments.extend(selected.no_connects.iter().cloned());
-            let selected_wire_ends: std::collections::BTreeSet<_> = project
-                .wires()
-                .iter()
-                .filter(|w| selected.wires.contains(&w.id()))
-                .flat_map(|w| w.endpoints())
-                .collect();
+            let selected_wire_ends: std::collections::BTreeSet<_> =
+                project.wires().iter().filter(|w| selected.wires.contains(&w.id())).flat_map(|w| w.endpoints()).collect();
             for (target, _, _) in project.wire_end_marks() {
                 if target.endpoint().is_some_and(|end| selected_wire_ends.contains(&end)) {
                     preview_nc_attachments.insert(pcbcraft_engine::no_connect::Attachment::WireEnd(target));

@@ -731,20 +731,8 @@ fn pcb_board_move_hatches_follower_footprint_and_carried_track_when_enabled() {
         let board = project.boards().next().unwrap();
         let fps: Vec<_> = board.footprints().collect();
         assert!(fps.len() >= 2, "routable board needs two footprints");
-        let top = board
-            .layers()
-            .into_iter()
-            .find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
-            .unwrap()
-            .id
-            .to_string();
-        let silk = board
-            .layers()
-            .into_iter()
-            .find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Silkscreen)
-            .unwrap()
-            .id
-            .to_string();
+        let top = board.layers().into_iter().find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper).unwrap().id.to_string();
+        let silk = board.layers().into_iter().find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Silkscreen).unwrap().id.to_string();
         (
             fps[0].id.clone(),
             fps[0].pads.iter().find(|p| p.number == "1").unwrap().center,
@@ -880,15 +868,9 @@ fn schematic_no_connect_markers_hatch_in_move_and_paste_when_enabled() {
 
     // Place two resistors: R1 at (0, 0) (moved/copied) and R2 at (-20.32 mm, 0) (stationary).
     let rev = h.state().session.revision();
-    h.state_mut().run(
-        pcbcraft_engine::PLACE_SYMBOL,
-        &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":rev}),
-    );
+    h.state_mut().run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":rev}));
     let rev = h.state().session.revision();
-    h.state_mut().run(
-        pcbcraft_engine::PLACE_SYMBOL,
-        &json!({"definition":"resistor","x_nm":-20_320_000,"y_nm":0,"expected_revision":rev}),
-    );
+    h.state_mut().run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":-20_320_000,"y_nm":0,"expected_revision":rev}));
     assert_eq!(h.state().message, None);
     let (r1_id, r1_part, r1_pin, r2_part, r2_pin) = {
         let project = h.state().session.project().unwrap();
@@ -898,15 +880,9 @@ fn schematic_no_connect_markers_hatch_in_move_and_paste_when_enabled() {
         (r1.id(), r1.component_id(), r1.pins()[0], r2.component_id(), r2.pins()[0])
     };
     let rev = h.state().session.revision();
-    h.state_mut().run(
-        pcbcraft_engine::no_connect::SET,
-        &json!({"target":{"part":r1_part,"terminal":"1"},"marked":true,"expected_revision":rev}),
-    );
+    h.state_mut().run(pcbcraft_engine::no_connect::SET, &json!({"target":{"part":r1_part,"terminal":"1"},"marked":true,"expected_revision":rev}));
     let rev = h.state().session.revision();
-    h.state_mut().run(
-        pcbcraft_engine::no_connect::SET,
-        &json!({"target":{"part":r2_part,"terminal":"1"},"marked":true,"expected_revision":rev}),
-    );
+    h.state_mut().run(pcbcraft_engine::no_connect::SET, &json!({"target":{"part":r2_part,"terminal":"1"},"marked":true,"expected_revision":rev}));
     assert_eq!(h.state().message, None);
     h.run();
 
@@ -1023,10 +999,7 @@ fn schematic_pasted_hierarchical_label_hatches_when_enabled() {
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().run("project.new", &json!({}));
     let rev = h.state().session.revision();
-    h.state_mut().run(
-        pcbcraft_engine::hierarchy::ADD_LABEL,
-        &json!({"name":"SIGNAL","direction":"input","x_nm":0,"y_nm":0,"expected_revision":rev}),
-    );
+    h.state_mut().run(pcbcraft_engine::hierarchy::ADD_LABEL, &json!({"name":"SIGNAL","direction":"input","x_nm":0,"y_nm":0,"expected_revision":rev}));
     assert_eq!(h.state().message, None);
     h.run();
     h.state_mut().views.active.camera.set_zoom(2.0);

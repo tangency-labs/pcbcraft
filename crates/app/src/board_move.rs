@@ -418,8 +418,7 @@ impl PcbApp {
                     state.preview_tracks.insert(arc.id);
                 }
             }
-            let orig_vias: std::collections::BTreeMap<_, _> =
-                orig_board.vias().iter().map(|v| (v.id, (v.at, v.diameter_nm, v.drill_nm))).collect();
+            let orig_vias: std::collections::BTreeMap<_, _> = orig_board.vias().iter().map(|v| (v.id, (v.at, v.diameter_nm, v.drill_nm))).collect();
             for via in board.vias() {
                 if orig_vias.get(&via.id) != Some(&(via.at, via.diameter_nm, via.drill_nm)) {
                     state.preview_tracks.insert(via.id);

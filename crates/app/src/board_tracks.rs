@@ -2570,13 +2570,7 @@ fn paint_draft_groups(
         }
     };
     paint_copper_group(painter, groups.deferred_tail_segments, &groups.deferred_tail_vias, true, PreviewState::DeferredDimmed);
-    paint_copper_group(
-        painter,
-        groups.active_preview_segments,
-        &groups.active_preview_vias,
-        true,
-        PreviewState::commit(hatch_unconfirmed_previews),
-    );
+    paint_copper_group(painter, groups.active_preview_segments, &groups.active_preview_vias, true, PreviewState::commit(hatch_unconfirmed_previews));
     paint_copper_group(painter, groups.fixed_segments, &groups.fixed_vias, true, PreviewState::Solid);
 }
 

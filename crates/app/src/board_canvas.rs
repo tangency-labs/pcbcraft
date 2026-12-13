@@ -863,8 +863,7 @@ pub(super) fn show(
                 shown.is_some_and(|draft| draft.footprint == footprint.id)
                     || state.reference_drag.as_ref().or(out.reference_edit.as_ref()).is_some_and(|draft| draft.footprint == footprint.id)
                     || (hatch_unconfirmed_previews
-                        && ((state.preview_selection && state.selection.contains(&footprint.id))
-                            || state.preview_footprints.contains(&footprint.id)))
+                        && ((state.preview_selection && state.selection.contains(&footprint.id)) || state.preview_footprints.contains(&footprint.id)))
             },
             |footprint| {
                 state.selection.contains(&footprint.id) || selected_reference.as_ref() == Some(&footprint.id) || highlighted.contains(&footprint.id)

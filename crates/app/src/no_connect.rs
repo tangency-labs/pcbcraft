@@ -269,13 +269,7 @@ pub(super) fn paint(
         }
         let attachment = Attachment::WireEnd(target.clone());
         let hatched = hatch_unconfirmed_previews && preview_attachments.contains(&attachment);
-        cross(
-            painter,
-            center,
-            camera.unit_step(),
-            if conflict { Tokens::drawing().error } else { Tokens::drawing().schematic_no_connect },
-            hatched,
-        );
+        cross(painter, center, camera.unit_step(), if conflict { Tokens::drawing().error } else { Tokens::drawing().schematic_no_connect }, hatched);
         if selected.no_connects.contains(&attachment) {
             selection_outline(painter, center, camera.unit_step(), Tokens::drawing().accent);
         } else if highlighted.no_connects.contains(&attachment) {

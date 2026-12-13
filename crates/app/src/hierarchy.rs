@@ -274,9 +274,7 @@ pub(super) fn paint(
         let at = moving.filter(|(kind, id, _)| *kind == Kind::Label && *id == Some(label.id)).and_then(|(_, _, at)| at).unwrap_or(label.at);
         let color = if selected == Some((Kind::Label, label.id)) { tokens.accent } else { tokens.schematic_wire };
         let hatched = hatch_unconfirmed_previews
-            && (moving_this
-                || preview_items.contains(&(Kind::Label, label.id))
-                || (preview_selection && selected == Some((Kind::Label, label.id))));
+            && (moving_this || preview_items.contains(&(Kind::Label, label.id)) || (preview_selection && selected == Some((Kind::Label, label.id))));
         paint_label_with_state(
             painter,
             camera.screen(at, rect),
@@ -1115,18 +1113,7 @@ mod tests {
         let tool = Tool::Hierarchy { kind: Kind::Label, id: None, offset: Vec2::ZERO, revision: 0, held: false };
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400., 300.));
-            paint(
-                ui.painter(),
-                rect,
-                &Camera::default(),
-                &project,
-                Some(&tool),
-                Some(rect.center()),
-                None,
-                false,
-                false,
-                &Default::default(),
-            );
+            paint(ui.painter(), rect, &Camera::default(), &project, Some(&tool), Some(rect.center()), None, false, false, &Default::default());
         });
         output.textures_delta.clear();
         pcbcraft_chrome::theme::apply(&ctx, true);
