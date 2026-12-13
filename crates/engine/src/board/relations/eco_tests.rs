@@ -384,11 +384,7 @@ fn a_eco_locked_removal_previews_with_relations_and_remap_choices_and_applies_re
     // rather than failing early on the locked removal.
     run(&mut s, crate::DELETE_SYMBOL, json!({"symbol":locked_symbol})).unwrap();
     let err = unchanged(&mut s, |s| {
-        run(
-            s,
-            update::PREVIEW_UPDATE,
-            json!({"remap_choices":[{"relation":Uuid::from_u128(27),"pick":1,"choice":{"kind":"keep_lost"}}]}),
-        )
+        run(s, update::PREVIEW_UPDATE, json!({"remap_choices":[{"relation":Uuid::from_u128(27),"pick":1,"choice":{"kind":"keep_lost"}}]}))
     });
     assert!(err.to_string().contains("no relation can use these remap choices"), "{err}");
     s.apply("edit.undo", &Value::Null).unwrap();
@@ -420,11 +416,7 @@ fn a_eco_locked_removal_previews_with_relations_and_remap_choices_and_applies_re
 
     // 2. Preview with explicit remap_choices also succeeds despite the locked removal,
     // and excluding the locked removal applies the remaining changes with that choice.
-    let with_choice = preview(
-        &mut s,
-        json!({"remap_choices":[{"relation":rel_0,"pick":1,"choice":{"kind":"keep_lost"}}]}),
-        &CHECKED,
-    );
+    let with_choice = preview(&mut s, json!({"remap_choices":[{"relation":rel_0,"pick":1,"choice":{"kind":"keep_lost"}}]}), &CHECKED);
     assert_eq!(with_choice["relation_detail"]["remaps"], json!([]));
     assert_eq!(with_choice["relation_detail"]["losses"].as_array().unwrap().len(), 2);
     let err = unchanged(&mut s, |s| {

@@ -261,10 +261,14 @@ impl Session {
                 Some(_) if snapshot.board.relations.is_none() && choices.is_empty() => Payload::LegacyLazy,
                 Some(selected) => {
                     use sha2::{Digest, Sha256};
-                    let intent = serde_json::to_vec(
-                        &json!({"project":target.project,"board":target.board,"source":proposed.source,"choices":&choices,"exclude_changes":excluded}),
-                    )
-                    .map_err(relations::commands::invalid)?;
+                    let key = json!({
+                        "project": target.project,
+                        "board": target.board,
+                        "source": proposed.source,
+                        "choices": &choices,
+                        "exclude_changes": excluded,
+                    });
+                    let intent = serde_json::to_vec(&key).map_err(relations::commands::invalid)?;
                     let next = if selected == &proposed {
                         apply_candidate_for_preview(&snapshot, &accepted, &proposed).map_err(CommandError::InvalidParams)?
                     } else {
