@@ -1472,19 +1472,28 @@ fn contour_edges_meet(u: ContourEdge, v: ContourEdge) -> bool {
 fn neighbours_cross(edge: ContourEdge, next: ContourEdge, corners: &[Point]) -> bool {
     /// Meeting points closer than this to a corner are that corner after rounding.
     const CORNER_TOLERANCE_NM: f64 = 1000.;
+    /// Circles whose centres and radii differ by less than this are one circle: an arc's ends may
+    /// lie a nanometre apart in radius.
+    const SAME_CIRCLE_NM: f64 = 2.;
     let corner = next.start();
     let resolve = super::arc::geometry::ArcGeometry::from_edge;
     let apart = |(x, y): (f64, f64)| corners.iter().all(|at| (x - at.x_nm as f64).hypot(y - at.y_nm as f64) > CORNER_TOLERANCE_NM);
     let on_arc = |arc: &super::arc::geometry::ArcGeometry, (x, y): (f64, f64)| arc.contains_angle((y - arc.center().1).atan2(x - arc.center().0));
-    // A line through the corner meets the arc's circle at one more point.
+    // The corner lies only within a nanometre of the circle, so both meeting points are solved.
     let line_meets_arc = |far: Point, arc: ArcEdge| {
         let Ok(arc) = resolve(arc) else { return true };
         let (cx, cy) = arc.center();
         let (x, y) = (corner.x_nm as f64, corner.y_nm as f64);
         let (dx, dy) = ((far.x_nm - corner.x_nm) as f64, (far.y_nm - corner.y_nm) as f64);
-        let along = -2. * ((x - cx) * dx + (y - cy) * dy) / (dx * dx + dy * dy);
-        let at = (x + along * dx, y + along * dy);
-        (0. ..=1.).contains(&along) && apart(at) && on_arc(&arc, at)
+        let (squared, half) = (dx * dx + dy * dy, (x - cx) * dx + (y - cy) * dy);
+        let from_center = (x - cx).hypot(y - cy);
+        let root = (half * half - squared * (from_center - arc.radius()) * (from_center + arc.radius())).sqrt();
+        // No real root, so no meeting point, when the line passes the circle.
+        [-root, root].into_iter().filter(|root| !root.is_nan()).any(|root| {
+            let along = (root - half) / squared;
+            let at = (x + along * dx, y + along * dy);
+            (0. ..=1.).contains(&along) && apart(at) && on_arc(&arc, at)
+        })
     };
     match (edge, next) {
         // Straight neighbours only overlap when the second runs back along the first.
@@ -1498,15 +1507,18 @@ fn neighbours_cross(edge: ContourEdge, next: ContourEdge, corners: &[Point]) -> 
             let ((ax, ay), (bx, by)) = (first.center(), second.center());
             let (dx, dy) = (bx - ax, by - ay);
             let distance = dx.hypot(dy);
-            if distance <= CORNER_TOLERANCE_NM {
+            let (r, s) = (first.radius(), second.radius());
+            if distance <= SAME_CIRCLE_NM && (r - s).abs() <= SAME_CIRCLE_NM {
                 // Both run on one circle: on from the corner until a full turn, or straight back.
                 return first.direction() != second.direction() || first.sweep() + second.sweep() > std::f64::consts::TAU + 1e-6;
             }
-            // The circles' other meeting point mirrors the corner over the line of centres.
-            let (x, y) = (corner.x_nm as f64 - ax, corner.y_nm as f64 - ay);
-            let along = (x * dx + y * dy) / (distance * distance);
-            let at = (ax + 2. * along * dx - x, ay + 2. * along * dy - y);
-            apart(at) && on_arc(&first, at) && on_arc(&second, at)
+            // The circles meet at two points mirrored over the line of centres, or not at all.
+            let along = (distance + (r - s) * (r + s) / distance) / 2.;
+            let aside = ((r - along) * (r + along)).sqrt();
+            [-aside, aside].into_iter().filter(|aside| !aside.is_nan()).any(|aside| {
+                let at = (ax + (along * dx - aside * dy) / distance, ay + (along * dy + aside * dx) / distance);
+                apart(at) && on_arc(&first, at) && on_arc(&second, at)
+            })
         }
     }
 }

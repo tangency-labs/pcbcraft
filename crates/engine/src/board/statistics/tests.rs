@@ -217,6 +217,19 @@ fn crossing_neighbours_have_no_area() {
     let halves = [p(0, 0), p(20, 0)];
     let both = json!([arc(0, p(10, 0), "clockwise"), arc(1, p(10, 0), "clockwise")]);
     close(area(&halves, both), std::f64::consts::PI * 100. * 1e12);
+
+    // An arc's ends may differ by a nanometre in radius. The line after this one passes just
+    // outside its circle; a corner exactly on the circle makes the same line cross it.
+    let nm = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    let beside = |x: i64| {
+        let points = [nm(0, -MM), nm(x, 0), nm(999_991, -10_000), nm(2 * MM, -10_000), nm(2 * MM, -2 * MM), nm(0, -2 * MM)];
+        area(&points, json!([arc(0, p(0, 0), "clockwise")]))
+    };
+    assert!(beside(MM + 1)["value"].is_number(), "{}", beside(MM + 1));
+    assert_eq!(beside(MM)["unavailable"], "A curved Board Outline drawing crosses itself.");
+    // Two arcs on nearly the same circle that meet only at their corners.
+    let sliver = area(&[nm(0, -MM), nm(0, MM)], json!([arc(0, p(0, 0), "clockwise"), arc(1, nm(500, 0), "counterclockwise")]));
+    assert!(sliver["value"].is_number(), "{sliver}");
 }
 
 /// Holes whose sizes round to one tool in the drill files share a row.

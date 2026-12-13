@@ -2932,6 +2932,20 @@ fn statistics_jump_in_the_window_they_opened_from() {
     assert_eq!(center(&h, main), before, "the schematic stays");
     let board = &h.state().views.view(child).unwrap().board;
     assert_eq!(board.tracks.selected.iter().map(ToString::to_string).collect::<Vec<_>>(), [via]);
+
+    // Closing the window closes its report, and the report no longer has a view to change.
+    let drawn = h.state().views.active.id();
+    h.state_mut().views.bind(child);
+    h.state_mut().open_statistics();
+    h.state_mut().views.bind(drawn);
+    let Dialog::Statistics(report) = &h.state().dialog else { panic!("no report") };
+    let report = report.clone();
+    assert_eq!(h.state().window_dialog_host(), Some(HostId(1)), "the other window's commands wait");
+    let ctx = h.ctx.clone();
+    h.state_mut().close_editor_host(HostId(1), &ctx);
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+    let row = report.rows.iter().find(|row| row.key == "smallest_drill").unwrap();
+    assert!(!h.state_mut().show_feature(&report, row));
 }
 
 /// A Via tool click inside zones of two nets in a detached PCB window opens the net menu in that

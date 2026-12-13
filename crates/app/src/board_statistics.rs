@@ -140,9 +140,9 @@ impl PcbApp {
     }
 
     /// Select and frame the objects of a smallest feature in the view the window opened from.
-    /// Returns whether `row` has a position to show.
+    /// Returns whether `row` has a position to show and that view is still open.
     pub(super) fn show_feature(&mut self, report: &Report, row: &Row) -> bool {
-        let Some(at) = row.at else { return false };
+        let Some(at) = row.at.filter(|_| self.views.view(report.view).is_some()) else { return false };
         let drawn = self.views.active.id();
         self.views.bind(report.view);
         self.focus_reported_items(at, report.board, &row.items);
