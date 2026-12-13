@@ -173,7 +173,7 @@ fn track_ends_follow_the_arranged_pads() {
 fn an_arrangement_that_loses_a_gap_can_be_previewed() {
     use crate::board::relations::{commands, tests as relations};
     let mut s = relations::fixture(false);
-    let (a, b) = (relations::pick(&mut s, 1, "pad.edge", Some("1")), relations::pick(&mut s, 2, "pad.edge", Some("1")));
+    let (a, b) = (relations::pick(&mut s, 0, "pad.edge", Some("1")), relations::pick(&mut s, 1, "pad.edge", Some("1")));
     let gap = relations::add(&mut s, "gap", a, b);
     let parts: Vec<_> = s.project().unwrap().board.footprints()[..2].iter().map(|f| format!("footprint-{}", f.id)).collect();
     let params =
