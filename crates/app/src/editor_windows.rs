@@ -577,6 +577,9 @@ impl PcbApp {
                     self.views.bind(view);
                 }
             }
+            Dialog::ReplaceText(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::WireCleanup(edit) => {
                 self.views.bind(edit.source.view());
             }

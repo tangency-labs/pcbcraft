@@ -113,6 +113,7 @@ mod recovery_offer;
 mod render_workspace;
 #[cfg(not(target_arch = "wasm32"))]
 pub use render_workspace::snapshot as board_snapshot;
+mod replace_text;
 mod requirement_input;
 mod ribbon;
 mod rule_diagram;
@@ -375,6 +376,8 @@ enum Dialog {
     MergeSheet(Box<sheet_split::MergeEdit>),
     /// A captured before/after review of rerouting the selected schematic wires.
     WireCleanup(Box<wire_cleanup::Edit>),
+    /// A search through schematic text with the changes it would make, before they are applied.
+    ReplaceText(Box<replace_text::Edit>),
     NetLabel(Box<net_labels::Edit>),
     Text(Box<sheet_text::Edit>),
     /// Chooses and pins a package independently of board placement.
@@ -3264,6 +3267,10 @@ impl PcbApp {
                 self.leave_sheet();
                 return;
             }
+            if self.keymap.consume(ctx, keymap::SCHEMATIC_FIND_REPLACE) {
+                self.begin_replace_text();
+                return;
+            }
             if self.keymap.consume(ctx, keymap::SCHEMATIC_ADD_GLOBAL_LABEL) {
                 self.begin_net_label(pcbcraft_engine::net_labels::Style::Global);
                 return;
@@ -3545,6 +3552,7 @@ impl PcbApp {
             Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
             Dialog::MergeSheet(edit) => self.merge_sheet_dialog(ctx, edit),
             Dialog::WireCleanup(edit) => self.wire_cleanup_dialog(ctx, edit),
+            Dialog::ReplaceText(edit) => self.replace_text_dialog(ctx, edit),
             Dialog::NetLabel(edit) => self.net_label_dialog(ctx, *edit),
             Dialog::Text(edit) => self.text_dialog(ctx, *edit),
             Dialog::SaveChanges(then) => self.save_changes_dialog(ctx, then),

@@ -69,6 +69,7 @@ pub const SCHEMATIC_EDIT: &str = "schematic.edit";
 pub const SCHEMATIC_DATASHEET: &str = "schematic.datasheet";
 pub const SCHEMATIC_NO_CONNECT: &str = "schematic.no_connect";
 pub const SCHEMATIC_LEAVE_SHEET: &str = "schematic.leave_sheet";
+pub const SCHEMATIC_FIND_REPLACE: &str = "schematic.find_replace";
 
 // Board
 pub const BOARD_ROUTE: &str = "board.route";
@@ -332,6 +333,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(SCHEMATIC_DATASHEET, "Schematic", "Open component datasheet", &["D"], Scope::Schematic),
     spec(SCHEMATIC_NO_CONNECT, "Schematic", "Mark no connect", &["Q"], Scope::Schematic),
     spec(SCHEMATIC_LEAVE_SHEET, "Schematic", "Leave sheet", &["Alt+Backspace"], Scope::Schematic),
+    spec(SCHEMATIC_FIND_REPLACE, "Schematic", "Find and replace", &["Ctrl+Alt+F"], Scope::Schematic),
     // Board
     spec(BOARD_ROUTE, "Board", "Route track", &["X"], Scope::Board),
     spec(BOARD_VIA, "Board", "Place via", &["Ctrl+Shift+X"], Scope::Board),

@@ -4,7 +4,8 @@ Find and Replace changes text in net labels, hierarchical labels, text notes,
 part values and component fields, on one sheet or on all of them. Use it to
 rename a signal family such as `SPI1_` to `FLASH_` without opening every label.
 
-Choose **Find and Replace…** under **Modify** in the schematic ribbon.
+Choose **Find and Replace…** in the Modify menu of the schematic ribbon, or press
+**Ctrl+Alt+F**.
 
 1. Enter the text to find and the text to put in its place. An empty
    replacement removes the found text.
