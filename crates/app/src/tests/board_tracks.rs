@@ -5718,9 +5718,11 @@ fn select_matching_finds_every_via_of_one_size() {
     click(&mut h, "Select matching…");
     assert!(h.query_by_label("2 vias match.").is_some());
     assert!(h.query_by_label("This copper is not on one net.").is_some());
-    click(&mut h, "Drill: 0.3 mm");
+    h.get_by_label_contains("Drill: ").click();
+    h.run();
     assert!(h.query_by_label("3 vias match.").is_some(), "the count follows the choices");
-    click(&mut h, "Drill: 0.3 mm");
+    h.get_by_label_contains("Drill: ").click();
+    h.run();
     click(&mut h, "Select");
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().views.active.board.tracks.selected, same);
