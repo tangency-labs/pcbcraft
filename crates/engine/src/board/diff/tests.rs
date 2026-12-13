@@ -362,3 +362,29 @@ fn other_board_data_is_named_when_it_differs() {
     assert!(!diff.is_empty());
     assert_eq!(serde_json::to_value(&diff).unwrap()["also_changed"], json!(["rules"]));
 }
+
+/// A package chosen for a part that is not placed yet is a difference. Once the part is placed on
+/// one side only, its row accounts for the choice.
+#[test]
+fn a_package_choice_without_a_placement_is_named() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let bare = session.snapshot().unwrap();
+    let board = bare.board_target().unwrap();
+    let component = bare.components().next().unwrap().id();
+    let definition = crate::board::definition::basic_components("resistor-0402").unwrap();
+    let choice = json!({"component":component,"library":definition.library,"definition":definition.id,
+        "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}});
+    edit(&mut session, crate::ASSIGN_FOOTPRINT, choice);
+    let chosen = session.snapshot().unwrap();
+    for (before, after) in [(&bare, &chosen), (&chosen, &bare)] {
+        let diff = compare(before, after, board, 1).unwrap();
+        assert_eq!((diff.counts.clone(), diff.also_changed.clone()), (ChangeCounts::default(), vec![BoardData::PackageChoices]));
+        assert!(!diff.is_empty());
+    }
+    edit(&mut session, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":0}));
+    let placed = compare(&bare, session.project().unwrap(), board, 1).unwrap();
+    assert_eq!(placed.counts, ChangeCounts { added: 1, removed: 0, changed: 0 });
+    assert!(!placed.also_changed.contains(&BoardData::PackageChoices), "{:?}", placed.also_changed);
+}

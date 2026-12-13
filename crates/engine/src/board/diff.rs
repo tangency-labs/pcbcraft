@@ -259,9 +259,16 @@ fn other_data(before: &Board, after: &Board, renamed: bool) -> Vec<BoardData> {
         pad_override_format: _,
         by_component: _,
     } = before;
-    // A definition or choice that exists on one side only came or went with its placement.
+    // A definition that exists on one side only came or went with a placement or a choice.
     let definitions_differ = definitions.iter().any(|(key, old)| after.definitions.get(key).is_some_and(|new| new != old));
-    let choices_differ = assignments.iter().any(|(key, old)| after.assignments.get(key).is_some_and(|new| new != old));
+    // A choice that came or went with its part's placement is part of that row; one made before
+    // the part is placed has no row.
+    let placed = |board: &Board, component: &u64| board.by_component.contains_key(component);
+    let choices_differ =
+        assignments.keys().chain(after.assignments.keys()).any(|component| match (assignments.get(component), after.assignments.get(component)) {
+            (Some(old), Some(new)) => old != new,
+            _ => placed(before, component) == placed(after, component),
+        });
     // Converting the older rectangular outline creates the layer list; only two lists can differ.
     let drawing_layers_differ = matches!((drawings, &after.drawings), (Some(old), Some(new)) if old.layers != new.layers);
     [

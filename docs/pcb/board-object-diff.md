@@ -40,8 +40,9 @@ part that was not turned before reports `rotation` with only `after`.
 `via_protection`, `silkscreen_style`, `placement_origin`, `placement_dimensions`,
 `reference_intent`, `assembly_profiles`, `board_nets`, `accepted_connections`,
 `package_choices`, `footprint_definitions`, `drawing_layers` and `board_name`. An
-empty list means that all of it is equal. A package choice or footprint
-definition that only one version has is left out, as it came or went with its part.
+empty list means that all of it is equal. A package choice that came or went with
+its part's placement is left out, as is a footprint definition that only one
+version has.
 
 Callers can request 0 to 256 changes. The report keeps the first in ID order,
 placements last, and sets `truncated` if any were left out. A limit of zero asks
