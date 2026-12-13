@@ -1907,7 +1907,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_exact_lineage = board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage());
     if !curved_vocabulary && (board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT) != has_exact_lineage {
         return Err(
-            "board.json: exact reference review requires board format 84, 85, 86, 87, 88 or 89; format 84 requires at least one exact review".into()
+            "board.json: exact reference review requires board format 84, 85, 86, 87, 88 or 89; format 84 requires at least one exact review".into(),
         );
     }
     // Formats 69 and 75 require a zone minimum width; formats 80 and 82 to 89 also
@@ -2455,7 +2455,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if (driving_format && !has_driving) || (has_driving && !driving_format && !combined_island_area_format && !curved_vocabulary && !reference_format)
     {
         return Err(
-            "board.json: driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88 or 89, and format 80 requires a driving relation".into()
+            "board.json: driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88 or 89, and format 80 requires a driving relation"
+                .into(),
         );
     }
     let has_slanted = relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted);

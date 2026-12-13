@@ -874,11 +874,8 @@ fn tied_plane_persists_in_board_format_89_and_reverts_when_broken() {
 
     // Coexists with a format-88 solder mask rule under format 89, and reverts to 88 when the tie breaks.
     let values = json!(crate::board::rules::Values::default());
-    s.apply(
-        crate::SET_RULES,
-        &json!({"board":board,"expected_revision":s.revision(),"rules":values,"solder_mask":{"min_mask_sliver_nm":100_000}}),
-    )
-    .unwrap();
+    s.apply(crate::SET_RULES, &json!({"board":board,"expected_revision":s.revision(),"rules":values,"solder_mask":{"min_mask_sliver_nm":100_000}}))
+        .unwrap();
     let masked_tied_docs = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(format_of(&masked_tied_docs), TIED_PLANE_BOARD_FORMAT);
     assert!(relabel(&masked_tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/88").contains("outline_tie requires board format pcbcraft-board/89"));

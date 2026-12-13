@@ -1717,7 +1717,10 @@ fn minimum_width_with_an_unconnected_island_area_limit_selects_format_82() {
     };
     for header in ["pcbcraft-board/69", "pcbcraft-board/75"] {
         let error = with_header(&both, header);
-        assert!(error.contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88 or 89"), "{header}: {error}");
+        assert!(
+            error.contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88 or 89"),
+            "{header}: {error}"
+        );
     }
     let error = with_header(&both, "pcbcraft-board/73");
     assert!(error.contains("minimum width requires board format 69, 75, 80 or 82–89"), "{error}");
