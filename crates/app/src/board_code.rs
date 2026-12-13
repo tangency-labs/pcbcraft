@@ -73,8 +73,9 @@ impl Draft {
 }
 
 /// Show the settings and, below them, the printed size or the reason they cannot be applied.
-/// `scope` names the live targets of this copy of the form. Returns the code when it is valid.
-pub(super) fn form(ui: &mut Ui, draft: &mut Draft, view: BoardView<'_>, unit: Unit, scope: &str) -> Option<Code> {
+/// `centre` is where a placed code stands, so the size and text shown are the ones printed there,
+/// and `scope` names the live targets of this copy of the form. Returns the code when it is valid.
+pub(super) fn form(ui: &mut Ui, draft: &mut Draft, view: BoardView<'_>, centre: Option<Point>, unit: Unit, scope: &str) -> Option<Code> {
     properties::named_text_area(ui, "Text", &mut draft.content, format!("{scope}:text"), 2, MAX_CONTENT_BYTES);
     properties::named_text(ui, "Square", &mut draft.module, format!("{scope}:square"));
     let levels = [("low", "7%"), ("medium", "15%"), ("quartile", "25%"), ("high", "30%")].map(|(key, label)| (key, label.to_owned()));
@@ -85,7 +86,7 @@ pub(super) fn form(ui: &mut Ui, draft: &mut Draft, view: BoardView<'_>, unit: Un
         .on_hover_text("Prints the background, so the squares that must be dark stay bare board.");
     match draft.code(unit) {
         Ok(code) => {
-            let shown = view.resolved_code(&code, None);
+            let shown = view.resolved_code(&code, centre);
             if let Some(area) = shown.bounds(ORIGIN) {
                 let side = area.max.x_nm - area.min.x_nm;
                 let size = |length| units::label(length, unit);
@@ -115,7 +116,7 @@ pub(super) fn properties_form(
 ) -> Option<(&'static str, serde_json::Value)> {
     let key = ui.scope_id().with(("board_code", drawing.id, revision, unit.symbol()));
     let mut draft = ui.data_mut(|data| data.get_temp::<Draft>(key)).unwrap_or_else(|| Draft::from_code(saved, unit));
-    let code = form(ui, &mut draft, view, unit, "board_code_properties");
+    let code = form(ui, &mut draft, view, drawing.points.first().copied(), unit, "board_code_properties");
     properties::named_rotation(ui, &mut draft.rotation_deg, "board_code_properties:rotation");
     let rotation_deg = draft.rotation_deg;
     ui.data_mut(|data| data.insert_temp(key, draft));
@@ -206,7 +207,7 @@ impl PcbApp {
             let options: Vec<_> = layers.iter().map(|(id, name, _)| (id.as_str(), name.clone())).collect();
             let id = ui.scope_id().with("layer");
             properties::named_choice(ui, "Layer", id, &mut edit.layer, &options, "board_code:layer");
-            ready = form(ui, &mut edit.draft, view, edit.unit, "board_code");
+            ready = form(ui, &mut edit.draft, view, None, edit.unit, "board_code");
             if let Some(code) = &ready {
                 let shown = view.resolved_code(code, None);
                 let ink = shown.ink(ORIGIN);

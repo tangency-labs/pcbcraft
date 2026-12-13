@@ -149,3 +149,30 @@ fn properties_edits_a_placed_code() {
     expected.code.as_mut().unwrap().content = "B2".into();
     assert_eq!(second, expected);
 }
+
+/// Properties describes the code that is printed: the filled-in text where it fits, and the
+/// text as written where the larger code would leave the coordinate range.
+#[test]
+fn properties_describes_the_code_at_its_place() {
+    let mut h = board();
+    prepare(&mut h, "${BATCH}");
+    let cursor = at(&h, 0, 0);
+    click_canvas_at(&mut h, cursor);
+    click_canvas_at(&mut h, cursor);
+    let placed = placed(&h).unwrap();
+    let code = json!({"symbology":"qr","content":"${BATCH}","module_nm":5_000_000});
+    let apply = |h: &mut Harness<'_, PcbApp>, command: &str, mut params: serde_json::Value| {
+        params["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().run(command, &params);
+        assert_eq!(h.state().message, None);
+        h.run();
+    };
+    let long = "0123456789abcdef".repeat(12);
+    apply(&mut h, pcbcraft_engine::parameters::SET, json!({"scope":"project","name":"BATCH","value":long}));
+    for (x_nm, filled_in) in [(0, true), (900_000_000, false)] {
+        let points = [Point { x_nm, y_nm: 0 }];
+        apply(&mut h, pcbcraft_engine::SET_DRAWING, json!({"drawing":placed.id,"points":points,"closed":false,"code":code}));
+        assert_eq!(h.state().views.active.board.drawing.selected, Some(placed.id.to_string()));
+        assert_eq!(h.query_by_label_contains("Reads: 0123").is_some(), filled_in, "at {x_nm}");
+    }
+}
