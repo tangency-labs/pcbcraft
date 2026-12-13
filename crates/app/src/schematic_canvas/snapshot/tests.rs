@@ -212,21 +212,24 @@ fn names_far_from_their_owner_are_framed() {
         camera.frame_sheet(&project, None, rect, 4.0);
         (project, camera)
     };
-    for rotation in [0, 90, 180, 270] {
+    // The last name is a short variable for a long text.
+    for (rotation, written) in [(0, "FAR_AWAY"), (90, "FAR_AWAY"), (180, "FAR_AWAY"), (270, "FAR_AWAY"), (0, "${SIGNAL}")] {
         let mut session = sheet();
-        let label = json!({"name": "FAR_AWAY", "x_nm": 0, "y_nm": 20 * GRID_NM, "style": "local", "rotation": rotation, "text": text});
+        run(&mut session, pcbcraft_engine::parameters::SET, json!({"scope": "project", "name": "SIGNAL", "value": "W".repeat(100)}));
+        let label = json!({"name": written, "x_nm": 0, "y_nm": 20 * GRID_NM, "style": "local", "rotation": rotation, "text": text});
         run(&mut session, "schematic.place_net_label", label);
         let (project, camera) = framed(&session);
-        let label = project.net_labels().iter().find(|label| label.name == "FAR_AWAY").unwrap();
+        let label = project.net_labels().iter().find(|label| label.name == written).unwrap();
         let ctx = egui::Context::default();
         let mut name = None;
         shapes(ctx.run_ui(begin(&ctx), |ui| {
             let (at, step) = (camera.screen(label.at, rect), camera.unit_step());
             let (style, text) = (crate::net_labels::visual(label), crate::net_labels::visual_text(label, step));
-            name = pcbcraft_chrome::net_label::name_ink(ui.painter(), at, &label.name, style, rotation, step, text.as_ref());
+            name =
+                pcbcraft_chrome::net_label::name_ink(ui.painter(), at, &project.resolved_net_name(&label.name), style, rotation, step, text.as_ref());
         }));
         let bounds = name.unwrap().bounds;
-        assert!(rect.contains_rect(bounds), "label turned {rotation}: {bounds:?}");
+        assert!(rect.contains_rect(bounds), "{written} turned {rotation}: {bounds:?}");
     }
     let mut session = sheet();
     let symbol = session.project().unwrap().symbols()[0].id();
