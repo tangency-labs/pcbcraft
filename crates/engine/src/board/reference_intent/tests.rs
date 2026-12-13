@@ -147,7 +147,7 @@ fn reference_format_preserves_a_board_local_windowed_paste_override() {
     combined_doc["format"] = stock_doc["format"].clone();
     let mut ambiguous = combined.clone();
     ambiguous.insert(path, serde_json::to_vec(&combined_doc).unwrap());
-    assert!(decode_documents(&ambiguous).unwrap_err().contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89 or 94"));
+    assert!(decode_documents(&ambiguous).unwrap_err().contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90 or 94"));
     combined_doc.as_object_mut().unwrap().remove("reference_intent");
     assert_eq!(combined_doc, stock_doc);
     edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":{}}));
@@ -1051,4 +1051,20 @@ fn review_cannot_cross_resolutions_of_the_same_ambiguous_split() {
     assert_eq!(states(right.project().unwrap()), (Ready, Ready));
     edit(&mut right, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"review_reference_bindings":[default]}));
     assert_eq!(states(right.project().unwrap()), (Ready, Ready));
+}
+
+/// The dimension follow setting has no copper effect either: a board with an arc or a teardrop
+/// takes Keep layout, saves it beside that geometry and reopens to the same bytes.
+#[test]
+fn the_dimension_follow_setting_keeps_arcs_and_teardrops() {
+    for arc in [true, false] {
+        let (mut s, layers, _) = fixture();
+        let board = s.project().unwrap().board_target().unwrap().board;
+        add_retained_geometry(&mut s, board, layers[0], arc);
+        s.execute("pcb.set_dimension_follow", &json!({"mode":"keep_layout","expected_revision":s.revision()})).unwrap();
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        let reopened = decode_documents(&saved).unwrap();
+        assert!(reopened.boards().next().unwrap().keeps_layout(), "arc {arc}");
+        assert_eq!(encode_documents(reopened).unwrap(), saved, "arc {arc}");
+    }
 }

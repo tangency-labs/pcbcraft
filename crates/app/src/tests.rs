@@ -18,6 +18,7 @@ mod autosave;
 // The browser build has no Assistant, which both tests expect.
 #[cfg(not(target_arch = "wasm32"))]
 mod app_bar_utilities;
+mod board_arcs;
 mod board_colors;
 mod board_dimension;
 mod board_dimensions;

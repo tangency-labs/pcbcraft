@@ -73,6 +73,7 @@ pub mod reference_intent;
 pub mod region;
 pub(crate) mod relations;
 pub mod replication;
+pub mod round_corners;
 pub mod route;
 pub mod route_length;
 pub mod route_quality;
@@ -524,6 +525,8 @@ fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Poi
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Board {
     pub(crate) relations: Option<Arc<relations::Relations>>,
+    /// How a turn keeps the placement dimensions; saved only when not the default.
+    pub(crate) dimension_follow: relations::Follow,
     /// Board-local defaults, profiles and their reviewed sources are outside the physical stackup.
     pub(crate) reference_intent: Arc<reference_intent::StoredReferenceIntent>,
     pub(crate) local_nets: Arc<local_nets::LocalNets>,
@@ -568,6 +571,7 @@ impl Board {
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
         let Self {
             relations: _,
+            dimension_follow: _,
             reference_intent: _,
             local_nets,
             zones,
