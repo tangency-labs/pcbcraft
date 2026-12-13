@@ -354,8 +354,11 @@ and one-step Undo.
 The Track tool can also route on boards with circular copper.
 Walkaround and Shove treat arcs as fixed obstacles through the same route
 planner and validated track edit available to MCP. Ordinary straight-track and via
-selection/editing remain enabled beside arcs; direct arc picking and reshaping
-remain separate work in #779.
+selection and editing, including Drag Track, remain enabled beside arcs, and the canvas
+[selects and edits existing arcs](../pcb/circular-copper-records.md#editing-circular-tracks-in-pcb-layout):
+click and box selection, move, rotate, delete, clipboard, snapping and
+width/layer in Properties. Footprint transforms, copper locks and track merging
+still refuse boards containing arcs.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
 undo step and native save/reopen. Shared native track and via edits regenerate or
