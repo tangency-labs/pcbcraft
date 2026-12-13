@@ -380,7 +380,7 @@ fn edge_margin_window_drops_far_voids_and_cut_sides_only_pass() {
     assert_eq!(holed.boundary_distance_to_segment_nm(start, end, 32).unwrap(), SegmentBoundaryDistance::ExceededEdgeLimit);
     let window = local_window_box(search).unwrap();
     let mut budget = Budget::new(MAX_EDGE_MARGIN_BOOLEANS, None);
-    let windowed = local_window(&holed, &window, &mut budget).unwrap();
+    let windowed = local_window(&holed, &window, &mut budget).map_err(Stop::message).unwrap();
     assert_eq!(budget.remaining_booleans, MAX_EDGE_MARGIN_BOOLEANS - 1);
     let SegmentBoundaryDistance::Measured(side) = windowed.boundary_distance_to_segment_nm(start, end, 32).unwrap() else {
         panic!("the clipped window should keep only its own sides");
@@ -505,7 +505,7 @@ fn edge_margin_window_and_union_charge_boolean_budget_and_sample_cancellation() 
         })
         .collect();
     let mut budget = Budget::new(3, None);
-    let united = unite_regions(parts.clone(), &mut budget).unwrap().unwrap();
+    let united = unite_regions(parts.clone(), &mut budget).map_err(Stop::message).unwrap().unwrap();
     assert_eq!(budget.remaining_booleans, 0);
     assert!(!united.is_empty());
 
