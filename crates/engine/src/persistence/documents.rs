@@ -437,32 +437,35 @@ fn substitutes_pin_models(project: &Project) -> bool {
     project.assembly_variants().iter().any(|variant| variant.substitutions.values().any(|substitute| !substitute.resolved.models.is_empty()))
 }
 
+/// The authored data that each need a newer project envelope, oldest first.
+struct EnvelopeNeeds {
+    variants: bool,
+    pinned_models: bool,
+    source_settings: bool,
+    model_storage: bool,
+    variable_names: bool,
+    simulation_setup: bool,
+    class_thermal: bool,
+    page_references: bool,
+}
+
 /// Select the oldest current envelope that represents all authored data.
-fn project_write_format_for(
-    has_variants: bool,
-    has_pinned_models: bool,
-    has_source_settings: bool,
-    has_model_storage: bool,
-    has_variable_names: bool,
-    has_simulation_setup: bool,
-    has_class_thermal: bool,
-    has_page_references: bool,
-) -> &'static str {
-    if has_page_references {
+fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
+    if needs.page_references {
         PAGE_REFERENCE_PROJECT_FORMAT
-    } else if has_class_thermal {
+    } else if needs.class_thermal {
         CLASS_THERMAL_PROJECT_FORMAT
-    } else if has_simulation_setup {
+    } else if needs.simulation_setup {
         SIMULATION_SETUP_PROJECT_FORMAT
-    } else if has_variable_names {
+    } else if needs.variable_names {
         VARIABLE_NET_PROJECT_FORMAT
-    } else if has_model_storage {
+    } else if needs.model_storage {
         STORAGE_PROJECT_FORMAT
-    } else if has_source_settings {
+    } else if needs.source_settings {
         SIMULATION_PROJECT_FORMAT
-    } else if has_pinned_models {
+    } else if needs.pinned_models {
         MODEL_PROJECT_FORMAT
-    } else if has_variants {
+    } else if needs.variants {
         VARIANT_PROJECT_FORMAT
     } else {
         CURRENT_PROJECT_FORMAT
@@ -481,16 +484,16 @@ fn has_variable_net_names(project: &Project) -> bool {
 
 /// Select the entry-point writer generation for a snapshot.
 fn project_write_format(project: &Project) -> &'static str {
-    project_write_format_for(
-        !project.assembly_variants().is_empty(),
-        has_pinned_models(project),
-        project.components.values().any(|part| part.simulation_source.is_some()),
-        !project.model_storage.is_default(),
-        has_variable_net_names(project),
-        !project.simulation_setups.is_empty(),
-        project.net_classes.has_thermal(),
-        project.page_reference_settings.is_some(),
-    )
+    project_write_format_for(&EnvelopeNeeds {
+        variants: !project.assembly_variants().is_empty(),
+        pinned_models: has_pinned_models(project),
+        source_settings: project.components.values().any(|part| part.simulation_source.is_some()),
+        model_storage: !project.model_storage.is_default(),
+        variable_names: has_variable_net_names(project),
+        simulation_setup: !project.simulation_setups.is_empty(),
+        class_thermal: project.net_classes.has_thermal(),
+        page_references: project.page_reference_settings.is_some(),
+    })
 }
 
 /// The registered document of one variant, in the project's `variants` folder.
@@ -3645,16 +3648,16 @@ impl DocumentsEncoder {
                             .map_err(|error| error.to_string())?,
                         );
                     }
-                    let format = project_write_format_for(
-                        !p.assembly_variants().is_empty(),
-                        self.header.has_pinned_models,
-                        self.header.has_source_settings,
-                        !p.model_storage.is_default(),
-                        self.header.has_variable_names,
-                        !p.simulation_setups.is_empty(),
-                        p.net_classes.has_thermal(),
-                        p.page_reference_settings.is_some(),
-                    );
+                    let format = project_write_format_for(&EnvelopeNeeds {
+                        variants: !p.assembly_variants().is_empty(),
+                        pinned_models: self.header.has_pinned_models,
+                        source_settings: self.header.has_source_settings,
+                        model_storage: !p.model_storage.is_default(),
+                        variable_names: self.header.has_variable_names,
+                        simulation_setup: !p.simulation_setups.is_empty(),
+                        class_thermal: p.net_classes.has_thermal(),
+                        page_references: p.page_reference_settings.is_some(),
+                    });
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
                     let high_water = p.numeric_id_high_water.ok_or("missing numeric ID watermark")?;

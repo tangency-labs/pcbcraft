@@ -532,7 +532,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("part_instances.inspect_groups", Read, json!({"part_instance":part})),
             ("project.export_netlist", Payload("netlist"), json!({})),
             ("project.rename", Edit, json!({"name":"Renamed project"})),
-            ("project.set_page_references", Edit, json!({"show":true,"limit":3})),
+            ("project.set_page_references", Edit, json!({"show":true,"limit":3,"expected_revision":null})),
             ("schematic.align_symbols", Edit, json!({"symbols":[a, b, isolated],"axis":"y","at_nm":5_080_000,"expected_revision":null})),
             ("schematic.check_no_connects", Read, json!({})),
             ("schematic.copy", Payload("clipboard"), json!({"items":symbols,"expected_revision":null})),
