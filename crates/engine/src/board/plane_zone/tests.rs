@@ -1103,8 +1103,8 @@ fn tied_plane_syncs_and_refuses_on_board_setup_outline_layer_changes() {
     s.apply(SET_BOARD_SETUP, &json!({"board":board,"expected_revision":s.revision(),"setup":base_setup})).unwrap();
     assert_eq!(view(&s).zones()[0].points, initial_points);
 
-    // Draw a second valid straight closed outline on mech_layer ([0..40, 0..20]).
-    let alt_outline = [[0, 0], [40_000_000, 0], [40_000_000, 20_000_000], [0, 20_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    // Draw a second disjoint straight closed outline on mech_layer ([40..80, 0..20]).
+    let alt_outline = [[40_000_000, 0], [80_000_000, 0], [80_000_000, 20_000_000], [40_000_000, 20_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
     s.apply(
         ADD_DRAWING,
         &json!({
@@ -1185,7 +1185,7 @@ fn tied_plane_syncs_and_refuses_on_board_setup_outline_layer_changes() {
     assert!(err.contains("needs a Board Outline of straight edges"), "{err}");
     assert_eq!(view(&s).zones()[0].points, initial_points);
 
-    // 4. Swapping Outline <-> mech_layer switches to [0..40, 0..20] and regenerates tied zone in one undo step.
+    // 4. Swapping Outline <-> mech_layer switches to [40..80, 0..20] and regenerates tied zone in one undo step.
     let swapped = setup_with_purposes(&s, "mechanical", "outline", "mechanical");
     let before_rev = s.revision();
     let preview_reply = s.execute(PREVIEW_BOARD_SETUP, &json!({"board":board,"expected_revision":before_rev,"setup":swapped})).unwrap();
@@ -1193,10 +1193,10 @@ fn tied_plane_syncs_and_refuses_on_board_setup_outline_layer_changes() {
     s.apply(SET_BOARD_SETUP, &json!({"board":board,"expected_revision":before_rev,"setup":swapped})).unwrap();
     assert_eq!(s.revision(), before_rev + 1);
     let swapped_points = vec![
-        Point { x_nm: 500_000, y_nm: 500_000 },
-        Point { x_nm: 39_500_000, y_nm: 500_000 },
-        Point { x_nm: 39_500_000, y_nm: 19_500_000 },
-        Point { x_nm: 500_000, y_nm: 19_500_000 },
+        Point { x_nm: 40_500_000, y_nm: 500_000 },
+        Point { x_nm: 79_500_000, y_nm: 500_000 },
+        Point { x_nm: 79_500_000, y_nm: 19_500_000 },
+        Point { x_nm: 40_500_000, y_nm: 19_500_000 },
     ];
     assert_eq!(view(&s).zones()[0].points, swapped_points);
 
