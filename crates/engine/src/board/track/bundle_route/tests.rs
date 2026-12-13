@@ -214,8 +214,11 @@ fn refuses_requests_it_cannot_route_cleanly() {
     assert!(refused(&mut f, params).contains("lies behind that end of the centerline"));
     // Ends in the opposite order across the route would need two nets to cross.
     let rows: Vec<String> = f.ends.iter().map(|end| end["footprint"].as_str().unwrap().to_owned()).collect();
-    for (row, footprint) in rows.iter().enumerate() {
-        apply(&mut f.s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":footprint,"x_nm":30 * MM,"y_nm":9 * MM - row as i64 * 2 * MM,"rotation":0}));
+    // Through a free column first, as no part may land on another on the way.
+    for x_nm in [45 * MM, 30 * MM] {
+        for (row, footprint) in rows.iter().enumerate() {
+            apply(&mut f.s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":footprint,"x_nm":x_nm,"y_nm":9 * MM - row as i64 * 2 * MM,"rotation":0}));
+        }
     }
     let params = with(&f, "ends", json!(f.ends));
     assert!(refused(&mut f, params).contains("would cross"));
