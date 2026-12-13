@@ -381,6 +381,7 @@ fn disabled_no_connect_canvas_returns_focus_loss_cancellation() {
             None,
             &crate::keymap::Keymap::default(),
             false,
+            &Default::default(),
         );
     });
     output.textures_delta.clear();

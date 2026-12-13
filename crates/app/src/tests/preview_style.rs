@@ -790,7 +790,7 @@ fn pcb_board_move_hatches_follower_footprint_and_carried_track_when_enabled() {
         let board = &mut h.state_mut().views.active.board;
         board.selection.clear();
         board.selection.insert(fp0_id);
-        board.drawing.select_many([drawing_id]);
+        board.drawing.select_many([drawing_id].into());
     }
     h.hover_at(board_at(&h, fp0_pad));
     h.run();
@@ -979,9 +979,12 @@ fn schematic_wire_reshape_selected_leg_hatches_when_enabled() {
     // Author a 2-leg L-shaped wire: (-5.08 mm, 0) -> (5.08 mm, 0) -> (5.08 mm, 5.08 mm).
     h.key_press(Key::W);
     h.run();
-    click_canvas_at(&mut h, schem_at(&h, Point { x_nm: -5_080_000, y_nm: 0 }));
-    click_canvas_at(&mut h, schem_at(&h, Point { x_nm: 5_080_000, y_nm: 0 }));
-    click_canvas_at(&mut h, schem_at(&h, Point { x_nm: 5_080_000, y_nm: 5_080_000 }));
+    let w0 = schem_at(&h, Point { x_nm: -5_080_000, y_nm: 0 });
+    let w1 = schem_at(&h, Point { x_nm: 5_080_000, y_nm: 0 });
+    let w2 = schem_at(&h, Point { x_nm: 5_080_000, y_nm: 5_080_000 });
+    click_canvas_at(&mut h, w0);
+    click_canvas_at(&mut h, w1);
+    click_canvas_at(&mut h, w2);
     h.key_press(Key::Escape);
     h.run();
     h.key_press(Key::Escape);

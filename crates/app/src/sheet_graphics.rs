@@ -846,7 +846,7 @@ mod tests {
         );
         let has_solid_fixed = line_on.iter().any(|shape| match shape {
             egui::Shape::LineSegment { points, stroke } => {
-                stroke.color == tokens.accent && (stroke.width - preview_style::HATCH_STROKE_WIDTH).abs() > 0.05 && points[0].x < pivot_x
+                stroke.color == tokens.accent && (stroke.width - pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH).abs() > 0.05 && points[0].x < pivot_x
             }
             egui::Shape::Path(path) => path.stroke.color == egui::epaint::ColorMode::Solid(tokens.accent),
             _ => false,
