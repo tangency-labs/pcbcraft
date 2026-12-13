@@ -693,6 +693,36 @@ fn saved_net_label_text_keeps_180_rotation_and_start_alignment() {
         (tx - anchor_x).abs() < 1e-4 && (ty - expected_ty).abs() < 1e-4,
         "expected Start-aligned anchor ({anchor_x}, {expected_ty}), got ({tx}, {ty})"
     );
+    apply(
+        &mut session,
+        crate::net_labels::ADD,
+        json!({"sheet":target.id(),"name":"~{RESET}","style":"local","x_nm":x,"y_nm":y + 4*GRID_NM,"rotation":0,"text":text}),
+    );
+    let bytes = export(session.project().unwrap(), target).unwrap();
+    let runs = text_runs(&objects(&bytes), 3);
+    let (_, [a, b, c, d, tx, _]) = *runs.iter().find(|(name, _)| name == "RESET").unwrap();
+    assert!((a + 1.).abs() < 1e-5 && b.abs() < 1e-5 && c.abs() < 1e-5 && (d + 1.).abs() < 1e-5);
+    assert!((tx - anchor_x).abs() < 1e-4);
+    let pdf_objects = objects(&bytes);
+    let formatted_y = anchor_y - (4 * GRID_NM) as f64 * PT_PER_NM;
+    let text_height = text.height_nm as f64 * PT_PER_NM;
+    let visible: Vec<_> = vector_ink(&pdf_objects, 3)
+        .iter()
+        .flat_map(|ink| ink.lines())
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let x: f64 = parts.next()?.parse().ok()?;
+            let y: f64 = parts.next()?.parse().ok()?;
+            matches!(parts.next()?, "m" | "l").then_some((x, y))
+        })
+        .filter(|(x, y)| {
+            *x >= anchor_x - 12. * text_height
+                && *x <= anchor_x + text_height
+                && *y < formatted_y - 0.45 * text_height
+                && *y > formatted_y - 1.0 * text_height
+        })
+        .collect();
+    assert!(visible.iter().any(|(x, _)| *x < anchor_x - text_height), "missing flipped overbar ink: {visible:?}");
 }
 
 /// Build a net that spans three pages, alongside a disconnected local label with the same
@@ -1150,4 +1180,64 @@ fn sheet_pins_draw_into_the_box_from_their_own_edge() {
             _ => assert!(*ty > b.1 && *tx < b.0, "{name} text is not above its stub, toward the far side"),
         }
     }
+}
+
+/// A searchable blank subset must never supply the visible glyphs of a later page.
+#[test]
+fn blank_and_visible_font_subsets_stay_distinct_across_pages() {
+    let mut doc = pdf::Document::new();
+    for visible in [false, true, false] {
+        let mut page = pdf::Page::new([80., 60.]);
+        if visible {
+            page.text([15., 15.], 4., 0., TextAlign::Start, "RESET").unwrap();
+        } else {
+            page.searchable_text([15., 15.], 4., 0., TextAlign::Start, "RESET").unwrap();
+        }
+        doc.add_page(page);
+    }
+    let bytes = doc.finish(&[]).unwrap();
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    let fonts: Vec<_> = pages.iter().map(|&page| embedded_fonts(&objects, page)).collect();
+    assert_ne!(fonts[0], fonts[1]);
+    assert_eq!(fonts[0], fonts[2]);
+    for page in pages {
+        assert_eq!(extract(&objects, page).trim_end(), "RESET");
+    }
+}
+
+/// All field views omit an empty resolved value and bound the complete displayed string.
+#[test]
+fn field_display_shares_empty_and_bounded_caption_rules() {
+    let (mut session, target) = fixture();
+    for (name, value) in
+        [("LongA", "A".repeat(1000)), ("LongB", "B".repeat(1000)), ("LongC", "C".repeat(48)), ("Long", "${LongA}${LongB}${LongC}".into())]
+    {
+        apply(&mut session, crate::parameters::SET, json!({"scope":"project","name":name,"value":value}));
+    }
+    let project = session.project().unwrap().for_sheet(target).unwrap();
+    let symbol = &project.symbols()[0];
+    let layout = Layout { visible: true, show_name: true, ..Layout::default() };
+    let display = |name, value| crate::schematic::fields::shown_text(Some(&project), symbol, &layout, name, value);
+    assert_eq!(display("Manufacturer", "${Missing}").as_deref(), Some("Manufacturer: ${Missing}"));
+    assert_eq!(display("Manufacturer", "@project.DrawnBy"), None);
+    assert_eq!(display("N", "${Long}").as_deref(), Some("N: ${Long}"));
+    assert_eq!(display("${PROJECTNAME}", "x"), Some(format!("{}: x", project.name)));
+}
+
+/// At the minimum note height, formatted strokes retain their proportional width in the PDF.
+#[test]
+fn small_formatted_notes_keep_their_proportional_pdf_strokes() {
+    let (mut session, target) = fixture();
+    let height = 100_000;
+    apply(
+        &mut session,
+        crate::sheet_text::ADD,
+        json!({"sheet":target.id(),"text":"~{RESET}","x_nm":30*GRID_NM,"y_nm":40*GRID_NM,"height_nm":height}),
+    );
+    let bytes = export(session.project().unwrap(), target).unwrap();
+    let objects = objects(&bytes);
+    let width = format!("{:.5} w", pt(height / 8));
+    assert!(vector_ink(&objects, 3).iter().flat_map(|ink| ink.lines()).any(|line| line == width));
+    assert!(extract(&objects, 3).lines().any(|line| line == "RESET"));
 }

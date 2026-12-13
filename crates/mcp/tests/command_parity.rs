@@ -576,6 +576,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("sheet.rename", Edit, json!({"sheet":sheet,"name":"Control","expected_revision":null})),
             ("sheet.set_page", Edit, json!({"sheet":sheet,"paper":"a3","orientation":"portrait","expected_revision":null})),
             ("sheet.set_template", Edit, json!({"sheet":sheet,"template":null,"expected_revision":null})),
+            ("simulation.set_setup", Edit, json!({"sheet":sheet,"configuration":{"playback_speed":2.0},"expected_revision":null})),
             ("template.list", Read, json!({})),
         ],
     );
@@ -783,6 +784,11 @@ fn board_cases(coverage: &mut Coverage) {
                 "pcb.set_footprint_transform",
                 EditWith(&["dragged_tracks", "courtyard_overlaps"]),
                 json!({"footprint":footprint,"x_nm":8_000_000,"y_nm":10_000_000,"rotation":90,"expected_revision":null}),
+            ),
+            (
+                "pcb.set_outline_dimension",
+                EditReport("outline_dimension"),
+                json!({"drawing":drawing,"dimension":"width","value_nm":25_000_000,"expected_revision":null}),
             ),
             (
                 "pcb.set_placement_origin",
@@ -1189,6 +1195,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "schematic.place_text",
             "schematic.preview_split_sheet",
             "schematic.preview_wire_cleanup",
+            "schematic.route_wire",
             "schematic.run_erc",
             "schematic.set_text",
             "schematic.split_sheet",
