@@ -249,7 +249,7 @@ pub(crate) fn paint(
                                 stroke_width_nm: engine::DEFAULT_STROKE_NM,
                                 style: LineStyle::Solid,
                             };
-                            stroke(&painter, camera, rect, &placed, tokens.text, &mut budget);
+                            stroke(&painter, camera, rect, &placed, tokens.accent, &mut budget);
                         }
                         let tail = SheetGraphic {
                             id: 0,
@@ -844,12 +844,20 @@ mod tests {
             line_hatches.iter().all(|center| center.x >= pivot_x - 1.0),
             "already-clicked sheet line segment must stay unhatched: {line_hatches:?}"
         );
-        let has_placed_solid = line_on.iter().any(|shape| match shape {
+        let has_solid_fixed = line_on.iter().any(|shape| match shape {
+            egui::Shape::LineSegment { points, stroke } => {
+                stroke.color == tokens.accent && (stroke.width - preview_style::HATCH_STROKE_WIDTH).abs() > 0.05 && points[0].x < pivot_x
+            }
+            egui::Shape::Path(path) => path.stroke.color == egui::epaint::ColorMode::Solid(tokens.accent),
+            _ => false,
+        });
+        assert!(has_solid_fixed, "already-clicked sheet line segment must stay solid identically to OFF");
+        let has_recolored_text = line_on.iter().any(|shape| match shape {
             egui::Shape::LineSegment { stroke, .. } => stroke.color == tokens.text,
             egui::Shape::Path(path) => path.stroke.color == egui::epaint::ColorMode::Solid(tokens.text),
             _ => false,
         });
-        assert!(has_placed_solid, "already-clicked sheet line segment must stay solid in placed ink");
+        assert!(!has_recolored_text, "already-clicked sheet line segment must not recolor away from OFF");
 
         let rect_tool = Tool::Graphic { draft: Draft::Draw { kind: Kind::Rectangle, points: vec![pt(-1, -1)] }, revision: session.revision() };
         let rect_off = render(&rect_tool, pt(1, 1), false);

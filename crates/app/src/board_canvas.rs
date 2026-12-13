@@ -828,6 +828,7 @@ pub(super) fn show(
             labels,
             hatch_unconfirmed_previews,
             state.preview_selection,
+            &state.preview_tracks,
         );
     };
     let mut track_labels = board::TrackLabels::new(p.clone());
@@ -861,6 +862,9 @@ pub(super) fn show(
             |footprint| {
                 shown.is_some_and(|draft| draft.footprint == footprint.id)
                     || state.reference_drag.as_ref().or(out.reference_edit.as_ref()).is_some_and(|draft| draft.footprint == footprint.id)
+                    || (hatch_unconfirmed_previews
+                        && ((state.preview_selection && state.selection.contains(&footprint.id))
+                            || state.preview_footprints.contains(&footprint.id)))
             },
             |footprint| {
                 state.selection.contains(&footprint.id) || selected_reference.as_ref() == Some(&footprint.id) || highlighted.contains(&footprint.id)
@@ -1003,9 +1007,13 @@ pub(super) fn show(
         } else {
             None
         };
-        let preview_footprint = pose.is_some() || (state.preview_selection && state.selection.contains(&footprint.id));
+        let reference_preview = reference.is_some();
+        let preview_footprint = pose.is_some()
+            || (state.preview_selection && state.selection.contains(&footprint.id))
+            || state.preview_footprints.contains(&footprint.id);
         let fp_state = board::PreviewState::commit(hatch_unconfirmed_previews && preview_footprint);
-        board::footprint_in_bounds_with_state(
+        let ref_state = board::PreviewState::commit(hatch_unconfirmed_previews && (preview_footprint || reference_preview));
+        board::footprint_in_bounds_with_reference_state(
             &p,
             &pads,
             &graphics,
@@ -1019,9 +1027,18 @@ pub(super) fn show(
             reference_overview,
             Some(&mut slots),
             fp_state,
+            ref_state,
         );
         collect_openings(&mut openings, &mut slots, &footprint, camera, rect, state.selection.contains(&footprint.id), fp_state);
-        if selected || reference_enabled && selectable(&footprint) && response.hover_pos().is_some_and(|pointer| reference_bounds.contains(pointer)) {
+        if reference_preview && hatch_unconfirmed_previews && !footprint.physical_reference {
+            board::reference_outline_with_state(
+                &p,
+                reference_bounds,
+                selected || reference_preview,
+                reference_color,
+                board::PreviewState::CommitHatched,
+            );
+        } else if selected || reference_enabled && selectable(&footprint) && response.hover_pos().is_some_and(|pointer| reference_bounds.contains(pointer)) {
             board::reference_outline(&p, reference_bounds, selected, reference_color);
         }
     }

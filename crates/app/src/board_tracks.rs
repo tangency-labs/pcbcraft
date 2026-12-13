@@ -2159,6 +2159,7 @@ pub(super) fn paint(
     labels: &mut pcbcraft_chrome::board::TrackLabels,
     hatch_unconfirmed_previews: bool,
     preview_selection: bool,
+    preview_tracks: &BTreeSet<Uuid>,
 ) {
     let painter = ui.painter().with_clip_rect(rect);
     let drag_active = drag_ends.is_some();
@@ -2220,6 +2221,7 @@ pub(super) fn paint(
         let track = match stroke {
             Ok(track) => track,
             Err(arc) => {
+                let is_preview_arc = (preview_selection && selected) || preview_tracks.contains(&arc.id);
                 paint_arc(
                     &painter,
                     camera,
@@ -2227,7 +2229,7 @@ pub(super) fn paint(
                     arc,
                     pcbcraft_chrome::board::copper_emphasis(color, emphasized),
                     labels,
-                    pcbcraft_chrome::board::PreviewState::Solid,
+                    pcbcraft_chrome::board::PreviewState::commit(hatch_unconfirmed_previews && is_preview_arc),
                 );
                 continue;
             }
@@ -2246,7 +2248,11 @@ pub(super) fn paint(
         let original = carried_match.unwrap_or(track);
         let fallback = preserved.get(&track.id).copied().unwrap_or([moved(original.start, selected), moved(original.end, selected)]);
         let points = attached.map_or(fallback.as_slice(), |path| &path.points);
-        let is_preview = attached.is_some() || (shift.is_some() && selected) || carried_match.is_some() || (preview_selection && selected);
+        let is_preview = attached.is_some()
+            || (shift.is_some() && selected)
+            || carried_match.is_some()
+            || (preview_selection && selected)
+            || preview_tracks.contains(&track.id);
         let width = width_px(camera, rect, track.width_nm);
         for leg in points.windows(2) {
             let ends = [camera.screen(leg[0], rect), camera.screen(leg[1], rect)];
@@ -2313,7 +2319,8 @@ pub(super) fn paint(
         let radius = width_px(camera, rect, item.diameter_nm) / 2.;
         let drill = width_px(camera, rect, item.drill_nm) / 2.;
         labels.cover_disc(screen, radius);
-        let is_preview_via = displaced.is_some() || (shift.is_some() && selected) || (preview_selection && selected);
+        let is_preview_via =
+            displaced.is_some() || (shift.is_some() && selected) || (preview_selection && selected) || preview_tracks.contains(&item.id);
         pcbcraft_chrome::board::via_with_state(
             &painter,
             screen,
@@ -2563,13 +2570,14 @@ fn paint_draft_groups(
         }
     };
     paint_copper_group(painter, groups.deferred_tail_segments, &groups.deferred_tail_vias, true, PreviewState::DeferredDimmed);
-    if hatch_unconfirmed_previews {
-        paint_copper_group(painter, groups.active_preview_segments, &groups.active_preview_vias, true, PreviewState::CommitHatched);
-        paint_copper_group(painter, groups.fixed_segments, &groups.fixed_vias, false, PreviewState::Solid);
-    } else {
-        paint_copper_group(painter, groups.active_preview_segments, &groups.active_preview_vias, true, PreviewState::Solid);
-        paint_copper_group(painter, groups.fixed_segments, &groups.fixed_vias, true, PreviewState::Solid);
-    }
+    paint_copper_group(
+        painter,
+        groups.active_preview_segments,
+        &groups.active_preview_vias,
+        true,
+        PreviewState::commit(hatch_unconfirmed_previews),
+    );
+    paint_copper_group(painter, groups.fixed_segments, &groups.fixed_vias, true, PreviewState::Solid);
 }
 
 /// Preview routing or standalone via placement while the tool owns the hovered canvas. Routing
@@ -2927,12 +2935,11 @@ mod tests {
         let path = [egui::pos2(10.0, 20.0), egui::pos2(60.0, 20.0), egui::pos2(110.0, 20.0), egui::pos2(160.0, 60.0), egui::pos2(210.0, 60.0)];
         let layers = segment_layers("top", &changes, path.len());
         let color = pcbcraft_chrome::canvas_scheme::active().copper_front;
+        let legacy_fixed = pcbcraft_chrome::board::copper_emphasis(color, Some(true));
         let through = pcbcraft_chrome::canvas_scheme::active().via;
-        let dim_track = pcbcraft_chrome::board::copper_emphasis(color, Some(true)).gamma_multiply(pcbcraft_chrome::board::DEFERRED_PREVIEW_OPACITY);
-        let dim_via = pcbcraft_chrome::canvas_scheme::active()
-            .route_preview
-            .gamma_multiply(0.6)
-            .gamma_multiply(pcbcraft_chrome::board::DEFERRED_PREVIEW_OPACITY);
+        let legacy_fixed_via = pcbcraft_chrome::canvas_scheme::active().route_preview.gamma_multiply(0.6);
+        let dim_track = legacy_fixed.gamma_multiply(pcbcraft_chrome::board::DEFERRED_PREVIEW_OPACITY);
+        let dim_via = legacy_fixed_via.gamma_multiply(pcbcraft_chrome::board::DEFERRED_PREVIEW_OPACITY);
 
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let painter = ui.painter().with_clip_rect(Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(300.0, 120.0)));
@@ -2946,13 +2953,13 @@ mod tests {
                 _ => None,
             })
         };
-        // 1. Already-fixed segment renders solid (exact placed copper color, unlightened) and fixed via renders solid.
-        assert_eq!(segment_color(path[0], path[1]), Some(color), "fixed segment renders solid in placed copper color");
+        // 1. Already-fixed segment and fixed via render solid identically to OFF (unchanged).
+        assert_eq!(segment_color(path[0], path[1]), Some(legacy_fixed), "fixed segment keeps identical OFF solid color");
         let solid_fixed_via = output.shapes.iter().any(|s| match &s.shape {
-            egui::Shape::Circle(c) => c.center.distance(path[1]) < 0.01 && (c.radius - 6.0).abs() < 0.01 && c.fill == through,
+            egui::Shape::Circle(c) => c.center.distance(path[1]) < 0.01 && (c.radius - 6.0).abs() < 0.01 && c.fill == legacy_fixed_via,
             _ => false,
         });
-        assert!(solid_fixed_via, "fixed via renders solid in placed through-hole copper color");
+        assert!(solid_fixed_via, "fixed via keeps identical OFF solid color");
 
         // 2. Active click-to-commit section [path[1], path[2]] renders hatched (diagonal hatch segments inside its bounds, no solid full-width line).
         assert_eq!(segment_color(path[1], path[2]), None, "active preview section is hatched, not a solid line segment");

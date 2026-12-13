@@ -237,10 +237,10 @@ fn pcb_track_routing_three_states_off_vs_on() {
     assert_eq!(painted_segment_color(&h, tail_a, tail_b), Some(dim_track));
     assert_eq!(hatch_strokes_in(&h, egui::Rect::from_two_pos(sec1_a, sec1_b).expand(12.0), Some(copper)), 0);
 
-    // 2. Preference ON: fixed = Solid (placed copper color), sec1 = CommitHatched, tail = DeferredDimmed unhatched.
+    // 2. Preference ON: fixed = Solid (identical to OFF), sec1 = CommitHatched, tail = DeferredDimmed unhatched.
     h.state_mut().preferences.hatch_unconfirmed_previews = true;
     h.run();
-    assert_eq!(painted_segment_color(&h, fixed_a, fixed_b), Some(copper), "fixed segment renders solid in placed copper color");
+    assert_eq!(painted_segment_color(&h, fixed_a, fixed_b), Some(legacy_preview), "fixed segment keeps identical OFF solid color");
     assert!(
         hatch_strokes_in(&h, egui::Rect::from_two_pos(sec1_a, sec1_b).expand(12.0), Some(copper)) > 0,
         "click-to-commit section 1 must render hatched"
@@ -495,8 +495,8 @@ fn schematic_wire_and_symbol_placement_preview_hatch_only_unconfirmed_when_enabl
     h.state_mut().preferences.hatch_unconfirmed_previews = true;
     h.run();
     assert!(
-        has_solid_path_segment_in(&h, fixed_interior, pcbcraft_chrome::Tokens::drawing().schematic_wire),
-        "ON: fixed schematic wire segment paints solid in wire color"
+        has_solid_path_segment_in(&h, fixed_interior, pcbcraft_chrome::Tokens::drawing().accent),
+        "ON: fixed schematic wire segment stays solid identically to OFF"
     );
     assert_eq!(hatch_strokes_in(&h, fixed_interior, None), 0, "ON: fixed schematic wire segment stays solid");
     assert!(hatch_strokes_in(&h, tail_interior, None) >= 2, "ON: unconfirmed schematic wire tail renders hatched");
@@ -713,4 +713,349 @@ fn footprint_editor_pad_placement_and_trailing_preview_three_states() {
     assert_eq!(dimmed_hatches, 0, "DeferredDimmed pad must not hatch");
     assert!(dimmed_fills.contains(&copper.gamma_multiply(DEFERRED_PREVIEW_OPACITY)), "DeferredDimmed pad must paint dimmed copper");
     assert!(!dimmed_fills.contains(&copper), "DeferredDimmed pad must not paint opaque copper");
+}
+
+/// F1 + F2: During a mixed board move, unselected dimension-follower footprints and unselected
+/// tracks carried/reshaped by a moving footprint pad hatch when enabled while staying unhatched
+/// when OFF.
+#[test]
+fn pcb_board_move_hatches_follower_footprint_and_carried_track_when_enabled() {
+    let mut h = super::board_tracks::routable();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().views.active.camera.set_zoom(2.0);
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 6_000_000, y_nm: 0 });
+    h.run();
+
+    let (fp0_id, fp0_pad, fp1_pos, fp1_pad, top_layer, silk_layer) = {
+        let project = h.state().session.project().unwrap();
+        let board = project.boards().next().unwrap();
+        let fps: Vec<_> = board.footprints().collect();
+        assert!(fps.len() >= 2, "routable board needs two footprints");
+        let top = board
+            .layers()
+            .into_iter()
+            .find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+            .unwrap()
+            .id
+            .to_string();
+        let silk = board
+            .layers()
+            .into_iter()
+            .find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Silkscreen)
+            .unwrap()
+            .id
+            .to_string();
+        (
+            fps[0].id.clone(),
+            fps[0].pads.iter().find(|p| p.number == "1").unwrap().center,
+            fps[1].position,
+            fps[1].pads.iter().find(|p| p.number == "1").unwrap().center,
+            top,
+            silk,
+        )
+    };
+
+    // Add a driving horizontal dimension from fp0 pad 1 to fp1 pad 1 so moving fp0 makes fp1 follow.
+    click_ribbon(&mut h, "Add a dimension between two features", "Place", "Dimension");
+    click_ribbon(&mut h, "Add dimensions as driving", "Place", "Driving");
+    click_canvas_at(&mut h, board_at(&h, fp0_pad));
+    click_canvas_at(&mut h, board_at(&h, fp1_pad));
+    assert_eq!(h.state().message, None, "driving dimension should succeed");
+    h.key_press(Key::Escape);
+    h.run();
+
+    // Add an unselected track connected to fp0 pad 1 so moving fp0 carries/reshapes it.
+    let track_end = Point { x_nm: fp0_pad.x_nm, y_nm: fp0_pad.y_nm - 6_000_000 };
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({"layer": top_layer, "width_nm": 400_000, "points": [fp0_pad, track_end], "expected_revision": rev}),
+    );
+    assert_eq!(h.state().message, None);
+
+    // Add a silkscreen drawing so selecting fp0 + drawing forms a 2-item mixed board move.
+    let rev = h.state().session.revision();
+    let d0 = Point { x_nm: fp0_pad.x_nm - 6_000_000, y_nm: fp0_pad.y_nm - 6_000_000 };
+    let d1 = Point { x_nm: fp0_pad.x_nm - 3_000_000, y_nm: fp0_pad.y_nm - 3_000_000 };
+    h.state_mut().run(
+        pcbcraft_engine::ADD_DRAWING,
+        &json!({"layer": silk_layer, "points": [d0, {"x_nm": d1.x_nm, "y_nm": d0.y_nm}, d1, {"x_nm": d0.x_nm, "y_nm": d1.y_nm}], "closed": true, "expected_revision": rev}),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+    let drawing_id = h.state().session.project().unwrap().boards().next().unwrap().drawings()[0].id;
+
+    // Select fp0 + the silkscreen drawing (leaving fp1 and the track UNSELECTED), then press M.
+    {
+        let board = &mut h.state_mut().views.active.board;
+        board.selection.clear();
+        board.selection.insert(fp0_id);
+        board.drawing.select_many([drawing_id]);
+    }
+    h.hover_at(board_at(&h, fp0_pad));
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.movement.active(), "mixed board move must activate");
+
+    // Shift right by 3 mm so fp1 follows horizontally and the track from fp0_pad stretches.
+    let dx_nm = 3_000_000;
+    let shifted_dest = Point { x_nm: fp0_pad.x_nm + dx_nm, y_nm: fp0_pad.y_nm };
+    h.hover_at(board_at(&h, shifted_dest));
+    h.run();
+
+    let shifted_fp1_center = board_at(&h, Point { x_nm: fp1_pos.x_nm + dx_nm, y_nm: fp1_pos.y_nm });
+    let fp1_box = egui::Rect::from_center_size(shifted_fp1_center, egui::vec2(140.0, 140.0));
+    let shifted_pad_screen = board_at(&h, shifted_dest);
+    let track_end_screen = board_at(&h, track_end);
+    let carried_track_box = egui::Rect::from_two_pos(shifted_pad_screen, track_end_screen).expand(24.0);
+
+    // OFF: neither the follower footprint nor the carried/reshaped track hatches.
+    assert_eq!(hatch_strokes_in(&h, fp1_box, None), 0, "OFF: follower footprint must not hatch");
+    assert_eq!(hatch_strokes_in(&h, carried_track_box, None), 0, "OFF: carried track must not hatch");
+
+    // ON: both the unselected follower footprint and the carried/reshaped track hatch.
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    h.run();
+    assert!(hatch_strokes_in(&h, fp1_box, None) >= 2, "ON: unselected follower footprint must render hatched");
+    assert!(hatch_strokes_in(&h, carried_track_box, None) >= 2, "ON: unselected carried/reshaped track must render hatched");
+}
+
+/// F3: Dragging a footprint's reference designator hatches the moving reference graphics when
+/// enabled while keeping the stationary footprint pads solid.
+#[test]
+fn pcb_reference_drag_hatches_reference_only_when_enabled() {
+    let mut h = super::board_tracks::routable();
+    h.set_size(egui::vec2(1400., 900.));
+    let (ref_pt, pad_pt, fp_pos) = {
+        let project = h.state().session.project().unwrap();
+        let board = project.boards().next().unwrap();
+        let fp = board.footprints().next().unwrap();
+        let ref_pt = fp.graphics.iter().find(|g| g.reference).expect("physical reference graphic").points[0];
+        let pad_pt = fp.pads[0].center;
+        (ref_pt, pad_pt, fp.position)
+    };
+    h.state_mut().views.active.camera.set_zoom(4.0);
+    h.state_mut().views.active.camera.center_on(fp_pos);
+    h.run();
+
+    let from = board_at(&h, ref_pt);
+    let to = from + egui::vec2(80.0, -60.0);
+    h.hover_at(from);
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.reference_drag.is_some(), "pressing M over reference must start reference_drag");
+    h.hover_at(to);
+    h.run();
+
+    let moved_ref_box = egui::Rect::from_center_size(to, egui::vec2(120.0, 80.0));
+    let pad_box = egui::Rect::from_center_size(board_at(&h, pad_pt), egui::vec2(20.0, 20.0));
+    let copper = pcbcraft_chrome::canvas_scheme::active().copper_front;
+
+    assert_eq!(hatch_strokes_in(&h, moved_ref_box, None), 0, "OFF: dragged reference must not hatch");
+    assert_eq!(hatch_strokes_in(&h, pad_box, Some(copper)), 0, "OFF: stationary pad must not hatch");
+
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    h.run();
+    assert!(hatch_strokes_in(&h, moved_ref_box, None) >= 2, "ON: dragged reference designator must render hatched");
+    assert_eq!(hatch_strokes_in(&h, pad_box, Some(copper)), 0, "ON: stationary footprint pads stay solid during reference drag");
+}
+
+/// F4: No-connect markers hatch during symbol/group moves and clipboard pastes when enabled while
+/// stationary markers stay solid, and remain unhatched when OFF.
+#[test]
+fn schematic_no_connect_markers_hatch_in_move_and_paste_when_enabled() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({}));
+    h.run();
+    h.state_mut().views.active.camera.set_zoom(2.0);
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 0, y_nm: 0 });
+    h.run();
+
+    // Place two resistors: R1 at (0, 0) (moved/copied) and R2 at (-20.32 mm, 0) (stationary).
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::PLACE_SYMBOL,
+        &json!({"symbol":"resistor","x_nm":0,"y_nm":0,"expected_revision":rev}),
+    );
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::PLACE_SYMBOL,
+        &json!({"symbol":"resistor","x_nm":-20_320_000,"y_nm":0,"expected_revision":rev}),
+    );
+    assert_eq!(h.state().message, None);
+    let (r1_id, r1_part, r1_pin, r2_part, r2_pin) = {
+        let project = h.state().session.project().unwrap();
+        let syms = project.symbols();
+        let r1 = &syms[0];
+        let r2 = &syms[1];
+        (r1.id(), r1.component_id(), r1.pins()[0], r2.component_id(), r2.pins()[0])
+    };
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::no_connect::SET,
+        &json!({"target":{"part":r1_part,"terminal":"1"},"marked":true,"expected_revision":rev}),
+    );
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::no_connect::SET,
+        &json!({"target":{"part":r2_part,"terminal":"1"},"marked":true,"expected_revision":rev}),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+
+    let schem_at = |h: &Harness<'_, PcbApp>, point: Point| h.state().views.active.camera.screen(point, h.get_by_label("Schematic canvas").rect());
+    let nc_color = pcbcraft_chrome::Tokens::drawing().schematic_no_connect;
+    let r2_nc_box = egui::Rect::from_center_size(schem_at(&h, r2_pin), egui::vec2(40.0, 40.0));
+
+    // 1. Move R1 to (+10.16 mm, 0): its pin no-connect must hatch when ON while R2's stays solid.
+    let dx_nm = 10_160_000;
+    let r1_screen = schem_at(&h, Point { x_nm: 0, y_nm: 0 });
+    let dest_screen = schem_at(&h, Point { x_nm: dx_nm, y_nm: 0 });
+    click_canvas_at(&mut h, r1_screen);
+    h.hover_at(r1_screen);
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    h.hover_at(dest_screen);
+    h.run();
+
+    let moved_nc_box = egui::Rect::from_center_size(schem_at(&h, Point { x_nm: r1_pin.x_nm + dx_nm, y_nm: r1_pin.y_nm }), egui::vec2(40.0, 40.0));
+    assert_eq!(hatch_strokes_in(&h, moved_nc_box, Some(nc_color)), 0, "OFF: moved no-connect must not hatch");
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    h.run();
+    assert!(hatch_strokes_in(&h, moved_nc_box, Some(nc_color)) >= 2, "ON: moved symbol's no-connect must render hatched");
+    assert_eq!(hatch_strokes_in(&h, r2_nc_box, Some(nc_color)), 0, "ON: stationary symbol's no-connect stays solid");
+
+    // 2. Cancel move, copy R1, and enter clipboard paste preview at (+10.16 mm, +10.16 mm).
+    h.key_press(Key::Escape);
+    h.run();
+    h.state_mut().preferences.hatch_unconfirmed_previews = false;
+    h.state_mut().views.active.schematic.selection.symbols.clear();
+    h.state_mut().views.active.schematic.selection.symbols.insert(r1_id);
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::C);
+    h.step();
+    let copied = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|c| if let egui::OutputCommand::CopyText(s) = c { Some(s.clone()) } else { None })
+        .expect("copy R1 to clipboard");
+    h.event(egui::Event::Paste(copied));
+    h.run();
+    assert!(h.state().views.active.schematic.clipboard.active(), "paste preview should be active");
+    let paste_pt = Point { x_nm: 10_160_000, y_nm: 10_160_000 };
+    h.hover_at(schem_at(&h, paste_pt));
+    h.run();
+    let pasted_nc_box = egui::Rect::from_center_size(
+        schem_at(&h, Point { x_nm: paste_pt.x_nm + r1_pin.x_nm, y_nm: paste_pt.y_nm + r1_pin.y_nm }),
+        egui::vec2(48.0, 48.0),
+    );
+    assert_eq!(hatch_strokes_in(&h, pasted_nc_box, Some(nc_color)), 0, "OFF: pasted no-connect must not hatch");
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    h.run();
+    assert!(hatch_strokes_in(&h, pasted_nc_box, Some(nc_color)) >= 2, "ON: pasted no-connect must render hatched");
+    assert_eq!(hatch_strokes_in(&h, r2_nc_box, Some(nc_color)), 0, "ON: stationary no-connect stays solid during paste");
+}
+
+/// F5: During a schematic wire reshape drag, the selected leg overlay renders hatched when
+/// enabled rather than painting a solid accent overlay on top of the hatched wire.
+#[test]
+fn schematic_wire_reshape_selected_leg_hatches_when_enabled() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({}));
+    h.run();
+    h.state_mut().views.active.camera.set_zoom(2.0);
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 0, y_nm: 0 });
+    h.run();
+
+    let schem_at = |h: &Harness<'_, PcbApp>, point: Point| h.state().views.active.camera.screen(point, h.get_by_label("Schematic canvas").rect());
+
+    // Author a 2-leg L-shaped wire: (-5.08 mm, 0) -> (5.08 mm, 0) -> (5.08 mm, 5.08 mm).
+    h.key_press(Key::W);
+    h.run();
+    click_canvas_at(&mut h, schem_at(&h, Point { x_nm: -5_080_000, y_nm: 0 }));
+    click_canvas_at(&mut h, schem_at(&h, Point { x_nm: 5_080_000, y_nm: 0 }));
+    click_canvas_at(&mut h, schem_at(&h, Point { x_nm: 5_080_000, y_nm: 5_080_000 }));
+    h.key_press(Key::Escape);
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().wires().len(), 1);
+
+    // Drag the horizontal leg downward without releasing so Tool::Reshape is active.
+    let grab = schem_at(&h, Point { x_nm: 0, y_nm: 0 });
+    let drag_to = schem_at(&h, Point { x_nm: 0, y_nm: 2_540_000 });
+    h.hover_at(grab);
+    h.run();
+    h.event(egui::Event::PointerButton { pos: grab, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::PointerMoved(drag_to));
+    h.run();
+    assert!(matches!(h.state().views.active.schematic.tool, Some(crate::Tool::Reshape { .. })), "dragging wire leg must start Reshape");
+
+    let accent = pcbcraft_chrome::Tokens::drawing().accent;
+    let leg_box = egui::Rect::from_center_size(drag_to, egui::vec2(120.0, 24.0));
+
+    assert_eq!(hatch_strokes_in(&h, leg_box, Some(accent)), 0, "OFF: reshaped selected leg must not hatch");
+    assert!(has_solid_path_segment_in(&h, leg_box, accent), "OFF: reshaped selected leg keeps solid accent overlay");
+
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    h.run();
+    assert!(hatch_strokes_in(&h, leg_box, Some(accent)) >= 2, "ON: reshaped selected leg must render hatched");
+    assert!(!has_solid_path_segment_in(&h, leg_box, accent), "ON: reshaped selected leg must not paint solid accent overlay");
+}
+
+/// F6: Pasted hierarchical labels in a schematic clipboard preview render hatched when enabled
+/// while existing labels on the sheet stay solid.
+#[test]
+fn schematic_pasted_hierarchical_label_hatches_when_enabled() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({}));
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::hierarchy::ADD_LABEL,
+        &json!({"name":"SIGNAL","direction":"input","x_nm":0,"y_nm":0,"expected_revision":rev}),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+    h.state_mut().views.active.camera.set_zoom(2.0);
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 5_080_000, y_nm: 0 });
+    h.run();
+
+    let schem_at = |h: &Harness<'_, PcbApp>, point: Point| h.state().views.active.camera.screen(point, h.get_by_label("Schematic canvas").rect());
+    let orig_pos = schem_at(&h, Point { x_nm: 0, y_nm: 0 });
+    let paste_pt = Point { x_nm: 10_160_000, y_nm: 0 };
+    let paste_pos = schem_at(&h, paste_pt);
+
+    // Duplicate the hierarchical label with a distinct suffix so clipboard paste preview is active.
+    h.hover_at(orig_pos);
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::D);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::PasteOptions(_)), "Cmd+D over label should open PasteOptions");
+    h.get_by_label("Net-name suffix").click();
+    h.run();
+    h.get_by_label("Net-name suffix").type_text("_COPY");
+    h.run();
+    click(&mut h, "Paste");
+    assert!(h.state().views.active.schematic.clipboard.active(), "clipboard paste preview must activate");
+
+    h.hover_at(paste_pos);
+    h.run();
+
+    let orig_box = egui::Rect::from_center_size(orig_pos, egui::vec2(80.0, 48.0));
+    let pasted_box = egui::Rect::from_center_size(paste_pos, egui::vec2(100.0, 48.0));
+
+    assert_eq!(hatch_strokes_in(&h, pasted_box, None), 0, "OFF: pasted hierarchical label must not hatch");
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    h.run();
+    assert!(hatch_strokes_in(&h, pasted_box, None) >= 2, "ON: pasted hierarchical label must render hatched");
+    assert_eq!(hatch_strokes_in(&h, orig_box, None), 0, "ON: existing stationary hierarchical label stays solid");
 }

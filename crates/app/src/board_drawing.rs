@@ -767,11 +767,11 @@ pub(super) fn paint(
                 let screen: Vec<_> = points.iter().map(|point| camera.screen(*point, rect)).collect();
                 pcbcraft_chrome::board::drawing_with_state(painter, screen, true, stroke, false, true, color, PreviewState::CommitHatched);
             } else {
-                // Already-fixed segments of a multi-vertex drawing/zone polyline render solid;
+                // Already-fixed segments of a multi-vertex drawing/zone polyline stay identical to OFF;
                 // only the unconfirmed segment leading to the cursor renders hatched.
                 if draft.points.len() >= 2 {
                     let fixed: Vec<_> = draft.points.iter().map(|point| camera.screen(*point, rect)).collect();
-                    pcbcraft_chrome::board::drawing_with_state(painter, fixed, false, stroke, false, false, color, PreviewState::Solid);
+                    pcbcraft_chrome::board::drawing_with_state(painter, fixed, false, stroke, false, true, color, PreviewState::Solid);
                 }
                 if let Some(&last) = draft.points.last() {
                     let tail = vec![camera.screen(last, rect), camera.screen(at, rect)];

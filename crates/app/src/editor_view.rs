@@ -449,6 +449,12 @@ pub(super) struct BoardState {
     /// True on disposable clipboard-paste and mixed-move canvases where selected items are
     /// unconfirmed previews rather than already-placed geometry.
     pub(super) preview_selection: bool,
+    /// Additional footprints that move with a preview (such as dimension followers) and commit on
+    /// release without being part of the explicit selection.
+    pub(super) preview_footprints: std::collections::BTreeSet<String>,
+    /// Additional straight tracks that move or reshape with a preview (such as carried pad ends or
+    /// contact-preserving reshaped legs) and commit on release without being explicitly selected.
+    pub(super) preview_tracks: std::collections::BTreeSet<uuid::Uuid>,
     pub(super) hidden_layers: std::collections::BTreeSet<String>,
     /// Nets whose airwires this view hides, by persistent net ID; saved with the view.
     pub(super) ratsnest_nets: RatsnestNets,

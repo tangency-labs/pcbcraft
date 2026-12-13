@@ -573,6 +573,7 @@ impl LegTarget {
 /// Paint only the selected leg at its validated movement offset, including both axes for
 /// a detached piece. The rest keeps ordinary ink so Delete's scope is visible before use. The
 /// accent leg outlines the wire's saved ink and width just like a whole-wire selection.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_selected_leg(
     painter: &Painter,
     rect: Rect,
@@ -581,11 +582,18 @@ pub(super) fn paint_selected_leg(
     offset: Point,
     appearances: &Appearances,
     paper: pcbcraft_chrome::paper::Appearance,
+    hatch: bool,
 ) {
-    let points =
+    let points: Vec<Point> =
         leg.route[leg.leg..=leg.leg + 1].iter().map(|point| Point { x_nm: point.x_nm + offset.x_nm, y_nm: point.y_nm + offset.y_nm }).collect();
     let appearance = appearances.get(&leg.wire);
-    paint_active(painter, rect, camera, points, Stroke::new(wire_width(camera, appearance), wire_color(appearance)), Tokens::drawing().accent, paper);
+    let width = wire_width(camera, appearance);
+    if hatch {
+        let screen_pts: Vec<Pos2> = points.into_iter().map(|point| camera.screen(point, rect)).collect();
+        pcbcraft_chrome::preview_style::hatched_polyline(painter, &screen_pts, false, width, Tokens::drawing().accent);
+        return;
+    }
+    paint_active(painter, rect, camera, points, Stroke::new(width, wire_color(appearance)), Tokens::drawing().accent, paper);
 }
 
 /// Find the wire leg nearest the pointer, within the wire hit radius, and the grid point on it
@@ -808,11 +816,11 @@ pub(super) fn preview(
     {
         let preview_color = if target.is_some_and(|anchor| targets.connection_allowed(project, anchor)) { tokens.accent } else { tokens.error };
         if hatch_unconfirmed_previews {
-            // Already-fixed segments frozen by earlier clicks render solid in wire color;
+            // Already-fixed segments frozen by earlier clicks stay identical to OFF;
             // unconfirmed trailing segments leading to the cursor render hatched.
             let (solid, tail) = draft.fixed_prefix().map(|fixed| split_fixed_prefix(fixed, &path)).unwrap_or_else(|| (Vec::new(), path.clone()));
             if solid.len() >= 2 {
-                paint_stroked_route(painter, rect, camera, solid, tokens.schematic_wire, theme::SCHEMATIC_SYMBOL_STROKE);
+                paint_emphasized(painter, rect, camera, solid, preview_color, theme::SCHEMATIC_SYMBOL_STROKE);
             }
             if tail.len() >= 2 {
                 let screen_pts: Vec<Pos2> = tail.iter().map(|pt| camera.screen(*pt, rect)).collect();

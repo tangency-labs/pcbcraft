@@ -15,7 +15,7 @@ use pcbcraft_engine::{
 use serde_json::json;
 
 /// Canvas objects that own hierarchy commands, independently of component selection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Kind {
     Sheet,
     Label,
@@ -198,6 +198,7 @@ pub(super) fn paint(
     selected: Option<(Kind, u64)>,
     hatch_unconfirmed_previews: bool,
     preview_selection: bool,
+    preview_items: &std::collections::BTreeSet<(Kind, u64)>,
 ) {
     let tokens = Tokens::drawing();
     let step = camera.unit_step();
@@ -220,7 +221,10 @@ pub(super) fn paint(
         let color = if selected == Some((Kind::Sheet, block.id)) { tokens.accent } else { tokens.text };
         let stroke = Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color);
         let hatched = hatch_unconfirmed_previews
-            && (moving_this || resizing_sheet == Some(block.id) || (preview_selection && selected == Some((Kind::Sheet, block.id))));
+            && (moving_this
+                || resizing_sheet == Some(block.id)
+                || preview_items.contains(&(Kind::Sheet, block.id))
+                || (preview_selection && selected == Some((Kind::Sheet, block.id))));
         if hatched {
             pcbcraft_chrome::preview_style::hatched_rect(painter, bounds, color, false);
         } else {
@@ -269,7 +273,10 @@ pub(super) fn paint(
         let moving_this = moving.is_some_and(|(kind, id, _)| kind == Kind::Label && id == Some(label.id));
         let at = moving.filter(|(kind, id, _)| *kind == Kind::Label && *id == Some(label.id)).and_then(|(_, _, at)| at).unwrap_or(label.at);
         let color = if selected == Some((Kind::Label, label.id)) { tokens.accent } else { tokens.schematic_wire };
-        let hatched = hatch_unconfirmed_previews && (moving_this || (preview_selection && selected == Some((Kind::Label, label.id))));
+        let hatched = hatch_unconfirmed_previews
+            && (moving_this
+                || preview_items.contains(&(Kind::Label, label.id))
+                || (preview_selection && selected == Some((Kind::Label, label.id))));
         paint_label_with_state(
             painter,
             camera.screen(at, rect),

@@ -58,9 +58,25 @@ pub fn selected_airwire(p: &Painter, from: Pos2, to: Pos2) {
 
 /// Outline visible reference ink for hover or selection without expanding the footprint body bounds.
 pub fn reference_outline(p: &Painter, bounds: Rect, selected: bool, color: Color32) {
+    reference_outline_with_state(p, bounds, selected, color, PreviewState::Solid);
+}
+
+/// Outline visible reference ink with an explicit [`PreviewState`]. `Solid` matches
+/// [`reference_outline`]; `CommitHatched` draws a screen-space hatched preview frame around the
+/// moving reference bounds.
+pub fn reference_outline_with_state(p: &Painter, bounds: Rect, selected: bool, color: Color32, state: PreviewState) {
     if bounds.is_finite() && bounds.is_positive() {
         let color = copper_emphasis(color, Some(true)).gamma_multiply(if selected { 1.0 } else { 0.6 });
-        p.rect_stroke(bounds.expand(2.0), 0.0, Stroke::new(1.0, color), egui::StrokeKind::Outside);
+        match state {
+            PreviewState::CommitHatched => crate::preview_style::hatched_rect(p, bounds.expand(2.0), color, false),
+            PreviewState::DeferredDimmed => {
+                let dimmed = deferred_preview_painter(p);
+                dimmed.rect_stroke(bounds.expand(2.0), 0.0, Stroke::new(1.0, color), egui::StrokeKind::Outside);
+            }
+            PreviewState::Solid => {
+                p.rect_stroke(bounds.expand(2.0), 0.0, Stroke::new(1.0, color), egui::StrokeKind::Outside);
+            }
+        }
     }
 }
 
@@ -1008,12 +1024,50 @@ pub fn footprint_in_bounds_with_state(
     copper_focused: bool,
     bounds: Rect,
     reference_overview: Option<egui::Shape>,
+    slots: Option<&mut Vec<SlotOpening>>,
+    preview_state: PreviewState,
+) {
+    footprint_in_bounds_with_reference_state(
+        p,
+        pads,
+        graphics,
+        reference,
+        center,
+        copper,
+        selected,
+        highlighted,
+        copper_focused,
+        bounds,
+        reference_overview,
+        slots,
+        preview_state,
+        preview_state,
+    );
+}
+
+/// Paint a footprint with independent [`PreviewState`] values for the footprint body/pads and for
+/// its physical reference graphics (so dragging a reference designator hatches the moving reference
+/// strokes while keeping the stationary footprint pads and body solid).
+#[allow(clippy::too_many_arguments)]
+pub fn footprint_in_bounds_with_reference_state(
+    p: &Painter,
+    pads: &[PadDrawing],
+    graphics: &[GraphicDrawing],
+    reference: EditorReference<'_>,
+    center: Pos2,
+    copper: Color32,
+    selected: bool,
+    highlighted: bool,
+    copper_focused: bool,
+    bounds: Rect,
+    reference_overview: Option<egui::Shape>,
     mut slots: Option<&mut Vec<SlotOpening>>,
     preview_state: PreviewState,
+    reference_state: PreviewState,
 ) {
     if preview_state == PreviewState::DeferredDimmed {
         let dimmed = deferred_preview_painter(p);
-        footprint_in_bounds_with_state(
+        footprint_in_bounds_with_reference_state(
             &dimmed,
             pads,
             graphics,
@@ -1027,10 +1081,12 @@ pub fn footprint_in_bounds_with_state(
             reference_overview,
             slots,
             PreviewState::Solid,
+            PreviewState::Solid,
         );
         return;
     }
     let hatched = preview_state == PreviewState::CommitHatched;
+    let reference_hatched = reference_state == PreviewState::CommitHatched;
     let t = Tokens::plain();
     let s = canvas_scheme::active();
     let ink = copper_emphasis(pads.first().and_then(|pad| pad.color).unwrap_or(copper), (selected || highlighted).then_some(true));
@@ -1042,8 +1098,9 @@ pub fn footprint_in_bounds_with_state(
             GraphicStyle::Courtyard => 0.7,
         };
         let base = graphic.color.unwrap_or_else(|| graphic_color(graphic.style));
-        let color = copper_emphasis(base, (!hatched && (selected || highlighted)).then_some(true));
-        if hatched {
+        let graphic_hatched = if graphic.reference { reference_hatched } else { hatched };
+        let color = copper_emphasis(base, (!graphic_hatched && (selected || highlighted)).then_some(true));
+        if graphic_hatched {
             if !graphic.triangles.is_empty() {
                 crate::preview_style::hatched_polygon(&context, &graphic.points, &[], Some(&graphic.triangles), color);
             } else {

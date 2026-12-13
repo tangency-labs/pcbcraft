@@ -401,6 +401,7 @@ pub(crate) fn show(
     editing: Option<&crate::inline_text::Target>,
     keymap: &crate::keymap::Keymap,
     preview_selection: bool,
+    preview_hierarchy: &std::collections::BTreeSet<(crate::hierarchy::Kind, u64)>,
 ) -> Option<Click> {
     let rect = ui.available_rect_before_wrap();
     // Remember the committed snapshot before previews can shadow `project`, so a transient
@@ -630,7 +631,16 @@ pub(crate) fn show(
             }
             _ => Point { x_nm: 0, y_nm: 0 },
         };
-        wires::paint_selected_leg(&painter, rect, camera, leg, offset, &appearances, display.appearance);
+        wires::paint_selected_leg(
+            &painter,
+            rect,
+            camera,
+            leg,
+            offset,
+            &appearances,
+            display.appearance,
+            display.hatch_unconfirmed_previews && preview_wires.contains(&leg.wire),
+        );
     }
     let visible = rect.expand((unit_step * 5.0).max(theme::SCHEMATIC_FIT_MARGIN));
     for symbol in project
@@ -678,7 +688,61 @@ pub(crate) fn show(
         }
     }
     overlap_index.paint(ui, response.id, project, camera, rect);
-    crate::no_connect::paint(ui, &painter, project, camera, rect, selected, highlighted);
+    let mut preview_nc_symbols = std::collections::BTreeSet::new();
+    let mut preview_nc_attachments = std::collections::BTreeSet::new();
+    if display.hatch_unconfirmed_previews {
+        if let Some((moving_sym, _)) = &moved {
+            preview_nc_symbols.insert(moving_sym.id());
+        }
+        if preview_selection || moving_items {
+            preview_nc_symbols.extend(selected.symbols.iter().cloned());
+            preview_nc_attachments.extend(selected.no_connects.iter().cloned());
+            let selected_wire_ends: std::collections::BTreeSet<_> = project
+                .wires()
+                .iter()
+                .filter(|w| selected.wires.contains(&w.id()))
+                .flat_map(|w| w.endpoints())
+                .collect();
+            for (target, _, _) in project.wire_end_marks() {
+                if target.endpoint().is_some_and(|end| selected_wire_ends.contains(&end)) {
+                    preview_nc_attachments.insert(pcbcraft_engine::no_connect::Attachment::WireEnd(target));
+                }
+            }
+        }
+        if !std::ptr::eq(project, base_project) {
+            let base_symbols: std::collections::BTreeMap<_, _> =
+                base_project.symbols().iter().map(|s| (s.id(), (s.position, s.turns(), s.is_mirrored()))).collect();
+            for symbol in project.symbols() {
+                if base_symbols.get(&symbol.id()) != Some(&(symbol.position, symbol.turns(), symbol.is_mirrored())) {
+                    preview_nc_symbols.insert(symbol.id());
+                }
+            }
+            let base_marks: std::collections::BTreeMap<_, Vec<Point>> = {
+                let mut map: std::collections::BTreeMap<_, Vec<Point>> = std::collections::BTreeMap::new();
+                for (target, at) in base_project.no_connect_appearances() {
+                    map.entry(target).or_default().push(at);
+                }
+                map
+            };
+            for (target, at) in project.no_connect_appearances() {
+                if !base_marks.get(&target).is_some_and(|points| points.contains(&at)) {
+                    preview_nc_attachments.insert(target);
+                }
+            }
+        }
+    }
+    crate::no_connect::paint(
+        ui,
+        &painter,
+        project,
+        camera,
+        rect,
+        selected,
+        highlighted,
+        display.hatch_unconfirmed_previews,
+        &preview_nc_symbols,
+        &preview_nc_attachments,
+    );
     crate::net_labels::paint(
         ui,
         rect,
@@ -713,6 +777,7 @@ pub(crate) fn show(
         selected_hierarchy,
         display.hatch_unconfirmed_previews,
         preview_selection,
+        preview_hierarchy,
     );
     // Handles go over the symbols, so a corner under a symbol's outline can still be grabbed.
     if !whole_wire_drag

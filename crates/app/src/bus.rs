@@ -212,9 +212,9 @@ pub(crate) fn paint(
     }
     match (tool, pointer) {
         (Some(Tool::Bus { points, .. }), Some(to)) if !points.is_empty() && hatch => {
-            // The points already clicked are solid; the leg the next click adds is hatched.
+            // The points already clicked stay solid identically to OFF; the leg the next click adds is hatched.
             if points.len() >= 2 {
-                line(points.iter().copied().map(screen).collect(), Stroke::new(heavy, tokens.schematic_wire));
+                painter.add(egui::Shape::line(points.iter().copied().map(screen).collect(), Stroke::new(heavy, tokens.accent)));
             }
             let mut tail = points[points.len() - 1..].to_vec();
             extend(&mut tail, to);
@@ -664,6 +664,7 @@ mod tests {
         let strokes = hatches(&on);
         assert!(!strokes.is_empty(), "on: the leg the next click adds is hatched");
         assert!(strokes.iter().all(|mid| mid.x >= fixed_end.x - 4.0), "on: the clicked bus points are never hatched");
-        assert!(has_path(&on, tokens.schematic_wire), "on: the clicked bus points stay solid in the placed bus colour");
+        assert!(has_path(&on, tokens.accent), "on: the clicked bus points keep the exact OFF solid accent line");
+        assert!(!has_path(&on, tokens.schematic_wire), "on: fixed bus points do not recolor away from OFF");
     }
 }

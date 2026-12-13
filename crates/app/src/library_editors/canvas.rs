@@ -1267,7 +1267,7 @@ impl Document {
                     None
                 }
             })
-            .chain(fixed_polyline_preview.iter().map(|primitive| (None, primitive, false, pcbcraft_chrome::preview_style::PreviewState::Solid)))
+            .chain(fixed_polyline_preview.iter().map(|primitive| (None, primitive, true, pcbcraft_chrome::preview_style::PreviewState::Solid)))
             .chain(preview.iter().filter(|_| resized_in_place.is_none()).map(|primitive| (None, primitive, true, commit_state)))
             .collect();
         paint_shown_primitives(&painter, &shown, &self.camera, area, item.kind == Kind::Footprint);
