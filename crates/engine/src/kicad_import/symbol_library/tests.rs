@@ -26,6 +26,7 @@ fn field<'s>(symbol: &'s ConvertedLibrarySymbol, id: &str) -> Option<&'s str> {
     symbol.definition.defaults.as_ref()?.metadata.fields.get(id).map(|field| field.value.as_str())
 }
 
+/// A resistor and a symbol derived from it keep their fields, keywords and footprint candidates, and convert the same way twice.
 #[test]
 fn a_resistor_keeps_its_fields_keywords_and_footprint_candidates() {
     let library = read_symbol_library(KICAD10).unwrap();
@@ -53,6 +54,7 @@ fn a_resistor_keeps_its_fields_keywords_and_footprint_candidates() {
     assert_eq!(converted(&library, "R_TEST_1K").text, child.text);
 }
 
+/// KiCad 6's `ki_description` becomes the native Description field.
 #[test]
 fn kicad6_descriptions_become_the_description_field() {
     let library = read_symbol_library(KICAD6).unwrap();
@@ -60,6 +62,7 @@ fn kicad6_descriptions_become_the_description_field() {
     assert_eq!(field(&converted(&library, "GATE_DUAL"), "description"), Some("Two test gates with shared supply"));
 }
 
+/// A multi-unit gate and a power symbol convert with the rules of the schematic import.
 #[test]
 fn gates_and_power_symbols_convert_as_a_placed_symbol_would() {
     let library = read_symbol_library(KICAD10).unwrap();
@@ -75,6 +78,7 @@ fn gates_and_power_symbols_convert_as_a_placed_symbol_would() {
     assert_eq!(power.keywords, ["power-flag", "test"]);
 }
 
+/// Each symbol that cannot be converted faithfully is refused with its own reason.
 #[test]
 fn symbols_that_cant_be_converted_faithfully_are_refused_one_by_one() {
     let library = read_symbol_library(KICAD10).unwrap();
@@ -105,6 +109,15 @@ fn symbols_that_cant_be_converted_faithfully_are_refused_one_by_one() {
     }
     assert!(convert_library_symbol(find(&jumpers, "TWINS")).unwrap_err().starts_with("it joins pins that share a number inside the part"));
 
+    let long = format!(
+        r##"(kicad_symbol_lib (version 20251024)
+        (symbol "LONG" (power) (property "Reference" "#PWR" (at 0 0 0)) (property "Value" "{}" (at 0 0 0))
+            (symbol "LONG_1_1" (pin power_in line (at 0 0 90) (length 0) (hide yes) (name "LONG") (number "1")))))"##,
+        "V".repeat(70)
+    );
+    let long = read_symbol_library(&long).unwrap();
+    assert!(convert_library_symbol(find(&long, "LONG")).unwrap_err().starts_with("its net name `VVVV"));
+
     let local = r##"(kicad_symbol_lib (version 20251024)
         (symbol "LOCAL" (power local) (property "Reference" "#PWR" (at 0 0 0)) (property "Value" "LOCAL" (at 0 0 0))
             (symbol "LOCAL_1_1" (pin power_in line (at 0 0 90) (length 0) (hide yes) (name "LOCAL") (number "1")))))"##;
@@ -115,6 +128,7 @@ fn symbols_that_cant_be_converted_faithfully_are_refused_one_by_one() {
     );
 }
 
+/// The revision is the same for packed and unpacked copies and changes with the symbol's or a parent's content.
 #[test]
 fn the_revision_follows_the_content_and_its_chain() {
     let packed = read_symbol_library(KICAD10).unwrap();

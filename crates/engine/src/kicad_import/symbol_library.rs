@@ -63,7 +63,8 @@ pub fn library_symbol_revision(symbol: &LibrarySymbol) -> String {
 ///
 /// Refuses, with a reason that names what stopped it, a symbol that couldn't be read (such as
 /// one whose `extends` chain is broken), one whose reading left out something that could carry
-/// a connection, a power symbol whose net stays on its sheet, a part that joins its own pins
+/// a connection, a power symbol whose net stays on its sheet or whose Value (its net name) the
+/// conversion would change, a part that joins its own pins
 /// (KiCad 10 jumpers, also through `extends`), and any symbol the schematic
 /// import's conversion refuses: pins the native format can't hold, alternate body styles that
 /// connect differently, or a symbol too large. Datasheet and description become the native
@@ -119,6 +120,14 @@ pub fn convert_library_symbol(symbol: &LibrarySymbol) -> Result<ConvertedLibrary
         ));
     }
     let definition = crate::library::parse_symbol(&text).map_err(|error| format!("its native symbol isn't valid: {error}"))?;
+    // A power symbol's Value names its net, so one the conversion would shorten or clean up
+    // could join nets that differ; the schematic import refuses those too.
+    if definition.behavior.is_some() {
+        let written = read.property("Value").unwrap_or(&symbol.name);
+        if definition.default_value() != written {
+            return Err(format!("its net name `{}` isn't a valid one-line Value of at most 64 characters", symbols::shown(written)));
+        }
+    }
     let words = |key: &str| read.property(key).map(|value| value.split_whitespace().map(str::to_owned).collect()).unwrap_or_default();
     Ok(ConvertedLibrarySymbol {
         id,

@@ -106,6 +106,8 @@ A symbol is refused, with a reason that names what stopped it, when:
   connection;
 - it is a KiCad 10 power symbol whose net stays on its sheet (`(power local)`);
   native power symbols are global;
+- it is a power symbol whose Value, which names its net, the conversion would
+  shorten to 64 characters or clean up, as in the schematic import;
 - it joins its own pins (a KiCad 10 jumper pin group, or *duplicate pin numbers
   are jumpers*), also through `extends`;
 - the shared symbol conversion refuses it, as listed under

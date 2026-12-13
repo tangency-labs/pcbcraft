@@ -106,6 +106,10 @@ pub struct LibSymbol {
     pub power_local: bool,
     /// The symbol's own fields: reference prefix, value, footprint and the rest.
     pub properties: Vec<Property>,
+    /// Keywords (`ki_keywords`) and footprint filters (`ki_fp_filters`) the symbol doesn't write
+    /// itself, each from the nearest symbol up its `extends` chain that does, shared with that
+    /// symbol rather than copied. Empty for a symbol that extends none.
+    pub inherited: Vec<Arc<Property>>,
     /// Whether the symbol hides its pins' names.
     pub pin_names_hidden: bool,
     /// Pin-name offset into the body; zero places names beside the leads.
@@ -133,9 +137,9 @@ pub struct LibSymbol {
 }
 
 impl LibSymbol {
-    /// The value of the field named `key`.
+    /// The value of the field named `key`: the symbol's own, else one it inherits.
     pub fn property(&self, key: &str) -> Option<&str> {
-        property(&self.properties, key)
+        property(&self.properties, key).or_else(|| self.inherited.iter().find(|p| p.key == key).map(|p| p.value.as_str()))
     }
 }
 
@@ -553,9 +557,9 @@ pub(crate) struct RawLibSymbol {
     duplicate_pin_numbers_are_jumpers: bool,
     /// Whether the symbol itself says `(body_styles demorgan)`.
     de_morgan: bool,
-    /// Where each of [`INHERITED_FIELDS`] is among `properties`, if the symbol writes it, so a
-    /// symbol extending this one finds it without searching every field.
-    inherited: [Option<usize>; INHERITED_FIELDS.len()],
+    /// Each of [`INHERITED_FIELDS`] the symbol writes, held once and shared with every symbol
+    /// that inherits it, which finds it without searching every field.
+    inherited: [Option<Arc<Property>>; INHERITED_FIELDS.len()],
     /// What was left out that doesn't change connections, as [`Schematic::notes`] counts it;
     /// shared with every symbol that extends this one.
     pub(crate) notes: Arc<Notes>,
@@ -978,7 +982,7 @@ pub(crate) fn raw_lib_symbol(node: &Node) -> RawLibSymbol {
     }
     let properties = properties(node);
     items = items.saturating_add(properties.len());
-    let inherited = INHERITED_FIELDS.map(|key| properties.iter().position(|p| p.key == key));
+    let inherited = INHERITED_FIELDS.map(|key| properties.iter().find(|p| p.key == key).cloned().map(Arc::new));
     let power = node.child("power");
     // Every list counts, should a symbol carry more than one.
     let jumper_pin_groups: Vec<Vec<String>> = node
@@ -1109,21 +1113,22 @@ pub(crate) fn resolve(name: &str, chain: &Chain<'_>) -> LibSymbol {
     let own = chain.own;
     let drawn = chain.up.last().map_or(own, |(_, up)| *up);
     let every = || std::iter::once(own).chain(chain.up.iter().map(|(_, up)| *up));
-    let mut properties = own.properties.clone();
-    for (field, written) in own.inherited.iter().enumerate() {
-        if written.is_none()
-            && let Some(inherited) = chain.up.iter().find_map(|(_, up)| up.inherited.get(field).copied().flatten().and_then(|i| up.properties.get(i)))
-        {
-            properties.push(inherited.clone());
-        }
-    }
+    // Inherited fields are shared, so a large one costs a pointer per symbol extending it.
+    let inherited = own
+        .inherited
+        .iter()
+        .enumerate()
+        .filter(|(_, written)| written.is_none())
+        .filter_map(|(field, _)| chain.up.iter().find_map(|(_, up)| up.inherited.get(field)?.clone()))
+        .collect();
     let power = own.power || drawn.power;
     LibSymbol {
         name: name.to_owned(),
         power,
         // The symbol's own word counts; one that doesn't say takes its drawing's.
         power_local: power && if own.power { own.power_local } else { drawn.power_local },
-        properties,
+        properties: own.properties.clone(),
+        inherited,
         pin_names_hidden: drawn.pin_names_hidden,
         pin_name_offset_nm: drawn.pin_name_offset_nm,
         pin_numbers_hidden: drawn.pin_numbers_hidden,

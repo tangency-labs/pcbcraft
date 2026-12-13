@@ -33,6 +33,7 @@ fn pins(symbol: &LibSymbol) -> Vec<(u32, u32, String, String, String)> {
     pins
 }
 
+/// A hand-written KiCad 6 library reads every symbol, shares drawings along `extends` chains and inherits only keywords and footprint filters.
 #[test]
 fn a_kicad6_library_resolves_its_extends_chains() {
     let library = read_symbol_library(KICAD6).unwrap();
@@ -61,6 +62,10 @@ fn a_kicad6_library_resolves_its_extends_chains() {
     assert_eq!(grandchild.property("Footprint"), None);
     assert_eq!(grandchild.property("ki_keywords"), Some("resistor precise"));
     assert_eq!(grandchild.property("ki_fp_filters"), Some("R_* TestR_*"));
+    // Inherited fields are shared with the symbol that writes them, not copied.
+    assert!(child.properties.iter().all(|p| p.key != "ki_keywords"));
+    let filters = |symbol: &LibSymbol| Arc::clone(symbol.inherited.iter().find(|p| p.key == "ki_fp_filters").unwrap());
+    assert!(Arc::ptr_eq(&filters(child), &filters(grandchild)));
 
     let power = read(&library, "PWR_TEST");
     assert!(power.power && !power.power_local);
@@ -69,6 +74,7 @@ fn a_kicad6_library_resolves_its_extends_chains() {
     assert_eq!(gate.units.iter().filter(|unit| unit.style == 2).count(), 2);
 }
 
+/// Each symbol's content holds its own text and its parents' texts, shared, and stays the same when only the layout changes.
 #[test]
 fn content_holds_the_symbol_and_its_chain_and_ignores_layout() {
     let library = read_symbol_library(KICAD6).unwrap();
@@ -99,6 +105,7 @@ fn content_holds_the_symbol_and_its_chain_and_ignores_layout() {
     assert_ne!(edited_content[2], base);
 }
 
+/// The packed and unpacked libraries KiCad 10 saved read alike, and connect each symbol as the KiCad 6 original does.
 #[test]
 fn packed_and_unpacked_kicad10_libraries_read_alike() {
     let packed = read_symbol_library(KICAD10).unwrap();
@@ -124,6 +131,7 @@ fn packed_and_unpacked_kicad10_libraries_read_alike() {
     assert_eq!(read(&packed, "GATE_DUAL").property("Description"), Some("Two test gates with shared supply"));
 }
 
+/// Broken symbols are listed with their reasons while the other symbols of the library are read.
 #[test]
 fn a_symbol_that_cant_be_used_leaves_the_others_readable() {
     let library = read_symbol_library(BROKEN).unwrap();
@@ -145,6 +153,7 @@ fn a_symbol_that_cant_be_used_leaves_the_others_readable() {
     assert_eq!(lost.iter().collect::<Vec<_>>(), [("symbol unit item `wobble` left out", 1)]);
 }
 
+/// A derived symbol lists, shared, what reading its parent left out.
 #[test]
 fn a_derived_symbol_carries_what_its_parents_left_out() {
     let text = r#"(kicad_symbol_lib (version 20251024)
@@ -158,6 +167,7 @@ fn a_derived_symbol_carries_what_its_parents_left_out() {
     assert_eq!(child.lost[0].iter().collect::<Vec<_>>(), [("symbol unit item `wobble` left out", 1)]);
 }
 
+/// A file of an unpacked library that cannot be read is listed by its file name, and a symbol extending it is refused.
 #[test]
 fn an_unreadable_file_of_an_unpacked_library_is_listed_on_its_own() {
     let child = r#"(kicad_symbol_lib (version 20251024) (symbol "CHILD" (extends "BASE") (property "Value" "CHILD" (at 0 0 0))))"#;
@@ -171,6 +181,7 @@ fn an_unreadable_file_of_an_unpacked_library_is_listed_on_its_own() {
     assert_eq!(find(&library, "NOTES").symbol, Err("its file `NOTES.kicad_sym` can't be read: this is not a KiCad symbol library".to_owned()));
 }
 
+/// Files that are not symbol libraries, or not well-formed, are refused as a whole.
 #[test]
 fn other_files_are_refused() {
     assert_eq!(read_symbol_library("(kicad_sch (version 20251024))"), Err(Error::WrongFormat("a KiCad symbol library")));

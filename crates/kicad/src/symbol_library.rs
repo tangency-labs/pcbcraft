@@ -100,14 +100,14 @@ pub fn read_symbol_directory<'t>(files: impl IntoIterator<Item = (&'t str, &'t s
             Err(error @ Error::TooLarge(_)) if gather.items > MAX_ITEMS => return Err(error),
             Err(error) => {
                 let name = file.strip_suffix(".kicad_sym").unwrap_or(file);
-                gather.order.push(Entry::Unread(LibrarySymbol {
+                gather.order.push(Entry::Unread(Box::new(LibrarySymbol {
                     name: name.to_owned(),
                     extends: None,
                     symbol: Err(format!("its file `{}` can't be read: {error}", short(file))),
                     content: Vec::new(),
                     notes: Vec::new(),
                     lost: Vec::new(),
-                }));
+                })));
             }
         }
     }
@@ -117,7 +117,7 @@ pub fn read_symbol_directory<'t>(files: impl IntoIterator<Item = (&'t str, &'t s
 /// A symbol in reading order: read, by name, or one whose file couldn't be read.
 enum Entry {
     Read(String),
-    Unread(LibrarySymbol),
+    Unread(Box<LibrarySymbol>),
 }
 
 /// What has been read so far of one library, across its files.
@@ -200,7 +200,7 @@ impl Gather {
             .into_iter()
             .map(|entry| match entry {
                 Entry::Read(name) => self.symbol(&name),
-                Entry::Unread(symbol) => symbol,
+                Entry::Unread(symbol) => *symbol,
             })
             .collect();
         self.library
