@@ -1576,6 +1576,14 @@ the folder after archiving. If the folder is in a Git working tree, contains oth
 files, or has changed on disk, PCBcraft saves the archive and explains why it
 kept the original folder. On Windows, a folder that can't go to the Recycle Bin,
 for example on a network drive, is also kept instead of being deleted.
+
+**File → Version History…** lists the Git commits that changed the open project, newest
+first, with their tags, author and date. Choose one and press **Restore** to bring back
+the whole project as it was in that commit. Restoring is one undo step, and the saved
+files change only when you save. PCBcraft uses the installed `git` to read the local
+repository. It creates no commits and changes no branch. The project must be saved in a
+Git repository; commits that changed only other files are not listed.
+
 Ordinary hand-zipped project folders open too, including those without a manifest.
 The browser uploads and downloads current `.pc` archives. Version 0.1.0 breaks
 older project layouts; see the [release notes](../CHANGELOG.md).

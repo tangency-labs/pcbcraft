@@ -16,7 +16,10 @@ mod server;
 pub mod timing;
 mod tools;
 
-pub use backend::{Backend, Catalog, Headless, SAVE, SAVE_AS, Save, SaveAs, SavedProject, WINDOW_NAMESPACES, is_window_command};
+pub use backend::{
+    Backend, Catalog, Headless, ProjectVersions, RESTORE_VERSION, SAVE, SAVE_AS, Save, SaveAs, SavedProject, VERSIONS, WINDOW_NAMESPACES,
+    is_window_command,
+};
 pub use compact::{COMPACT_LIST_BUDGET, compact_list_commands};
 pub use failure::Failure;
 pub use server::{PROTOCOL_VERSION, SUPPORTED_VERSIONS, Server};

@@ -21,6 +21,8 @@
 - [Startup and headless recovery
   decisions](../formats/native-project-storage.md#opening-abandoned-work) open an unsaved copy or
   explicitly discard an abandoned entry.
+- Desktop Version History lists the Git commits and tags that changed the project and restores one
+  as an undoable edit, also [without a window](../automation/headless-mcp.md#restore-a-version-from-git).
 - Opt-in timed Save for a dirty project with a destination (off by default).
 - Shared undo/redo.
 - Supported split document schemas remain readable under the [current project

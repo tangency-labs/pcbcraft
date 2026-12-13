@@ -1855,6 +1855,23 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "file.versions",
+            title: "Version History",
+            summary: "Open Version History: the commits and tags of the Git repository that changed the saved project, newest first. Poll inspect_editor's `versions` until `busy` is false, then read `versions.versions` or `versions.error`.",
+            params: &[],
+        },
+        WindowCommand {
+            id: "file.restore_version",
+            title: "Restore Version",
+            summary: "Replace the open project's content with a version from its Git repository, in one undo step. The saved files stay as they are until the next save. Version History is open while the version is read; afterwards inspect_editor's `versions` is null and the revision has changed, or `versions.error` says why not.",
+            params: &[Param {
+                name: "commit",
+                summary: "The full commit ID, as inspect_editor lists it after file.versions",
+                required: true,
+                kind: Kind::Text(64),
+            }],
+        },
+        WindowCommand {
             id: "file.open",
             title: "Open",
             summary: "Open a project folder, entry point or .pc archive in place of the current project, as File › Open does without the picker. Refused while the current project has unsaved changes. Keep the reply's file.operation.id and poll inspect_editor: read file.last.status only when file.last.id equals it; a greater file.last.id means a later job replaced the result, which is then unavailable.",
@@ -2334,6 +2351,10 @@ mod live {
         });
         // Added outside the literal above, which is near serde_json's macro recursion limit.
         inspection["view_presets"] = app.view_presets.inspect();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            inspection["versions"] = app.inspect_versions();
+        }
         // The dialog report is desktop-only, like live control; the browser build reports null.
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2979,6 +3000,8 @@ mod live {
                     }
                 }
                 ("file.close", _, _) => self.request_close_document(ctx)?,
+                ("file.versions", _, _) => self.show_versions(ctx)?,
+                ("file.restore_version", _, _) => self.restore_version(params["commit"].as_str().unwrap_or_default(), ctx)?,
                 ("file.save", _, _) => {
                     if self.session.project().is_none() {
                         return Err("No project is open.".to_owned());

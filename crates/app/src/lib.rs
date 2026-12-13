@@ -108,6 +108,8 @@ mod preferences;
 mod project_browser;
 mod project_files;
 mod project_thumbnail;
+#[cfg(not(target_arch = "wasm32"))]
+mod project_versions;
 mod properties;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
@@ -397,6 +399,9 @@ enum Dialog {
     /// Custom tool dimensions and optional reusable presets, independent of board setup.
     RoutingSize(board_presets::Edit),
     ViewPreset(board_view_presets::Edit),
+    /// The Git versions of the open project.
+    #[cfg(not(target_arch = "wasm32"))]
+    Versions(Box<project_versions::Edit>),
     /// Board outline corner chamfer preview and commit dialog.
     OutlineCorners(Box<board_outline_corners::Edit>),
     /// Choice of the properties other board objects must share to be selected.
@@ -1221,6 +1226,10 @@ impl PcbApp {
                 .show(ui)
             {
                 self.dialog = Dialog::ArchiveFolder { trash_source: false };
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if MenuItem::new("Version History…").named("file:versions").enabled(file_ready && self.can_show_versions()).show(ui) {
+                self.message = self.show_versions(ui.ctx()).err();
             }
         }
 
@@ -3603,6 +3612,8 @@ impl PcbApp {
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
             Dialog::ViewPreset(edit) => self.view_preset_dialog(ctx, edit),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::Versions(edit) => self.versions_dialog(ctx, edit),
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
             Dialog::SelectMatching(edit) => self.select_matching_dialog(ctx, edit),
             Dialog::Code(edit) => self.code_dialog(ctx, edit),
@@ -4077,6 +4088,7 @@ impl PcbApp {
         self.poll_library_sources(ctx);
         self.poll_model_previews(ctx);
         self.poll_zone_fills(ctx);
+        self.poll_versions(ctx);
         self.poll_live_control_unpainted(ctx);
         self.assistant.poll_chat_events(ctx);
         self.update_tick(ctx);

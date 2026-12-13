@@ -17,6 +17,7 @@ use pcbcraft_engine::{
     error_codes::ErrorCode,
     persistence::Encoding,
     schematic::Terminal,
+    version_restore::PreparedRestore,
 };
 use serde_json::{Value, json};
 
@@ -242,6 +243,17 @@ pub const SAVE_AS: &str = "file.save_as";
 /// supplies [`Save`].
 pub const SAVE: &str = "file.save";
 
+/// The `file.` command that lists the commits of the opened project when the host supplies
+/// [`ProjectVersions`].
+pub const VERSIONS: &str = "file.versions";
+
+/// The `file.` command that restores one of them when the host supplies [`ProjectVersions`].
+pub const RESTORE_VERSION: &str = pcbcraft_engine::version_restore::RESTORE_VERSION;
+
+/// The most commits `file.versions` lists, and how many it lists unless told otherwise.
+const MAX_VERSIONS: u64 = 1000;
+const DEFAULT_VERSIONS: u64 = 50;
+
 /// The longest `file.save_as` path accepted, in characters, as the live editor's path schema.
 const MAX_PATH_CHARS: usize = 4096;
 
@@ -409,6 +421,126 @@ fn save_in_place(session: &mut Session, write: &mut Save, params: &Value) -> Res
     Ok(json!({"path": saved.path.display().to_string(), "format": format, "revision": session.revision()}))
 }
 
+/// A host's way to read earlier versions of the project the session opened from the repository
+/// it is saved in. Neither side writes to the repository or the saved files. Errors are coded
+/// tool failures.
+pub struct ProjectVersions {
+    list: Box<VersionList>,
+    read: Box<VersionReader>,
+}
+
+/// The list behind [`ProjectVersions`]: the most commits to list in, `versions` and `truncated` out.
+type VersionList = dyn Fn(usize) -> Result<Value, Failure> + Send;
+/// The reader behind [`ProjectVersions`]: a full commit ID in, a validated snapshot out.
+type VersionReader = dyn Fn(&str) -> Result<std::sync::Arc<Project>, Failure> + Send;
+
+impl ProjectVersions {
+    /// Wrap the host's readers. Nothing is read until an edit-scope session runs a command.
+    pub fn new(
+        list: impl Fn(usize) -> Result<Value, Failure> + Send + 'static,
+        read: impl Fn(&str) -> Result<std::sync::Arc<Project>, Failure> + Send + 'static,
+    ) -> Self {
+        Self { list: Box::new(list), read: Box::new(read) }
+    }
+}
+
+impl std::fmt::Debug for ProjectVersions {
+    /// The readers are opaque; say only that they are installed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProjectVersions(..)")
+    }
+}
+
+/// `file.versions` and `file.restore_version` as a headless session describes them.
+fn version_descriptors() -> [Value; 2] {
+    [
+        json!({
+            "id": VERSIONS,
+            "title": "Version History",
+            "summary": "List the commits of the checked-out Git branch that changed the project this session opened, newest first, each with its full commit ID, date, author, first message line and tags. `truncated` says that older ones were left out. Only reads the repository. Fails with `unavailable` when Git is not installed or the project is not in a repository. Edit-scope sessions only.",
+            "params": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_VERSIONS, "description": "Most commits to list, 50 by default"},
+                },
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "id": RESTORE_VERSION,
+            "title": "Restore Version",
+            "summary": "Replace the session's project with its content in one commit, as one edit that edit.undo takes back. Edits that are not saved are replaced too. Repository and saved files stay as they are until file.save. `changed` is false, and the revision stays, when the content is already the same. Edit-scope sessions only.",
+            "params": {
+                "type": "object",
+                "properties": {
+                    "commit": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$", "description": "Full commit ID from file.versions"},
+                    "expected_revision": {"type": "integer", "minimum": 0, "description": "The session revision the restore is meant for"},
+                },
+                "required": ["commit", "expected_revision"],
+                "additionalProperties": false,
+            },
+        }),
+    ]
+}
+
+/// The fields of `params`, which may only be the ones in `known`.
+fn known_fields(command: &str, params: &Value, known: &[&str]) -> Result<serde_json::Map<String, Value>, Failure> {
+    let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+    let fields = match params {
+        Value::Null => serde_json::Map::new(),
+        Value::Object(fields) => fields.clone(),
+        _ => return Err(invalid(format!("`{command}` params must be an object"))),
+    };
+    match fields.keys().find(|key| !known.contains(&key.as_str())) {
+        Some(key) => Err(invalid(format!("`{command}` has no parameter `{key}`"))),
+        None => Ok(fields),
+    }
+}
+
+/// List the commits of the session's project through the host. Scope and parameters are checked
+/// before the host reads anything.
+fn list_versions(session: &Session, versions: &ProjectVersions, params: &Value) -> Result<Value, Failure> {
+    if session.scope() != SessionScope::Edit {
+        return Err(Failure::from(CommandError::OutOfScope { command: VERSIONS }));
+    }
+    let fields = known_fields(VERSIONS, params, &["limit"])?;
+    let limit = match fields.get("limit") {
+        None => DEFAULT_VERSIONS,
+        Some(limit) => limit
+            .as_u64()
+            .filter(|limit| (1..=MAX_VERSIONS).contains(limit))
+            .ok_or_else(|| Failure::new(ErrorCode::InvalidParams, format!("`limit` must be a whole number from 1 to {MAX_VERSIONS}")))?,
+    };
+    let mut listed = (versions.list)(limit as usize)?;
+    listed["revision"] = json!(session.revision());
+    Ok(listed)
+}
+
+/// Restore one commit of the session's project. Scope, parameters, the open project and its
+/// revision are checked before the host reads anything, and a failure changes nothing.
+fn restore_version(session: &mut Session, versions: &ProjectVersions, params: &Value) -> Result<Value, Failure> {
+    if session.scope() != SessionScope::Edit {
+        return Err(Failure::from(CommandError::OutOfScope { command: RESTORE_VERSION }));
+    }
+    let invalid = |message: &str| Failure::new(ErrorCode::InvalidParams, message);
+    let fields = known_fields(RESTORE_VERSION, params, &["commit", "expected_revision"])?;
+    let commit = fields
+        .get("commit")
+        .and_then(Value::as_str)
+        .filter(|commit| matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+        .ok_or_else(|| invalid("`commit` must be a full commit ID from `file.versions`"))?;
+    let expected = fields.get("expected_revision").and_then(Value::as_u64).ok_or_else(|| invalid("`expected_revision` must be a revision"))?;
+    let current = session.snapshot().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "No project is open."))?;
+    if expected != session.revision() {
+        return Err(Failure::from(CommandError::StaleRevision { current: session.revision() }));
+    }
+    let version = (versions.read)(commit)?;
+    let prepared = PreparedRestore::new(current, &version).map_err(Failure::from)?;
+    let changed = prepared.is_effectful();
+    let revision = session.restore_version(prepared, commit).map_err(Failure::from)?;
+    Ok(json!({"commit": commit, "changed": changed, "revision": revision}))
+}
+
 /// A session of its own, with no window.
 #[derive(Debug)]
 pub struct Headless {
@@ -417,6 +549,7 @@ pub struct Headless {
     deprecations: &'static [Deprecation],
     save_as: Option<SaveAs>,
     save: Option<Save>,
+    versions: Option<ProjectVersions>,
     timing_enabled: bool,
     last_timing: Option<PhaseDetails>,
 }
@@ -429,6 +562,7 @@ impl Default for Headless {
             deprecations: DEPRECATIONS,
             save_as: None,
             save: None,
+            versions: None,
             timing_enabled: false,
             last_timing: None,
         }
@@ -471,25 +605,50 @@ impl Headless {
         self
     }
 
-    /// Run `file.save_as` or `file.save` when the host offered it, else `None` so ordinary
-    /// dispatch refuses it like any other window command. A stated command API `version` is
-    /// checked first, as for every other command, so a call pinned to another version writes
+    /// Offer `file.versions` and `file.restore_version` through the host's repository reader.
+    /// Discovery then lists them; an edit-scope session runs them and a read-only one refuses
+    /// them with `out_of_scope`. Without this, they are refused like every other window command.
+    pub fn with_versions(mut self, versions: ProjectVersions) -> Self {
+        self.versions = Some(versions);
+        self
+    }
+
+    /// Run one of the `file.` commands the host offered, else `None` so ordinary dispatch
+    /// refuses it like any other window command. A stated command API `version` is checked
+    /// first, as for every other command, so a call pinned to another version reads and writes
     /// nothing.
     fn try_file_command(&mut self, request: &Value) -> Option<Result<Value, Failure>> {
-        let command = if request["command"] == SAVE_AS {
-            SAVE_AS
-        } else if request["command"] == SAVE {
-            SAVE
-        } else {
-            return None;
-        };
-        let pinned = |api_version| command_api::check_version(command, &request["version"], api_version).map_err(Failure::from);
-        if command == SAVE_AS {
-            let write = self.save_as.as_mut()?;
-            return Some(pinned(self.api_version).and_then(|()| write_copy(&self.session, write, &request["params"])));
+        let params = &request["params"];
+        let api_version = self.api_version;
+        let pinned = |command| command_api::check_version(command, &request["version"], api_version).map_err(Failure::from);
+        match request["command"].as_str()? {
+            SAVE_AS => {
+                let write = self.save_as.as_mut()?;
+                Some(pinned(SAVE_AS).and_then(|()| write_copy(&self.session, write, params)))
+            }
+            SAVE => {
+                let write = self.save.as_mut()?;
+                Some(pinned(SAVE).and_then(|()| save_in_place(&mut self.session, write, params)))
+            }
+            VERSIONS => {
+                let versions = self.versions.as_ref()?;
+                Some(pinned(VERSIONS).and_then(|()| list_versions(&self.session, versions, params)))
+            }
+            RESTORE_VERSION => {
+                let versions = self.versions.as_ref()?;
+                Some(pinned(RESTORE_VERSION).and_then(|()| restore_version(&mut self.session, versions, params)))
+            }
+            _ => None,
         }
-        let write = self.save.as_mut()?;
-        Some(pinned(self.api_version).and_then(|()| save_in_place(&mut self.session, write, &request["params"])))
+    }
+
+    /// Describe the engine's commands and the file commands this host offers.
+    fn described_commands(&self) -> Vec<Value> {
+        let mut commands = describe_engine_commands(self.deprecations);
+        commands.extend(self.save.is_some().then(save_descriptor));
+        commands.extend(self.save_as.is_some().then(save_as_descriptor));
+        commands.extend(self.versions.is_some().then(version_descriptors).into_iter().flatten());
+        commands
     }
 
     /// Install a trusted in-memory fixture source without granting MCP catalog mutation.
@@ -575,12 +734,14 @@ impl Backend for Headless {
     }
 
     /// Describe this headless process, the scope it actually enforces and which file commands
-    /// its host offers: `file.save` and `file.save_as`.
+    /// its host offers: `file.save`, `file.save_as`, `file.versions` and `file.restore_version`.
     fn describe(&self) -> String {
         let save = if self.save.is_some() { "; file.save writes back to the project this session opened, in edit scope" } else { "" };
         let save_as = if self.save_as.is_some() { "; file.save_as writes a new project copy in edit scope" } else { "" };
+        let versions =
+            if self.versions.is_some() { "; file.versions and file.restore_version read the project's Git history in edit scope" } else { "" };
         format!(
-            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}",
+            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}{versions}",
             self.session.scope().as_str()
         )
     }
@@ -591,14 +752,7 @@ impl Headless {
     /// baseline the off-cost test compares [`Backend::call`] against.
     pub(crate) fn call_untimed(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
         if method == "engine.commands" {
-            let mut commands = describe_engine_commands(self.deprecations);
-            if self.save.is_some() {
-                commands.push(save_descriptor());
-            }
-            if self.save_as.is_some() {
-                commands.push(save_as_descriptor());
-            }
-            return Ok(Value::Array(commands));
+            return Ok(Value::Array(self.described_commands()));
         }
         if method == "engine.execute"
             && let Some(result) = self.try_file_command(&params)
@@ -613,13 +767,7 @@ impl Headless {
     fn call_timed(&mut self, method: &str, params: &Value, details: &mut PhaseDetails) -> Result<Value, Failure> {
         if method == "engine.commands" {
             let started = Instant::now();
-            let mut commands = describe_engine_commands(self.deprecations);
-            if self.save.is_some() {
-                commands.push(save_descriptor());
-            }
-            if self.save_as.is_some() {
-                commands.push(save_as_descriptor());
-            }
+            let commands = self.described_commands();
             details.execute_ns = details.execute_ns.saturating_add(elapsed_ns(started));
             return Ok(Value::Array(commands));
         }
