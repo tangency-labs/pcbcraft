@@ -1291,13 +1291,13 @@ not a manufacturing sign-off.
 
 Open **Output Setup** from PCB Layout's **Layout → Board** or **Manufacture →
 Fabrication** group, or from **Manufacturing → Review → Package**. Choose the
-Gerber layers, whether to include Excellon drill files, whether to add Gerber X3
-assembly layers, the output name and
-the coordinate origin. The ZIP filename updates as you type. The same portable
+Gerber layers, whether to include Excellon drill files, whether to add the
+[bare-board test netlist](manufacturing/test-netlist.md) or Gerber X3 assembly
+layers, the output name and the coordinate origin. The ZIP filename updates as you type. The same portable
 name prefixes the Gerber and drill files inside the archive. Select a saved recipe to reuse its settings. **Save
 recipe** updates the project in one Undo step, and **Generate ZIP** uses the
 current choices without editing the project. The default selection includes
-copper, mask, paste, silkscreen, Board Outline and drill, without assembly layers. Circular non-plated
+copper, mask, paste, silkscreen, Board Outline and drill, without the test netlist or assembly layers. Circular non-plated
 holes go in a separate `-NPTH.drl` when drill is selected. See
 [fabrication drill files](manufacturing/drill-files.md#fabrication-drill-files).
 Coordinates are in millimeters with Y up, as seen from the top,
