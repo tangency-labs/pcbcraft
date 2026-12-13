@@ -15,8 +15,9 @@ use std::collections::BTreeSet;
 
 pub(super) const STORAGE_KEY: &str = "pcbcraft.board-view-presets.v1";
 const MAX_PRESETS: usize = 32;
-/// Bounds what a damaged settings file can make startup parse.
-const MAX_STORED_BYTES: usize = 1 << 20;
+/// Bounds what a damaged settings file can make startup parse, above the largest record that
+/// [`MAX_PRESETS`] presets of the largest board can make.
+const MAX_STORED_BYTES: usize = 1 << 22;
 /// Keymap actions that apply the first saved presets, in the order the menu lists them.
 const SAVED_SHORTCUTS: [&str; 4] =
     [keymap::BOARD_VIEW_PRESET_SAVED_1, keymap::BOARD_VIEW_PRESET_SAVED_2, keymap::BOARD_VIEW_PRESET_SAVED_3, keymap::BOARD_VIEW_PRESET_SAVED_4];
@@ -36,6 +37,7 @@ enum BuiltIn {
 impl BuiltIn {
     const ALL: [Self; 6] = [Self::All, Self::Top, Self::Bottom, Self::Inner, Self::TopAssembly, Self::BottomAssembly];
 
+    /// The menu name, which no saved preset may take.
     fn name(self) -> &'static str {
         match self {
             Self::All => "All layers",
@@ -59,6 +61,7 @@ impl BuiltIn {
         }
     }
 
+    /// The keymap ID of the shortcut that applies this preset.
     fn shortcut(self) -> &'static str {
         match self {
             Self::All => keymap::BOARD_VIEW_PRESET_ALL,
@@ -130,19 +133,24 @@ impl Role {
     }
 
     /// The index in `roles` of the layer this role means. Inner copper matches by position.
-    /// Other layers match by purpose and side: by name when several share them, and always by
-    /// name for user and mechanical layers, whose purpose alone says nothing about their content.
+    /// Other layers match by purpose and side, and by name when several share them. User and
+    /// mechanical layers always match by name, as their purpose says nothing about their content;
+    /// one of that name on the same side is preferred to one elsewhere.
     fn find(&self, roles: &[Self]) -> Option<usize> {
         if self.inner.is_some() {
             return roles.iter().position(|role| role.inner == self.inner);
         }
-        let mut same = roles.iter().enumerate().filter(|(_, role)| role.inner.is_none() && role.purpose == self.purpose && role.side == self.side);
+        let alike = roles.iter().enumerate().filter(|(_, role)| role.inner.is_none() && role.purpose == self.purpose);
+        let mut same = alike.clone().filter(|(_, role)| role.side == self.side);
         let name = self.name.to_lowercase();
-        if let Some((index, _)) = same.clone().find(|(_, role)| role.name.to_lowercase() == name) {
+        let named = |(_, role): &(usize, &Self)| role.name.to_lowercase() == name;
+        if let Some((index, _)) = same.clone().find(named) {
             return Some(index);
         }
-        let only = same.next().filter(|_| same.next().is_none())?;
-        (!matches!(self.purpose, LayerPurpose::User | LayerPurpose::Mechanical)).then_some(only.0)
+        if matches!(self.purpose, LayerPurpose::User | LayerPurpose::Mechanical) {
+            return alike.clone().find(named).map(|(index, _)| index);
+        }
+        same.next().filter(|_| same.next().is_none()).map(|(index, _)| index)
     }
 
     /// How a message names a layer the board lacks.
@@ -368,7 +376,7 @@ pub(super) enum Intent {
 /// The open form and the view it belongs to.
 #[derive(Debug)]
 pub(super) struct Edit {
-    view: ViewId,
+    pub(super) view: ViewId,
     intent: Intent,
     name: String,
     focused: bool,
@@ -505,18 +513,29 @@ impl PcbApp {
         let state = self.views.view_mut(view).ok_or("The addressed view closed")?;
         let kept = existing.and_then(|index| self.view_presets.saved.get(index)).map(|preset| preset.name.clone());
         let preset = Preset::capture(kept.unwrap_or_else(|| name.trim().to_owned()), state, &layers);
-        state.board.view_preset = Some(Applied {
+        let applied = Applied {
             name: preset.name.clone(),
             hidden: state.board.hidden_layers.clone(),
             active: state.board.active_layer.clone(),
             filters: Some(state.filters),
-        });
+        };
+        self.forget_applied(&preset.name);
+        if let Some(state) = self.views.view_mut(view) {
+            state.board.view_preset = Some(applied);
+        }
         match existing.and_then(|index| self.view_presets.saved.get_mut(index)) {
             Some(saved) => *saved = preset,
             None => self.view_presets.saved.push(preset),
         }
         self.view_presets.dirty = true;
         Ok(())
+    }
+
+    /// Stop marking `name` in views that took an earlier preset of that name. What they show stays.
+    fn forget_applied(&mut self, name: &str) {
+        for view in self.views.all_mut() {
+            view.board.view_preset.take_if(|applied| applied.name == name);
+        }
     }
 
     /// Rename a saved preset. Views that still show it keep its check mark.
@@ -540,7 +559,8 @@ impl PcbApp {
     /// Delete a saved preset. Views that show it stay as they are.
     pub(super) fn delete_view_preset(&mut self, name: &str) -> Result<(), String> {
         let index = self.view_presets.editable(name)?;
-        self.view_presets.saved.remove(index);
+        let removed = self.view_presets.saved.remove(index);
+        self.forget_applied(&removed.name);
         self.view_presets.dirty = true;
         Ok(())
     }
@@ -708,6 +728,38 @@ mod tests {
         assert_eq!(role("silk b").find(&roles), Some(1));
         assert_eq!(role("Silk C").find(&roles), None);
         assert_eq!(role("Silk C").find(&roles[..1]), Some(0));
+    }
+
+    /// A user or mechanical layer is found by name on either side, its own side first.
+    #[test]
+    fn named_layers_match_across_sides() {
+        for purpose in [LayerPurpose::User, LayerPurpose::Mechanical] {
+            let [front, back] =
+                [(1, "Notes", Some(Side::Front)), (2, "notes", Some(Side::Back))].map(|(id, name, side)| layer(id, name, purpose, side));
+            let saved = Role::all(std::slice::from_ref(&front)).remove(0);
+            assert_eq!(saved.find(&Role::all(std::slice::from_ref(&back))), Some(0));
+            assert_eq!(saved.find(&Role::all(&[back, front])), Some(1));
+            assert_eq!(saved.find(&Role::all(&[layer(3, "Glue", purpose, Some(Side::Front))])), None);
+        }
+    }
+
+    /// The most presets of the largest board with the longest names still load after a restart.
+    #[test]
+    fn the_largest_collection_is_restored() {
+        let long = |index: usize| format!("{index:03}{}", "\u{10ffff}".repeat(77));
+        let layers: Vec<_> = (0..128).map(|index| layer(index as u128 + 1, &long(index), LayerPurpose::Mechanical, Some(Side::Front))).collect();
+        let roles = Role::all(&layers);
+        let preset = |index| Preset {
+            name: long(index),
+            shown: roles.clone(),
+            hidden: Vec::new(),
+            overlays: [crate::editor_view::DIM_INACTIVE_KEY, crate::editor_view::RATSNEST_KEY].map(str::to_owned).into(),
+            filters: Filters::default(),
+            active: roles.first().cloned(),
+        };
+        let saved: Vec<_> = (0..MAX_PRESETS).map(preset).collect();
+        let text = Presets { saved, dirty: true }.storage_text();
+        assert_eq!(Presets::from_storage(text).saved.len(), MAX_PRESETS);
     }
 
     /// Built-in presets leave overlays alone, and the inner one needs inner copper.
