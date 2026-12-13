@@ -58,6 +58,7 @@ before treating an older plan as implemented behavior.
 | Lengthen a net with a meander on one segment | [Length tuning](pcb/length-tuning.md) |
 | Outer-layer trace impedance, effective Dk and delay | [Impedance estimate](pcb/impedance.md) · [Solder mask entries](pcb/board-materials.md#solder-mask-entries) |
 | Review routed copper for detours, loops and avoidable vias | [Route quality report](pcb/route-quality.md) |
+| Read board size, hole and part counts and smallest features for a quote | [Board statistics](pcb/board-statistics.md) |
 | Remove one routed arm | [Unroute one connection](pcb/unroute.md#unroute-one-connection) |
 | Connect pads to inner-layer planes | [Fan out pads to planes](pcb/fanout.md#fan-out-pads-to-planes) |
 | Space footprints or protect placed copper | [Set-pitch distribution](pcb/set-pitch-distribution.md) · [PCB locks](pcb/locks.md) |

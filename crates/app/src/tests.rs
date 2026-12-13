@@ -14,6 +14,7 @@ mod annotation_review;
 mod assembly_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod autosave;
+mod board_statistics;
 // The browser build has no Assistant, which both tests expect.
 #[cfg(not(target_arch = "wasm32"))]
 mod app_bar_utilities;

@@ -103,4 +103,13 @@ fn usb4105_published_shell_slots_place_exactly() {
     assert!(!at_ring.counts.contains_key(&Finding::AnnularRing));
     let above_ring = view(&session).check_design(Rules { min_annular_ring_nm: PUBLISHED_RING_NM + 1, ..Rules::default() });
     assert_eq!(above_ring.counts.get(&Finding::AnnularRing), Some(&4));
+    // The statistics report lists the slots apart from round holes and finds the same ring.
+    let statistics = session.board_statistics(view(&session).target).unwrap();
+    let rows: Vec<_> = statistics.holes.value.unwrap().into_iter().map(|row| (row.diameter_nm, row.round, row.slots)).collect();
+    assert_eq!(rows, [(SLOT_WIDTH_NM, 0, 4), (HOLE_DIAMETER_NM, 2, 0)]);
+    assert_eq!(statistics.smallest.drill.value.unwrap().value_nm, SLOT_WIDTH_NM as f64);
+    let ring = statistics.smallest.annular_ring.value.unwrap();
+    assert!((ring.value_nm - PUBLISHED_RING_NM as f64).abs() < 1., "{ring:?}");
+    let parts = statistics.counts.front_parts;
+    assert_eq!((parts.through_hole, statistics.counts.through_pads, statistics.counts.surface_pads), (1, 4, 1));
 }

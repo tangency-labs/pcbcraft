@@ -541,7 +541,7 @@ fn midpoint(a: Point, b: Point) -> Point {
 
 /// Mark a clearance finding in the gap itself, halfway between the nearest copper of the two
 /// objects, or at the sweep midpoint for circular copper. Canonical name order breaks ties.
-fn clearance_marker(a: &Item, b: &Item) -> Point {
+pub(super) fn clearance_marker(a: &Item, b: &Item) -> Point {
     let (first, second) = if a.name <= b.name { (a, b) } else { (b, a) };
     first.contour.gap_midpoint(&second.contour)
 }
@@ -1335,6 +1335,41 @@ pub(super) struct OutlineContour {
     curved: bool,
 }
 
+impl OutlineContour {
+    /// The enclosed area along true arcs, or `None` when two edges that are not neighbours
+    /// meet or an arc does not resolve. Coordinates are taken from the first corner, which
+    /// keeps the products small on boards drawn far from the origin.
+    fn area_nm2(&self) -> Option<f64> {
+        let count = self.edges.len();
+        for (i, &edge) in self.edges.iter().enumerate() {
+            for (j, &other) in self.edges.iter().enumerate().skip(i + 2) {
+                let neighbours = i == 0 && j + 1 == count;
+                if !neighbours && bounds_meet(edge.bounds(), other.bounds()) && contour_edges_meet(edge, other) {
+                    return None;
+                }
+            }
+        }
+        let origin = self.edges.first()?.start();
+        let mut doubled = 0.;
+        for (i, &edge) in self.edges.iter().enumerate() {
+            let (a, b) = (edge.start(), self.edges[(i + 1) % count].start());
+            let cross = i128::from(a.x_nm - origin.x_nm) * i128::from(b.y_nm - origin.y_nm)
+                - i128::from(b.x_nm - origin.x_nm) * i128::from(a.y_nm - origin.y_nm);
+            doubled += cross as f64;
+            if let ContourEdge::Arc(arc) = edge {
+                // The arc adds the circular segment between itself and its chord.
+                let circle = super::arc::geometry::ArcGeometry::from_edge(arc).ok()?;
+                let segment = circle.radius().powi(2) * (circle.sweep() - circle.sweep().sin());
+                doubled += match circle.direction() {
+                    super::arc::Direction::Clockwise => segment,
+                    super::arc::Direction::Counterclockwise => -segment,
+                };
+            }
+        }
+        Some(doubled.abs() / 2.)
+    }
+}
+
 #[cfg(test)]
 impl OutlineContour {
     /// Build a straight-edged closed outline contour and its bounding box for DRC tests.
@@ -1552,6 +1587,38 @@ impl Outline {
             .boolean(&board, Operation::Difference)
             .map_err(|error| error.to_string())?;
         Ok((board, holes))
+    }
+
+    /// The area of the board material in square nanometres, cut-outs removed. Straight outlines
+    /// use [`Self::closed_material`]. A curved outline is measured contour by contour along its
+    /// true arcs, so it needs contours that neither meet each other nor cross themselves.
+    ///
+    /// # Errors
+    ///
+    /// A sentence saying why the area is not available: no closed outline, an outline that does
+    /// not resolve, or curved contours that meet or cross.
+    pub(super) fn material_area_nm2(&self) -> Result<f64, String> {
+        if self.polygons.is_empty() && self.cutout_error.is_none() {
+            return Err("The board has no closed Board Outline.".into());
+        }
+        if !self.polygons.iter().any(|contour| contour.curved) {
+            let (material, _) = self.closed_material()?;
+            return material.area().map(|area| area.value_nm2).map_err(|error| error.to_string());
+        }
+        if let Some((_, _, error)) = &self.cutout_error {
+            return Err(error.clone());
+        }
+        if self.component_count != self.polygons.len() {
+            return Err("Curved Board Outline drawings meet, so their area is ambiguous.".into());
+        }
+        let mut total = 0.;
+        for (index, contour) in self.polygons.iter().enumerate() {
+            let area = contour.area_nm2().ok_or("A curved Board Outline drawing crosses itself.")?;
+            let Some(start) = contour.edges.first().map(|edge| edge.start()) else { continue };
+            let depth = self.polygons.iter().enumerate().filter(|(other, around)| *other != index && in_contour(start, around)).count();
+            total += if depth % 2 == 0 { area } else { -area };
+        }
+        Ok(total)
     }
 
     /// Whether every core anchor of the copper lies on the board. A point is on the board when

@@ -232,6 +232,9 @@ enum Coverage {
     Projection,
 }
 
+/// First radius of the widening search for the closest pair of copper objects.
+const FIRST_CLEARANCE_SEARCH_NM: i64 = 200_000;
+
 /// A prepared query over one immutable board snapshot and its captured per-object requirements.
 /// Local queries reuse a packed index (or a small-board scan); all-board pairs retain their sweep.
 pub struct ClearanceQuery {
@@ -436,6 +439,38 @@ impl ClearanceQuery {
     /// Whether this captured obstacle is an intentional footprint copper bridge.
     pub(super) fn is_tie_bridge(&self, index: usize) -> bool {
         self.geometry.is_tie_bridge(index)
+    }
+
+    /// The closest pair of copper objects on a shared layer that clearance applies to, as its
+    /// gap, the position design checks mark and the two object names. Copper of one net or one
+    /// connected island, allowed net ties and non-plated holes are not measured; touching copper
+    /// of different nets is a gap of zero. `None` when no such pair exists. The search widens
+    /// from a small radius and stops once the closest pair lies inside it.
+    pub(super) fn smallest_clearance(&self) -> Option<(f64, Point, [String; 2])> {
+        let items = self.objects();
+        let reach = items
+            .iter()
+            .map(|item| item.contour.bounds())
+            .fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |all, b| [all[0].min(b[0]), all[1].min(b[1]), all[2].max(b[2]), all[3].max(b[3])]);
+        let widest = if items.is_empty() { return None } else { ((reach[2] - reach[0]).hypot(reach[3] - reach[1])).ceil() as i64 + 1 };
+        let mut margin = FIRST_CLEARANCE_SEARCH_NM;
+        loop {
+            let closest = self
+                .geometry
+                .candidate_pairs(margin)
+                .filter(|&(i, j)| !items[i].mechanical && !items[j].mechanical)
+                .filter_map(|(i, j)| self.geometry.evaluate(i, j, margin))
+                .filter(|decision| decision.clearance_violation)
+                .filter_map(|decision| Some((decision.gap_nm.max(0.), decision.first?, decision.second)))
+                .min_by(|a, b| a.0.total_cmp(&b.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+            match closest {
+                Some((gap, i, j)) if gap <= margin as f64 || margin >= widest => {
+                    return Some((gap, super::drc::clearance_marker(&items[i], &items[j]), [items[i].name.clone(), items[j].name.clone()]));
+                }
+                None if margin >= widest => return None,
+                _ => margin = margin.saturating_mul(2),
+            }
+        }
     }
 
     /// Evaluate conservative sweep candidates on shared layers. Same-island clearance stays
