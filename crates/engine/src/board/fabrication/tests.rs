@@ -106,7 +106,7 @@ fn aperture_fixture_with_radii_and_pitch(
 
 /// Build a physical package with an explicit corner radius per pad and optional non-plated
 /// holes through normal editor transactions.
-fn footprint_fixture(
+pub(super) fn footprint_fixture(
     pads: &[(PadShape, i64, i64, u16, i64)],
     (rotation, bottom): (u16, bool),
     (offset, pitch): (Point, Point),
@@ -543,7 +543,7 @@ fn gerber_x3_omits_dnp_and_uses_generic_placement_rows() {
 /// Author the read-back fixture through shared commands: a rotated bottom part with its own
 /// lands and circular courtyard, a fitted top 0402, and a placed 0402 marked do not populate.
 /// The authored origin is offset from every placement, exercising both axes of the Y-up frame.
-fn round_trip_fixture() -> Result<Session, Box<dyn std::error::Error>> {
+pub(super) fn round_trip_fixture() -> Result<Session, Box<dyn std::error::Error>> {
     use crate::{
         authoring::{Action, Primitive},
         board::definition::Artwork,
@@ -3734,7 +3734,7 @@ fn fabrication_apply_and_execute_share_validation() {
 
 mod connectivity;
 mod test_netlist;
-mod zone_pours;
+pub(super) mod zone_pours;
 
 /// The GUI ZIP, MCP reply and review pane agree about which files a recipe generated.
 #[test]

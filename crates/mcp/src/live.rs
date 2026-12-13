@@ -764,6 +764,7 @@ fn call_editor_with_commit_limit(
                 return match id {
                     pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST => board_netlist_reply(result),
                     pcbcraft_engine::board::specctra::EXPORT_SPECCTRA_DSN => specctra_dsn_reply(result),
+                    pcbcraft_engine::board::fabrication::ipc2581::EXPORT_IPC2581 => ipc2581_reply(result),
                     pcbcraft_engine::netlist::COMPARE_NETLIST => comparison_netlist_reply(result),
                     _ => Ok(result),
                 };
@@ -1027,6 +1028,12 @@ fn call_editor_with_commit_limit_timed(
                         timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
                         checked
                     }
+                    pcbcraft_engine::board::fabrication::ipc2581::EXPORT_IPC2581 => {
+                        let size_start = Instant::now();
+                        let checked = ipc2581_reply(result);
+                        timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
+                        checked
+                    }
                     pcbcraft_engine::netlist::COMPARE_NETLIST => {
                         let size_start = Instant::now();
                         let checked = comparison_netlist_reply(result);
@@ -1077,6 +1084,14 @@ fn specctra_dsn_reply(result: Value) -> Result<Value, Failure> {
     bounded_netlist_reply(
         result,
         "Specctra design reply exceeds the live editor's 16 MiB limit. Save the project and run pcb.export_specctra_dsn in a headless session.",
+    )
+}
+
+/// Cap the live IPC-2581 reply with the same budget and point to the headless export.
+fn ipc2581_reply(result: Value) -> Result<Value, Failure> {
+    bounded_netlist_reply(
+        result,
+        "IPC-2581 reply exceeds the live editor's 16 MiB limit. Save the project and run pcb.export_ipc2581 in a headless session.",
     )
 }
 
