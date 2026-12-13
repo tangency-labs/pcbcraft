@@ -47,6 +47,8 @@ const COMPARE_BASE: &str = "base";
 const COMPARE_FILE: &str = "file";
 /// The "Rows" key that lists the BOM's problems instead of its rows.
 const PROBLEMS: &str = "problems";
+/// The heading of the problem list's message column.
+const PROBLEM_HEADER: &str = "Problem";
 
 /// The open project: its ID, and the revision it was opened at, which differs when the same file
 /// is opened again. A new project changes only the ID.
@@ -183,7 +185,7 @@ impl Table {
             let parts = if unknown == 1 { "part has" } else { "parts have" };
             summary += &format!(" · {unknown} {parts} no footprint on the board to compare");
         }
-        Ok((["Severity", "Problem", "References"].map(str::to_owned).to_vec(), rows, summary))
+        Ok((["Severity", PROBLEM_HEADER, "References"].map(str::to_owned).to_vec(), rows, summary))
     }
 
     /// The engine parameters of the shown table: the build, null for Base, with the row mode, or
@@ -359,62 +361,76 @@ impl PcbApp {
         let before = (table.compare.clone(), table.checking());
         let mut chosen = None;
         let closing = shell::dialog_width(ctx, "bom", "Bill of materials", 1040., |ui| {
-            properties::named_choice(ui, "Build", "bom_build", &mut table.build, &build_options, crate::dialog_target!("bom", "build"));
-            properties::named_choice(ui, "Compare", "bom_compare", &mut table.compare, &compare_refs, crate::dialog_target!("bom", "compare"));
-            if table.compare == COMPARE_FILE {
-                ui.horizontal(|ui| {
-                    choose = controls::named_button(ui, !choosing, "Choose file", crate::dialog_target!("bom", "compare_file")).clicked();
-                    ui.label(table.earlier.as_ref().map_or("No file chosen", |earlier| &earlier.name));
-                });
-            }
-            if !table.comparing() {
-                properties::named_choice(ui, "Rows", "bom_rows", &mut table.rows, &row_options, crate::dialog_target!("bom", "rows"));
-            }
-            if table.checking() {
-                for (rule, level) in Rule::ALL.into_iter().zip(&mut table.levels) {
-                    let (label, handle) = match rule {
-                        Rule::MissingNumber => ("No part number", crate::dialog_target!("bom", "missing_number")),
-                        Rule::NumberConflict => ("Conflicting data", crate::dialog_target!("bom", "number_conflict")),
-                        Rule::PackageMismatch => ("Wrong footprint", crate::dialog_target!("bom", "package_mismatch")),
-                        Rule::RequiredField => ("Empty field", crate::dialog_target!("bom", "required_field")),
-                    };
-                    properties::named_choice(ui, label, ("bom_level", rule.id()), level, &level_options, handle);
-                }
-                properties::named_text(ui, "Required fields", &mut table.required, crate::dialog_target!("bom", "required"));
-            }
-            match &summary {
-                Ok(summary) => {
+            properties::label_column(ui, ui.available_width() / 3., |ui| {
+                properties::named_choice(ui, "Build", "bom_build", &mut table.build, &build_options, crate::dialog_target!("bom", "build"));
+                properties::named_choice(ui, "Compare", "bom_compare", &mut table.compare, &compare_refs, crate::dialog_target!("bom", "compare"));
+                if table.compare == COMPARE_FILE {
                     ui.horizontal(|ui| {
-                        ui.label(summary);
-                        if problems > 0 {
-                            ui.label(shell::dim(problem_count(problems)));
-                        }
+                        choose = controls::named_button(ui, !choosing, "Choose file", crate::dialog_target!("bom", "compare_file")).clicked();
+                        ui.label(table.earlier.as_ref().map_or("No file chosen", |earlier| &earlier.name));
                     });
                 }
-                Err(error) if table.compare == COMPARE_FILE && table.earlier.is_none() => {
-                    ui.label(shell::dim(error));
+                if !table.comparing() {
+                    properties::named_choice(ui, "Rows", "bom_rows", &mut table.rows, &row_options, crate::dialog_target!("bom", "rows"));
                 }
-                Err(error) => {
-                    ui.label(shell::error(error));
+                if table.checking() {
+                    for (rule, level) in Rule::ALL.into_iter().zip(&mut table.levels) {
+                        let (label, handle) = match rule {
+                            Rule::MissingNumber => ("No part number", crate::dialog_target!("bom", "missing_number")),
+                            Rule::NumberConflict => ("Conflicting data", crate::dialog_target!("bom", "number_conflict")),
+                            Rule::PackageMismatch => ("Wrong footprint", crate::dialog_target!("bom", "package_mismatch")),
+                            Rule::RequiredField => ("Empty field", crate::dialog_target!("bom", "required_field")),
+                        };
+                        properties::named_choice(ui, label, ("bom_level", rule.id()), level, &level_options, handle);
+                    }
+                    properties::named_text(ui, "Required fields", &mut table.required, crate::dialog_target!("bom", "required"));
                 }
-            }
-            let (empty, height) = match (table.comparing(), table.checking()) {
-                (true, _) => ("No differences", 360.),
-                (false, true) => ("No problems", 240.),
-                (false, false) => ("No parts", 360.),
-            };
-            chosen = tables::sortable_table(ui, "bom_table", &header_refs, &mut table.sort, &entries, empty, height).filter(|_| table.checking());
-            properties::named_choice(ui, "Format", "bom_format", &mut table.format, &format_options, crate::dialog_target!("bom", "format"));
-            if board {
-                properties::named_choice(ui, "Profile", "bom_profile", &mut table.profile, &profile_options, crate::dialog_target!("bom", "profile"));
-            }
-            ui.horizontal(|ui| {
-                export =
-                    controls::named_button(ui, idle && shown.is_ok() && !table.checking(), "Export file", crate::dialog_target!("bom", "export"))
-                        .clicked();
-                assembly = controls::named_button(ui, idle && board, "Export assembly ZIP", crate::dialog_target!("bom", "assembly")).clicked();
+                match &summary {
+                    Ok(summary) => {
+                        ui.horizontal(|ui| {
+                            ui.label(summary);
+                            if problems > 0 {
+                                ui.label(shell::dim(problem_count(problems)));
+                            }
+                        });
+                    }
+                    Err(error) if table.compare == COMPARE_FILE && table.earlier.is_none() => {
+                        ui.label(shell::dim(error));
+                    }
+                    Err(error) => {
+                        ui.label(shell::error(error));
+                    }
+                }
+                let (empty, height) = match (table.comparing(), table.checking()) {
+                    (true, _) => ("No differences", 360.),
+                    (false, true) => ("No problems", 240.),
+                    (false, false) => ("No parts", 360.),
+                };
+                let checking = table.checking();
+                // A problem is a sentence; the other cells of the list are short.
+                let columns: Vec<_> =
+                    header_refs.iter().map(|header| (*header, if checking && *header == PROBLEM_HEADER { 4. } else { 1. })).collect();
+                chosen =
+                    tables::weighted_sortable_table(ui, "bom_table", &columns, &mut table.sort, &entries, empty, height).filter(|_| table.checking());
+                properties::named_choice(ui, "Format", "bom_format", &mut table.format, &format_options, crate::dialog_target!("bom", "format"));
+                if board {
+                    properties::named_choice(
+                        ui,
+                        "Profile",
+                        "bom_profile",
+                        &mut table.profile,
+                        &profile_options,
+                        crate::dialog_target!("bom", "profile"),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    export =
+                        controls::named_button(ui, idle && shown.is_ok() && !table.checking(), "Export file", crate::dialog_target!("bom", "export"))
+                            .clicked();
+                    assembly = controls::named_button(ui, idle && board, "Export assembly ZIP", crate::dialog_target!("bom", "assembly")).clicked();
+                });
+                close = controls::named_button(ui, true, "Close", crate::dialog_target!("bom", "close")).clicked();
             });
-            close = controls::named_button(ui, true, "Close", crate::dialog_target!("bom", "close")).clicked();
         });
         if (table.compare.clone(), table.checking()) != before {
             // The comparison and the problems have other columns than the BOM.
