@@ -12,6 +12,7 @@ pub(super) mod land_pattern;
 pub(super) mod pin_list;
 pub(super) mod pin_table;
 mod pin_type_labels;
+pub(crate) mod placed;
 pub(super) mod publishing;
 mod reference_images;
 pub(super) mod remap;
@@ -237,6 +238,11 @@ impl Editors {
             || self.parts.get(&id).is_some_and(crate::part_documents::Document::dirty)
             || self.documents.get(&id).is_some_and(Document::unsaved)
     }
+    /// Whether closing this document would lose work: unsaved edits, unapplied fields, an
+    /// unconfirmed publication, or a drawing saved only as a draft and never published.
+    fn has_unpublished_work(&self, id: u64) -> bool {
+        self.document_unsaved(id) || self.documents.get(&id).is_some_and(|doc| doc.session.publication_dirty())
+    }
     /// Unpublished geometry and unapplied fields both prevent deleting their origin library.
     pub(crate) fn unpublished_in(&self, library: &str) -> bool {
         self.publisher.unconfirmed_in(library)
@@ -354,7 +360,14 @@ impl Editors {
     /// Admit a validated item with fresh runtime identity; duplicate portable IDs never replace
     /// unsaved open documents. Opening files and forks use this same ownership boundary.
     fn open(&mut self, item: Item, saved: bool) -> Result<u64, String> {
-        if self.documents.len() >= 4 || self.documents.len() + self.parts.len() >= 8 {
+        self.open_replacing(item, saved, None)
+    }
+    /// [`Self::open`] for an item that takes the place of the document `replacing`. The caller
+    /// closes that document right after this succeeds, so it does not count towards the limit.
+    fn open_replacing(&mut self, item: Item, saved: bool, replacing: Option<u64>) -> Result<u64, String> {
+        let documents = self.documents.keys().filter(|id| Some(**id) != replacing).count();
+        let parts = self.parts.keys().filter(|id| Some(**id) != replacing).count();
+        if documents >= 4 || documents + parts >= 8 {
             return Err("Close a library document before opening another (maximum four).".into());
         }
         if self.open_definition_with(&item).is_some() {
@@ -1395,6 +1408,11 @@ impl PcbApp {
                 let result = self.fork_library_selection(kind());
                 self.bind_editor_host(previous);
                 result?;
+            }
+            "app.library_edit_selected" => {
+                let view = crate::ViewId(params["view"].as_u64().ok_or("A source view ID is required.")?);
+                let placed = self.selected_placed_item(view, kind())?;
+                self.edit_placed_library_item(ctx, view, &placed)?;
             }
             "app.library_edit" => {
                 let revision = params["expected_revision"].as_u64().ok_or("A library revision is required.")?;

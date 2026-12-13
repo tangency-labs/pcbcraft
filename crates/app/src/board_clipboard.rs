@@ -533,6 +533,7 @@ impl PcbApp {
             self.preferences.units,
             &self.keymap,
             None,
+            None,
         );
         if pointer.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);

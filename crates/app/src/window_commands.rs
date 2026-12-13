@@ -1088,6 +1088,12 @@ mod live {
             params: &[VIEW, Param { name: "kind", summary: "Definition kind", required: true, kind: Kind::Choice(&["symbol", "footprint"]) }],
         },
         WindowCommand {
+            id: "app.library_edit_selected",
+            title: "Edit Library Item of Selection",
+            summary: "Open the library item pinned by the view's single selected symbol or footprint beside that view, at the pinned revision. An already open item is shown with its edits kept, and a changed document it replaces stays open. Refuses read-only, missing and conflicting items; the project does not change.",
+            params: &[VIEW, Param { name: "kind", summary: "Definition kind", required: true, kind: Kind::Choice(&["symbol", "footprint"]) }],
+        },
+        WindowCommand {
             id: "app.library_edit",
             title: "Edit Library Item",
             summary: "Apply or dry-run one revision-checked authoring transaction on a library document, with its own undo history.",
