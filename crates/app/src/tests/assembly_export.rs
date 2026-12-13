@@ -511,7 +511,11 @@ fn bom_table_compares_with_a_saved_file() {
     assert!(h.query_by_label_contains("It has no Reference column").is_some());
     assert!(crate::assembly_export::read_bom_file(directory.path()).is_err(), "a folder is not a file");
 
-    edit(&mut h, "project.new", json!({}));
+    live_click(&mut h, "dialog:bom:close");
+    h.state_mut().run("project.new", &json!({}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    click_tab(&mut h, "Analyze");
     live_click(&mut h, "toolbar:Reports:BOM");
     assert!(h.query_by_label("No file chosen").is_some(), "the file belonged to the other project");
 }
