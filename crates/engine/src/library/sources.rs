@@ -1644,14 +1644,15 @@ impl Catalog {
             .and_then(Item::symbol)
     }
     /// Why `source` can't be installed as registration `id`: it shares its library ID with
-    /// another available source while either of them is browse-only. A browse-only library
+    /// another source while either of them is browse-only. An unavailable source counts too, as
+    /// its retained snapshot still takes part in conflict checks. A browse-only library
     /// beside a native one would refuse placement of the native symbols, and two browse-only
     /// libraries would hide each other's differing symbols as conflicts. Reinstalling the same
     /// registration never clashes, and native sources sharing an ID keep their conflict handling.
     pub fn library_clash(&self, id: &str, source: &NativeSource) -> Option<String> {
         self.sources
             .iter()
-            .filter(|(other_id, other)| other_id.as_str() != id && self.source_available(other_id) && other.library == source.library)
+            .filter(|(other_id, other)| other_id.as_str() != id && !self.disabled_builtin.contains(*other_id) && other.library == source.library)
             .any(|(_, other)| source.browse_only.is_some() || other.browse_only.is_some())
             .then(|| format!("Another loaded library already uses the ID {}; remove it before adding this one", source.library))
     }

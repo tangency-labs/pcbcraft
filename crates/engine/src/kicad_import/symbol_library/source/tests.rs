@@ -96,6 +96,11 @@ fn the_catalog_browses_but_does_not_place_a_kicad_source() {
     let error = session.install_library_source("native-1", native.clone()).unwrap_err();
     assert!(error.to_string().contains("Another loaded library already uses the ID kicad-test"), "{error}");
     let mut fresh = Session::default();
-    fresh.install_library_source("native-1", native).unwrap();
+    fresh.install_library_source("native-1", native.clone()).unwrap();
     assert!(fresh.install_library_source("kicad-1", kicad10(KICAD10)).is_err());
+
+    // A KiCad library whose refresh failed still holds its ID: its snapshot remains in conflict checks.
+    session.mark_library_unavailable("kicad-1");
+    assert!(session.install_library_source("native-1", native).is_err());
+    assert!(session.install_library_source("kicad-2", kicad10(KICAD10)).is_err());
 }
