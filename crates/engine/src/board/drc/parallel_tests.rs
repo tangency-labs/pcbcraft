@@ -253,12 +253,12 @@ fn limits_round_trip_and_clear() {
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     let path = saved.keys().find(|path| path.ends_with("/board.json")).unwrap().clone();
     let text = String::from_utf8(saved[&path].clone()).unwrap();
-    let header = "\"format\": \"pcbcraft-board/95\"";
+    let header = "\"format\": \"pcbcraft-board/92\"";
     assert!(text.contains(header) && text.contains("\"parallel_runs\":["), "{text}");
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     let mut relabelled = saved.clone();
     relabelled.insert(path.clone(), text.replacen(header, "\"format\": \"pcbcraft-board/90\"", 1).into_bytes());
-    assert!(decode_documents(&relabelled).unwrap_err().contains("parallel run limits require board format pcbcraft-board/95"));
+    assert!(decode_documents(&relabelled).unwrap_err().contains("parallel run limits require board format pcbcraft-board/92"));
 
     apply(&mut s, SET_RULES, json!({"board":board,"rules":Values { clearance_nm: 190_000, ..Values::default() }}));
     assert_eq!(view(&s).effective_rules().parallel_runs.len(), 1, "omitted limits are kept");
