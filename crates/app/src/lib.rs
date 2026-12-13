@@ -2246,7 +2246,7 @@ impl PcbApp {
                     }
                     if self.views.active.board.tracks.pair.tool {
                         ui.label(dim(if self.views.active.board.tracks.pair.routing() {
-                            "Route pair · Click to fix a vertex · Click an end pad of the pair to finish there · / flip · Backspace undo · Enter or End finish · Esc cancel"
+                            "Route pair · Click to fix a vertex · Click an end pad of the pair to finish there · / flip · V via pair · Backspace undo · Enter or End finish · Esc cancel"
                         } else {
                             "Route pair · Click a pad of a saved differential pair · Esc cancel"
                         }));
