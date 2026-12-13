@@ -133,7 +133,8 @@ impl TextAlign {
 
     /// How a symbol's [`Shape::Text`] sits on its anchor once the symbol is mirrored and turned.
     /// The text stays upright: a mirror or a half turn swaps start and end, so a label inside a
-    /// body edge stays inside, and a quarter turn centers it.
+    /// body edge stays inside, and the two together cancel out. A quarter turn centers it,
+    /// mirrored or not.
     #[must_use]
     pub fn in_pose(self, turns: u8, mirrored: bool) -> Self {
         match (turns % 4, mirrored) {
