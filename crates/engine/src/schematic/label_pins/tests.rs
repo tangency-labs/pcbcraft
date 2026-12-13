@@ -36,7 +36,9 @@ fn controller() -> (Session, String) {
         &json!({"source":"lab","documents":{"library.json":library.to_string(),"symbols/controller.json":symbol.to_string()}}),
     )
     .unwrap();
-    run(&mut s, PLACE_SYMBOL, json!({"library":"lab","definition":"controller","x_nm":0,"y_nm":0}));
+    let digest = crate::library::sources::symbol_digest(&s.libraries().latest_symbol("lab", "controller").unwrap()).unwrap();
+    let place = json!({"library":"lab","definition":"controller","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0});
+    run(&mut s, PLACE_SYMBOL, place);
     let id = s.project().unwrap().symbols()[0].id();
     (s, id)
 }
