@@ -2109,8 +2109,8 @@ impl Command {
     /// `if`/`then`, a top-level `oneOf` of exclusive forms) are added here by command ID.
     /// Zone commands add their whole-object layer selector: exactly one of `layer` or `layers`
     /// when adding, at most one when editing.
-    /// `pcb.tune_track_length` takes either `add_length_nm` alone or `target_length_nm` with
-    /// `target` (and optional `from`/`to`).
+    /// `pcb.tune_track_length` takes `add_length_nm` alone, `target_length_nm` with `target`
+    /// (and optional `from`/`to`), or `group` with `member`.
     /// `pcb.route_pair` takes both end pads or neither.
     /// `pcb.estimate_impedance` takes either `track` alone or `side` with `width_nm`.
     fn parameter_schema(&self, omit: Option<&str>) -> Value {

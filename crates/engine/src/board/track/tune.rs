@@ -9,7 +9,13 @@
 use super::meander::{self, Layout, Side, Spec};
 use super::*;
 use crate::{
-    board::{clearance, matching_groups, route_length, view::BoardTarget},
+    board::{
+        clearance,
+        matching_groups::{self, Member, Tolerance},
+        power::voltage_drop::graph::BoardCopper,
+        route_length,
+        view::BoardTarget,
+    },
     nets::ClassTarget,
 };
 
@@ -108,7 +114,7 @@ fn tuning_baseline(project: &Project, params: &Value, track: Uuid) -> Result<Mea
     let view = project
         .board_view(project.resolve_board(params.get("board").and_then(Value::as_str))?)
         .ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-    let pieces = route_length::net_pieces(project, view, &ClassTarget::parse(target)?, track)?;
+    let pieces = route_length::net_pieces(project, view, &BoardCopper::prepare(view)?, &ClassTarget::parse(target)?, track)?;
     if pieces == 0 {
         return Err(CommandError::InvalidParams(format!("track {track} is not routed copper of the target net")));
     }
@@ -155,7 +161,8 @@ fn tuning_baseline(project: &Project, params: &Value, track: Uuid) -> Result<Mea
 /// (or the path is too long to confirm it), or other copper meets the track partway along so
 /// that the path may use only part of it; the group has no target (no measured reference, or an
 /// absolute group with an unmeasured member, whose longest member is not known); the member is
-/// already within the group's tolerance, or longer than the target. Runs before the meander
+/// already within the group's tolerance, or longer than the target; the track also lengthens a
+/// longer member that decides the target ([`moving_target`]). Runs before the meander
 /// parameters are checked.
 fn group_baseline(project: &Project, board: BoardTarget, params: &Value, track: Uuid) -> Result<Measured, CommandError> {
     let id = matching_groups::group_id(params)?;
@@ -181,10 +188,11 @@ fn group_baseline(project: &Project, board: BoardTarget, params: &Value, track: 
     // As for a pad-to-pad target: a segment other copper meets partway along can be only partly
     // on the path, and a bump on the other part would not lengthen it. The track is on one of
     // the measured nets, so it forms at least one piece of exactly one of them.
+    let copper = BoardCopper::prepare(view)?;
     let mut pieces = 0;
     for net in &measured.nets {
-        pieces +=
-            route_length::net_pieces(project, view, &ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: *net }, track)?;
+        let net = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: *net };
+        pieces += route_length::net_pieces(project, view, &copper, &net, track)?;
     }
     if pieces != 1 {
         return Err(CommandError::InvalidParams(if pieces == 0 {
@@ -225,8 +233,38 @@ fn group_baseline(project: &Project, board: BoardTarget, params: &Value, track: 
             "the member is {length_nm} nm, {deviation} nm longer than the group's {target_nm} nm target; a meander only adds length, so shorten it or tune the other members"
         )));
     }
+    if let Some(shared) = moving_target(group, &lengths, &member, length_nm, tolerance_nm, track) {
+        return Err(CommandError::InvalidParams(format!(
+            "track {track} is, or may be, also on the longer member {}, which would lengthen by the same amount; tune a segment that only this member uses",
+            json!(shared)
+        )));
+    }
     let group = json!({"group": id, "member": member, "basis": basis, "tolerance_nm": tolerance_nm});
     Ok(Measured { scope: "group_member", length_nm, target_nm, group: Some(group) })
+}
+
+/// A member whose own length decides the target and grows with `track`, so lengthening the track
+/// cannot bring `member` within tolerance: the reference of a relative group, or any member of an
+/// absolute group that is longer than `member` by more than the tolerance. Members can share
+/// copper when one is a net and another a path through it. A member whose object list is cut
+/// short counts as sharing the track, since that cannot be ruled out.
+fn moving_target(
+    group: &matching_groups::MatchingGroup,
+    lengths: &BTreeMap<Member, route_length::MemberLength>,
+    member: &Member,
+    length_nm: i64,
+    tolerance_nm: i64,
+    track: Uuid,
+) -> Option<Member> {
+    let decides = |other: &Member| match group.tolerance {
+        Tolerance::Absolute { .. } => true,
+        Tolerance::RelativeToReference { .. } => group.reference.as_ref() == Some(other),
+    };
+    group.members.iter().copied().filter(|other| other != member && decides(other)).find(|other| {
+        lengths.get(other).is_some_and(|other| {
+            other.length_nm.is_some_and(|other| other - length_nm > tolerance_nm) && (other.objects.contains(&track) || !other.objects_complete)
+        })
+    })
 }
 
 /// Plan one tune against the snapshot a copper job captured, on the job's worker: resolve the

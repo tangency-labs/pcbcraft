@@ -99,7 +99,10 @@ before the meander is planned, so the first refusal names the most basic problem
   unmeasured member, so its longest member is not known;
 - the member is already within the group's tolerance of the target: nothing needs to change;
 - the member is longer than the target by more than the tolerance. A meander only adds length,
-  so shorten that member or tune the others.
+  so shorten that member or tune the others;
+- the track is also on a longer member that decides the target, as when a path runs through a net
+  of the same group. Both would grow by the same amount, so tune a track that only this member
+  uses.
 
 ## Geometry
 

@@ -1,7 +1,7 @@
 //! Matching-group evaluation through the shared command path. Every net, footprint, track and
 //! group enters through the ordinary commands.
 
-use super::{REPORT, evaluate};
+use super::{REPORT, evaluate, measure_members};
 use crate::{
     ADD_TRACKS, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, Session,
     board::{
@@ -660,6 +660,42 @@ fn tuning_toward_a_group_refuses_bad_requests() {
     }
     assert_eq!(session.revision(), revision);
     assert_eq!(crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), before, "refusals change nothing");
+}
+
+/// A track that a longer, target-deciding member also uses is refused: both members would grow by
+/// the same amount, so the group would stay as far apart. A longer member elsewhere is no obstacle.
+#[test]
+fn tuning_a_track_shared_with_the_target_member_is_refused() {
+    let (mut session, ends, lengths) = two_paths(1_000_000);
+    let project = session.snapshot().unwrap();
+    let member: Member = serde_json::from_value(path(&ends[0])).unwrap();
+    let crossed = measure_members(&project, view(&session), [member].iter())[&member].nets.clone();
+    assert_eq!(crossed.len(), 2, "the path crosses a net on each side of its resistor");
+    // The path runs through the net, so it is the longer of the two and shares the net's copper.
+    let net = json!({"kind":"net","net":crossed[0]});
+    let track = tracks_above(&session, 0)[0];
+    let new_group = |session: &mut Session, members: Value, reference: Value, tolerance: &str| {
+        let mut params = json!({"expected_revision":session.revision(),"name":"shared","members":members,
+            "tolerance":{"kind":tolerance,"length_nm":100_000}});
+        if !reference.is_null() {
+            params["reference"] = reference;
+        }
+        session.execute(CREATE, &params).unwrap()["matching_group"]["id"].clone()
+    };
+    let absolute = new_group(&mut session, json!([net, path(&ends[0])]), Value::Null, "absolute");
+    let relative = new_group(&mut session, json!([net, path(&ends[0])]), path(&ends[0]), "relative_to_reference");
+    let apart = new_group(&mut session, json!([net, path(&ends[0]), path(&ends[1])]), path(&ends[1]), "relative_to_reference");
+    let revision = session.revision();
+    for group in [&absolute, &relative] {
+        let error = tune_to_group(&mut session, track, group, net.clone()).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidParams);
+        assert!(error.to_string().contains("also on the longer member"), "{error}");
+        assert_eq!(session.revision(), revision, "a refusal changes nothing");
+    }
+    // The reference of the last group is the other path, which does not use this track.
+    tune_to_group(&mut session, track, &apart, path(&ends[0])).unwrap();
+    let row = member_row(&mut session, &apart, &path(&ends[0]));
+    assert!((row["length_nm"].as_i64().unwrap() - lengths[1]).abs() <= 1_000, "{row:#}");
 }
 
 /// A group request is checked in order: membership, the member's measurement, then the group

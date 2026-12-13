@@ -648,10 +648,17 @@ pub(crate) fn measure_path_member(
 /// the same zone-free topology the measurement uses: `0` when it is not part of the net, `1`
 /// when other copper joins it only at its ends, and more when a pad, via or track meets it
 /// partway along, so that a path can walk only part of it. A net over the copper cap has no
-/// edges and is refused, since membership cannot be decided.
-pub(crate) fn net_pieces(project: &Project, view: BoardView<'_>, target: &ClassTarget, object: Uuid) -> Result<usize, CommandError> {
+/// edges and is refused, since membership cannot be decided. `copper` is the board's prepared
+/// copper, which a caller asking about several nets prepares once.
+pub(crate) fn net_pieces(
+    project: &Project,
+    view: BoardView<'_>,
+    copper: &graph::BoardCopper<'_>,
+    target: &ClassTarget,
+    object: Uuid,
+) -> Result<usize, CommandError> {
     let (membership, persistent) = resolve_net_membership(project, view, target)?;
-    let topology = graph::topology(view, membership, persistent, ZoneCopper::Ignore)?;
+    let topology = graph::topology_in(copper, membership, persistent, ZoneCopper::Ignore)?;
     if topology.capped {
         return Err(CommandError::Unavailable(topology.refusals().join("; ")));
     }
