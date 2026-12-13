@@ -4992,6 +4992,44 @@ fn properties_set_exact_footprint_position_rotation_and_side() {
     assert_eq!((placed(&h).0, h.state().session.revision()), (Point { x_nm: 12_700_000, y_nm: -2_540_000 }, revision));
 }
 
+/// #1417: a length field applies the result of typed arithmetic and then shows it. Arithmetic
+/// without a length as its result is refused with the reason, and the old value is kept.
+#[test]
+fn properties_lengths_accept_arithmetic() {
+    let mut h = routable();
+    h.state_mut().preferences.units = pcbcraft_chrome::units::Unit::Mm;
+    let (id, position) = {
+        let project = h.state().session.project().unwrap();
+        let f = project.boards().next().unwrap().footprints().next().unwrap();
+        (f.id.clone(), f.position)
+    };
+    let x_nm = |h: &Harness<'_, PcbApp>| {
+        let project = h.state().session.project().unwrap();
+        project.boards().next().unwrap().footprints().find(|f| f.id == id).unwrap().position.x_nm
+    };
+    let set = |h: &mut Harness<'_, PcbApp>, text: &str| {
+        h.get_by_label("Footprint X").click();
+        h.run();
+        h.get_by_label("Footprint X").type_text(text);
+        h.run();
+        h.key_press(Key::Enter);
+        h.run();
+    };
+    let center = at(&h, position);
+    click_canvas_at(&mut h, center);
+    for (text, nm, shown) in [("25.4/2", 12_700_000, "12.7 mm"), ("1 in + 2 mm", 27_400_000, "27.4 mm")] {
+        set(&mut h, text);
+        assert_eq!(x_nm(&h), nm, "{text}");
+        assert_eq!(h.get_by_label("Footprint X").value().as_deref(), Some(shown));
+    }
+    let revision = h.state().session.revision();
+    for (text, reason) in [("5 mm * 2 mm", "A length can't be multiplied by a length. Remove one unit"), ("1/0", "Can't divide by zero")] {
+        set(&mut h, text);
+        assert!(h.query_by_label(reason).is_some(), "{text}");
+        assert_eq!((x_nm(&h), h.state().session.revision()), (27_400_000, revision), "{text}");
+    }
+}
+
 /// #281: footprint, track and via length fields accept either unit's suffix over the displayed
 /// default, and untouched nanometre-resolution values survive focus, unit switches and edits of
 /// other properties without rounding, an extra revision or changed saved bytes.
