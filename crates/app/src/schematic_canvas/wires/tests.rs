@@ -25,11 +25,11 @@ fn grid(x: i64, y: i64) -> Point {
     Point { x_nm: x * GRID_NM, y_nm: y * GRID_NM }
 }
 
-/// A project whose wire is styled with the active theme accent at the maximum drawn width through
+/// A project whose wire is styled with the drawing accent at the maximum drawn width through
 /// the shared net appearance command: the pathological case where a net color equals the selection
 /// ink and the ink is already the widest stroke.
 fn styled_harness() -> Harness<'static, PcbApp> {
-    styled_harness_with(pcbcraft_chrome::Tokens::get().accent)
+    styled_harness_with(pcbcraft_chrome::Tokens::drawing().accent)
 }
 
 /// A single-wire project whose net is styled with `color` at the maximum drawn width.
@@ -278,7 +278,7 @@ fn highlight_outlines_the_original_wire_ink() {
     h.run();
     let route = routes(&h)[0].clone();
     right_click_in(&mut h, 0, grid(8, 3));
-    let tokens = pcbcraft_chrome::Tokens::get();
+    let tokens = pcbcraft_chrome::Tokens::drawing();
     let camera = &view(&h, 1).camera;
     let width = super::active_outline_width(super::wire_width(camera, None));
     assert_painted_width(&h, 1, &route, tokens.schematic_highlight, width);
@@ -292,7 +292,7 @@ fn highlight_outlines_the_original_wire_ink() {
 /// repaint the shared result and use one undo history without changing the grid preference.
 #[test]
 fn split_wire_actions_share_history_and_keep_highlights_view_local() {
-    let ink = pcbcraft_chrome::Tokens::get();
+    let ink = pcbcraft_chrome::Tokens::drawing();
     for narrow in [false, true] {
         for source in [0, 1] {
             for (action, expected) in [
@@ -770,7 +770,7 @@ fn emphasis_cue_contrasts_with_paper_and_ink_in_both_themes() {
     let ctx = egui::Context::default();
     for dark in [false, true] {
         pcbcraft_chrome::theme::apply(&ctx, dark);
-        let tokens = pcbcraft_chrome::Tokens::get();
+        let tokens = pcbcraft_chrome::Tokens::drawing();
         for (color, width) in [
             (tokens.accent, pcbcraft_engine::nets::MAX_WIDTH_CP as f32 / 100.0),
             (tokens.error, 2.0 * pcbcraft_chrome::theme::SCHEMATIC_SYMBOL_STROKE),
@@ -797,7 +797,7 @@ fn selected_wire_paints_a_thin_outline_without_a_bright_border() {
     let points: Vec<_> = route.iter().map(|point| screen(&h, *point)).collect();
     h.state_mut().select(pcbcraft_engine::selection::Selection::one_wire(wire));
     h.run();
-    let tokens = pcbcraft_chrome::Tokens::get();
+    let tokens = pcbcraft_chrome::Tokens::drawing();
     let width = f32::from(pcbcraft_engine::nets::MAX_WIDTH_CP) / 100.0 * h.state().views.active.camera.zoom();
     assert!(painted_stroke(&h, &points, super::active_outline_width(width), tokens.accent));
     assert!(!painted_stroke(&h, &points, width + 2.0 * super::EMPHASIS_HALO, tokens.text));
@@ -835,7 +835,7 @@ fn saved_wire_width_scales_with_zoom_and_selection_has_no_white_outline() {
             h.run();
             let project = h.state().session.project().unwrap();
             let points: Vec<_> = project.wire_path(&project.wires()[0]).iter().map(|point| screen(&h, *point)).collect();
-            let tokens = pcbcraft_chrome::Tokens::get();
+            let tokens = pcbcraft_chrome::Tokens::drawing();
             let ink = egui::Color32::from_rgb(40, 180, 110);
             let width = f32::from(width_cp) / 100.0 * zoom;
             assert!(painted_stroke(&h, &points, width, ink), "selected={selected}, zoom={zoom}, width={width}");
@@ -908,7 +908,7 @@ fn wire_crossing_canvas_and_matching_custom_paper_keeps_a_cue() {
     let app = h.state();
     let project = app.session.project().unwrap();
     let paper = app.preferences.paper();
-    assert_eq!(pcbcraft_chrome::Tokens::get().text, color);
+    assert_eq!(pcbcraft_chrome::Tokens::drawing().text, color);
     assert_ne!(paper.canvas, color);
     assert_eq!(super::super::surface_at(project, from, paper), paper.surround);
     assert_eq!(super::super::surface_at(project, midpoint, paper), paper.surround);
@@ -920,15 +920,15 @@ fn wire_crossing_canvas_and_matching_custom_paper_keeps_a_cue() {
 }
 
 /// On the default dark, uniform background the whole sheet is painted with `tokens.canvas`
-/// (#2E3440), not the shaded-paper token. A wire saved with that exact colour must still get the
+/// instead of the shaded-paper token. A wire saved with that exact colour must still get the
 /// contrasting underlay, without selection or highlight, or it vanishes into the canvas.
 #[test]
 fn default_uniform_background_canvas_colored_wire_keeps_a_cue() {
     let ctx = egui::Context::default();
     pcbcraft_chrome::theme::apply(&ctx, true);
-    let canvas = pcbcraft_chrome::Tokens::get().canvas;
-    assert_eq!(canvas, egui::Color32::from_rgb(0x2E, 0x34, 0x40), "the default dark canvas is #2E3440");
-    assert_ne!(canvas, pcbcraft_chrome::Tokens::get().schematic_paper, "the canvas differs from the shaded-paper token");
+    let canvas = pcbcraft_chrome::Tokens::drawing().canvas;
+    assert_eq!(canvas, pcbcraft_chrome::Tokens::dark().canvas);
+    assert_ne!(canvas, pcbcraft_chrome::Tokens::drawing().schematic_paper, "the canvas differs from the shaded-paper token");
 
     let h = styled_harness_with(canvas);
     assert_eq!(h.state().preferences.schematic_paper_background, crate::preferences::PaperBackground::Uniform);
@@ -965,7 +965,7 @@ fn surround_colored_wire_crossing_the_page_edge_keeps_a_cue_under_a_shared_theme
     preferences.select_theme("solidcraft-95").unwrap();
     let ctx = egui::Context::default();
     pcbcraft_chrome::theme::apply_theme(&ctx, false, preferences.active_theme_file());
-    let surround = pcbcraft_chrome::Tokens::get().backdrop;
+    let surround = pcbcraft_chrome::Tokens::drawing().backdrop;
 
     let mut h = styled_harness_with_paper(surround, |preferences| preferences.select_theme("solidcraft-95").unwrap());
     let [from, midpoint, to] = place_page_across_wire(&mut h);
@@ -993,7 +993,7 @@ fn shaded_and_custom_paper_matching_wires_keep_a_cue() {
 
     let shaded = |p: &mut crate::preferences::Preferences| p.schematic_paper_background = crate::preferences::PaperBackground::Shaded;
     let shaded_surface = wire_surface_color(shaded);
-    assert_eq!(shaded_surface, pcbcraft_chrome::Tokens::get().schematic_paper, "the shaded wire sits on paper");
+    assert_eq!(shaded_surface, pcbcraft_chrome::Tokens::drawing().schematic_paper, "the shaded wire sits on paper");
     let h = styled_harness_with_paper(shaded_surface, shaded);
     assert_matching_wire_has_cue(&h, shaded_surface, "shaded paper");
 

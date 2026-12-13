@@ -670,8 +670,9 @@ and docked cards float as separate rounded cards or join the window edge and
 each other; cards dragged over the canvas stay floating. The Symbol and Footprint editors use the same docking
 controls and panel style for Properties. **Preferences → Appearance → Panel placement**
 chooses where the focused PCB Layout, schematic or 3D workspace anchors its panels
-in a split view. **Window edges** uses the full window, while **Focused pane** keeps
-the panels inside the focused pane.
+in a split view. The default is **Focused pane** so Properties stays
+with its editor. Choose **Window edges** to use the full window. Hover over the
+focused view’s label for its pane controls.
 
 The schematic **Properties** card shows the focused selection's reference,
 value, orientation, X/Y position and footprint. Coordinates accept mm, mil or
@@ -824,18 +825,15 @@ in the PCB Layout Analyze tab.
 
 ## Project Browser and sheets
 
-The **Browser** floats over the left of the canvas and shows the project as
-**Sheets → Main → Symbols / Nets** and **Boards → Board → Footprints** under the
-project, using the same tree in schematic and PCB workspaces. Ordinary clicks
-never change workspaces: document rows navigate within the current workspace,
-or fold a branch belonging to the other workspace. Disclosure arrows only fold.
-Right-click a document for **Open in Schematic** or **Open in PCB layout**.
-Unfold **Symbols**, **Nets** or **Footprints** to inspect objects. An object click
-selects and centers within its workspace; **Show in…** in its context menu opens
-it explicitly in another workspace. A net row selects one of its wires. With one view open, the document path and count
-sit directly on the canvas beside the Browser, without a tab strip.
-Split views have one closable header above each canvas showing its document path, such as
-**Power controller › Main**. The chevron at the right of the Browser's header folds it.
+The **Browser** follows the focused pane. In Schematic, expand **Sheets → Main**
+to browse symbols and nets. Selecting a net centers one of its wires when available.
+In PCB Layout, expand **Boards → Board** to select a footprint, highlight a net
+connected to a pad or set the active layer. The **Layers** panel also controls visibility.
+
+Use the workspace picker to switch editors or select an open view in the title bar.
+Split schematic headers show the workspace and sheet name, such as **Schematic · Main**.
+Each tree remembers which branches you expanded. The chevron at the right of the
+Browser header folds the panel.
 With a Browser row focused, the Left and Right arrow keys fold and unfold it,
 and editor shortcuts still work for the active pane. Browsing never changes the
 project, and the canvas keeps its full size. **Fit** keeps the drawing clear of
