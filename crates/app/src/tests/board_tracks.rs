@@ -5846,6 +5846,23 @@ fn modify_menu_reviews_and_straightens_a_selected_detour() {
     assert_eq!(straight.len(), 1);
     let ends = BTreeSet::from([(straight[0].start.x_nm, straight[0].start.y_nm), (straight[0].end.x_nm, straight[0].end.y_nm)]);
     assert_eq!(ends, BTreeSet::from([(1_270_000, 2_540_000), (8_890_000, 2_540_000)]));
+    let revision = h.state().session.revision();
+    h.state_mut().views.active.board.tracks.selected = BTreeSet::from([straight[0].id]);
+    h.run();
+    click(&mut h, "Modify menu");
+    click(&mut h, "Straighten Tracks…");
+    let nothing = "The selected tracks cannot be made shorter or simpler where they are.";
+    for _ in 0..200 {
+        if h.query_by_label(nothing).is_some() {
+            break;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(h.query_by_label(nothing).is_some(), "a straight track has nothing to list");
+    assert!(h.get_by_label("Straighten").accesskit_node().is_disabled());
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().session.revision(), revision);
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert_eq!(tracks(&h), segments, "one Undo restores the original segments");

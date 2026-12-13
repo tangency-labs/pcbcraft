@@ -36,7 +36,7 @@ matters. Lock its tracks, or put it in a matching group, before straightening.
 
 ## Review first
 
-The dialog lists each net with its length and corners before and after, and the
-canvas shows the new routes in the accent colour. Nothing changes until you press
+The dialog lists each net that changes, with its length and corners before and
+after, and the canvas shows the new routes in the accent colour. Nothing changes until you press
 **Straighten**, which is one undo step. If the project changes while the dialog is
 open, only **Cancel** is left. Agents get the same report with `dry_run: true`.

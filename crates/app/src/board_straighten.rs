@@ -52,6 +52,8 @@ impl Review {
                 length_nm: ["before", "after"].map(|side| net[side]["length_nm"].as_i64().unwrap_or_default()),
                 corners: ["before", "after"].map(|side| net[side]["corners"].as_u64().unwrap_or_default()),
             })
+            // The report has every net of the selection; a net without a change is no news.
+            .filter(|row| row.length_nm[0] != row.length_nm[1] || row.corners[0] != row.corners[1])
             .collect();
         let notes = list("skipped").filter_map(|skip| Some(skipped_note(skip["reason"].as_str()?, skip["tracks"].as_array()?.len()))).collect();
         let route = list("after")
@@ -222,7 +224,7 @@ impl PcbApp {
 
 /// The length and corner change of each net, in the board's display unit.
 fn net_table(ui: &mut egui::Ui, rows: &[Row], unit: Unit) {
-    egui::ScrollArea::vertical().id_salt("straighten_tracks_nets").max_height(NET_LIST_HEIGHT).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("straighten_tracks_nets").max_height(NET_LIST_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
         egui::Grid::new("straighten_tracks_grid").num_columns(3).striped(true).spacing([24.0, 4.0]).show(ui, |ui| {
             ui.strong("Net");
             ui.strong("Length");
