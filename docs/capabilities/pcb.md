@@ -140,6 +140,11 @@
 - `pcb.tune_track_length` replaces one straight segment with a 45° meander that adds a length
   or reaches a net or pad-to-pad target, in one undo step, refusing bumps that would break
   clearance. No canvas tool or differential-pair tuning yet. See [Length tuning](../pcb/length-tuning.md).
+- `pcb.route_pair` routes both tracks of a saved differential pair along a 45° centerline at a
+  constant gap, with fan-in from the start pads and optional fan-out to end pads, in one undo
+  step. Pads off the pair's nets, a gap below the nets' clearance, too-tight bends and copper
+  within clearance are refused. No canvas tool, vias or automatic path search yet. See
+  [Differential pairs](../pcb/route-planning.md#differential-pairs).
 - `pcb.route_quality_report` lists, per net, routed length against the pads' minimum spanning
   distance, closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay on one
   layer and via pairs that hop to another layer and back, each with object IDs and a location.

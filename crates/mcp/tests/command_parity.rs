@@ -743,6 +743,20 @@ fn board_cases(coverage: &mut Coverage) {
             ),
             ("pcb.export_assembly_drawing", Payload("file"), json!({})),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
+            (
+                "pcb.import_artwork",
+                Payload("artwork_import"),
+                json!({
+                    "format":"svg",
+                    "text":"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10mm\" height=\"10mm\" viewBox=\"0 0 10 10\"><rect x=\"1\" y=\"1\" width=\"4\" height=\"3\"/></svg>",
+                    "layer":outline,
+                    "anchor":"center",
+                    "origin":{"x_nm":10_000_000,"y_nm":10_000_000},
+                    "replace_outline":true,
+                    "dry_run":true,
+                    "expected_revision":null
+                }),
+            ),
             ("pcb.move_items", Revision, json!({"items":items,"dx_nm":2_000_000,"dy_nm":0,"expected_revision":null})),
             (
                 "pcb.plan_route",
@@ -1112,6 +1126,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ),
     ("no synthetic ambiguous net lineage prepared", &["nets.resolve_ambiguity"]),
     ("no authored zone in the board fixture", &["pcb.delete_zones", "pcb.set_zone"]),
+    ("no authored differential pair in the board fixture; crates/mcp/src/tests.rs compares a pair route over both dispatchers", &["pcb.route_pair"]),
     (
         "desktop defers matching-group edits to its own edit worker; this harness does not compare that path",
         &["matching_groups.create", "matching_groups.remove", "matching_groups.update"],
