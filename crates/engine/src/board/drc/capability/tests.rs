@@ -147,12 +147,17 @@ fn silkscreen_is_measured_against_the_profile() {
       (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")))"#;
     let board = r#"(kicad_pcb (version 20260206)
       (gr_rect (start 0 0) (end 25 25) (layer "Edge.Cuts"))
-      (gr_line (start 10.8 9.9) (end 10.8 10.1) (stroke (width 0.1) (type solid)) (layer "F.SilkS"))
       (footprint "Test:Mask" (at 10 10) (layer "F.Cu") (attr board_only) (property "Reference" "R2")
         (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (solder_mask_margin 0.1))))"#;
     let imported = crate::kicad_import::import(schematic, "Legend distance").unwrap();
     let mut s = Session::default();
     s.open_snapshot(crate::kicad_import::board::import(imported, board).unwrap().project);
+    let silkscreen = |layer: &crate::board::setup::Layer| {
+        layer.purpose == crate::board::setup::LayerPurpose::Silkscreen && layer.side == Some(crate::board::setup::Side::Front)
+    };
+    let layer = view(&s).layers().into_iter().find(silkscreen).unwrap().id;
+    let points = [9_900_000, 10_100_000].map(|y_nm| Point { x_nm: 10_800_000, y_nm });
+    s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":false,"stroke_nm":100_000,"expected_revision":s.revision()})).unwrap();
     assert_eq!(view(&s).silkscreen().pad_clearance_nm, 250_000);
     for (least, expected) in [(0, Verdict::Passed), (140_000, Verdict::Passed), (160_000, Verdict::Failed { count: 1 })] {
         let limits = read(json!({"silkscreen":{"min_pad_or_mask_clearance_nm":least}}));
