@@ -69,8 +69,8 @@ impl Property {
     }
 }
 
-/// A property's value as it is compared. Nets, classes and layers compare by identity, so equal
-/// names never make two of them match.
+/// A property's value as it is compared. Nets, classes, layers and footprints compare by identity,
+/// so equal names never make two of them match.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Quality {
     /// Membership index of this snapshot.
@@ -80,6 +80,12 @@ enum Quality {
     Layer(Uuid),
     Nm(i64),
     Text(String),
+    /// A footprint's library, or none for one without a library definition, and its definition in
+    /// it. Placements pinned to different revisions of one definition still match.
+    Footprint {
+        library: Option<String>,
+        definition: String,
+    },
     Bottom(bool),
 }
 
@@ -116,6 +122,7 @@ impl ObjectId {
         }
     }
 
+    /// Add this object to the set of its kind in `items`.
     fn insert_into(&self, items: &mut BoardSelection) {
         match self {
             Self::Track(id) => drop(items.tracks.insert(*id)),
@@ -125,6 +132,7 @@ impl ObjectId {
         }
     }
 
+    /// Whether `items` holds this object in the set of its kind.
     fn is_in(&self, items: &BoardSelection) -> bool {
         match self {
             Self::Track(id) => items.tracks.contains(id),
@@ -305,9 +313,11 @@ fn footprints(view: BoardView<'_>) -> Vec<Row> {
     view.footprints()
         .map(|footprint| {
             let value = (!footprint.value.is_empty()).then(|| (Property::Value, Quality::Text(footprint.value.clone().into_owned())));
+            let library = view.placement(&footprint.id).and_then(|placement| placement.library.clone());
+            let definition = footprint.definition.clone().into_owned();
             Row {
                 locked: footprint.locked,
-                qualities: [(Property::Footprint, Quality::Text(footprint.definition.clone().into_owned()))]
+                qualities: [(Property::Footprint, Quality::Footprint { library, definition })]
                     .into_iter()
                     .chain(value)
                     .chain([(Property::Side, Quality::Bottom(footprint.bottom))])
@@ -328,7 +338,7 @@ fn shown(view: BoardView<'_>, nets: Option<&Nets>, quality: &Quality) -> Shown {
             classes.iter().map(|class| view.net_class_name(*class).unwrap_or("Unknown class")).collect::<Vec<_>>().join(", ")
         }
         Quality::Layer(id) => view.layers().iter().find(|layer| layer.id == *id).map_or_else(|| "Unknown layer".into(), |layer| layer.name.clone()),
-        Quality::Text(text) => text.clone(),
+        Quality::Text(text) | Quality::Footprint { definition: text, .. } => text.clone(),
         Quality::Bottom(bottom) => if *bottom { "Bottom" } else { "Top" }.into(),
     };
     Shown::Text(text)

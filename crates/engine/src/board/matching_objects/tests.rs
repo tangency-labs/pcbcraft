@@ -146,7 +146,16 @@ fn footprints_match_by_definition_value_and_side() {
     assert_eq!((same.kind, &same.without_net), (Kind::Footprint, &None));
     assert!(offered(&same).contains(&Property::Footprint) && offered(&same).contains(&Property::Side));
     let found = same.matching(&[Property::Footprint, Property::Side], None).unwrap();
-    assert_eq!((found.items.footprints, found.locked), (ids.into_iter().collect(), 1));
+    assert_eq!((found.items.footprints, found.locked), (ids.iter().cloned().collect(), 1));
+
+    // An equally named footprint of another library is another footprint; another revision is not.
+    let mut project = session.snapshot().unwrap().as_ref().clone();
+    let placed = &mut std::sync::Arc::make_mut(&mut project.board).footprints;
+    placed[1].library = Some("other-library".into());
+    placed[2].definition_revision += 1;
+    let target = project.board_target().unwrap();
+    let found = Candidates::capture(project.board_view(target).unwrap(), &ids[0]).unwrap().matching(&[Property::Footprint], None).unwrap();
+    assert!(found.items.footprints.contains(&ids[0]) && !found.items.footprints.contains(&ids[1]) && found.items.footprints.contains(&ids[2]));
 }
 
 /// The command lists an object's properties, finds the matches in the shape edits take, and

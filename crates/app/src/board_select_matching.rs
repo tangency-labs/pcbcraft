@@ -117,6 +117,7 @@ fn counted(kind: Kind, count: usize) -> String {
     if count == 1 { format!("1 {noun}") } else { format!("{count} {noun}s") }
 }
 
+/// What one object of `kind` is called in a count. Tracks include arcs.
 const fn noun(kind: Kind) -> &'static str {
     match kind {
         Kind::Track => "track",
