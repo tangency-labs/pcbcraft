@@ -178,9 +178,13 @@ impl HoleCheck {
         Cursor { copper, candidates, offset: 0, nearest: BTreeMap::new(), report: None, reported: 0 }
     }
 
-    /// Report candidate `other` if it is a later hole closer than the hole-to-hole limit to
-    /// hole `index`, so every pair is visited once. Overlapping or touching holes always
-    /// violate, even with a zero limit; holes of the same object are never compared.
+    /// Measure hole `index` against candidate `other` under the hole-to-hole rule. Both
+    /// `index` and `other` must be valid indices into `self.holes`, even when the rule is
+    /// unset, because the holes are indexed before the rule is checked. Returns `None` when
+    /// the hole-to-hole rule is unset, when `other <= index` (so each pair is visited once),
+    /// when both holes belong to the same object, or when their gap meets the limit without
+    /// overlapping or touching. Overlapping or touching holes always violate, even with a
+    /// zero limit.
     pub(super) fn measure_pair(&self, index: usize, other: usize) -> Option<Violation> {
         let (hole, near) = (&self.holes[index], &self.holes[other]);
         let limit = self.hole_to_hole?;
