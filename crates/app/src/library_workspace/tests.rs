@@ -802,6 +802,10 @@ fn mcp_mixed_views_detach_and_source_protection() {
     app.run_window_command(&ctx, "app.set_workspace", &json!({"view":other.0,"workspace":"symbol_editor"})).unwrap();
     assert!(app.views.view(other).unwrap().definition.is_some());
     assert!(app.views.view(root).unwrap().library.is_some());
+    let chips = app.view_chips();
+    assert_eq!(chips.len(), 2);
+    assert!(chips.iter().any(|chip| chip.id == root.0 && chip.title == "Parts Library"));
+    assert!(chips.iter().any(|chip| chip.id == other.0 && chip.active));
     app.run_window_command(&ctx, "view.detach", &json!({"view":root.0})).unwrap();
     assert_ne!(app.views.owner(root).unwrap(), app.views.main);
     app.run_window_command(&ctx, "view.dock", &json!({"view":root.0})).unwrap();
@@ -1070,6 +1074,7 @@ fn split_library_keeps_shared_headers_visible_and_usable() {
     let id = h.state().views.active.id();
     h.state_mut().views.open_beside(id).unwrap();
     h.run();
+    crate::tests::hover_focused_header(&mut h);
     let headers: Vec<_> = h.query_all_by_label("Close view Parts Library").map(|n| n.rect()).collect();
     assert_eq!(headers.len(), 2);
     for header in headers {
