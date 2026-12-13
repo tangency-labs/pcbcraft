@@ -21,6 +21,7 @@ mod arcs;
 mod cache;
 pub(in crate::board) mod coverage;
 mod cuts;
+mod hatch;
 pub(crate) mod inspect;
 pub(crate) mod reference;
 mod templates;
@@ -327,9 +328,14 @@ fn layer_message(view: BoardView<'_>, zone: &Zone, layer: Uuid, message: String)
     format!("{name}: {message}")
 }
 
+/// The outlines of hatched fills before their openings were cut, by zone and layer.
+type Solids = BTreeMap<(Uuid, Uuid), Vec<Regions>>;
+
 struct ZoneSources<'a> {
     objects: &'a [Obstacle],
     footprint_keepouts: &'a [PourKeepout],
+    /// Other zones keep clear of a hatched zone as a whole and never pour into its openings.
+    solids: &'a Solids,
 }
 
 /// Generate one zone on one of its copper layers, `(zone, layer)`, against an immutable board
@@ -337,7 +343,8 @@ struct ZoneSources<'a> {
 /// part. Equal-priority foreign outlines receive mutual clearance, avoiding a UUID-order winner.
 /// An island below `min_island_area_nm2` is removed whatever it touches. Otherwise an island
 /// with no same-net contact is removed when the zone removes unconnected islands or when it is
-/// below `min_unconnected_island_area_nm2`.
+/// below `min_unconnected_island_area_nm2`. A hatched zone's openings are cut before contacts and
+/// areas are taken; the islands as they were before that are returned beside the fill.
 fn zone_fill(
     view: BoardView<'_>,
     (zone, layer): (&Zone, Uuid),
@@ -346,8 +353,8 @@ fn zone_fill(
     fill: &mut Fill,
     memo: &Memo,
     canceled: Option<&AtomicBool>,
-) -> Result<ZoneFill, String> {
-    let ZoneSources { objects, footprint_keepouts } = *sources;
+) -> Result<(ZoneFill, Vec<Regions>), String> {
+    let ZoneSources { objects, footprint_keepouts, solids } = *sources;
     let rules = view.effective_rules().values;
     let clearance = zone.options.clearance_nm.unwrap_or(rules.clearance_nm).max(rules.clearance_nm) + CLEARANCE_RESERVE_NM;
     let outline = zone_material(zone)?;
@@ -382,15 +389,17 @@ fn zone_fill(
     // Equal-priority foreign outlines already reserve their full clearance below.
     let peer_ids: std::collections::BTreeSet<_> = peers.iter().map(|z| z.id).collect();
     for other in fill.zones.iter().filter(|other| other.layer == layer && other.net != zone.net && !peer_ids.contains(&other.id)) {
-        for island in &other.islands {
+        let solid = solids.get(&(other.id, layer)).map(Vec::as_slice).unwrap_or_default();
+        let filled = other.islands.iter().map(|island| &island.region).filter(|_| solid.is_empty());
+        for region in solid.iter().chain(filled) {
             check_cancel(canceled)?;
             let margin = clearance.max(other.clearance_nm);
-            if let (Some(base), Some(foreign)) = (bounds, island.region.bounds_nm())
+            if let (Some(base), Some(foreign)) = (bounds, region.bounds_nm())
                 && !near(base, foreign, margin as f64 + cuts::BOUND_RESERVE_NM)
             {
                 continue;
             }
-            let expanded = island.region.offset(margin).map_err(|e| format!("expanding zone {} for clearance: {e}", other.id))?;
+            let expanded = region.offset(margin).map_err(|e| format!("expanding zone {} for clearance: {e}", other.id))?;
             cuts::add_plane(&mut cuts, expanded, canceled)?;
         }
     }
@@ -449,8 +458,24 @@ fn zone_fill(
     result.dropped += narrow.len();
     result.removed.extend(narrow);
     let mut removed_pad_contacts = BTreeSet::new();
+    let mut solid = Vec::new();
     for island in islands {
         check_cancel(canceled)?;
+        let island = match zone.options.hatch {
+            Some(setting) => {
+                let own: Vec<_> = objects
+                    .iter()
+                    .filter(|o| {
+                        o.net == Some(zone.net) && o.object.layers.contains(&layer) && matches!(o.object.kind, ObjectKind::Pad | ObjectKind::Via)
+                    })
+                    .map(|o| &o.object.contour)
+                    .collect();
+                let hatched = hatch::cut(&island, setting, &own, canceled)?;
+                solid.push(island);
+                hatched
+            }
+            None => island,
+        };
         let mut contacts = Vec::new();
         let bounds = island.bounds_nm().ok_or("Retained island has no bounds.")?;
         // Foreign and unknown copper were removed with positive clearance before the
@@ -506,7 +531,7 @@ fn zone_fill(
         }
         starved_thermals(view, (zone, layer), pads.into_iter().map(|index| &objects[index]).zip(spokes), fill);
     }
-    Ok(result)
+    Ok((result, solid))
 }
 
 /// How much smaller each retry of a degenerate opening in [`open_to_width`] makes the radius.
@@ -637,7 +662,7 @@ pub(in crate::board) fn compute_cancellable(
     use super::footprint_rule_area::Restriction;
     let footprint_keepouts: Vec<_> =
         super::footprint_rule_area::placed(view, |area| area.disallow.contains(&Restriction::Pours))?.into_iter().map(|placed| placed.area).collect();
-    let sources = ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts };
+    let mut solids = Solids::new();
     let board = board_region(view)?;
     let inset = std::cell::OnceCell::new();
     let memo = view.project().zone_geometry_memo();
@@ -665,9 +690,13 @@ pub(in crate::board) fn compute_cancellable(
             // Each layer is an independent fill of the shared outline; a later layer sees the
             // earlier layers only through `fill.zones`, which `zone_fill` filters by layer.
             for &layer in &zone.layers {
-                let result = zone_fill(view, (zone, layer), inset, &sources, &mut fill, &memo, canceled).map_err(|err| {
+                let sources = ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts, solids: &solids };
+                let (result, solid) = zone_fill(view, (zone, layer), inset, &sources, &mut fill, &memo, canceled).map_err(|err| {
                     if zone.layers.len() > 1 { format!("Zone {} on layer {layer}: {err}", zone.id) } else { format!("Zone {}: {err}", zone.id) }
                 })?;
+                if !solid.is_empty() {
+                    solids.insert((zone.id, layer), solid);
+                }
                 fill.zones.push(result);
             }
         }

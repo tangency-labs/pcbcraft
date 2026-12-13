@@ -2,6 +2,15 @@
 
 use super::{Node, PadNet, Point, nm, optional_word, point, read_net, source_id, unique};
 
+/// The grid of a hatched zone. `gap_nm` is the side of one opening, and the angle is
+/// counterclockwise on screen, reduced to below a quarter turn because the grid repeats there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZoneHatch {
+    pub line_width_nm: i64,
+    pub gap_nm: i64,
+    pub angle_mdeg: i32,
+}
+
 /// One board zone and any fill settings that need to be reported by the native importer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Zone {
@@ -16,6 +25,8 @@ pub struct Zone {
     pub thermal_gap_nm: Option<i64>,
     pub spoke_width_nm: Option<i64>,
     pub connection: ZoneConnection,
+    /// Present when the zone is filled with a grid of lines instead of solid copper.
+    pub hatch: Option<ZoneHatch>,
     pub remove_unconnected_islands: bool,
     /// Island removal mode 2: unconnected islands smaller than this many nm² are removed.
     /// Zero for modes 0 and 1, which carry no area limit.
@@ -106,9 +117,11 @@ pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> R
         _ => return Err("unsupported pad connection mode"),
     };
     let fill = unique(node, "fill")?;
-    if fill.map(|f| optional_word(f, "mode")).transpose()?.flatten().is_some_and(|mode| mode != "solid") {
-        return Err("hatched or unknown fill mode is unsupported");
-    }
+    let hatch = match fill.map(|f| optional_word(f, "mode")).transpose()?.flatten() {
+        None | Some("solid") => None,
+        Some("hatch") => Some(hatch(fill)?),
+        Some(_) => return Err("unknown fill mode is unsupported"),
+    };
     let island_mode = fill.map(|f| optional_word(f, "island_removal_mode")).transpose()?.flatten();
     // Mode 2 removes only isolated islands below `island_area_min`; connected islands stay.
     let (remove_unconnected_islands, min_unconnected_island_area_nm2) = match island_mode {
@@ -127,6 +140,9 @@ pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> R
     if fill.is_some_and(|f| f.child("smoothing").is_some() || f.child("radius").is_some()) {
         omissions.push("outline smoothing left out");
     }
+    if hatch.is_some() {
+        omissions.push("hatch border, opening smoothing and minimum opening area left out");
+    }
     let cached_fill = cached_fill(node, fill, budget);
     Ok(Zone {
         label,
@@ -140,10 +156,28 @@ pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> R
         thermal_gap_nm: dimension(fill, "thermal_gap")?,
         spoke_width_nm: dimension(fill, "thermal_bridge_width")?,
         connection,
+        hatch,
         remove_unconnected_islands,
         min_unconnected_island_area_nm2,
         omissions,
         cached_fill,
+    })
+}
+
+/// Read the line width, gap and angle of a hatched fill. Both lengths must be present; the
+/// angle may be left out and is kept to a thousandth of a degree.
+fn hatch(fill: Option<&Node<'_>>) -> Result<ZoneHatch, &'static str> {
+    let angle = match fill.map(|node| unique(node, "hatch_orientation")).transpose()?.flatten() {
+        None => 0.,
+        Some(node) => match (node.args().len(), node.number(0)) {
+            (1, Some(angle)) if angle.is_finite() => angle,
+            _ => return Err("hatch_orientation"),
+        },
+    };
+    Ok(ZoneHatch {
+        line_width_nm: dimension(fill, "hatch_thickness")?.ok_or("hatched fill has no line width")?,
+        gap_nm: dimension(fill, "hatch_gap")?.ok_or("hatched fill has no gap")?,
+        angle_mdeg: (angle.rem_euclid(90.) * 1_000.).round() as i32 % 90_000,
     })
 }
 

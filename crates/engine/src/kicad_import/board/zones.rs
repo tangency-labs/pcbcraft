@@ -70,6 +70,7 @@ pub(super) fn import(
                 ZoneConnection::Solid => Connection::Solid,
                 ZoneConnection::Thermal => Connection::Thermal,
             },
+            hatch: record.hatch.map(|hatch| zones::Hatch { line_width_nm: hatch.line_width_nm, gap_nm: hatch.gap_nm, angle_mdeg: hatch.angle_mdeg }),
             remove_unconnected_islands: record.remove_unconnected_islands,
             min_unconnected_island_area_nm2: record.min_unconnected_island_area_nm2,
             ..defaults

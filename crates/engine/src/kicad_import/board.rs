@@ -2766,6 +2766,39 @@ mod tests {
         }
     }
 
+    /// A hatched zone keeps its line width, gap and angle, and the report names the settings left
+    /// out. One without both lengths, or with an unknown fill mode, is left out.
+    #[test]
+    fn imports_the_grid_of_a_hatched_zone() {
+        let source = |fill: &str| {
+            format!(
+                r#"{}{OUTLINE}
+                (zone (net "joined") (layer "F.Cu") (name "Grid")
+                  (fill yes {fill} (thermal_gap 0.3) (thermal_bridge_width 0.4))
+                  (polygon (pts (xy 7 8) (xy 23 8) (xy 23 14) (xy 7 14)))))"#,
+                ROUTED_BOARD.strip_suffix(')').unwrap()
+            )
+        };
+        for (orientation, angle) in [("", 0), ("(hatch_orientation 45)", 45_000), ("(hatch_orientation -20)", 70_000), ("(hatch_orientation 90)", 0)]
+        {
+            let fill = format!("(mode hatch) (hatch_thickness 0.3) (hatch_gap 0.9) {orientation} (hatch_min_hole_area 0.15)");
+            let imported = import(super::super::import(SCHEMATIC, "Hatched zone").unwrap(), &source(&fill)).unwrap();
+            assert!(imported.report.notes().any(|(note, _)| note.contains("Grid") && note.contains("minimum opening area left out")));
+            let view = imported.project.boards().next().unwrap();
+            let [zone] = view.zones() else { panic!("expected one imported zone") };
+            assert_eq!(zone.options.hatch, Some(board::zones::Hatch { line_width_nm: 300_000, gap_nm: 900_000, angle_mdeg: angle }), "{orientation}");
+        }
+        for (fill, reason) in [
+            ("(mode hatch) (hatch_gap 0.9)", "hatched fill has no line width"),
+            ("(mode hatch) (hatch_thickness 0.3)", "hatched fill has no gap"),
+            ("(mode dots)", "unknown fill mode"),
+        ] {
+            let imported = import(super::super::import(SCHEMATIC, "Hatched zone").unwrap(), &source(fill)).unwrap();
+            assert!(imported.report.notes().any(|(note, _)| note.contains(reason)), "{fill}");
+            assert!(imported.project.boards().next().unwrap().zones().is_empty(), "{fill}");
+        }
+    }
+
     /// Saved reference geometry can corroborate contacts or report a changed physical partition.
     #[test]
     fn compares_cached_zone_contacts_with_native_refill() {

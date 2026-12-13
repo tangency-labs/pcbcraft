@@ -927,3 +927,41 @@ fn zone_minimum_width_enables_edits_and_undoes() {
     assert_eq!(width(&h), 0);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
+
+/// Choosing Hatched fills the zone with a grid whose width, gap and angle are then edited one
+/// step at a time. Undo restores the exact bytes, which carry nothing of a solid fill.
+#[test]
+fn zone_fill_style_switches_to_a_hatch_and_back() {
+    let mut h = fixture();
+    draw(&mut h, true);
+    let edge = at(&h, 5_080_000, 0);
+    click_canvas_at(&mut h, edge);
+    h.state_mut().views.active.board.properties_collapsed = false;
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let hatch = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.hatch;
+    h.get_by_role_and_label(Role::ComboBox, "Fill").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(Role::ComboBox, "Fill").click();
+    h.run();
+    click(&mut h, "Hatched");
+    assert_eq!(json!(hatch(&h)), json!({"line_width_nm":250_000,"gap_nm":500_000,"angle_mdeg":0}));
+    for (field, text) in [("Hatch line width", "0.3 mm"), ("Hatch gap", "0.9 mm"), ("Hatch angle", "45")] {
+        h.get_by_role_and_label(Role::TextInput, field).scroll_to_me();
+        h.run();
+        h.get_by_role_and_label(Role::TextInput, field).click();
+        h.run();
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.get_by_role_and_label(Role::TextInput, field).type_text(text);
+        h.run();
+        h.key_press(Key::Enter);
+        h.run();
+        assert_eq!(h.state().message, None, "{field}");
+    }
+    assert_eq!(json!(hatch(&h)), json!({"line_width_nm":300_000,"gap_nm":900_000,"angle_mdeg":45_000}));
+    for _ in 0..4 {
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run();
+    }
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}

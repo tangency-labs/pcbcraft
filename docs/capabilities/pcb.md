@@ -34,7 +34,7 @@
   polygon/rectangle creation, edge resizing, vertex insertion/removal, axis alignment, boundary
   hatching, modifier/box/mixed selection and atomic Delete, Properties, layer/filter visibility,
   shared commands and undo/save/reopen.
-- Cancellable derived copper pours and personal net colors shared by zones, connected tracks and SMD
+- Cancellable derived copper pours, solid or [hatched](../pcb/copper-zone-outlines.md#hatched-fill), and personal net colors shared by zones, connected tracks and SMD
   pads across layers.
 - Closer initial empty-board drawing scale with independent saved navigation.
 - Schematic-only projects and explicit creation of the first board, with optional board targets and
