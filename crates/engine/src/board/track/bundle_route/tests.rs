@@ -130,9 +130,10 @@ fn eight_nets_route_around_two_corners_in_one_step() {
     let capsule = |pair: &[Point]| PadContour::capsule(pair[0], pair[1], 100_000.);
     for pair in nets.windows(2) {
         let (left, right) = (points(&pair[0]), points(&pair[1]));
-        // Each track's vertices are two fan corners, the run's six, then two fan corners again.
-        assert_eq!((left.len(), right.len()), (10, 10));
-        for (a, b) in left[2..8].windows(2).zip(right[2..8].windows(2)) {
+        // Each track's vertices are its pad, a fan corner, the run's four bends, a fan corner and
+        // its pad. The fans run straight on into the run, so nothing is added where they meet.
+        assert_eq!((left.len(), right.len()), (8, 8));
+        for (a, b) in left[1..7].windows(2).zip(right[1..7].windows(2)) {
             let gap = capsule(a).gap(&capsule(b));
             assert!((199_999.9..200_003.).contains(&gap), "{gap}");
         }

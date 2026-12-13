@@ -143,9 +143,19 @@ pub struct Planned {
 }
 
 impl Planned {
-    /// The whole track's vertices.
+    /// The whole track's vertices, without those where it runs straight on from one part into the
+    /// next.
     pub fn points(&self) -> Vec<Point> {
-        super::pair_route::join(&[self.fan_in.as_slice(), self.run.as_slice(), self.fan_out.as_slice()])
+        let mut points = super::pair_route::join(&[self.fan_in.as_slice(), self.run.as_slice(), self.fan_out.as_slice()]);
+        let mut index = 1;
+        while index + 1 < points.len() {
+            if continues([points[index - 1], points[index], points[index + 1]]) {
+                points.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        points
     }
 }
 
@@ -162,6 +172,12 @@ pub enum Refusal {
     Behind { member: usize, end: bool },
     /// Two tracks come within the clearance between them.
     Close { members: [usize; 2], gap_nm: f64, at: Point, clearance_nm: i64 },
+}
+
+/// Whether the path runs straight on at `at`, neither bending nor turning back.
+fn continues([before, at, after]: [Point; 3]) -> bool {
+    let [ax, ay, bx, by] = [at.x_nm - before.x_nm, at.y_nm - before.y_nm, after.x_nm - at.x_nm, after.y_nm - at.y_nm].map(i128::from);
+    ax * by == ay * bx && ax * bx + ay * by > 0
 }
 
 /// How far `at` lies to the left of the line through `origin` along `onward`, to the nanometre.
