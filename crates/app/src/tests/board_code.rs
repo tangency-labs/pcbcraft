@@ -81,6 +81,35 @@ fn a_prepared_code_is_turned_and_placed_by_one_click() {
     assert_same_content(&before, &h.state().session.snapshot().unwrap());
 }
 
+/// A crossing box selects a code it lies wholly inside, as it does any filled area it touches. A
+/// containment box there selects nothing until it holds the whole square.
+#[test]
+fn a_crossing_box_inside_a_code_selects_it() {
+    let mut h = board();
+    prepare(&mut h, "A1");
+    let cursor = at(&h, 0, 0);
+    click_canvas_at(&mut h, cursor);
+    let drawing = placed(&h).unwrap();
+    let area = drawing.code_bounds().unwrap();
+    let (small, large) = ((area.max.x_nm - area.min.x_nm) / 4, area.max.x_nm - area.min.x_nm);
+    for (from, to, selected) in [(small, -small, true), (-small, small, false), (-large, large, true)] {
+        h.state_mut().select_board_items(Default::default());
+        let (from, to) = (at(&h, from, from), at(&h, to, to));
+        for event in [
+            Event::PointerMoved(from),
+            Event::PointerButton { pos: from, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerMoved(to),
+            Event::PointerButton { pos: to, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE },
+        ] {
+            h.event(event);
+            h.run();
+        }
+        let project = h.state().session.project().unwrap();
+        let drawings = crate::board_clipboard::selection(&h.state().views.active.board, project).drawings;
+        assert_eq!(drawings.contains(&drawing.id), selected, "box from {from:?} to {to:?}");
+    }
+}
+
 /// Escape drops a waiting code without an edit, and an empty text cannot be placed.
 #[test]
 fn escape_cancels_and_empty_text_is_not_placed() {

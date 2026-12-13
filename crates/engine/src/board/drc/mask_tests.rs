@@ -352,7 +352,7 @@ fn a_code_over_an_open_via_is_found_and_shares_the_mask_rule_format() {
     assert_job_matches(&s, &json!({}));
 
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
-    assert!(String::from_utf8_lossy(&saved[&crate::persistence::test_board_path(&saved)]).contains("pcbcraft-board/90"));
+    assert!(String::from_utf8_lossy(&saved[&crate::persistence::test_board_path(&saved)]).contains("pcbcraft-board/91"));
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     s.apply(crate::board::drawing::DELETE_DRAWING, &json!({"drawing":id,"expected_revision":s.revision()})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), ruled);

@@ -773,7 +773,7 @@ fn a_code_survives_storage_and_reaches_the_silkscreen_gerber() {
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     let path = crate::persistence::test_board_path(&saved);
     let board: Value = serde_json::from_slice(&saved[&path]).unwrap();
-    assert_eq!(board["format"], "pcbcraft-board/90");
+    assert_eq!(board["format"], "pcbcraft-board/91");
     let relabelled = |documents: &BTreeMap<String, Vec<u8>>, format: &str| {
         let mut documents = documents.clone();
         let mut board: Value = serde_json::from_slice(&documents[&path]).unwrap();
@@ -781,8 +781,17 @@ fn a_code_survives_storage_and_reaches_the_silkscreen_gerber() {
         documents.insert(path.clone(), serde_json::to_vec(&board).unwrap());
         decode_documents(&documents).unwrap_err()
     };
-    assert!(relabelled(&saved, "pcbcraft-board/85").contains("code drawings require board format pcbcraft-board/90"));
-    assert!(relabelled(&empty, "pcbcraft-board/90").contains("code drawings require board format pcbcraft-board/90"));
+    assert!(relabelled(&saved, "pcbcraft-board/85").contains("code drawings require board format pcbcraft-board/91"));
+    assert!(relabelled(&empty, "pcbcraft-board/91").contains("code drawings require board format pcbcraft-board/91"));
+    // A saved centre at the end of the integer range is refused before the bounds are added to it.
+    for (axis, value) in [("x_nm", i64::MIN), ("y_nm", i64::MAX)] {
+        let mut documents = saved.clone();
+        let mut board = board.clone();
+        let items = board["graphics"]["items"].as_array_mut().unwrap();
+        items.iter_mut().find(|item| item.get("code").is_some()).unwrap()["points"][0][axis] = json!(value);
+        documents.insert(path.clone(), serde_json::to_vec(&board).unwrap());
+        assert!(decode_documents(&documents).is_err(), "{axis} {value}");
+    }
 
     let view = s.project().unwrap().boards().next().unwrap();
     let drawing = view.drawings().into_iter().find(|drawing| drawing.code.is_some()).unwrap();

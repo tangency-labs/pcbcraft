@@ -400,7 +400,10 @@ impl Drawing {
                 return Err("a code needs one centre point, and has no stroke, fill, arcs, closed path or text style".into());
             }
             code.validate()?;
-            if !self.code_bounds().is_some_and(|area| crate::wire::valid_point(&area.min) && crate::wire::valid_point(&area.max)) {
+            // The bounds add to the centre, which a saved file may hold at any value.
+            if !crate::wire::valid_point(&self.points[0])
+                || !self.code_bounds().is_some_and(|area| crate::wire::valid_point(&area.min) && crate::wire::valid_point(&area.max))
+            {
                 return Err("a code must stay inside the board coordinate range".into());
             }
             return Ok(());

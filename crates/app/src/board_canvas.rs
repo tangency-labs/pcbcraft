@@ -2406,7 +2406,9 @@ fn geometry_for_box(
                 return !paths.is_empty() && if crossing { hits.any(|hit| hit) } else { hits.all(|hit| hit) };
             }
             if let Some(area) = project.resolved_drawing(d).code_bounds() {
-                return stroke(area.corners().iter().map(|p| camera.screen(*p, rect)).collect(), true, 0.);
+                let corners = area.corners().map(|p| camera.screen(p, rect));
+                // A crossing box inside the square touches none of its edges.
+                return (crossing && egui::Rect::from_points(&corners).intersects(window)) || stroke(corners.to_vec(), true, 0.);
             }
             stroke(d.points.iter().map(|p| camera.screen(*p, rect)).collect(), d.closed, width)
         })

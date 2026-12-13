@@ -32,6 +32,7 @@ pub enum ErrorCorrection {
 }
 
 impl From<ErrorCorrection> for QrCodeEcc {
+    /// Map each level to the encoder's level of the same name.
     fn from(level: ErrorCorrection) -> Self {
         match level {
             ErrorCorrection::Low => Self::Low,
