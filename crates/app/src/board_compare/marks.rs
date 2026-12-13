@@ -3,9 +3,10 @@ use crate::canvas_camera::Camera;
 use egui::{Color32, Painter, Rect, Shape, Stroke};
 use pcbcraft_engine::{
     board::{
-        arc::{ArcTrack, Direction, geometry::ArcGeometry},
+        arc::{Direction, geometry::ArcGeometry},
         diff::{ObjectId, ObjectKind},
         drawing::Drawing,
+        track::MIN_WIDTH_NM,
         view::BoardView,
     },
     schematic::Point,
@@ -73,7 +74,7 @@ pub(super) fn collect(view: BoardView<'_>, wanted: &BTreeSet<(ObjectKind, Object
     }
     let arcs = uuids(ObjectKind::Arc);
     for arc in view.arc_tracks().iter().filter(|arc| arcs.contains(&arc.id)) {
-        add(ObjectKind::Arc, arc.id, Mark { layers: vec![arc.layer], shape: MarkShape::Line { points: chords(arc), width_nm: arc.width_nm } });
+        add(ObjectKind::Arc, arc.id, Mark { layers: vec![arc.layer], shape: MarkShape::Line { points: chords(arc.center, arc.start, arc.end, arc.direction), width_nm: arc.width_nm } });
     }
     let vias = uuids(ObjectKind::Via);
     for via in view.vias().iter().filter(|via| vias.contains(&via.id)) {
@@ -128,18 +129,7 @@ fn drawing_shapes(drawing: &Drawing) -> Vec<MarkShape> {
     for edge in 0..edges {
         let (start, end) = (drawing.points[edge], drawing.points[(edge + 1) % count]);
         match drawing.arcs.iter().find(|arc| arc.edge == edge) {
-            Some(arc) => {
-                let arc = ArcTrack {
-                    id: drawing.id,
-                    layer: drawing.layer,
-                    width_nm: drawing.stroke_nm.unwrap_or(1).max(1),
-                    center: arc.center,
-                    start,
-                    end,
-                    direction: arc.direction,
-                };
-                points.extend(chords(&arc).into_iter().skip(1));
-            }
+            Some(arc) => points.extend(chords(arc.center, start, end, arc.direction).into_iter().skip(1)),
             None => points.push(end),
         }
     }
@@ -153,19 +143,20 @@ fn corners(low: Point, high: Point) -> Vec<Point> {
 
 /// The arc as short chords from its start to its end; the straight line between them when its
 /// stored geometry does not resolve.
-fn chords(arc: &ArcTrack) -> Vec<Point> {
-    let Ok(geometry) = ArcGeometry::from_track(arc) else { return vec![arc.start, arc.end] };
-    let turn = match geometry.direction() {
+fn chords(center: Point, start: Point, end: Point, direction: Direction) -> Vec<Point> {
+    // The path is the same for every width, and a drawing need not have one.
+    let Ok(geometry) = ArcGeometry::from_stroke(center, start, end, direction, MIN_WIDTH_NM) else { return vec![start, end] };
+    let turn = match direction {
         Direction::Clockwise => geometry.sweep(),
         Direction::Counterclockwise => -geometry.sweep(),
     };
     let pieces = ((turn.abs() / std::f64::consts::TAU * CHORDS_PER_TURN).ceil() as usize).max(1);
     let between = (1..pieces).map(|piece| {
         let angle = geometry.start_angle() + turn * piece as f64 / pieces as f64;
-        let along = |center: i64, part: f64| (center as f64 + geometry.radius() * part).round() as i64;
-        Point { x_nm: along(arc.center.x_nm, angle.cos()), y_nm: along(arc.center.y_nm, angle.sin()) }
+        let along = |from: i64, part: f64| (from as f64 + geometry.radius() * part).round() as i64;
+        Point { x_nm: along(center.x_nm, angle.cos()), y_nm: along(center.y_nm, angle.sin()) }
     });
-    std::iter::once(arc.start).chain(between).chain([arc.end]).collect()
+    std::iter::once(start).chain(between).chain([end]).collect()
 }
 
 /// Draw one mark over the board. Objects that are gone and earlier places are dashed, so the
