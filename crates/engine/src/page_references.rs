@@ -6,7 +6,7 @@
 //! and its sheet pin refer to each other.
 
 use crate::{
-    CommandError, Project, Session, SheetTarget, WireEndpoint,
+    CommandError, Project, Session, WireEndpoint,
     hierarchy::PinEdge,
     schematic::{GRID_NM, Point, TextAlign},
     sheets::template::Zone,
