@@ -803,8 +803,9 @@ fn a_code_survives_storage_and_reaches_the_silkscreen_gerber() {
     let mut limited = Session::default();
     limited.open_snapshot(s.snapshot().unwrap());
     let runs = json!([{"classes":[null, null],"layers":"same","gap_nm":300_000,"length_nm":20_000_000}]);
-    let board = limited.project().unwrap().board_target().unwrap().board;
-    let rules = json!({"board":board,"rules":crate::board::rules::Values::default(),"parallel_runs":runs,"expected_revision":limited.revision()});
+    let limited_board = limited.project().unwrap().board_target().unwrap().board;
+    let rules =
+        json!({"board":limited_board,"rules":crate::board::rules::Values::default(),"parallel_runs":runs,"expected_revision":limited.revision()});
     limited.apply(crate::SET_RULES, &rules).unwrap();
     let both = encode_documents(limited.snapshot().unwrap()).unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&both[&path]).unwrap()["format"], "pcbcraft-board/92", "a limit carries the code");
