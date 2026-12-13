@@ -40,6 +40,7 @@ pub mod part_authoring;
 pub mod part_groups;
 pub mod part_instances;
 pub mod persistence;
+pub mod phase_timing;
 pub mod pin_functions;
 pub mod query;
 pub mod schematic;
@@ -7962,8 +7963,8 @@ impl Session {
             self.cache_board_setup_preview(params, || Ok::<_, CommandError>(()))?;
             return Ok(self.revision);
         }
-        self.authorize_command(id)?;
-        self.refuse_stale(id, params)?;
+        phase_timing::timed("authorize", || self.authorize_command(id))?;
+        phase_timing::timed("refuse_stale", || self.refuse_stale(id, params))?;
         if board::relations::commands::handles(id) {
             if id == board::relations::commands::PREVIEW {
                 return Err(CommandError::Unavailable("Use Session::execute to preview a relation edit and receive its token.".into()));
@@ -8004,7 +8005,7 @@ impl Session {
         }
         let before = self.revision;
         let named = net_labels::name_loss::may_remove_names(id, params).then(|| self.project.clone()).flatten();
-        let revision = self.apply_command(id, params)?;
+        let revision = phase_timing::timed("command", || self.apply_command(id, params))?;
         if revision != before
             && let (Some(old), Some(new)) = (&named, &self.project)
         {
@@ -8012,7 +8013,7 @@ impl Session {
         }
         // Copper edits, a length tuning included, report from their prepared publication path.
         if revision != before && !board::track::preparation::can_prepare_copper_edit(id, params) {
-            self.report_committed(id, params);
+            phase_timing::timed("report", || self.report_committed(id, params));
         }
         Ok(revision)
     }
@@ -8511,7 +8512,7 @@ impl Session {
     /// Dispatch validated commands inside one atomic sheet transaction or the project session.
     /// External symbol placement names missing revision/digest guards before catalog resolution.
     fn apply_inner(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
-        self.validate_project_command(id, params)?;
+        phase_timing::timed("validate", || self.validate_project_command(id, params))?;
         match id {
             kicad_import::IMPORT => self.import_kicad(params).map(|_| ())?,
             "project.new" => {
@@ -9376,16 +9377,20 @@ impl Session {
         let project = self.open_project()?;
         let mut terminals = project.new_pin_wire(params)?;
         terminals.sort_unstable();
-        let bends = project.pin_route(terminals)?;
-        let mut project = project.clone();
-        Arc::make_mut(&mut project.sheet_mut().wires).push(Wire {
-            ordinal: self.next_object_id()?,
-            endpoints: terminals.map(WireEndpoint::Terminal),
-            bends,
-            locked: false,
+        let bends = phase_timing::timed("route", || project.pin_route(terminals))?;
+        let ordinal = self.next_object_id()?;
+        let project = phase_timing::timed("edit", || {
+            let mut project = project.clone();
+            Arc::make_mut(&mut project.sheet_mut().wires).push(Wire {
+                ordinal,
+                endpoints: terminals.map(WireEndpoint::Terminal),
+                bends,
+                locked: false,
+            });
+            project.sheet_mut().connectivity = Arc::default();
+            project
         });
-        project.sheet_mut().connectivity = Arc::default();
-        self.change(project)?;
+        phase_timing::timed("change", || self.change(project))?;
         Ok(())
     }
 
@@ -9650,20 +9655,25 @@ impl Session {
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
         use board::relations::{self, RelationStage};
-        if !source.is_some_and(|old| Arc::ptr_eq(&old.sheets, &project.sheets)) {
-            for (index, sheet) in project.sheets.iter().enumerate() {
-                if source.and_then(|old| old.sheets.get(index)).is_some_and(|old| Arc::ptr_eq(&old.symbols, &sheet.symbols)) {
-                    continue;
-                }
-                if let Some(symbol) = sheet.symbols.iter().find(|symbol| !symbol.pins_fit_sheet()) {
-                    return Err(CommandError::InvalidParams(format!("{} has a pin outside the schematic bounds", project.reference(symbol))));
+        phase_timing::timed("pin_bounds", || {
+            if !source.is_some_and(|old| Arc::ptr_eq(&old.sheets, &project.sheets)) {
+                for (index, sheet) in project.sheets.iter().enumerate() {
+                    if source.and_then(|old| old.sheets.get(index)).is_some_and(|old| Arc::ptr_eq(&old.symbols, &sheet.symbols)) {
+                        continue;
+                    }
+                    if let Some(symbol) = sheet.symbols.iter().find(|symbol| !symbol.pins_fit_sheet()) {
+                        return Err(CommandError::InvalidParams(format!("{} has a pin outside the schematic bounds", project.reference(symbol))));
+                    }
                 }
             }
-        }
-        project.prepare_no_connect_metadata().map_err(CommandError::InvalidParams)?;
-        if !source.is_some_and(|previous| previous.shares_part_instances(&project)) {
-            project.prune_part_group_memberships();
-        }
+            Ok(())
+        })?;
+        phase_timing::timed("no_connect", || project.prepare_no_connect_metadata()).map_err(CommandError::InvalidParams)?;
+        phase_timing::timed("part_groups", || {
+            if !source.is_some_and(|previous| previous.shares_part_instances(&project)) {
+                project.prune_part_group_memberships();
+            }
+        });
         if let Some(previous) = source.filter(|previous| previous.id == project.id) {
             if !Arc::ptr_eq(&previous.board, &project.board)
                 && let Some(nets) = project.board.local_nets.without_deleted_objects(&project.board)
@@ -9711,6 +9721,26 @@ impl Session {
             }
         }
         project.refresh_board_folder();
+        phase_timing::timed("invalidate", || Self::invalidate_derived(source, &mut project));
+        let (highest, previous_highest) =
+            phase_timing::timed("ids", || (project.highest_id(), source.filter(|old| old.same_document(&project)).map_or(0, Project::highest_id)));
+        if project.numeric_id_high_water.is_some()
+            || highest != previous_highest
+            || phase_timing::timed("component_metadata", || project.components.values().any(|component| !component.metadata.is_empty()))
+        {
+            project.numeric_id_high_water = Some(project.numeric_id_high_water.unwrap_or(0).max(highest).max(previous_highest));
+        }
+        if !defer_net_reconciliation {
+            phase_timing::timed("reconcile", || reconcile(&mut project, source))?;
+        }
+        Ok((project, highest))
+    }
+
+    /// Drop the candidate's cached project graph when its sheet topology or net presentation
+    /// differs from `source`, and also every sheet's connectivity when presentation changed or
+    /// either snapshot needs project-wide named resolution (labels, hierarchy, power symbols or
+    /// multi-unit parts). A missing source always invalidates.
+    fn invalidate_derived(source: Option<&Project>, project: &mut Project) {
         // Whole-project presentation is snapshot-owned. Sheet caches may retain unchanged
         // topology/metadata, but component names and occurrence paths invalidate their labels.
         let topology_changed = source.is_none_or(|old| {
@@ -9761,18 +9791,6 @@ impl Session {
                 sheet.connectivity = Arc::default();
             }
         }
-        let highest = project.highest_id();
-        let previous_highest = source.filter(|old| old.same_document(&project)).map_or(0, Project::highest_id);
-        if project.numeric_id_high_water.is_some()
-            || highest != previous_highest
-            || project.components.values().any(|component| !component.metadata.is_empty())
-        {
-            project.numeric_id_high_water = Some(project.numeric_id_high_water.unwrap_or(0).max(highest).max(previous_highest));
-        }
-        if !defer_net_reconciliation {
-            reconcile(&mut project, source)?;
-        }
-        Ok((project, highest))
     }
 
     /// Stage 1 has no placement outputs. Reconcile native state, finalize reference rows, and
@@ -9815,20 +9833,24 @@ impl Session {
         use board::relations::{self, RelationStage};
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::Prepare(self.relation_stage));
-        let (mut project, highest) = Self::prepare_core_from_snapshot_with_arc_policy(
-            self.project.as_ref(),
-            self.defer_net_reconciliation,
-            self.relation_stage,
-            project,
-            allow_unchanged_arcs,
-            reconcile,
-        )?;
+        let (mut project, highest) = phase_timing::timed("core", || {
+            Self::prepare_core_from_snapshot_with_arc_policy(
+                self.project.as_ref(),
+                self.defer_net_reconciliation,
+                self.relation_stage,
+                project,
+                allow_unchanged_arcs,
+                reconcile,
+            )
+        })?;
         self.embed_new_model_pins(&mut project);
         let previous = self.project.as_deref().filter(|p| p.same_document(&project));
         let outer = self.relation_stage == RelationStage::Outer;
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
         let disclosure = if outer {
-            Self::finalize_relations(previous, &mut project, (self.revision + 1).max(highest), input, allow_unchanged_arcs)?
+            phase_timing::timed("relations", || {
+                Self::finalize_relations(previous, &mut project, (self.revision + 1).max(highest), input, allow_unchanged_arcs)
+            })?
         } else {
             relations::Disclosure::default()
         };
@@ -9836,14 +9858,14 @@ impl Session {
         let native = !outer || (!had_relations && project.board.relations.is_none());
         if native && !certify {
             // Preserve the native pre-watermark guard order for ordinary never-opted-in edits.
-            Self::check_snapshot_size(self.project.as_deref(), &project, outer)?;
+            phase_timing::timed("size_check", || Self::check_snapshot_size(self.project.as_deref(), &project, outer))?;
         }
-        let project = self.retain_allocation_watermark(Arc::new(project));
+        let project = phase_timing::timed("watermark", || self.retain_allocation_watermark(Arc::new(project)));
         let digest = if certify {
-            Some(relations::certify(project.clone())?)
+            Some(phase_timing::timed("certify", || relations::certify(project.clone()))?)
         } else {
             if !native {
-                Self::check_snapshot_size(self.project.as_deref(), &project, outer)?;
+                phase_timing::timed("size_check", || Self::check_snapshot_size(self.project.as_deref(), &project, outer))?;
             }
             None
         };
@@ -9955,9 +9977,11 @@ impl Session {
             let prepared = self.prepare_with_arc_policy(project, &input, allow_unchanged_arcs)?;
             self.relation_capture = Some((input, Some(prepared)));
         } else {
-            let prepared = self.prepare_with_arc_policy(project, &board::relations::RelationInput::default(), allow_unchanged_arcs)?;
+            let prepared = phase_timing::timed("prepare", || {
+                self.prepare_with_arc_policy(project, &board::relations::RelationInput::default(), allow_unchanged_arcs)
+            })?;
             prepared.disclosure.require_no_decisions()?;
-            self.publish(prepared);
+            phase_timing::timed("publish", || self.publish(prepared));
         }
         Ok(())
     }

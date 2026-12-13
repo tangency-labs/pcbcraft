@@ -31,7 +31,7 @@ fn source_capture(capture: &mut Option<SourceCapture>, before: &Project) -> Resu
     if let Some(capture) = capture {
         return Ok(capture.clone());
     }
-    let saved = crate::board::update::capture_source(before)?;
+    let saved = crate::phase_timing::timed("source_capture", || crate::board::update::capture_source(before))?;
     *capture = Some(saved.clone());
     Ok(saved)
 }
@@ -411,11 +411,11 @@ impl Project {
     /// Reconcile nets while following explicit old-to-new anchor relocations (for example a
     /// surviving net label whose occurrence changed when its child sheet merged into its parent).
     pub(crate) fn reconcile_nets_with_anchors(&mut self, before: Option<&Project>, relocated: &BTreeMap<Anchor, Anchor>) -> Result<(), CommandError> {
-        self.reconcile_registry(before, relocated)?;
+        crate::phase_timing::timed("registry", || self.reconcile_registry(before, relocated))?;
         if let Some(before) = before.filter(|before| before.same_document(self))
             && !Arc::ptr_eq(&before.net_registry, &self.net_registry)
         {
-            self.follow_retired_nets(&before.net_registry);
+            crate::phase_timing::timed("follow_retired", || self.follow_retired_nets(&before.net_registry));
         }
         Ok(())
     }
@@ -443,16 +443,16 @@ impl Project {
         }
         #[cfg(test)]
         crate::annotation::tests::count_work(|work| work.reconcile_graphs += 1);
-        let mut old = Graph::build(before).map_err(CommandError::InvalidParams)?;
+        let mut old = crate::phase_timing::timed("graph_before", || Graph::build(before)).map_err(CommandError::InvalidParams)?;
         #[cfg(test)]
         crate::annotation::tests::count_work(|work| work.reconcile_graphs += 1);
-        let after = Graph::build(self).map_err(CommandError::InvalidParams)?;
-        let mut registry = (*before.net_registry).clone();
+        let after = crate::phase_timing::timed("graph_after", || Graph::build(self)).map_err(CommandError::InvalidParams)?;
+        let mut registry = crate::phase_timing::timed("registry_clone", || (*before.net_registry).clone());
         if old_scope != scope {
             old.requalify(scope);
             requalify(&mut registry, scope);
         }
-        if old.networks == after.networks {
+        if crate::phase_timing::timed("networks_equal", || old.networks == after.networks) {
             let mut explicit = (*self.net_registry).clone();
             if old_scope != scope {
                 requalify(&mut explicit, scope);
@@ -468,15 +468,16 @@ impl Project {
             if identity_changed {
                 self.invalidate_net_presentation();
             }
-            self.net_registry.validate(self).map_err(CommandError::InvalidParams)?;
+            crate::phase_timing::timed("validate_after", || self.net_registry.validate(self)).map_err(CommandError::InvalidParams)?;
             return Ok(());
         }
         if !Arc::ptr_eq(&self.net_registry.pairs, &registry.pairs) && self.net_registry.pairs != registry.pairs {
             return Err(CommandError::InvalidParams("Differential pair edits cannot accompany net topology changes.".into()));
         }
-        before.net_registry.validate(before).map_err(CommandError::InvalidParams)?;
-        let plan = super::numbering::plan(&registry, &old.networks).map_err(CommandError::InvalidParams)?;
-        adopt_numbers(&mut registry, &old, &plan)?;
+        crate::phase_timing::timed("validate_before", || before.net_registry.validate(before)).map_err(CommandError::InvalidParams)?;
+        let plan =
+            crate::phase_timing::timed("numbering", || super::numbering::plan(&registry, &old.networks)).map_err(CommandError::InvalidParams)?;
+        crate::phase_timing::timed("adopt_numbers", || adopt_numbers(&mut registry, &old, &plan))?;
         let mut by_source = BTreeMap::<usize, Record>::new();
         for record in registry.records.as_slice() {
             if matches!(record.state, State::Active {}) {
@@ -614,11 +615,12 @@ impl Project {
         }
         let pairs = reconcile_pairs(registry.pairs, &result, &by_source, &assigned, &old, &after, &targets);
         let next = Registry { records: Arc::new(result.into_values().collect()), pairs };
-        if next == *self.net_registry {
+        if crate::phase_timing::timed("registry_equal", || next == *self.net_registry) {
             if !next.records.is_empty() {
                 // Geometry can change while every authored identity survives. Reuse the
                 // already constructed graph to prove the new immutable inputs at publication.
-                self.net_registry.validate_records_against(self, &after).map_err(CommandError::InvalidParams)?;
+                crate::phase_timing::timed("validate_records", || self.net_registry.validate_records_against(self, &after))
+                    .map_err(CommandError::InvalidParams)?;
             }
             return Ok(());
         }
@@ -631,7 +633,7 @@ impl Project {
             if !self.has_sheet_occurrences() {
                 *self = self.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
             }
-            self.net_registry.validate(self).map_err(CommandError::InvalidParams)?;
+            crate::phase_timing::timed("validate_after", || self.net_registry.validate(self)).map_err(CommandError::InvalidParams)?;
         }
         Ok(())
     }
