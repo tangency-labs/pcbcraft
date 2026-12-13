@@ -870,7 +870,7 @@ fn write_snapshot(project: &Path, view: StandardView, size: [u32; 2], output: &P
     let nominal = if snapshot.thickness == Thickness::NominalFallback { " (thickness nominal)" } else { "" };
     println!("{} view written to {}{nominal}", board_snapshot::view_slug(view), output.display());
     match &snapshot.pours {
-        Pours::None | Pours::Filled => {}
+        Pours::None | Pours::Filled | Pours::Hidden => {}
         Pours::Removed => println!("Copper pours are removed on this board; use Pour copper to show them."),
         Pours::Unavailable(message) => println!("Copper pours are not shown: {message}"),
     }

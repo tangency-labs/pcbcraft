@@ -238,5 +238,8 @@ fn zones_are_filled_without_changing_the_project() {
     let shown = render_layout(view(&session), &LayoutView::default(), [400, 300]).unwrap();
     assert_eq!(shown.pours, Pours::Filled);
     assert_ne!(at(&shown, false, 4.0, 5.0), at(&shown, false, 9.0, 5.0), "the fill ends inside the board");
+    // Without the zone's layer the fill is there but not in the picture.
+    let outline = LayoutView { layers: Some([find(LayerPurpose::Outline, None)].into()), ..Default::default() };
+    assert_eq!(render_layout(view(&session), &outline, [400, 300]).unwrap().pours, Pours::Hidden);
     assert_eq!((session.revision(), documents(&session)), before);
 }

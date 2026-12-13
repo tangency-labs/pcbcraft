@@ -62,7 +62,7 @@ pub fn render_layout(board: BoardView<'_>, view: &LayoutView, size: [u32; 2]) ->
     let layers = board.layers().into_iter().filter(|layer| !state.hidden_layers.contains(&layer.id.to_string())).collect();
     let active = state.active_layer.as_deref().and_then(|id| Uuid::try_parse(id).ok());
     crate::board_snapshot::check_size(size)?;
-    let pours = fill(board);
+    let pours = fill(board, &state);
 
     let mut camera = Camera::board();
     camera.set_mirrored(view.bottom);
@@ -107,8 +107,9 @@ fn state(board: BoardView<'_>, view: &LayoutView) -> Result<BoardState, String> 
     Ok(state)
 }
 
-/// Make sure the canvas has a current zone fill to paint, and report what it will find.
-fn fill(board: BoardView<'_>) -> Pours {
+/// Make sure the canvas has a current zone fill to paint, and report what it will show of it on
+/// the layers of `state`.
+fn fill(board: BoardView<'_>, state: &BoardState) -> Pours {
     if board.zones().is_empty() {
         return Pours::None;
     }
@@ -116,6 +117,7 @@ fn fill(board: BoardView<'_>) -> Pours {
         return Pours::Removed;
     }
     match board.fill_for_check() {
+        Ok(fill) if fill.zones.iter().all(|zone| state.hidden_layers.contains(&zone.layer.to_string())) => Pours::Hidden,
         Ok(_) => Pours::Filled,
         Err(message) => Pours::Unavailable(message),
     }
