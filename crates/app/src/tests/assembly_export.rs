@@ -600,7 +600,7 @@ fn bom_table_lists_problems_and_goes_to_their_parts() {
     let quoted = ", \"Value, \"\"hot\"\"\"";
     h.event(egui::Event::Text(format!("mpn{quoted}")));
     h.run();
-    assert!(h.query_by_label("Value, \"hot\" is empty.").is_some(), "a quoted name keeps its comma");
+    assert!(h.query_all_by_label("Value, \"hot\" is empty.").next().is_some(), "a quoted name keeps its comma");
     for _ in 0..quoted.len() {
         h.key_press(egui::Key::Backspace);
     }
