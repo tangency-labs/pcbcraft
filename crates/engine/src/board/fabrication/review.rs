@@ -2,6 +2,7 @@
 pub mod connectivity;
 mod drill;
 mod gerber;
+pub(super) mod test_netlist;
 
 use super::{Artifact, MACHINING_HEADER, Manifest, NPTH_MACHINING_SUFFIX, PTH_MACHINING_SUFFIX, via_schedule};
 use crate::schematic::Point;
@@ -18,7 +19,7 @@ const MAX_MARKS: usize = 1_000_000;
 const MAX_COORDINATE: i64 = 9_999_999_999;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CoordinateFrame {
+pub(super) enum CoordinateFrame {
     Legacy,
     Identified(uuid::Uuid),
 }
@@ -176,7 +177,8 @@ pub struct Package {
 }
 
 impl Package {
-    /// Read and validate the fabrication ZIP, then parse every plot and drill member.
+    /// Read and validate the fabrication ZIP, then parse every plot and drill member. A test
+    /// netlist is checked against the drill files and adds no layer.
     /// Unsupported records, integrity mismatches and conflicting coordinate frames invalidate the package.
     pub fn read(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_ZIP_BYTES {
@@ -223,6 +225,7 @@ impl Package {
         let mut frame = None;
         let mut machining = BTreeMap::new();
         let mut via_protection = None;
+        let mut netlist = None;
         let mut budget = MAX_MARKS;
         for (name, bytes) in members {
             let record = expected.remove(name.as_str()).ok_or_else(|| format!("{name}: missing manifest record"))?;
@@ -245,6 +248,16 @@ impl Package {
                 let hits = read_via_protection(text, &mut budget).map_err(|error| format!("{name}: {error}"))?;
                 if via_protection.replace((format!("{stem}-PTH.drl"), hits)).is_some() {
                     return Err(format!("{name}: more than one via protection schedule."));
+                }
+                continue;
+            }
+            if name.ends_with(super::test_netlist::SUFFIX) {
+                let (records, netlist_frame) = test_netlist::read(text, &mut budget).map_err(|error| format!("{name}: {error}"))?;
+                if *frame.get_or_insert(netlist_frame) != netlist_frame {
+                    return Err(format!("{name}: fabrication layer coordinate frames differ"));
+                }
+                if netlist.replace(records).is_some() {
+                    return Err(format!("{name}: more than one test netlist."));
                 }
                 continue;
             }
@@ -289,6 +302,9 @@ impl Package {
             if scheduled.iter().any(|hit| !hits.contains(hit)) {
                 return Err(format!("Via protection schedule references a via absent from {drill_file}."));
             }
+        }
+        if let Some(records) = netlist {
+            test_netlist::require_drill_hits(&records, &layers)?;
         }
         let bounds = layers.iter().flat_map(|layer| layer.marks.iter().map(Mark::bounds)).reduce(merge_bounds);
         let findings = preflight(&layers, manifest.selected_outputs);

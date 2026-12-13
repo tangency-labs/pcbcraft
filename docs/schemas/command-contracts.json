@@ -12651,6 +12651,9 @@
                       }
                     ]
                   },
+                  "test_netlist": {
+                    "type": "boolean"
+                  },
                   "units": {
                     "enum": [
                       "mm",
@@ -25240,6 +25243,9 @@
                         "type": "object"
                       }
                     ]
+                  },
+                  "test_netlist": {
+                    "type": "boolean"
                   },
                   "units": {
                     "enum": [

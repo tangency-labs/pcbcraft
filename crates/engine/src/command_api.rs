@@ -252,6 +252,8 @@ const RESTRICTIONS: &[&str] = &["pattern", "format", "const", "multipleOf"];
 /// - `anyOf`: alternatives appended is compatible, removed breaking; common ones are compared.
 /// - `oneOf`: any change is breaking, because a value that matched one alternative may then
 ///   match two, and `oneOf` refuses it; common alternatives are still compared for the path.
+///   `null` or one other type cannot overlap, so there the alternatives are compared as ordinary
+///   schemas (see `is_nullable`).
 /// - `prefixItems`: compared item by item; a changed length is breaking.
 /// - `examples`: an annotation, so compatible.
 /// - `if`/`then`/`else`: adding `if` and `then` together with no `else` is compatible for an
@@ -715,13 +717,14 @@ fn required(walk: &mut Walk, path: &str, before: Option<&Value>, after: Option<&
 /// Compare two lists of schemas under `anyOf`, `oneOf` or `prefixItems`. Common positions are
 /// compared as schemas. Under `anyOf` appended alternatives are compatible; under `oneOf` every
 /// difference is breaking, also a compatible one inside an alternative, since a value may then
-/// match two alternatives; under `prefixItems` a changed length is breaking. A list added or
-/// dropped is breaking.
+/// match two alternatives, unless both lists are [`is_nullable`]; under `prefixItems` a changed
+/// length is breaking. A list added or dropped is breaking.
 fn alternatives(walk: &mut Walk, path: &str, key: &str, before: Option<&Value>, after: Option<&Value>) {
     let (Some(old), Some(new)) = (before.and_then(Value::as_array), after.and_then(Value::as_array)) else {
         walk.push(true, path, format!("changed from {} to {}", shown(before), shown(after)));
         return;
     };
+    let nullable = is_nullable(old) && is_nullable(new);
     let mut inner = Vec::new();
     let mut nested = Walk { id: walk.id, out: &mut inner };
     for (index, (a, b)) in old.iter().zip(new).enumerate() {
@@ -733,12 +736,20 @@ fn alternatives(walk: &mut Walk, path: &str, key: &str, before: Option<&Value>, 
         nested.push(true, path, format!("{} alternative(s) removed", old.len() - new.len()));
     }
     for mut change in inner {
-        if key == "oneOf" && !change.breaking {
+        if key == "oneOf" && !nullable && !change.breaking {
             change.breaking = true;
             change.what.push_str(" (inside oneOf, a value may now match two alternatives)");
         }
         walk.out.push(change);
     }
+}
+
+/// Whether the alternatives are `null` and one schema of a single other type, in this order. No
+/// value has both types, so a change inside the second cannot make a value match two.
+fn is_nullable(list: &[Value]) -> bool {
+    let [null, other] = list else { return false };
+    null.as_object().is_some_and(|arm| arm.len() == 1 && arm.get("type").and_then(Value::as_str) == Some("null"))
+        && other.get("type").and_then(Value::as_str).is_some_and(|kind| kind != "null")
 }
 
 /// Why described commands do not match the committed snapshot.
