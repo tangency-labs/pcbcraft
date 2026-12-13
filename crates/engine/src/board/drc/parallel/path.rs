@@ -239,11 +239,24 @@ impl Path {
         cuts
     }
 
+    /// Whether two straight paths run less than 45° apart, from their whole-nanometre ends. `None`
+    /// when either is an arc, whose angle to the other path changes along it.
+    fn lines_below_45_degrees(&self, other: &Self) -> Option<bool> {
+        let (Self::Line(start, end), Self::Line(other_start, other_end)) = (self, other) else { return None };
+        let delta = |from: &Point, to: &Point| [i128::from(to.x_nm) - i128::from(from.x_nm), i128::from(to.y_nm) - i128::from(from.y_nm)];
+        let ([ax, ay], [bx, by]) = (delta(start, end), delta(other_start, other_end));
+        Some((ax * by - ay * bx).abs() < (ax * bx + ay * by).abs())
+    }
+
     /// The stretches of this path, from and to in nanometres from its start, that face `other`
     /// with less than `reach` between the centrelines, and the smallest such distance on them.
     /// A point faces the other path when its perpendicular foot on it lies between that path's
     /// ends. Where the two run 45° or more apart they cross rather than run along each other.
     pub(in crate::board::drc) fn facing(&self, other: &Self, reach: f64) -> Option<(Vec<[f64; 2]>, f64)> {
+        let along_each_other = self.lines_below_45_degrees(other);
+        if along_each_other == Some(false) {
+            return None;
+        }
         let cuts = self.cuts(other, reach);
         let mut stretches: Vec<[f64; 2]> = Vec::new();
         let mut nearest = f64::INFINITY;
@@ -254,7 +267,7 @@ impl Path {
             }
             let (point, along) = self.position((from + to) / 2.);
             let Some(foot) = other.foot(point) else { continue };
-            if foot.distance >= reach || dot(along, foot.along).abs() <= FRAC_1_SQRT_2 + 1e-9 {
+            if foot.distance >= reach || along_each_other.is_none() && dot(along, foot.along).abs() <= FRAC_1_SQRT_2 + 1e-9 {
                 continue;
             }
             // The distance has its extremes at the cuts.

@@ -345,6 +345,21 @@ fn concentric_arcs_are_measured_exactly() {
     assert!(outer.facing(&inner, reach(200_000)).is_none() && inner.facing(&outer, reach(200_000)).is_none());
 }
 
+/// Two straight tracks at exactly 45° cross, however long they are; any smaller angle counts.
+#[test]
+fn straight_tracks_just_below_45_degrees_are_measured() {
+    use super::parallel::path::Path;
+    let at = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    let level = Path::Line(at(-MM, 0), at(500 * MM, 0));
+    let steep = |y_nm: i64| Path::Line(at(0, 0), at(500 * MM, y_nm));
+    for rise in [1, -1] {
+        assert!(level.facing(&steep(rise * 500 * MM), MM as f64).is_none());
+        for (own, other) in [(&level, &steep(rise * (500 * MM - 1))), (&steep(rise * (500 * MM - 1)), &level)] {
+            assert!(own.facing(other, MM as f64).is_some(), "rise {rise}");
+        }
+    }
+}
+
 /// Every kind of path against every other agrees with stepping along it and testing each point.
 #[test]
 fn facing_stretches_agree_with_stepping_along_the_path() {
