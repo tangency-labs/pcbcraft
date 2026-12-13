@@ -3567,6 +3567,7 @@ const CATALOG: &[Command] = &[
     board::relations::commands::CANCEL_COMMAND,
     board::relations::commands::LIST_COMMAND,
     board::relations::commands::FEATURES_COMMAND,
+    board::relations::commands::FOLLOW_COMMAND,
     Command {
         id: PREVIEW_UPDATE,
         title: "Preview Board Update",
@@ -7500,6 +7501,7 @@ impl Session {
                     let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
                     let groups = board.inspect_matching_groups();
                     if !groups.is_empty() { value["matching_groups"] = json!(groups); }
+                    if board.keeps_layout() { value["dimension_follow"] = json!(board::relations::Follow::KeepLayout); }
                     if projection.in_boards() { value["footprints"] = json!(crate::board::projection::placed_footprints(p)); }
                     value
                 }).collect::<Vec<_>>(),
@@ -10180,18 +10182,20 @@ impl Session {
     }
 
     /// The compatibility guard still rejects all other board changes when it cannot revalidate
-    /// existing arc or teardrop geometry. Reference intent does not affect physical copper, so
-    /// compare the complete candidate with only that field temporarily restored to its old value.
+    /// existing arc or teardrop geometry. Reference intent and the dimension follow setting do not
+    /// affect physical copper, so compare the complete candidate with only those fields
+    /// temporarily restored to their old values.
     /// The comparison runs on a private copy and never disturbs the shared board.
     fn board_changed_beyond_reference_intent(before: &Arc<board::Board>, after: &Arc<board::Board>) -> bool {
         if Arc::ptr_eq(before, after) {
             return false;
         }
-        if before.reference_intent == after.reference_intent {
+        if before.reference_intent == after.reference_intent && before.dimension_follow == after.dimension_follow {
             return before != after;
         }
         let mut candidate = (**after).clone();
         candidate.reference_intent = before.reference_intent.clone();
+        candidate.dimension_follow = before.dimension_follow;
         before.as_ref() != &candidate
     }
 
