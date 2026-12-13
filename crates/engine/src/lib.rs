@@ -447,6 +447,8 @@ enum ParamKind {
     HoleSpacing,
     SolderMask,
     PlacementOrigin,
+    /// A complete fabrication profile document.
+    FabricationProfile,
     TestPointTarget,
     PlacedPadProperties,
     PhysicalPadId,
@@ -825,6 +827,7 @@ impl ParamKind {
             Self::HoleSpacing => board::rules::hole_spacing_schema(),
             Self::SolderMask => board::rules::solder_mask_schema(),
             Self::PlacementOrigin => board::origin::schema(),
+            Self::FabricationProfile => board::drc::capability::profile_schema(),
             Self::TestPointTarget => board::test_points::target_schema(),
             Self::PlacedPadProperties => {
                 json!({"type":["object","null"],"description":"Complete footprint pad properties in native coordinates, or null to reset the placed pad"})
@@ -1580,6 +1583,8 @@ impl ParamKind {
                 Ok(())
             }
             Self::SolderMask => Err("must be an object with an optional min_mask_sliver_nm length"),
+            Self::FabricationProfile if value.is_object() => Ok(()),
+            Self::FabricationProfile => Err("must be a fabrication profile document"),
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
             Self::PlacementOrigin => Err("must be a board_zero, outline_lower_left or in-range point origin, or null to reset"),
             Self::PlacedPadProperties if board::padstack::valid_properties(value) => Ok(()),
@@ -5578,6 +5583,20 @@ const CATALOG: &[Command] = &[
         params: &[BOARD],
     },
     Command {
+        id: board::drc::capability::CHECK_CAPABILITY,
+        title: "Check Against Fabrication Profile",
+        summary: "Check the board against the limits of a fabrication profile, without using or changing the board's own rules. Edits nothing; execute returns one result for each limit and the places that go past it. A limit the profile leaves out is reported as not checked.",
+        params: &[
+            BOARD,
+            Param {
+                name: "profile",
+                required: true,
+                summary: "A complete pcbcraft-fabrication-profile/1 document",
+                kind: ParamKind::FabricationProfile,
+            },
+        ],
+    },
+    Command {
         id: EXPORT_ASSEMBLY,
         title: "Generate BOM and Placement Files",
         summary: "Generate a board's BOM and placement files. They are the per-part BOM, grouped BOM and placement CSV files from one snapshot, for Base or one assembly variant. Every part that belongs on the board is listed once, placed or not; parts the build does not fit (Base do-not-populate, or the variant's choice) are marked DNP and left out of the grouped quantities and placement file. Refused while Update PCB has removals, package or pad-map changes to apply, and for an unknown variant or one with choices for deleted parts. Returns each file's name and text without editing the project.",
@@ -7405,6 +7424,7 @@ impl Session {
             | ALIGN_FOOTPRINTS
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
+            | board::drc::capability::CHECK_CAPABILITY
             | REFILL_ZONES
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
@@ -7949,6 +7969,10 @@ impl Session {
         if id == CHECK_ASSEMBLY {
             self.validate_project_command(id, params)?;
             return self.assembly_check(params);
+        }
+        if id == board::drc::capability::CHECK_CAPABILITY {
+            self.validate_project_command(id, params)?;
+            return self.capability_report(params);
         }
         if id == UNFILL_ZONES {
             return self.unfill_zones(params);
@@ -8564,6 +8588,7 @@ impl Session {
                 INSPECT_LAYER_GROUPS
                     | SET_OUTPUT_RECIPE
                     | CHECK_ASSEMBLY
+                    | board::drc::capability::CHECK_CAPABILITY
                     | EXPORT_FABRICATION
                     | EXPORT_ASSEMBLY
                     | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
@@ -8685,6 +8710,7 @@ impl Session {
                 | ALIGN_FOOTPRINTS
                 | CHECK_DESIGN
                 | CHECK_ASSEMBLY
+                | board::drc::capability::CHECK_CAPABILITY
                 | REFILL_ZONES
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
@@ -9273,6 +9299,9 @@ impl Session {
             }
             CHECK_ASSEMBLY => {
                 self.assembly_check(params)?;
+            }
+            board::drc::capability::CHECK_CAPABILITY => {
+                self.capability_report(params)?;
             }
             EXPORT_FABRICATION => {
                 self.export_fabrication(params)?;

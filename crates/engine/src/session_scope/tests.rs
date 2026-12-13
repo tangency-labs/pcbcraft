@@ -164,6 +164,11 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 json!({"board":board})
             }
             netlist::COMPARE_NETLIST => json!({"netlist":netlist_text}),
+            board::drc::capability::CHECK_CAPABILITY => {
+                json!({"board":board,"profile":{"format":"pcbcraft-fabrication-profile/1","id":"00000000-0000-0000-0000-000000000007","revision":1,"name":"Any",
+                    "version_date":"2026-12-13","provenance":{"document":"Synthetic"},"units":{"length":"nm","ratio":"1"},
+                    "constraints":{"holes":{"min_finished_plated_hole_nm":200_000}}}})
+            }
             board::fabrication::review::connectivity::CHECK_CONNECTIVITY => {
                 // A read: both hosts check the same generated files and give the same report.
                 json!({"board":board,"files":control.execute(EXPORT_FABRICATION, &json!({})).unwrap()["fabrication"]["files"].clone()})

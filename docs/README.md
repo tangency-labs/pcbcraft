@@ -16,7 +16,7 @@ user and developer guides locally.
 | Edit a PCB | [PCB layout workflow](pcb-layout-workflow.md) and [Editor guide](editor-guide.md), with current limits in [Capabilities](capabilities.md) |
 | Check a board or write outputs in CI | [Checks and outputs from the command line](automation/command-line-checks.md) |
 | Connect an AI agent | [Assistant and MCP](mcp.md) · [Headless MCP](automation/headless-mcp.md) · [UI automation](automation/ui-automation.md) |
-| Review or export manufacturing files | [Fabrication drill files](manufacturing/drill-files.md) · [Bare-board test netlist](manufacturing/test-netlist.md) · [Generate files or review a ZIP through MCP](manufacturing/fabrication-mcp.md) · [Check a package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic) · [Assembly drawings](manufacturing/assembly-drawings.md) |
+| Review or export manufacturing files | [Fabrication drill files](manufacturing/drill-files.md) · [Bare-board test netlist](manufacturing/test-netlist.md) · [Generate files or review a ZIP through MCP](manufacturing/fabrication-mcp.md) · [Check a package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic) · [Assembly drawings](manufacturing/assembly-drawings.md) · [Check against a fabrication profile](manufacturing/fabrication-profile-check.md) |
 | Contribute code or documentation | [Contributing](../CONTRIBUTING.md), [agent instructions](../AGENTS.md) and [Vision](../VISION.md) |
 | Change project data or library formats | [Native project storage](formats/native-project-storage.md), then the applicable [format reference](#reference-and-formats) |
 | Measure a changed interaction or engine path | [Performance testing](testing/performance-testing.md), [coverage](testing/performance-coverage.md) and the applicable saved workload |
@@ -101,7 +101,7 @@ supported versions and deferred work before extending a format or consumer.
 | Part groups | [Catalog, membership and storage](formats/part-groups.md) |
 | Library records | [Symbol schema](libraries/symbol-schema.md) · [Footprint and placement schema](libraries/footprint-schema.md) · [Parts, categories and manufacturer records](libraries/part-schema.md), with [format-5 descriptive metadata](libraries/part-schema.md#descriptive-metadata-and-search) · [Machine-readable schemas](schemas/) |
 | Typed quantities | [Quantities and units](formats/quantity-units.md) |
-| Fabrication process profiles | [Portable fabrication profile document](formats/fabrication-profiles.md) |
+| Fabrication process profiles | [Portable fabrication profile document](formats/fabrication-profiles.md) · [Check a board against one](manufacturing/fabrication-profile-check.md) |
 | Cross-sheet clipboard | [Hierarchical clipboard contract](formats/hierarchical-clipboard-contract.md) |
 | Shared geometry | [Snapshot copper queries](pcb/copper-clearance-query.md) · [Exact circular copper records](pcb/circular-copper-records.md) · [Straight via teardrop records](pcb/teardrop-records.md) · [Walkaround route planning](pcb/route-planning.md) · [Circular guide and radius routing](pcb/radius-routing.md) |
 | Planar regions, solid bodies and STEP | [Geometry kernel and STEP library](design/geometry-kernel.md) · [3D model records, bindings and frames](design/3d-model-records.md) (proposed) · [Model record schema](schemas/model-v1.schema.json) |

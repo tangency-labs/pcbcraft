@@ -1800,6 +1800,8 @@ pub(super) use move_outline::{RELEASED as MOVE_OUTLINE_RELEASED, STEPS as MOVE_O
 mod job;
 pub use job::{CheckJob, CheckProgress, CheckSource, CompletedCheck};
 
+pub mod capability;
+
 pub mod dirty;
 pub use dirty::{ChangeKind, DirtyRegion, EditDelta, ObjectChange, RegionFootprint};
 
