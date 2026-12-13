@@ -312,8 +312,8 @@ leaves it under **Documents**, **Discard changes** closes it, and **Cancel** sta
 Opening and publishing leave the project unchanged: placed parts take the new revision
 only after you review **Libraries → Updates**. The action needs one selected part whose exact pinned
 revision is in a loaded writable library. Otherwise it is disabled, and its hover text gives
-the reason: a read-only library, a library that is not loaded, a conflicting revision or an
-item that exists only in the project. For read-only and project-only items, use **Edit copy**.
+the reason: a read-only library, a library that is not loaded, a conflicting revision, a
+library revision whose content differs from the project's, or an item that exists only in the project. For read-only and project-only items, use **Edit copy**.
 Publishing needs the desktop app, so the action stays disabled in the browser build.
 Live clients select the part and call `app.library_edit_selected` with the `view` and `kind`.
 The command does not ask: a changed document it replaces always stays open.

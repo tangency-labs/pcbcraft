@@ -66,9 +66,10 @@ impl<'a> Access<'a> {
             .collect()
     }
 
-    /// The writable source holding exactly `key`, or why that revision cannot be edited. The
-    /// reasons are shown as hover text on disabled controls and returned to live clients.
-    fn editable_source(&self, key: &Key) -> Result<String, String> {
+    /// The writable source holding exactly `key` with the content the project pins, which
+    /// `pinned` decides, or why that revision cannot be edited. The reasons are shown as hover
+    /// text on disabled controls and returned to live clients.
+    fn editable_source(&self, key: &Key, pinned: impl Fn(&sources::Item) -> bool) -> Result<String, String> {
         let noun = if key.kind == sources::Kind::Symbol { "symbol" } else { "footprint" };
         if key.library.starts_with("project-") {
             return Err(format!("This {noun} exists only in the project. Use Edit copy instead."));
@@ -76,7 +77,8 @@ impl<'a> Access<'a> {
         if self.catalog.conflicting(key) {
             return Err(format!("Resolve this {noun}'s conflicting library revision before editing."));
         }
-        let holds = |source: &str| self.catalog.source_items(source).iter().any(|item| item.key == *key);
+        let found = |source: &str| self.catalog.source_items(source).iter().find(|item| item.key == *key);
+        let holds = |source: &str| found(source).is_some_and(&pinned);
         if let Some((source, _)) = self.writable().into_iter().find(|(source, _)| holds(source)) {
             return Ok(source);
         }
@@ -84,8 +86,13 @@ impl<'a> Access<'a> {
             return Err("Publishing to a library needs the desktop app. Use Edit copy instead.".into());
         }
         let loaded = self.catalog.inspect();
-        if loaded.as_array().into_iter().flatten().filter_map(|entry| entry["source"].as_str()).any(holds) {
-            return Err("This library is read-only. Use Edit copy instead.".into());
+        let mut loaded = loaded.as_array().into_iter().flatten().filter_map(|entry| entry["source"].as_str());
+        if let Some(item) = loaded.find_map(found) {
+            return Err(if pinned(item) {
+                "This library is read-only. Use Edit copy instead.".into()
+            } else {
+                format!("The library's revision {} of this {noun} differs from the one in the project. Use Edit copy instead.", key.revision)
+            });
         }
         Err(format!("No loaded library has {}/{} revision {}.", key.library, key.id, key.revision))
     }
@@ -95,7 +102,7 @@ impl<'a> Access<'a> {
         let definition = &project.symbol(id).ok_or("Selected symbol no longer exists.")?.definition;
         let key =
             Key { library: definition.library.clone(), kind: sources::Kind::Symbol, id: definition.id.clone(), revision: definition.revision() };
-        self.editable_source(&key).map(|source| (key, source))
+        self.editable_source(&key, |item| item.matches_symbol(definition)).map(|source| (key, source))
     }
 
     /// The library item pinned by the placed footprint `id` on one physical board, with the
@@ -105,7 +112,7 @@ impl<'a> Access<'a> {
         let definition = board.footprint_definition(id).ok_or("This footprint has no pinned library definition.")?;
         let key =
             Key { library: definition.library.clone(), kind: sources::Kind::Footprint, id: definition.id.clone(), revision: definition.revision };
-        self.editable_source(&key).map(|source| (key, source))
+        self.editable_source(&key, |item| item.matches_footprint(definition)).map(|source| (key, source))
     }
 }
 
@@ -154,8 +161,7 @@ impl PcbApp {
                 Ok(Placed::Symbol(selected.to_owned()))
             }
             Kind::Footprint => {
-                let selected = &target.board.selection;
-                let id = selected.iter().next().filter(|_| selected.len() == 1).ok_or("Select one footprint first.")?;
+                let id = crate::board_clipboard::single_footprint(&target.board).ok_or("Select one footprint first.")?;
                 Ok(Placed::Footprint(id.clone()))
             }
         }

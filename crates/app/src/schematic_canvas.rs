@@ -1154,7 +1154,7 @@ pub(crate) fn show(
                 {
                     return Some(click);
                 }
-                if library.is_some() && selected.symbols.len() > 1 {
+                if library.is_some() && !selected.symbols.is_empty() {
                     crate::library_editors::placed::menu_row(ui, pcbcraft_engine::authoring::Kind::Symbol, Some("Select one symbol first."));
                 }
                 return MenuItem::new("Delete selected items")

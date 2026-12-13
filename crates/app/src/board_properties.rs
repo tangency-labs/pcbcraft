@@ -204,7 +204,11 @@ impl PcbApp {
             return;
         }
         if edit_library {
-            edit.error = self.request_placed_library_item(ctx, edit.source.view(), placed).err();
+            // A field left by this very click commits after the button was drawn as enabled.
+            edit.error = match edit.edit() {
+                Some(_) => Some("Apply or cancel the pending change first.".into()),
+                None => self.request_placed_library_item(ctx, edit.source.view(), placed).err(),
+            };
             if edit.error.is_none() {
                 return;
             }

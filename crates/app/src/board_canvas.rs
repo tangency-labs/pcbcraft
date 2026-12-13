@@ -1211,7 +1211,7 @@ pub(super) fn show(
                 if let Some(library) = library
                     && let Some(id) = target.footprint()
                 {
-                    let refusal = if state.selection.len() > 1 && state.selection.contains(&id) {
+                    let refusal = if state.selection.contains(&id) && crate::board_clipboard::single_footprint(state).is_none() {
                         Some("Select one footprint first.".to_owned())
                     } else {
                         library.footprint(project, &id).err()

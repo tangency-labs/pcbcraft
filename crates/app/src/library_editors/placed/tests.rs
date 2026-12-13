@@ -311,7 +311,7 @@ fn refusals_name_the_reason_and_change_nothing() {
     app.session.apply(sources::REMOVE, &json!({"source":"workshop-source"})).unwrap();
     refuse(&mut app, "symbol", "No loaded library has workshop/connector");
     let local = Key { library: "project-demo".into(), kind: sources::Kind::Symbol, id: "r".into(), revision: 1 };
-    assert!(app.library_access().editable_source(&local).unwrap_err().contains("only in the project"));
+    assert!(app.library_access().editable_source(&local, |_| true).unwrap_err().contains("only in the project"));
 }
 
 /// Right-click a canvas position with the secondary button.
@@ -390,4 +390,96 @@ fn board_menu_publishes_the_action() {
     let editors = &h.state().library_editors;
     assert_eq!(editors.documents[&editors.active.unwrap()].session.snapshot().kind, Kind::Footprint);
     assert!(Arc::ptr_eq(&h.state().session.snapshot().unwrap(), &project));
+}
+
+/// Show the PCB in the fixture's pane and return the pane with the placed footprint's ID.
+fn board_pane(app: &mut PcbApp) -> (ViewId, String) {
+    let view = app.views.active.id();
+    app.run_window_command(&Context::default(), "view.set_workspace", &json!({"view":view.0,"workspace":"board"})).unwrap();
+    let project = app.session.snapshot().unwrap();
+    let footprint = project.boards().next().unwrap().footprints().next().unwrap().id.clone();
+    (app.views.active.id(), footprint)
+}
+
+/// A library can be registered again with other content under the revision the project pins. Its
+/// content is not what the project shows, so neither kind opens.
+#[test]
+fn a_pinned_revision_with_other_content_is_refused() {
+    let (mut app, _temp, connector, _) = fixture();
+    let root = std::path::PathBuf::from(&app.library_sources.registered[0].path);
+    let mut changed = 0;
+    for folder in ["symbols", "footprints"] {
+        for entry in std::fs::read_dir(root.join(folder)).unwrap() {
+            let path = entry.unwrap().path();
+            let mut document: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            document["name"] = json!("Other content");
+            std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+            changed += 1;
+        }
+    }
+    assert!(changed >= 2);
+    app.session.apply(sources::REMOVE, &json!({"source":"workshop-source"})).unwrap();
+    app.session.install_library_source("workshop-source", Arc::new(pcbcraft_storage::library::load(&root).unwrap())).unwrap();
+
+    let schematic = app.views.active.id();
+    let error = app.placed_library_item(schematic, &Placed::Symbol(connector)).unwrap_err();
+    assert!(error.contains("differs from the one in the project"), "{error}");
+    let (board, footprint) = board_pane(&mut app);
+    let error = app.placed_library_item(board, &Placed::Footprint(footprint)).unwrap_err();
+    assert!(error.contains("differs from the one in the project"), "{error}");
+}
+
+/// One part selected together with anything else is still several objects: its menu shows the
+/// row disabled, and the live command refuses.
+#[test]
+fn a_part_selected_with_other_objects_is_refused() {
+    let (mut app, _temp, connector, _) = fixture();
+    let sheet = app.session.project().unwrap().sheets().next().unwrap().target.id().to_owned();
+    edit(&mut app, "schematic.place_text", json!({"sheet":sheet,"text":"Note","x_nm":-25_400_000,"y_nm":0}));
+    let text = app.session.project().unwrap().texts()[0].object_id();
+    let schematic = app.views.active.id();
+    let mut mixed = Selection::one_symbol(connector.clone());
+    mixed.texts.insert(text);
+    app.select(mixed);
+    assert!(run(&mut app, schematic, "symbol").unwrap_err().contains("Select one symbol"));
+    app.automation.observing = true;
+    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let view = &h.state().views.active;
+    let at = view.snapshot(&h.state().session).unwrap().symbol(&connector).unwrap().position;
+    let pos = view.camera.screen(at, h.get_by_label("Schematic canvas").rect());
+    context_click(&mut h, pos);
+    assert_eq!(h.state().views.active.schematic.selection.len(), 2, "the group keeps both objects");
+    assert_eq!(enabled(&mut h, ":Edit Library Symbol…"), Some(false));
+
+    let (mut app, _temp, ..) = fixture();
+    let (board, footprint) = board_pane(&mut app);
+    let state = &mut app.views.view_mut(board).unwrap().board;
+    state.selection = [footprint].into();
+    state.tracks.selected = [uuid::Uuid::from_u128(1)].into();
+    assert!(run(&mut app, board, "footprint").unwrap_err().contains("Select one footprint"));
+    app.views.view_mut(board).unwrap().board.tracks.selected.clear();
+    run(&mut app, board, "footprint").unwrap();
+}
+
+/// A value typed in the same frame as the click on the library button stays in Properties: the
+/// button was drawn enabled before the field committed it.
+#[test]
+fn a_value_typed_with_the_click_keeps_footprint_properties_open() {
+    let (mut app, _temp, ..) = fixture();
+    let (_, footprint) = board_pane(&mut app);
+    app.open_board_properties(crate::board_canvas::PropertiesTarget::Footprint(footprint));
+    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    crate::tests::click(&mut h, "Footprint rotation");
+    h.run();
+    // Both reach one frame. A pointer press would take the focus before the text arrives; an
+    // assistive-technology click leaves the field focused.
+    h.input_mut().events.push(egui::Event::Text("90".into()));
+    h.get_by_label("Edit library footprint…").click_accesskit();
+    h.step();
+    assert!(matches!(h.state().dialog, Dialog::BoardProperties(_)), "Properties keeps the typed value");
+    assert!(h.state().library_editors.documents.is_empty());
+    h.run();
+    assert!(h.query_by_label("Apply or cancel the pending change first.").is_some());
 }
