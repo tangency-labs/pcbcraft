@@ -2062,6 +2062,9 @@ impl Command {
                 {"required":["library", "definition", "definition_revision"], "not":{"required":["record"]}}
             ]);
         }
+        if self.id == board::round_corners::ROUND_CORNERS {
+            schema["oneOf"] = json!([{"required":["radius_nm"]}, {"required":["radius_widths"]}]);
+        }
         if self.id == board::reference_check::CHECK {
             // Exactly one selection source: a saved profile or explicit manual references.
             schema["oneOf"] = json!([{"required":["profile"]}, {"required":["references"]}]);
@@ -4242,7 +4245,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::round_corners::ROUND_CORNERS,
         title: "Round Track Corners",
-        summary: "Replace each corner between two selected straight track segments with a tangent native arc of the given radius, in one undo step. Where the selection holds both conductors of a differential pair bending in parallel, they get concentric arcs (inner radius, outer radius plus the pitch) so the gap stays constant, and the report gives the skew each bend adds. Refused with the board unchanged, naming the corner, when the radius does not fit the adjacent segments, an arc would break clearance the sharp corner kept, copper would lose a contact, or a pair corner has no parallel partner. Joints at vias, branches or width changes are left alone and listed. dry_run changes nothing and lists no new arc IDs.",
+        summary: "Replace each corner between two selected straight track segments with a tangent native arc of the given radius, in one undo step. Where the selection holds both conductors of a differential pair bending in parallel, they get concentric arcs (inner radius, outer radius plus the pitch) so the gap stays constant, and the report gives how each bend changes the pair's skew. Refused with the board unchanged, naming the corner, when the radius does not fit the adjacent segments, an arc would break copper or board-edge clearance the sharp corner kept, enter an area that forbids tracks or be too short for Gerber export, copper would lose a contact, or a pair corner has no parallel partner. Joints at vias, branches or width changes, and the pair corners matching them, are left alone and listed. dry_run changes nothing and lists no new arc IDs.",
         params: &[
             BOARD,
             EXPECTED_REVISION,

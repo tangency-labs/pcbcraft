@@ -1,12 +1,13 @@
 //! Round track corners through the shared command path. All copper, vias, nets and pairs enter
 //! through ordinary commands on the routed fixture, in free space left of its footprints.
 
-use super::{ROUND_CORNERS, arc_end, has_sharp_joint};
+use super::{ROUND_CORNERS, arc_end, has_sharp_joint, match_corners};
 use crate::{
     ADD_VIA, CommandError, Session,
     board::{
         arc::{ArcTrack, Direction},
         route_length::MEASURE_ROUTES,
+        setup::LayerPurpose,
         track::tests::{copper_layers, route, routed_fixture, view},
     },
     nets::{CREATE_PAIR, State, new_pair_id},
@@ -215,8 +216,18 @@ fn pair_bends_concentrically_with_constant_gap_and_reports_skew() {
     let skew = bend["skew_nm"].as_i64().unwrap();
     assert!((skew - quarter_pitch).abs() <= 2, "a quarter turn at 0.5 mm pitch adds {skew} nm");
     assert_eq!(bend["sharp_skew_nm"], MM, "the sharp corner added twice the pitch");
-    assert_eq!(bend["positive_minus_negative_nm"], skew);
-    assert_eq!(pair["positive_minus_negative_nm"], skew);
+    assert_eq!(bend["positive_minus_negative_change_nm"], skew - MM, "the positive conductor shortens more than the negative one");
+    assert_eq!(pair["positive_minus_negative_change_nm"], skew - MM);
+    assert!(skew - MM < -214_000 && skew - MM > -215_000, "{skew}");
+    let change = |net: Uuid| {
+        let row = report["corners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["at"] == json!(if net == positive { p(-40., -30.) } else { p(-40.5, -29.5) }));
+        row.unwrap()["length_change_nm"].as_i64().unwrap()
+    };
+    assert!((change(positive) - change(negative) - (skew - MM)).abs() <= 1, "the change matches the conductors' own length changes");
 
     let arcs = arcs(&s);
     assert_eq!(arcs.len(), 2);
@@ -307,8 +318,8 @@ fn route_length_changes_by_the_exact_arc_difference() {
     assert_eq!(after["length_nm"].as_i64().unwrap(), 16 * MM + 3_141_593, "two 8 mm segments and a 2 mm quarter arc");
 }
 
-/// Joints at a via, at a branch and between different widths are left alone and listed; with no
-/// corner left to round, the request is refused.
+/// When the only corner has a via on it, nothing is left to round: the request is refused with
+/// `no_corners` and the message says the via is why.
 #[test]
 fn joints_at_vias_are_skipped_and_reported() {
     let mut s = routed_fixture();
@@ -359,4 +370,181 @@ fn a_sharp_joint_needs_an_angle_between_selected_segments() {
     assert!(!sharp(&session, &[path[0], apart[0]]));
     run(&mut session, ROUND_CORNERS, json!({"tracks":path,"radius_nm":MM})).unwrap();
     assert!(!sharp(&session, &path));
+}
+
+/// The fixture with a differential pair on its two nets, and its front copper layer:
+/// `(session, layer, positive, negative)`.
+fn paired() -> (Session, Uuid, Uuid, Uuid) {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let (_, _, [positive, negative]) = two_nets(&s);
+    run(&mut s, CREATE_PAIR, json!({"pair": new_pair_id().unwrap(), "name": "USB", "positive": positive, "negative": negative})).unwrap();
+    (s, layer, positive, negative)
+}
+
+/// A pair corner that stays sharp, here because of a via on it, keeps the matching corner of the
+/// other conductor sharp too. Selecting one conductor alone still rounds it.
+#[test]
+fn a_skipped_pair_corner_keeps_its_partner_sharp() {
+    let (mut s, layer, positive, negative) = paired();
+    via(&mut s, p(-40., -30.), Some(positive));
+    via(&mut s, p(-40.5, -20.), Some(negative));
+    let outer = add(&mut s, layer, &[p(-50., -30.), p(-40., -30.), p(-40., -22.)]);
+    let inner = add(&mut s, layer, &[p(-48., -29.5), p(-40.5, -29.5), p(-40.5, -20.)]);
+    let both: Vec<Uuid> = outer.iter().chain(&inner).copied().collect();
+    let before = s.snapshot().unwrap();
+    refusal(run(&mut s, ROUND_CORNERS, json!({"tracks": both, "radius_nm": MM})), "no_corners");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    let free = add(&mut s, layer, &[p(-60., -50.), p(-50., -50.), p(-50., -40.)]);
+    let all: Vec<Uuid> = both.iter().chain(&free).copied().collect();
+    let reply = run(&mut s, ROUND_CORNERS, json!({"tracks": all, "radius_nm": MM, "dry_run": true})).unwrap();
+    let report = &reply["round_track_corners"];
+    assert_eq!(report["corners"].as_array().unwrap().len(), 1);
+    assert_eq!(report["corners"][0]["at"], json!(p(-50., -50.)));
+    assert_eq!(report["skipped"], json!([{"at": p(-40.5, -29.5), "reason": "pair_partner"}, {"at": p(-40., -30.), "reason": "via"}]));
+
+    run(&mut s, ROUND_CORNERS, json!({"tracks": inner, "radius_nm": MM})).unwrap();
+    assert_eq!(arcs(&s).len(), 1);
+}
+
+/// With several parallel corners on each conductor, the partners are the ones that leave no
+/// corner a far partner: not the single nearest two, which would leave a 5 mm pitch for the rest.
+#[test]
+fn pair_corners_match_as_a_whole_instead_of_nearest_first() {
+    let (mut s, layer, positive, negative) = paired();
+    let mut ids = Vec::new();
+    for (net, x, y) in [(positive, 0., 0.), (positive, 3., -3.), (negative, -2., 2.), (negative, 1., -1.)] {
+        let (x, y) = (x - 50., y - 30.);
+        via(&mut s, p(x - 3., y), Some(net));
+        ids.extend(add(&mut s, layer, &[p(x - 3., y), p(x, y), p(x, y + 3.)]));
+    }
+    let reply = run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": 500_000})).unwrap();
+    let bends = reply["round_track_corners"]["pairs"][0]["bends"].as_array().unwrap();
+    assert_eq!(bends.len(), 2);
+    for bend in bends {
+        assert_eq!((&bend["pitch_nm"], &bend["outer_radius_nm"]), (&json!(2 * MM), &json!(2_500_000)));
+    }
+    assert_eq!(arcs(&s).len(), 4);
+}
+
+/// The matching moves an earlier choice when a later corner needs it, and names the corner that
+/// cannot get a partner at all.
+#[test]
+fn corner_matching_gives_up_a_near_partner_for_a_complete_match() {
+    let edges = [(0, 10), (1, 10), (0, 11)];
+    let mate = match_corners(&edges, 3, &[0, 1, 10, 11]).unwrap();
+    assert_eq!((mate[&0], mate[&1], mate[&10], mate[&11]), (11, 10, 1, 0));
+    assert_eq!(match_corners(&edges, 2, &[0, 1, 10]), Err(1));
+    assert_eq!(match_corners(&edges, 1, &[0]).unwrap(), [(0, 10), (10, 0)].into_iter().collect());
+}
+
+/// For a pair, the radius a refusal offers is the inner one the request takes, so using it works.
+#[test]
+fn the_offered_pair_radius_leaves_room_for_the_pitch() {
+    let (mut s, layer, positive, negative) = paired();
+    via(&mut s, p(-40., -18.), Some(positive));
+    via(&mut s, p(-48., -29.5), Some(negative));
+    let mut ids = add(&mut s, layer, &[p(-41.2, -30.), p(-40., -30.), p(-40., -18.)]);
+    ids.extend(add(&mut s, layer, &[p(-48., -29.5), p(-40.5, -29.5), p(-40.5, -20.)]));
+    let message = refusal(run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": MM})), "radius_does_not_fit");
+    assert!(message.contains("about 700000 nm"), "{message}");
+    let message = refusal(run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_widths": 4})), "radius_does_not_fit");
+    assert!(message.contains("about 2.8 track widths") || message.contains("about 2.799 track widths"), "{message}");
+    let reply = run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": 700_000})).unwrap();
+    assert_eq!(reply["round_track_corners"]["pairs"][0]["bends"][0]["outer_radius_nm"], 1_200_000);
+}
+
+/// A bend so shallow that its arc could not be exported is refused in preview and apply; the same
+/// bend takes a larger radius, whose arc the Gerber writer plots.
+#[test]
+fn an_arc_too_short_to_export_is_refused() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let ids = add(&mut s, layer, &[p(-61., -30.), p(-60., -30.), p(-59., -29.999)]);
+    let before = s.snapshot().unwrap();
+    for dry_run in [true, false] {
+        let message = refusal(run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": MM, "dry_run": dry_run})), "arc_too_short");
+        assert!(message.contains("(-60000000, -30000000)"), "{message}");
+    }
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": 3 * MM})).unwrap();
+    assert!(crate::board::fabrication::plottable_arc(&arcs(&s)[0]));
+}
+
+/// A via that only touched the middle of a leg is not left behind when the arc consumes both
+/// legs; a radius that keeps the leg under the via is accepted.
+#[test]
+fn consuming_both_legs_cannot_drop_a_via() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let ids = add(&mut s, layer, &[p(-60., -30.), p(-59., -30.), p(-59., -29.)]);
+    run(&mut s, ADD_VIA, json!({"at": p(-59.5, -30.4), "via_diameter_nm": 600_000, "via_drill_nm": 300_000})).unwrap();
+    let before = s.snapshot().unwrap();
+    let message = refusal(run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": MM})), "corner_disconnects");
+    assert!(message.contains("via"), "{message}");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": 500_000})).unwrap();
+    assert_eq!(arcs(&s).len(), 1);
+}
+
+/// A closed square on the Board Outline layer around `centre`.
+fn outline(session: &mut Session, centre: Point, half_nm: i64) {
+    let layer = view(session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let points = [(-1, -1), (1, -1), (1, 1), (-1, 1)].map(|(x, y)| Point { x_nm: centre.x_nm + x * half_nm, y_nm: centre.y_nm + y * half_nm });
+    run(session, crate::ADD_DRAWING, json!({"layer": layer, "points": points, "closed": true})).unwrap();
+}
+
+/// An arc that would run into a cutout beside the corner is refused in preview and apply, though
+/// the sharp corner passes it; without the cutout the same bend rounds.
+#[test]
+fn an_arc_across_a_cutout_is_refused() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let ids = add(&mut s, layer, &[p(-60., -30.), p(-50., -30.), p(-50., -20.)]);
+    outline(&mut s, p(0., 0.), 90 * MM);
+    run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": 2 * MM, "dry_run": true})).unwrap();
+    outline(&mut s, p(-50.586, -29.414), 100_000);
+    let before = s.snapshot().unwrap();
+    for dry_run in [true, false] {
+        let message = refusal(run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": 2 * MM, "dry_run": dry_run})), "corner_edge_clearance");
+        assert!(message.contains("(-50000000, -30000000)"), "{message}");
+    }
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// An arc that would enter a footprint area forbidding tracks, which both segments pass, is
+/// refused at its corner.
+#[test]
+fn an_arc_into_a_track_keepout_is_refused() {
+    use crate::board::{
+        definition,
+        footprint_rule_area::{Restriction, RuleArea},
+        padstack::CopperSelector,
+    };
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let ids = add(&mut s, layer, &[p(-60., -30.), p(-50., -30.), p(-50., -20.)]);
+    let origin = view(&s).footprints().next().unwrap().position;
+    let mut project = (*s.snapshot().unwrap()).clone();
+    let centre = p(-50.586, -29.414);
+    let boundary = [(-1, -1), (1, -1), (1, 1), (-1, 1)]
+        .map(|(x, y)| Point { x_nm: centre.x_nm - origin.x_nm + x * 100_000, y_nm: centre.y_nm - origin.y_nm + y * 100_000 })
+        .to_vec();
+    for definition in Arc::make_mut(&mut project.board).definitions.values_mut() {
+        let definition = Arc::make_mut(definition);
+        definition.format = definition::CURRENT_FORMAT.into();
+        definition.rule_areas = vec![RuleArea {
+            id: "fence".into(),
+            name: Some("Fence".into()),
+            boundary: boundary.clone(),
+            holes: Vec::new(),
+            layers: vec![CopperSelector::Mounting],
+            disallow: vec![Restriction::Tracks],
+        }];
+    }
+    s.open_snapshot(Arc::new(project));
+    let message = refusal(run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": 2 * MM, "dry_run": true})), "corner_keepout");
+    assert!(message.contains("Fence") && message.contains("(-50000000, -30000000)"), "{message}");
+    run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": 300_000})).unwrap();
 }

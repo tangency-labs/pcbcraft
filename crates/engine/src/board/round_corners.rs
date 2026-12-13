@@ -4,9 +4,9 @@
 //!
 //! The command plans every corner from the immutable snapshot and builds one candidate board with
 //! the shortened tracks and new arcs. It refuses the whole edit, naming the corner, when a radius
-//! does not fit the adjacent segments, an arc would come closer to other copper than the sharp
-//! corner did and break the clearance rule, copper would lose a contact, or a pair's corners do
-//! not bend in parallel. Publication is one undo step; a dry run validates the same candidate and
+//! does not fit the adjacent segments, an arc would come closer to other copper or the board edge
+//! than the sharp corner did and break the clearance rule, enter an area that forbids tracks or be
+//! too short to export, copper would lose a contact, or a pair's corners do not bend in parallel. Publication is one undo step; a dry run validates the same candidate and
 //! changes nothing. Planning is ordinary geometry over the snapshot; the session only validates
 //! and publishes the candidate.
 
@@ -38,6 +38,9 @@ const PARALLEL_SINE: f64 = 1e-6;
 const CLEARANCE_SLACK_NM: f64 = 2.0;
 /// A shortened segment this short or shorter is removed; the arcs at its ends then meet.
 const MIN_REMAINING_NM: f64 = 2.0;
+
+/// How many selected segments at one branch are considered as corners for pair matching.
+const MAX_JOINT_SEGMENTS: usize = 8;
 
 type Vec2 = (f64, f64);
 
@@ -144,10 +147,13 @@ struct Corner {
     turn: f64,
     /// The persistent net of the corner's copper island, when it resolves to one.
     net: Option<Uuid>,
+    /// Why this corner stays sharp. It still takes part in pair matching, so its partner on the
+    /// other conductor stays sharp with it.
+    skip: Option<Skip>,
 }
 
 /// Why a joint between selected segments is left as it is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Skip {
     /// Another track or an arc also ends there.
     Branch,
@@ -157,6 +163,8 @@ enum Skip {
     WidthChange,
     /// The second segment doubles back along the first.
     Reversal,
+    /// The matching corner on the other conductor of its differential pair stays sharp.
+    PairPartner,
 }
 
 impl Skip {
@@ -167,6 +175,7 @@ impl Skip {
             Self::Via => "via",
             Self::WidthChange => "width_change",
             Self::Reversal => "reversal",
+            Self::PairPartner => "pair_partner",
         }
     }
 }
@@ -194,6 +203,7 @@ impl Corner {
             d2: unit(vector(at, to)),
             turn: if exact > 0 { 1. } else { -1. },
             net: None,
+            skip: None,
         })
     }
 
@@ -247,13 +257,18 @@ pub fn has_sharp_joint(selected: &[&Track]) -> bool {
     })
 }
 
+/// A joint left as it is: its layer, position and reason.
+type Skipped = (Uuid, Point, Skip);
+
 /// Find the corners between selected segments. A joint counts when exactly two board tracks end
 /// at one point of one layer and both are selected; it is skipped, with its reason, when an arc
 /// or a third track also ends there, a via sits on it, the widths differ or the path doubles
-/// back. Straight joints are not corners and are not reported. Corners come in board order of
-/// their points, and each corner runs from the segment whose far end is lower in (x, y), so
-/// reports, refusals and the arcs' start and end do not depend on track storage order.
-fn find_corners(tracks: &[Track], arcs: &[ArcTrack], vias: &BTreeSet<(i64, i64)>, selected: &BTreeSet<Uuid>) -> (Vec<Corner>, Vec<(Point, Skip)>) {
+/// back. A skipped joint that still turns is returned as a corner with `skip` set, one for each
+/// pair of selected segments there, so pair matching sees it; the others are in the second list.
+/// Straight joints are not corners. Corners come in board order of their points, and each corner
+/// runs from the segment whose far end is lower in (x, y), so reports, refusals and the arcs'
+/// start and end do not depend on track storage order.
+fn find_corners(tracks: &[Track], arcs: &[ArcTrack], vias: &BTreeSet<(i64, i64)>, selected: &BTreeSet<Uuid>) -> (Vec<Corner>, Vec<Skipped>) {
     let mut ends: BTreeMap<(Uuid, i64, i64), Vec<usize>> = BTreeMap::new();
     for (index, track) in tracks.iter().enumerate() {
         for end in [track.start, track.end] {
@@ -269,36 +284,55 @@ fn find_corners(tracks: &[Track], arcs: &[ArcTrack], vias: &BTreeSet<(i64, i64)>
     let (mut corners, mut skipped) = (Vec::new(), Vec::new());
     for (&(layer, x_nm, y_nm), members) in &ends {
         let point = Point { x_nm, y_nm };
-        if members.iter().filter(|&&index| selected.contains(&tracks[index].id)).count() < 2 {
+        let chosen: Vec<usize> = members.iter().copied().filter(|&index| selected.contains(&tracks[index].id)).collect();
+        if chosen.len() < 2 {
             continue;
         }
-        if members.len() != 2 || arc_ends.contains(&(layer, x_nm, y_nm)) {
-            skipped.push((point, Skip::Branch));
-            continue;
+        let skip = if members.len() != 2 || arc_ends.contains(&(layer, x_nm, y_nm)) {
+            Some(Skip::Branch)
+        } else if vias.contains(&(x_nm, y_nm)) {
+            Some(Skip::Via)
+        } else if tracks[members[0]].width_nm != tracks[members[1]].width_nm {
+            Some(Skip::WidthChange)
+        } else {
+            None
+        };
+        let mut turns = false;
+        let chosen = &chosen[..chosen.len().min(MAX_JOINT_SEGMENTS)];
+        for (i, &a) in chosen.iter().enumerate() {
+            for &b in &chosen[i + 1..] {
+                let far = |index: usize| if tracks[index].start == point { tracks[index].end } else { tracks[index].start };
+                // Take the segment whose far end is lower in (x, y) first, so the arc's start, end
+                // and direction depend on the geometry, not on the order the tracks are stored in.
+                let (mut first, mut second) = ((a, far(a)), (b, far(b)));
+                if (second.1.x_nm, second.1.y_nm) < (first.1.x_nm, first.1.y_nm) {
+                    std::mem::swap(&mut first, &mut second);
+                }
+                match Corner::new(point, layer, tracks[a].width_nm, first, second) {
+                    Ok(corner) => {
+                        turns = true;
+                        corners.push(Corner { skip, ..corner });
+                    }
+                    Err(Some(reason)) if skip.is_none() => skipped.push((layer, point, reason)),
+                    Err(_) => {}
+                }
+            }
         }
-        if vias.contains(&(x_nm, y_nm)) {
-            skipped.push((point, Skip::Via));
-            continue;
-        }
-        let (a, b) = (&tracks[members[0]], &tracks[members[1]]);
-        if a.width_nm != b.width_nm {
-            skipped.push((point, Skip::WidthChange));
-            continue;
-        }
-        let far = |track: &Track| if track.start == point { track.end } else { track.start };
-        // Take the segment whose far end is lower in (x, y) first, so the arc's start, end and
-        // direction depend on the geometry, not on the order the tracks are stored in.
-        let (mut first, mut second) = ((members[0], far(a)), (members[1], far(b)));
-        if (second.1.x_nm, second.1.y_nm) < (first.1.x_nm, first.1.y_nm) {
-            std::mem::swap(&mut first, &mut second);
-        }
-        match Corner::new(point, layer, a.width_nm, first, second) {
-            Ok(corner) => corners.push(corner),
-            Err(Some(skip)) => skipped.push((point, skip)),
-            Err(None) => {}
+        if let Some(reason) = skip.filter(|_| !turns) {
+            skipped.push((layer, point, reason));
         }
     }
     (corners, skipped)
+}
+
+/// Every joint left as it is, once each in board order: those without a turn in `rest` and the
+/// corners marked to stay sharp.
+fn skipped_joints(corners: &[Corner], rest: &[Skipped]) -> Vec<Skipped> {
+    let marked = corners.iter().filter_map(|corner| Some((corner.layer, corner.at, corner.skip?)));
+    let mut all: Vec<Skipped> = rest.iter().copied().chain(marked).collect();
+    all.sort_by_key(|(layer, point, skip)| (*layer, point.x_nm, point.y_nm, *skip));
+    all.dedup();
+    all
 }
 
 /// How one corner of a pair bend takes part in it.
@@ -337,12 +371,63 @@ fn partner(a: &Corner, b: &Corner) -> Option<(Corner, f64, bool)> {
     None
 }
 
+/// Match the first `count` of `edges` (pairs of corner indices, nearest first) so that every
+/// corner of `required` has a partner, and return each matched corner's partner. Near pairs are
+/// taken first; a corner left over then gets one along a shortest alternating path, which moves
+/// other corners to another of their edges but leaves none of them without a partner. Returns the
+/// first corner of `required` that cannot get a partner as the error.
+fn match_corners(edges: &[(usize, usize)], count: usize, required: &[usize]) -> Result<BTreeMap<usize, usize>, usize> {
+    let mut mate: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut near: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &(a, b) in &edges[..count] {
+        near.entry(a).or_default().push(b);
+        near.entry(b).or_default().push(a);
+        if !mate.contains_key(&a) && !mate.contains_key(&b) {
+            mate.insert(a, b);
+            mate.insert(b, a);
+        }
+    }
+    for &corner in required {
+        if mate.contains_key(&corner) {
+            continue;
+        }
+        // `reached` maps a corner on the other conductor to the one on this side it came from.
+        let mut reached: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut queue = std::collections::VecDeque::from([corner]);
+        let mut free = None;
+        'search: while let Some(from) = queue.pop_front() {
+            for &to in near.get(&from).into_iter().flatten() {
+                if reached.contains_key(&to) {
+                    continue;
+                }
+                reached.insert(to, from);
+                match mate.get(&to) {
+                    Some(&next) => queue.push_back(next),
+                    None => {
+                        free = Some(to);
+                        break 'search;
+                    }
+                }
+            }
+        }
+        let mut end = Some(free.ok_or(corner)?);
+        while let Some(to) = end {
+            let from = reached[&to];
+            end = mate.insert(from, to);
+            mate.insert(to, from);
+        }
+    }
+    Ok(mate)
+}
+
 /// Pair up corners on the two nets of each differential pair whose nets both have corners in the
-/// selection. Each corner on one net takes the nearest unmatched corner on the other that bends
-/// in parallel. Every corner of such a pair must find its partner, otherwise the whole edit is
-/// refused at that corner: rounding one conductor alone would break the constant gap. Corners
-/// of a pair are reoriented so both travel the same way. Returns the bends with indices into
-/// `corners`.
+/// selection. Partners must bend in parallel. When a corner has several candidates, the matching
+/// whose farthest partners are closest together is chosen, so one near pair cannot leave the
+/// remaining corners with a far one. Every corner to round must find its partner, otherwise
+/// the whole edit is refused at that corner: rounding one conductor alone would break the
+/// constant gap. A corner whose partner stays sharp is marked [`Skip::PairPartner`] and stays
+/// sharp too. Corners of a pair are reoriented so both travel the same way. Returns the bends
+/// with indices into `corners`.
 fn match_pairs(project: &Project, corners: &mut [Corner]) -> Result<Vec<Bend>, CommandError> {
     let mut bends = Vec::new();
     for pair in project.differential_pairs() {
@@ -351,22 +436,38 @@ fn match_pairs(project: &Project, corners: &mut [Corner]) -> Result<Vec<Bend>, C
         if positive.is_empty() || negative.is_empty() {
             continue;
         }
-        let mut free: BTreeSet<usize> = negative.iter().copied().collect();
-        for &p in &positive {
-            let best = free
-                .iter()
-                .filter_map(|&n| partner(&corners[p], &corners[n]).map(|found| (n, found)))
-                .min_by(|(a, _), (b, _)| norm(vector(corners[p].at, corners[*a].at)).total_cmp(&norm(vector(corners[p].at, corners[*b].at))));
-            let Some((n, (oriented, pitch_nm, negative_inner))) = best else {
-                return Err(no_partner(&corners[p], &pair.name));
-            };
-            free.remove(&n);
-            corners[n] = oriented;
-            let (inner, outer) = if negative_inner { (n, p) } else { (p, n) };
-            bends.push(Bend { pair: pair.id, name: pair.name.clone(), inner, outer, pitch_nm, positive_outer: negative_inner });
+        let mut edges: Vec<(i128, usize, usize)> = positive
+            .iter()
+            .flat_map(|&p| negative.iter().map(move |&n| (p, n)))
+            .filter(|&(p, n)| partner(&corners[p], &corners[n]).is_some())
+            .map(|(p, n)| (squared(corners[p].at, corners[n].at), p, n))
+            .collect();
+        edges.sort_unstable();
+        let edges: Vec<(usize, usize)> = edges.into_iter().map(|(_, p, n)| (p, n)).collect();
+        let required: Vec<usize> = positive.iter().chain(&negative).copied().filter(|&index| corners[index].skip.is_none()).collect();
+        let mut mate = match_corners(&edges, edges.len(), &required).map_err(|index| no_partner(&corners[index], &pair.name))?;
+        // Find the shortest list of near candidates that still gives every corner a partner.
+        let (mut low, mut high) = (0, edges.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            match match_corners(&edges, middle, &required) {
+                Ok(found) => (mate, high) = (found, middle),
+                Err(_) => low = middle + 1,
+            }
         }
-        if let Some(&n) = free.first() {
-            return Err(no_partner(&corners[n], &pair.name));
+        for &p in &positive {
+            let Some(&n) = mate.get(&p) else { continue };
+            let Some((oriented, pitch_nm, negative_inner)) = partner(&corners[p], &corners[n]) else { continue };
+            match (corners[p].skip, corners[n].skip) {
+                (None, None) => {
+                    corners[n] = oriented;
+                    let (inner, outer) = if negative_inner { (n, p) } else { (p, n) };
+                    bends.push(Bend { pair: pair.id, name: pair.name.clone(), inner, outer, pitch_nm, positive_outer: negative_inner });
+                }
+                (None, Some(_)) => corners[p].skip = Some(Skip::PairPartner),
+                (Some(_), None) => corners[n].skip = Some(Skip::PairPartner),
+                (Some(_), Some(_)) => {}
+            }
         }
     }
     Ok(bends)
@@ -387,6 +488,9 @@ fn no_partner(corner: &Corner, pair: &str) -> CommandError {
 struct Planned {
     corner: Corner,
     radius_nm: f64,
+    /// How much `radius_nm` exceeds the requested radius: the pitch for the outer conductor of a
+    /// pair bend, otherwise 0.
+    offset_nm: f64,
     arc: ArcTrack,
     /// Centerline length of the sharp corner the arc replaces, between its tangent points.
     replaced_nm: f64,
@@ -419,9 +523,10 @@ fn arc_end(centre: Point, start: Point, ideal: Vec2) -> Point {
 /// Plan the arc of `radius` about `centre` (whose integer form is `centre_nm`) inside `corner`:
 /// its tangent points are the projections of the centre onto the two segment lines. Refuses
 /// when the centre is not at `radius` from both lines within [`PITCH_TOLERANCE_NM`], which only
-/// happens for a pair conductor that does not share the bend's centre, or when the integer arc
-/// does not validate.
-fn plan_arc(corner: &Corner, centre: Vec2, centre_nm: Point, radius: f64, id: Uuid) -> Result<Planned, CommandError> {
+/// happens for a pair conductor that does not share the bend's centre, when the integer arc
+/// does not validate, or when its ends are too close together for Gerber export. `radius` is the
+/// requested radius plus `offset`, the pitch on the outer conductor of a pair.
+fn plan_arc(corner: &Corner, centre: Vec2, centre_nm: Point, (radius, offset): (f64, f64), id: Uuid) -> Result<Planned, CommandError> {
     let vertex = float(corner.at);
     let back = dot(sub(centre, vertex), corner.d1);
     let ahead = dot(sub(centre, vertex), corner.d2);
@@ -443,18 +548,30 @@ fn plan_arc(corner: &Corner, centre: Vec2, centre_nm: Point, radius: f64, id: Uu
         reason: "arc_geometry",
         message: format!("the corner at {} cannot take a {radius:.0} nm arc: {error}", at(corner.at)),
     })?;
+    if !super::fabrication::plottable_arc(&arc) {
+        let least = super::fabrication::MIN_ARC_CHORD_NM as f64 / (2. * (corner.deflection() / 2.).sin()) - offset;
+        return Err(CommandError::InvalidValue {
+            reason: "arc_too_short",
+            message: format!(
+                "the corner at {} turns so little that its arc's ends would be less than 2 µm apart, which Gerber export refuses; use a radius above about {:.0} nm or leave this corner out",
+                at(corner.at),
+                least.ceil()
+            ),
+        });
+    }
     let consumed = (norm(vector(start, corner.at)), norm(vector(corner.at, end)));
-    Ok(Planned { corner: corner.clone(), radius_nm: radius, arc, replaced_nm: consumed.0 + consumed.1, consumed })
+    Ok(Planned { corner: corner.clone(), radius_nm: radius, offset_nm: offset, arc, replaced_nm: consumed.0 + consumed.1, consumed })
 }
 
 /// Shorten every segment that ends at a planned corner to the arc's tangent point, and drop a
 /// segment the arcs consume entirely. Refuses the edit at the first segment whose corners need
-/// more of it than it has, naming the corner and the largest radius that would fit there.
+/// more of it than it has, naming the corner and the largest request that would fit there; for a
+/// pair that is the inner radius, so the outer corner's pitch is already taken off.
 fn shorten(tracks: &[Track], planned: &[Planned], requested: Radius) -> Result<(Vec<Track>, BTreeSet<Uuid>), CommandError> {
-    let mut ends: BTreeMap<usize, Vec<(Point, Point, f64, f64)>> = BTreeMap::new();
+    let mut ends: BTreeMap<usize, Vec<(Point, Point, f64, &Planned)>> = BTreeMap::new();
     for plan in planned {
-        ends.entry(plan.corner.incoming.0).or_default().push((plan.corner.at, plan.arc.start, plan.consumed.0, plan.radius_nm));
-        ends.entry(plan.corner.outgoing.0).or_default().push((plan.corner.at, plan.arc.end, plan.consumed.1, plan.radius_nm));
+        ends.entry(plan.corner.incoming.0).or_default().push((plan.corner.at, plan.arc.start, plan.consumed.0, plan));
+        ends.entry(plan.corner.outgoing.0).or_default().push((plan.corner.at, plan.arc.end, plan.consumed.1, plan));
     }
     let mut next = tracks.to_vec();
     let mut removed = BTreeSet::new();
@@ -472,16 +589,26 @@ fn shorten(tracks: &[Track], planned: &[Planned], requested: Radius) -> Result<(
         if along < 0. {
             let length = norm(vector(original.start, original.end));
             let needed: f64 = cuts.iter().map(|cut| cut.2).sum();
-            let (vertex, _, _, radius) = cuts[0];
-            let largest = (radius * length / needed).floor();
-            let request = match requested {
-                Radius::Nm(nm) => format!("radius {nm} nm"),
-                Radius::Widths(widths) => format!("radius {widths} track widths ({radius:.0} nm)"),
+            let (vertex, _, _, first) = cuts[0];
+            // Each cut grows with its arc's radius, of which only the requested part can change.
+            let fixed: f64 = cuts.iter().map(|(_, _, cut, plan)| cut * plan.offset_nm / plan.radius_nm).sum();
+            let share = (length - fixed) / (needed - fixed);
+            let asked = first.radius_nm - first.offset_nm;
+            let (request, largest) = match requested {
+                Radius::Nm(nm) => (format!("radius {nm} nm"), format!("{:.0} nm", (asked * share + 0.01).floor())),
+                Radius::Widths(widths) => {
+                    (format!("radius {widths} track widths ({asked:.0} nm)"), format!("{} track widths", (widths * share * 1000.).floor() / 1000.))
+                }
+            };
+            let limit = if share > 0. {
+                format!("the largest radius that fits there is about {largest}")
+            } else {
+                "no radius fits there, because the outer conductor's arc is larger by the pair's pitch".into()
             };
             return Err(CommandError::InvalidValue {
                 reason: "radius_does_not_fit",
                 message: format!(
-                    "the {request} does not fit at the corner at {}: track {} is {length:.0} nm long but its rounded corners need {needed:.0} nm of it; the largest radius that fits there is about {largest:.0} nm",
+                    "the {request} does not fit at the corner at {}: track {} is {length:.0} nm long but its rounded corners need {needed:.0} nm of it; {limit}",
                     at(vertex),
                     original.id
                 ),
@@ -520,14 +647,7 @@ fn plan(project: &Project, view: BoardView<'_>, selected: &[Uuid], radius: Radiu
     }
     let selected_set: BTreeSet<Uuid> = selected.iter().copied().collect();
     let vias: BTreeSet<(i64, i64)> = view.vias().iter().map(|via| (via.at.x_nm, via.at.y_nm)).collect();
-    let (mut corners, skipped) = find_corners(tracks, view.arc_tracks(), &vias, &selected_set);
-    if corners.is_empty() {
-        let detail = skipped.first().map_or_else(String::new, |(point, skip)| format!("; the joint at {} is a {}", at(*point), skip.as_str()));
-        return Err(CommandError::InvalidValue {
-            reason: "no_corners",
-            message: format!("the selected tracks have no corner to round: select two straight segments that meet at a bend{detail}"),
-        });
-    }
+    let (mut corners, rest) = find_corners(tracks, view.arc_tracks(), &vias, &selected_set);
     if !project.differential_pairs().is_empty() {
         let presentation = view.copper_presentation(true).map_err(CommandError::Unavailable)?;
         for corner in &mut corners {
@@ -536,13 +656,22 @@ fn plan(project: &Project, view: BoardView<'_>, selected: &[Uuid], radius: Radiu
         }
     }
     let bends = match_pairs(project, &mut corners)?;
+    let skipped = skipped_joints(&corners, &rest);
+    if corners.iter().all(|corner| corner.skip.is_some()) {
+        let detail =
+            skipped.first().map_or_else(String::new, |(_, point, skip)| format!("; the joint at {} is skipped ({})", at(*point), skip.as_str()));
+        return Err(CommandError::InvalidValue {
+            reason: "no_corners",
+            message: format!("the selected tracks have no corner to round: select two straight segments that meet at a bend{detail}"),
+        });
+    }
     let mut role: BTreeMap<usize, (usize, bool)> = BTreeMap::new();
     for (index, bend) in bends.iter().enumerate() {
         role.insert(bend.inner, (index, true));
         role.insert(bend.outer, (index, false));
     }
     let mut planned: Vec<Option<Planned>> = (0..corners.len()).map(|_| None).collect();
-    for (index, corner) in corners.iter().enumerate() {
+    for (index, corner) in corners.iter().enumerate().filter(|(_, corner)| corner.skip.is_none()) {
         let inner = match role.get(&index) {
             Some(&(_, false)) => continue,
             Some(&(bend, true)) => Some(&bends[bend]),
@@ -562,10 +691,10 @@ fn plan(project: &Project, view: BoardView<'_>, selected: &[Uuid], radius: Radiu
         }
         let centre = corner.centre(r);
         let centre_nm = rounded(centre);
-        planned[index] = Some(plan_arc(corner, centre, centre_nm, r, crate::fresh_id()?)?);
+        planned[index] = Some(plan_arc(corner, centre, centre_nm, (r, 0.), crate::fresh_id()?)?);
         if let Some(bend) = inner {
             let outer = &corners[bend.outer];
-            planned[bend.outer] = Some(plan_arc(outer, centre, centre_nm, r + bend.pitch_nm, crate::fresh_id()?)?);
+            planned[bend.outer] = Some(plan_arc(outer, centre, centre_nm, (r + bend.pitch_nm, bend.pitch_nm), crate::fresh_id()?)?);
         }
     }
     let planned: Vec<Planned> = planned.into_iter().flatten().collect();
@@ -591,14 +720,14 @@ fn plan(project: &Project, view: BoardView<'_>, selected: &[Uuid], radius: Radiu
     Ok(Outcome { next, report, added: planned.iter().map(|plan| plan.arc.id).collect(), arcs, removed })
 }
 
-/// Build the report body: one row per rounded corner, the pair bends with the skew each adds, the
+/// Build the report body: one row per rounded corner, the pair bends with how each changes the pair's skew, the
 /// joints left alone and the segments the arcs consumed. Arc IDs are filled in by the caller,
 /// and only for an applied edit, so a dry run's report is the same in every session.
 fn report(
     planned: &[Planned],
     corners: &[Corner],
     bends: &[Bend],
-    skipped: &[(Point, Skip)],
+    skipped: &[Skipped],
     radius: Radius,
     removed: &BTreeSet<Uuid>,
     tracks: &[Track],
@@ -633,9 +762,9 @@ fn report(
         let (inner_nm, outer_nm) = (inner.arc.length_nm().unwrap_or_default(), outer.arc.length_nm().unwrap_or_default());
         let skew = outer_nm - inner_nm;
         let sharp = (outer.replaced_nm - inner.replaced_nm).round() as i64;
-        let signed = if bend.positive_outer { skew } else { -skew };
+        let change = if bend.positive_outer { skew - sharp } else { sharp - skew };
         let entry = pairs.entry(bend.pair).or_insert_with(|| (bend.name.clone(), Vec::new(), 0));
-        entry.2 += signed;
+        entry.2 += change;
         entry.1.push(json!({
             "inner_at": inner.corner.at,
             "outer_at": outer.corner.at,
@@ -646,18 +775,18 @@ fn report(
             "outer_radius_nm": outer.radius_nm.round() as i64,
             "skew_nm": skew,
             "sharp_skew_nm": sharp,
-            "positive_minus_negative_nm": signed,
+            "positive_minus_negative_change_nm": change,
         }));
     }
     let pairs: Vec<Value> = pairs
         .into_iter()
-        .map(|(pair, (name, bends, total))| json!({"pair": pair, "name": name, "bends": bends, "positive_minus_negative_nm": total}))
+        .map(|(pair, (name, bends, total))| json!({"pair": pair, "name": name, "bends": bends, "positive_minus_negative_change_nm": total}))
         .collect();
     json!({
         "radius": radius.report(),
         "corners": rows,
         "pairs": pairs,
-        "skipped": skipped.iter().map(|(point, skip)| json!({"at": point, "reason": skip.as_str()})).collect::<Vec<_>>(),
+        "skipped": skipped.iter().map(|(_, point, skip)| json!({"at": point, "reason": skip.as_str()})).collect::<Vec<_>>(),
         "removed": removed,
     })
 }
@@ -668,10 +797,30 @@ fn object_name(name: &str) -> String {
     if Uuid::parse_str(name).is_ok() { format!("copper {name}") } else { name.to_owned() }
 }
 
+/// Refuse a new arc that enters a footprint area forbidding tracks, naming its corner.
+fn refuse_keepouts(after: BoardView<'_>, arcs: &[(Uuid, Point, [Uuid; 2])]) -> Result<(), CommandError> {
+    use super::footprint_rule_area::refuse_added_copper;
+    let refused = match refuse_added_copper(after, &arcs.iter().map(|(id, _, _)| *id).collect()) {
+        Err(CommandError::InvalidParams(message)) => message,
+        other => return other,
+    };
+    for (id, corner, _) in arcs {
+        if let Err(CommandError::InvalidParams(message)) = refuse_added_copper(after, &BTreeSet::from([*id])) {
+            return Err(CommandError::InvalidValue {
+                reason: "corner_keepout",
+                message: format!("the corner at {} cannot be rounded at this radius: {message}", at(*corner)),
+            });
+        }
+    }
+    Err(CommandError::InvalidParams(refused))
+}
+
 /// Check the candidate `after` against the source `before`: every new arc keeps the effective
 /// clearance (board rules and net-class rules) to copper of other nets, unless the sharp corner
-/// it replaces was already at least as close to that object, and no two objects that shared a
-/// copper island before are separated afterwards. Zone fill is ignored on both sides, so a pour
+/// it replaces was already at least as close to that object. The same holds for edge clearance to
+/// the outline and its cutouts, and no new arc enters a footprint area that forbids tracks. No
+/// two objects that shared a copper island before are separated afterwards, and neither is
+/// anything from the arc that replaces its corner. Zone fill is ignored on both sides, so a pour
 /// that has gone stale with the edit cannot decide the result. Refuses naming the corner.
 fn check_candidate(
     before: BoardView<'_>,
@@ -684,7 +833,8 @@ fn check_candidate(
     let geometry = BoardGeometry::try_with_arcs(after).map_err(unavailable)?;
     let source = BoardGeometry::try_with_arcs(before).map_err(unavailable)?;
     let effective = after.effective_rules();
-    let clearance = effective.values.clearance_nm;
+    let limits = effective.values;
+    let clearance = limits.clearance_nm;
     let context = super::class_rules::NetRules::new(after, effective)?.map(|rules| rules.capture(after, &geometry)).transpose()?;
     let reach = context.as_ref().map_or(clearance, |context| context.max_clearance(clearance));
     let reach = geometry.items.iter().map(|item| item.local_clearance_nm).fold(reach, i64::max);
@@ -693,9 +843,31 @@ fn check_candidate(
     let origins: BTreeMap<String, Vec<String>> =
         arcs.iter().map(|(id, _, tracks)| (id.to_string(), tracks.iter().map(Uuid::to_string).collect())).collect();
     let origin = |name: &str| origins.get(name).cloned().unwrap_or_else(|| vec![name.to_owned()]);
+    let outline = after.outline_edges();
     for (id, corner, _) in arcs {
         let Some(&i) = after_index.get(&id.to_string()) else { continue };
         let item = &geometry.items[i];
+        let required = context.as_ref().map_or(limits, |context| context.limits_for(&item.name, limits)).edge_clearance_nm;
+        if !outline.allows_copper(&item.contour, required) {
+            let measure = |contour: &super::geometry::Contour| super::drc::edge_gap(&outline.edges, contour);
+            let (gap, crosses) = measure(&item.contour);
+            let (old_gap, old_crosses) = origin(&item.name)
+                .iter()
+                .filter_map(|name| before_index.get(name))
+                .map(|&old| measure(&source.items[old].contour))
+                .fold((f64::INFINITY, false), |(gap, crosses), (next, also)| (gap.min(next), crosses || also));
+            if old_gap > gap + CLEARANCE_SLACK_NM || crosses && !old_crosses {
+                let what = if crosses {
+                    "would cross the board edge or a cutout".to_owned()
+                } else {
+                    format!("would be {:.0} nm from the board edge or a cutout, below the {required} nm edge clearance", gap.max(0.))
+                };
+                return Err(CommandError::InvalidValue {
+                    reason: "corner_edge_clearance",
+                    message: format!("the arc rounding the corner at {} {what}; use a smaller radius", at(*corner)),
+                });
+            }
+        }
         for j in geometry.candidates_near(item.contour.bounds(), reach as f64, &item.layers) {
             if j == i {
                 continue;
@@ -726,6 +898,7 @@ fn check_candidate(
             });
         }
     }
+    refuse_keepouts(after, arcs)?;
     let old = before.routed_copper_presentation().map_err(unavailable)?;
     let new = after.routed_copper_presentation().map_err(unavailable)?;
     let mut joined: BTreeMap<usize, (usize, String)> = BTreeMap::new();
@@ -736,12 +909,18 @@ fn check_candidate(
             }
             return Err(CommandError::InvalidValue {
                 reason: "corner_disconnects",
-                message: format!("rounding these corners would disconnect {name} from {first}; a corner tip carries that contact"),
+                message: format!("rounding these corners would disconnect {name} from {first}; the sharp corner carries that contact"),
             });
         }
         joined.insert(was, (now, name));
         Ok(())
     };
+    // A new arc carries the island of the corner it replaces, also when both segments are gone.
+    for (id, corner, tracks) in arcs {
+        if let (Some(&was), Some(&now)) = (old.copper.tracks.get(&tracks[0]), new.copper.arcs.get(id)) {
+            keep(format!("the rounded corner at {}", at(*corner)), was, now)?;
+        }
+    }
     for (key, &was) in &old.copper.pads {
         if let Some(&now) = new.copper.pads.get(key) {
             keep(format!("pad {} of {}", key.1, key.0), was, now)?;

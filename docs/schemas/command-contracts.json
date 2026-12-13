@@ -19367,6 +19367,18 @@
     "pcb.round_track_corners": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "radius_nm"
+            ]
+          },
+          {
+            "required": [
+              "radius_widths"
+            ]
+          }
+        ],
         "properties": {
           "board": {
             "format": "uuid",

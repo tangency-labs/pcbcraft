@@ -44,6 +44,8 @@ on one layer. The command leaves some joints alone and lists them in
 - A via sits there (`via`).
 - The widths differ (`width_change`).
 - The path turns back on itself (`reversal`).
+- It is a corner of a differential pair and the matching corner on the other
+  selected conductor stays sharp (`pair_partner`).
 
 Collinear joints are not corners. If no corner remains, the request is
 refused with reason `no_corners`.
@@ -59,6 +61,9 @@ A selection can hold both conductors of a [differential pair](../formats/net-reg
 Where they bend in parallel at a constant pitch, both get arcs around one
 centre. The inner conductor gets the requested radius and the outer one
 that radius plus the pitch, so the gap stays the same through the bend.
+When several corners could match, the pairing that keeps the farthest partners
+closest together is used. If one corner of a bend stays sharp, such as at a
+via, the other one does too.
 Selecting only one conductor rounds it alone. If both conductors have
 selected corners and one of them has no parallel partner, the request is
 refused with `pair_corner_unmatched`.
@@ -73,11 +78,13 @@ The reply carries `revision` and `round_track_corners`:
   `direction`, and `length_nm`. It also gives `replaced_length_nm` (the two
   tangent lengths the arc replaces) and `length_change_nm`.
 - `pairs`: per pair `pair`, `name`, `bends` and the pair's total
-  `positive_minus_negative_nm` from rounding. Each bend gives `inner_at`,
+  `positive_minus_negative_change_nm`: how much rounding lengthens the positive
+  conductor relative to the negative one. Each bend gives `inner_at`,
   `outer_at`, `outer` (`positive` or `negative`), `pitch_nm`, `gap_nm`,
   `inner_radius_nm` and `outer_radius_nm`. `skew_nm` is the outer arc length
   minus the inner one, and `sharp_skew_nm` is the same difference for the
-  sharp corner it replaced.
+  sharp corner it replaced. `positive_minus_negative_change_nm` is the bend's part
+  of the total.
 - `skipped`, `removed`, `dry_run`, and `added` (the new arc UUIDs, empty on a
   dry run).
 
@@ -91,10 +98,13 @@ a message that names the corner in nanometres:
 
 | Reason | When |
 | --- | --- |
-| `radius_does_not_fit` | A segment is too short for the tangent lengths of its corners. The message gives the largest radius that fits there. |
+| `radius_does_not_fit` | A segment is too short for the tangent lengths of its corners. The message gives the largest radius that fits there; for a pair that is the inner radius. |
 | `radius_too_small` | The radius is below half the track width. |
 | `corner_clearance` | An arc would come closer to other copper than the clearance rule allows, where the sharp corner did not. The board and net-class clearance rules apply. |
-| `corner_disconnects` | Cutting a corner tip would drop a contact, such as a pad under the corner. |
+| `corner_edge_clearance` | An arc would come closer to the board edge or a cutout than the edge clearance allows, where the sharp corner did not. |
+| `corner_keepout` | An arc would enter a footprint area that forbids tracks. |
+| `arc_too_short` | The corner turns so little that the arc's ends would be less than 2 µm apart, which Gerber export refuses. The message gives the smallest radius that works. |
+| `corner_disconnects` | Rounding would drop a contact, such as a pad under the corner or a via beside a segment the arc replaces. |
 | `pair_corner_unmatched` | A pair corner has no parallel partner, or the partner does not share its bend centre. |
 
 Locked or unknown tracks, boards with teardrops, and edits that would short
