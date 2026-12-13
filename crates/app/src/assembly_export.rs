@@ -122,9 +122,13 @@ pub(super) struct Table {
     /// [`COMPARE_NONE`], [`COMPARE_BASE`], a variant ID or [`COMPARE_FILE`].
     compare: String,
     earlier: Option<Earlier>,
+    /// Why the last file choice failed and the project it was for, until a file is chosen.
+    choice_error: Option<(Opened, String)>,
     compared: Option<Compared>,
     format: String,
     sort: ColumnSort,
+    /// The headers `sort` was chosen for. Its column means another one when they change.
+    sorted: Vec<String>,
 }
 
 impl Default for Table {
@@ -137,9 +141,11 @@ impl Default for Table {
             required: String::new(),
             compare: COMPARE_NONE.into(),
             earlier: None,
+            choice_error: None,
             compared: None,
             format: "csv".into(),
             sort: ColumnSort::default(),
+            sorted: Vec::new(),
         }
     }
 }
@@ -156,8 +162,8 @@ impl Table {
 
     /// The engine parameters of the BOM check for the chosen build.
     fn check_params(&self) -> Value {
-        let mut names: Vec<&str> = Vec::new();
-        for name in self.required.split(',').map(str::trim).filter(|name| !name.is_empty()) {
+        let mut names: Vec<String> = Vec::new();
+        for name in split_names(&self.required) {
             if !names.iter().any(|known| known.to_lowercase() == name.to_lowercase()) {
                 names.push(name);
             }
@@ -324,10 +330,11 @@ impl PcbApp {
             Err(error) => (Vec::new(), Vec::new(), Err(error.clone())),
         };
         // The BOM itself says when it has problems, so they are seen before it is exported.
-        let listing = !table.comparing() && !table.checking();
-        let problems = if listing { self.session.check_bom(&table.check_params()).map_or(0, |report| report.findings.len()) } else { 0 };
-        if table.sort.column().is_some_and(|column| column >= headers.len()) {
+        let listing = summary.is_ok() && !table.comparing() && !table.checking();
+        let problems = if listing { self.session.check_bom(&table.check_params()).map(|report| report.findings.len()) } else { Ok(0) };
+        if table.sorted != headers {
             table.sort = ColumnSort::default();
+            table.sorted.clone_from(&headers);
         }
         table.sort.apply(&mut rows, |cells, column| cells.get(column).map_or("", String::as_str));
         let entries: Vec<TableEntry> = rows
@@ -358,7 +365,6 @@ impl PcbApp {
         let (idle, board) = (self.bom_save_idle(), self.bom_board().is_some());
         let (mut export, mut assembly, mut close, mut choose) = (false, false, false, false);
         let choosing = self.bom_file.is_some();
-        let before = (table.compare.clone(), table.checking());
         let mut chosen = None;
         let closing = shell::dialog_width(ctx, "bom", "Bill of materials", 1040., |ui| {
             properties::label_column(ui, ui.available_width() / 3., |ui| {
@@ -369,6 +375,9 @@ impl PcbApp {
                         choose = controls::named_button(ui, !choosing, "Choose file", crate::dialog_target!("bom", "compare_file")).clicked();
                         ui.label(table.earlier.as_ref().map_or("No file chosen", |earlier| &earlier.name));
                     });
+                    if let Some((_, error)) = &table.choice_error {
+                        ui.label(shell::error(error));
+                    }
                 }
                 if !table.comparing() {
                     properties::named_choice(ui, "Rows", "bom_rows", &mut table.rows, &row_options, crate::dialog_target!("bom", "rows"));
@@ -389,8 +398,14 @@ impl PcbApp {
                     Ok(summary) => {
                         ui.horizontal(|ui| {
                             ui.label(summary);
-                            if problems > 0 {
-                                ui.label(shell::dim(problem_count(problems)));
+                            match &problems {
+                                Ok(0) => {}
+                                Ok(count) => {
+                                    ui.label(shell::dim(problem_count(*count)));
+                                }
+                                Err(error) => {
+                                    ui.label(shell::error(error.to_string()));
+                                }
                             }
                         });
                     }
@@ -432,12 +447,8 @@ impl PcbApp {
                 close = controls::named_button(ui, true, "Close", crate::dialog_target!("bom", "close")).clicked();
             });
         });
-        if (table.compare.clone(), table.checking()) != before {
-            // The comparison and the problems have other columns than the BOM.
-            table.sort = ColumnSort::default();
-        }
         if choose {
-            self.start_bom_file_choice(ctx);
+            table.choice_error = self.start_bom_file_choice(ctx).err().map(|error| (opened(&self.session), error));
         }
         if export {
             self.message = self.start_bom_file(ctx, &table).err();
@@ -470,9 +481,13 @@ impl PcbApp {
         let Some((sheet, symbols, at)) = found else { return false };
         let Some(id) = self.views.open_document(self.views.active.id(), DocumentTarget::Sheet(sheet), &self.session) else { return false };
         let Some(view) = self.views.view_mut(id) else { return false };
+        // Delete and drags act on the selected wire segment first, so it goes with the old selection.
+        view.schematic.selected_leg = None;
+        view.schematic.whole_wire_drag = false;
+        view.schematic.filter_hint = None;
         view.schematic.selection = Selection::default();
         view.schematic.selection.symbols.extend(symbols);
-        view.camera.center_on(at);
+        view.camera.request_center(at);
         if let Some(host) = self.views.owner(id) {
             ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
         }
@@ -481,11 +496,11 @@ impl PcbApp {
 
     /// Ask for a BOM file saved earlier and read it without holding up the editor. The browser has
     /// no file to ask for and says so.
-    fn start_bom_file_choice(&mut self, ctx: &egui::Context) {
+    fn start_bom_file_choice(&mut self, ctx: &egui::Context) -> Result<(), String> {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = ctx;
-            self.message = Some("Comparing with a saved file needs the desktop app.".into());
+            Err("Comparing with a saved file needs the desktop app.".into())
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -495,17 +510,18 @@ impl PcbApp {
                 let _ = send.send(pick_bom_file());
                 ctx.request_repaint();
             });
-            match started {
-                Ok(_) => self.bom_file = Some(FileJob { project: opened(&self.session), result }),
-                Err(error) => self.message = Some(format!("Could not open the file chooser: {error}")),
-            }
+            started.map_err(|error| format!("Could not open the file chooser: {error}"))?;
+            self.bom_file = Some(FileJob { project: opened(&self.session), result });
+            Ok(())
         }
     }
 
-    /// Take a finished file choice into `table`, and drop a file chosen for another project.
+    /// Take a finished file choice into `table`, and drop a file chosen for another project along
+    /// with any answer, also a failure, of a chooser opened for it.
     fn poll_bom_file(&mut self, table: &mut Table) {
         let project = opened(&self.session);
         table.earlier.take_if(|earlier| earlier.project != project);
+        table.choice_error.take_if(|(failed, _)| *failed != project);
         let Some(job) = &self.bom_file else { return };
         let picked = match job.result.try_recv() {
             Ok(picked) => picked,
@@ -515,9 +531,13 @@ impl PcbApp {
         let current = job.project == project;
         self.bom_file = None;
         match picked {
-            Ok(Some((name, text))) if current => table.earlier = Some(Earlier { name, text: text.into(), project }),
-            Ok(_) => {}
-            Err(error) => self.message = Some(error),
+            _ if !current => {}
+            Ok(Some((name, text))) => {
+                table.earlier = Some(Earlier { name, text: text.into(), project });
+                table.choice_error = None;
+            }
+            Ok(None) => {}
+            Err(error) => table.choice_error = Some((project, error)),
         }
     }
 
@@ -551,6 +571,24 @@ impl PcbApp {
         self.file_notice = None;
         self.fabrication_exports.start(ctx, source, name, archive, directory)
     }
+}
+
+/// The comma-separated names in `text` without blank ones. A name in double quotes may contain
+/// commas, and two double quotes in it are one.
+fn split_names(text: &str) -> Vec<String> {
+    let mut names = vec![String::new()];
+    let mut quoted = false;
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        let name = names.last_mut().filter(|_| character != ',' || quoted);
+        match (name, character) {
+            (None, _) => names.push(String::new()),
+            (Some(name), '"') if quoted && characters.next_if_eq(&'"').is_some() => name.push('"'),
+            (Some(name), '"') if quoted || name.trim().is_empty() => quoted = !quoted,
+            (Some(name), _) => name.push(character),
+        }
+    }
+    names.iter().map(|name| name.trim().to_owned()).filter(|name| !name.is_empty()).collect()
 }
 
 /// The number of problems in words.

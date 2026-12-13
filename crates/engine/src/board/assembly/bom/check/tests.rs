@@ -1,5 +1,5 @@
 use super::super::tests::{LITE, Schematic, schematic};
-use super::CHECK_BOM;
+use super::{CHECK_BOM, MAX_REQUIRED};
 use crate::{
     Session,
     board::assembly::{
@@ -103,12 +103,19 @@ fn required_fields_must_be_filled() {
         brief(&unused),
         own(&[["field.required", "warning", "R1,R2", "Cost is empty."], ["field.required", "warning", "R3", "Cost is empty."]])
     );
+    let filled = json!({"required_fields":["Reference","references","Component ID"," quantity "],"severity":{"part_number.missing":"off"}});
+    assert!(brief(&check(&mut s, filled)).is_empty(), "the BOM fills these itself");
+    let twice = json!({"required_fields":["LCSC"," lcsc"],"severity":{"part_number.missing":"off"}});
+    assert_eq!(brief(&check(&mut s, twice)), own(&[["field.required", "error", "R3", "LCSC is empty."]]));
+    let many: Vec<_> = (0..=MAX_REQUIRED).map(|index| format!("Field {index}")).collect();
     for params in [
         json!({"required_fields":["MPN","MPN"]}),
         json!({"required_fields":[""]}),
+        json!({"required_fields":many}),
         json!({"severity":{"part_number.missing":"info"}}),
         json!({"severity":{"obsolete":"error"}}),
     ] {
+        assert!(matches!(s.check_bom(&params), Err(crate::CommandError::InvalidParams(_))), "{params}");
         assert!(s.execute(CHECK_BOM, &params).is_err(), "{params}");
     }
 }

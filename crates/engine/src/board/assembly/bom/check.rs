@@ -26,6 +26,8 @@ const VALUE: usize = 0;
 const FOOTPRINT: usize = 1;
 const MANUFACTURER: usize = 2;
 const NUMBER: usize = 3;
+/// Columns the BOM fills for every part, in lower case. Table parts have no cell for them.
+const ALWAYS_FILLED: [&str; 4] = ["reference", "references", "component id", "quantity"];
 
 pub(crate) const COMMAND: Command = Command {
     id: CHECK_BOM,
@@ -249,8 +251,13 @@ fn check(project: &Project, tables: &Tables, required: &[&str], level: impl Fn(R
     }
     if runs(Rule::RequiredField) {
         let columns: Vec<_> = tables.columns().map(str::to_lowercase).collect();
+        let mut seen = BTreeSet::new();
         for name in required {
-            let column = columns.iter().position(|column| *column == name.trim().to_lowercase());
+            let key = name.trim().to_lowercase();
+            if ALWAYS_FILLED.contains(&key.as_str()) || !seen.insert(key.clone()) {
+                continue;
+            }
+            let column = columns.iter().position(|column| *column == key);
             for line in lines.iter().filter(|line| column.is_none_or(|column| line.cells[column].trim().is_empty())) {
                 report(Rule::RequiredField, &line.parts, format!("{} is empty.", name.trim()));
             }
@@ -263,9 +270,17 @@ fn check(project: &Project, tables: &Tables, required: &[&str], level: impl Fn(R
 
 impl Session {
     /// Check the BOM of the build `params["variant"]` names with the command's
-    /// `required_fields` and `severity`. Fails when no project is open, or the variant is unknown
-    /// or has stale choices.
+    /// `required_fields` and `severity`. Fails when no project is open, the variant is unknown or
+    /// has stale choices, or the names or levels are not ones the command takes.
     pub fn check_bom(&self, params: &Value) -> Result<Report, CommandError> {
+        let allowed = |name: &str, fits: fn(&Value) -> bool| params.get(name).is_none_or(|value| value.is_null() || fits(value));
+        if !allowed("required_fields", is_names) {
+            let limits = format!("Required fields are at most {MAX_REQUIRED} different names of at most {MAX_NAME} characters.");
+            return Err(CommandError::InvalidParams(limits));
+        }
+        if !allowed("severity", is_severity) {
+            return Err(CommandError::InvalidParams("Set the severity of a known rule to error, warning or off.".into()));
+        }
         let project = self.open_project()?;
         let tables = Tables::new(project, project.selected_variant(params)?)?;
         let required: Vec<_> = params["required_fields"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();

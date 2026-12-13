@@ -280,8 +280,8 @@ or the board are left out.
 | **Empty field** | Error | Parts that leave one of the **Required fields** empty |
 
 Each check can be **Error**, **Warning** or **Off**. **Required fields** takes BOM column names
-separated by commas, such as `Datasheet, LCSC`, in upper or lower case. A name that no part has
-is reported for every part. The levels and names last until the editor closes; they are not
+separated by commas, such as `Datasheet, LCSC`, in upper or lower case. Put a name that has a
+comma in double quotes: `"Value, tolerance"`. A name that no part has is reported for every part. The levels and names last until the editor closes; they are not
 saved in the project yet.
 
 Parts that share a line of the grouped BOM share their problems. Parts without an

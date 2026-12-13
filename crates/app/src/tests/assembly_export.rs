@@ -511,15 +511,29 @@ fn bom_table_compares_with_a_saved_file() {
     h.state_mut().bom_file = Some(crate::assembly_export::FileJob::ready(&h.state().session, crate::assembly_export::read_bom_file(&path)));
     h.run();
     assert!(h.query_by_label_contains("It has no Reference column").is_some());
-    assert!(crate::assembly_export::read_bom_file(directory.path()).is_err(), "a folder is not a file");
 
+    let refused = crate::assembly_export::read_bom_file(directory.path());
+    let error = refused.clone().unwrap_err();
+    h.state_mut().bom_file = Some(crate::assembly_export::FileJob::ready(&h.state().session, refused.clone()));
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert!(h.query_by_label_contains(&error).is_some(), "the reason is shown beside the file");
+    assert!(h.query_by_label(&saved.name).is_some(), "the file chosen before stays");
+    std::fs::write(&path, &saved.bytes).unwrap();
+    h.state_mut().bom_file = Some(crate::assembly_export::FileJob::ready(&h.state().session, crate::assembly_export::read_bom_file(&path)));
+    h.run();
+    assert!(h.query_by_label_contains(&error).is_none(), "the next file clears it");
+
+    let late = crate::assembly_export::FileJob::ready(&h.state().session, refused);
     live_click(&mut h, "dialog:bom:close");
     h.state_mut().run("project.new", &json!({}));
     assert_eq!(h.state().message, None);
+    h.state_mut().bom_file = Some(late);
     h.run();
     click_tab(&mut h, "Analyze");
     live_click(&mut h, "toolbar:Reports:BOM");
     assert!(h.query_by_label("No file chosen").is_some(), "the file belonged to the other project");
+    assert!(h.query_by_label_contains(&error).is_none(), "so did the chooser's error");
 }
 
 /// The BOM table's Profile choice offers the board's adopted assembly profiles; picking one
@@ -583,15 +597,37 @@ fn bom_table_lists_problems_and_goes_to_their_parts() {
     live_click(&mut h, "dialog:bom:missing_number:off");
     assert!(h.query_by_label("No manufacturer part number.").is_none());
     live_click(&mut h, "dialog:bom:required");
-    h.event(egui::Event::Text("mpn".into()));
+    let quoted = ", \"Value, \"\"hot\"\"\"";
+    h.event(egui::Event::Text(format!("mpn{quoted}")));
+    h.run();
+    assert!(h.query_by_label("Value, \"hot\" is empty.").is_some(), "a quoted name keeps its comma");
+    for _ in 0..quoted.len() {
+        h.key_press(egui::Key::Backspace);
+    }
     h.run();
     assert!(h.query_by_label_contains("1 problem").is_some());
 
+    let project = h.state().session.project().unwrap();
+    let wire = project.wires()[0].id();
+    let route = project.wire_path(&project.wires()[0]);
+    let at = pcbcraft_engine::schematic::Point { x_nm: (route[0].x_nm + route[1].x_nm) / 2, y_nm: (route[0].y_nm + route[1].y_nm) / 2 };
+    let leg = crate::schematic_canvas::LegTarget::at_model(project, &wire, at, h.state().session.revision()).unwrap();
+    h.state_mut().select_leg(leg);
+    assert!(h.state().views.active.schematic.selected_leg.is_some());
     h.get_by_label("mpn is empty.").click();
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
     let selection = &h.state().views.active.schematic.selection;
     assert_eq!(selection.symbols.iter().cloned().collect::<Vec<_>>(), [symbol]);
+    assert!(h.state().views.active.schematic.selected_leg.is_none(), "Delete acts on the part, not on the wire selected before");
     live_click(&mut h, "toolbar:Reports:BOM");
     assert!(h.query_by_label("mpn is empty.").is_some(), "the table keeps its choices");
+
+    live_click(&mut h, "dialog:bom:required");
+    h.event(egui::Event::Text((0..70).map(|index| format!(",field {index}")).collect()));
+    h.run();
+    assert!(h.query_by_label_contains("at most 64").is_some());
+    live_click(&mut h, "dialog:bom:rows");
+    live_click(&mut h, "dialog:bom:rows:parts");
+    assert!(h.query_by_label_contains("at most 64").is_some(), "the BOM says that it was not checked");
 }

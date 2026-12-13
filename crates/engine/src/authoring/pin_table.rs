@@ -1412,7 +1412,8 @@ pub(crate) struct ParsedTable {
 
 /// Parse RFC 4180 delimited records with `""` escape handling and 1-based line tracking.
 /// Blank lines are skipped, but an explicitly quoted empty field still forms a record.
-/// Records past `max_rows` data rows (after one header) are not read, which sets `truncated`.
+/// Records past `max_rows` data rows (after one header) are not read, which sets `truncated`;
+/// blank lines at the end don't count as records.
 pub(crate) fn parse_records(text: &str, separator: u8, max_rows: usize) -> ParsedTable {
     let bytes = text.as_bytes();
     let mut records = Vec::new();
@@ -1480,7 +1481,7 @@ pub(crate) fn parse_records(text: &str, separator: u8, max_rows: usize) -> Parse
             line_number = line_number.saturating_add(1);
             record_start_line = line_number;
             if records.len() > max_rows {
-                if bytes.get(index..).is_some_and(|rest| rest.iter().any(|b| !b.is_ascii_whitespace())) {
+                if bytes.get(index..).is_some_and(|rest| rest.iter().any(|b| !b.is_ascii_whitespace() || *b == separator)) {
                     truncated = true;
                 }
                 break;
@@ -1508,6 +1509,13 @@ pub(crate) fn parse_records(text: &str, separator: u8, max_rows: usize) -> Parse
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A last record of empty cells is past the row limit too, while blank lines are not.
+    #[test]
+    fn empty_cells_past_the_row_limit_count_as_a_record() {
+        assert!(parse_records("a\tb\n1\t2\n\t\n", b'\t', 1).truncated);
+        assert!(!parse_records("a\tb\n1\t2\n\n  \n", b'\t', 1).truncated);
+    }
     use crate::{Session, library::sources};
 
     /// Done test: a synthetic 256-pin CSV with 2 duplicate pin numbers previews 256 rows and 2

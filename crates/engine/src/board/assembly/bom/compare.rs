@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 pub const COMPARE_BOM: &str = "project.compare_bom";
 /// The longest saved BOM text a comparison reads.
 pub const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
-/// The most rows a comparison reads from a saved BOM.
+/// The most rows a comparison reads from a saved BOM, after its header.
 const MAX_ROWS: usize = 100_000;
 /// The most memory the cells of one side's parts may take. A short grouped file can name many
 /// parts that each repeat its line's cells. The most cells a project's own BOM may have fit in half
@@ -229,7 +229,10 @@ impl Side {
     /// and generated substitution columns don't describe the part, so they aren't compared. Fails,
     /// naming the problem, when a column is missing or written twice, a row's quantity doesn't
     /// match its designators, or the parts' cells would need more than [`MAX_CELL_BYTES`].
-    fn new(grid: Grid) -> Result<Self, String> {
+    ///
+    /// `substituted` says whether the two substitution columns are the notes the build added, where
+    /// that is known. For a file with `None`, columns that hold nothing but such notes are.
+    fn new(grid: Grid, substituted: Option<bool>) -> Result<Self, String> {
         let mut index = BTreeMap::new();
         for (position, header) in grid.header.iter().enumerate() {
             if index.insert(header.trim().to_lowercase(), position).is_some() {
@@ -244,7 +247,7 @@ impl Side {
             return Err(missing("Value"));
         }
         let (dnp, component) = (index.get("dnp").copied(), index.get("component id").copied());
-        let substitution = substitution_notes(&grid, &index);
+        let substitution = substitution_notes(&grid, &index, substituted);
         let kept: Vec<_> = (0..grid.header.len())
             .filter(|column| ![Some(reference), Some(quantity), dnp, component].contains(&Some(*column)) && !substitution.contains(&Some(*column)))
             .collect();
@@ -256,14 +259,16 @@ impl Side {
                 continue;
             }
             // Counted before a cell is copied, from the row as written.
-            let named = if grouped { row.get(reference).map_or(1, |cell| cell.split(',').count()) } else { 1 };
+            // One part may have a comma in its designator.
+            let several = grouped && row.get(quantity).is_some_and(|count| count.trim() != "1");
+            let named = if several { row.get(reference).map_or(1, |cell| cell.split(',').count()) } else { 1 };
             let text = kept.iter().filter_map(|column| row.get(*column)).map(String::len).sum();
             bytes = bytes.saturating_add(cell_bytes(grid.header.len(), text).saturating_mul(named));
             if bytes > MAX_CELL_BYTES {
                 return Err(TOO_LARGE.into());
             }
             row.resize(grid.header.len(), String::new());
-            let references: Vec<_> = if grouped { row[reference].split(',').map(str::trim).collect() } else { vec![row[reference].trim()] };
+            let references: Vec<_> = if several { row[reference].split(',').map(str::trim).collect() } else { vec![row[reference].trim()] };
             let count = row[quantity].trim();
             if count.parse() != Ok(references.len()) {
                 return Err(format!("{} has {} designators but a quantity of {count:?}.", row[reference], references.len()));
@@ -327,15 +332,17 @@ fn cell_bytes(columns: usize, text: usize) -> usize {
 }
 
 /// The two columns a build with substituted parts adds, when they hold only the notes written
-/// there. A custom field may have one of these names in a build without substituted parts, and
-/// its cells are compared like any other.
-fn substitution_notes(grid: &Grid, index: &BTreeMap<String, usize>) -> [Option<usize>; 2] {
+/// there or `substituted` says so. A custom field may have one of these names in a build without
+/// substituted parts, and its cells are compared like any other.
+fn substitution_notes(grid: &Grid, index: &BTreeMap<String, usize>, substituted: Option<bool>) -> [Option<usize>; 2] {
     let columns = SUBSTITUTION_COLUMNS.map(|column| index.get(&column.to_lowercase()).copied());
     let [Some(mapping), Some(suitability)] = columns else { return [None, None] };
     let cell = |row: &Vec<String>, column: usize| row.get(column).map_or("", |cell| cell.trim()).to_owned();
-    let generated = grid.rows.iter().all(|row| {
-        let notes = (cell(row, mapping), cell(row, suitability));
-        [("", ""), (MAPPING_COMPATIBLE, NOT_VERIFIED)].contains(&(notes.0.as_str(), notes.1.as_str()))
+    let generated = substituted.unwrap_or_else(|| {
+        grid.rows.iter().all(|row| {
+            let notes = (cell(row, mapping), cell(row, suitability));
+            [("", ""), (MAPPING_COMPATIBLE, NOT_VERIFIED)].contains(&(notes.0.as_str(), notes.1.as_str()))
+        })
     });
     if generated { columns } else { [None, None] }
 }
@@ -533,22 +540,27 @@ impl Session {
     /// stale choices, both earlier sides are given, or the text is not a BOM.
     pub fn compare_bom(&self, params: &Value) -> Result<Comparison, CommandError> {
         let project = self.open_project()?;
-        let build = |variant: &Value| {
-            let variant = project.selected_variant(&json!({"variant": variant}))?;
-            let side = Side::new(Tables::new(project, variant)?.grid(false));
+        let tables = |variant: &Value| Tables::new(project, project.selected_variant(&json!({"variant": variant}))?);
+        let side = |tables: &Tables<'_>| {
+            let side = Side::new(tables.grid(false), Some(tables.substituted));
             side.map_err(|reason| CommandError::Unavailable(format!("Could not compare this BOM. {reason}")))
         };
+        let later = tables(&params["variant"])?;
         let before = match params["before_bom"].as_str() {
             Some(_) if !params["before_variant"].is_null() => {
                 return Err(CommandError::InvalidParams("give `before_variant` or `before_bom`, not both".into()));
             }
             Some(text) if text.len() > MAX_TEXT_BYTES => return Err(CommandError::InvalidParams("a BOM file is at most 8 MiB".into())),
             Some(text) => {
-                read(text).and_then(Side::new).map_err(|reason| CommandError::InvalidParams(format!("Could not read the BOM file. {reason}")))?
+                // Where the project has fields with the names of the substitution columns, so has its file.
+                let authored =
+                    !later.substituted && SUBSTITUTION_COLUMNS.iter().all(|name| later.columns().any(|column| column.eq_ignore_ascii_case(name)));
+                let side = read(text).and_then(|grid| Side::new(grid, authored.then_some(false)));
+                side.map_err(|reason| CommandError::InvalidParams(format!("Could not read the BOM file. {reason}")))?
             }
-            None => build(&params["before_variant"])?,
+            None => side(&tables(&params["before_variant"])?)?,
         };
-        compare(before, build(&params["variant"])?).map_err(|reason| CommandError::Unavailable(format!("Could not compare the BOMs. {reason}")))
+        compare(before, side(&later)?).map_err(|reason| CommandError::Unavailable(format!("Could not compare the BOMs. {reason}")))
     }
 
     /// The comparison `params` asks for as a file in `format`, named after the later build:
