@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    PLACE_SYMBOL, hierarchy, library, net_labels, persistence,
+    PLACE_SYMBOL, SheetTarget, hierarchy, library, net_labels, persistence,
     schematic::GRID_NM as G,
     sheets::{self, page},
 };
