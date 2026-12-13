@@ -880,10 +880,10 @@ mod substitution {
         let checked = |s: &mut Session| s.execute(crate::CHECK_BOM, &json!({})).unwrap();
         let clean = checked(&mut s);
         assert_eq!((&clean["findings"], &clean["unknown"]), (&json!([]), &json!({"package.mismatch":0})), "{clean}");
-        let other = basic_components("resistor-0402").unwrap();
+        let other = crate::board::definition::basic_components("resistor-0402").unwrap();
         let assignment = json!({"component":component,"library":other.library,"definition":other.id,
             "definition_revision":other.revision,"mapping":{"1":"1","2":"2"}});
-        apply(&mut s, ASSIGN_FOOTPRINT, assignment);
+        apply(&mut s, crate::board::assignment::ASSIGN_FOOTPRINT, assignment);
         let reply = checked(&mut s);
         let finding = &reply["findings"][0];
         assert_eq!(reply["findings"].as_array().unwrap().len(), 1, "{reply}");

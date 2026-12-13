@@ -550,3 +550,42 @@ fn bom_export_applies_the_chosen_assembly_profile() {
     assert_eq!(h.state().message, None);
     assert_eq!(captured(&h).1, corrected);
 }
+
+/// **Problems** in the BOM table lists what `project.check_bom` finds, each rule can be switched
+/// off, required fields are checked by name, and choosing a problem selects its part.
+#[test]
+fn bom_table_lists_problems_and_goes_to_their_parts() {
+    let mut h = schematic_harness();
+    let symbol = h.state().session.project().unwrap().symbols()[1].id();
+    let flags = json!({"do_not_populate":false,"exclude_from_bom":false,"exclude_from_board":false,
+        "exclude_from_simulation":false,"exclude_from_position_files":false});
+    for other in [0, 2] {
+        let id = h.state().session.project().unwrap().symbols()[other].id();
+        let fields = json!({"manufacturer_part_number":{"name":"MPN","value":format!("PART-{other}")}});
+        edit(&mut h, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":id,"metadata":{"fields":fields,"attributes":flags}}));
+    }
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert!(h.query_by_label("3 rows · 3 parts").is_some() && h.query_by_label("1 problem").is_some());
+    live_click(&mut h, "dialog:bom:rows");
+    live_click(&mut h, "dialog:bom:rows:problems");
+    assert!(h.query_by_label("No manufacturer part number.").is_some());
+    assert!(h.query_by_label_contains("3 parts have no library package to compare").is_some());
+    assert!(h.get_by_label("Export file").accesskit_node().is_disabled(), "the list of problems is not a BOM");
+
+    live_click(&mut h, "dialog:bom:missing_number");
+    live_click(&mut h, "dialog:bom:missing_number:off");
+    assert!(h.query_by_label("No manufacturer part number.").is_none());
+    live_click(&mut h, "dialog:bom:required");
+    h.event(egui::Event::Text("mpn".into()));
+    h.run();
+    assert!(h.query_by_label_contains("1 problem").is_some());
+
+    h.get_by_label("mpn is empty.").click();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+    let selection = &h.state().views.active.schematic.selection;
+    assert_eq!(selection.symbols.iter().cloned().collect::<Vec<_>>(), [symbol]);
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert!(h.query_by_label("mpn is empty.").is_some(), "the table keeps its choices");
+}
