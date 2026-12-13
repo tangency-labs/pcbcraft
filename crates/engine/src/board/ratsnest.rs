@@ -361,7 +361,7 @@ impl BoardView<'_> {
             } else {
                 super::track::carry(self, after, &BTreeSet::from([footprint.to_owned()])).map_err(str::to_owned)?
             };
-            let carried_by_id: BTreeMap<Uuid, super::Track> = carried.into_iter().map(|t| (t.id, t)).collect();
+            let carried_by_id: BTreeMap<Uuid, super::track::Track> = carried.into_iter().map(|t| (t.id, t)).collect();
             let mut net_fp_ids = BTreeSet::new();
             if let Some(number) = moved_number {
                 net_fp_ids.insert(number);
@@ -381,7 +381,7 @@ impl BoardView<'_> {
             net_lands.iter().try_for_each(super::track::Land::validate_material)?;
             let mut moved_boxes: Vec<[f64; 4]> =
                 net_lands.iter().filter(|land| land.key.0 == footprint).map(|land| land.contour().bounds()).collect();
-            let track_bounds = |t: &super::Track| -> [f64; 4] {
+            let track_bounds = |t: &super::track::Track| -> [f64; 4] {
                 let half = t.width_nm.max(0) as f64 / 2.0;
                 [
                     t.start.x_nm.min(t.end.x_nm) as f64 - half,
@@ -390,7 +390,7 @@ impl BoardView<'_> {
                     t.start.y_nm.max(t.end.y_nm) as f64 + half,
                 ]
             };
-            let via_bounds = |v: &super::Via| -> [f64; 4] {
+            let via_bounds = |v: &super::track::Via| -> [f64; 4] {
                 let r = v.diameter_nm.max(0) as f64 / 2.0;
                 [v.at.x_nm as f64 - r, v.at.y_nm as f64 - r, v.at.x_nm as f64 + r, v.at.y_nm as f64 + r]
             };
@@ -428,7 +428,7 @@ impl BoardView<'_> {
                     relevant_raw.insert(raw);
                 }
             }
-            let net_tracks: Vec<super::Track> = self
+            let net_tracks: Vec<super::track::Track> = self
                 .tracks()
                 .iter()
                 .filter_map(|t| {
@@ -441,13 +441,13 @@ impl BoardView<'_> {
                     }
                 })
                 .collect();
-            let net_vias: Vec<super::Via> = self
+            let net_vias: Vec<super::track::Via> = self
                 .vias()
                 .iter()
                 .filter(|v| copper.island_for(&v.id).is_some_and(|raw| relevant_raw.contains(&raw)) || near_moved(via_bounds(v)))
                 .cloned()
                 .collect();
-            let net_arcs: Vec<super::ArcTrack> = self
+            let net_arcs: Vec<super::arc::ArcTrack> = self
                 .arc_tracks()
                 .iter()
                 .zip(&arc_bounds)

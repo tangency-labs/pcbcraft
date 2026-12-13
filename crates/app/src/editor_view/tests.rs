@@ -295,12 +295,15 @@ fn ratsnest_class_settings_hide_color_and_round_trip_in_view_state() {
     assert_eq!(restored.ratsnest_classes, saved.ratsnest_classes);
 
     // Restoring a view onto an open project prunes entries for classes no longer defined.
-    let mut restored_view_state = saved.clone();
-    restored_view_state.ratsnest_classes.set_color(power_id, Some([0x11, 0x22, 0x33])).unwrap();
-    restored_view_state.ratsnest_classes.set_color(a, Some([0xFF, 0x00, 0x00])).unwrap();
-    restored_view_state.ratsnest_classes.apply(RatsnestClassChange::Hide(b)).unwrap();
-    restored_view_state.ratsnest_classes.apply(RatsnestClassChange::Hide(power_id)).unwrap();
+    let mut class_view = EditorView::new(ViewId(5));
+    class_view.sync(&class_session);
+    class_view.board.ratsnest_classes.set_color(power_id, Some([0x11, 0x22, 0x33])).unwrap();
+    class_view.board.ratsnest_classes.set_color(a, Some([0xFF, 0x00, 0x00])).unwrap();
+    class_view.board.ratsnest_classes.apply(RatsnestClassChange::Hide(b)).unwrap();
+    class_view.board.ratsnest_classes.apply(RatsnestClassChange::Hide(power_id)).unwrap();
+    let restored_view_state = class_view.saved_state(&class_session).unwrap();
     let restored_view = EditorView::from_state(ViewId(5), &restored_view_state, &class_session);
+    assert!(restored_view.unavailable.is_none());
     assert!(restored_view.board.ratsnest_classes.has_color(power_id), "defined class colour survives restore");
     assert!(!restored_view.board.ratsnest_classes.has_color(a), "undefined class colour pruned on restore");
     assert!(restored_view.board.ratsnest_classes.hides_class(power_id), "defined class filter survives restore");
