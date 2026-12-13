@@ -32,7 +32,7 @@
 use super::{ApertureFunction, DELETE_APERTURE_FUNCTION, Gerber, object_attributes::RoutedNets};
 use crate::{
     board::{
-        fill::{CapturedZoneFill, ProblemKind},
+        fill::{CapturedZoneFill, Fill, ProblemKind},
         origin::Frame,
         view::BoardView,
     },
@@ -43,6 +43,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2},
     fmt::Write as _,
+    sync::Arc,
 };
 use uuid::Uuid;
 
@@ -217,6 +218,41 @@ pub(super) struct Pours {
     pub(super) stats: Stats,
 }
 
+/// The finished fill that fabrication files are written from, live or frozen in a captured run;
+/// `None` for a board without zones.
+///
+/// # Errors
+///
+/// Refuses removed, pending and failed pours, and a fill that leaves out a zone because its net
+/// is unavailable.
+pub(super) fn ready_fill(view: BoardView<'_>, zone_fill: CapturedZoneFill) -> Result<Option<Arc<Fill>>, String> {
+    if view.zones().is_empty() {
+        return Ok(None);
+    }
+    let filled = match zone_fill {
+        CapturedZoneFill::Disabled => {
+            return Err("Copper pours are removed. Use Pour copper to fill the zones before generating fabrication outputs.".into());
+        }
+        CapturedZoneFill::Enabled(filled) => filled,
+    };
+    let fill = match filled {
+        Some(Ok(fill)) if fill.board == view.target => fill,
+        Some(Err(message)) => {
+            return Err(format!("Copper zones could not be poured: {message} Use Pour copper to try again. No fabrication files were generated."));
+        }
+        _ => {
+            return Err(
+                "Copper zones are not poured for the current board yet. Use Pour copper and let it finish before generating fabrication outputs."
+                    .into(),
+            );
+        }
+    };
+    if let Some(problem) = fill.problems.iter().find(|problem| matches!(problem.kind, ProblemKind::NetUnavailable | ProblemKind::Unavailable)) {
+        return Err(format!("A copper zone has no fill: {} No fabrication files were generated.", problem.message));
+    }
+    Ok(Some(fill))
+}
+
 impl Pours {
     /// Convert the board's copper zone fill (live or frozen in a captured run). A board without
     /// zones has no pours. Refuses, without writing anything, when pours were removed, when the
@@ -226,32 +262,7 @@ impl Pours {
     /// net and layer, the zone's UUID, the board location (mm) of the offending feature and the
     /// rule that failed, followed by [`min_width_advice`].
     pub(super) fn new(view: BoardView<'_>, zone_fill: CapturedZoneFill, frame: Frame, name: impl Fn(Uuid, Uuid) -> String) -> Result<Self, String> {
-        if view.zones().is_empty() {
-            return Ok(Self::default());
-        }
-        let filled = match zone_fill {
-            CapturedZoneFill::Disabled => {
-                return Err("Copper pours are removed. Use Pour copper to fill the zones before generating fabrication outputs.".into());
-            }
-            CapturedZoneFill::Enabled(filled) => filled,
-        };
-        let fill = match filled {
-            Some(Ok(fill)) if fill.board == view.target => fill,
-            Some(Err(message)) => {
-                return Err(format!(
-                    "Copper zones could not be poured: {message} Use Pour copper to try again. No fabrication files were generated."
-                ));
-            }
-            _ => {
-                return Err(
-                    "Copper zones are not poured for the current board yet. Use Pour copper and let it finish before generating fabrication outputs."
-                        .into(),
-                );
-            }
-        };
-        if let Some(problem) = fill.problems.iter().find(|problem| matches!(problem.kind, ProblemKind::NetUnavailable | ProblemKind::Unavailable)) {
-            return Err(format!("A copper zone has no fill: {} No fabrication files were generated.", problem.message));
-        }
+        let Some(fill) = ready_fill(view, zone_fill)? else { return Ok(Self::default()) };
         let cut_outs = cut_outs(view)?;
         let mut pours = Self::default();
         for zone in &fill.zones {

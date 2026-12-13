@@ -885,7 +885,9 @@ ASCII letters, digits or interior hyphens; no reserved device names),
 `gerber_layers` (up to 128 distinct non-nil layer UUIDs in authored order), and
 `drill` (boolean). Select at least one layer or drill. `assembly_layers` (boolean,
 default false) adds Gerber X3 assembly layers to the package; it is written only
-when true, so recipes without it keep their bytes. `origin` may specify a
+when true, so recipes without it keep their bytes. `test_netlist` (boolean, default
+false, written only when true) adds the
+[bare-board test netlist](../manufacturing/test-netlist.md). `origin` may specify a
 board-zero, outline-lower-left or bounded integer-nanometre point anchor; omitted
 means use the board origin. `assembly_profile` may name a non-nil profile UUID
 and positive `revision`. Layer and profile references record intent, not a

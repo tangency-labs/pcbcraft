@@ -83,6 +83,7 @@ pub mod setup;
 mod side_tests;
 pub mod silkscreen;
 pub mod slot;
+pub mod specctra;
 pub mod stitch;
 pub mod teardrop;
 pub mod test_points;
@@ -629,6 +630,17 @@ impl Board {
     #[cfg(test)]
     pub(crate) fn footprints_mut(&mut self) -> &mut [Footprint] {
         &mut self.footprints
+    }
+    /// Move every definition to `library` and repin every placement to it. For an import that
+    /// names its library once its definitions are final; item IDs must be unique on the board.
+    pub(crate) fn rename_library(&mut self, library: &str) {
+        for mut definition in std::mem::take(&mut self.definitions).into_values() {
+            library.clone_into(&mut Arc::make_mut(&mut definition).library);
+            self.definitions.insert(definition.key(), definition);
+        }
+        for footprint in self.footprints.iter_mut().filter(|footprint| footprint.library.is_some()) {
+            footprint.library = Some(library.to_owned());
+        }
     }
     /// Find an authored placement by its stable ID without resolving pads or connectivity.
     fn placement(&self, id: u64) -> Option<&Footprint> {

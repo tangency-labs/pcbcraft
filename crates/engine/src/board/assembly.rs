@@ -110,6 +110,20 @@ impl Session {
 /// Refuse a board whose placed parts no longer match the schematic: the BOM would then list
 /// parts the board does not carry, or packages it does not have. Update PCB resolves each.
 fn unsynchronized(project: &Project) -> Result<(), CommandError> {
+    let reasons = pending_parts(project);
+    if reasons.is_empty() {
+        return Ok(());
+    }
+    Err(CommandError::Unavailable(format!(
+        "The board does not match the schematic: {}. Apply Update PCB, then export the BOM and placement files again.",
+        reasons.join("; ")
+    )))
+}
+
+/// Why the board's parts differ from the schematic, one phrase per kind of difference, such as
+/// `R2 removed from the schematic or kept off the board`. Empty when Update PCB would neither
+/// remove a part nor change a package or pad map. Nets are not compared.
+pub(super) fn pending_parts(project: &Project) -> Vec<String> {
     let assignments = project.package_assignments();
     let [mut removed, mut package, mut mapping] = [Vec::new(), Vec::new(), Vec::new()];
     for footprint in project.board.footprints() {
@@ -153,13 +167,7 @@ fn unsynchronized(project: &Project) -> Result<(), CommandError> {
             reasons.push(format!("{} {reason}", natural_list(references)));
         }
     }
-    if reasons.is_empty() {
-        return Ok(());
-    }
-    Err(CommandError::Unavailable(format!(
-        "The board does not match the schematic: {}. Apply Update PCB, then export the BOM and placement files again.",
-        reasons.join("; ")
-    )))
+    reasons
 }
 
 /// The most custom-field cells one BOM may hold: 2048 parts with 2048 distinct custom fields.
