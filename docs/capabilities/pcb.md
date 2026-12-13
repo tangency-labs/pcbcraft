@@ -111,15 +111,17 @@
   `width_nm` (plus `gap_nm` for differential topologies), `inverse_width` requires `target_z0_milliohm` for
   single-ended topologies or `gap_nm` and `target_zdiff_milliohm` for differential topologies, and
   `inverse_gap` requires a differential topology with `width_nm` and `target_zdiff_milliohm`. A missing
-  or invalid request parameter, such as `width_nm` in `forward` mode or an inverse target, is refused
-  with an invalid-parameters error naming it. Missing or ambiguous stackup, material or cover inputs
-  return `missing_input` with `reasons`, structured `missing_inputs` and no `estimate`. A request gives
-  either `cross_section` or `signal_layer`, `reference_layers` and `topology`, never both; the published
-  schema states the two forms. Surface microstrip requires an outer signal layer; stripline references
-  must bracket the signal. Each reference must be separated from the signal by exactly one dielectric
-  gap and no copper. Stripline provenance identifies each reference and gap by physical side, with
-  separate heights; symmetric stripline requires equal heights. Crossed spans and embedded microstrip
-  (which needs the other side's dielectric model) do not reach a solver. Even with complete supported
+  or invalid request parameter, such as `width_nm` in `forward` mode, an inverse target, or an
+  unknown copper layer UUID, is refused with an invalid-parameters error naming it. Missing or
+  ambiguous stackup, material or cover inputs return `missing_input` with `reasons`, structured
+  `missing_inputs` and no `estimate`. A request gives either `cross_section` or `signal_layer`,
+  `reference_layers` and `topology`, never both; the published schema states the two forms. Surface
+  microstrip requires an outer signal layer; stripline references must bracket the signal. Each
+  reference must be separated from the signal by exactly one dielectric gap and no copper. Stripline
+  provenance identifies each reference and gap by physical side, with separate heights; symmetric
+  stripline requires equal heights. Stack geometries that break those rules, crossed spans and
+  embedded microstrip (which needs the other side's dielectric model) return `unsupported` with
+  `reasons`, no `estimate` or `cross_section`, and never reach a solver. Even with complete supported
   inputs, the command currently returns `unsupported`: this interface does not yet ship a numeric
   solver. A complete result returns the typed `cross_section` it used: signal copper thickness, Dk, one
   dielectric span per reference side, and for surface topologies the cover. Pass that `cross_section`

@@ -141,7 +141,7 @@ pub enum CalculationStatus {
     External,
     /// A needed stackup, material or cover input is missing or ambiguous; `reasons` and `missing_inputs` name each one.
     MissingInput,
-    /// The inputs are complete but the method does not cover them; `reasons` says why.
+    /// The structure, stack geometry or section is not covered by the interface or method; `reasons` says why.
     Unsupported,
 }
 
@@ -618,15 +618,11 @@ impl ProvenanceInputs {
     }
 }
 
-/// Classification of a missing, unspecified or ambiguous stack input.
+/// Classification of a missing, unspecified or ambiguous stackup, material or cover input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnresolvedReason {
     MissingBoardSetup,
-    UnknownCopperLayer,
-    InvalidLayerOrder,
-    UnsupportedReferenceSpan,
-    UnsupportedTopologyGeometry,
     MissingCopperThickness,
     MissingDielectricThickness,
     MissingDielectricConstruction,
@@ -1115,30 +1111,22 @@ struct ReferenceSpan {
 }
 
 /// Resolve each adjacent reference gap without crossing a copper stratum or discarding stack geometry.
-fn reference_spans_for_request(setup: &BoardSetup, request: &ImpedanceRequest, unresolved: &mut Vec<UnresolvedInput>) -> Vec<ReferenceSpan> {
+/// Returns `InvalidParams` when a layer UUID is not a copper stratum on the board, and records
+/// stack-order or geometry mismatches in `unsupported_reasons`.
+fn reference_spans_for_request(
+    setup: &BoardSetup,
+    request: &ImpedanceRequest,
+    unsupported_reasons: &mut Vec<String>,
+) -> Result<Vec<ReferenceSpan>, CommandError> {
     let Some(signal_idx) = copper_stratum_index(setup, request.signal_layer) else {
-        unresolved.push(UnresolvedInput {
-            kind: UnresolvedReason::UnknownCopperLayer,
-            stratum_id: Some(request.signal_layer),
-            material: None,
-            detail: "signal_layer is not a copper stratum in the board stackup".to_owned(),
-        });
-        return Vec::new();
+        return Err(CommandError::InvalidParams("signal_layer is not a copper stratum in the board stackup".into()));
     };
     let mut ref_indices = Vec::with_capacity(request.reference_layers.len());
     for &reference in &request.reference_layers {
-        match copper_stratum_index(setup, reference) {
-            Some(index) => ref_indices.push((index, reference)),
-            None => unresolved.push(UnresolvedInput {
-                kind: UnresolvedReason::UnknownCopperLayer,
-                stratum_id: Some(reference),
-                material: None,
-                detail: "reference layer is not a copper stratum in the board stackup".to_owned(),
-            }),
-        }
-    }
-    if ref_indices.len() != request.reference_layers.len() {
-        return Vec::new();
+        let Some(index) = copper_stratum_index(setup, reference) else {
+            return Err(CommandError::InvalidParams("reference_layers contains a layer that is not a copper stratum in the board stackup".into()));
+        };
+        ref_indices.push((index, reference));
     }
     ref_indices.sort_unstable_by_key(|&(index, _)| index);
     let strata = &setup.stackup().strata;
@@ -1154,41 +1142,27 @@ fn reference_spans_for_request(setup: &BoardSetup, request: &ImpedanceRequest, u
         _ => None,
     };
     if let Some(detail) = invalid_order {
-        unresolved.push(UnresolvedInput {
-            kind: UnresolvedReason::InvalidLayerOrder,
-            stratum_id: Some(request.signal_layer),
-            material: None,
-            detail: detail.to_owned(),
-        });
-        return Vec::new();
+        unsupported_reasons.push(detail.to_owned());
+        return Ok(Vec::new());
     }
     if request.topology == Topology::EmbeddedMicrostrip {
-        unresolved.push(UnresolvedInput {
-            kind: UnresolvedReason::UnsupportedTopologyGeometry,
-            stratum_id: Some(request.signal_layer),
-            material: None,
-            detail: "embedded microstrip requires modelling the dielectric on the non-reference side of the signal".to_owned(),
-        });
-        return Vec::new();
+        unsupported_reasons.push("embedded microstrip requires modelling the dielectric on the non-reference side of the signal".to_owned());
+        return Ok(Vec::new());
     }
 
     let mut spans = Vec::with_capacity(ref_indices.len());
+    let span_msg = "a reference span must contain exactly one dielectric gap and no intervening copper";
     for (index, reference_layer) in ref_indices {
         let low = signal_idx.min(index);
         let high = signal_idx.max(index);
         if let [Stratum::Dielectric { .. }] = &strata[low + 1..high] {
             let side = if index < signal_idx { ReferenceSide::Front } else { ReferenceSide::Back };
             spans.push(ReferenceSpan { gap_index: low + 1, reference_layer, side });
-        } else {
-            unresolved.push(UnresolvedInput {
-                kind: UnresolvedReason::UnsupportedReferenceSpan,
-                stratum_id: Some(reference_layer),
-                material: None,
-                detail: "a reference span must contain exactly one dielectric gap and no intervening copper".to_owned(),
-            });
+        } else if !unsupported_reasons.iter().any(|reason| reason == span_msg) {
+            unsupported_reasons.push(span_msg.to_owned());
         }
     }
-    spans
+    Ok(spans)
 }
 
 /// Inspect one dielectric stratum for thickness, pinned material reference and explicit Dk report.
@@ -1343,6 +1317,36 @@ fn missing_input_result(
     }
 }
 
+/// Construct an `unsupported` result for stack geometry the interface cannot model, carrying
+/// provenance, human-readable reasons and no `estimate`, `cross_section` or `missing_inputs`.
+fn unsupported_stack_result(
+    topology: Topology,
+    trial: Trial,
+    solver: &dyn ImpedanceSolver,
+    inputs: ProvenanceInputs,
+    reasons: Vec<String>,
+) -> ImpedanceResult {
+    let status = CalculationStatus::Unsupported;
+    let (unverified, label) = status.label();
+    ImpedanceResult {
+        version: REPORT_VERSION,
+        board: None,
+        status,
+        reasons,
+        unverified,
+        label: label.to_owned(),
+        topology,
+        inputs,
+        method: reported_method(solver),
+        requested_model: None,
+        estimate: None,
+        cross_section: None,
+        section_source: SectionSource::BoardStackup,
+        trial,
+        missing_inputs: Vec::new(),
+    }
+}
+
 /// A finite, strictly positive real number.
 fn positive_finite(value: Option<f64>) -> Option<f64> {
     value.filter(|number| number.is_finite() && *number > 0.)
@@ -1459,7 +1463,7 @@ fn resolve_cover(setup: &BoardSetup, request: &ImpedanceRequest, unresolved: &mu
     let side = match copper_stratum_index(setup, request.signal_layer) {
         Some(0) => Side::Front,
         Some(index) if index + 1 == setup.stackup().strata.len() => Side::Back,
-        // An inner or unknown signal layer is already reported as missing_input; no mask applies.
+        // An inner signal layer is already reported as unsupported; no mask applies.
         _ => return (None, requested_cover(request)),
     };
     let side_name = if side == Side::Front { "front" } else { "back" };
@@ -1503,7 +1507,11 @@ fn resolve_cover(setup: &BoardSetup, request: &ImpedanceRequest, unresolved: &mu
 /// mixed-ply dielectric gaps with no combining rule and a missing cover height or Dk over a surface
 /// signal return `CalculationStatus::MissingInput` with `reasons`, structured `missing_inputs`,
 /// `inputs` provenance (including any known cover value and its source), and no `estimate` or
-/// `cross_section`. A complete result carries the cross-section; pass it to
+/// `cross_section`. Unknown copper layer UUIDs return `CommandError::InvalidParams`. Stack
+/// geometries the interface cannot model (wrong layer order for the topology, reference spans
+/// crossing copper, embedded microstrip, or unequal heights for symmetric stripline) return
+/// `CalculationStatus::Unsupported` with `reasons`, no `estimate`, no `cross_section` and no
+/// solver call. A complete result carries the cross-section; pass it to
 /// [`calculate_cross_section`] to try another width or gap without resolving the stackup again.
 /// The supplied solver determines the method; the optional request preference is reported
 /// separately and never selects the solver.
@@ -1538,6 +1546,9 @@ pub fn calculate_impedance(
         return Ok(result);
     };
 
+    let mut unsupported_reasons = Vec::new();
+    let spans = reference_spans_for_request(setup, request, &mut unsupported_reasons)?;
+
     let signal_copper = setup.copper(request.signal_layer);
     let signal_copper_finished = signal_copper.and_then(|facts| facts.finished);
     let signal_copper_thickness_nm = signal_copper_finished.map(|t| t.thickness_nm);
@@ -1552,7 +1563,6 @@ pub fn calculate_impedance(
         });
     }
 
-    let spans = reference_spans_for_request(setup, request, &mut unresolved);
     let mut strata_ids = vec![request.signal_layer];
     strata_ids.extend_from_slice(&request.reference_layers);
     let mut dielectric_gaps = Vec::with_capacity(spans.len());
@@ -1568,12 +1578,8 @@ pub fn calculate_impedance(
         && let (Some(front_nm), Some(back_nm)) = (front.thickness_nm, back.thickness_nm)
         && front_nm != back_nm
     {
-        unresolved.push(UnresolvedInput {
-            kind: UnresolvedReason::UnsupportedTopologyGeometry,
-            stratum_id: Some(request.signal_layer),
-            material: None,
-            detail: "symmetric stripline requires equal signal-to-reference heights; use asymmetric_stripline for unequal heights".to_owned(),
-        });
+        unsupported_reasons
+            .push("symmetric stripline requires equal signal-to-reference heights; use asymmetric_stripline for unequal heights".to_owned());
     }
 
     let mut resolved_dk: Option<u32> = None;
@@ -1671,6 +1677,12 @@ pub fn calculate_impedance(
         dielectric_gaps,
         selector: Some(request.selector.clone()),
     };
+
+    if !unsupported_reasons.is_empty() {
+        let mut result = unsupported_stack_result(request.topology, trial, solver, provenance, unsupported_reasons);
+        result.requested_model.clone_from(&request.model);
+        return Ok(result);
+    }
 
     let reference_spans: Option<Vec<_>> =
         provenance.dielectric_gaps.iter().map(|gap| Some(CrossSectionSpan { side: gap.side, dielectric_thickness_nm: gap.thickness_nm? })).collect();

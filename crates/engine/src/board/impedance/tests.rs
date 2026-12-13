@@ -766,33 +766,73 @@ fn differential_inverse_width_positive_dimensions_and_u32_report_index_bounds() 
 }
 
 /// Inner surface signals, crossed copper, non-bracketing stripline references and geometries
-/// this interface cannot represent never reach the numeric solver, even with complete materials.
+/// this interface cannot represent return `unsupported` (never `missing_input`) and never reach
+/// the numeric solver, while unknown copper layer UUIDs return `InvalidParams`.
 #[test]
 fn invalid_reference_geometry_never_reaches_numeric_solver() {
-    let session = complete_stack(4);
-    let setup = session.project().unwrap().board_setup().unwrap();
-    let layers = copper_layers(setup);
+    let mut session = complete_stack(4);
+    let setup = session.project().unwrap().board_setup().unwrap().clone();
+    let layers = copper_layers(&setup);
     let solver = RecordingSolver::default();
     for (topology, signal, references, reason) in [
-        (Topology::SurfaceMicrostrip, 0, vec![3], UnresolvedReason::UnsupportedReferenceSpan),
-        (Topology::SurfaceMicrostrip, 1, vec![0], UnresolvedReason::InvalidLayerOrder),
-        (Topology::EdgeCoupledMicrostrip, 1, vec![0], UnresolvedReason::InvalidLayerOrder),
-        (Topology::AsymmetricStripline, 1, vec![0, 3], UnresolvedReason::UnsupportedReferenceSpan),
-        (Topology::AsymmetricStripline, 0, vec![1, 2], UnresolvedReason::InvalidLayerOrder),
-        (Topology::EmbeddedMicrostrip, 1, vec![0], UnresolvedReason::UnsupportedTopologyGeometry),
-        (Topology::SymmetricStripline, 1, vec![0, 2], UnresolvedReason::UnsupportedTopologyGeometry),
+        (Topology::SurfaceMicrostrip, 0, vec![3], "no intervening copper"),
+        (Topology::SurfaceMicrostrip, 1, vec![0], "outer copper layer"),
+        (Topology::EdgeCoupledMicrostrip, 1, vec![0], "outer copper layer"),
+        (Topology::AsymmetricStripline, 1, vec![0, 3], "no intervening copper"),
+        (Topology::AsymmetricStripline, 0, vec![1, 2], "strictly between the two reference layers"),
+        (Topology::EmbeddedMicrostrip, 0, vec![1], "inner copper layer"),
+        (Topology::EmbeddedMicrostrip, 1, vec![0], "non-reference side of the signal"),
+        (Topology::SymmetricStripline, 1, vec![0, 2], "equal signal-to-reference heights"),
     ] {
         let request = forward_request(layers[signal], references.into_iter().map(|i| layers[i]).collect(), topology);
-        let reply = calculate_impedance(Some(setup), &request, &solver).unwrap();
-        assert_eq!(reply.status, CalculationStatus::MissingInput, "{topology:?}");
+        let reply = calculate_impedance(Some(&setup), &request, &solver).unwrap();
+        assert_eq!(reply.status, CalculationStatus::Unsupported, "{topology:?}");
         assert!(reply.estimate.is_none());
-        assert!(reply.missing_inputs.iter().any(|entry| entry.kind == reason), "{reply:?}");
+        assert!(reply.cross_section.is_none());
+        assert!(reply.missing_inputs.is_empty(), "{reply:?}");
+        assert!(reply.reasons.iter().any(|text| text.contains(reason)), "{reply:?}");
+    }
+    assert!(solver.0.borrow().is_empty());
+
+    // Through the command route, unsupported stack geometry also reports `unsupported` with
+    // `reasons` and omits `estimate`, `cross_section` and `missing_inputs`.
+    let inner_surface = forward_request(layers[1], vec![layers[0]], Topology::SurfaceMicrostrip);
+    let cmd_reply = session.execute(CALCULATE_IMPEDANCE, &serde_json::to_value(&inner_surface).unwrap()).unwrap();
+    assert_eq!(cmd_reply["impedance"]["status"], "unsupported");
+    assert!(cmd_reply["impedance"].get("estimate").is_none());
+    assert!(cmd_reply["impedance"].get("cross_section").is_none());
+    assert!(cmd_reply["impedance"].get("missing_inputs").is_none());
+    assert!(cmd_reply["impedance"]["reasons"].as_array().is_some_and(|reasons| !reasons.is_empty()));
+
+    // Unknown copper layer UUIDs are refused as `InvalidParams`, naming the offending field.
+    let unknown = Uuid::from_u128(0xdead_beef);
+    for (request, field) in [
+        (forward_request(unknown, vec![layers[1]], Topology::SurfaceMicrostrip), "signal_layer"),
+        (forward_request(layers[0], vec![unknown], Topology::SurfaceMicrostrip), "reference_layers"),
+    ] {
+        let err = calculate_impedance(Some(&setup), &request, &solver).unwrap_err();
+        assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.contains(field)), "{err:?}");
+        let cmd_err = session.execute(CALCULATE_IMPEDANCE, &serde_json::to_value(&request).unwrap()).unwrap_err();
+        assert!(matches!(cmd_err, CommandError::InvalidParams(ref msg) if msg.contains(field)), "{cmd_err:?}");
+    }
+    assert!(solver.0.borrow().is_empty());
+
+    // Even when cover/material data is also missing, unsupported stack geometry still reports
+    // `unsupported` rather than `missing_input`, matching `pcb.estimate_impedance`.
+    let unmasked = stack_with_masks(4, false);
+    let unmasked_setup = unmasked.project().unwrap().board_setup().unwrap();
+    let unmasked_layers = copper_layers(unmasked_setup);
+    for (signal, reference) in [(1, 0), (0, 3)] {
+        let req = forward_request(unmasked_layers[signal], vec![unmasked_layers[reference]], Topology::SurfaceMicrostrip);
+        let reply = calculate_impedance(Some(unmasked_setup), &req, &solver).unwrap();
+        assert_eq!(reply.status, CalculationStatus::Unsupported, "{signal}->{reference}");
+        assert!(reply.estimate.is_none() && reply.cross_section.is_none() && reply.missing_inputs.is_empty());
     }
     assert!(solver.0.borrow().is_empty());
 
     // The same stack supports surface microstrip on its back face with the adjacent reference.
     let back_surface = forward_request(layers[3], vec![layers[2]], Topology::SurfaceMicrostrip);
-    let valid = calculate_impedance(Some(setup), &back_surface, &solver).unwrap();
+    let valid = calculate_impedance(Some(&setup), &back_surface, &solver).unwrap();
     assert_eq!(valid.estimate.as_ref().and_then(|est| est.z0_ohms), Some(50.0));
     assert_eq!(solver.0.borrow()[0][0].side, ReferenceSide::Front);
 }
