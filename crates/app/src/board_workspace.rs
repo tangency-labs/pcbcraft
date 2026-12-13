@@ -472,6 +472,15 @@ impl PcbApp {
                 active: self.views.active.board.tracks.radius.active && !self.views.active.board.tracks.radius.guided,
                 menu_check: None,
             },
+            RibbonTool {
+                icon: ToolIcon::Track,
+                label: "Side by side",
+                description: "Route several nets next to each other along one line",
+                shortcut: "",
+                enabled: enabled && self.can_route() && !editing,
+                active: self.views.active.board.tracks.bundle.active,
+                menu_check: None,
+            },
             planned(ToolIcon::Pair, "Pair", "Route differential pairs (planned)"),
             planned(ToolIcon::Tune, "Tune", "Tune track length (planned)"),
         ];
@@ -487,6 +496,7 @@ impl PcbApp {
             }
             Some(3) => self.start_circle_route(),
             Some(4) => self.start_radius_route(),
+            Some(5) => self.start_bundle_route(),
             _ => {}
         }
     }
@@ -521,6 +531,11 @@ impl PcbApp {
                 let toggle = settings::checkbox(ui, "Follow circles with Alt", "Follow circles with Alt", &mut state.tracks.auto_follow_circle);
                 pcbcraft_chrome::automation::publish(ui, &toggle, "router:auto_follow_circle");
             });
+            if state.tracks.bundle.active {
+                ui.add_enabled_ui(enabled && !state.tracks.committing(), |ui| state.tracks.bundle.controls(ui, unit));
+                close = controls::named_button(ui, true, "Close", "router:bundle:close").clicked();
+                return;
+            }
             if state.tracks.radius.active {
                 ui.add_enabled_ui(enabled && !state.tracks.committing(), |ui| state.tracks.radius.controls(ui, unit));
                 if controls::named_button(ui, true, "Close", if state.tracks.radius.guided { "router:guide:close" } else { "router:radius:close" })
@@ -1177,6 +1192,26 @@ impl PcbApp {
             self.views.active.board.router_settings_open = true;
             self.views.active.board.router_settings_collapsed = false;
         }
+    }
+
+    /// Start routing several nets side by side on the active copper layer.
+    pub(super) fn start_bundle_route(&mut self) {
+        if self.views.active.board.tracks.committing()
+            || self.views.active.workspace != Workspace::Board
+            || self.views.active.board.editing_footprint()
+            || !self.can_route()
+        {
+            return;
+        }
+        let board = &mut self.views.active.board;
+        board.drawing.cancel();
+        board.zones.cancel();
+        board.measure.cancel();
+        board.dimension.cancel();
+        board.tracks.cancel();
+        board.tracks.bundle.active = true;
+        board.router_settings_open = true;
+        board.router_settings_collapsed = false;
     }
 
     /// Start the optional explicit-radius arc construction tool.

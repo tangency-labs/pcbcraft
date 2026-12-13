@@ -3223,7 +3223,7 @@ impl PcbApp {
             }
             self.views.active.board.tracks.connected_requested = self.keymap.consume(ctx, keymap::BOARD_SELECT_CONNECTED);
             self.views.active.board.tracks.drag_segment_requested = self.keymap.consume(ctx, keymap::BOARD_DRAG_TRACK);
-            if self.views.active.board.tracks.tool {
+            if self.views.active.board.tracks.tool || self.views.active.board.tracks.bundle.active {
                 let tracks = &mut self.views.active.board.tracks;
                 tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter));
                 tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));

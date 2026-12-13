@@ -153,8 +153,8 @@
   [Differential pairs](../pcb/route-planning.md#differential-pairs).
 - `pcb.route_bundle` routes 2 to 32 nets side by side along a 45° centerline at a constant gap,
   from pads, vias or track ends and optionally out to matching ends, in one undo step. Orders
-  that would cross, too-tight bends and copper within clearance are refused. No canvas tool or
-  layer changes yet. See
+  that would cross, too-tight bends and copper within clearance are refused. **Route → Side by
+  side** draws it on the canvas, without choosing ends. No layer changes yet. See
   [Several nets side by side](../pcb/route-planning.md#several-nets-side-by-side).
 - `pcb.route_quality_report` lists, per net, routed length against the pads' minimum spanning
   distance, closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay on one

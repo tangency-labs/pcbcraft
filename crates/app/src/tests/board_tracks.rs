@@ -1,6 +1,7 @@
 //! Track routing exercises real canvas input and the same transactions used by MCP.
 use super::*;
 use pcbcraft_engine as engine;
+mod bundle;
 #[path = "../../../engine/examples/demo_support/circular_guide.rs"]
 mod guide_fixture;
 use pcbcraft_engine::{

@@ -15,7 +15,7 @@ const CAPTURE: &[(&str, usize, &[&str])] = &[
 /// PCB Layout groups in the same form; Modify's alignment entries are left out.
 const LAYOUT: &[(&str, usize, &[&str])] = &[
     ("Place", 2, &["Footprint", "Zone"]),
-    ("Route", 3, &["Track", "Via", "Router Settings", "Follow circle", "Radius track", "Pair", "Tune"]),
+    ("Route", 3, &["Track", "Via", "Router Settings", "Follow circle", "Radius track", "Side by side", "Pair", "Tune"]),
     ("Board", 5, &["Update PCB", "Setup", "Pour copper", "Remove pours", "Output Setup"]),
     ("Clipboard", 2, &["Copy", "Paste", "Cut", "Paste Options…", "Duplicate"]),
     ("Modify", 3, &["Move", "Rotate", "Flip", "Delete", "Merge Tracks"]),
@@ -145,6 +145,29 @@ fn radius_routing_has_named_controls_in_both_themes() {
         click_handle(&mut h, "router:guide:side");
         click_handle(&mut h, "router:guide:side:inside");
         click_handle(&mut h, "router:guide:close");
+    }
+}
+
+/// Routing nets side by side, its gap field and Close are reachable by name in both themes.
+#[test]
+fn bundle_routing_has_named_controls_in_both_themes() {
+    for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {
+        let mut h = ready_board();
+        h.state_mut().preferences.theme = theme;
+        h.set_size(egui::vec2(700., 850.));
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::INITIALIZE_BOARD_SETUP,
+            &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}),
+        );
+        h.run();
+        h.get_by_label("Activate layer Top").click();
+        h.run();
+        click_handle(&mut h, "toolbar:Route:Side by side");
+        assert!(h.state().views.active.board.tracks.bundle.active);
+        click_handle(&mut h, "router:bundle:gap");
+        click_handle(&mut h, "router:bundle:close");
+        assert!(!h.state().views.active.board.router_settings_open);
     }
 }
 

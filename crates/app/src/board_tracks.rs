@@ -49,6 +49,7 @@ impl DragPolicy {
 }
 
 use drag::{ClearanceStop, DragBoundary, DragDrop};
+mod bundle;
 mod planning;
 mod preparation;
 mod radius;
@@ -273,6 +274,8 @@ pub(super) struct State {
     via_diameter_override: Option<i64>,
     via_drill_override: Option<i64>,
     pub(super) radius: radius::Radius,
+    /// Routing several nets side by side.
+    pub(super) bundle: bundle::Bundle,
     /// Enabled by default with a view-local opt-out; Ctrl retains free-position behavior.
     pub(super) auto_follow_circle: bool,
     auto_follow_suppressed: bool,
@@ -342,6 +345,7 @@ impl Default for State {
             via_diameter_override: None,
             via_drill_override: None,
             radius: Default::default(),
+            bundle: Default::default(),
             auto_follow_circle: true,
             auto_follow_suppressed: false,
             auto_follow_released: false,
@@ -643,6 +647,8 @@ impl State {
     pub(super) fn cancel(&mut self) {
         self.radius.reset();
         self.radius.active = false;
+        self.bundle.reset();
+        self.bundle.active = false;
         self.last_route_head = None;
         self.snap = None;
         self.last_preview = None;
@@ -666,6 +672,10 @@ impl State {
     /// Escape drops an unfinished route first, then exits the tool, then clears the selection.
     /// Returns false when there was nothing to escape.
     pub(super) fn escape(&mut self) -> bool {
+        if self.bundle.active {
+            self.preparation.cancel();
+            return self.bundle.escape();
+        }
         if self.radius.active {
             self.preparation.cancel();
             self.planning.cancel();
@@ -767,6 +777,7 @@ impl State {
     /// Whether a tool, unfinished route or accepted pending commit owns canvas input.
     pub(super) fn busy(&self) -> bool {
         self.radius.active
+            || self.bundle.active
             || self.tool
             || self.via_tool
             || self.draft.is_some()
@@ -1070,7 +1081,6 @@ fn leg(a: Point, b: Point, diagonal_first: bool) -> Vec<Point> {
 }
 
 /// Extend fixed vertices with a leg, skipping repeated points.
-#[cfg(test)]
 fn extended(points: &[Point], to: Point, diagonal_first: bool) -> Vec<Point> {
     let mut path = points.to_vec();
     if let Some(&last) = points.last() {
@@ -1333,6 +1343,10 @@ pub(super) fn interact(
 ) -> Interaction {
     state.sync_rules(view);
     state.sync_snap_source(source);
+    if state.bundle.active {
+        let keys = state.take_key_requests();
+        return bundle::interact(ui, response, camera, state, radius::Input { view, active, hidden, source, enabled, popup_suspended }, &keys);
+    }
     match state.auto_circle(ui, response, camera, radius::Input { view, active, hidden, source, enabled, popup_suspended }) {
         Ok(true) => {
             state.take_key_requests();
@@ -2710,6 +2724,10 @@ pub(super) fn paint_draft(
     active: Option<&str>,
     appearance: &Appearance,
 ) {
+    if state.bundle.active {
+        bundle::paint(painter, response, camera, view, state, appearance);
+        return;
+    }
     if state.radius.active {
         radius::paint(painter, response, camera, view, state, appearance);
         if !state.radius.approaching() && state.draft.is_none() {

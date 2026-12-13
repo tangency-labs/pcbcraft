@@ -633,6 +633,20 @@ a path.
   straight one. The 45° legs go next to the pads, or next to the bundle when the pads are closer
   together than the tracks.
 
+On the canvas, choose **PCB Layout → Layout → Route → Side by side**:
+
+1. Click a pad, via or track end on each net, on the active copper layer. Click one again to
+   drop it. Two nets is the least.
+2. Set **Gap between tracks** in Router Settings. It starts at the board's clearance.
+3. Click empty board in front of the nets, then click at each corner. The preview shows every
+   track. `/` swaps which leg of a corner runs at 45°, and Backspace takes back the last step.
+4. Double-click, or press Enter, to place all the tracks in one undo step.
+
+Escape or a right-click drops the line, then the nets, then leaves the tool. A refused route
+turns to the collision color, and a click reports why. The tool places tracks through
+`pcb.route_bundle` and stops them beside the last point; routing on to matching ends needs the
+command's `ends`.
+
 For a row of pads, start the centerline in front of the row and run it away from the pads. A
 centerline that runs along the row has every start at the same place across the route, and is
 usually refused because the tracks would cross neighbouring pads.
@@ -645,8 +659,8 @@ tracks then pass the same checks as `pcb.add_tracks`, and `dry_run` runs all of 
 changing anything.
 
 `length_spread_nm` is the difference between the longest and the shortest track; even it out
-with [Length tuning](length-tuning.md). Not yet covered: a canvas tool and layer changes within
-the bundle. Two nets of a differential pair belong in [`pcb.route_pair`](#differential-pairs).
+with [Length tuning](length-tuning.md). Not yet covered: layer changes within the
+bundle. Two nets of a differential pair belong in [`pcb.route_pair`](#differential-pairs).
 
 ## Measurement
 

@@ -110,8 +110,8 @@ zone. The next refill, the ratsnest and DRC show any connection lost that way.
 
 | Key | Action | Conditions |
 | --- | --- | --- |
-| Enter | Finish | While routing: commits the route draft as drawn — unlike the schematic wire tool, no pointer target is needed. While drawing a zone or graphic-line outline: closes the shape |
-| Backspace | Undo last step | While routing: undoes a via at the last corner first, then the corner itself; with no draft, does nothing. In zone/drawing outlines: removes the last point |
+| Enter | Finish | While routing: commits the route draft as drawn — unlike the schematic wire tool, no pointer target is needed. While routing nets side by side: places all the tracks to the pointer. While drawing a zone or graphic-line outline: closes the shape |
+| Backspace | Undo last step | While routing: undoes a via at the last corner first, then the corner itself; with no draft, does nothing. While routing nets side by side: takes back the last corner, or the last picked net. In zone/drawing outlines: removes the last point |
 | Slash | Flip track posture | While the route tool is armed, swaps the bend direction of future corners |
 | Shift+Click | Place next section | While routing, places only the first previewed track section and keeps routing from its end (with one previewed section, matches a click). Holding **Shift** (or hovering the **Place next section** button) dims preview sections 2+ and their clearance bands to ~32% opacity; keeping **Shift** held steps section-by-section without double-click finish. Physical Ctrl still counts — **Ctrl+Shift+Click** bypasses the grid while placing only the first section |
 | V | Place via mid-route | While routing with the pointer on the canvas, drops a via at the pointer and switches to the paired layer |
