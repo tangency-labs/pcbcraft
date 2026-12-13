@@ -443,6 +443,38 @@ fn field(ui: &mut egui::Ui, label: &str, text: &mut String, handle: String) -> e
 mod tests {
     use super::*;
 
+    /// Only texts the form has listed are replaced: once the search or a row changes, there is
+    /// nothing to apply until the list is brought up to date.
+    #[test]
+    fn a_change_after_the_search_stops_the_replacement() {
+        let mut app = PcbApp::default();
+        app.run("project.new", &json!({"name":"Labels"}));
+        for (row, name) in ["CLK_A", "CLK_B"].into_iter().enumerate() {
+            let params = json!({"name":name,"style":"local","x_nm":0,"y_nm":row as i64 * 5_080_000,"expected_revision":app.session.revision()});
+            app.run("schematic.place_net_label", &params);
+        }
+        assert_eq!(app.message, None);
+        app.begin_replace_text();
+        let Dialog::ReplaceText(mut edit) = std::mem::replace(&mut app.dialog, Dialog::None) else { panic!("no form") };
+        let project = app.session.project().unwrap();
+        (edit.find, edit.replace) = ("CLK".into(), "SCK".into());
+        assert_eq!(edit.request(), None, "nothing is listed yet");
+        edit.refresh(project);
+        assert_eq!(edit.request().unwrap()["items"].as_array().unwrap().len(), 2);
+
+        edit.replace.push('X');
+        assert_eq!(edit.request(), None);
+        edit.refresh(project);
+        assert_eq!(edit.request().unwrap()["replace"], "SCKX");
+
+        let Some(Ok(found)) = &edit.found else { panic!("{:?}", edit.found) };
+        let row = found.matches[0].address.clone();
+        edit.cleared.insert(row);
+        assert_eq!(edit.request(), None);
+        edit.refresh(project);
+        assert_eq!(edit.request().unwrap()["items"].as_array().unwrap().len(), 1);
+    }
+
     /// A long note shows the line that changes, from shortly before the change.
     #[test]
     fn excerpts_show_the_first_difference() {
