@@ -20,6 +20,10 @@
   and coordinate frame of the Gerber X2 and Excellon files, listed in the ZIP manifest, and
   reviewed in Manufacturing as **Top assembly** and **Bottom assembly** next to the bare-board
   files. See [fabrication through MCP](../manufacturing/fabrication-mcp.md#generate-fabrication-files).
+- **Bare-board test netlist** (IPC-D-356A) as an option of the same recipe and configuration: one
+  record per pad, via and unplated hole with its net, position, size, side and mask state. It is
+  refused while the board and schematic differ. See
+  [Bare-board test netlist](../manufacturing/test-netlist.md).
 - **Assembly drawings** from **Output Setup** and through [`pcb.export_assembly_drawing`](../manufacturing/assembly-drawings.md):
   one vector PDF with a page per side with parts, showing the board outline, that side's fabrication
   outlines, reference designators as searchable text and notes from one chosen User layer. The bottom
