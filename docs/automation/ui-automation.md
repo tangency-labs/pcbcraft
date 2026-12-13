@@ -157,7 +157,11 @@ remain visible as disabled fields.
 Net Classes pages use `net_classes:VIEW_ID:page:KEY`, with `classes`,
 `net`, and `voltage` as page keys. If the page chooser is used, open
 `net_classes:VIEW_ID:page` first. Class definitions are scoped to their
-class ID or `new` while drafting. Net and voltage choices use their
+class ID or `new` while drafting. Zone connection rows add
+`net_classes:VIEW_ID:definition:CLASS:thermal:SETTING:enabled` and `:value`,
+with `connection`, `thermal_gap_nm` and `spoke_width_nm` as settings; open the
+connection value to reach `:value:thermal`, `:value:solid` and `:value:none`.
+Net and voltage choices use their
 electrical identities. Discover the exact handles with `ui.handles` after
 opening each chooser. From the standalone Rules modal, `net_classes:VIEW_ID:pairs`
 opens Differential pairs, which exposes `differential_pairs:VIEW_ID:filter`,
@@ -266,7 +270,7 @@ and `:reset`. The reference chooser publishes `part_reference_picker:search`,
 `part_reference_picker:choice:LIBRARY/ID/rREVISION`.
 
 Open File with `menu:File`. Its actions include `file:project.rename`,
-`file:save_as`, and `file:close_project`. Open `file:layouts` to discover
+`file:import_artwork`, `file:save_as`, and `file:close_project`. Open `file:layouts` to discover
 `file:layouts:LAYOUT_ID` entries. Open an entry to discover actions such as
 `file:layouts:LAYOUT_ID:activate` and `file:layouts:LAYOUT_ID:rename`.
 

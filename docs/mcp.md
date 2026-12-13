@@ -229,6 +229,10 @@ landings and connectivity changes; a move that joins, splits or renames a net ne
 `allow_connectivity_change: true`. See
 [align and distribute symbols](schematic/align-distribute.md).
 
+`schematic.place_fields` moves reference and value text that covers something to the first
+clear spot around its symbol, for the given `symbols` or the whole sheet, and lists text it
+cannot clear. `dry_run: true` previews it. See [place symbol fields](schematic/place-fields.md).
+
 `schematic.route_wire` joins two pins with a new wire routed on the grid around symbol
 bodies, labels, other pins and wires, and reports every crossing and whether two named nets
 join; `dry_run` previews it. See
@@ -575,7 +579,7 @@ with `inspect: false`; see [Route length](pcb/route-length.md).
 `pcb.matching_group_report` evaluates a board's
 [length-matching groups](formats/matching-groups.md#evaluating-groups), or one
 `group`, against routed lengths: each member net's routed length between its
-two pads, the target (the longest member, or the reference), each member's
+two pads, or a path member's length through its series parts, the target (the longest member, or the reference), each member's
 deviation and whether it is within tolerance, and the group's `pass`, `fail` or
 `incomplete` status. Members that cannot be measured keep a status and reasons.
 The read-only report is identical headless and live for the same board and
@@ -614,6 +618,16 @@ refused, naming what the bump would reach; [Length tuning](pcb/length-tuning.md)
 lists each refusal and what it reports. A segment or range too short and a length outside the amplitude
 limits are refused with a reason too. The reply reports the bumps, the
 length added and the error; see [Length tuning](pcb/length-tuning.md).
+
+`pcb.route_pair` routes both tracks of a saved differential pair along one
+centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
+fanning each in from `start_positive`/`start_negative` and optionally out to
+`end_positive`/`end_negative`, in one undo step. Bends are mitred so the gap
+stays constant. Pads off the pair's nets, a gap below the clearance between the
+nets, a bend too tight for the pitch and copper or board edge within clearance
+are refused, naming the cause. The reply reports both paths, coupled and fan-in
+lengths and each net's routed length; see
+[Differential pairs](pcb/route-planning.md#differential-pairs).
 
 ## Board regions
 

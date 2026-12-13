@@ -56,6 +56,9 @@
 - Modify menu and canvas context menu Align and Distribute line up or space selected symbols on the grid in one undo step,
   moving ground stubs with their symbols, sliding T-junctions along rails and refusing connectivity
   changes unless MCP allows them. See [align and distribute symbols](../schematic/align-distribute.md).
+- `schematic.place_fields` (MCP) moves reference and value text that covers parts, pins, wires,
+  labels or other text to a clear spot around its symbol in one undo step, and reports text with no
+  clear spot; `dry_run` previews it. See [place symbol fields](../schematic/place-fields.md).
 - Drawing-bound overlap warnings with compact amber counts, reference tooltips and a right-click
   chooser for hidden symbols; agents read the same groups with
   [`schematic.check_overlaps`](../automation/board-commands.md#overlapping-symbols).
