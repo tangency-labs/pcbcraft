@@ -646,6 +646,13 @@ inspection. Missing IDs, stale revisions and invalid geometry reject the complet
 operation. Selecting a group and the live rectangle remain window state. Moves
 report the nets they split, join or rename; see
 [net changes from schematic moves](#net-changes-from-schematic-moves).
+`schematic.delete_items` and `schematic.delete_symbol` also take an optional
+`keep_wires` boolean, default `false`. With `true`, unselected wires attached to a
+deleted symbol stay and end at the former pin as a free endpoint; wires that met on
+that pin share it, so they stay connected. Selected wires, and wires attached to a
+deleted net label, are still removed. The editor passes the person's **Keep wires
+on delete** preference, on by default; other clients choose per request, and the
+preference itself is `keep_wires_on_delete` in `app.set_preferences`.
 
 `schematic.align_symbols` and `schematic.distribute_symbols` move `symbols` along one
 `axis` so their origins line up or are evenly spaced, with attached wiring kept

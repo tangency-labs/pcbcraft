@@ -292,6 +292,8 @@ enum ParamKind {
     AutoHeal,
     Disconnect,
     KeepConnected,
+    /// Optional boolean: keep wires attached to deleted symbols, ending at the former pins.
+    KeepWires,
     Junctions,
     Name,
     /// Free text for a symbol's reference or value. Its length and characters are checked by the command.
@@ -467,6 +469,8 @@ enum ParamKind {
     /// Per-model storage choices, each an exact model record and link, embed or null.
     ModelStorageChoices,
     ClassRules,
+    /// Sparse class thermal settings: connection, thermal gap and spoke width.
+    ClassThermal,
     ClassSet,
     ClassId,
     PairId,
@@ -828,6 +832,7 @@ impl ParamKind {
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
             Self::AnnotationOptions => annotation::options::schema(),
             Self::ClassRules => net_classes::rules_schema(),
+            Self::ClassThermal => net_classes::thermal_schema(),
             Self::ClassSet => net_classes::set_schema(),
             Self::ClassTarget => nets::class_target_schema(),
             Self::IntentVersion => json!({"type":"integer","const":nets::intent::CONTRACT_VERSION}),
@@ -904,7 +909,7 @@ impl ParamKind {
             }
             Self::CopperLayers => json!({"type":"integer", "minimum":2,"maximum":64,"multipleOf":2}),
             Self::AutoHeal => json!({"type":"boolean","default":true}),
-            Self::Disconnect | Self::KeepConnected => json!({"type":"boolean","default":false}),
+            Self::Disconnect | Self::KeepConnected | Self::KeepWires => json!({"type":"boolean","default":false}),
             Self::Junctions => json!({"type":"array","maxItems":2,"uniqueItems":true,"items":Self::JunctionId.schema()}),
             Self::Selection => json!({"type":"object", "properties": {
                 "symbols": {"type":"array", "maxItems":MAX_SYMBOLS, "uniqueItems":true, "items":Self::SymbolId.schema()},
@@ -1492,6 +1497,9 @@ impl ParamKind {
             Self::ClassRules => serde_json::from_value::<net_classes::Rules>(value.clone())
                 .map_err(|_| "must contain supported integer-nanometre class rules")
                 .and_then(|rules| net_classes::validate_rules(&rules).map_err(|_| "class dimensions are invalid or contradictory")),
+            Self::ClassThermal => {
+                net_classes::parse_thermal(value).map(|_| ()).map_err(|_| "must contain a connection and thermal lengths a zone accepts")
+            }
             Self::ClassSet => net_classes::parse_set(value).map(|_| ()).map_err(|_| "must contain a bounded set of unique non-nil class UUIDs"),
             Self::IntentVersion if value.as_u64() == Some(u64::from(nets::intent::CONTRACT_VERSION)) => Ok(()),
             Self::IntentVersion => Err("requires authored electrical intent version 1"),
@@ -1760,7 +1768,7 @@ impl ParamKind {
             }
             Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings if value.is_object() => Ok(()),
             Self::CopperLayers if value.as_u64().is_some_and(|n| (2..=64).contains(&n) && n.is_multiple_of(2)) => Ok(()),
-            Self::AutoHeal | Self::Disconnect | Self::KeepConnected if value.is_boolean() => Ok(()),
+            Self::AutoHeal | Self::Disconnect | Self::KeepConnected | Self::KeepWires if value.is_boolean() => Ok(()),
             Self::Junctions
                 if value.as_array().is_some_and(|ends| {
                     ends.len() <= 2 && ends.iter().all(|end| Self::JunctionId.validate(end).is_ok()) && (ends.len() < 2 || ends[0] != ends[1])
@@ -1874,7 +1882,7 @@ impl ParamKind {
             Self::NetTarget => Err("must identify a terminal, net label or hierarchical port"),
             Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings => Err("must contain a settings object"),
             Self::CopperLayers => Err("must select an even copper-layer count from 2 through 64"),
-            Self::AutoHeal | Self::Disconnect | Self::KeepConnected => Err("must be a boolean"),
+            Self::AutoHeal | Self::Disconnect | Self::KeepConnected | Self::KeepWires => Err("must be a boolean"),
             Self::Junctions => Err("must contain at most two distinct junction IDs"),
             Self::FootprintDefinition => Err("must identify an available built-in footprint"),
             Self::FootprintMapping => Err("must map terminal IDs to pad IDs of 1 to 8 letters, digits, +, - or _"),
@@ -2130,7 +2138,7 @@ pub const MOVE_SYMBOL: &str = "schematic.move_symbol";
 pub const ROTATE_SYMBOL: &str = "schematic.rotate_symbol";
 /// Reflect a symbol horizontally or vertically about its center, retaining attached wires.
 pub const MIRROR_SYMBOL: &str = "schematic.mirror_symbol";
-/// Remove a symbol and the wires attached to it.
+/// Remove a symbol and, unless `keep_wires` is set, the wires attached to it.
 pub const DELETE_SYMBOL: &str = "schematic.delete_symbol";
 /// Set component fields and optional placed-symbol coordinates/orientation in one undo step.
 pub const SET_SYMBOL_FIELDS: &str = "schematic.set_symbol_fields";
@@ -2254,6 +2262,14 @@ pub const MOVE_ITEMS: &str = "schematic.move_items";
 pub const MIRROR_ITEMS: &str = "schematic.mirror_items";
 /// Delete a group and its incident connections as one revision and undo step.
 pub const DELETE_ITEMS: &str = "schematic.delete_items";
+/// Delete-time choice shared by Delete Symbol and Delete Selected Items. The editor passes the
+/// schematic preference; other clients pass it explicitly, and omission keeps today's cleanup.
+const KEEP_WIRES: Param = Param {
+    required: false,
+    name: "keep_wires",
+    summary: "Keep unselected wires attached to deleted symbols; each ends at the former pin with a free end and stays connected at its other end. Defaults to false, which removes them.",
+    kind: ParamKind::KeepWires,
+};
 const ITEMS: Param = Param { required: true, name: "items", summary: "Symbol and wire IDs from project inspection", kind: ParamKind::Selection };
 const TRANSFORMED_ITEMS: Param = Param {
     required: true,
@@ -3269,8 +3285,8 @@ const CATALOG: &[Command] = &[
     Command {
         id: DELETE_SYMBOL,
         title: "Delete Symbol",
-        summary: "Remove a symbol, its incident wires and unused component. With an accepted baseline, retain its footprint pending review; otherwise remove it. Undoable.",
-        params: &[SYMBOL, EXPECTED_REVISION],
+        summary: "Remove a symbol, its incident wires and unused component. With keep_wires, its wires stay as free-ended routes. With an accepted baseline, retain its footprint pending review; otherwise remove it. Undoable.",
+        params: &[SYMBOL, EXPECTED_REVISION, KEEP_WIRES],
     },
     Command {
         id: annotation::APPLY,
@@ -3745,8 +3761,8 @@ const CATALOG: &[Command] = &[
     Command {
         id: DELETE_ITEMS,
         title: "Delete Selected Items",
-        summary: "Remove selected no-connect markers (keeping their owners), or symbols, named-net anchors, selected and incident wires and unused components. With an accepted baseline, retain their footprints pending review; otherwise remove them. One undoable edit.",
-        params: &[ITEMS, EXPECTED_REVISION],
+        summary: "Remove selected no-connect markers (keeping their owners), or symbols, named-net anchors, selected and incident wires and unused components. With keep_wires, wires attached to deleted symbols stay as free-ended routes unless selected. With an accepted baseline, retain their footprints pending review; otherwise remove them. One undoable edit.",
+        params: &[ITEMS, EXPECTED_REVISION, KEEP_WIRES],
     },
     Command {
         id: INITIALIZE_BOARD_SETUP,
@@ -5649,6 +5665,12 @@ const CATALOG: &[Command] = &[
                 required: true,
                 summary: "Sparse dimensional requirements/preferences in integer nanometres",
             },
+            Param {
+                name: "thermal",
+                kind: ParamKind::ClassThermal,
+                required: false,
+                summary: "Sparse zone connection, thermal gap and spoke width for pads of the class's nets",
+            },
         ],
     },
     Command {
@@ -5664,6 +5686,12 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::ClassRules,
                 required: true,
                 summary: "Complete replacement sparse dimensions; omitted properties have no class opinion",
+            },
+            Param {
+                name: "thermal",
+                kind: ParamKind::ClassThermal,
+                required: false,
+                summary: "Complete replacement sparse thermal settings; omit to keep them, {} clears them",
             },
         ],
     },
@@ -6686,6 +6714,9 @@ pub struct Session {
     /// Wire lineage of the latest committed `schematic.draw_wire`, taken by its reply within
     /// the same command; never part of a document or history snapshot.
     wire_lineage: Option<wire::Lineage>,
+    /// Nets the latest [`Self::apply`] left without any authored name. Each `apply` replaces
+    /// it; `execute` replies take it and the editor reads it after its own commands.
+    net_names_lost: Vec<net_labels::name_loss::NetNameLoss>,
     /// Why the latest prepared edit could not embed each model it newly pins in Embed, taken
     /// when an edit publishes; never part of a document or history snapshot.
     model_refusals: std::sync::Mutex<Vec<(library::parts::Reference, String)>>,
@@ -6720,6 +6751,7 @@ impl Default for Session {
             relocated_net_anchors: BTreeMap::new(),
             observer: None,
             wire_lineage: None,
+            net_names_lost: Vec::new(),
             model_refusals: std::sync::Mutex::new(Vec::new()),
             model_notices: (0, Vec::new()),
         }
@@ -7347,6 +7379,8 @@ impl Session {
     /// still through or along a symbol body or over a pin after the cleanup, and
     /// `wire_cleanup.skipped_locked_wires`, the selected locked wires it left as drawn.
     /// `schematic.place_part` adds `placed_part`, naming the new part and each placed unit's symbol ID.
+    /// An edit that leaves a named net connected but without any label or power symbol adds
+    /// `net_names_lost`.
     /// Authorized symbol-field dry runs, annotation and split previews, and track dry runs return proposals or diffs without
     /// publishing edits. Failed commands leave the project intact. Scope refusals precede
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
@@ -7358,7 +7392,17 @@ impl Session {
     /// Run a command as [`Self::execute`] does, building any post-edit project inspection through
     /// `inspect` so native callers can time inspection separately without introducing a clock in
     /// the engine crate.
-    pub fn execute_with_inspector(&mut self, id: &str, params: &Value, mut inspect: impl FnMut(&Self) -> Value) -> Result<Value, CommandError> {
+    /// A reply to an edit that left a named net connected but unnamed carries `net_names_lost`
+    /// (see [`Self::take_net_names_lost`]).
+    pub fn execute_with_inspector(&mut self, id: &str, params: &Value, inspect: impl FnMut(&Self) -> Value) -> Result<Value, CommandError> {
+        self.net_names_lost.clear();
+        let mut reply = self.route_execute(id, params, inspect)?;
+        self.attach_net_names_lost(&mut reply);
+        Ok(reply)
+    }
+
+    /// Route a command for [`Self::execute_with_inspector`], which adds `net_names_lost`.
+    fn route_execute(&mut self, id: &str, params: &Value, mut inspect: impl FnMut(&Self) -> Value) -> Result<Value, CommandError> {
         self.authorize_command(id)?;
         if board::relations::commands::handles(id) {
             return self.relation_command(id, params, usize::MAX);
@@ -7811,7 +7855,16 @@ impl Session {
     /// returns the published `track_ids`, `via_ids` and `replacement_track_ids`, while a preview
     /// publishes nothing and returns no created IDs. Every other command returns the revision from
     /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
+    /// A reply to an edit that left a named net connected but unnamed carries `net_names_lost`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        self.net_names_lost.clear();
+        let mut reply = self.route_without_inspection(id, params)?;
+        self.attach_net_names_lost(&mut reply);
+        Ok(reply)
+    }
+
+    /// Route a command for [`Self::execute_without_inspection`], which adds `net_names_lost`.
+    fn route_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         if id == ADD_TRACKS
             && (params.get("remove_loops").and_then(Value::as_bool) == Some(true) || params.get("dry_run").and_then(Value::as_bool) == Some(true))
         {
@@ -7976,7 +8029,10 @@ impl Session {
     /// from their prepared publication path, which also serves direct prepared commits;
     /// `pcb.tune_track_length` is reported once, as the `pcb.replace_track_path` it commits.
     /// Board cut checks the encoded clipboard limit even though only the revision is returned.
+    /// A label, power symbol or selection edit that leaves a named net connected but unnamed
+    /// records it for [`Self::take_net_names_lost`]; every call first clears the earlier record.
     pub fn apply(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
+        self.net_names_lost.clear();
         if id == SET_BOARD_SETUP {
             return self.apply_board_setup_with_commit(params, || Ok(()));
         }
@@ -8021,12 +8077,36 @@ impl Session {
             return Ok(self.revision);
         }
         let before = self.revision;
+        let named = net_labels::name_loss::may_remove_names(id, params).then(|| self.project.clone()).flatten();
         let revision = self.apply_command(id, params)?;
+        if revision != before
+            && let (Some(old), Some(new)) = (&named, &self.project)
+        {
+            self.net_names_lost = net_labels::name_loss::lost_names(old, new);
+        }
         // Copper edits, a length tuning included, report from their prepared publication path.
         if revision != before && !board::track::preparation::can_prepare_copper_edit(id, params) {
             self.report_committed(id, params);
         }
         Ok(revision)
+    }
+
+    /// Take the nets the latest [`Self::apply`] left connected but without any label or power
+    /// symbol, leaving none behind. Empty after a failed, unchanged or unrelated command. The
+    /// editor shows these as a status warning; `execute` replies carry them as `net_names_lost`.
+    pub fn take_net_names_lost(&mut self) -> Vec<net_labels::name_loss::NetNameLoss> {
+        std::mem::take(&mut self.net_names_lost)
+    }
+
+    /// Add `net_names_lost` to an object reply when the command left named nets unnamed,
+    /// taking the record so a later reply cannot repeat it. Other replies are unchanged.
+    fn attach_net_names_lost(&mut self, reply: &mut Value) {
+        let lost = self.take_net_names_lost();
+        if !lost.is_empty()
+            && let Some(fields) = reply.as_object_mut()
+        {
+            fields.insert("net_names_lost".into(), lost.iter().map(net_labels::name_loss::NetNameLoss::to_json).collect());
+        }
     }
 
     /// Run a creating board command (see [`returns_created_ids`]) with the same scope, revision
@@ -9109,7 +9189,8 @@ impl Session {
         Ok(())
     }
 
-    /// Remove a unit and its wires. Retiring the last unit keeps an accepted footprint
+    /// Remove a unit and its wires, or with `keep_wires` keep those wires ending at the former
+    /// pins as free endpoints. Retiring the last unit keeps an accepted footprint
     /// for review or removes an unaccepted placement if unlocked. Undo restores the snapshot.
     fn delete_symbol(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
@@ -9118,6 +9199,9 @@ impl Session {
         let symbol = project.symbols[index].clone();
         let ordinal = symbol.ordinal;
         let mut project = project.clone();
+        if params["keep_wires"].as_bool().unwrap_or(false) {
+            self.free_wire_ends(&mut project, |symbol| symbol == ordinal)?;
+        }
         Arc::make_mut(&mut project.sheet_mut().symbols).remove(index);
         Arc::make_mut(&mut project.sheet_mut().wires).retain(|wire| wire.terminals().iter().all(|terminal| terminal.symbol != ordinal));
         project.prune_junctions();
@@ -9135,6 +9219,7 @@ impl Session {
     /// capture identities are provisional; a later Apply allocates its own identities.
     /// Ordinary validation precedes encoding; native size limits can still refuse the preview.
     /// An edit that publishes nothing changes no document, so it skips both project encodes.
+    /// A previewed edit that would leave a named net unnamed adds `net_names_lost`.
     fn preview_edit(&self, id: &str, params: &Value) -> Result<Value, CommandError> {
         let mut candidate = Self { project: self.project.clone(), revision: self.revision, ..Self::default() };
         let mut params = params.clone();
@@ -9164,7 +9249,9 @@ impl Session {
                 changes.push(json!({"path":path,"before":text(&before)?,"after":text(&after)?}));
             }
         }
-        Ok(json!({"revision":self.revision,"provisional":true,"changes":changes}))
+        let mut reply = json!({"revision":self.revision,"provisional":true,"changes":changes});
+        candidate.attach_net_names_lost(&mut reply);
+        Ok(reply)
     }
 
     /// Set component-owned fields through a placed unit. Reference and value are each optional:

@@ -183,6 +183,11 @@ pub struct Preferences {
     /// Clean up touched wire routes after editing. Explicit Heal is available in either mode.
     /// This is a user preference, never part of a project or its undo history.
     pub auto_heal_wires: bool,
+    /// Keep the wires attached to a symbol when the editor deletes that symbol: each ends at the
+    /// former pin with a free end. On by default; off removes them with the symbol. Wires selected
+    /// for deletion are removed either way. The editor passes this as `keep_wires`; MCP callers
+    /// choose it per request. Never part of a project or its undo history.
+    pub keep_wires_on_delete: bool,
     /// Automatic counterpart navigation; highlighting remains enabled when this is Off.
     pub selection_follow: SelectionFollow,
     /// The unit lengths and coordinates are shown in, and that numbers typed without a unit are
@@ -239,6 +244,7 @@ impl Default for Preferences {
             schematic_grid_snap: true,
             board_grid_snap: true,
             auto_heal_wires: true,
+            keep_wires_on_delete: true,
             selection_follow: SelectionFollow::default(),
             units: Unit::default(),
             panel_style: PanelStyle::default(),
@@ -1003,7 +1009,10 @@ fn restore_page_defaults(preferences: &mut Preferences, page: usize) {
         }
         NAVIGATION => preferences.navigation = defaults.navigation,
         VIEWS => preferences.selection_follow = defaults.selection_follow,
-        SCHEMATIC => preferences.auto_heal_wires = defaults.auto_heal_wires,
+        SCHEMATIC => {
+            preferences.auto_heal_wires = defaults.auto_heal_wires;
+            preferences.keep_wires_on_delete = defaults.keep_wires_on_delete;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         SAVING => {
             preferences.autosave_minutes = defaults.autosave_minutes;
@@ -1058,6 +1067,7 @@ fn saving(ui: &mut Ui, data: &mut PageData<'_>) {
 
 /// Automatic wire cleanup shares the Modify menu's saved preference. Disabling it preserves
 /// authored detours and loops; explicit Heal remains available without changing this setting.
+/// Keep wires on delete decides what Delete does to the wires of a deleted symbol.
 fn schematic(ui: &mut Ui, data: &mut PageData<'_>) {
     settings::section(ui, "Wiring", |ui| {
         settings::row_with_keywords(ui, "Auto-heal wires", &["smart routing", "cleanup", "detours", "loops", "overlaps"], |ui| {
@@ -1066,6 +1076,14 @@ fn schematic(ui: &mut Ui, data: &mut PageData<'_>) {
         settings::hint(
             ui,
             "Simplifies overlapping routes, detours and loops while drawing or moving. Turn off to preserve their shape; use Heal for manual cleanup.",
+        );
+        settings::row_with_keywords(ui, "Keep wires on delete", &["symbols", "delete", "replace", "remove", "dangling", "pins"], |ui| {
+            let response = settings::checkbox(ui, "Enabled", "Keep wires on delete", &mut data.preferences.keep_wires_on_delete);
+            pcbcraft_chrome::automation::publish(ui, &response, "prefs:keep_wires_on_delete");
+        });
+        settings::hint(
+            ui,
+            "When you delete a symbol, wires attached to it stay and end where its pins were, ready for a replacement. Selected wires are still deleted.",
         );
     });
 }
@@ -1597,6 +1615,7 @@ mod tests {
             schematic_grid_snap: false,
             board_grid_snap: false,
             auto_heal_wires: false,
+            keep_wires_on_delete: true,
             selection_follow: SelectionFollow::SecondaryFollowsPrimary,
             units: Unit::Mm,
             panel_style: PanelStyle::Compact,
@@ -1613,6 +1632,10 @@ mod tests {
             assert_eq!(Preferences::parse(&preferences.to_text()), preferences);
         }
         assert_eq!(Preferences::parse("{}").panel_placement, PanelPlacement::WindowEdges);
+        // Settings saved before the keep-wires choice get its default, and a saved Off stays Off.
+        assert!(Preferences::default().keep_wires_on_delete && Preferences::parse("{}").keep_wires_on_delete);
+        let removing = Preferences { keep_wires_on_delete: false, ..Preferences::default() };
+        assert_eq!(Preferences::parse(&removing.to_text()), removing);
         #[cfg(not(target_arch = "wasm32"))]
         assert!(Preferences::parse("{}").check_updates_automatically);
         // Settings saved before units existed show mils, as the grid did then.
@@ -2007,6 +2030,7 @@ mod tests {
             schematic_grid_snap: true,
             board_grid_snap: true,
             auto_heal_wires: false,
+            keep_wires_on_delete: true,
             selection_follow: SelectionFollow::Both,
             units: Unit::Mm,
             panel_style: PanelStyle::Compact,
@@ -2048,6 +2072,7 @@ mod tests {
                 schematic_grid_nm: 10 * grid::NM_PER_MIL,
                 board_grid_nm: 25 * grid::NM_PER_MIL,
                 auto_heal_wires: false,
+                keep_wires_on_delete: true,
                 autosave_minutes: expected_autosave,
                 save_to_project_minutes: expected_save_to_project,
                 ..Preferences::default()

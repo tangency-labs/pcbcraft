@@ -17,6 +17,7 @@ const SHAPE_NEEDS_GLOBAL: &str = "only a global label has a shape";
 pub(crate) const BUS_WIRE_ENDPOINT_REFUSAL: &str = "a bus label cannot end a wire; connect its members through ordinary labels";
 
 pub mod bus;
+pub mod name_loss;
 
 /// Text labels are sheet-scoped, global or a sheet-scoped vector bus; power symbols use
 /// native definitions.

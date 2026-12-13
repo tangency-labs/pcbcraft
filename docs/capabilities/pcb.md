@@ -17,6 +17,8 @@
   assigns supported current nets and inspects effective values and conflicts without requiring a
   board. [Net-name pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
   preview matches for an explicit bulk assignment.
+- [Class thermal settings](../formats/net-classes.md#class-thermal-settings) set the zone connection,
+  thermal gap and spoke width for pads of a class's nets; pad and footprint overrides still win.
 ### Remaining scope
 
 - Advanced electrical and manufacturing analyses remain under #77.
@@ -176,6 +178,9 @@
   layers. Board format 14 stores the side.
 - The view-only ruler (Inspect › Measure, Ctrl+Shift+M) snaps to pads, track ends and vias.
   Design › Flip view and `view.set_board_flipped` give a mirrored bottom view.
+- Place › Dimension picks the board origin or a feature of a part, then a feature of another part,
+  and adds a [placement dimension](../pcb/placement-dimensions.md#dimension-tool) through
+  `pcb.add_relation`, as a driving one when Driving is on.
 - Copper supports click selection and deletion. Completing a connection clears its airwire.
   A route is one Undo step. Board formats 12 and 13 added track and via persistence.
 - PCB workspace with the shared project Browser, grouped Layers, placement Properties and Board

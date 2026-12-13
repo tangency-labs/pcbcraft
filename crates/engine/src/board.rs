@@ -15,6 +15,7 @@ pub mod assignment;
 pub(crate) mod back_annotation;
 pub mod circular_guide;
 pub mod class_rules;
+pub mod class_thermal;
 pub mod clearance;
 pub mod clipboard;
 pub mod compound_pad;

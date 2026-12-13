@@ -141,14 +141,16 @@ keeps it; **Close** or Escape discards it. A project open that finishes while th
 draft and updates the generated details, and a held project action such as a delayed close waits until the
 form is closed. Neither action changes the open project.
 
-On the desktop, the **Search commands** control at the right end of the ribbon, **File → Search
-Commands…** or **Ctrl+K** (also in the Parts Library and the definition editors) expands the
-control in place into a field that finds any command by its name, ID, summary or EDA synonyms
+The **Search commands** control at the right end of the ribbon, **File → Search
+Commands…** or, on the desktop, **Ctrl+K** (also in the Parts Library and the definition editors)
+expands the control in place into a field that finds any command by its name, ID, summary or EDA synonyms
 (such as `trace`, `pour`, `airwire`, `drc` or `gerber`), with the ranked matches directly
 below it. **Fit** stays beside the control in the schematic and PCB editors at every window width;
 the Net Inspector toggle is on **View → Panels**. It shares the same ranked search core and
 command list that `list_commands` offers an AI assistant over the [live connection](mcp.md), view
-and window commands included. Type part of a name, move through the matches with **Up** and
+and window commands included. In the browser, which keeps Ctrl+K for itself, the ribbon control and
+the File menu row open it; it runs in the page with no connection and lists the project commands,
+without the desktop's view and window commands. Type part of a name, move through the matches with **Up** and
 **Down**, then
 press **Enter** or click a match to run it; **Shift+Enter** runs it and keeps the box open, and
 **Tab** fills in the match's ID. **Esc** or a click outside closes the box without running
@@ -755,9 +757,15 @@ mirror as above, wires and net labels are reflected, and wires to unselected
 parts stay on their pins. A move, rotation or mirror that would run such a
 following wire through a net label or power symbol of another net is refused
 with a message instead of joining the two nets; reroute that wire first. With a
-symbol selected, **E** opens its expanded properties and **Delete** removes it
-with its wires. Right-click a symbol for the same actions, and press **Esc** to
-clear the selection.
+symbol selected, **E** opens its expanded properties and **Delete** removes it.
+Each attached wire stays and ends where the symbol's pin was, still connected at
+its other end, so a replacement can be placed without redrawing the wiring.
+Wires that met on that pin stay joined. Wires you selected along with the symbol
+are deleted with it, and one Undo restores the symbol and its connections. To
+delete attached wires with their symbol, turn off **Preferences → Schematic →
+Keep wires on delete**. The setting applies to the Delete key, the Modify menu
+and the symbol's right-click menu. Right-click a symbol for the same
+actions, and press **Esc** to clear the selection.
 New generic resistor and capacitor placements show neutral `R` and `C` values.
 Set their actual ratings in Properties; existing projects and pinned library
 revisions keep their original values.
