@@ -101,9 +101,9 @@ fn boundary_edge_distance(x: f64, y: f64, edge: Edge, end_nm: [f64; 2]) -> f64 {
     }
 }
 
-/// True when the closed disk `(at, radius_nm)` lies wholly inside one retained island.
-fn island_covers_disk(island: &PreparedIsland<'_>, at: Point, radius_nm: i64) -> Result<bool, CommandError> {
-    let (x, y, r) = (at.x_nm as f64, at.y_nm as f64, radius_nm as f64);
+/// True when the closed disk centered at `at` with `diameter_nm` lies wholly inside one retained island.
+fn island_covers_disk(island: &PreparedIsland<'_>, at: Point, diameter_nm: i64) -> Result<bool, CommandError> {
+    let (x, y, r) = (at.x_nm as f64, at.y_nm as f64, diameter_nm as f64 / 2.0);
     let [min_x, min_y, max_x, max_y] = island.bounds;
     if x - r < min_x - 1.0 || x + r > max_x + 1.0 || y - r < min_y - 1.0 || y + r > max_y + 1.0 {
         return Ok(false);
@@ -125,24 +125,24 @@ fn island_covers_disk(island: &PreparedIsland<'_>, at: Point, radius_nm: i64) ->
         return Ok(true);
     }
     // Free-form curve fallback: test the exact planar difference.
-    let disk = Regions::circle([at.x_nm, at.y_nm], radius_nm).map_err(|e| CommandError::Unavailable(e.to_string()))?;
+    let disk = Regions::circle([at.x_nm, at.y_nm], diameter_nm).map_err(|e| CommandError::Unavailable(e.to_string()))?;
     let outside = disk.boolean(island.region, Operation::Difference).map_err(|e| CommandError::Unavailable(e.to_string()))?;
     Ok(outside.is_empty())
 }
 
 /// True when the whole via disk lies inside some retained filled island of `zone`.
-fn zone_covers_disk(zone: &PreparedZone<'_>, at: Point, radius_nm: i64) -> Result<bool, CommandError> {
+fn zone_covers_disk(zone: &PreparedZone<'_>, at: Point, diameter_nm: i64) -> Result<bool, CommandError> {
     for island in &zone.islands {
-        if island_covers_disk(island, at, radius_nm)? {
+        if island_covers_disk(island, at, diameter_nm)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Grid sites whose disk of `radius_nm` lies inside every zone's retained filled copper,
+/// Grid sites whose disk of `diameter_nm` lies inside every zone's retained filled copper,
 /// row by row from the lower-left corner of the zones' common filled bounding box.
-async fn overlap_sites(zones: &[&ZoneFill], pitch_nm: i64, radius_nm: i64, canceled: &AtomicBool) -> Result<Vec<Point>, CommandError> {
+async fn overlap_sites(zones: &[&ZoneFill], pitch_nm: i64, diameter_nm: i64, canceled: &AtomicBool) -> Result<Vec<Point>, CommandError> {
     let mut prepared = Vec::with_capacity(zones.len());
     for zone in zones {
         if zone.islands.is_empty() {
@@ -174,6 +174,7 @@ async fn overlap_sites(zones: &[&ZoneFill], pitch_nm: i64, radius_nm: i64, cance
     if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
         return Ok(Vec::new());
     }
+    let radius_nm = diameter_nm / 2 + diameter_nm % 2;
     let (x0, y0) = ((min_x.ceil() as i64).saturating_add(radius_nm), (min_y.ceil() as i64).saturating_add(radius_nm));
     let (x1, y1) = ((max_x.floor() as i64).saturating_sub(radius_nm), (max_y.floor() as i64).saturating_sub(radius_nm));
     if x1 < x0 || y1 < y0 {
@@ -191,7 +192,7 @@ async fn overlap_sites(zones: &[&ZoneFill], pitch_nm: i64, radius_nm: i64, cance
             let at = Point { x_nm: x0 + column * pitch_nm, y_nm: y0 + row * pitch_nm };
             let mut inside_all = true;
             for zone in &prepared {
-                if !zone_covers_disk(zone, at, radius_nm)? {
+                if !zone_covers_disk(zone, at, diameter_nm)? {
                     inside_all = false;
                     break;
                 }
@@ -587,7 +588,7 @@ async fn prepare(project: Arc<Project>, target: BoardTarget, params: &Value, can
         }
     }
 
-    let sites = overlap_sites(&zone_fills, pitch_nm, diameter_nm / 2 + diameter_nm % 2, &canceled).await?;
+    let sites = overlap_sites(&zone_fills, pitch_nm, diameter_nm, &canceled).await?;
     let occupied: BTreeSet<_> = project.board.vias.iter().map(|via| (via.at.x_nm, via.at.y_nm)).collect();
     let free: Vec<_> = sites.iter().copied().filter(|at| !occupied.contains(&(at.x_nm, at.y_nm))).collect();
     if project.board.vias.len() + free.len() > super::super::track::MAX_VIAS {

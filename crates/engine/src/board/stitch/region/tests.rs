@@ -568,7 +568,7 @@ fn overlap_sites_keep_the_disk_inside_every_filled_zone() {
     };
     let collect = |zones: &[&ZoneFill]| {
         let canceled = AtomicBool::new(false);
-        let mut work = std::pin::pin!(overlap_sites(zones, 1_000_000, 300_000, &canceled));
+        let mut work = std::pin::pin!(overlap_sites(zones, 1_000_000, 600_000, &canceled));
         let mut cx = Context::from_waker(Waker::noop());
         loop {
             if let Poll::Ready(result) = Future::poll(work.as_mut(), &mut cx) {
@@ -583,12 +583,35 @@ fn overlap_sites_keep_the_disk_inside_every_filled_zone() {
     assert!(sites.iter().all(|p| (5_300_000..=9_700_000).contains(&p.x_nm) && (300_000..=9_700_000).contains(&p.y_nm)));
     assert!(collect(&[&a, &filled(rectangle(11, 0, 15, 10), None)]).is_empty());
 
-    // A circular cutout around (7_300_000, 5_300_000) of radius 500_000 excludes that site.
-    let cutout = Regions::circle([7_300_000, 5_300_000], 500_000).unwrap();
+    // A circular cutout around (7_300_000, 5_300_000) of diameter 1_600_000 (radius 800_000)
+    // excludes both the center site inside the hole and its four cardinal neighbors 1_000_000 nm
+    // away, whose centers lie in copper (200_000 nm from the cutout edge) while their 600_000 nm
+    // via disks (radius 300_000 nm) clip the cutout.
+    let cutout = Regions::circle([7_300_000, 5_300_000], 1_600_000).unwrap();
     let b_with_hole = filled(rectangle(5, 0, 15, 10), Some(cutout));
+    let hole_region = &b_with_hole.islands[0].region;
+    let clipping_neighbors = [
+        Point { x_nm: 6_300_000, y_nm: 5_300_000 },
+        Point { x_nm: 8_300_000, y_nm: 5_300_000 },
+        Point { x_nm: 7_300_000, y_nm: 4_300_000 },
+        Point { x_nm: 7_300_000, y_nm: 6_300_000 },
+    ];
     let filtered = collect(&[&a, &b_with_hole]);
-    assert!(filtered.len() < sites.len());
+    assert_eq!(filtered.len(), sites.len() - 5);
     assert!(!filtered.contains(&Point { x_nm: 7_300_000, y_nm: 5_300_000 }));
+    for site in clipping_neighbors {
+        assert_eq!(hole_region.contains([site.x_nm, site.y_nm]).unwrap(), Some(true));
+        assert!(!filtered.contains(&site));
+    }
+    let clear_diagonal = Point { x_nm: 6_300_000, y_nm: 4_300_000 };
+    assert!(filtered.contains(&clear_diagonal));
+
+    // Exercise the free-form curve fallback (`boundaries: None`) directly: a site 200_000 nm from
+    // the cutout edge would pass a half-radius (150_000 nm) disk check, so rejecting it verifies
+    // the full 600_000 nm diameter (300_000 nm radius) via disk is tested.
+    let fallback_island = PreparedIsland { region: hole_region, bounds: hole_region.bounds_nm().unwrap(), boundaries: None };
+    assert!(!island_covers_disk(&fallback_island, clipping_neighbors[0], 600_000).unwrap());
+    assert!(island_covers_disk(&fallback_island, clear_diagonal, 600_000).unwrap());
 }
 
 /// `pcb.stitch_zones` publishes non-nil UUID schemas for both `group` and `zones[]`, matching
