@@ -453,15 +453,18 @@ fn csv(lines: impl Iterator<Item = String>) -> String {
 /// RFC 4180: quote a cell that holds a comma, a double quote or a line break, doubling quotes.
 /// A cell a spreadsheet would read as a formula (it starts with `=`, `+`, `-`, `@`, a tab or a
 /// carriage return, CWE-1236) gets a leading single quote first. A plain decimal number, such
-/// as a negative coordinate, is not a formula and keeps its sign.
+/// as a negative coordinate, is not a formula and keeps its sign. Authored text that already looks
+/// guarded gets one more quote, so that taking one off always gives the authored text.
 fn cell(text: &str) -> Cow<'_, str> {
     let text = guard(text);
     if text.contains([',', '"', '\r', '\n']) { format!("\"{}\"", text.replace('"', "\"\"")).into() } else { text }
 }
 
-/// Give a cell a spreadsheet would read as a formula a leading single quote (see [`cell`]).
+/// Give a cell a spreadsheet would read as a formula, or that already looks guarded, a leading
+/// single quote (see [`cell`]).
 pub(crate) fn guard(text: &str) -> Cow<'_, str> {
-    if text.starts_with(['=', '+', '-', '@', '\t', '\r']) && !is_number(text) { format!("'{text}").into() } else { text.into() }
+    let formula = text.trim_start_matches('\'');
+    if formula.starts_with(['=', '+', '-', '@', '\t', '\r']) && !is_number(formula) { format!("'{text}").into() } else { text.into() }
 }
 
 /// An optionally signed decimal number: digits with at most one interior decimal point.
