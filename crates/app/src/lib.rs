@@ -4065,6 +4065,7 @@ impl PcbApp {
         self.poll_library_sources(ctx);
         self.poll_model_previews(ctx);
         self.poll_zone_fills(ctx);
+        self.poll_board_comparisons(ctx);
         self.poll_live_control_unpainted(ctx);
         self.assistant.poll_chat_events(ctx);
         self.update_tick(ctx);
@@ -4148,6 +4149,8 @@ impl PcbApp {
         self.finish_view_actions(&ctx);
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_board_comparisons(&ctx);
         for view in self.views.all_mut() {
             // Canvas input runs after the card; use its final selection before publication.
             #[cfg(not(target_arch = "wasm32"))]
@@ -4158,8 +4161,6 @@ impl PcbApp {
                     ctx.request_repaint();
                 }
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            view.board.compare.poll(&ctx, &self.session, view.board.target);
             #[cfg(not(target_arch = "wasm32"))]
             if view.board.reference_check.poll(&self.session, view.board.target) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));

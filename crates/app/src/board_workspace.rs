@@ -834,9 +834,6 @@ impl PcbApp {
             Some(1) => self.open_variants(),
             #[cfg(not(target_arch = "wasm32"))]
             Some(2) => {
-                self.views.active.board.drc.cancel();
-                self.views.active.board.drc.open = false;
-                self.views.active.board.reference_check.close();
                 self.message = self.compare_board(ui.ctx(), view, None).err();
             }
             _ => {}
@@ -1292,6 +1289,13 @@ impl PcbApp {
         let highlighted_net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.board_membership);
         let navigation = self.group_pan_navigation();
         let label = if self.views.is_split() { format!("PCB canvas {}", id.0 + 1) } else { "PCB canvas".to_owned() };
+        // A tool works on the current board, whichever command started it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(view) = self.views.view_mut(id)
+            && crate::board_clipboard::editing(&view.board)
+        {
+            view.board.compare.leave_earlier();
+        }
         if self.board_move_ready(ui.ctx(), id, enabled)
             && let Some(widget) = self.views.view(id).map(|v| v.widget_id())
         {

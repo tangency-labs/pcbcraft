@@ -142,6 +142,9 @@ pub(crate) struct State {
     compared: Option<(BoardTarget, u64)>,
     report: Option<Arc<Report>>,
     chosen: Option<Key>,
+    /// Why the last chosen copy could not be opened. The copy before it stays in use.
+    read_error: Option<String>,
+    /// Why the copy in use could not be compared.
     error: Option<String>,
 }
 
@@ -177,27 +180,31 @@ impl State {
         self.reading = Some(receive);
         self.open = true;
         self.collapsed = false;
-        self.error = None;
+        self.read_error = None;
         Ok(())
     }
 
     /// Take finished work and start the next comparison when the board has changed since the last
     /// one. At most one comparison runs at a time; a result for an older revision stays on screen
-    /// until the next one is ready.
-    pub(crate) fn poll(&mut self, ctx: &egui::Context, session: &Session, target: Option<BoardTarget>) {
+    /// until the next one is ready. Returns whether finished work changed what the card shows.
+    pub(crate) fn poll(&mut self, ctx: &egui::Context, session: &Session, target: Option<BoardTarget>) -> bool {
+        let mut finished = false;
         if let Some(result) = take(&mut self.reading, "Opening the copy stopped before it finished.") {
+            finished = true;
             match result {
                 Ok(Some(earlier)) => {
                     self.earlier = Some(earlier);
+                    self.error = None;
                     self.report = None;
                     self.compared = None;
                     self.chosen = None;
                 }
                 Ok(None) => self.open = self.earlier.is_some(),
-                Err(error) => self.error = Some(error),
+                Err(error) => self.read_error = Some(error),
             }
         }
         if let Some(result) = take(&mut self.comparing, "The comparison stopped before it finished.") {
+            finished = true;
             match result {
                 // A comparison with a copy that was replaced meanwhile has no `compared` entry.
                 Ok(report) if self.open && self.compared == Some((report.target, report.revision)) => {
@@ -212,11 +219,11 @@ impl State {
             }
         }
         let (true, None, Some(earlier), Some(target), Some(current)) = (self.open, &self.comparing, &self.earlier, target, session.snapshot()) else {
-            return;
+            return finished;
         };
         let wanted = (target, session.revision());
         if self.compared == Some(wanted) {
-            return;
+            return finished;
         }
         self.compared = Some(wanted);
         let before = earlier.project.clone();
@@ -228,7 +235,18 @@ impl State {
         });
         match started {
             Ok(_) => self.comparing = Some(receive),
-            Err(error) => self.error = Some(format!("Could not start the comparison: {error}")),
+            Err(error) => {
+                self.error = Some(format!("Could not start the comparison: {error}"));
+                finished = true;
+            }
+        }
+        finished
+    }
+
+    /// Show the current board again, for a tool that works on it.
+    pub(crate) fn leave_earlier(&mut self) {
+        if self.shown == Shown::Earlier {
+            self.shown = Shown::Current;
         }
     }
 
@@ -266,7 +284,7 @@ impl State {
             "path": self.earlier.as_ref().map(|earlier| earlier.path.display().to_string()),
             "shown": self.shown.key(),
             "busy": self.reading.is_some() || self.comparing.is_some(),
-            "error": self.error,
+            "error": self.read_error.as_ref().or(self.error.as_ref()),
             "comparison": comparison,
         })
     }
@@ -290,7 +308,7 @@ impl State {
                     }
                     close = controls::named_button(ui, true, "Close", "board_compare:close").clicked();
                 });
-                if let Some(error) = &self.error {
+                for error in self.read_error.iter().chain(&self.error) {
                     ui.add(egui::Label::new(shell::error(error)).wrap());
                 }
                 if self.reading.is_some() {
@@ -309,6 +327,11 @@ impl State {
                 });
                 if report.revision != revision {
                     ui.label(shell::dim("Comparing…"));
+                }
+                if self.shown == Shown::Earlier
+                    && self.earlier.as_ref().and_then(|earlier| earlier.project.board_view(report.target)).is_some_and(|board| !board.teardrops().is_empty())
+                {
+                    ui.add(egui::Label::new("The earlier version has teardrops, which are not drawn.").wrap());
                 }
                 if report.diff.is_empty() {
                     ui.label("The two boards are the same.");
@@ -611,17 +634,38 @@ impl PcbApp {
             .filter(|view| has_board && view.workspace == crate::editor_view::Workspace::Board && !view.auxiliary())
             .ok_or("Open the board in this view first.")?;
         view.board.compare.read(ctx, path, directory)?;
+        // The other check cards take the same place.
+        view.board.drc.cancel();
+        view.board.drc.open = false;
+        view.board.reference_check.close();
         self.repaint_editors(ctx);
         Ok(())
     }
 
+    /// Take finished comparisons of every pane, and draw them in the next frame. A hidden window
+    /// does this too, so a live client can read the result.
+    pub(super) fn poll_board_comparisons(&mut self, ctx: &egui::Context) {
+        for view in self.views.all_mut() {
+            if view.board.compare.poll(ctx, &self.session, view.board.target) {
+                ctx.request_repaint();
+            }
+        }
+    }
+
     /// Draw the card of the active board view. Returns the bounds to bring into view, in the
-    /// camera's canvas-relative coordinates, when a change was clicked.
+    /// camera's canvas-relative coordinates, when a change was clicked. The earlier version is
+    /// not shown while a tool is at work on the current board; the message says so.
     pub(super) fn compare_card(&mut self, ui: &Ui, area: Rect) -> Option<Rect> {
         let revision = self.session.revision();
         let view = &mut self.views.active;
         let board = self.session.project().zip(view.board.target).and_then(|(project, target)| project.board_view(target))?;
-        match view.board.compare.show(ui, area, board, revision, self.preferences.units)? {
+        let shown = view.board.compare.shown;
+        let action = view.board.compare.show(ui, area, board, revision, self.preferences.units);
+        if shown != Shown::Earlier && view.board.compare.shown == Shown::Earlier && crate::board_clipboard::editing(&view.board) {
+            view.board.compare.shown = shown;
+            self.message = Some("Finish or cancel the current tool before showing the earlier version.".into());
+        }
+        match action? {
             Action::Choose => {
                 let id = view.id();
                 self.message = self.compare_board(ui.ctx(), id, None).err();
@@ -644,7 +688,7 @@ impl PcbApp {
     pub(super) fn earlier_board_canvas(&mut self, ui: &mut Ui, id: ViewId, navigation_enabled: bool, label: &str) -> bool {
         let navigation = self.group_pan_navigation();
         let Some(view) = self.views.view_mut(id) else { return false };
-        if !view.board.compare.shows_earlier() || crate::board_clipboard::editing(&view.board) {
+        if !view.board.compare.shows_earlier() {
             return false;
         }
         let Some((earlier, target)) = view.board.compare.earlier.clone().zip(view.board.target) else { return false };
@@ -656,7 +700,7 @@ impl PcbApp {
             ratsnest_nets: view.board.ratsnest_nets.clone(),
             ..Default::default()
         };
-        let overlays = crate::board_canvas::Overlays { compare: view.board.compare.overlay(target), ..Default::default() };
+        let overlays = crate::board_canvas::Overlays { compare: view.board.compare.overlay(target), read_only: true, ..Default::default() };
         let widget = view.widget_id();
         ui.push_id(widget, |ui| {
             shell::canvas(ui, |ui| {

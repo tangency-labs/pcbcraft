@@ -1314,17 +1314,16 @@ fn board_extent(footprint: pcbcraft_engine::board::view::FootprintView<'_>) -> i
 /// The low and high corners of the box around a placed footprint's copper, artwork and holes;
 /// its position twice when it has none.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn footprint_box(footprint: pcbcraft_engine::board::view::FootprintView<'_>) -> [Point; 2] {
-    let position = footprint.position;
-    board_extent(footprint)
-        .map(|point| [point, point])
-        .reduce(|[low, high], [point, _]| {
-            [
-                Point { x_nm: low.x_nm.min(point.x_nm), y_nm: low.y_nm.min(point.y_nm) },
-                Point { x_nm: high.x_nm.max(point.x_nm), y_nm: high.y_nm.max(point.y_nm) },
-            ]
-        })
-        .unwrap_or([position; 2])
+pub(crate) fn footprint_box(footprint: &pcbcraft_engine::board::view::FootprintView<'_>) -> [Point; 2] {
+    let mut bounds: Option<[Point; 2]> = None;
+    extend_footprint_points(footprint, &mut |point| {
+        let [low, high] = bounds.unwrap_or([point; 2]);
+        bounds = Some([
+            Point { x_nm: low.x_nm.min(point.x_nm), y_nm: low.y_nm.min(point.y_nm) },
+            Point { x_nm: high.x_nm.max(point.x_nm), y_nm: high.y_nm.max(point.y_nm) },
+        ]);
+    });
+    bounds.unwrap_or([footprint.position; 2])
 }
 
 /// Opposite corners of a square enclosing a round opening or stroke cap.

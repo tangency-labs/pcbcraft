@@ -125,7 +125,8 @@ fn a_row_moves_the_view_and_the_earlier_board_cannot_be_edited() {
 }
 
 /// A missing file and a project without this board are explained in the card. A later good copy
-/// clears the message.
+/// clears the message. A copy that cannot be opened leaves the one before it in use, and its
+/// message stays while that comparison catches up with an edit.
 #[test]
 fn copies_that_cannot_be_compared_are_explained() {
     let (mut h, folder, copy) = board_and_copy();
@@ -146,6 +147,91 @@ fn copies_that_cannot_be_compared_are_explained() {
     open(&mut h, &copy).unwrap();
     let state = settle(&mut h);
     assert_eq!((&state["error"], &state["comparison"]["counts"]["changed"]), (&Value::Null, &json!(0)), "{state}");
+
+    open(&mut h, &folder.path().join("missing.pc")).unwrap();
+    edit(&mut h, DELETE_TRACKS, |board| json!({"tracks":[board.tracks()[0].id]}));
+    let state = settle(&mut h);
+    assert_eq!(state["comparison"]["counts"]["removed"], 1, "{state}");
+    assert!(state["error"].as_str().unwrap().contains("missing.pc"), "{state}");
+}
+
+/// A command can start a tool while the earlier board is shown. The canvas then returns to the
+/// current board, and the earlier one cannot be chosen until the tool ends.
+#[test]
+fn a_tool_works_on_the_current_board() {
+    let (mut h, _folder, copy) = board_and_copy();
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    let shown = |h: &App| h.state().views.active.board.compare.shown;
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    h.state_mut().start_measure();
+    h.run();
+    assert!(crate::board_clipboard::editing(&h.state().views.active.board));
+    assert_eq!(shown(&h), Shown::Current);
+
+    click(&mut h, "board_compare:shown");
+    click(&mut h, "board_compare:shown:earlier");
+    assert_eq!(shown(&h), Shown::Current);
+    assert!(h.state().message.as_ref().unwrap().contains("current tool"));
+    h.state_mut().views.active.cancel_gesture();
+    click(&mut h, "board_compare:shown");
+    click(&mut h, "board_compare:shown:earlier");
+    assert_eq!(shown(&h), Shown::Earlier);
+}
+
+/// Saved teardrops stop the canvas of a board that can be edited, but not this view of one.
+#[test]
+fn an_earlier_board_with_teardrops_is_drawn() {
+    use egui_kittest::kittest::Queryable;
+    use pcbcraft_engine::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record};
+    let (mut h, folder, _) = board_and_copy();
+    edit(&mut h, pcbcraft_engine::ADD_VIA, |_| json!({"at":{"x_nm":2_000_000,"y_nm":2_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    edit(&mut h, EDIT_TEARDROPS, |board| {
+        let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None };
+        let record = Record { id: uuid::Uuid::from_u128(7), via: board.vias()[0].id, track: board.tracks()[0].id, parameters };
+        json!({"board":board.target().board,"edits":{"add":[record],"remove":[]}})
+    });
+    let copy = std::fs::canonicalize(folder.path()).unwrap().join("teardrops.pc");
+    pcbcraft_storage::conversion::create(h.state().session.snapshot().unwrap(), &copy, Encoding::Zip).unwrap();
+    h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
+    open(&mut h, &copy).unwrap();
+    let state = settle(&mut h);
+    assert_eq!(state["comparison"]["changes"][0]["kind"], "teardrop", "{state}");
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    h.get_by_label("The earlier version has teardrops, which are not drawn.");
+    assert!(h.query_by_label_contains("pcb.edit_teardrops").is_none());
+}
+
+/// A live client gets the card in place of the other checks, also from a hidden window, and
+/// each pad of a moved part hides with its layer.
+#[test]
+fn a_hidden_window_finishes_the_comparison() {
+    let (mut h, _folder, copy) = board_and_copy();
+    edit(&mut h, SET_FOOTPRINT_TRANSFORM, |board| {
+        let footprint = board.footprints().next().unwrap();
+        json!({"footprint":footprint.id,"x_nm":footprint.position.x_nm,"y_nm":footprint.position.y_nm + 1_000_000,"rotation":90,"side":"front"})
+    });
+    h.state_mut().views.active.board.drc.open = true;
+    open(&mut h, &copy).unwrap();
+    assert!(!h.state().views.active.board.drc.open);
+    let ctx = h.ctx.clone();
+    for _ in 0..500 {
+        h.state_mut().native_project_tick(&ctx, std::time::Duration::ZERO);
+        if h.state().views.active.board.compare.report.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let report = h.state().views.active.board.compare.report.clone().unwrap();
+    let project = h.state().session.project().unwrap();
+    let board = project.board_view(project.board_target().unwrap()).unwrap();
+    let hidden = board.layers().iter().map(|layer| layer.id.to_string()).collect();
+    let marks = &report.rows[0].after;
+    assert!(marks.len() > 1);
+    assert_eq!(marks.iter().filter(|mark| !mark.hidden(&hidden)).count(), 1, "only the box around the part is left");
+    assert!(marks.iter().all(|mark| !mark.hidden(&Default::default())));
 }
 
 /// Arcs in an outline are marked along their curve, and a value reads in the display unit.

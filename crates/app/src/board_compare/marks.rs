@@ -7,7 +7,7 @@ use pcbcraft_engine::{
         diff::{ObjectId, ObjectKind},
         drawing::Drawing,
         track::MIN_WIDTH_NM,
-        view::BoardView,
+        view::{BoardView, CopperLayers},
     },
     schematic::Point,
 };
@@ -20,7 +20,8 @@ const CHORDS_PER_TURN: f64 = 72.;
 /// The place of one object on one version of the board, in board coordinates.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Mark {
-    /// Hidden with these layers when all of them are hidden. Empty for an object on both sides.
+    /// Hidden with these layers when all of them are hidden. Empty for what shows with any layers:
+    /// a via, and the box around a placement, which stands for the part and not for its copper.
     layers: Vec<Uuid>,
     shape: MarkShape,
 }
@@ -106,11 +107,17 @@ pub(super) fn collect(view: BoardView<'_>, wanted: &BTreeSet<(ObjectKind, Object
     let ids = placements.keys().cloned().collect();
     for footprint in view.footprints_for_ids(&ids) {
         let Some(&id) = placements.get(&footprint.id) else { continue };
-        let rings = footprint.pads.iter().filter_map(|pad| pad.copper).map(|corners| corners.to_vec());
-        let mut shapes: Vec<MarkShape> = rings.map(MarkShape::Ring).collect();
-        let [low, high] = crate::canvas_camera::footprint_box(footprint);
-        shapes.push(MarkShape::Ring(corners(low, high)));
-        marks.insert((ObjectKind::Placement, id), shapes.into_iter().map(|shape| Mark { layers: Vec::new(), shape }).collect());
+        let pads = footprint.pads.iter().filter_map(|pad| {
+            let layers = match &pad.copper_layers {
+                Some(CopperLayers::Resolved { layers, .. }) => layers.clone(),
+                _ => Vec::new(),
+            };
+            Some(Mark { layers, shape: MarkShape::Ring(pad.copper?.to_vec()) })
+        });
+        let mut parts: Vec<Mark> = pads.collect();
+        let [low, high] = crate::canvas_camera::footprint_box(&footprint);
+        parts.push(Mark { layers: Vec::new(), shape: MarkShape::Ring(corners(low, high)) });
+        marks.insert((ObjectKind::Placement, id), parts);
     }
     marks
 }
@@ -163,7 +170,7 @@ fn chords(center: Point, start: Point, end: Point, direction: Direction) -> Vec<
 /// Draw one mark over the board. Objects that are gone and earlier places are dashed, so the
 /// colour is not the only difference. `chosen` marks are drawn at full strength.
 pub(crate) fn paint(painter: &Painter, camera: &Camera, canvas: Rect, hidden: &BTreeSet<String>, mark: &Mark, tone: Tone, chosen: bool) {
-    if !mark.layers.is_empty() && mark.layers.iter().all(|layer| hidden.contains(&layer.to_string())) {
+    if mark.hidden(hidden) {
         return;
     }
     let color = tone.color();
@@ -199,9 +206,21 @@ pub(crate) fn paint(painter: &Painter, camera: &Camera, canvas: Rect, hidden: &B
             let radius = (*diameter_nm as f32 * scale / 2.).max(3.);
             if canvas.intersects(Rect::from_center_size(center, egui::Vec2::splat(2. * radius + stroke.width))) {
                 painter.circle_filled(center, radius, color.gamma_multiply(if chosen { 0.6 } else { 0.35 }));
-                painter.circle_stroke(center, radius, stroke);
+                if tone.dashed() {
+                    let edge = (0..=36).map(|step| center + radius * egui::Vec2::angled(step as f32 * std::f32::consts::TAU / 36.));
+                    painter.extend(Shape::dashed_line(&edge.collect::<Vec<_>>(), stroke, 6., 4.));
+                } else {
+                    painter.circle_stroke(center, radius, stroke);
+                }
             }
         }
+    }
+}
+
+impl Mark {
+    /// Whether every layer the mark is on is hidden.
+    pub(super) fn hidden(&self, hidden: &BTreeSet<String>) -> bool {
+        !self.layers.is_empty() && self.layers.iter().all(|layer| hidden.contains(&layer.to_string()))
     }
 }
 

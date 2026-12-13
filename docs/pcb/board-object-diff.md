@@ -10,11 +10,11 @@ edits that are not saved yet.
 - **Show** chooses what the canvas draws. *Both versions* draws the current board
   with the old and new place of each change. *Current version* leaves out the old
   places. *Earlier version* draws the earlier board itself, which cannot be edited;
-  starting a tool returns to the current board. Copper fill of the earlier board is
-  not drawn.
-- New objects are green, removed ones red and changed ones in the accent colour.
+  starting a tool returns to the current board, and it cannot be chosen while a tool is
+  active. Copper fill and teardrops of the earlier board are not drawn.
+- New objects are green, removed ones red and changed ones in the highlight colour.
   Places that the current board no longer has are dashed. Marks follow the layer
-  visibility of the pane.
+  visibility of the pane, except vias and the box around a changed part.
 - Choosing a row moves the view to the object and lists its old and new values.
 - **Also changed** names other board data that differs, such as rules or the stackup.
 
