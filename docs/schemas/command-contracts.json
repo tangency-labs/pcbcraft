@@ -10010,6 +10010,100 @@
         "type": "object"
       }
     },
+    "pcb.arrange_on_circle": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "center": {
+            "additionalProperties": false,
+            "properties": {
+              "x_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              },
+              "y_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x_nm",
+              "y_nm"
+            ],
+            "type": "object"
+          },
+          "clockwise": {
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "facing": {
+            "enum": [
+              "keep",
+              "center",
+              "outward"
+            ],
+            "type": "string"
+          },
+          "footprints": {
+            "items": {
+              "pattern": "^footprint-[1-9][0-9]*$",
+              "type": "string"
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "order": {
+            "enum": [
+              "given",
+              "reference",
+              "current"
+            ],
+            "type": "string"
+          },
+          "radius_nm": {
+            "maximum": 1974600000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "rotation": {
+            "maximum": 359,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "start_mdeg": {
+            "maximum": 359999,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "step_mdeg": {
+            "maximum": 359999,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "footprints",
+          "center",
+          "radius_nm",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.assign_footprint": {
       "params": {
         "additionalProperties": false,
@@ -18615,6 +18709,103 @@
                       "footprint",
                       "pad",
                       "properties"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "command",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "command": {
+                    "const": "pcb.arrange_on_circle"
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "board": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "center": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "x_nm": {
+                            "maximum": 987300000,
+                            "minimum": -987300000,
+                            "type": "integer"
+                          },
+                          "y_nm": {
+                            "maximum": 987300000,
+                            "minimum": -987300000,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "x_nm",
+                          "y_nm"
+                        ],
+                        "type": "object"
+                      },
+                      "clockwise": {
+                        "type": "boolean"
+                      },
+                      "facing": {
+                        "enum": [
+                          "keep",
+                          "center",
+                          "outward"
+                        ],
+                        "type": "string"
+                      },
+                      "footprints": {
+                        "items": {
+                          "pattern": "^footprint-[1-9][0-9]*$",
+                          "type": "string"
+                        },
+                        "maxItems": 4096,
+                        "minItems": 1,
+                        "type": "array",
+                        "uniqueItems": true
+                      },
+                      "order": {
+                        "enum": [
+                          "given",
+                          "reference",
+                          "current"
+                        ],
+                        "type": "string"
+                      },
+                      "radius_nm": {
+                        "maximum": 1974600000,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "rotation": {
+                        "maximum": 359,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "start_mdeg": {
+                        "maximum": 359999,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "step_mdeg": {
+                        "maximum": 359999,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "footprints",
+                      "center",
+                      "radius_nm"
                     ],
                     "type": "object"
                   }
