@@ -807,7 +807,10 @@ impl Camera {
                 mirrored: self.mirrored,
                 ..Self::default()
             };
-            let copper = project.tracks().iter().flat_map(|track| [track.start, track.end]).chain(project.vias().iter().map(|via| via.at));
+            // Copper counts with its width, so a track or via at the edge of the board is not cut.
+            let tracks = project.tracks().iter().flat_map(|track| [track.start, track.end].map(|end| extents(end, (track.width_nm + 1) / 2)));
+            let vias = project.vias().iter().map(|via| extents(via.at, (via.diameter_nm + 1) / 2));
+            let copper = tracks.chain(vias).flatten();
             let arcs = project.arc_tracks().iter().filter_map(|arc| {
                 let geometry = pcbcraft_engine::board::arc::geometry::ArcGeometry::from_track(arc).ok()?;
                 let [left, top, right, bottom] = geometry.bounds();
@@ -1072,8 +1075,9 @@ impl Camera {
     /// `rect`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn frame_region(&mut self, [min, max]: [Point; 2], rect: Rect) {
-        let points = |nm: i64| nm as f32 / GRID_NM as f32 * theme::SCHEMATIC_GRID_SPACING;
-        let size = vec2(points(max.x_nm.saturating_sub(min.x_nm)), points(max.y_nm.saturating_sub(min.y_nm)));
+        // A region may span the whole coordinate range, which is wider than its type.
+        let points = |from: i64, to: i64| (i128::from(to) - i128::from(from)) as f32 / GRID_NM as f32 * theme::SCHEMATIC_GRID_SPACING;
+        let size = vec2(points(min.x_nm, max.x_nm), points(min.y_nm, max.y_nm));
         self.zoom = (rect.width() / size.x).min(rect.height() / size.y).clamp(PICTURE_MIN_ZOOM, MAX_ZOOM);
         self.center_on(Point { x_nm: min.x_nm.midpoint(max.x_nm), y_nm: min.y_nm.midpoint(max.y_nm) });
     }

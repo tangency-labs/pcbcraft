@@ -6,6 +6,11 @@ const MM: i64 = 1_000_000;
 /// A board with a drawn outline, a footprint with silkscreen and courtyard, a track on each outer
 /// copper layer and a zone on the bottom one.
 fn board() -> Session {
+    board_with("", true)
+}
+
+/// The same board with more KiCad board items, and without its outline unless `outlined`.
+fn board_with(items: &str, outlined: bool) -> Session {
     let schematic = r#"(kicad_sch (version 20231120)
         (lib_symbols (symbol "Test:One" (property "Reference" "U")
             (symbol "One_1_1"
@@ -13,13 +18,16 @@ fn board() -> Session {
         (symbol (lib_id "Test:One") (at 20 20 0) (unit 1) (property "Reference" "U1")))"#;
     let board = r#"(kicad_pcb (version 20260206)
         (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (25 "Edge.Cuts" user) (31 "F.CrtYd" user))
-        (gr_rect (start 0 0) (end 40 20) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts"))
+        OUTLINE
         (footprint "Test:One" (layer "F.Cu") (at 10 10) (property "Reference" "U1")
             (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu" "F.Mask"))
             (fp_line (start -2 3) (end 2 3) (stroke (width 0.5) (type solid)) (layer "F.SilkS"))
             (fp_rect (start -3 -3) (end 3 4) (stroke (width 0.05) (type solid)) (fill no) (layer "F.CrtYd")))
         (segment (start 10 10) (end 20 10) (width 1) (layer "F.Cu"))
-        (segment (start 5 17) (end 35 17) (width 1) (layer "B.Cu")))"#;
+        (segment (start 5 17) (end 35 17) (width 1) (layer "B.Cu"))
+        ITEMS)"#;
+    let outline = r#"(gr_rect (start 0 0) (end 40 20) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts"))"#;
+    let board = &board.replace("OUTLINE", if outlined { outline } else { "" }).replace("ITEMS", items);
     let imported = pcbcraft_engine::kicad_import::import(schematic, "Layout picture").unwrap();
     let imported = pcbcraft_engine::kicad_import::board::import(imported, board).unwrap();
     let mut session = Session::default();
@@ -174,6 +182,17 @@ fn small_pictures_show_everything() {
                 assert!(max.x_nm >= all[1].x_nm - slack && max.y_nm >= all[1].y_nm - slack, "{size:?} {max:?} {all:?}");
             }
         }
+    }
+}
+
+/// Without an outline around it, copper at the edge of the board is shown with its whole width.
+#[test]
+fn copper_at_the_edge_is_not_cut() {
+    let session = board_with(r#"(segment (start -40 -60) (end 90 -60) (width 12) (layer "F.Cu"))"#, false);
+    for size in [[400, 400], [64, 256]] {
+        let [min, max] = render_layout(view(&session), &LayoutView::default(), size).unwrap().region;
+        let slack = (max.x_nm - min.x_nm) / 1000;
+        assert!(min.x_nm <= -46 * MM + slack && min.y_nm <= -66 * MM + slack && max.x_nm >= 96 * MM - slack, "{size:?} {min:?} {max:?}");
     }
 }
 
