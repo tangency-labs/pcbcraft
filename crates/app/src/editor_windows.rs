@@ -572,7 +572,6 @@ impl PcbApp {
             Dialog::MergeSheet(edit) => {
                 self.views.bind(edit.source.view());
             }
-            #[cfg(not(target_arch = "wasm32"))]
             Dialog::CommandSearch(search) => {
                 if let Some(view) = search.view {
                     self.views.bind(view);
@@ -583,6 +582,15 @@ impl PcbApp {
             }
             Dialog::OutlineCorners(edit) => {
                 self.views.bind(edit.source.view());
+            }
+            Dialog::SelectMatching(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::Code(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::ArtworkImport(edit) => {
+                self.views.bind(edit.view);
             }
             Dialog::ViaZoneNet(choice) => {
                 self.views.bind(choice.source().view());

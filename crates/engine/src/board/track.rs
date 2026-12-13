@@ -96,6 +96,8 @@ pub use replace_path::REPLACE_TRACK_PATH;
 pub mod meander;
 mod tune;
 pub use tune::TUNE_TRACK_LENGTH;
+mod pair_route;
+pub use pair_route::ROUTE_PAIR;
 pub mod replacements;
 pub(in crate::board) use profile_connectivity::profile_pad_connections;
 /// A directly dragged segment retains its source UUID, layer and width.
@@ -542,26 +544,32 @@ impl<'a> BoardView<'a> {
     /// including circular arcs. When IDs are omitted, no additional registry reconciliation is
     /// performed. Teardrops return an error before any partial geometry is resolved.
     pub fn copper_presentation(self, include_ids: bool) -> Result<CopperPresentation, String> {
-        self.presentation(include_ids, true)
+        self.presentation(include_ids, self.filled_zones().and_then(Result::ok).as_deref())
+    }
+
+    /// [`Self::copper_presentation`] without IDs, with islands from `fill` instead of the live
+    /// one, for a captured run. `None` takes them from routed copper and pads.
+    pub(crate) fn copper_presentation_from(self, fill: Option<&super::fill::Fill>) -> Result<CopperPresentation, String> {
+        self.presentation(false, fill)
     }
 
     /// Resolve islands and nets from routed copper and pads alone, ignoring any
     /// filled zone, so the result does not depend on fill state. Display names
     /// only; teardrops return an error.
     pub(crate) fn routed_copper_presentation(self) -> Result<CopperPresentation, String> {
-        self.presentation(false, false)
+        self.presentation(false, None)
     }
 
-    /// Shared presentation pass; `use_fill` takes islands from a ready zone fill
-    /// when one exists, otherwise from routed copper and pads.
-    fn presentation(self, include_ids: bool, use_fill: bool) -> Result<CopperPresentation, String> {
+    /// Shared presentation pass; takes islands from `fill`, or from routed copper and pads
+    /// without one.
+    fn presentation(self, include_ids: bool, fill: Option<&super::fill::Fill>) -> Result<CopperPresentation, String> {
         self.require_no_teardrops()?;
         let (lands, pad_memberships) = lands_and_pad_memberships(self, include_ids);
         let (tracks, vias, arcs) = (self.tracks(), self.vias(), self.arc_tracks());
         let items = CopperItems { lands: &lands, tracks, vias, arcs };
-        let (copper, members) = match self.filled_zones().filter(|_| use_fill) {
-            Some(Ok(fill)) => (fill.copper.clone(), fill.members.clone()),
-            _ => islands_with_arcs(items)?,
+        let (copper, members) = match fill {
+            Some(fill) => (fill.copper.clone(), fill.members.clone()),
+            None => islands_with_arcs(items)?,
         };
         let join_pads = vias.iter().any(|v| v.net_assignment.is_some());
         let physical_representatives = join_pads.then(|| members.iter().map(|nodes| nodes.first().copied()).collect::<Vec<_>>());
@@ -1945,7 +1953,7 @@ pub(super) fn carry_copper(before: &Project, next: &mut Project, moved: &BTreeSe
 
 /// Update attached track ends in a private placement candidate before validating its contacts.
 /// Returns the installed tracks; without a board view nothing is carried and the list is empty.
-fn install_carried_tracks(before: &Project, next: &mut Project, moved: &BTreeSet<String>) -> Result<DraggedTracks, CommandError> {
+pub(super) fn install_carried_tracks(before: &Project, next: &mut Project, moved: &BTreeSet<String>) -> Result<DraggedTracks, CommandError> {
     let Some(target) = before.board_target() else { return Ok(DraggedTracks::default()) };
     let none = DraggedTracks { board: Some(target.board), tracks: Vec::new() };
     let (Some(old), Some(new)) = (before.board_view(target), next.board_view(target)) else { return Ok(none) };

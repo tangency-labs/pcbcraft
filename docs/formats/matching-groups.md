@@ -16,14 +16,24 @@ Each group belongs to one board and has:
 - `id`: an independent UUID, kept through renames and member edits.
 - `name`: display text, trimmed, nonempty, without control characters and at
   most 200 characters. It is not an identity, and two groups may share a name.
-- `members`: 2 to 128 distinct members. A member is
-  `{"kind":"net","net":"<persistent net UUID>"}`, using the board's
-  [persistent net registry](net-registry-storage.md) identity, the same one
-  [differential pair records](net-registry-storage.md#differential-pair-records)
-  use. Members are never matched by net name or position. Members are kept in
-  canonical UUID order. Other member kinds, such as a stored signal path
-  through series parts ([#909](https://github.com/tangency-labs/pcbcraft/issues/909)),
-  can be added later as another `kind`.
+- `members`: 2 to 128 distinct members. A member is one of:
+  - `{"kind":"net","net":"<persistent net UUID>"}`: a whole net, using the
+    board's [persistent net registry](net-registry-storage.md) identity, the
+    same one [differential pair records](net-registry-storage.md#differential-pair-records)
+    use;
+  - `{"kind":"path","from":<pad>,"to":<pad>}`: a signal path from one pad to
+    another through two-terminal series parts such as termination resistors
+    ([#909](https://github.com/tangency-labs/pcbcraft/issues/909)). Each pad is
+    `{"footprint":"footprint-N","pad":"<number>"}`, the placed footprint ID and
+    pad number that [`pcb.measure_signal_path`](../pcb/route-length.md#signal-paths-through-series-parts)
+    takes. The footprint ID is the placement's identity, kept through moves and
+    re-annotation; reference designators are not used. `from` and `to` must
+    differ, and their order is kept, so a path and its reverse are different
+    members.
+
+  Members are never matched by net name or position. They are kept in
+  canonical order: net members by UUID first, then path members by `from` and
+  `to`.
 - `reference`: optional. When present it must be one of the members.
 - `tolerance`: one of
   - `{"kind":"absolute","length_nm":N}`: the longest and shortest members may
@@ -47,6 +57,14 @@ A member whose net later retires or becomes ambiguous keeps its exact UUID; the
 group does not follow successors and is not changed automatically, as with
 differential pairs. Inspection lists such members under `historical_members`.
 An edit can keep them, but cannot add a net that is not current.
+
+A path member is checked against the board only when an edit adds it: both
+pads must be placed and on a net, and one chain of two-pad series parts must
+join their nets, chosen as `pcb.measure_signal_path` chooses it without
+`through`. The edit does not read copper, so unrouted or invalid copper is left to
+the report. A path whose footprint is later removed,
+or whose chain later becomes ambiguous, stays in the group and is reported as
+unmeasured.
 
 ## Commands
 
@@ -78,7 +96,8 @@ given in any order. An omitted or null `reference` means none.
 }}
 ```
 
-Use `project.inspect` (`project.net_registry`) to find persistent net UUIDs.
+Use `project.inspect` (`project.net_registry`) to find persistent net UUIDs,
+and the footprint IDs and pad numbers of `boards[].footprints` for path members.
 Project inspection also lists a board's groups under
 `boards[].matching_groups`, only when the board has any.
 
@@ -95,6 +114,10 @@ A refused edit changes nothing. Validation refusals use the code
 | `duplicate_member` | The same member is listed twice. |
 | `unknown_net` | A member is not a persistent net of the board's registry. |
 | `inactive_net` | A member the edit adds is a retired or ambiguous net. |
+| `same_pad` | A path member starts and ends at the same pad. |
+| `unknown_pad` | A path member the edit adds names a pad that is not placed on the board. |
+| `pad_without_net` | A path member the edit adds names a pad on no net. |
+| `no_series_chain` | A path member the edit adds has no single chain of two-pad series parts between its pads: none, or a tie. The message carries the reasons. |
 | `reference_not_member` | The reference is not one of the members. |
 | `reference_required` | `relative_to_reference` without a reference. |
 | `non_positive_tolerance` | `length_nm` is zero or negative. |
@@ -157,36 +180,42 @@ The reply carries `revision` and `matching_group_report` with `version` 1,
 | `members` | One row per member, in stored order. |
 
 Each member row has `member`, `reference` (whether it is the reference),
-`net_name`, `status`, `reasons`, `pads`, `length_nm`, `with_vias_nm`, `stubs`,
-`deviation_nm` and `within_tolerance`.
+`net_name` (`null` for a path), `status`, `reasons`, `pads`, `length_nm`,
+`with_vias_nm`, `stubs`, `series_parts` (footprint IDs a path crosses, in
+order; empty for a net), `deviation_nm` and `within_tolerance`.
 
 **Member length.** A net member is measured between the net's only two pads,
 exactly as [`pcb.measure_routes`](../pcb/route-length.md#report) measures
 `path`, with the same conventions for pad entry, arcs, junctions and stubs. The
 compared length is the routed track and arc `length_nm`; `with_vias_nm` adds
-the via barrels crossed and is reported but not compared. A member's `status`
-is `measured`, or one of:
+the via barrels crossed and is reported but not compared.
+
+A path member is measured exactly as `pcb.measure_signal_path` measures it
+without `through`: each net crossed between the pads the path enters and leaves
+it by, plus the straight pad-centre span of each series part. `stubs` counts
+the stubs of every segment.
+
+A member's `status` is `measured`, or one of:
 
 - `not_connected`: no routed copper joins the two pads and the two sides do not
-  both touch filled zones of this net.
-- `ambiguous`: parallel copper or a filled same-net zone makes the length uncertain.
-  This includes pads with no routed path between them when both sides touch filled zones.
-- `unsupported`: the net has other than two pads, or the copper model refuses a
-  contact;
+  both touch zones of this net, or a path segment is unrouted.
+- `ambiguous`: parallel copper or a same-net zone makes the length uncertain.
+  This includes pads with no routed path between them when both sides touch same-net zones.
+- `unsupported`: the net has other than two pads, a path's series chain cannot
+  be followed, or the copper model refuses a contact;
 - `unavailable`: the net is retired or ambiguous in the registry, has no board
-  counterpart, or a board update is pending.
+  counterpart, or a board update is pending; or a path's pad is no longer
+  placed or on a net.
 
-Zone contacts come from the board's current zone fill, as in
-`pcb.measure_routes`: the report does not fill zones itself. While a board's
-zones are unfilled, a member whose copper touches a same-net pour can report
-`measured` rather than `ambiguous`. Before relying on a `pass` for a board with
-pours, check that `pcb.inspect_zone_fill` reports `ready`. If it does not, run
-`pcb.refill_zones` from an edit session (read-only sessions refuse it); in the
-live editor the refill can return `pending`, so wait until
-`pcb.inspect_zone_fill` reports `ready` before running the report. Removing or
-refilling pours does not change the revision, so make no fill change between
-that check and the report; reporting the fill state the report used is tracked
-in #1167.
+A path whose chain is tied between two candidates is `ambiguous`.
+
+Zone contacts are judged as in
+[`pcb.measure_routes`](../pcb/route-length.md#zone-contact): by the board's
+current zone fill, or, while no fill is current, by each same-net zone's
+outline on its layers. The report does not fill zones itself, and a member
+does not need a refill to report `ambiguous` for a pour it touches. Without a
+current fill the outline errs towards `ambiguous` where the fill would leave a
+gap, so a member can become `measured` after a refill.
 
 An unmeasured member has `reasons` and `null` lengths, deviation and verdict.
 
@@ -207,8 +236,7 @@ any member is unmeasured or cannot be judged and none is out, and `pass`
 otherwise. A group can fail while some members are unmeasured, because the
 measured members already exceed the tolerance.
 
-Each member net is measured once per request, even when several groups share
-it.
+Each member is measured once per request, even when several groups share it.
 
 ## Storage
 
@@ -224,14 +252,18 @@ edges keeps it in `pcbcraft-board/85`, which accepts all of these records. It st
 A board that also has [via stitch groups](../pcb/stitch-groups.md) saves as
 `pcbcraft-board/86`. Boards without groups keep their earlier format and bytes. Removing the last
 group restores the format required by the board’s other records. Older builds
-identify a board saved with groups as a newer board format. The reader applies
-the same rules as the commands, apart from
-`inactive_net`, and also requires canonical member and group order. See
+identify a board saved with groups as a newer board format. Path members use
+the same array, and a board with one saves as
+[`pcbcraft-board/89`](native-project-storage.md#matching-group-path-members), so builds
+that only read earlier formats report a newer board file. The reader applies the same rules as the commands,
+apart from those that check what an edit adds (`inactive_net`, `unknown_pad`,
+`pad_without_net` and `no_series_chain`), and also requires canonical member
+and group order. See
 [native project storage](native-project-storage.md#matching-groups).
 
 ## Next steps
 
-Stored signal-path members through series parts (#909), members measured
-between chosen pads of a branched net, DRC findings, tuning
+Members measured between chosen pads of a branched net, path members with
+explicitly named series parts, DRC findings, tuning
 ([#85](https://github.com/tangency-labs/pcbcraft/issues/85)), pair classes and
 an editor panel are separate work.
