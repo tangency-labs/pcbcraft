@@ -101,8 +101,13 @@ impl Edit {
         self.source
     }
     /// Advance authority only after the containing host's own validated command; text is retained.
-    pub(super) fn context_after_owned_command(&mut self, source: ViewInput) {
+    /// The net classes that a limit can name are read again, because the command may have changed
+    /// them.
+    pub(super) fn context_after_owned_command(&mut self, source: ViewInput, board: Option<pcbcraft_engine::board::view::BoardView<'_>>) {
         self.source = source;
+        if let Some(board) = board {
+            self.parallel_runs.refresh(board, self.unit);
+        }
     }
     /// Whether this page can publish; the containing host separately validates authority.
     pub(super) fn can_apply(&self) -> bool {

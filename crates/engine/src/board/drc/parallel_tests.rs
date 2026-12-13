@@ -201,6 +201,9 @@ fn classes_choose_the_nets() {
         limits(&mut s, &[limit(classes, "same", 300, 20)]);
         assert_eq!(findings(&s).len(), expected, "{classes:?}");
     }
+    let both = [limit([Some(noisy), Some(quiet)], "same", 300, 20), limit([Some(quiet), Some(noisy)], "same", 300, 20)];
+    let params = json!({"board":view(&s).target.board,"rules":Values::default(),"parallel_runs":both,"expected_revision":s.revision()});
+    assert!(s.apply(SET_RULES, &params).unwrap_err().to_string().contains("different limits"), "the order of the classes does not matter");
     let error = s.apply(net_classes::REMOVE, &json!({"class":spare,"expected_revision":s.revision()})).unwrap_err().to_string();
     assert!(error.contains("parallel run limit"), "{error}");
     apply(&mut s, net_classes::REMOVE, json!({"class":spare,"rebind":noisy}));
@@ -224,21 +227,205 @@ fn a_differential_pair_is_exempt() {
     assert!(findings(&s).is_empty());
 }
 
-/// Chords stay within the stated distance of an arc, so its length is measured closely.
+/// The nets of a pair stay exempt while the schematic has a change that the board has not taken
+/// over: a third part joins one of them before Update PCB.
 #[test]
-fn arcs_are_measured_as_close_chords() {
-    let arc = super::super::arc::geometry::ArcGeometry::from_stroke(
-        Point { x_nm: 0, y_nm: 0 },
-        Point { x_nm: 10 * MM, y_nm: 0 },
-        Point { x_nm: 0, y_nm: 10 * MM },
-        crate::board::arc::Direction::Clockwise,
-        WIDTH,
-    )
-    .unwrap();
-    let points = super::parallel::chords(&arc);
-    let length: f64 = points.windows(2).map(|ends| (ends[1][0] - ends[0][0]).hypot(ends[1][1] - ends[0][1])).sum();
-    let exact = std::f64::consts::FRAC_PI_2 * 10. * MM as f64;
-    assert!(length <= exact && exact - length < 2_000., "{length} of {exact}");
+fn a_pair_stays_exempt_while_an_update_is_pending() {
+    let mut s = side_by_side();
+    limits(&mut s, &[limit([None, None], "same", 300, 20)]);
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    for symbol in &symbols[..2] {
+        apply(&mut s, PROMOTE, json!({"anchor":{"symbol":symbol,"terminal":"2"}}));
+    }
+    let nets: Vec<_> = s.project().unwrap().net_registry.records.iter().map(|record| record.id).collect();
+    apply(&mut s, CREATE_PAIR, json!({"pair":new_pair_id().unwrap(),"name":"USB_D","positive":nets[0],"negative":nets[1]}));
+    apply(&mut s, PLACE_RESISTOR, json!({"x_nm":50 * MM,"y_nm":0}));
+    let added = s.project().unwrap().symbols.last().unwrap().id();
+    apply(&mut s, CONNECT_PINS, json!({"from":{"symbol":symbols[2],"terminal":"1"},"to":{"symbol":added,"terminal":"1"}}));
+    assert!(findings(&s).is_empty());
+}
+
+/// Two nets that change places between the same two layers add up: 12 mm one way round and
+/// 12 mm the other way are one run of 24 mm.
+#[test]
+fn nets_that_swap_layers_add_up() {
+    let mut s = fixture(2);
+    let layers = copper_layers(&s);
+    let via = |s: &mut Session, x: i64, y: i64| {
+        apply(s, ADD_VIA, json!({"at":Point { x_nm: x, y_nm: y },"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    };
+    let track = |s: &mut Session, layer: usize, points: [(i64, i64); 2]| {
+        let points = points.map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+        apply(s, ADD_TRACKS, json!({"layer":layers[layer],"width_nm":WIDTH,"points":points}));
+    };
+    let row = 10 * MM;
+    // The first net: 12 mm on the front, 2 mm aside, then 12 mm on the back.
+    route(&mut s, 5, &[(8 * MM, row), (20 * MM, row), (20 * MM, 8 * MM), (26 * MM, 8 * MM)]);
+    via(&mut s, 26 * MM, 8 * MM);
+    track(&mut s, 1, [(26 * MM, 8 * MM), (26 * MM, row)]);
+    track(&mut s, 1, [(26 * MM, row), (38 * MM, row)]);
+    // The second net under and then over it.
+    route(&mut s, 15, &[]);
+    via(&mut s, 8 * MM, 15 * MM);
+    track(&mut s, 1, [(8 * MM, 15 * MM), (8 * MM, row)]);
+    track(&mut s, 1, [(8 * MM, row), (20 * MM, row)]);
+    track(&mut s, 1, [(20 * MM, row), (20 * MM, 13 * MM)]);
+    via(&mut s, 20 * MM, 13 * MM);
+    track(&mut s, 0, [(20 * MM, 13 * MM), (26 * MM, 13 * MM)]);
+    track(&mut s, 0, [(26 * MM, 13 * MM), (26 * MM, row)]);
+    track(&mut s, 0, [(26 * MM, row), (38 * MM, row)]);
+    limits(&mut s, &[limit([None, None], "neighboring", 100, 20)]);
+    let found = findings(&s);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0]["message"].as_str().unwrap().contains("24.000 mm on"), "{}", found[0]["message"]);
+}
+
+/// Where tracks of one net lie over each other the length counts once. Here 15 mm and 15 mm
+/// cover 20 mm.
+#[test]
+fn overlapping_tracks_of_a_net_count_once() {
+    let mut s = fixture(2);
+    route(&mut s, 5, &[(8 * MM, 9_800_000), (23 * MM, 9_800_000)]);
+    let layer = copper_layers(&s)[0];
+    let points = [(13 * MM, 9_800_000), (28 * MM, 9_800_000)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    apply(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":WIDTH,"points":points}));
+    route(&mut s, 15, &[(8 * MM, 10_250_000), (28 * MM, 10_250_000)]);
+    limits(&mut s, &[limit([None, None], "same", 300, 19)]);
+    let found = findings(&s);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0]["message"].as_str().unwrap().contains("20.000 mm on"), "{}", found[0]["message"]);
+    limits(&mut s, &[limit([None, None], "same", 300, 20)]);
+    assert!(findings(&s).is_empty());
+}
+
+/// The marker is the middle of the whole unbroken run, however many tracks it is drawn with.
+#[test]
+fn the_marker_is_in_the_middle_of_a_run_of_several_tracks() {
+    use super::parallel::path::{Coverage, Path};
+    let point = |x: i64, y: i64| Point { x_nm: x * MM, y_nm: y * MM };
+    let corners = [point(0, 0), point(12, 0), point(22, 0), point(30, 0)];
+    let lines: Vec<_> = corners.windows(2).map(|ends| (0, Path::Line(ends[0], ends[1]), [0., (ends[1].x_nm - ends[0].x_nm) as f64])).collect();
+    let (at, length) = Coverage::new(lines.iter().rev().copied()).longest().unwrap();
+    assert!((at[0] - 15. * MM as f64).abs() < 1e-3 && at[1].abs() < 1e-3 && (length - 30. * MM as f64).abs() < 1e-3, "{at:?} {length}");
+
+    // Around a corner and through an arc, 10 mm + 5π mm + 10 mm, drawn in mixed directions.
+    let arc = arc(point(10, 10), point(10, 0), point(20, 10));
+    let quarter = std::f64::consts::FRAC_PI_2 * 10. * MM as f64;
+    let bent = [
+        (0, Path::Line(point(20, 20), point(20, 10)), [0., 10. * MM as f64]),
+        (0, arc, [0., quarter]),
+        (0, Path::Line(point(0, 0), point(10, 0)), [0., 10. * MM as f64]),
+        // A longer single stretch elsewhere is still shorter than the bent one.
+        (0, Path::Line(point(0, 50), point(20, 50)), [0., 20. * MM as f64]),
+    ];
+    let (at, length) = Coverage::new(bent).longest().unwrap();
+    assert!((length - 20. * MM as f64 - quarter).abs() < 1e-2, "{length}");
+    let middle = 10. * MM as f64 * std::f64::consts::FRAC_1_SQRT_2;
+    assert!((at[0] - 10. * MM as f64 - middle).abs() < 1. && (at[1] - 10. * MM as f64 + middle).abs() < 1., "{at:?}");
+}
+
+/// A clockwise arc as a measured path.
+fn arc(center: Point, start: Point, end: Point) -> super::parallel::path::Path {
+    let arc = super::super::arc::geometry::ArcGeometry::from_stroke(center, start, end, crate::board::arc::Direction::Clockwise, WIDTH);
+    super::parallel::path::Path::Arc(arc.unwrap())
+}
+
+/// Concentric quarter arcs 0.2 mm apart, edge to edge: the outer one is covered over its whole
+/// length, and a gap of exactly 0.2 mm passes.
+#[test]
+fn concentric_arcs_are_measured_exactly() {
+    let at = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    let inner = arc(at(0, 0), at(10 * MM, 0), at(0, 10 * MM));
+    let outer = arc(at(0, 0), at(10_450_000, 0), at(0, 10_450_000));
+    let reach = |gap: i64| (gap + WIDTH) as f64 - 0.01;
+    let (stretches, nearest) = outer.facing(&inner, reach(210_000)).unwrap();
+    let [[from, to]] = stretches[..] else { panic!("{stretches:?}") };
+    assert!((to - from - 16_414_821.6).abs() < 1., "{stretches:?}");
+    assert!((nearest - 450_000.).abs() < 1e-3, "{nearest}");
+    assert!(outer.facing(&inner, reach(200_000)).is_none() && inner.facing(&outer, reach(200_000)).is_none());
+}
+
+/// Every kind of path against every other agrees with stepping along it and testing each point.
+#[test]
+fn facing_stretches_agree_with_stepping_along_the_path() {
+    use super::parallel::path::Path;
+    let at = |x: f64, y: f64| Point { x_nm: (x * MM as f64) as i64, y_nm: (y * MM as f64) as i64 };
+    let paths = [
+        Path::Line(at(-12., 1.), at(14., 2.)),
+        Path::Line(at(9., 8.), at(-3., -7.)),
+        Path::Line(at(4., -11.), at(4., 12.)),
+        arc(at(0., 0.), at(8., 0.), at(0., 8.)),
+        arc(at(0., 0.), at(0., 8.5), at(8.5, 0.)),
+        arc(at(1.5, 0.5), at(-6.5, 0.5), at(1.5, 8.5)),
+        arc(at(5., 9.), at(5., 2.), at(12., 9.)),
+        arc(at(-9., 0.), at(-9., -1.5), at(-9., 1.5)),
+    ];
+    let unit = |v: [f64; 2]| [v[0] / v[0].hypot(v[1]), v[1] / v[0].hypot(v[1])];
+    // The nearest foot of `point` on `other`, by its definition.
+    let foot = |other: &Path, point: [f64; 2]| -> Option<([f64; 2], f64)> {
+        let steps = 4_000;
+        let size = other.length();
+        let near = (0..=steps).map(|step| size * step as f64 / steps as f64).min_by(|a, b| {
+            let away = |at: f64| (other.position(at).0[0] - point[0]).hypot(other.position(at).0[1] - point[1]);
+            away(*a).total_cmp(&away(*b))
+        })?;
+        let ((spot, along), step) = (other.position(near), size / steps as f64);
+        let offset = [point[0] - spot[0], point[1] - spot[1]];
+        let ahead = offset[0] * along[0] + offset[1] * along[1];
+        ((near > 0. || ahead >= 0.) && (near < size || ahead <= 0.) && ahead.abs() <= 2. * step)
+            .then(|| (along, (offset[0] * along[1] - offset[1] * along[0]).abs()))
+    };
+    let mut measured = 0;
+    for (a, own) in paths.iter().enumerate() {
+        for (b, other) in paths.iter().enumerate().filter(|(b, _)| *b != a) {
+            for reach in [400_000., 2_500_000.] {
+                let count = 800;
+                let step = own.length() / count as f64;
+                let stepped = (0..count)
+                    .filter(|index| {
+                        let (point, along) = own.position((*index as f64 + 0.5) * step);
+                        foot(other, point).is_some_and(|(across, away)| {
+                            let (along, across) = (unit(along), unit(across));
+                            away < reach && (along[0] * across[0] + along[1] * across[1]).abs() > std::f64::consts::FRAC_1_SQRT_2
+                        })
+                    })
+                    .count() as f64
+                    * step;
+                let exact: f64 = own.facing(other, reach).map_or(0., |(stretches, _)| stretches.iter().map(|[from, to]| to - from).sum());
+                // Two ends of each of a few stretches may fall within a step.
+                assert!((exact - stepped).abs() <= 6. * step + 20_000., "path {a} along {b} within {reach}: {exact} or {stepped}");
+                measured += usize::from(exact > 0.);
+            }
+        }
+    }
+    assert!(measured > 20, "only {measured} pairs run along each other");
+}
+
+/// A board with an arc keeps its limits editable, and rebinding a class changes the limit that
+/// names it. Other board rules stay refused there as before.
+#[test]
+fn limits_can_change_on_a_board_with_arcs() {
+    let mut s = side_by_side();
+    let board = view(&s).target.board;
+    let layer = copper_layers(&s)[0];
+    let id = Uuid::from_u128(1372);
+    let center = Point { x_nm: 38 * MM, y_nm: 12 * MM };
+    let edge = json!({"id":id,"layer":layer,"width_nm":WIDTH,"center":center,
+        "start":{"x_nm":38 * MM,"y_nm":10_250_000},"end":{"x_nm":39_750_000,"y_nm":12 * MM},"direction":"clockwise"});
+    apply(&mut s, crate::board::arc::SET_ARCS, json!({"board":board,"arcs":[edge]}));
+    for name in ["Noisy", "Quiet"] {
+        apply(&mut s, net_classes::CREATE, json!({"name":name,"rules":{}}));
+    }
+    let class =
+        |s: &Session, name: &str| s.project().unwrap().net_classes().definitions.iter().find(|class| class.name == name).map(|class| class.id);
+    let (noisy, quiet) = (class(&s, "Noisy").unwrap(), class(&s, "Quiet").unwrap());
+    limits(&mut s, &[limit([Some(noisy), None], "same", 300, 20)]);
+    apply(&mut s, net_classes::REMOVE, json!({"class":noisy,"rebind":quiet}));
+    assert_eq!(view(&s).effective_rules().parallel_runs[0].classes, [Some(quiet), None]);
+    assert_eq!(class(&s, "Noisy"), None);
+    assert_eq!(view(&s).arc_tracks().len(), 1);
+    let wider = json!({"board":board,"rules":Values { clearance_nm: 180_000, ..Values::default() },"expected_revision":s.revision()});
+    assert!(s.apply(SET_RULES, &wider).is_err(), "copper rules are still refused beside arcs");
 }
 
 /// Limits are saved under their own board format, kept by commands that do not mention them, and
