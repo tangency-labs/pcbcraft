@@ -935,10 +935,9 @@ fn schematic_no_connect_markers_hatch_in_move_and_paste_when_enabled() {
     h.key_press(Key::Escape);
     h.run();
     h.state_mut().preferences.hatch_unconfirmed_previews = false;
-    h.state_mut().views.active.schematic.selection.symbols.clear();
-    h.state_mut().views.active.schematic.selection.symbols.insert(r1_id);
+    h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol(r1_id));
     h.run();
-    h.key_press_modifiers(Modifiers::COMMAND, Key::C);
+    h.event(egui::Event::Copy);
     h.step();
     let copied = h
         .output()
