@@ -251,7 +251,8 @@ Symbol Properties and the net label forms use the kit's modal host, window
 header, scrolling body and fixed action footer. PCBcraft handles field-level
 Enter actions, validation and document changes. Escape, Cancel and backdrop
 clicks dismiss the draft. An open dropdown handles Escape before the dialog
-does.
+does. The scrolling body reserves room for its scrollbar beside the fields, and
+a reopened dialog starts scrolled to the top.
 
 Board Setup uses the shared modal host, header and action footer around a
 bounded page editor. Its navigation and validation message sit outside the

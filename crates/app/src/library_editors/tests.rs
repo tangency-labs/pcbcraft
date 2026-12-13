@@ -74,7 +74,7 @@ fn symbol_editor_edits_semiconductor_parameters_as_one_revision() {
     let doc = &h.state().library_editors.documents[&id];
     assert_eq!(doc.session.revision(), revision + 1);
     let updated = doc.session.snapshot();
-    assert_eq!(updated.native().unwrap()["simulation"]["parameters"], json!({"BF":"150","IS":"10f"}));
+    assert_eq!(updated.native().unwrap()["simulation"]["parameters"], json!({"BF":"150","CJC":"4p","CJE":"8p","IS":"10f"}));
     assert_eq!(updated.native().unwrap()["simulation"]["terminals"], json!(["C", "B", "E"]));
     assert_eq!(definition.simulation.as_ref().unwrap().parameters["BF"], "100");
     assert!(h.state().session.project().is_none());
