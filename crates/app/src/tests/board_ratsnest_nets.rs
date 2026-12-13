@@ -844,15 +844,15 @@ fn move_preview_recomputes_net_when_moved_pad_is_routed_to_airwire_pad() {
     };
     verify_live_move_preview(&mut h);
 
-    // Repeat with "Show Net Names" hidden and default net/class filters so connectivity is only
-    // triggered by the active move preview.
+    // Repeat with "Show Net Names" hidden and default net/class filters so connectivity in the
+    // canvas is only triggered by the active move preview.
     let ctx = h.ctx.clone();
     let view = h.state().views.active.id().0;
     h.state_mut().run_window_command(&ctx, "view.set_net_names_visibility", &json!({"view":view,"visible":false})).unwrap();
-    h.state_mut().views.active.board.copper_connectivity_cache = None;
     h.run();
     assert!(h.state().views.active.board.hidden_layers.contains("net_names"));
-    assert!(h.state().views.active.board.copper_connectivity_cache.is_none());
+    assert!(h.state().views.active.board.ratsnest_nets.is_default());
+    assert!(h.state().views.active.board.ratsnest_classes.is_default());
     verify_live_move_preview(&mut h);
 }
 
