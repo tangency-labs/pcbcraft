@@ -184,6 +184,8 @@ enum Source {
     SetPadProperties,
 }
 
+/// The intents in their published order. A new one goes last, as the published alternatives may
+/// only be appended to.
 const SOURCES: &[Source] = &[
     Source::BoardCut,
     Source::BoardDelete,
@@ -195,7 +197,6 @@ const SOURCES: &[Source] = &[
     Source::Move,
     Source::Transform,
     Source::Align,
-    Source::ArrangeOnCircle,
     Source::AddDrawing,
     Source::SetDrawing,
     Source::DeleteDrawing,
@@ -203,6 +204,7 @@ const SOURCES: &[Source] = &[
     Source::Assign,
     Source::Part,
     Source::SetPadProperties,
+    Source::ArrangeOnCircle,
 ];
 
 impl Source {
