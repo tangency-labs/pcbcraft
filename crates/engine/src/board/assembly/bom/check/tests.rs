@@ -124,7 +124,7 @@ fn a_board_with_the_previous_footprint_is_a_finding() {
         let request = json!({"component":component,"library":footprint.library,"definition":footprint.id,
             "definition_revision":footprint.revision,"mapping":{"1":"1","2":"2"}});
         apply(s, ASSIGN_FOOTPRINT, request);
-        footprint.name
+        footprint.name.clone()
     };
     let mut parts = Vec::new();
     let mut first = String::new();
