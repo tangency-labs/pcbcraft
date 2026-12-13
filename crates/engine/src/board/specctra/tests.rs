@@ -178,17 +178,9 @@ fn coordinates_flip_y_and_round_to_tenths_of_a_micrometre() {
     assert_eq!(report["counts"]["images"], 2, "the turned placement needs its own image");
 }
 
-/// A net in a class with its own width, clearance and via is written in a `(class ...)` block
-/// with those rules and a via padstack of the class's size, which the structure also lists.
-#[test]
-fn a_classed_net_gets_its_own_class_block_and_via() {
-    let mut s = two_resistors();
-    apply(
-        &mut s,
-        crate::net_classes::CREATE,
-        json!({"name":"Power","rules":{"clearance_nm":500000,"min_track_width_nm":400000,"preferred_track_width_nm":500000,
-        "min_via_diameter_nm":800000,"preferred_via_diameter_nm":900000,"preferred_via_drill_nm":400000,"min_annular_ring_nm":200000}}),
-    );
+/// Put the resistors' shared net in a new class named Power with these rules.
+fn classify_link(s: &mut Session, rules: Value) {
+    apply(s, crate::net_classes::CREATE, json!({"name":"Power","rules":rules}));
     let project = s.project().unwrap();
     let class = project.net_classes().definitions[0].id;
     let component = *project.components.keys().next().unwrap();
@@ -200,7 +192,40 @@ fn a_classed_net_gets_its_own_class_block_and_via() {
         object: component,
         terminal: "1".into(),
     };
-    apply(&mut s, crate::nets::SET_CLASSES, json!({"target":ClassTarget::Derived{anchor},"classes":[class]}));
+    apply(s, crate::nets::SET_CLASSES, json!({"target":ClassTarget::Derived{anchor},"classes":[class]}));
+}
+
+/// Two vias of the same diameter with different drills stay two padstacks, so the class keeps its
+/// own drill in the name although the written copper is the same.
+#[test]
+fn equal_diameters_with_different_drills_keep_separate_vias() {
+    let mut s = two_resistors();
+    let values = s.project().unwrap().boards().next().unwrap().effective_rules().values;
+    let (diameter, drill) = (values.preferred_via_diameter_nm, values.preferred_via_drill_nm - 50_000);
+    classify_link(
+        &mut s,
+        json!({"clearance_nm":500000,"min_track_width_nm":400000,"preferred_track_width_nm":500000,
+        "min_via_diameter_nm":diameter,"preferred_via_diameter_nm":diameter,"preferred_via_drill_nm":drill,"min_annular_ring_nm":100000}),
+    );
+    let dsn = text(&export(&mut s));
+    let names = [values.preferred_via_drill_nm, drill].map(|drill| format!("Via_{}_{}", um(diameter), um(drill)));
+    assert!(dsn.contains(&format!("    (via {} {})\n", names[0], names[1])), "{dsn}");
+    assert!(dsn.contains(&format!("(circuit (use_via {}))", names[1])), "{dsn}");
+    for name in &names {
+        assert_eq!(dsn.matches(&format!("    (padstack {name}\n      (shape (circle Top {}))\n", um(diameter))).count(), 1, "{dsn}");
+    }
+}
+
+/// A net in a class with its own width, clearance and via is written in a `(class ...)` block
+/// with those rules and a via padstack of the class's size, which the structure also lists.
+#[test]
+fn a_classed_net_gets_its_own_class_block_and_via() {
+    let mut s = two_resistors();
+    classify_link(
+        &mut s,
+        json!({"clearance_nm":500000,"min_track_width_nm":400000,"preferred_track_width_nm":500000,
+        "min_via_diameter_nm":800000,"preferred_via_diameter_nm":900000,"preferred_via_drill_nm":400000,"min_annular_ring_nm":200000}),
+    );
 
     let report = export(&mut s);
     let dsn = text(&report);

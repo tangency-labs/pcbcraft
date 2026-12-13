@@ -264,7 +264,8 @@ struct ClassRules {
     via: (i64, i64),
 }
 
-/// A padstack collection keyed by written body, so identical lands share one name.
+/// A padstack collection keyed by its kind and written body, so identical lands share one name.
+/// The text of a key up to its first colon is not written to the file.
 #[derive(Default)]
 struct Padstacks {
     names: Names,
@@ -346,8 +347,9 @@ impl BoardView<'_> {
         let rules = self.effective_rules().values;
         let mut padstacks = Padstacks::default();
         let default_via = (rules.preferred_via_diameter_nm, rules.preferred_via_drill_nm);
+        // A DSN padstack has no drill, so vias that differ only by drill stay apart by name.
         let via_name = |padstacks: &mut Padstacks, (diameter, drill): (i64, i64)| {
-            padstacks.name(format!("via:{}", via_body(&layers, diameter)), &format!("Via_{}_{}", um(diameter), um(drill)))
+            padstacks.name(format!("via {drill}:{}", via_body(&layers, diameter)), &format!("Via_{}_{}", um(diameter), um(drill)))
         };
         let default_via_name = via_name(&mut padstacks, default_via);
 

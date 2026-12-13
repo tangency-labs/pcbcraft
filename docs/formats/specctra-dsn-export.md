@@ -81,7 +81,9 @@ board-local nets. Each net's rules are resolved from its
 - Nets whose classes give the same width, clearance and via share one class,
   named after all those classes, joined with `+`. Its `rule` gives the
   preferred track width and clearance, and `use_via` names a via padstack with
-  the preferred via diameter.
+  the preferred via diameter. The format has no drill size. The padstack name gives
+  the diameter and the drill in micrometres, such as `Via_600_300`, and vias that
+  differ only by drill keep separate padstacks.
 - A net whose class rules conflict is written in the `default` class and
   reported as `class_rules`.
 
