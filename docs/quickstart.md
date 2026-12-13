@@ -200,7 +200,7 @@ the same `VCC` net name, which can be changed before placement.
    and press **Q**, or use **Capture → No connect** and click several targets.
    The X snaps to each attachment. Press **Esc**, select a placed X, then press
    **Delete** to remove only the marker. Dragging a wire-end X stretches its wire;
-   **Esc** cancels the drag. Right-click **Delete** also removes the marker. **Analyze → Electrical menu → No-connect check** inspects
+   **Esc** cancels the drag. Right-click **Delete** also removes the marker. **Analyze → ERC** inspects
    this intent and any saved wiring conflicts. Remove the X before adding a wire;
    marked endpoints block new connections, including with **W**.
 
@@ -295,7 +295,7 @@ remember their snap spacing separately, so changing one editor's grid does not
 replace the other's startup choice.
 
 To compare views, choose **View → Split**, pan one pane, and select a symbol:
-the other pane highlights it while keeping its own selection. **View → Settings**
+the other pane highlights it while keeping its own selection. **View → Preferences**
 can also pan other views to reveal a selection. On desktop, **View → New window**
 opens another editor window laid out like this one, with the same panes and cameras as
 independent views; repeat it for another
@@ -357,8 +357,8 @@ the placed rectangle to enter it; **Alt+Backspace** returns to its parent.
 The name appears above the outline. Drag the body/name to move the sheet, or
 select it and drag a corner handle to resize; **Esc** cancels an active gesture.
 Place a hierarchical label with **H** or **Sheets → Hierarchical label**, enter its name and direction, then
-connect its pointed anchor with **W**. A matching sheet pin appears automatically
-on the parent symbol. Names and directions stay synchronized when you edit the
+connect its pointed anchor with **W**; drag the label's text to move it. A matching sheet pin appears automatically
+on the parent symbol; click it to select it, drag it to move it along the sheet outline. Names and directions stay synchronized when you edit the
 label with **E** or its context menu. The Browser shows the same nesting in
 schematic and PCB workspaces. See [hierarchical sheets](schematic/hierarchical-sheets.md).
 See [arrangements](design/board-workspace-plan.md#named-arrangements-and-reopening-a-project)
@@ -436,10 +436,10 @@ tool error without applying the edit or truncating documents. Preview confers no
 apply later: send the edit again against the same current revision, or inspect
 and review again after a concurrent edit.
 
-Inspection reports `designator_locked` even when false. Automatic annotation and
-its skipped-item report are not implemented yet; the engine's
-`PartInstance::can_annotate_designator()` predicate exposes this lock policy for
-that implementation. There is no separate unit-letter lock. See the
+Inspection reports `designator_locked` even when false.
+**Analyze → Annotate** and [`annotate.preview`/`annotate.apply`](schematic/annotation.md)
+respect this lock when filling placeholders or renumbering unlocked parts, and report
+locked placeholders that stay unnumbered. There is no separate unit-letter lock. See the
 [storage contract](formats/native-project-storage.md#designator-locks).
 
 ### Complete loose packages
@@ -486,7 +486,7 @@ window icon opens the board directly in another native window; repeat it to open
 another. Each split pane has an **×** beside its document title that closes only
 that view and leaves the other views in place. Select a symbol or a footprint marker and
 check the counterpart's amber highlight. Each view keeps its own edit selection,
-zoom and position, with optional panning under **View → Settings**.
+zoom and position, with optional panning under **View → Preferences**.
 
 Both workspaces use the same **Browser**, with **Sheets** and **Boards** under the
 project. Ordinary clicks stay in the current workspace: document rows from the
@@ -499,7 +499,7 @@ workspace. The workspace picker remains available.
 In the board workspace, Properties shows its stored reference, value, definition
 and unit-aware coordinate readouts.
 
-Use **Layout → Board → Board setup**, or **Board setup…** in Layers, to edit the board.
+Use **Layout → Board → Setup**, or **Board setup…** in Layers, to edit the board.
 Choose any even copper count from 2 through 64; 10- and 12-layer boards are included.
 **Board editor layers** edits names and unused optional layer membership.
 **Physical stackup** edits copper/dielectric thicknesses, tolerance and core/prepreg
@@ -534,6 +534,9 @@ highlight follow that choice. The eyes at the right toggle visibility
 independently, and
 a hidden active layer is labeled **(hidden)** in the selector and status bar.
 **Show all** reveals every layer; **Isolate active** reveals only the active layer.
+Copper on the active layer is always drawn above copper on other layers. Turn on
+**Dim inactive layers** to fade the other copper layers' fills, tracks and pads while
+keeping them visible and selectable; vias and through-hole pads stay at full strength.
 Layers groups copper in physical stack order and retains visibility by layer ID.
 Click a layer swatch to change its color; the form supports a picker, **#RRGGBB**,
 Apply, Cancel and Reset to default. The swatch and supported geometry use the
@@ -612,6 +615,11 @@ select the footprint body and **Edit silkscreen text** to recover hidden text.
 To set a library default position, open the footprint in **Footprint Editor**,
 select **Definition**, and edit the reference offsets in Properties.
 
+To check a reference rename without changing the design, select the placed PCB
+reference, choose **Rename…** in Properties, enter the proposed reference and
+choose **Preview rename**. The report uses the shared part reference, not custom
+printed text. **Cancel rename** leaves the design unchanged.
+
 To forward a captured schematic, choose **Capture → PCB → Update PCB**; from PCB
 layout use **Layout → Board → Update PCB**. **Create board** explicitly adds
 the first PCB when needed. Existing footprints without recorded accepted state
@@ -653,13 +661,19 @@ closure across drawings, edge clearance or manufacturing validity.
 The interactive route tool supports straight segments only. `pcb.set_arc_tracks`
 replaces the board's complete list of exact circular records in the open project.
 Save the project separately to write those changes to disk. Boards containing
-arcs support viewing and navigation in PCB Layout when they have no saved teardrop
-intents. A board containing both displays an unsupported-geometry notice.
-The shared clearance query and DRC check arcs on their copper layers. Canvas
-editing, clipboard, default fabrication exports and recipes that select copper
-layers remain unavailable on arc boards. See
-[circular copper records](pcb/circular-copper-records.md) for the command and
-supported operations. Undo or remove the records to resume ordinary PCB editing.
+arcs support viewing and navigation in PCB Layout when they have no saved
+teardrop intents; a board containing both displays an unsupported-geometry
+notice. The shared clearance query, DRC and zone refill handle arcs on their
+copper layers, and fabrication writes
+[native Gerber arcs](pcb/circular-copper-records.md#gerber-export).
+Board clipboard commands and `pcb.transform_arc_tracks` support arcs; a
+clipboard selection may include footprints, but a fragment cannot combine arcs
+with pinned non-plated holes, plated slots or device supply ranges.
+`pcb.move_items` supports arcs only when no footprint is selected. Canvas
+editing remains unavailable on arc boards.
+See [circular copper records](pcb/circular-copper-records.md) for these
+commands and their limits. Undo or remove the records to resume ordinary PCB
+editing.
 
 To route a track, activate a copper layer and press **X**. The crosshair follows
 the pointer, and the target marker shows nearby grid points and copper contacts.
@@ -708,9 +722,12 @@ Run **Analyze → DRC** to check the board. The check shows its current stage wh
 pan and zoom remain available. **Cancel check**, **Esc** or leaving the view stops
 unfinished work; **Run again** replaces it with a check of the current revision.
 Edits and project reopening invalidate unfinished reports. Click a current finding
-to center its marker; if it names pads or footprints, their parts are also
-highlighted in open PCB and schematic views. Run the check again before navigating
-from an out-of-date result.
+to select its footprints, tracks, vias, zones or board graphics and frame them in
+that view; a finding without such objects centers its marker instead. Other views
+of the board keep their cameras, and open schematic views highlight and reveal the
+reported parts.
+Selecting a finding never edits the project. An out-of-date result does not
+navigate; run the check again first.
 
 Pad clearance is measured against the
 resolved circular, oval, rounded-rectangle or rectangular copper contour, including
@@ -762,9 +779,17 @@ launch `target/debug/pcbcraft-cli` with arguments
 repository as its working directory. Use `.exe` on Windows. Running that command
 in a terminal waits for MCP input; it is not an interactive command prompt.
 Headless edits change only that process's in-memory session. They do not edit an
-open GUI window or save back to the file. For a review that must not edit even
-that snapshot, add `--read-only` to the headless arguments. See
-[headless MCP](automation/headless-mcp.md#headless-mcp) for scope discovery and refusal details.
+open GUI window, and nothing is written until you save. `{"command":"file.save","params":{}}`
+writes the edits back to the opened project, leaving unchanged files byte for byte
+as they were; it is refused, and writes nothing, if the project changed on disk since
+the session opened it. Point `--project` at your own copy rather than the checked-in
+example before saving in place. To keep the result as a new project instead, call
+`execute` with
+`{"command":"file.save_as","params":{"path":"/absolute/path/copy","format":"folder"}}`
+(or `"format":"archive"` for a `.pc` file). It writes a new project there and
+refuses existing destinations; the opened project stays unchanged. For a review
+that must not edit even that snapshot, add `--read-only` to the headless arguments. See
+[headless MCP](automation/headless-mcp.md#save-a-headless-session) for saving, and for scope discovery and refusal details.
 
 To read back a connectivity export, call `execute` with
 `{"command":"project.export_netlist","params":{}}`. Take the text from
@@ -892,6 +917,13 @@ to the light theme:
 {"command": "app.set_preferences", "params": {"theme": "light"}}
 ```
 
+A built-in theme from `inspect_editor` `preferences.themes` works the same way,
+for example `{"theme_file": "nord"}`. Its own colours change only the interface,
+but its light or dark base also picks the canvas colours: Nord is dark-based, so
+after the Light example above it switches the schematic back to the dark canvas.
+See [Preferences and grid](editor-guide.md#preferences-and-grid) for choosing and
+importing themes.
+
 The window splits and changes palette, but the project's revision, unsaved state
 and undo history stay as they were. A headless session refuses these commands
 and says they need a live editor.
@@ -938,7 +970,8 @@ changes, in one Undo step. Cancel leaves both documents alone. To associate nets
 edit the same published identity/revision used by the project; **Edit copy** does
 not infer that association. See [pin renumbering](libraries/properties-and-library-editors.md#review-pin-renumbering).
 
-On desktop, **Parts Library → New → Library** creates a writable native folder.
+On desktop, **Parts Library → New → Library** creates a writable native library
+in an empty folder you pick, or in a new folder made in the picker.
 Create a symbol or footprint and publish it to that collection first, or choose an
 existing populated writable collection. Select a published item and choose **Edit**, then change its
 geometry in the matching editor. **Library → Publish…** (Ctrl/Cmd+S) adds an
@@ -972,7 +1005,9 @@ stored value text until a real board update captures typed history.
 
 When a board has an accepted update baseline, the PCB canvas shows thin airwires
 between its mapped physical pads. **Layers → Ratsnest** hides or shows them for
-that view, and the status bar reports airwires and missing endpoints. Schematic
+that view, and the status bar reports airwires and missing endpoints. To hide only
+one net's airwires, such as GND on a poured board, use its eye in **View → Nets** or
+right-click its pad and choose **Hide ratsnest for GND**. Schematic
 changes affect those connections after a reviewed board update accepts them;
 footprint moves and rotations update the displayed geometry immediately. These
 lines show logical connections and do not establish routed copper or fabrication
@@ -1020,7 +1055,8 @@ file contents and save behavior.
 Choose **Parts Library** in the workspace picker, or **Libraries → Sources**. Select a
 library and Type in Browser, search its items, and select a row for Preview.
 **Add library** opens a folder or bundle; desktop bundles install into a new
-folder. Remove leaves files intact, while Delete moves an eligible folder to
+folder. On desktop, an empty folder offers **Create a library here**, which asks
+for the library name, ID and license before writing anything. Remove leaves files intact, while Delete moves an eligible folder to
 system trash after confirmation. In the browser, added libraries need reopening
 after a reload. Projects keep their pinned copies. See the
 [native source guide](libraries/native-library-sources.md) for limits and source diagnostics.
@@ -1069,7 +1105,8 @@ for checking, worker failures and current output limits.
 **Layout → Board → Remove pours** (Ctrl+B, or Command+B on macOS) removes the
 copper while retaining zone outlines and settings; affected airwires return.
 **Pour copper** (B) restores the fill and resumes automatic refill after edits.
-Fabrication export writes the poured copper into the copper Gerber files and is
-refused while copper is not poured for the current board. Each zone belongs
+Fabrication export writes the poured copper into the copper Gerber files. It is
+refused while copper is not poured for the current board, except that a
+read-only MCP session pours a missing fill in memory first. Each zone belongs
 to a chosen net and copper layer. Full-board zone generation from a layer's
 assigned default net is planned in #263.

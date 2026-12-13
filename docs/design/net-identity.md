@@ -109,6 +109,13 @@ as new branches. Preserve a relationship only when its type-specific continuity
 check proves that its intended endpoints and partner still agree; otherwise
 retain it as pending review. The numeric/UUID survivor alone is never evidence.
 
+A net's name is not part of its identity record. Authored names come from its
+labels, hierarchical labels and power symbols, so deleting the last of them
+leaves the continuation with its generated name. Removing a label anchor is an
+ordinary anchor loss: the unique continuation keeps the ID under the rule above.
+Edits that leave a named net unnamed report it as `net_names_lost`; see
+[removing the last label](../schematic/net-labels.md#removing-the-last-label).
+
 ## Ordinary edits and disconnected terminals
 
 Moving geometry, renaming without changing connectivity, and a one-to-one
@@ -167,7 +174,12 @@ group, require type-specific reconciliation. Unknown constraint types cannot
 be copied automatically. The implementation rule contract must specify and test inheritance
 per property; no implementation may blanket-copy every binding or discard it.
 
-A merge receives a fresh ID with lineage to its sources. Equal/shareable class
+Wholly joining one or more unnamed networks (none of which splits across multiple
+results) without authored net intent, class bindings, appearance overrides or
+external pair, ambiguity, voltage or board references into a single named net
+whose chosen continuation is the resulting network retains that named net's
+persistent ID and retires the absorbed records as merged into it. Otherwise,
+a merge receives a fresh ID with lineage to its sources. Equal/shareable class
 bindings reconcile without a user task, and unclassified connectivity does not
 by itself conflict with an existing class. Conflicting explicit classes or
 non-combinable constraints remain unresolved, with their source assignments

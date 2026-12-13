@@ -1,8 +1,11 @@
 //! An inventory of what a file holds and how much of it the importer reads.
 //!
-//! Every record and property is classified against a [`Catalog`] as read, known but not read,
-//! or unknown. Unread names are listed individually when they fit the inventory's name
-//! budgets; occurrences that do not fit are still counted in overflow totals.
+//! Every record with a kind is classified against a [`Catalog`] as read, known but not read,
+//! or unknown; records without a kind are counted separately. On read kinds, every property is
+//! classified the same way, while properties of records whose kind is not read are not
+//! inspected or counted. Record kinds and unread properties of read kinds are listed
+//! individually when they fit the inventory's name budgets; occurrences that do not fit are
+//! still counted in overflow totals.
 //!
 //! The [`Inventory`] is a plain value that serialises with serde, ready to be embedded in an
 //! import report.
@@ -205,7 +208,7 @@ pub struct Inventory {
     pub properties_read: u64,
     /// Records whose kind did not fit in the `kinds` list.
     pub unlisted_records: u64,
-    /// Properties not read whose name did not fit in the `properties_not_read` list.
+    /// Unread properties of read record kinds whose name did not fit in the `properties_not_read` list.
     pub unlisted_properties: u64,
 }
 

@@ -225,7 +225,7 @@ fn mixed_panes_highlight_both_ways_without_granting_schematic_edit_authority() {
     click_canvas_at(&mut h, at);
     assert!(h.state().views.board_highlight_for(ViewId(2), &h.state().session).contains("footprint-3"));
     let board_rect = h.get_by_label("PCB canvas 3").rect();
-    assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Text(text) if text.galley.job.text=="R1" && board_rect.contains(text.pos) && text.fallback_color==pcbcraft_chrome::board::copper_emphasis(Tokens::get().board_ink, Some(true)))));
+    assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Text(text) if text.galley.job.text=="R1" && board_rect.contains(text.pos) && text.fallback_color==pcbcraft_chrome::board::copper_emphasis(pcbcraft_chrome::canvas_scheme::active().text, Some(true)))));
     h.key_press(Key::Escape);
     h.run();
     click_canvas_at(&mut h, board_rect.center());
@@ -655,13 +655,16 @@ fn board_canvas_and_ribbon_remain_distinct_from_schematic() {
         h.get_by_label("Layout");
         assert!(h.query_by_label("Capture").is_none());
         let rect = h.get_by_label("PCB canvas").rect();
+        // Following the interface: Classic with the dark interface, Light with the light one.
+        let expected = if theme == crate::preferences::ThemeChoice::Dark {
+            pcbcraft_chrome::canvas_scheme::classic()
+        } else {
+            pcbcraft_chrome::canvas_scheme::light()
+        };
         assert!(
-            h.output()
-                .shapes
-                .iter()
-                .any(|shape| matches!(&shape.shape,egui::Shape::Rect(fill) if fill.rect==rect && fill.fill==Tokens::get().board_canvas))
+            h.output().shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Rect(fill) if fill.rect==rect && fill.fill==expected.background))
         );
-        assert!(h.output().shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text) if text.galley.job.text=="R1" && rect.contains(text.pos) && text.fallback_color==Tokens::get().board_ink)));
+        assert!(h.output().shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text) if text.galley.job.text=="R1" && rect.contains(text.pos) && text.fallback_color==expected.text)));
         h.state_mut().preferences.grid_opacity_percent = 0;
         h.run();
         assert_eq!(h.state().session.inspect(), before);
@@ -719,6 +722,14 @@ fn workspace_keyboard_navigation_reaches_board_and_placement_actions() {
     h.run();
     if !crate::IN_BROWSER {
         assert_eq!(h.state().workspace_key(), "render");
+        click(&mut h, "Choose workspace");
+        h.key_press(Key::ArrowDown);
+        h.run();
+        h.key_press(Key::Enter);
+        h.run();
+    }
+    if !crate::IN_BROWSER {
+        assert_eq!(h.state().workspace_key(), "simulate");
         click(&mut h, "Choose workspace");
         h.key_press(Key::ArrowDown);
         h.run();
@@ -811,7 +822,7 @@ fn pcb_grid_preferences_are_shared_display_settings() {
     let schematic_marks = marks(&h, Tokens::get().canvas_grid);
     assert!(schematic_marks.0 > 0);
     assert_eq!(h.state().preferences.board_grid_style, Style::Off);
-    assert_eq!(marks(&h, Tokens::get().board_grid), (0, 0));
+    assert_eq!(marks(&h, pcbcraft_chrome::canvas_scheme::active().grid), (0, 0));
     h.get_by_label("Grid 10 mil");
 
     for (label, style) in [("Dots", Style::Dots), ("Lines", Style::Lines), ("Off", Style::Off)] {
@@ -823,7 +834,7 @@ fn pcb_grid_preferences_are_shared_display_settings() {
         assert_eq!(h.state().preferences.board_grid_style, remembered);
         assert_eq!(h.state().preferences.grid_visible(true), style != Style::Off);
         assert_eq!(crate::preferences::Preferences::parse(&h.state().preferences.to_text()), h.state().preferences);
-        let (dots, lines) = marks(&h, Tokens::get().board_grid);
+        let (dots, lines) = marks(&h, pcbcraft_chrome::canvas_scheme::active().grid);
         match style {
             Style::Dots => {
                 assert!(dots > 0);
@@ -870,7 +881,7 @@ fn pcb_grid_preferences_restore_hidden_grid() {
         h.state_mut().preferences.board_grid_visible = false;
         h.state_mut().preferences.grid_opacity_percent = opacity;
         h.run();
-        let hidden = h.state().preferences;
+        let hidden = h.state().preferences.clone();
         let before = h.state().session.snapshot().unwrap();
         let canvas = h.get_by_label("PCB canvas").rect();
         assert!(super::split_editors::painted_grid_dots(&h, canvas).is_empty());
@@ -1692,13 +1703,13 @@ fn smd_pads_render_physical_geometry_and_respect_layer_visibility() {
     let count = |h: &Harness<'_, PcbApp>, color| {
         h.output().shapes.iter().filter(|shape| matches!(&shape.shape,egui::Shape::Path(path) if path.fill==color && path.points.len()>=4)).count()
     };
-    assert_eq!(count(&h, Tokens::get().board_front), 2);
+    assert_eq!(count(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 2);
     h.state_mut().views.active.board.active_layer = Some(bottom);
     h.run();
-    assert_eq!(count(&h, Tokens::get().board_front), 2);
+    assert_eq!(count(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 2);
     h.state_mut().views.active.board.hidden_layers.insert(top.clone());
     h.run();
-    assert_eq!(count(&h, Tokens::get().board_front), 0, "inner/back copper cannot expose component-side SMD pads");
+    assert_eq!(count(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 0, "inner/back copper cannot expose component-side SMD pads");
     h.state_mut().views.active.board.hidden_layers.remove(&top);
     h.run();
     let rect = h.get_by_label("PCB canvas").rect();
@@ -1711,7 +1722,7 @@ fn smd_pads_render_physical_geometry_and_respect_layer_visibility() {
     assert_eq!(footprint.rotation, 90);
     for pad in footprint.pads {
         let expected = pad.copper.unwrap().map(|point| h.state().views.active.camera.screen(point, rect));
-        assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Path(path) if path.fill==pcbcraft_chrome::board::copper_emphasis(Tokens::get().board_front, Some(true)) && {
+        assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Path(path) if path.fill==pcbcraft_chrome::board::copper_emphasis(pcbcraft_chrome::canvas_scheme::active().copper_front, Some(true)) && {
             let bounds = path.points.iter().fold(egui::Rect::NOTHING, |rect, p| rect.union(egui::Rect::from_pos(*p)));
             let expected = expected.into_iter().fold(egui::Rect::NOTHING, |rect, p| rect.union(egui::Rect::from_pos(p)));
             bounds.min.distance(expected.min) < 0.01 && bounds.max.distance(expected.max) < 0.01
@@ -1753,7 +1764,7 @@ fn physical_demo_labels_drills_and_detail_visibility() {
             })
             .collect()
     };
-    let lands = copper_bounds(&h, Tokens::get().board_front);
+    let lands = copper_bounds(&h, pcbcraft_chrome::canvas_scheme::active().copper_front);
     assert_eq!(lands.len(), 30, "surface and plated lands use their front copper layer color");
     // Each plated label groups its foreground and its outline in one paint item.
     let labels: Vec<_> = h
@@ -1787,7 +1798,11 @@ fn physical_demo_labels_drills_and_detail_visibility() {
         assert_eq!(label.fallback_color, egui::Color32::WHITE);
     }
     assert_eq!(
-        h.output().shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Circle(c) if c.fill == Tokens::get().board_canvas)).count(),
+        h.output()
+            .shapes
+            .iter()
+            .filter(|shape| matches!(&shape.shape, egui::Shape::Circle(c) if c.fill == pcbcraft_chrome::canvas_scheme::active().background))
+            .count(),
         15
     );
     let target = h.state().session.project().unwrap().board_target().unwrap();
@@ -1804,11 +1819,11 @@ fn physical_demo_labels_drills_and_detail_visibility() {
     assert!(details.iter().all(|id| h.state().views.active.board.hidden_layers.contains(id)));
     h.state_mut().views.active.board.hidden_layers.insert(top.clone());
     h.run();
-    assert!(copper_bounds(&h, Tokens::get().board_front).is_empty());
-    assert_eq!(copper_bounds(&h, Tokens::get().board_back).len(), 4);
+    assert!(copper_bounds(&h, pcbcraft_chrome::canvas_scheme::active().copper_front).is_empty());
+    assert_eq!(copper_bounds(&h, pcbcraft_chrome::canvas_scheme::active().copper_back).len(), 4);
     h.state_mut().views.active.board.hidden_layers.insert(bottom);
     h.run();
-    assert!(copper_bounds(&h, Tokens::get().board_back).is_empty());
+    assert!(copper_bounds(&h, pcbcraft_chrome::canvas_scheme::active().copper_back).is_empty());
     h.state_mut().views.active.board.hidden_layers.remove(&top);
     h.state_mut().views.active.board.hidden_layers.remove(&details[0]);
     h.run();
@@ -2123,7 +2138,7 @@ fn pcb_box_selection_direction_modifiers_and_delete() {
         let original = h.state().session.inspect();
         board_box(&mut h, from, to, button, Modifiers::NONE, false);
         assert!(h.state().views.active.board.box_drag.is_some());
-        assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text()=="Window · 1 items" && text.fallback_color==Tokens::get().board_ink)));
+        assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text()=="Window · 1 items" && text.fallback_color==pcbcraft_chrome::canvas_scheme::active().text)));
         board_box_release(&mut h, to, button, Modifiers::NONE);
         assert_eq!(h.state().views.active.board.selection.len(), 1);
         assert_eq!(h.state().session.inspect(), original);
