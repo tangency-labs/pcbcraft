@@ -532,8 +532,8 @@ dropping it back onto those contacts reconnects them, including within the same 
 Ordinary drags of connected segments still anchor pins and shared junctions.
 **Delete Segment** removes just that leg,
 and **Delete Wire** the whole route. Hovering a row previews what it changes. An unconnected wire end shows a small square, a
-point where three or more wires meet shows a dot, and two wires meeting end to end read as one
-line. Agents use `schematic.slice_wire`, `schematic.break_wire` and
+point where three or more wires meet shows a dot sized to the connected wire. Two wires meeting
+end to end read as one line. Agents use `schematic.slice_wire`, `schematic.break_wire` and
 `schematic.delete_wire_segment` with a point on the wire.
 
 To connect two wires where they cross, select both (click one, Shift-click the other),
@@ -1118,7 +1118,9 @@ other layers, so a pad on the far side cannot cover a track you are routing.
 **Dim inactive layers** fades fills, tracks and single-layer pads that are not on the
 active layer. They stay visible and selectable, and vias and through-hole pads, which
 reach the active layer, keep full strength. Each view keeps its own choice; silkscreen,
-mask and other technical layers are not dimmed. Click a layer color swatch to open the
+mask and other technical layers are not dimmed. **View presets** switches to a built-in or
+saved set of layers, overlays, selection filters and active layer in one click; see
+[View presets](pcb/view-presets.md). Click a layer color swatch to open the
 themed color form. Choose a color or enter **#RRGGBB**,
 then **Apply color**; **Cancel** discards the draft, and **Reset to default** removes
 that layer's override. Colors are local settings shared by every view of this
@@ -1485,6 +1487,9 @@ segment-dragging or deleting protected copper is refused for the whole edit,
 including changes carried by a footprint move or alignment. Unlock it first.
 Copy/duplicate/paste retain locks on the new objects; Cut refuses protected
 objects. Undo/redo and native saves preserve lock state.
+
+To change every via of one size or every track of one width, right-click one and choose
+**Select matching…**; see [Select objects that match](pcb/select-matching.md).
 
 Repeated edits can leave a straight run split into several segments, or one
 segment stacked on another. Select the segments and choose **Layout → Modify →

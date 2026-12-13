@@ -98,6 +98,8 @@ struct Document {
     navigation_bar: Option<pcbcraft_chrome::canvas_navigation::BarLayout>,
     /// What the pane's window floats over it this frame (the Assistant), which the bar avoids.
     host_cards: Vec<egui::Rect>,
+    /// The pin the open Pin table points at.
+    pin_highlight: Option<canvas::PinHighlight>,
 }
 impl Editors {
     /// Published drawing identity is enough for used-by inspection and creating a part association.
@@ -393,13 +395,15 @@ impl Editors {
                 draft: None,
                 staged_pin_table: None,
                 camera,
-                collapsed: [false, false],
+                // A symbol's Pin table finds pins better than the Browser's list of objects (#1438).
+                collapsed: [kind == Kind::Symbol, false],
                 tool: canvas::Tool::Select,
                 ribbon_tab: 0,
                 error: None,
                 last_change: None,
                 navigation_bar: None,
                 host_cards: Vec::new(),
+                pin_highlight: None,
             },
         );
         self.next_id = id;

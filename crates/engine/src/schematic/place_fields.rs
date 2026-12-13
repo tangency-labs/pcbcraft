@@ -145,7 +145,8 @@ struct Obstacle<'a> {
     /// The object's stable ID; a field or pin gives its symbol.
     id: Arc<str>,
     extent: Extent,
-    /// For a wire, bus or drawing, the leg whose ink counts instead of the whole box.
+    /// For a wire, bus, drawing, pin or symbol stroke, the leg whose ink counts instead of the
+    /// whole box.
     leg: Option<Leg>,
     /// The dashed or dotted drawing `leg` belongs to, whose gaps are clear.
     pattern: Option<&'a SheetGraphic>,
@@ -156,20 +157,19 @@ struct Obstacle<'a> {
 }
 
 impl Obstacle<'_> {
-    /// Whether text filling `area` covers this. Touching edges do not count.
+    /// Whether text filling `area` covers this, with a dashed or dotted drawing counted as a
+    /// solid line. Touching edges do not count.
     fn covered_by(&self, area: &Extent) -> bool {
-        match (self.leg, self.pattern) {
-            (None, _) => area.overlaps(&self.extent),
-            (Some(leg), None) => leg.meets(area),
-            // Only the dashes near the text are worked out, and only where the whole line meets it.
-            (Some(leg), Some(drawing)) => {
-                leg.meets(area)
-                    && drawing
-                        .strokes_within([area.min, area.max])
-                        .iter()
-                        .any(|piece| piece.windows(2).any(|ends| Leg { ends: [ends[0], ends[1]], ..leg }.meets(area)))
-            }
-        }
+        self.leg.map_or_else(|| area.overlaps(&self.extent), |leg| leg.meets(area))
+    }
+
+    /// Whether text filling `area` covers a dash or dot of the drawing this leg belongs to. The
+    /// answer is the same for every leg of one drawing. True for anything drawn solid.
+    fn dashes_covered_by(&self, area: &Extent) -> bool {
+        let (Some(leg), Some(drawing)) = (self.leg, self.pattern) else { return true };
+        // Only the dashes near the text are worked out.
+        let pieces = drawing.strokes_within([area.min, area.max]);
+        pieces.iter().any(|piece| piece.windows(2).any(|ends| Leg { ends: [ends[0], ends[1]], ..leg }.meets(area)))
     }
 }
 
@@ -253,7 +253,8 @@ impl<'a> Scene<'a> {
         let mut scene = Self::default();
         for symbol in sheet.symbols() {
             let id: Arc<str> = symbol.id().into();
-            if let Some(extent) = symbol_extent(symbol) {
+            let body = symbol_extent(symbol);
+            if let Some(extent) = body {
                 scene.add(Kind::Symbol, &id, extent, None, None);
             }
             let posed = |point: Point| {
@@ -278,6 +279,21 @@ impl<'a> Scene<'a> {
                     Shape::Graphic(graphic) if matches!(graphic.geometry, Geometry::Text { .. }) => {
                         if let Some(extent) = lettering(graphic) {
                             scene.add(Kind::Symbol, &id, extent, None, None);
+                        }
+                    }
+                    // The body extent follows the centre lines, so ink past it counts by its legs.
+                    Shape::Graphic(graphic) => {
+                        let half_nm = half_stroke(graphic.stroke_nm);
+                        for path in graphic.paths() {
+                            // Closed shapes leave out the side back to their first point.
+                            let back = path.first().copied().filter(|_| graphic.closed());
+                            let path: Vec<_> = path.into_iter().chain(back).map(posed).collect();
+                            for leg in path.windows(2) {
+                                let ink = bound(leg.iter().copied()).map(|line| grown(line, half_nm));
+                                if ink.is_some_and(|ink| body.is_none_or(|body| body.union(ink) != body)) {
+                                    scene.add_path(Kind::Symbol, &id, leg, graphic.stroke_nm);
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -365,17 +381,24 @@ impl<'a> Scene<'a> {
     /// Indices of the live obstacles that text of `owner`'s `field` would cover at `area`, in
     /// index order without repeats. The text never covers itself.
     fn covered(&self, owner: &str, field: &str, area: &Extent) -> Vec<usize> {
-        let hit = |&index: &usize| {
+        let mut near: Vec<usize> = match cells(area) {
+            Some(cells) => cells.filter_map(|cell| self.cells.get(&cell)).flatten().chain(&self.large).copied().collect(),
+            None => (0..self.obstacles.len()).collect(),
+        };
+        near.sort_unstable();
+        near.dedup();
+        // Working out a drawing's dashes walks its whole outline, so do it once for all its legs.
+        let mut dashes: BTreeMap<*const SheetGraphic, bool> = BTreeMap::new();
+        near.retain(|&index| {
             let obstacle = &self.obstacles[index];
-            obstacle.live && !(obstacle.field.as_deref() == Some(field) && &*obstacle.id == owner) && obstacle.covered_by(area)
-        };
-        let mut found: Vec<usize> = match cells(area) {
-            Some(cells) => cells.filter_map(|cell| self.cells.get(&cell)).flatten().chain(&self.large).copied().filter(hit).collect(),
-            None => (0..self.obstacles.len()).filter(hit).collect(),
-        };
-        found.sort_unstable();
-        found.dedup();
-        found
+            obstacle.live
+                && !(obstacle.field.as_deref() == Some(field) && &*obstacle.id == owner)
+                && obstacle.covered_by(area)
+                && obstacle
+                    .pattern
+                    .is_none_or(|drawing| *dashes.entry(std::ptr::from_ref(drawing)).or_insert_with(|| obstacle.dashes_covered_by(area)))
+        });
+        near
     }
 
     /// Put `owner`'s `field` at `area` for the texts handled after it.
