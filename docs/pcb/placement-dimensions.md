@@ -158,8 +158,10 @@ nothing, so it does not count for these rules.
 ## What does not re-place parts
 
 Nothing is re-solved on undo, save or open, or by another edit. Moving or
-turning a footprint keeps its dimensions, as the next section says, and never
-changes a dimension's value. A driving dimension whose live measure differs from its value
+turning a footprint keeps its dimensions, as the next section says. In Least
+movement it never changes a dimension's value; [Keep layout](#keep-layout) turns a
+driving dimension with its parts, so a quarter turn swaps horizontal and vertical
+and a turn can reverse the sign of its value. A driving dimension whose live measure differs from its value
 (on a board edited before this rule) shows its `target_nm` beside the live
 `measure` until its value is set again; a move keeps that measure as it is. On a board without dimensions,
 moves, locks and DRC are unchanged.

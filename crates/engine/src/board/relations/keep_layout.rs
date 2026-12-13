@@ -2,8 +2,8 @@
 //! group (the parts tied to it by driving and edge-to-edge dimensions) rigidly with it, and turns
 //! the driving dimensions inside the group so each keeps measuring the same pair: horizontal and
 //! vertical swap on a quarter turn, and the signed value follows the new direction. A turn by
-//! another angle, or one that a dimension from the board origin holds, is refused with the
-//! dimension named. A group without a driving dimension is left to Least movement.
+//! another angle, or one that a dimension from the board origin holds (it would change, or a
+//! turned dimension would set the same axis), is refused with the dimension named. A group without a driving dimension is left to Least movement.
 
 use super::{
     Kind, Relation,
@@ -21,7 +21,8 @@ use std::{
 /// Turn the group of each part the edit turned (same side, new rotation) rigidly with that turn,
 /// about where the edit put the part, and turn the group's driving dimensions on `next`. Parts
 /// the edit placed stay where it put them. The group's parts join `placed` and its rows leave
-/// `rows`, so the Least movement pass that follows keeps only the other dimensions.
+/// `rows`, so the Least movement pass that follows keeps only the other dimensions. A turn the
+/// group's origin dimensions hold (changed, or their axis set again by a turned row) is refused.
 pub(super) fn turn_groups(
     before: &Project,
     next: &mut Project,
@@ -48,6 +49,13 @@ pub(super) fn turn_groups(
                 json!({"id":first.id}),
             ));
         }
+        let held_by_origin = |row: &Relation| {
+            reason(
+                "held_by_origin",
+                &format!("Dimension {} holds this group to the board origin, so the group cannot turn. Edit or delete the dimension first.", row.id),
+                json!({"id":row.id}),
+            )
+        };
         let (from, to) = (Point { x_nm: old.x_nm, y_nm: old.y_nm }, Point { x_nm: new.x_nm, y_nm: new.y_nm });
         let carry = |at: Point| {
             let (dx, dy) = crate::board::rotate(at.x_nm - from.x_nm, at.y_nm - from.y_nm, turn);
@@ -64,14 +72,7 @@ pub(super) fn turn_groups(
             if ends(row)[0].is_none() {
                 // The board origin does not turn: the dimension holds only if the turn keeps it.
                 if projection(next, row) != Some(kept) {
-                    return Err(reason(
-                        "held_by_origin",
-                        &format!(
-                            "Dimension {} holds this group to the board origin, so the group cannot turn. Edit or delete the dimension first.",
-                            row.id
-                        ),
-                        json!({"id":row.id}),
-                    ));
+                    return Err(held_by_origin(row));
                 }
                 continue;
             }
@@ -84,6 +85,11 @@ pub(super) fn turn_groups(
                 ));
             }
             turned_rows.push(turned);
+        }
+        // A quarter turn swaps axes: a turned row must not set the axis an origin row sets.
+        let origin_held = links.iter().filter(|row| ends(row)[0].is_none() && row.sets().is_some());
+        if let Some(row) = origin_held.into_iter().find(|row| turned_rows.iter().any(|t| t.sets() == row.sets() && ends(t)[1] == ends(row)[1])) {
+            return Err(held_by_origin(row));
         }
         placed.extend(members.keys());
         rows.retain(|row| !links.iter().any(|link| link.id == row.id));

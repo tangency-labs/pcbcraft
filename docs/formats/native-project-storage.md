@@ -699,8 +699,9 @@ Boards whose rules set a [minimum solder mask sliver](../pcb/board-rules.md) use
 accepts every format 87 record, each optional, slanted relation witnesses, via
 stitch groups and drawing arcs included, and requires the rule.
 [Format 89](#dimension-follow-setting) accepts the rule without requiring it. Every other
-header refuses it. The writer checks for this rule first, so it takes precedence over the
-format any other record selects. Builds whose newest board format is 87 or lower
+header refuses it. The writer checks for this rule right after the
+[Keep layout setting](#dimension-follow-setting), so it takes precedence over the format any
+other record selects. Builds whose newest board format is 87 or lower
 report such a board as saved by a newer release. Boards without the rule keep their
 format and bytes, and clearing it returns the board to the format its other records
 need.
@@ -745,7 +746,8 @@ exact review lineage optional. A board that also has
 [via stitch groups](#via-stitch-groups) saves the arcs under format 86 instead,
 and returns to format 85 with the arcs unchanged when its last stitch group is
 removed. A board where a dimension stores a slanted edge saves the arcs under
-format 87 and keeps format 87 when its arcs or its last stitch group are removed. Empty `arcs` arrays and drawing arcs under headers other than 85 to 89
+format 87 (88 with a [solder mask rule](#solder-mask-rules), 89 with
+[Keep layout](#dimension-follow-setting)) and keeps that format when its arcs or its last stitch group are removed. Empty `arcs` arrays and drawing arcs under headers other than 85 to 89
 are refused.
 Without a slanted edge, removing
 all drawing arcs restores format 84 (with exact reference review lineage), 83 (with
@@ -1070,7 +1072,8 @@ A board that also has [via stitch groups](#via-stitch-groups) saves under
 without requiring them. A board where a dimension stores a slanted relation
 witness uses `pcbcraft-board/87`, which accepts every format 86 record, via
 stitch groups and drawing arcs included, each optional. The writer picks by
-feature precedence: a [solder mask rule](#solder-mask-rules) first, then a slanted witness, then via stitch groups, then
+feature precedence: the [Keep layout setting](#dimension-follow-setting) first, then a
+[solder mask rule](#solder-mask-rules), then a slanted witness, then via stitch groups, then
 drawing arcs, then exact lineage, then reference intent. Clearing the intent
 restores the canonical bytes for the remaining features.
 

@@ -114,6 +114,25 @@ fn keep_layout_refuses_a_turn_that_a_dimension_from_the_board_origin_holds() {
     assert_eq!(kind_and_target(&mut s, &across).0, "vertical");
 }
 
+/// A turn that would hand the axis a dimension from the board origin sets to a turned dimension
+/// is refused with the origin dimension named, even when the turn keeps that dimension's value:
+/// one placement axis keeps one driving dimension.
+#[test]
+fn keep_layout_refuses_a_turn_that_gives_an_origin_held_axis_a_second_dimension() {
+    let mut s = fixture(false);
+    let f = s.project().unwrap().board.footprints()[1].clone();
+    let params = json!({"footprint":format!("footprint-{}", f.id),"x_nm":f.x_nm,"y_nm":f.y_nm + 10_000_000,"rotation":0});
+    run(&mut s, crate::SET_FOOTPRINT_TRANSFORM, params).unwrap();
+    let (a0, a1) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 1, "fp.origin", None));
+    let held = driving(&mut s, "horizontal", origin(), a1.clone());
+    driving(&mut s, "vertical", a0, a1);
+    follow_mode(&mut s, "keep_layout").unwrap();
+    for by in [90_u16, 270] {
+        let error = unchanged(&mut s, |s| turn(s, 0, by));
+        assert_eq!((&error.details()["reason"], &error.details()["rows"]["id"]), (&json!("held_by_origin"), &held), "{by}: {error}");
+    }
+}
+
 /// Moves keep dimensions the same way in both modes.
 #[test]
 fn keep_layout_moves_parts_as_least_movement_does() {
