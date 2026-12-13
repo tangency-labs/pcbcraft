@@ -127,6 +127,11 @@ The browser tree selects definition metadata or a stable primitive ID.
 Compact and expanded properties share one revision-bound draft, including invalid
 typed lengths; Apply commits once, and Reset discards only those field edits.
 
+A symbol's **Definition** properties group its default fields under their names:
+**Reference**, **Value** and then each optional field. Every group holds that
+field's text settings, such as **Visible**, **Show name** and **Height (mm)**;
+an optional field's group also holds its name and value.
+
 Symbols have integrated pin leads with length, four directions, name/number visibility,
 label sizes and line, inverted, clock or inverted-clock styles. Electrical type is
 independent of the graphical marker. Newly created pins have a visible lead;
