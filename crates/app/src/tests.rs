@@ -1505,6 +1505,56 @@ fn another_dialog_cancels_the_preferences_draft() {
     assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
 }
 
+/// Closing Add Agent puts Preferences back with its Cancel guard, so a dialog that replaces it
+/// before it draws again still cancels its draft.
+#[test]
+fn preferences_back_from_add_agent_still_cancel_when_replaced() {
+    let mut h = harness();
+    click(&mut h, "Preferences");
+    click_theme_card(&mut h, "Light");
+    click(&mut h, "AI");
+    h.get_by_label("Show AI features");
+    click(&mut h, "Add agent…");
+    assert!(matches!(h.state().dialog, Dialog::Agent { return_to: Some(_), .. }));
+    queue_click(&mut h, "Cancel");
+    h.step();
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    h.state_mut().dialog = Dialog::About;
+    h.run();
+    assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
+}
+
+/// A colour scheme `app.set_preferences` replaces while Preferences is open keeps its new colours
+/// when another dialog replaces the window before it draws again.
+#[test]
+fn a_scheme_replaced_by_command_survives_preferences_being_replaced() {
+    let mine = |background: &str| {
+        format!(r##"{{"format":"pcbcraft-canvas-scheme/1","name":"Mine","base":"light","colors":{{"background":"{background}"}}}}"##)
+    };
+    let background = |h: &Harness<'_, PcbApp>| h.state().preferences().custom_canvas_schemes.iter().find(|s| s.id == "mine").unwrap().background;
+    let mut h = harness();
+    let ctx = h.ctx.clone();
+    h.state_mut().preferences.import_canvas_scheme(&mine("#fafaf0")).unwrap();
+    click(&mut h, "Preferences");
+    h.state_mut().run_window_command(&ctx, "app.set_preferences", &json!({"canvas_scheme_import": mine("#102030")})).unwrap();
+    let imported = background(&h);
+    h.state_mut().dialog = Dialog::About;
+    h.run();
+    assert_eq!(background(&h), imported);
+}
+
+/// The panes' navigation bars stay usable beside Preferences, which is not modal.
+#[test]
+fn pane_navigation_stays_enabled_beside_preferences() {
+    let mut h = harness();
+    new_project(&mut h);
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    click(&mut h, "Preferences");
+    let zoom = h.get_by_role_and_label(egui::accesskit::Role::Button, "Zoom in (Schematic canvas)");
+    assert!(!zoom.accesskit_node().is_disabled());
+}
+
 /// Cleanup is discoverable in Preferences and shares the ribbon's saved setting. Cancel
 /// restores it, Apply keeps it, and page defaults do not change the project or appearance.
 #[test]

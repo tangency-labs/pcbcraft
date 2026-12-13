@@ -197,7 +197,8 @@ their keywords. Apply, Cancel and page defaults stay with PCBcraft: the window
 keeps no snapshot, and Cancel applies the app's own theme and scheme rules.
 
 Like SolidCraft's, the window is movable and not modal: a click outside it no
-longer cancels, and the app behind it stays usable. Cancel keeps a setting
+longer cancels, and the app behind it stays usable, including the panes'
+navigation bars. Cancel keeps a setting
 changed outside the window meanwhile (a status bar or ribbon control), and
 opening Preferences again shows the requested page in the open window, so its
 draft survives. Another dialog opened meanwhile (such as About) takes its place

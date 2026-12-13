@@ -3664,13 +3664,13 @@ impl PcbApp {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::Agent { mut form, return_to } => {
+                self.preferences_cancel = return_to.as_ref().map(|window| window.rollback());
                 if self.assistant.agent_dialog(ctx, &mut form) {
                     if let Some(window) = return_to {
                         self.dialog = Dialog::Preferences(window);
                     }
                     ctx.request_repaint();
                 } else {
-                    self.preferences_cancel = return_to.as_ref().map(|window| window.rollback());
                     self.dialog = Dialog::Agent { form, return_to };
                 }
             }
@@ -3766,6 +3766,7 @@ impl PcbApp {
                         // Cancel in the open window keeps the file and undoes only later edits.
                         if let Ok(id) = &imported {
                             window.keep_scheme_for_cancel(&self.preferences, id);
+                            self.preferences_cancel = Some(window.rollback());
                         }
                         imported
                     }

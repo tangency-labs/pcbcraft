@@ -1061,13 +1061,19 @@ fn adopt_outside_changes(kept: &mut Preferences, seen: &Preferences, now: &Prefe
         return;
     }
     let values = [&*kept, seen, now].map(serde_json::to_value);
-    let [Ok(serde_json::Value::Object(base)), Ok(serde_json::Value::Object(seen)), Ok(serde_json::Value::Object(now))] = values else {
+    let [Ok(mut base), Ok(seen_value), Ok(now_value)] = values else {
         return;
     };
-    let mut base = serde_json::Value::Object(base);
-    adopt_changed_fields(&mut base, &serde_json::Value::Object(seen), &serde_json::Value::Object(now), &WINDOW_OWNED);
+    adopt_changed_fields(&mut base, &seen_value, &now_value, &WINDOW_OWNED);
     if let Ok(adopted) = serde_json::from_value(base) {
         *kept = adopted;
+    }
+    // A grid shows only with its flag, style and opacity together; show or hide it as the app
+    // did, rather than combine a copied flag with a style the window never confirmed.
+    for board in [false, true] {
+        if seen.grid_visible(board) != now.grid_visible(board) {
+            kept.set_grid_visible(board, now.grid_visible(board));
+        }
     }
 }
 
@@ -1694,6 +1700,21 @@ fn library_page(ui: &mut Ui, data: &mut PageData<'_>) {
 
 #[cfg(test)]
 mod tests {
+    /// Showing a grid from outside the window keeps it showing after Cancel, even when the
+    /// window had already chosen the style the grid now shows in.
+    #[test]
+    fn cancel_keeps_a_grid_shown_outside_the_window() {
+        let mut kept = Preferences::default();
+        assert!(!kept.grid_visible(true));
+        let mut seen = kept.clone();
+        seen.board_grid_style = grid::Style::Dots;
+        seen.set_grid_visible(true, false);
+        let mut now = seen.clone();
+        now.set_grid_visible(true, true);
+        adopt_outside_changes(&mut kept, &seen, &now);
+        assert!(kept.grid_visible(true));
+    }
+
     /// A window another dialog replaced cancels its draft but keeps a setting changed outside it
     /// after it last drew.
     #[test]

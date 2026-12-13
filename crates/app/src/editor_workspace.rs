@@ -1599,7 +1599,7 @@ impl PcbApp {
     /// or the modal Parts browser owns input. A dialog drawn only in another window leaves this
     /// one enabled, so the bars check it here as the project canvases do.
     pub(super) fn navigation_blocked(&self) -> bool {
-        self.home || self.project_action_pending() || !matches!(self.dialog, Dialog::None) || self.parts.is_modal()
+        self.home || self.project_action_pending() || !matches!(self.dialog, Dialog::None | Dialog::Preferences(_)) || self.parts.is_modal()
     }
 
     /// Note a workspace pane's navigation bar so a press on it next frame leaves focus alone.

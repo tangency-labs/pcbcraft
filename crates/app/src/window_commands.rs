@@ -2920,6 +2920,7 @@ mod live {
                         for id in &kept_schemes {
                             window.keep_scheme_for_cancel(&self.preferences, id);
                         }
+                        self.preferences_cancel = Some(window.rollback());
                     }
                     self.library_preferences = libraries;
                     self.sync_library_preferences();
