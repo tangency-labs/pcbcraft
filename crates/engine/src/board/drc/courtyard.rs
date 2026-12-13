@@ -160,8 +160,8 @@ impl Courtyard {
             })
         });
         for (contour, conservative) in exact.chain(conservative) {
-            for hit in keepouts.matches(&contour, &layers, Restriction::Footprints, Some(&self.id)) {
-                match hit {
+            for hit in keepouts.matches(&contour, &layers, Restriction::Footprints, &[], Some(&self.id)) {
+                match hit.map(|hit| (hit.owner, hit.name)) {
                     Ok((owner, _)) if only_owner.is_some_and(|only| only != owner) => {}
                     Ok((owner, name)) if seen.insert((owner, name)) => found.push(Violation {
                         kind: Kind::RuleArea,

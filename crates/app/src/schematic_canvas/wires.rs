@@ -3,7 +3,7 @@ use pcbcraft_chrome::{Tokens, theme};
 use pcbcraft_engine::{
     Project,
     nets::Appearance,
-    schematic::{Point, SymbolPlacement, WireEndpoint, orthogonal_path},
+    schematic::{Point, SymbolPlacement, Wire, WireEndpoint, orthogonal_path},
     wire::{Anchor, Reshape},
 };
 
@@ -400,6 +400,12 @@ fn wire_width(camera: &Camera, appearance: Option<&Appearance>) -> f32 {
     (nominal * camera.zoom()).max(0.75)
 }
 
+/// Size the dot from the visible wire width at every zoom level.
+fn junction_radius(width: f32) -> f32 {
+    let emphasis = (width * 0.75).min(1.25);
+    width * theme::SCHEMATIC_JUNCTION_RADIUS_RATIO + emphasis
+}
+
 /// Outline active wires without changing their saved ink or width. A surface-colored cue gets
 /// a contrasting fallback, while its border remains thin relative to the wire itself.
 fn paint_active(
@@ -416,13 +422,15 @@ fn paint_active(
     paint_stroke(painter, rect, camera, points, ink);
 }
 
-/// Count the wire ends on each junction. One end is a free point, two read as one continuous
-/// route and three or more are drawn as a junction dot.
-pub(super) fn junction_ends(project: &Project) -> std::collections::BTreeMap<u64, usize> {
+/// Count the wire ends on each junction and retain one wire to resolve the net's appearance.
+/// One end is a free point, two read as a continuous route and three or more get a dot.
+pub(super) fn junction_ends(project: &Project) -> std::collections::BTreeMap<u64, (usize, &Wire)> {
     let mut ends = std::collections::BTreeMap::new();
-    for endpoint in project.wires().iter().flat_map(|wire| wire.endpoints()) {
-        if let WireEndpoint::Junction(id) = endpoint {
-            *ends.entry(id).or_default() += 1;
+    for wire in project.wires() {
+        for endpoint in wire.endpoints() {
+            if let WireEndpoint::Junction(id) = endpoint {
+                ends.entry(id).and_modify(|(count, _)| *count += 1).or_insert((1, wire));
+            }
         }
     }
     ends
@@ -495,21 +503,30 @@ pub(super) fn paint(
     let ends = junction_ends(project);
     for (id, point) in project.junctions() {
         let pos = camera.screen(point, rect);
-        if !rect.contains(pos) {
-            continue;
-        }
-        match ends.get(&id).copied().unwrap_or_default() {
-            2 => {}
+        match ends.get(&id).copied() {
+            Some((2, _)) => {}
             // A wire ending on a bus entry is not dangling; the entry draws its own open end.
-            0 | 1
-                if !project.net_labels().iter().any(|label| label.style.contact() && label.at == point)
-                    && !project.bus_entry_wire_ends().any(|end| end == point) =>
-            {
-                paint_dangling(painter, pos, tokens.schematic_wire)
+            None | Some((1, _)) => {
+                if rect.contains(pos)
+                    && !project.net_labels().iter().any(|label| label.style.contact() && label.at == point)
+                    && !project.bus_entry_wire_ends().any(|end| end == point)
+                {
+                    paint_dangling(painter, pos, tokens.schematic_wire);
+                }
             }
-            0 | 1 => {}
-            _ => {
-                painter.circle_filled(pos, theme::SCHEMATIC_JUNCTION_RADIUS, tokens.schematic_wire);
+            Some((_, wire)) => {
+                let appearance = (!appearances.is_empty()).then(|| appearances.get(&wire.id())).flatten();
+                let ink = Stroke::new(wire_width(camera, appearance), wire_color(appearance));
+                let radius = junction_radius(ink.width);
+                let underlay = surface_underlay(ink, paper);
+                let outer_radius = underlay.map_or(radius, |stroke| radius + (stroke.width - ink.width) / 2.0);
+                if !rect.expand(outer_radius).contains(pos) {
+                    continue;
+                }
+                if let Some(underlay) = underlay {
+                    painter.circle_filled(pos, outer_radius, underlay.color);
+                }
+                painter.circle_filled(pos, radius, ink.color);
             }
         }
     }
@@ -670,11 +687,12 @@ fn describe_join(report: &serde_json::Value) -> String {
 /// the edit will add.
 pub(super) fn paint_join_preview(painter: &Painter, rect: Rect, camera: &Camera, join: &JoinTarget) {
     let tokens = Tokens::drawing();
+    let width = wire_width(camera, None);
     for route in &join.routes {
-        paint_emphasized(painter, rect, camera, route.clone(), tokens.accent, 2.0 * theme::SCHEMATIC_SYMBOL_STROKE);
+        paint_emphasized(painter, rect, camera, route.clone(), tokens.accent, width);
     }
     if let Some(at) = join.at {
-        painter.circle_filled(camera.screen(at, rect), theme::SCHEMATIC_JUNCTION_RADIUS, tokens.accent);
+        painter.circle_filled(camera.screen(at, rect), junction_radius(width), tokens.accent);
     }
 }
 

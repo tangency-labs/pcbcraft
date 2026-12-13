@@ -542,7 +542,7 @@ impl Camera {
 
     /// Center already projected bounds only when they are outside the usable region. Keep a
     /// label margin where space permits; a visible selection never nudges the camera.
-    fn reveal_bounds(&mut self, bounds: Rect) {
+    pub(crate) fn reveal_bounds(&mut self, bounds: Rect) {
         if let Some(uncovered) = self.uncovered
             && uncovered.is_positive()
             && bounds.is_finite()
