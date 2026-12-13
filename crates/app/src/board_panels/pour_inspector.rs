@@ -740,11 +740,8 @@ mod tests {
             chrome::format_count(row.stitching_vias)
         );
         let app = std::mem::take(h.state_mut());
-        let mut disabled_harness = Harness::builder()
-            .with_context_setup(pcbcraft_chrome::install)
-            .with_max_steps(16)
-            .with_size(egui::vec2(1400.0, 900.0))
-            .build_ui_state(
+        let mut disabled_harness =
+            Harness::builder().with_context_setup(pcbcraft_chrome::install).with_max_steps(16).with_size(egui::vec2(1400.0, 900.0)).build_ui_state(
                 |ui, app: &mut PcbApp| {
                     let area = ui.available_rect_before_wrap();
                     ui.add_enabled_ui(false, |ui| {
