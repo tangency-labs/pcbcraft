@@ -349,7 +349,7 @@ impl Session {
         if params.get("expected_revision").is_some() {
             self.check_revision(params)?;
         }
-        self.sheet_transaction(INSPECT_JUNCTION, params)?.junction_inspection(params)
+        self.sheet_projection(INSPECT_JUNCTION, params)?.junction_inspection(params)
     }
 
     /// Build the inspection on this session's current sheet projection.

@@ -114,6 +114,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::placement_report::PLACEMENT_REPORT
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
+            | board::impedance::ESTIMATE_IMPEDANCE
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | board::fill::INSPECT_FILL
@@ -156,6 +157,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::PREVIEW_PIN_REMAP
             | sources::PREVIEW_PIN_TABLE
             | sources::CHECK_LAND_PATTERN_DEVIATION
+            | sources::GENERATE_LAND_PATTERN_FOOTPRINT
             | sources::PREVIEW_FOOTPRINT_REVISION
             | sources::PREPARE_PART_PUBLICATION
             | sources::PREPARE_PUBLICATION

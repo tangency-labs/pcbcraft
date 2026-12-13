@@ -23,11 +23,11 @@ struct SymbolChoices {
 mod tests;
 
 pub(crate) use crate::canvas_camera::Camera;
-pub(crate) use wires::{Draft, JoinTarget, LegTarget, PreviewCache, ReshapeDrag};
+pub(crate) use wires::{Draft, JoinTarget, LegTarget, PreviewCache, ReshapeDrag, surface_underlay};
 
 use crate::{canvas_camera::pointer_release, preferences::Navigation};
 use egui::{Align2, FontId, Key, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2};
-use pcbcraft_chrome::{MenuItem, Tokens, grid as canvas_grid, menu, theme};
+use pcbcraft_chrome::{MenuItem, Tokens, grid as canvas_grid, menu, theme, workspace::ToolIcon};
 use pcbcraft_engine::wire::Anchor;
 use pcbcraft_engine::{
     Project,
@@ -57,6 +57,11 @@ pub(crate) enum Tool {
     /// A new free text note follows the pointer until a click places it.
     Text {
         text: pcbcraft_engine::sheet_text::Text,
+        revision: u64,
+    },
+    /// Drawing a new line or rectangle, or dragging a handle of an existing one.
+    Graphic {
+        draft: crate::sheet_graphics::Draft,
         revision: u64,
     },
     SheetGesture {
@@ -139,6 +144,7 @@ impl Tool {
             | Self::Field { revision, .. }
             | Self::NetLabel { revision, .. }
             | Self::Text { revision, .. }
+            | Self::Graphic { revision, .. }
             | Self::SheetGesture { revision, .. }
             | Self::Hierarchy { revision, .. }
             | Self::PlaceSymbol { revision, .. }
@@ -177,6 +183,19 @@ pub(crate) enum Click {
     TextAction(pcbcraft_engine::sheet_text::Text, crate::sheet_text::Action),
     TextCancel,
     TextRotate,
+    /// A clicked point for the active drawing tool; `true` when it was a double click.
+    GraphicPoint(Point, bool),
+    /// Commit the line drawn so far, or drop a lone first point.
+    GraphicFinish,
+    /// Remove the last point of the line being drawn.
+    GraphicBack,
+    /// Leave the drawing tool without drawing.
+    GraphicCancel,
+    /// A drag began on this handle of the selected drawing.
+    GraphicHandle(pcbcraft_engine::sheet_graphics::SheetGraphic, usize),
+    /// The handle drag ended at this snapped point, or `None` to cancel.
+    GraphicReshape(Option<Point>),
+    GraphicAction(pcbcraft_engine::sheet_graphics::SheetGraphic, crate::sheet_graphics::Action),
     GrabSheetGesture(Box<crate::hierarchy::Drag>),
     FinishSheetGesture(Option<crate::hierarchy::Geometry>),
     SelectHierarchy(crate::hierarchy::Kind, u64),
@@ -326,7 +345,9 @@ pub(crate) enum SymbolAction {
 /// selection on empty canvas. Shift/Ctrl combine those hits with the previous selection. A secondary click selects the symbol under it and opens its menu; a row
 /// picked there returns `Click::Edit`. A secondary click on a wire selects it and opens Slice, Break, Delete Segment and Delete Wire for the leg under the click, returning `Click::WireEdit`
 /// bound to `revision`. `selected_leg` limits blue ink and Delete to one leg; `whole_wire_drag`
-/// opts out of handles and reshaping for explicit whole-route movement. G over a wire starts
+/// opts out of handles and reshaping for explicit whole-route movement. In Wire mode the canvas
+/// hides selected wire ink and net highlights while preserving selection for subsequent commands.
+/// G over a wire starts
 /// a reshape completed by the next click. Other `selected` items use the accent colour. Both mouse buttons can start a box;
 /// direction chooses containment or crossing, and Shift/Ctrl add or toggle hits. A box commits on
 /// release even over a floating panel; Escape, focus loss or disabled input cancel it. Group moves
@@ -341,8 +362,9 @@ pub(crate) enum SymbolAction {
 /// the paper. It never changes where points snap. The camera's snap spacing sets both the drawn grid and every snapped point;
 /// pins and junctions are picked by distance, so they stay reachable at any spacing.
 /// `label` distinguishes simultaneously visible canvases in accessibility output.
-/// `highlighted` marks counterparts selected in another view. It affects paint only; hit
-/// testing, group moves and deletion use `selected`, which takes visual precedence on overlap.
+/// `highlighted` marks counterparts selected in another view, and `counterparts` the exact pins
+/// of another view's pin/pad inspection. They affect paint only; hit testing, group moves and
+/// deletion use `selected`, which takes visual precedence on overlap.
 /// Drawing-bound overlaps have persistent view-only markers and placement warnings; coincident
 /// bodies remain allowed. The symbol context menu clarifies selection without authoring edits.
 /// `filters` restricts item picking, boxes and context menus without disabling explicit drawing tools.
@@ -352,6 +374,7 @@ pub(crate) enum SymbolAction {
 pub(crate) fn show(
     ui: &mut Ui,
     project: &Project,
+    sources: &fields::SourceLabels,
     revision: u64,
     view_id: crate::editor_view::ViewId,
     camera: &mut Camera,
@@ -366,6 +389,7 @@ pub(crate) fn show(
     highlighted: &Selection,
     net: Option<&std::collections::BTreeSet<WireEndpoint>>,
     inspection: &[pcbcraft_engine::board::correspondence::Source],
+    counterparts: &[pcbcraft_engine::board::correspondence::Source],
     filters: crate::selection_filters::Filters,
     input_enabled: bool,
     navigation_enabled: bool,
@@ -396,6 +420,7 @@ pub(crate) fn show(
                 | Tool::MoveItems { .. }
                 | Tool::BoxSelect { .. }
                 | Tool::Reshape { .. }
+                | Tool::Graphic { draft: crate::sheet_graphics::Draft::Handle { .. }, .. }
                 | Tool::BusMove { .. }
         )
     );
@@ -494,6 +519,11 @@ pub(crate) fn show(
     } else {
         None
     };
+    let graphic_pointer = if matches!(&tool, Some(Tool::Graphic { .. })) {
+        ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)).map(|p| camera.snap(p, rect))
+    } else {
+        None
+    };
     let text_pointer = if matches!(&tool, Some(Tool::Text { .. })) {
         ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)).map(|p| camera.snap(p, rect))
     } else {
@@ -515,28 +545,36 @@ pub(crate) fn show(
         .unwrap_or(project);
     let painter = ui.painter_at(rect);
     let tokens = Tokens::drawing();
+    let wiring = matches!(tool, Some(Tool::Wire { .. }));
+    let net = net.filter(|_| !wiring);
     let overlap_index = overlap_cache.get(project, revision, &painter, camera.unit_step());
     let screen = |point| camera.screen(point, rect);
     let unit_step = camera.unit_step();
     painter.extend(backdrop(&painter, project, camera, rect, rect, Rect::EVERYTHING, display));
-    let mut whole_wires = selected.wires.clone();
-    if let Some(leg) = selected_leg {
+    // Drawings go beneath the electrical objects, which stay readable over them.
+    crate::sheet_graphics::paint(ui, rect, camera, project, tool.as_ref(), graphic_pointer, selected);
+    // Keep wire selection for subsequent commands, but give the active draft the wire accent.
+    let selected_leg_ink = selected_leg.filter(|_| !wiring);
+    let mut whole_wires = if wiring { Default::default() } else { selected.wires.clone() };
+    if let Some(leg) = selected_leg_ink {
         whole_wires.remove(&leg.wire);
     }
     // A transformed snapshot already contains the preview's pin positions and orientation.
     // Overriding them with the captured starting symbol would draw wires to its old rotation.
     let moved_wires = if group_preview.is_some() { None } else { moved.clone() };
     let appearances: wires::Appearances = draft.appearances(project, revision, !std::ptr::eq(project, base_project));
-    wires::paint(&painter, rect, project, camera, moved_wires, &whole_wires, &highlighted.wires, net, &appearances, display.appearance);
+    let no_highlight = Default::default();
+    let highlighted_wires = if wiring { &no_highlight } else { &highlighted.wires };
+    wires::paint(&painter, rect, project, camera, moved_wires, &whole_wires, highlighted_wires, net, &appearances, display.appearance);
     let bus_pointer = response.hover_pos().or_else(|| response.interact_pointer_pos()).filter(|p| rect.contains(*p)).map(|p| camera.snap(p, rect));
-    crate::bus::paint(ui, rect, camera, project, tool.as_ref(), bus_pointer, selected_bus);
+    crate::bus::paint(ui, rect, camera, project, tool.as_ref(), bus_pointer, selected_bus, display.appearance);
     if group_preview.is_some()
         && let Some(target) = reshape_target
         && !matches!(target, Anchor::Free(_))
     {
         wires::paint_attachment(&painter, rect, project, camera, target);
     }
-    if let Some(leg) = selected_leg {
+    if let Some(leg) = selected_leg_ink {
         let offset = match (&tool, reshape_target) {
             (Some(Tool::Reshape { drag, .. }), Some(Anchor::Free(to))) if group_preview.is_some() => {
                 Point { x_nm: to.x_nm - drag.grabbed.x_nm, y_nm: to.y_nm - drag.grabbed.y_nm }
@@ -575,8 +613,8 @@ pub(crate) fn show(
         }
     }
 
-    fields::paint(ui, project, camera, rect, selected, highlighted, tool.as_ref(), input_enabled && filters.symbols, editing);
-    crate::inspection_selection::paint_pins(&painter, camera, rect, project, inspection);
+    fields::paint(ui, project, camera, rect, selected, highlighted, tool.as_ref(), input_enabled && filters.symbols, editing, sources);
+    crate::inspection_selection::paint_pins(&painter, camera, rect, project, inspection, counterparts);
     if let Some(net) = net {
         for &end in net {
             if matches!(end, WireEndpoint::Terminal(_) | WireEndpoint::Label(_) | WireEndpoint::SheetPin(_))
@@ -726,12 +764,46 @@ pub(crate) fn show(
     {
         return click;
     }
+    // Only a right-click needs the drawing under the pointer, resolved with every object's
+    // precedence so a symbol or wire over a drawing keeps its own menu.
+    let picked_graphic = response
+        .secondary_clicked()
+        .then(|| response.interact_pointer_pos())
+        .flatten()
+        .and_then(|p| selection::at(ui, project, camera, rect, p, filters, &appearances).single_graphic())
+        .and_then(|id| project.graphics().iter().find(|graphic| graphic.id == id));
+    // A drawing's handle yields to a symbol body, field, pin or wire at the press origin, so a
+    // handle lying over a symbol never turns that symbol's drag into a reshape.
+    let handle_obstructed = response.drag_started_by(egui::PointerButton::Primary)
+        && ui.input(|i| i.pointer.press_origin()).is_some_and(|origin| {
+            let over = selection::at(ui, project, camera, rect, origin, filters, &appearances);
+            (!over.is_empty() && over.single_graphic().is_none())
+                || (filters.symbols && fields::at(ui, project, camera, rect, origin, sources).is_some())
+                || (filters.pins && crate::no_connect::pin_at(project, camera, rect, origin, selected).is_some())
+        });
+    if let Some(click) = crate::sheet_graphics::input(
+        ui,
+        &response,
+        view_id,
+        rect,
+        camera,
+        project,
+        tool.as_ref(),
+        input_enabled,
+        selected,
+        graphic_pointer,
+        picked_graphic,
+        handle_obstructed,
+        filters,
+    ) {
+        return click;
+    }
     // Wires, pins, labels, notes, symbols and symbol fields under the pointer keep their own
     // clicks and drags.
     let occupied = |p: Pos2| {
         !selection::at(ui, project, camera, rect, p, filters, &appearances).is_empty()
             || wires::node_at(project, camera, rect, p, draft, revision).is_some()
-            || (filters.symbols && fields::at(ui, project, camera, rect, p).is_some())
+            || (filters.symbols && fields::at(ui, project, camera, rect, p, sources).is_some())
     };
     if let Some(click) = crate::bus::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, filters.wires, bus_pointer, occupied) {
         return click;
@@ -836,7 +908,7 @@ pub(crate) fn show(
         && !ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command)
         && response.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-        && (!filters.symbols || fields::at(ui, project, camera, rect, origin).is_none())
+        && (!filters.symbols || fields::at(ui, project, camera, rect, origin, sources).is_none())
     {
         let selected_drag =
             selected.single_wire().and_then(|wire| wires::reshape_at(project, camera, rect, wire, origin, camera.snap(origin, rect), &appearances));
@@ -863,7 +935,7 @@ pub(crate) fn show(
             && !modifiers.ctrl
             && !modifiers.command
             && filters.symbols
-            && let Some(field) = fields::at(ui, project, camera, rect, origin)
+            && let Some(field) = fields::at(ui, project, camera, rect, origin, sources)
         {
             return Some(Click::GrabField(field));
         }
@@ -898,6 +970,10 @@ pub(crate) fn show(
             && let Some(drag) = wires::reshape_at(project, camera, rect, wire, origin, camera.snap(origin, rect), &appearances)
         {
             return Some(Click::GrabReshape(drag));
+        }
+        // A drawing carries no connections, so a drag moves it alone.
+        if hit.single_graphic().is_some() {
+            return Some(Click::MoveItems { items: hit, origin: camera.snap(origin, rect), pickup: false, disconnect: false });
         }
         return grab_symbol(project, camera, rect, origin, false, selected);
     }
@@ -1026,11 +1102,12 @@ pub(crate) fn show(
         let picked = menu::named_context_with_click(&response, scope.clone(), routed, |ui| {
             if let Some((_, _, target, marked)) = &pin {
                 let no_connect_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_NO_CONNECT);
-                if (!marked || !group)
-                    && MenuItem::new(if *marked { "Delete" } else { "Mark no connect" })
-                        .shortcut(if *marked { "Del" } else { no_connect_key.as_str() })
-                        .show(ui)
-                {
+                let row = if *marked {
+                    MenuItem::new("Delete").tool_icon(ToolIcon::Delete).shortcut("Del").danger()
+                } else {
+                    MenuItem::new("Mark no connect").tool_icon(ToolIcon::NoConnect).shortcut(no_connect_key.as_str())
+                };
+                if (!marked || !group) && row.show(ui) {
                     return Some(Click::NoConnect(target.clone(), !marked));
                 }
                 if *marked && !group {
@@ -1040,6 +1117,7 @@ pub(crate) fn show(
             }
             if target.is_some() && choices.len() > 1 {
                 if let Some(chosen) = MenuItem::new("Select symbol")
+                    .tool_icon(ToolIcon::Select)
                     .submenu(ui, |ui| {
                         let tokens = Tokens::get();
                         let height = tokens.control_height + tokens.space_2;
@@ -1084,7 +1162,12 @@ pub(crate) fn show(
                 {
                     return Some(click);
                 }
-                return MenuItem::new("Delete selected items").shortcut("Del").show(ui).then_some(Click::DeleteItems);
+                return MenuItem::new("Delete selected items")
+                    .tool_icon(ToolIcon::Delete)
+                    .shortcut("Del")
+                    .danger()
+                    .show(ui)
+                    .then_some(Click::DeleteItems);
             }
             if let Some(leg) = leg.clone() {
                 return wire_menu(ui, &painter, rect, camera, leg, grab, keymap);
@@ -1099,21 +1182,31 @@ pub(crate) fn show(
             let mirror_y_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y);
             let edit_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT);
             let rows = [
-                ("Grab (keep connected)", grab_key.as_str(), SymbolAction::Grab),
-                ("Disconnect and Move", move_key.as_str(), SymbolAction::DisconnectMove),
-                ("Rotate", rotate_key.as_str(), SymbolAction::Rotate),
-                ("Mirror Horizontally", mirror_x_key.as_str(), SymbolAction::Mirror(pcbcraft_engine::schematic::MirrorAxis::Horizontal)),
-                ("Mirror Vertically", mirror_y_key.as_str(), SymbolAction::Mirror(pcbcraft_engine::schematic::MirrorAxis::Vertical)),
-                ("Edit Fields…", edit_key.as_str(), SymbolAction::EditFields),
-                ("Assign Footprint…", "", SymbolAction::AssignFootprint),
-                ("Delete", "Del", SymbolAction::Delete),
+                ("Grab (keep connected)", ToolIcon::Move, grab_key.as_str(), SymbolAction::Grab),
+                ("Disconnect and Move", ToolIcon::Move, move_key.as_str(), SymbolAction::DisconnectMove),
+                ("Rotate", ToolIcon::Rotate, rotate_key.as_str(), SymbolAction::Rotate),
+                (
+                    "Mirror Horizontally",
+                    ToolIcon::Mirror,
+                    mirror_x_key.as_str(),
+                    SymbolAction::Mirror(pcbcraft_engine::schematic::MirrorAxis::Horizontal),
+                ),
+                (
+                    "Mirror Vertically",
+                    ToolIcon::Mirror,
+                    mirror_y_key.as_str(),
+                    SymbolAction::Mirror(pcbcraft_engine::schematic::MirrorAxis::Vertical),
+                ),
+                ("Edit Fields…", ToolIcon::Settings, edit_key.as_str(), SymbolAction::EditFields),
+                ("Assign Footprint…", ToolIcon::Footprint, "", SymbolAction::AssignFootprint),
+                ("Delete", ToolIcon::Delete, "Del", SymbolAction::Delete),
             ];
-            rows.into_iter().find_map(|(label, key, action)| {
-                MenuItem::new(label)
+            rows.into_iter().find_map(|(label, icon, key, action)| {
+                let row = MenuItem::new(label)
+                    .tool_icon(icon)
                     .shortcut(key)
-                    .enabled(action != SymbolAction::AssignFootprint || project.board_target().is_some())
-                    .show(ui)
-                    .then(|| Click::Edit(action, id.clone()))
+                    .enabled(action != SymbolAction::AssignFootprint || project.board_target().is_some());
+                if action == SymbolAction::Delete { row.danger() } else { row }.show(ui).then(|| Click::Edit(action, id.clone()))
             })
         });
         if let Some(click) = picked.and_then(|shown| shown.inner) {
@@ -1180,7 +1273,7 @@ pub(crate) fn show(
         && let Some(pointer) = response.hover_pos()
         && !(filters.pins && crate::no_connect::pin_at(project, camera, rect, pointer, selected).is_some())
         && !(filters.no_connects && crate::no_connect::marker_at(project, camera, rect, pointer).is_some())
-        && (!filters.symbols || fields::at(ui, project, camera, rect, pointer).is_none())
+        && (!filters.symbols || fields::at(ui, project, camera, rect, pointer, sources).is_none())
         && !crate::hierarchy::selects_pin(project, camera, ui.ctx(), rect, pointer, filters)
         && let Some(anchor) = wires::node_at(project, camera, rect, pointer, draft, revision)
         && let Some(point) = anchor.position(project)
@@ -1200,7 +1293,7 @@ pub(crate) fn show(
         if selected.len() > 1 {
             return Some(Click::MoveItems { items: selected.clone(), origin: camera.snap(pointer, rect), pickup: true, disconnect: false });
         }
-        if filters.symbols && fields::at(ui, project, camera, rect, pointer).is_some() {
+        if filters.symbols && fields::at(ui, project, camera, rect, pointer, sources).is_some() {
             return None;
         }
         if filters.wires {
@@ -1222,7 +1315,7 @@ pub(crate) fn show(
                 return Some(Click::GrabReshape(drag));
             }
         }
-        if filters.symbols && fields::at(ui, project, camera, rect, pointer).is_none() {
+        if filters.symbols && fields::at(ui, project, camera, rect, pointer, sources).is_none() {
             return grab_symbol(project, camera, rect, pointer, true, selected);
         }
     }
@@ -1243,7 +1336,7 @@ pub(crate) fn show(
         && !ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command)
     {
         let pointer = response.interact_pointer_pos()?;
-        if let Some(field) = fields::at(ui, project, camera, rect, pointer) {
+        if let Some(field) = fields::at(ui, project, camera, rect, pointer, sources) {
             return Some(Click::EditField(field));
         }
         if (!filters.wires || wires::at(project, camera, rect, pointer, &appearances).is_none())
@@ -1266,7 +1359,7 @@ pub(crate) fn show(
             return Some(choose(selected.combine(&Selection::one_no_connect(target), modifiers.shift, modifiers.ctrl || modifiers.command)));
         }
         if filters.symbols
-            && let Some(field) = fields::at(ui, project, camera, rect, pointer)
+            && let Some(field) = fields::at(ui, project, camera, rect, pointer, sources)
         {
             let modifiers = ui.input(|i| i.modifiers);
             return Some(choose(selected.combine(&Selection::one_symbol(field.symbol), modifiers.shift, modifiers.ctrl || modifiers.command)));
@@ -1297,7 +1390,7 @@ pub(crate) fn show(
         }
         let click = choose(selected.combine(&hit, modifiers.shift, modifiers.ctrl || modifiers.command));
         if hit.is_empty() {
-            let excluded = selection::excluded_at(ui, project, camera, rect, pointer, filters, &appearances);
+            let excluded = selection::excluded_at(ui, project, camera, rect, pointer, filters, &appearances, sources);
             if !excluded.is_empty() {
                 return Some(Click::Excluded(Box::new(click), excluded));
             }
@@ -1328,6 +1421,7 @@ pub(crate) fn show(
         | Tool::Field { .. }
         | Tool::NetLabel { .. }
         | Tool::Text { .. }
+        | Tool::Graphic { .. }
         | Tool::SheetGesture { .. }
         | Tool::Hierarchy { .. }
         | Tool::Move { .. }
@@ -1355,18 +1449,18 @@ fn wire_menu(
     keymap: &crate::keymap::Keymap,
 ) -> Option<Click> {
     let grab_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_GRAB);
-    if MenuItem::new("Grab").shortcut(&grab_key).enabled(grab.is_some()).show(ui) {
+    if MenuItem::new("Grab").tool_icon(ToolIcon::Move).shortcut(&grab_key).enabled(grab.is_some()).show(ui) {
         return grab.map(Click::GrabReshape);
     }
     let rows = [
-        (MenuItem::new("Slice").enabled(leg.split.is_some()), WireAction::Slice),
-        (MenuItem::new("Break").enabled(leg.breakable), WireAction::Break),
-        (MenuItem::new("Detach Branch…").enabled(leg.junction.is_some()), WireAction::DetachBranch),
-        (MenuItem::new("Heal Wire"), WireAction::Heal),
-        (MenuItem::new("Clean Up Wire…"), WireAction::CleanUp),
-        (MenuItem::new("Delete Segment").shortcut("Del"), WireAction::DeleteSegment),
-        (MenuItem::new("Delete Wire"), WireAction::Delete),
-        (MenuItem::new("Select Wire"), WireAction::SelectWire),
+        (MenuItem::new("Slice").tool_icon(ToolIcon::Slice).enabled(leg.split.is_some()), WireAction::Slice),
+        (MenuItem::new("Break").tool_icon(ToolIcon::Break).enabled(leg.breakable), WireAction::Break),
+        (MenuItem::new("Detach Branch…").tool_icon(ToolIcon::Break).enabled(leg.junction.is_some()), WireAction::DetachBranch),
+        (MenuItem::new("Heal Wire").tool_icon(ToolIcon::Heal), WireAction::Heal),
+        (MenuItem::new("Clean Up Wire…").tool_icon(ToolIcon::Heal), WireAction::CleanUp),
+        (MenuItem::new("Delete Segment").tool_icon(ToolIcon::Delete).shortcut("Del").danger(), WireAction::DeleteSegment),
+        (MenuItem::new("Delete Wire").tool_icon(ToolIcon::Delete).danger(), WireAction::Delete),
+        (MenuItem::new("Select Wire").tool_icon(ToolIcon::Select), WireAction::SelectWire),
     ];
     let mut hovered = None;
     let mut picked = None;
@@ -1523,14 +1617,13 @@ fn paint_unit_template(
     fields::paint_labels(painter, symbol, fields::Content { reference: "", value, metadata: &defaults.metadata }, center, step, color);
 }
 
-/// The colour of the surface under `point` on the sheet: the paper inside the sheet's page,
-/// the canvas around it or on a sheet without paper.
+/// The colour of the surface under `point` on the sheet: the paper inside the sheet's page, the
+/// surround outside it, and the canvas on a sheet without paper.
 pub(crate) fn surface_at(project: &Project, point: Point, paper: pcbcraft_chrome::paper::Appearance) -> egui::Color32 {
-    let on_paper = project.page().is_some_and(|page| {
-        let [min, max] = page.corners();
-        (min.x_nm..=max.x_nm).contains(&point.x_nm) && (min.y_nm..=max.y_nm).contains(&point.y_nm)
-    });
-    if on_paper { paper.fill() } else { paper.canvas }
+    let Some(page) = project.page() else { return paper.canvas };
+    let [min, max] = page.corners();
+    let on_paper = (min.x_nm..=max.x_nm).contains(&point.x_nm) && (min.y_nm..=max.y_nm).contains(&point.y_nm);
+    if on_paper { paper.fill() } else { paper.surround }
 }
 
 /// Schematic paper and grid presentation, resolved from personal preferences. Snapping

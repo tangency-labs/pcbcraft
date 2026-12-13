@@ -229,6 +229,7 @@ impl PcbApp {
                 if let Some(text) = result["clipboard"].as_str() {
                     ctx.copy_text(text.into());
                 }
+                self.note_reply_net_names_lost(&result);
                 self.views.sync(&self.session);
                 self.message = None;
                 self.repaint_editors(ctx);
@@ -283,6 +284,7 @@ impl PcbApp {
                     if let Some(text) = result["clipboard"].as_str() {
                         ctx.copy_text(text.into());
                     }
+                    self.note_reply_net_names_lost(&result);
                     self.views.sync(&self.session);
                     self.message = None;
                 }
@@ -492,9 +494,11 @@ impl PcbApp {
             Ok(p) => (p, preview.selection().clone(), preview.sheet_symbol(), None),
             Err(error) => (std::sync::Arc::new(project.clone()), Default::default(), None, Some(error.to_string())),
         };
+        let sources = self.views.active.source_labels(&candidate);
         crate::schematic_canvas::show(
             ui,
             &candidate,
+            &sources,
             self.session.revision(),
             self.views.active.id(),
             &mut self.views.active.camera,
@@ -508,6 +512,7 @@ impl PcbApp {
             None,
             &Default::default(),
             None,
+            &[],
             &[],
             self.views.active.filters,
             false,
@@ -549,6 +554,7 @@ impl PcbApp {
             wires: project.wires().iter().map(|w| w.id()).collect(),
             net_labels: project.net_labels().iter().map(|l| l.object_id()).collect(),
             texts: project.texts().iter().map(|t| t.object_id()).collect(),
+            graphics: project.graphics().iter().map(|g| g.object_id()).collect(),
             ..Default::default()
         };
         let blocks: std::collections::BTreeSet<_> = project.sheet_symbols().iter().map(|s| s.id).collect();
@@ -564,6 +570,7 @@ impl PcbApp {
             wires: project.wires().iter().map(|w| w.id()).filter(|id| !before.wires.contains(id)).collect(),
             net_labels: project.net_labels().iter().map(|l| l.object_id()).filter(|id| !before.net_labels.contains(id)).collect(),
             texts: project.texts().iter().map(|t| t.object_id()).filter(|id| !before.texts.contains(id)).collect(),
+            graphics: project.graphics().iter().map(|g| g.object_id()).filter(|id| !before.graphics.contains(id)).collect(),
             ..Default::default()
         };
         let block = project.sheet_symbols().iter().find(|s| !blocks.contains(&s.id)).map(|s| s.id);

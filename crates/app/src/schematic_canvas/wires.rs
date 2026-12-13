@@ -369,11 +369,19 @@ fn emphasis_strokes(color: Color32, width: f32) -> [(f32, Color32); 2] {
     [(width + 2.0 * EMPHASIS_HALO, outline), (width, color)]
 }
 
-/// Whether `color` equals either surface a schematic wire can be drawn on. A route may cross the
-/// canvas/paper boundary, so checking both the canvas and the paper fill covers every portion; with
-/// a uniform paper [`Appearance::fill`] is the canvas, making this a single comparison.
+/// Whether `color` equals any surface a schematic wire can be drawn on: the canvas, the paper
+/// fill, or the surround outside a sheet's page. A route may cross the page edge, so checking all
+/// three covers every portion. Under a shared theme the surround differs from the canvas even on a
+/// uniform page, so a wire matching only the surround still needs its underlay.
 fn matches_any_surface(color: Color32, paper: pcbcraft_chrome::paper::Appearance) -> bool {
-    color == paper.canvas || color == paper.fill()
+    color == paper.canvas || color == paper.fill() || color == paper.surround
+}
+
+/// The wider stroke to paint under unselected `ink` that matches a surface it may cross, by the
+/// rule for wires ([`matches_any_surface`]), or `None` when the ink needs no cue.
+pub(crate) fn surface_underlay(ink: Stroke, paper: pcbcraft_chrome::paper::Appearance) -> Option<Stroke> {
+    let [(width, outline), _] = emphasis_strokes(ink.color, ink.width);
+    matches_any_surface(ink.color, paper).then(|| Stroke::new(width, outline))
 }
 
 /// Paint a model-space polyline with the emphasis underlay and ink from [`emphasis_strokes`].
@@ -426,9 +434,9 @@ pub(super) fn junction_ends(project: &Project) -> std::collections::BTreeMap<u64
 /// junction dot.
 /// Local selection takes precedence over a counterpart highlight for the thin outline color;
 /// neither changes connectivity or replaces the wire's saved ink and thickness.
-/// Ink matching either resolved surface gets a contrasting underlay, including when its route crosses
-/// the canvas/paper boundary (see [`matches_any_surface`]), so no portion disappears into the
-/// background in any paper mode.
+/// Ink matching any resolved surface (canvas, paper or surround) gets a contrasting underlay,
+/// including when its route crosses the page edge (see [`matches_any_surface`]), so no portion
+/// disappears into the background in any paper mode.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     painter: &Painter,
@@ -465,8 +473,8 @@ pub(super) fn paint(
         let color = wire_color(override_);
         let width = wire_width(camera, override_);
         let route = pcbcraft_engine::wire::wire_path(wire, from, to);
-        // A routed wire can cross the canvas/paper boundary; match against both resolved surfaces
-        // so no portion can vanish into a same-coloured background.
+        // A routed wire can cross the page edge; match against every resolved surface so no
+        // portion can vanish into a same-coloured background.
         let matches_surface = matches_any_surface(color, paper);
         if is_selected || is_highlighted {
             paint_active(
@@ -807,6 +815,10 @@ pub(super) fn pick(
         let point = target.and_then(|anchor| anchor.position(project)).unwrap_or_else(|| {
             if painter.ctx().input(|input| input.modifiers.ctrl) { camera.unsnapped(pointer, rect) } else { camera.snap(pointer, rect) }
         });
+        if target.is_none() && (source_body_at(project, camera, rect, pointer) || source_body_at(project, camera, rect, camera.screen(point, rect))) {
+            painter.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+            return None;
+        }
         let allowed =
             target.is_none_or(|anchor| draft.target_cache.borrow_mut().get(project, revision, camera, rect).connection_allowed(project, anchor));
         if allowed {
@@ -840,7 +852,16 @@ pub(super) fn preview(
     let mut cache = draft.target_cache.borrow_mut();
     let targets = cache.get(project, revision, camera, rect);
     let snap_to_grid = !painter.ctx().input(|input| input.modifiers.ctrl);
-    let target = pointer.filter(|pos| rect.contains(*pos)).and_then(|at| targets.anchor(camera, rect, at, None, snap_to_grid));
+    let target = pointer.filter(|pos| rect.contains(*pos)).and_then(|at| {
+        let anchor = targets.anchor(camera, rect, at, None, snap_to_grid)?;
+        // Real pins and existing wire contacts keep priority, even if drawn over a source.
+        if matches!(anchor, Anchor::Free(point) if source_body_at(project, camera, rect, at)
+            || source_body_at(project, camera, rect, camera.screen(point, rect)))
+        {
+            return None;
+        }
+        Some(anchor)
+    });
     if let Some(from) = start.and_then(|anchor| anchor.position(project))
         && let Some(to) = target.and_then(|anchor| anchor.position(project))
         && let Some(path) = draft.path(from, to, auto_heal)
@@ -863,6 +884,14 @@ pub(super) fn preview(
         paint_pin(painter, pos, if active { tokens.schematic_wire } else { tokens.canvas_ink });
     }
     target
+}
+
+/// Detect a simulation source body so a wire cannot start from its decorative strokes.
+fn source_body_at(project: &Project, camera: &Camera, rect: Rect, pointer: Pos2) -> bool {
+    project.symbols().iter().any(|symbol| {
+        symbol.definition.simulation.as_ref().is_some_and(|binding| binding.model.is_source())
+            && super::symbol_contains(symbol, camera.screen(symbol.position, rect), camera.unit_step(), pointer)
+    })
 }
 
 /// Project visible targets for drawing/dragging. A named marker takes priority at an exact

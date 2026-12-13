@@ -186,3 +186,24 @@ fn adopted_paper_falls_back_to_a0_and_stays_in_range() {
     let tall = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 100_000_000, y_nm: 200_000_000 }];
     assert_eq!(Page::around(Some(tall)).orientation(), Orientation::Portrait);
 }
+
+/// Adopted paper measures a drawing by its stroke, not only its points: a 2 mm frame whose
+/// points clear the title block but whose line reaches into it gets paper that keeps the whole
+/// line clear of the title block.
+#[test]
+fn adopted_paper_clears_a_drawing_stroke() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let corner = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    let rectangle = json!({"kind":"rectangle","start":corner(-100_000_000, -66_500_000),"end":corner(100_000_000, 66_500_000)});
+    apply(&mut s, crate::sheet_graphics::ADD, json!({"shape":rectangle,"stroke_width_nm":2_000_000}));
+    let project = s.snapshot().unwrap();
+    let extent = project.graphics()[0].extent();
+    let bounds = project.drawing_bounds().unwrap();
+    assert_eq!(bounds, extent, "the line's half width is measured");
+    assert_eq!(bounds[1], Point { x_nm: 101_000_000, y_nm: 67_500_000 });
+    let page = Page::around(Some(bounds));
+    let [a, b] = template::default_template().and_then(|frame| frame.items_bounds(page)).unwrap();
+    let [min, max] = bounds;
+    assert!(b.x_nm < min.x_nm || a.x_nm > max.x_nm || b.y_nm < min.y_nm || a.y_nm > max.y_nm, "the title block overlaps the stroke");
+}
