@@ -245,6 +245,13 @@ with Y increasing down), the **Grid** button and the display unit. Click the uni
 **Ctrl+U** (**⌘U** on macOS), to switch between **mil** and **mm**; the Appearance page
 chooses it too. Switching only changes how lengths read: geometry, grid spacing and the
 project stay exactly as they were, with no undo step. 100 mil is exactly 2.54 mm.
+
+Length fields take simple arithmetic with `+`, `-`, `*`, `/` and round brackets, and units can be
+mixed: `25.4/2`, `3*50 mil`, `1 in + 2 mm`, `(1.6 - 0.2) mm` or `1/16 in`. A number without a
+unit is in the field's unit, also in a sum: in a mil field, `1.6 - 0.2 mm` starts from 1.6 mil.
+The field then shows the result, not the formula. Arithmetic that gives no length, such as
+`5 mm * 2 mm` or `1/0`, is refused with the reason. Commands over MCP take whole nanometres.
+
 The **Grid** button sets the focused pane's snap spacing:
 100, 50 (the schematic default, where symbol pins sit), 25, 10 (the PCB default)
 or 5 mil, or any other spacing
