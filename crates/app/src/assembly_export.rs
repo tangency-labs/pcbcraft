@@ -48,19 +48,27 @@ const COMPARE_FILE: &str = "file";
 /// The "Rows" key that lists the BOM's problems instead of its rows.
 const PROBLEMS: &str = "problems";
 
+/// The open project: its ID, and the revision it was opened at, which differs when the same file
+/// is opened again. A new project changes only the ID.
+type Opened = (Option<uuid::Uuid>, u64);
+
+fn opened(session: &pcbcraft_engine::Session) -> Opened {
+    (session.project().map(Project::id), session.history_root_revision())
+}
+
 /// A BOM saved earlier, read from a file the user chose for the open project.
 #[derive(Clone, Debug)]
 struct Earlier {
     name: String,
     text: Arc<str>,
-    /// The project the file was chosen for, as its history root: another project starts over.
-    project: u64,
+    /// The project the file was chosen for: another project starts over.
+    project: Opened,
 }
 
 /// A file choice running off the editor loop: its name and text, or none when cancelled.
 #[derive(Debug)]
 pub(super) struct FileJob {
-    project: u64,
+    project: Opened,
     result: Receiver<Picked>,
 }
 
@@ -70,7 +78,7 @@ impl FileJob {
     pub(super) fn ready(session: &pcbcraft_engine::Session, picked: Result<(String, String), String>) -> Self {
         let (send, result) = mpsc::sync_channel(1);
         send.send(picked.map(Some)).expect("the receiver is open");
-        Self { project: session.history_root_revision(), result }
+        Self { project: opened(session), result }
     }
 }
 
@@ -84,7 +92,7 @@ type Shown = Result<(Vec<String>, Vec<Vec<String>>, String), String>;
 /// The last comparison with everything it was made from, so an idle dialog doesn't repeat it.
 #[derive(Clone, Debug)]
 struct Compared {
-    project: u64,
+    project: Opened,
     revision: u64,
     build: String,
     compare: String,
@@ -201,7 +209,7 @@ impl Table {
             let summary = format!("{} rows · {quantity} parts", rows.len());
             return Ok((strings(&reply["columns"]), rows, summary));
         }
-        let (project, revision) = (session.history_root_revision(), session.revision());
+        let (project, revision) = (opened(session), session.revision());
         let file = self.earlier.as_ref().filter(|_| self.compare == COMPARE_FILE).map(|earlier| earlier.text.clone());
         if let Some(last) = &self.compared
             && (last.project, last.revision, &last.build, &last.compare) == (project, revision, &self.build, &self.compare)
@@ -464,7 +472,7 @@ impl PcbApp {
                 ctx.request_repaint();
             });
             match started {
-                Ok(_) => self.bom_file = Some(FileJob { project: self.session.history_root_revision(), result }),
+                Ok(_) => self.bom_file = Some(FileJob { project: opened(&self.session), result }),
                 Err(error) => self.message = Some(format!("Could not open the file chooser: {error}")),
             }
         }
@@ -472,7 +480,7 @@ impl PcbApp {
 
     /// Take a finished file choice into `table`, and drop a file chosen for another project.
     fn poll_bom_file(&mut self, table: &mut Table) {
-        let project = self.session.history_root_revision();
+        let project = opened(&self.session);
         table.earlier.take_if(|earlier| earlier.project != project);
         let Some(job) = &self.bom_file else { return };
         let picked = match job.result.try_recv() {
