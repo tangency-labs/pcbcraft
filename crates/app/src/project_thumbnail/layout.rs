@@ -148,7 +148,7 @@ impl Thumbnail {
         let copper =
             |id| layer(id).map_or(Ink::Copper(None, 0), |layer| Ink::Copper(layer.side, crate::board_appearance::inner_position(view, layer)));
         let front = |layer: &pcbcraft_engine::board::setup::Layer| layer.side != Some(Side::Back);
-        for drawing in view.drawings().into_iter().filter(|drawing| drawing.text.is_none()) {
+        for drawing in view.drawings().into_iter().filter(|drawing| !drawing.is_anchored()) {
             let Some(layer) = layer(drawing.layer) else { continue };
             let ink = match layer.purpose {
                 LayerPurpose::Outline => Ink::Outline,

@@ -1975,6 +1975,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             crate::ADD_DRAWING | crate::SET_DRAWING => {
                 assert!(props.remove("arcs").is_some());
+                // An optional printed code (#1382); omission keeps the other drawing kinds.
+                assert!(props.remove("code").is_some());
             }
             // Optional multi-unit placement (#917): which units, columns and the gap between them.
             crate::part_instances::PLACE_PART => {
