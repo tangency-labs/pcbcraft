@@ -321,6 +321,12 @@ enum ParamKind {
     FanoutPads,
     /// Which way a fan-out via may leave its pad.
     FanoutDirection,
+    /// Pins of one symbol to label, each with an optional name.
+    LabelPins,
+    /// Local, global or hierarchical labels for `schematic.label_pins`.
+    LabelPinStyle,
+    /// Wire length between a pin and its label.
+    LabelPinLength,
     /// Net names that select a footprint's pads for fan-out.
     FanoutNets,
     /// How far past the minimum gap a fan-out via may move from its pad.
@@ -1005,6 +1011,9 @@ impl ParamKind {
             Self::PadAddress => board::track::pad_address_schema(),
             Self::FanoutPads => board::track::fanout::pads_schema(),
             Self::FanoutDirection => board::track::fanout::direction_schema(),
+            Self::LabelPins => schematic::label_pins::pins_schema(),
+            Self::LabelPinStyle => json!({"type":"string","enum":["local","global","hierarchical"]}),
+            Self::LabelPinLength => schematic::label_pins::length_schema(),
             Self::FanoutNets => board::track::fanout::nets_schema(),
             Self::FanoutReach => board::track::fanout::reach_schema(),
             Self::SymbolDefinition => json!({"type":"string","minLength":1,"maxLength":64}),
@@ -1891,6 +1900,10 @@ impl ParamKind {
             Self::PadAddress if board::track::pad_address(value).is_some() => Ok(()),
             Self::FanoutPads => board::track::fanout::validate_pads(value),
             Self::FanoutDirection => board::track::fanout::validate_direction(value),
+            Self::LabelPins => schematic::label_pins::validate_pins(value),
+            Self::LabelPinStyle if serde_json::from_value::<schematic::label_pins::Kind>(value.clone()).is_ok() => Ok(()),
+            Self::LabelPinStyle => Err("must be local, global or hierarchical"),
+            Self::LabelPinLength => schematic::label_pins::validate_length(value),
             Self::FanoutNets => board::track::fanout::validate_nets(value),
             Self::FanoutReach => board::track::fanout::validate_reach(value),
             Self::NetLabelStyle if serde_json::from_value::<net_labels::Style>(value.clone()).is_ok() => Ok(()),
@@ -3782,6 +3795,36 @@ const CATALOG: &[Command] = &[
         title: "Mirror Selected Items",
         summary: "Mirror the selection across a horizontal or vertical axis. Reflects symbols, named-net anchors and wire routes about the selection center and snaps the axis so grid points stay on the grid. Symbols compose the reflection with their rotation; attached wires follow their pins. Nets the mirror splits, joins or renames are reported. One undoable edit.",
         params: &[TRANSFORMED_ITEMS, MIRROR_AXIS, EXPECTED_REVISION, SCHEMATIC_MOVE_DRY_RUN],
+    },
+    Command {
+        id: schematic::label_pins::LABEL_PINS,
+        title: "Label Pins",
+        summary: "Add a short wire and a label to several pins of one placed symbol, facing away from its body. Names are the pin names, or those given with the pins, between an optional prefix and suffix. Connected and no-connect pins, pins without a name and pins whose wire or label would touch something else are skipped and listed with the reason. Names that join several pins, or that an existing net already has, are listed. dry_run returns the same report without editing. One undo step.",
+        params: &[
+            SYMBOL,
+            Param {
+                required: false,
+                name: "pins",
+                summary: "Pins to label, each {pin, name}; name replaces the pin's own name. Omitted labels every pin of the symbol",
+                kind: ParamKind::LabelPins,
+            },
+            Param {
+                required: true,
+                name: "style",
+                summary: "local, global or hierarchical. A hierarchical label takes its direction from the pin type",
+                kind: ParamKind::LabelPinStyle,
+            },
+            Param { required: false, name: "prefix", summary: "Text before every name", kind: ParamKind::Text },
+            Param { required: false, name: "suffix", summary: "Text after every name", kind: ParamKind::Text },
+            Param {
+                required: false,
+                name: "length_nm",
+                summary: "Wire length between pin and label, default 2540000. 0 puts the label on the pin, except for hierarchical labels",
+                kind: ParamKind::LabelPinLength,
+            },
+            Param { required: false, name: "dry_run", summary: "Report the labels without editing the project or history", kind: ParamKind::Flag },
+            EXPECTED_REVISION,
+        ],
     },
     Command {
         id: schematic::place_fields::PLACE_FIELDS,
@@ -7433,6 +7476,7 @@ impl Session {
             | SLICE_WIRE
             | JOIN_WIRES
             | schematic::place_fields::PLACE_FIELDS
+            | schematic::label_pins::LABEL_PINS
             | wire::route::ROUTE_WIRE
             | BREAK_WIRE
             | DELETE_WIRE_SEGMENT
@@ -7703,6 +7747,9 @@ impl Session {
         }
         if id == schematic::place_fields::PLACE_FIELDS {
             return self.place_fields(params);
+        }
+        if id == schematic::label_pins::LABEL_PINS {
+            return self.label_pins(params);
         }
         if id == wire::route::ROUTE_WIRE {
             return self.route_wire(params);
@@ -8344,6 +8391,10 @@ impl Session {
             self.place_fields(params)?;
             return Ok(self.revision);
         }
+        if id == schematic::label_pins::LABEL_PINS {
+            self.label_pins(params)?;
+            return Ok(self.revision);
+        }
         if id == wire::route::ROUTE_WIRE {
             self.route_wire(params)?;
             return Ok(self.revision);
@@ -8838,6 +8889,7 @@ impl Session {
                 | SLICE_WIRE
                 | JOIN_WIRES
                 | schematic::place_fields::PLACE_FIELDS
+                | schematic::label_pins::LABEL_PINS
                 | wire::route::ROUTE_WIRE
                 | BREAK_WIRE
                 | DELETE_WIRE_SEGMENT
@@ -9051,6 +9103,7 @@ impl Session {
             SLICE_WIRE => self.slice_wire(params)?,
             JOIN_WIRES => self.join_crossing(params)?,
             schematic::place_fields::PLACE_FIELDS => self.place_fields_edit(params)?,
+            schematic::label_pins::LABEL_PINS => self.label_pins_edit(params)?,
             wire::route::ROUTE_WIRE => self.route_wire_edit(params)?,
             MOVE_WIRE_SEGMENT => self.move_wire_segment(params)?,
             MOVE_WIRE_CORNER => self.move_wire_corner(params)?,
