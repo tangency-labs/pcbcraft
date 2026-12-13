@@ -373,8 +373,9 @@ production `.pc` encoder. `smoke-v1` is a 4 × 4 grid for correctness tests.
 | `first_edit` | A freshly decoded project in a new session, as the first edit after opening |
 
 The timed boundary is `Session::apply`. Outside it, each sample checks a newer
-revision, exactly one more straight wire between the requested pins and exact
-Undo back to the source snapshot; the first sample of each condition also checks
+revision, exactly one more straight wire between the requested pins and that Undo
+restores the source's content, apart from the highest ID ever used, which Undo
+keeps; the warm conditions then build connectivity again. The first sample of each condition also checks
 that both pins share one net. The report keeps raw total samples and, per phase
 path such as `command/adopt/prepare/core/reconcile/registry/graph_after`, raw
 inclusive samples, nearest-rank p50/p95/p99/max and calls per command. A
