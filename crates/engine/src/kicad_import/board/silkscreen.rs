@@ -56,6 +56,7 @@ pub(super) fn import(
             stroke_nm: if thin { None } else { polygon.stroke_nm },
             arcs: Vec::new(),
             text: None,
+            code: None,
         };
         let before = drawings.items.len();
         let mut collapsed = false;
@@ -75,6 +76,7 @@ pub(super) fn import(
                         stroke_nm: None,
                         arcs: Vec::new(),
                         text: None,
+                        code: None,
                     });
                 }
                 if drawings.items[before..].iter().any(|piece| piece.validate().is_err()) {
@@ -110,6 +112,7 @@ pub(super) fn import(
             .ok_or_else(|| CommandError::InvalidParams("KiCad silkscreen has no matching native face".into()))?;
         use crate::schematic::TextAlign;
         let drawing = Drawing {
+            code: None,
             id: crate::fresh_id()?,
             layer: layer.id,
             points: vec![local(label.at, false)],

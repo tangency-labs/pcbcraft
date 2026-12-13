@@ -331,7 +331,7 @@ pub(crate) fn plan_outline_dimension(
         .position(|item| item.id == drawing_id)
         .ok_or_else(|| CommandError::NotFound(format!("Unknown board drawing {drawing_id}.")))?;
     let drawing = &data.items[index];
-    if drawing.text.is_some() {
+    if drawing.is_anchored() {
         return Err(CommandError::InvalidParams(format!("Text drawing {drawing_id} has no outline dimensions.")));
     }
     if !drawing.arcs.is_empty() {

@@ -126,6 +126,7 @@ impl BoardView<'_> {
             stroke_nm: None,
             arcs: Vec::new(),
             text: None,
+            code: None,
         })
     }
 
@@ -179,6 +180,7 @@ impl BoardView<'_> {
             stroke_nm: None,
             arcs: Vec::new(),
             text: None,
+            code: None,
         }
     }
 

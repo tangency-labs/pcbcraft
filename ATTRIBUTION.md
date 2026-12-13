@@ -138,6 +138,12 @@ size, stores JSON, and fixes the value columns instead of measuring label widths
 The zone band, its markers, the frame renderer and the Browser Frame menu are
 original PCBcraft work.
 
+## QR code encoding
+
+[QR code drawings](docs/pcb/qr-codes.md) are encoded with `qrcodegen` 1.8.0 (MIT, Project Nayuki),
+an unmodified crates.io dependency pinned by Cargo.lock. It has no dependencies of its own. The
+merging of squares into printed rectangles is original PCBcraft work.
+
 ## Layer-aware spatial queries
 
 The #244 implementation uses `geo-index` 0.4.0 (MIT OR Apache-2.0), pinned by

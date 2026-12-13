@@ -45,6 +45,7 @@ pub(super) fn import(project: &mut Project, edges: &[Edge], allow_open: bool, re
             stroke_nm: None,
             arcs: Vec::new(),
             text: None,
+            code: None,
         });
     }
     for points in open {
@@ -57,6 +58,7 @@ pub(super) fn import(project: &mut Project, edges: &[Edge], allow_open: bool, re
             stroke_nm: None,
             arcs: Vec::new(),
             text: None,
+            code: None,
         });
     }
     drawings.validate(project).map_err(|reason| invalid(&reason))?;

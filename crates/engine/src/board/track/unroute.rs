@@ -259,6 +259,7 @@ async fn copy_drawings(drawings: Option<&crate::board::drawing::Drawings>) -> Op
             stroke_nm: drawing.stroke_nm,
             arcs: copy_items(&drawing.arcs).await,
             text: drawing.text.clone(),
+            code: drawing.code.clone(),
         });
     }
     Some(crate::board::drawing::Drawings { layers, items })
