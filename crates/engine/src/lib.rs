@@ -3692,6 +3692,32 @@ const CATALOG: &[Command] = &[
         params: &[TRANSFORMED_ITEMS, MIRROR_AXIS, EXPECTED_REVISION, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
+        id: schematic::place_fields::PLACE_FIELDS,
+        title: "Place Symbol Fields",
+        summary: "Move reference and value text that covers a symbol body, pin, wire, label, note or other field to the first clear spot around its own symbol. Clear text, hidden fields and, unless include_moved is true, text with a saved offset stay put. Symbols are handled in ID order. Returns the moved fields and the ones with no clear spot, with what they cover; dry_run returns the same report without editing. One undo step.",
+        params: &[
+            Param {
+                required: false,
+                name: "symbols",
+                summary: "Unique symbol IDs on the addressed sheet; omitted checks every symbol on it",
+                kind: ParamKind::SymbolIds,
+            },
+            Param {
+                required: false,
+                name: "include_moved",
+                summary: "Also move text that already has a saved offset. Defaults to false",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                required: false,
+                name: "dry_run",
+                summary: "Plan and report the placement without editing the project or history",
+                kind: ParamKind::Flag,
+            },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
         id: schematic::align::ALIGN_SYMBOLS,
         title: "Align Symbols",
         summary: "Line symbol origins up on one grid coordinate, moving each symbol only along the given axis. Attached wiring stays orthogonal and connected: ground stubs and labels hanging off a pin move with it, a straight pin wire to a T-junction slides the junction along its rail, and other wires stretch. A move that joins, splits or renames a net is refused unless allow_connectivity_change is true. One undo step.",
@@ -7085,6 +7111,7 @@ impl Session {
             | DELETE_WIRE
             | SLICE_WIRE
             | JOIN_WIRES
+            | schematic::place_fields::PLACE_FIELDS
             | wire::route::ROUTE_WIRE
             | BREAK_WIRE
             | DELETE_WIRE_SEGMENT
@@ -7349,6 +7376,9 @@ impl Session {
         }
         if id == JOIN_WIRES {
             return self.join_wires(params);
+        }
+        if id == schematic::place_fields::PLACE_FIELDS {
+            return self.place_fields(params);
         }
         if id == wire::route::ROUTE_WIRE {
             return self.route_wire(params);
@@ -7964,6 +7994,10 @@ impl Session {
             self.join_wires(params)?;
             return Ok(self.revision);
         }
+        if id == schematic::place_fields::PLACE_FIELDS {
+            self.place_fields(params)?;
+            return Ok(self.revision);
+        }
         if id == wire::route::ROUTE_WIRE {
             self.route_wire(params)?;
             return Ok(self.revision);
@@ -8448,6 +8482,7 @@ impl Session {
                 | DELETE_WIRE
                 | SLICE_WIRE
                 | JOIN_WIRES
+                | schematic::place_fields::PLACE_FIELDS
                 | wire::route::ROUTE_WIRE
                 | BREAK_WIRE
                 | DELETE_WIRE_SEGMENT
@@ -8660,6 +8695,7 @@ impl Session {
             DELETE_WIRE => self.delete_wire(params)?,
             SLICE_WIRE => self.slice_wire(params)?,
             JOIN_WIRES => self.join_crossing(params)?,
+            schematic::place_fields::PLACE_FIELDS => self.place_fields_edit(params)?,
             wire::route::ROUTE_WIRE => self.route_wire_edit(params)?,
             MOVE_WIRE_SEGMENT => self.move_wire_segment(params)?,
             MOVE_WIRE_CORNER => self.move_wire_corner(params)?,
