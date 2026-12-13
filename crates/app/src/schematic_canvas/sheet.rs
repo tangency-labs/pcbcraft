@@ -120,7 +120,8 @@ impl Sheet<'_> {
     /// Paint the saved sheet alone, as the editor shows it with nothing selected and no tool.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn saved(&self) {
-        let (selection, wires, sources) = (Selection::default(), BTreeSet::new(), fields::SourceLabels::new());
+        let (selection, wires) = (Selection::default(), BTreeSet::new());
+        let sources = crate::circuit_flow::source_labels(self.project, None);
         let overlay = Overlay {
             tool: None,
             moved: None,
