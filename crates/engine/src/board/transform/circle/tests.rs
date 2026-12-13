@@ -185,5 +185,6 @@ fn an_arrangement_that_loses_a_gap_can_be_previewed() {
     let losses: Vec<_> = preview["disclosure"]["losses"].as_array().unwrap().iter().map(|row| row["id"].clone()).collect();
     assert_eq!(losses, [gap]);
     relations::run(&mut s, commands::APPLY, json!({"token":preview["token"],"accept_loss":losses,"confirm_remaps":[]})).unwrap();
-    assert_eq!(s.project().unwrap().board.footprints()[1].rotation % 180, 90);
+    let placed = s.project().unwrap().board.footprints();
+    assert_eq!(placed[0].rotation.abs_diff(placed[1].rotation) % 180, 90);
 }
