@@ -216,7 +216,8 @@ fn export_runs_a_saved_recipe_with_poured_zones() {
     for x_nm in [0, 25_400_000] {
         session.apply(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": x_nm, "y_nm": 0, "expected_revision": session.revision()})).unwrap();
     }
-    let pins = ["symbol-2", "symbol-3"].map(|symbol| json!({"symbol": symbol, "terminal": "1"}));
+    let pins: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| json!({"symbol": symbol.id(), "terminal": "1"})).collect();
+    assert_eq!(pins.len(), 2);
     session.apply(CONNECT_PINS, &json!({"from": pins[0], "to": pins[1], "expected_revision": session.revision()})).unwrap();
     let anchor = session.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
     let target = json!({"kind": "derived", "anchor": anchor});
