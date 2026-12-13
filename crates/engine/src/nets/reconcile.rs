@@ -117,8 +117,10 @@ fn collect_referenced_ids(before: &Project, registry: &Registry, old_scope: Scop
     }
     for group in before.board.matching_groups.iter() {
         for member in &group.members {
-            let crate::board::matching_groups::Member::Net { net } = member;
-            ids.insert(*net);
+            // Path members address pads, not nets, so only net members name an identity here.
+            if let crate::board::matching_groups::Member::Net { net } = member {
+                ids.insert(*net);
+            }
         }
     }
     ids
