@@ -1041,10 +1041,17 @@ fn tied_plane_refuses_curved_board_outline_atomically() {
 /// multi-exterior promotion, or curved-outline promotion atomically.
 #[test]
 fn tied_plane_syncs_and_refuses_on_board_setup_outline_layer_changes() {
-    use crate::board::setup::preview::PREVIEW_BOARD_SETUP;
+    use crate::board::{clipboard::DELETE, setup::preview::PREVIEW_BOARD_SETUP};
 
     let (mut s, layer, _, _) = fixture();
     let board = view(&s).target.board;
+    // Clear footprints so `pcb.set_board_setup` allows reclassifying technical layer purposes
+    // between `Outline` and `Mechanical` while the schematic keeps the plane's net active.
+    let footprints: Vec<_> = view(&s).footprints().iter().map(|f| f.id).collect();
+    if !footprints.is_empty() {
+        s.apply(DELETE, &json!({"board":board,"expected_revision":s.revision(),"items":{"footprints":footprints}})).unwrap();
+    }
+    assert!(view(&s).footprints().is_empty());
     drawing(&mut s, &STOCK, true);
     let outline_layer = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
     let mech_layer = Uuid::from_u128(0x5e70_0001);
@@ -1213,7 +1220,7 @@ fn tied_plane_syncs_and_refuses_on_outline_dimension_edits() {
                 "drawing": outline_id,
                 "dimension": "width",
                 "value_nm": 800_000,
-                "anchor": "min",
+                "anchor": "start",
                 "dry_run": dry_run,
             }),
         )
@@ -1222,7 +1229,7 @@ fn tied_plane_syncs_and_refuses_on_outline_dimension_edits() {
         assert_eq!(view(&s).zones()[0].points, before_points);
     }
 
-    // Widening STOCK from 30 mm (x=-5..25) to 40 mm (x=-5..35) with anchor="min" updates tied zone in one step.
+    // Widening STOCK from 30 mm (x=-5..25) to 40 mm (x=-5..35) with anchor="start" updates tied zone in one step.
     let before_rev = s.revision();
     s.apply(
         SET_OUTLINE_DIMENSION,
@@ -1232,7 +1239,7 @@ fn tied_plane_syncs_and_refuses_on_outline_dimension_edits() {
             "drawing": outline_id,
             "dimension": "width",
             "value_nm": 40_000_000,
-            "anchor": "min",
+            "anchor": "start",
         }),
     )
     .unwrap();
