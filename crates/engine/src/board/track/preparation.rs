@@ -2986,7 +2986,7 @@ mod tests {
         let center = Point { x_nm: (start.x_nm + end.x_nm) / 2, ..start };
         add_pitch_arc(&mut s, &mut params, center, start, end);
         let error = refused_pitch(&s, &params);
-        assert!(matches!(&error, CommandError::InvalidParams(_)), "{error:?}");
+        assert!(matches!(&error, CommandError::JoinsNets { .. }), "{error:?}");
         assert!(error.to_string().contains("this move would connect nets"), "{error}");
     }
 

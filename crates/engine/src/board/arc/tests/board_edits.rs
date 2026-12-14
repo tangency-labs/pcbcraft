@@ -73,6 +73,11 @@ fn refused(s: &mut Session, command: &str, params: Value) -> CommandError {
     error
 }
 
+/// The refusal of a move that would connect two nets.
+fn assert_short(error: CommandError) {
+    assert!(matches!(&error, CommandError::JoinsNets { message, .. } if message.contains("would connect nets")), "{error:?}");
+}
+
 /// Pour the zones, then run the design check.
 fn checked(s: &mut Session) -> (BTreeMap<Kind, usize>, Vec<Violation>, Fingerprint) {
     let board = view(s).target.board;
@@ -114,7 +119,7 @@ fn a_rounded_pair_does_not_block_other_board_edits() {
     route(&mut s, front, &[start, tail]).unwrap();
     let stub = view(&s).tracks().iter().find(|track| track.start == start && track.end == tail).unwrap().id;
 
-    one_step(&mut s, crate::ADD_DRAWING, json!({"board":board,"layer":silk,"points":[at(0, 20_000), at(5_000, 20_000)],"closed":false}));
+    one_step(&mut s, crate::ADD_DRAWING, json!({"board":board,"layer":silk,"points":[at(0, 20_000), at(5_000, 20_000)],"closed":false,"width_nm":150_000}));
     let nets = s.project().unwrap().inspect_net_registry().unwrap();
     let net = nets["nets"].as_array().unwrap().iter().find(|row| row["name"] == "ACCEPTED").unwrap();
     let target = json!({"kind":"derived","anchor":net["anchor"]});
@@ -182,7 +187,7 @@ fn a_move_onto_an_arc_of_another_net_is_refused() {
     let pose = |x_nm: i64, y_nm: i64| json!({"footprint":left,"x_nm":x_nm,"y_nm":y_nm,"rotation":0});
 
     let onto = pose(bottom.x_nm + 525_000, bottom.y_nm);
-    assert_invalid_params(refused(&mut s, crate::SET_FOOTPRINT_TRANSFORM, onto), "would connect nets");
+    assert_short(refused(&mut s, crate::SET_FOOTPRINT_TRANSFORM, onto));
 
     // Inside the semicircle the pads are clear of the arc, so the part alone may go there. With
     // a track that ends below the arc, the same move would draw that track across it.
@@ -191,7 +196,7 @@ fn a_move_onto_an_arc_of_another_net_is_refused() {
     s.apply("edit.undo", &json!({})).unwrap();
     let start = pad(&s, &left, "1");
     route(&mut s, front, &[start, at(9_000, 20_000)]).unwrap();
-    assert_invalid_params(refused(&mut s, crate::SET_FOOTPRINT_TRANSFORM, inside), "would connect nets");
+    assert_short(refused(&mut s, crate::SET_FOOTPRINT_TRANSFORM, inside));
 }
 
 /// Exactly these commands are kept off boards with circular tracks, and each says what to do.
