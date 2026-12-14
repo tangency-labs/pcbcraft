@@ -177,6 +177,17 @@ fn region(contour: &Contour, margin: i64) -> Result<Regions, String> {
     contour.planar_region(|p| [p.x_nm, p.y_nm], margin).map_err(|e| e.to_string())
 }
 
+/// Offset a board or pour outline that new copper is cut back from, with lines and arcs where
+/// possible: the cut becomes part of the pour's own outline, and a free-form curve in it would
+/// stop a later minimum-width pass or export. Keeps the free-form outline when there is no
+/// line and arc form, so that the pour itself still fills.
+///
+/// # Errors
+/// Returns the kernel's message when it cannot offset the outline at all.
+fn keep_away(outline: &Regions, distance_nm: i64) -> Result<Regions, String> {
+    outline.offset_line_arc(distance_nm).or_else(|_| outline.offset(distance_nm)).map_err(|error| error.to_string())
+}
+
 /// Test the actual copper boundary, including a circular track's authored end cap.
 pub(super) fn intersects_copper(island: &Regions, contour: &Contour, margin: i64) -> Result<bool, String> {
     if let Some(arc) = contour.arc_geometry() {
@@ -392,7 +403,7 @@ fn zone_fill(
             {
                 continue;
             }
-            let expanded = island.region.offset(margin).map_err(|e| format!("expanding zone {} for clearance: {e}", other.id))?;
+            let expanded = keep_away(&island.region, margin).map_err(|e| format!("expanding zone {} for clearance: {e}", other.id))?;
             cuts::add_plane(&mut cuts, expanded, canceled)?;
         }
     }
@@ -400,7 +411,7 @@ fn zone_fill(
         check_cancel(canceled)?;
         let polygon = zone_material(other)?;
         let pair_clearance = clearance.max(other.options.clearance_nm.unwrap_or(rules.clearance_nm) + CLEARANCE_RESERVE_NM);
-        cuts.push(Keepout::plane(polygon.offset(pair_clearance).map_err(|e| e.to_string())?));
+        cuts.push(Keepout::plane(keep_away(&polygon, pair_clearance)?));
     }
     check_cancel(canceled)?;
     let mut thermals = Vec::new();
@@ -723,7 +734,7 @@ pub(in crate::board) fn compute_cancellable(
             let inset = inset
                 .get_or_init(|| {
                     let edge = view.effective_rules().values.edge_clearance_nm + CLEARANCE_RESERVE_NM;
-                    board.offset(-edge).map_err(|e| e.to_string())
+                    keep_away(&board, -edge)
                 })
                 .as_ref()
                 .map_err(Clone::clone)?;
