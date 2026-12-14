@@ -29,8 +29,9 @@ A pad or via is chosen only if all of this holds on the probed `side`:
   `fabrication` tests the bare board, so parts are ignored.
 - The copper is inside the board outline and at least `edge_clearance_nm` from it.
   This is not checked while the board has no closed outline, so draw one first.
-  If an outline path in a footprint is not closed, every point is refused as
-  `near_edge` until it is repaired.
+  Outline paths in footprints are joined with those of the board. If they do not
+  make a valid closed outline, otherwise eligible pads and vias are
+  refused as `near_edge` until it is repaired.
 - Its center is at least `spacing_nm` from every other test point of the same
   purpose on that side, including points on nets outside the request.
 - Its pad number is used once in the footprint, because a mark names the number.
@@ -43,7 +44,8 @@ lands come first within each kind.
 By default every net with two or more pads gets one point. `nets` limits the
 choice to the named nets, and `per_net` asks for more points on each. Points that
 are already marked stay marked. A mark counts, on either side, when the solder
-mask leaves a side it covers open; the mark on a tented via does not. To use both
+mask leaves a side it covers open. On a via tented on one side, only a mark that
+covers the open side counts. To use both
 sides, run the command for one side and then for the other: the second run only
 fills the nets that the first one left short.
 
