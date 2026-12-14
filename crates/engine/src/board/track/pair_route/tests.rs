@@ -232,7 +232,7 @@ fn a_corner_radius_bends_both_tracks_about_one_centre() {
     assert!(gap["min"].as_i64() >= Some(200_000) && gap["max"].as_i64() <= Some(200_010), "{reply}");
 
     let arcs = f.s.project().unwrap().board.arcs.clone();
-    assert_eq!(arcs.len(), 4);
+    assert_eq!(arcs.len(), 8, "two bends and the two corners at the start pad, on both tracks");
     let arc = |member: &str, bend: usize| {
         let id = &report[member]["arc_ids"][bend];
         arcs.iter().find(|arc| json!(arc.id) == *id).unwrap()
@@ -249,7 +249,8 @@ fn a_corner_radius_bends_both_tracks_about_one_centre() {
         let row = &report[member];
         let (path, corners) = (points(&reply, member), points(&sharp, member));
         assert_eq!(path.len(), corners.len(), "the path keeps its corners");
-        assert!(path.iter().zip(&corners).all(|(a, b)| geometry::distance(*a, *b) < 10.), "{path:?} {corners:?}");
+        // The step at the pad is longer with its arcs; the route after it is the same.
+        assert!(path.iter().zip(&corners).skip(4).all(|(a, b)| geometry::distance(*a, *b) < 10.), "{path:?} {corners:?}");
         let tracks: f64 =
             f.s.project()
                 .unwrap()
@@ -259,11 +260,11 @@ fn a_corner_radius_bends_both_tracks_about_one_centre() {
                 .filter(|track| row["track_ids"].as_array().unwrap().contains(&json!(track.id)))
                 .map(|track| geometry::distance(track.start, track.end))
                 .sum();
-        let curved: i64 = (0..2).map(|bend| arc(member, bend).length_nm().unwrap()).sum();
+        let curved: i64 = (0..4).map(|bend| arc(member, bend).length_nm().unwrap()).sum();
         let length = row["length_nm"].as_i64().unwrap();
         assert!((tracks + curved as f64 - length as f64).abs() < 4., "{member}: {tracks} + {curved} is not {length}");
         assert!(length < sharp["route_pair"][member]["length_nm"].as_i64().unwrap());
-        assert_eq!(row["arcs"].as_array().unwrap().len(), 2);
+        assert_eq!(row["arcs"].as_array().unwrap().len(), 4);
     }
     assert_eq!(decode_documents(&encode_documents(f.s.snapshot().unwrap()).unwrap()).unwrap().board.arcs, arcs, "the arcs are saved");
 
@@ -288,7 +289,7 @@ fn a_short_shift_sideways_is_rounded() {
     };
     for step in (430_000..1_500_000).step_by(37_001) {
         let reply = shift(step, 500_000).unwrap_or_else(|error| panic!("{step} nm: {error}"));
-        assert_eq!(reply["route_pair"]["positive"]["arcs"].as_array().unwrap().len(), 2, "{step} nm");
+        assert_eq!(reply["route_pair"]["positive"]["arcs"].as_array().unwrap().len(), 4, "{step} nm");
         let gap = &reply["route_pair"]["coupled"]["gap_nm"];
         assert!(gap["min"].as_i64() >= Some(200_000) && gap["max"].as_i64() <= Some(200_010), "{step} nm: {gap}");
     }
@@ -352,8 +353,9 @@ fn a_sideways_step_keeps_the_direction_and_the_radius() {
                 let lengths = [&report[member]["routed"]["net_length_nm"], &report[member]["length_nm"]].map(|nm| nm.as_i64().unwrap());
                 assert!(lengths[0].abs_diff(lengths[1]) <= 2, "{sideways}: {reply}");
                 let ids = report[member]["arc_ids"].as_array().unwrap();
-                let arcs: Vec<_> = ids.iter().map(|id| board.arcs.iter().find(|arc| json!(arc.id) == *id).unwrap()).collect();
-                assert_eq!(arcs.len(), 2, "{sideways}");
+                // The arcs at the pad come after the ones both tracks share.
+                let arcs: Vec<_> = ids.iter().take(2).map(|id| board.arcs.iter().find(|arc| json!(arc.id) == *id).unwrap()).collect();
+                assert_eq!(ids.len(), 4, "{sideways}");
                 assert_ne!(arcs[0].direction, arcs[1].direction);
                 for arc in arcs {
                     let turned = (arc.radius_squared_nm2().unwrap() as f64).sqrt();
@@ -435,6 +437,71 @@ fn tracks_leave_pads_straight_when_the_centerline_starts_between_them() {
     assert_eq!(reply["route_pair"]["skew_nm"], 0);
     let gap = &reply["route_pair"]["coupled"]["gap_nm"];
     assert_eq!(*gap, json!({"min":200_000,"max":200_000}));
+}
+
+/// With a corner radius the steps from the pads onto the pair's lines are arcs too: no sharp joint is
+/// left anywhere, each track still leaves its pad straight, and the lengths count the arcs.
+#[test]
+fn the_steps_at_the_pads_are_rounded_with_the_route() {
+    let mut f = fixture();
+    for radius in [300_000, MM, 2 * MM, 6 * MM] {
+        let mut params = request(&f, &[p(5_525_000, 6 * MM), p(24_475_000, 6 * MM)]);
+        params["end_positive"] = f.end[0].clone();
+        params["end_negative"] = f.end[1].clone();
+        params["corner_radius_nm"] = json!(radius);
+        let reply = route(&mut f.s, params).unwrap_or_else(|error| panic!("{radius} nm: {error}"));
+        let report = &reply["route_pair"];
+        let board = &f.s.project().unwrap().board;
+        for (member, row) in [("positive", 5 * MM), ("negative", 7 * MM)] {
+            let report = &report[member];
+            assert_eq!(report["routed"]["path"]["status"], "measured", "{radius} nm: {report}");
+            let tracks: Vec<_> = board.tracks.iter().filter(|track| report["track_ids"].as_array().unwrap().contains(&json!(track.id))).collect();
+            let arcs: Vec<_> = board.arcs.iter().filter(|arc| report["arc_ids"].as_array().unwrap().contains(&json!(arc.id))).collect();
+            assert_eq!(arcs.len(), 4, "{radius} nm: {report}");
+            assert!(!crate::board::round_corners::has_sharp_joint(&tracks), "{radius} nm: {report}");
+            for arc in &arcs {
+                let turned = (arc.radius_squared_nm2().unwrap() as f64).sqrt();
+                assert!((turned - radius as f64).abs() < 3., "{radius} nm: {turned}");
+            }
+            let exit = tracks.iter().find(|track| track.start == p(5_525_000, row)).unwrap();
+            assert!(exit.end.y_nm == row && exit.end.x_nm - exit.start.x_nm > 100_000, "{exit:?}");
+            let nm = |value: &serde_json::Value| value.as_i64().unwrap();
+            assert!(nm(&report["length_nm"]).abs_diff(nm(&report["routed"]["net_length_nm"])) <= 3, "{report}");
+            let parts = nm(&report["coupled_nm"]) + nm(&report["fan_in_nm"]["start"]) + nm(&report["fan_in_nm"]["end"]);
+            assert!(parts.abs_diff(nm(&report["length_nm"])) <= 3, "{report}");
+        }
+        assert_eq!(report["skew_nm"], 0);
+        f.s.apply("edit.undo", &json!({})).unwrap();
+    }
+}
+
+/// Little room at a pad gives a smaller radius there, and too little a sharp corner. The route is
+/// never refused for it, and its own bends keep the radius asked for.
+#[test]
+fn little_room_at_a_pad_takes_a_smaller_radius_there() {
+    let mut f = fixture();
+    let mut radii = |first_leg: i64| {
+        let corner = 5_525_000 + first_leg;
+        let mut params = request(&f, &[p(5_525_000, 6 * MM), p(corner, 6 * MM), p(corner + 3 * MM, 9 * MM)]);
+        params["corner_radius_nm"] = json!(MM);
+        let reply = route(&mut f.s, params).unwrap_or_else(|error| panic!("{first_leg} nm: {error}"));
+        let ids = reply["route_pair"]["positive"]["arc_ids"].clone();
+        let board = &f.s.project().unwrap().board;
+        let radii: Vec<f64> = ids
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| (board.arcs.iter().find(|arc| json!(arc.id) == *id).unwrap().radius_squared_nm2().unwrap() as f64).sqrt())
+            .collect();
+        f.s.apply("edit.undo", &json!({})).unwrap();
+        radii
+    };
+    let roomy = radii(6 * MM);
+    assert!(roomy.len() == 3 && roomy[0] > 1_399_000. && (roomy[1] - 1_000_000.).abs() < 3., "{roomy:?}");
+    let tight = radii(2_200_000);
+    assert!(tight.len() == 3 && tight[0] == roomy[0] && (100_000. ..990_000.).contains(&tight[1]), "{tight:?}");
+    let none = radii(1_700_000);
+    assert_eq!(none, roomy[..1]);
 }
 
 /// A radius the bends have no room for, or one below half the track width, is refused, and so is
@@ -711,6 +778,33 @@ fn routes_through_a_via_pair_to_the_back_layer_and_back() {
     let project = f.s.project().unwrap();
     assert_eq!(project.board.tracks, before.board.tracks, "one Undo removes every track");
     assert_eq!(project.board.vias, before.board.vias, "and every via");
+}
+
+/// With a corner radius the bends at a via pair are arcs too, as wide as the short legs to the vias
+/// allow, and the tracks still meet their vias.
+#[test]
+fn the_steps_at_a_via_pair_are_rounded_with_the_route() {
+    let mut f = fixture();
+    let back = copper_layers(&f.s)[1];
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(13 * MM, 6 * MM), p(16 * MM, 6 * MM), p(18 * MM, 8 * MM)]);
+    params["layer_changes"] = json!([change(1, back)]);
+    params["via_diameter_nm"] = json!(900_000);
+    params["via_drill_nm"] = json!(400_000);
+    params["corner_radius_nm"] = json!(MM);
+    let reply = route(&mut f.s, params).unwrap();
+    let project = f.s.project().unwrap();
+    for member in ["positive", "negative"] {
+        let report = &reply["route_pair"][member];
+        let arcs: Vec<_> = project.board.arcs.iter().filter(|arc| report["arc_ids"].as_array().unwrap().contains(&json!(arc.id))).collect();
+        assert_eq!(arcs.len(), 5, "two at the pad, one on each side of the via and the bend: {report}");
+        assert_eq!(arcs.iter().filter(|arc| arc.layer == back).count(), 2, "{report}");
+        let tracks: Vec<_> = project.board.tracks.iter().filter(|track| report["track_ids"].as_array().unwrap().contains(&json!(track.id))).collect();
+        assert!(!crate::board::round_corners::has_sharp_joint(&tracks), "{report}");
+        let via: Point = serde_json::from_value(reply["route_pair"]["vias"][0][member]["at"].clone()).unwrap();
+        for layer in [f.layer, back] {
+            assert!(tracks.iter().any(|track| track.layer == layer && (track.start == via || track.end == via)), "{report}");
+        }
+    }
 }
 
 /// A via pair needs straight centerline on each side to step the tracks out to its pitch:

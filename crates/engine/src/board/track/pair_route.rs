@@ -5,7 +5,8 @@
 //! tracks at a constant pitch and fans each track in from its pad, and out to an optional end
 //! pad. At each `layer_changes` vertex both tracks step out at 45° to a through via pair,
 //! symmetric about the centerline, and continue on the new layer. With `corner_radius_nm` the
-//! bends of the coupled runs become concentric arcs, planned by [`round_corners`]. A segment marked
+//! bends of the coupled runs become concentric arcs, planned by [`round_corners`], and the steps at
+//! pads and vias arcs of their own. A segment marked
 //! in `sideways_steps` shifts the route and keeps its direction, see [`sideways`]. This module checks the pads
 //! against the pair's nets, checks both members' tracks and vias against each other at the
 //! clearance between the pair's nets and against all other copper and the board edge with the
@@ -381,7 +382,10 @@ fn shared_bends<'a>(planned: &[Planned], run: impl Fn(usize, usize) -> &'a Vec<P
 /// pads, the coupled run is shortened for that as far as its segment has room.
 ///
 /// With `corner_radius_nm`, every bend of the coupled runs becomes an arc on both tracks about one
-/// centre, with that radius on the inner track. Corners where a track fans in or out stay sharp.
+/// centre, with that radius on the inner track. Where a track steps from its pad or via onto its
+/// line, its corners become arcs of that radius too, or of the largest that fits there (see
+/// [`geometry::rounded_escape`] and [`geometry::via_bend_radius`]). Where not even half the track
+/// width fits, or a pad is joined in another way, they stay sharp.
 ///
 /// Refused, with the board unchanged, when: the pair is unknown or awaiting review; the layer
 /// is not a copper layer; `width_nm` is below the board minimum; `gap_nm` is zero or below the
@@ -597,8 +601,9 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             let track = &runs[index][usize::from(side == Side::Right)];
             let (ahead, beside) = geometry::ahead_and_beside(pad, if starting { track[0] } else { track[track.len() - 1] }, d);
             reaches[end][row] = reach(land, pad, d, width_nm as f64 / 2.);
+            let step = corner_radius_nm.map_or(beside, |radius| geometry::step_ahead(beside, radius as f64) as f64);
             // Offset and grid rounding move a point by up to 2 nm.
-            moves[end] = f64::max(moves[end], reaches[end][row] + beside - ahead + 2.);
+            moves[end] = f64::max(moves[end], reaches[end][row] + step - ahead + 2.);
         }
     }
     let room = |index: usize, starting: bool| {
@@ -651,7 +656,35 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     }
     let via_key = |via: usize| format!("the via pair at centerline point {}", numbers[via_pairs[via].at]);
 
-    // Full tracks: fan-in from a pad or via, coupled run, fan-out to a via or pad.
+    // Full tracks: fan-in from a pad or via, coupled run, fan-out to a via or pad. `steps_aside` are
+    // the bends each track makes by itself there, as `(member, section, corner, radius, end)`,
+    // with the end pads' index in `reaches` for the fans at pads.
+    let least_radius_nm = (width_nm + 1) / 2;
+    // The way between a pad and the track's end `at` next to it, with the bends to round.
+    let way = |at: Point, reach_nm: f64, coupled_end: Point, onward: geometry::Vector, key: &str| match corner_radius_nm
+        .and_then(|radius| geometry::rounded_escape(at, reach_nm, coupled_end, onward, radius, least_radius_nm))
+    {
+        Some((points, radius)) => Ok((points.clone(), points[1..points.len() - 1].iter().map(|corner| (*corner, radius)).collect::<Vec<_>>())),
+        None => match geometry::escape(at, reach_nm, coupled_end, onward) {
+            Some(points) => Ok((points, Vec::new())),
+            None => fan_for(key, at, coupled_end, onward).map(|points| (points, Vec::new())),
+        },
+    };
+    // The radius for the bend between a section's end and a via, whose leg is `fan`.
+    let via_bend = |section: &Section, fan: &[Point], starting: bool| {
+        let &[via, track_end] = fan else { return None };
+        let line = &section.centerline;
+        let last = line.len() - 1;
+        let run = if last == 1 {
+            // The other end of a straight run may need as much.
+            geometry::distance(line[0], line[1]) / 2.
+        } else {
+            let (a, b, c) = if starting { (0, 1, 2) } else { (last, last - 1, last - 2) };
+            geometry::distance(line[a], line[b]) - geometry::bend_room(line[a], line[b], line[c], half_pitch, corner_radius_nm? as f64)
+        };
+        geometry::via_bend_radius(geometry::distance(via, track_end), run, corner_radius_nm?, least_radius_nm).map(|radius| (track_end, radius))
+    };
+    let mut steps_aside: Vec<(usize, usize, Point, i64, Option<usize>)> = Vec::new();
     let mut planned = Vec::with_capacity(2);
     for (member_index, (member, side)) in members.iter().zip(sides).enumerate() {
         let mut plan = Planned { sections: Vec::with_capacity(sections.len()), points: Vec::new(), coupled_nm: 0., fan_in_nm: 0., fan_out_nm: 0. };
@@ -659,13 +692,16 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             let coupled = run(index, side);
             let tail = coupled.len() - 1;
             let fan_in = match section.from_via {
-                Some(via) => fan_for(&via_key(via), via_pairs[via].centers[member_index], coupled[0], geometry::direction(coupled[0], coupled[1]))?,
+                Some(via) => {
+                    let fan = fan_for(&via_key(via), via_pairs[via].centers[member_index], coupled[0], geometry::direction(coupled[0], coupled[1]))?;
+                    steps_aside.extend(via_bend(section, &fan, true).map(|(corner, radius)| (member_index, index, corner, radius, None)));
+                    fan
+                }
                 None => {
                     let onward = geometry::direction(coupled[0], coupled[1]);
-                    match geometry::escape(member.start.0, reaches[0][member_index], coupled[0], onward) {
-                        Some(points) => points,
-                        None => fan_for(&format!("start_{}", member.role), member.start.0, coupled[0], onward)?,
-                    }
+                    let (points, bends) = way(member.start.0, reaches[0][member_index], coupled[0], onward, &format!("start_{}", member.role))?;
+                    steps_aside.extend(bends.into_iter().map(|(corner, radius)| (member_index, index, corner, radius, Some(0))));
+                    points
                 }
             };
             let fan_out = match (section.to_via, &member.end) {
@@ -676,15 +712,14 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                         coupled[tail],
                         geometry::direction(coupled[tail], coupled[tail - 1]),
                     )?;
+                    steps_aside.extend(via_bend(section, &out, false).map(|(corner, radius)| (member_index, index, corner, radius, None)));
                     out.reverse();
                     out
                 }
                 (None, Some((at, _))) => {
                     let onward = geometry::direction(coupled[tail], coupled[tail - 1]);
-                    let mut out = match geometry::escape(*at, reaches[1][member_index], coupled[tail], onward) {
-                        Some(points) => points,
-                        None => fan_for(&format!("end_{}", member.role), *at, coupled[tail], onward)?,
-                    };
+                    let (mut out, bends) = way(*at, reaches[1][member_index], coupled[tail], onward, &format!("end_{}", member.role))?;
+                    steps_aside.extend(bends.into_iter().map(|(corner, radius)| (member_index, index, corner, radius, Some(1))));
                     out.reverse();
                     plan.fan_out_nm = geometry::path_length(&out);
                     out
@@ -711,15 +746,37 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             }
         }
     }
+    // The bends each track makes by itself, and the pad end each one belongs to.
+    let (own, own_ends): (Vec<_>, Vec<_>) = steps_aside
+        .iter()
+        .filter_map(|&(member, section, corner, radius_nm, end)| {
+            let sections = &planned[member].sections;
+            let before: usize = sections[..section].iter().map(|(_, points)| points.len() - 1).sum();
+            let arriving = sections[section].1.iter().position(|point| *point == corner)?.checked_sub(1)?;
+            Some((round_corners::OwnBend { member, arriving: before + arriving, radius_nm }, end))
+        })
+        .unzip();
     let rounded = match corner_radius_nm {
         Some(corner_radius_nm) => {
             let bends = shared_bends(&planned, |section, member| run(section, sides[member]));
-            round_corners::round_pair(sharp, &bends, corner_radius_nm, |member, track| {
+            round_corners::round_pair(sharp, &bends, &own, corner_radius_nm, |member, track| {
                 let (from, to) = (track.start, track.end);
                 format!("the {} track from ({}, {}) to ({}, {})", members[member].role, from.x_nm, from.y_nm, to.x_nm, to.y_nm)
             })?
         }
         None => round_corners::RoundedPair { tracks: sharp, ..Default::default() },
+    };
+
+    // What the arcs of a member's own bends save: at its start pad, at its end pad and in all.
+    let own_saved_nm = |index: usize| {
+        let mut saved = [0.; 3];
+        for ((_, end), nm) in own.iter().zip(&own_ends).zip(&rounded.own_saved_nm).filter(|((bend, _), _)| bend.member == index) {
+            saved[2] += nm;
+            if let Some(end) = *end {
+                saved[end] += nm;
+            }
+        }
+        saved
     };
 
     // Each member's copper: tracks and arcs on their layer, and vias on every copper layer
@@ -837,7 +894,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 .collect::<Vec<_>>()
         })
         .collect();
-    for (a, b) in rounded.arcs[0].iter().zip(&rounded.arcs[1]) {
+    for (a, b) in rounded.arcs[0].iter().zip(&rounded.arcs[1]).take(rounded.shared) {
         coupled_gaps.push(curve(a)?.gap(&curve(b)?));
     }
     let barrel_nm = via_pairs.iter().try_fold(0_i64, |total, via| via.barrel_nm.map(|barrel| total + barrel));
@@ -846,6 +903,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         let member = &members[index];
         let plan = &planned[index];
         let saved_nm = rounded.saved_nm[index];
+        let [start_saved_nm, end_saved_nm, own_saved_nm] = own_saved_nm(index);
         let length_nm = (geometry::path_length(&plan.points) - saved_nm).round() as i64;
         json!({
             "net": member.net,
@@ -860,10 +918,10 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             "length_nm": length_nm,
             "barrel_nm": barrel_nm,
             "with_vias_nm": barrel_nm.map(|barrels| length_nm + barrels),
-            "coupled_nm": (plan.coupled_nm - saved_nm).round() as i64,
+            "coupled_nm": (plan.coupled_nm - (saved_nm - own_saved_nm)).round() as i64,
             "fan_in_nm": {
-                "start": plan.fan_in_nm.round() as i64,
-                "end": member.end.as_ref().map(|_| plan.fan_out_nm.round() as i64),
+                "start": (plan.fan_in_nm - start_saved_nm).round() as i64,
+                "end": member.end.as_ref().map(|_| (plan.fan_out_nm - end_saved_nm).round() as i64),
             },
             "track_ids": if dry_run { Vec::new() } else { ids[index].clone() },
             "arc_ids": if dry_run { Vec::new() } else { arc_ids[index].clone() },

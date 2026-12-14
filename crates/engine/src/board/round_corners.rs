@@ -684,16 +684,30 @@ pub(super) struct RoundedPair {
     pub(super) tracks: [Vec<Track>; 2],
     /// Each conductor's arcs, in the order of the bends.
     pub(super) arcs: [Vec<ArcTrack>; 2],
+    /// How many of each conductor's arcs, from the first, are bends that both share.
+    pub(super) shared: usize,
     /// The sharp corner each arc replaces.
     pub(super) corners: [Vec<Point>; 2],
     /// How much shorter each conductor's centerline is than with sharp corners.
     pub(super) saved_nm: [f64; 2],
+    /// How much of that each of the [`OwnBend`]s saves, in their order.
+    pub(super) own_saved_nm: Vec<f64>,
+}
+
+/// A bend that one conductor of a planned pair makes by itself, with its own radius.
+pub(super) struct OwnBend {
+    /// The conductor, 0 or 1.
+    pub(super) member: usize,
+    /// The segment that arrives at the bend.
+    pub(super) arriving: usize,
+    pub(super) radius_nm: i64,
 }
 
 /// Round the bends that the two conductors of a planned pair route share, before either is on a
 /// board. `tracks` holds each conductor's segments in path order, and a bend names the segment
 /// that arrives at it in each; the next segment leaves it. The inner conductor gets `radius_nm`,
-/// and the outer one an arc about the same centre. A bend that runs straight on is left alone.
+/// and the outer one an arc about the same centre. `own` are the bends one conductor makes by
+/// itself; their arcs come after the shared ones. A bend that runs straight on is left alone.
 /// `name` words a conductor's segment for a refusal.
 ///
 /// # Errors
@@ -702,6 +716,7 @@ pub(super) struct RoundedPair {
 pub(super) fn round_pair(
     tracks: [Vec<Track>; 2],
     bends: &[[usize; 2]],
+    own: &[OwnBend],
     radius_nm: i64,
     name: impl Fn(usize, &Track) -> String,
 ) -> Result<RoundedPair, CommandError> {
@@ -730,7 +745,19 @@ pub(super) fn round_pair(
             plans.push(plan_arc(corner, centre, centre_nm, (r + offset, offset), crate::fresh_id()?)?);
         }
     }
-    let mut result = RoundedPair::default();
+    let mut result = RoundedPair { shared: planned[0].len(), ..Default::default() };
+    for bend in own {
+        let Some(corner) = corner(bend.member, bend.arriving) else {
+            result.own_saved_nm.push(0.);
+            continue;
+        };
+        let r = bend.radius_nm as f64;
+        check_radius(&corner, r)?;
+        let centre = corner.centre(r);
+        let plan = plan_arc(&corner, centre, rounded(centre), (r, 0.), crate::fresh_id()?)?;
+        result.own_saved_nm.push(plan.replaced_nm - plan.arc.length_nm().unwrap_or_default() as f64);
+        planned[bend.member].push(plan);
+    }
     for (member, plans) in planned.iter().enumerate() {
         let (left, dropped) = shorten(&tracks[member], plans, radius, |track| name(member, track))?;
         result.tracks[member] = left;
