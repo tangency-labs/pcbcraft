@@ -129,6 +129,7 @@ pub fn is_read_command(id: &str) -> bool {
             | crate::INSPECT_VARIANTS
             | crate::BOM
             | crate::EXPORT_BOM
+            | crate::COMPARE_BOM
             | net_classes::INSPECT
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
