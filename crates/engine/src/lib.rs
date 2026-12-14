@@ -59,6 +59,7 @@ pub mod wire;
 pub use board::assembly::EXPORT_ASSEMBLY;
 pub use board::assembly::bom::{
     BOM, EXPORT_BOM,
+    check::{CHECK_BOM, Report as BomReport},
     compare::{COMPARE_BOM, Comparison as BomComparison},
 };
 pub use board::assembly::variants::{
@@ -229,6 +230,10 @@ enum ParamKind {
     NetlistText,
     /// The text of a BOM file saved earlier.
     BomText,
+    /// BOM columns that every part must fill.
+    BomFieldNames,
+    /// A level for any of the BOM check's rules.
+    BomSeverities,
     /// A KiCad schematic file's text, bounded so every transport can carry it.
     KicadSchematicText,
     ClipboardUnits,
@@ -327,6 +332,12 @@ enum ParamKind {
     FanoutPads,
     /// Which way a fan-out via may leave its pad.
     FanoutDirection,
+    /// Pins of one symbol to label, each with an optional name.
+    LabelPins,
+    /// Local, global or hierarchical labels for `schematic.label_pins`.
+    LabelPinStyle,
+    /// Wire length between a pin and its label.
+    LabelPinLength,
     /// Net names that select a footprint's pads for fan-out.
     FanoutNets,
     /// How far past the minimum gap a fan-out via may move from its pad.
@@ -462,6 +473,8 @@ enum ParamKind {
     SolderMask,
     ParallelRuns,
     PlacementOrigin,
+    /// A complete fabrication profile document.
+    FabricationProfile,
     TestPointTarget,
     PlacedPadProperties,
     PhysicalPadId,
@@ -631,6 +644,8 @@ impl ParamKind {
             Self::BomText => {
                 json!({"type":"string","maxLength":board::assembly::bom::compare::MAX_TEXT_BYTES,"description":"CSV or TSV text of a saved BOM, at most 8 MiB when encoded as UTF-8."})
             }
+            Self::BomFieldNames => board::assembly::bom::check::names_schema(),
+            Self::BomSeverities => board::assembly::bom::check::severity_schema(),
             Self::KicadSchematicText => json!({"type":"string","maxLength":kicad_import::MAX_TEXT_BYTES,
                 "description":"A .kicad_sch file's text, at most 8 MiB when encoded as UTF-8."}),
             Self::ClipboardUnits => json!({"type":"string","enum":["mm","mil"]}),
@@ -851,6 +866,7 @@ impl ParamKind {
             Self::SolderMask => board::rules::solder_mask_schema(),
             Self::ParallelRuns => board::rules::parallel_runs_schema(),
             Self::PlacementOrigin => board::origin::schema(),
+            Self::FabricationProfile => board::drc::capability::profile_schema(),
             Self::TestPointTarget => board::test_points::target_schema(),
             Self::PlacedPadProperties => {
                 json!({"type":["object","null"],"description":"Complete footprint pad properties in native coordinates, or null to reset the placed pad"})
@@ -1033,6 +1049,9 @@ impl ParamKind {
             Self::PadAddress => board::track::pad_address_schema(),
             Self::FanoutPads => board::track::fanout::pads_schema(),
             Self::FanoutDirection => board::track::fanout::direction_schema(),
+            Self::LabelPins => schematic::label_pins::pins_schema(),
+            Self::LabelPinStyle => json!({"type":"string","enum":["local","global","hierarchical"]}),
+            Self::LabelPinLength => schematic::label_pins::length_schema(),
             Self::FanoutNets => board::track::fanout::nets_schema(),
             Self::FanoutReach => board::track::fanout::reach_schema(),
             Self::SymbolDefinition => json!({"type":"string","minLength":1,"maxLength":64}),
@@ -1134,6 +1153,10 @@ impl ParamKind {
             Self::NetlistText if value.as_str().is_some_and(|s| s.len() <= netlist::compare::MAX_TEXT_BYTES) => Ok(()),
             Self::BomText if value.as_str().is_some_and(|s| s.len() <= board::assembly::bom::compare::MAX_TEXT_BYTES) => Ok(()),
             Self::NetlistText | Self::BomText => Err("must be UTF-8 text of at most 8 MiB"),
+            Self::BomFieldNames if board::assembly::bom::check::is_names(value) => Ok(()),
+            Self::BomFieldNames => Err("must be at most 64 different names of 1 to 128 characters"),
+            Self::BomSeverities if board::assembly::bom::check::is_severity(value) => Ok(()),
+            Self::BomSeverities => Err("must map BOM check rules to error, warning or off"),
             Self::KicadSchematicText if value.as_str().is_some_and(|s| s.len() <= kicad_import::MAX_TEXT_BYTES) => Ok(()),
             Self::KicadSchematicText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::ClipboardUnits => Err("must be mm or mil"),
@@ -1624,6 +1647,8 @@ impl ParamKind {
                 Ok(())
             }
             Self::SolderMask => Err("must be an object with an optional min_mask_sliver_nm length"),
+            Self::FabricationProfile if value.is_object() => Ok(()),
+            Self::FabricationProfile => Err("must be a fabrication profile document"),
             Self::ParallelRuns if board::rules::parse_parallel_runs(value).is_ok() => Ok(()),
             Self::ParallelRuns => Err("must list at most 64 different limits, each with two classes (UUID or null), layers, gap_nm and length_nm"),
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
@@ -1942,6 +1967,10 @@ impl ParamKind {
             Self::PadAddress if board::track::pad_address(value).is_some() => Ok(()),
             Self::FanoutPads => board::track::fanout::validate_pads(value),
             Self::FanoutDirection => board::track::fanout::validate_direction(value),
+            Self::LabelPins => schematic::label_pins::validate_pins(value),
+            Self::LabelPinStyle if serde_json::from_value::<schematic::label_pins::Kind>(value.clone()).is_ok() => Ok(()),
+            Self::LabelPinStyle => Err("must be local, global or hierarchical"),
+            Self::LabelPinLength => schematic::label_pins::validate_length(value),
             Self::FanoutNets => board::track::fanout::validate_nets(value),
             Self::FanoutReach => board::track::fanout::validate_reach(value),
             Self::NetLabelStyle if serde_json::from_value::<net_labels::Style>(value.clone()).is_ok() => Ok(()),
@@ -3841,6 +3870,36 @@ const CATALOG: &[Command] = &[
         params: &[TRANSFORMED_ITEMS, MIRROR_AXIS, EXPECTED_REVISION, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
+        id: schematic::label_pins::LABEL_PINS,
+        title: "Label Pins",
+        summary: "Add a short wire and a label to several pins of one placed symbol, facing away from its body. Names are the pin names, or those given with the pins, between an optional prefix and suffix. Connected and no-connect pins, pins without a name and pins whose wire or label would touch something else are skipped and listed with the reason. Names that join several pins, or that an existing net already has, are listed. dry_run returns the same report without editing. One undo step.",
+        params: &[
+            SYMBOL,
+            Param {
+                required: false,
+                name: "pins",
+                summary: "Pins to label, each {pin, name}; name replaces the pin's own name. Omitted labels every pin of the symbol",
+                kind: ParamKind::LabelPins,
+            },
+            Param {
+                required: true,
+                name: "style",
+                summary: "local, global or hierarchical. A hierarchical label takes its direction from the pin type",
+                kind: ParamKind::LabelPinStyle,
+            },
+            Param { required: false, name: "prefix", summary: "Text before every name", kind: ParamKind::Text },
+            Param { required: false, name: "suffix", summary: "Text after every name", kind: ParamKind::Text },
+            Param {
+                required: false,
+                name: "length_nm",
+                summary: "Wire length between pin and label, default 2540000. 0 puts the label on the pin, except for hierarchical labels",
+                kind: ParamKind::LabelPinLength,
+            },
+            Param { required: false, name: "dry_run", summary: "Report the labels without editing the project or history", kind: ParamKind::Flag },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
         id: schematic::place_fields::PLACE_FIELDS,
         title: "Place Symbol Fields",
         summary: "Move reference and value text that covers a symbol body, pin, wire, label, note or other field to the first clear spot around its own symbol. Clear text, hidden fields and, unless include_moved is true, text with a saved offset stay put. Symbols are handled in ID order. Returns the moved fields and the ones with no clear spot, with what they cover; dry_run returns the same report without editing. One undo step.",
@@ -5678,6 +5737,20 @@ const CATALOG: &[Command] = &[
         params: &[BOARD],
     },
     Command {
+        id: board::drc::capability::CHECK_CAPABILITY,
+        title: "Check Against Fabrication Profile",
+        summary: "Check the board against the limits of a fabrication profile, without using or changing the board's own rules. Edits nothing; execute returns one result for each limit and the places that go past it. A limit the profile leaves out is reported as not checked.",
+        params: &[
+            BOARD,
+            Param {
+                name: "profile",
+                required: true,
+                summary: "A complete pcbcraft-fabrication-profile/1 document",
+                kind: ParamKind::FabricationProfile,
+            },
+        ],
+    },
+    Command {
         id: EXPORT_ASSEMBLY,
         title: "Generate BOM and Placement Files",
         summary: "Generate a board's BOM and placement files. They are the per-part BOM, grouped BOM and placement CSV files from one snapshot, for Base or one assembly variant. Every part that belongs on the board is listed once, placed or not; parts the build does not fit (Base do-not-populate, or the variant's choice) are marked DNP and left out of the grouped quantities and placement file. Refused while Update PCB has removals, package or pad-map changes to apply, and for an unknown variant or one with choices for deleted parts. Returns each file's name and text without editing the project.",
@@ -5833,6 +5906,7 @@ const CATALOG: &[Command] = &[
     },
     board::assembly::bom::BOM_COMMAND,
     board::assembly::bom::EXPORT_COMMAND,
+    board::assembly::bom::check::COMMAND,
     board::assembly::bom::compare::COMMAND,
     board::assembly::drawing::COMMAND,
     Command {
@@ -7520,6 +7594,7 @@ impl Session {
             | part_instances::model_storage::SET_MODEL_STORAGE
             | BOM
             | EXPORT_BOM
+            | CHECK_BOM
             | COMPARE_BOM
             | PREVIEW_ASSEMBLY_PROFILE
             | ADOPT_ASSEMBLY_PROFILE
@@ -7537,6 +7612,7 @@ impl Session {
             | SWAP_FOOTPRINTS
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
+            | board::drc::capability::CHECK_CAPABILITY
             | REFILL_ZONES
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
@@ -7590,6 +7666,7 @@ impl Session {
             | SLICE_WIRE
             | JOIN_WIRES
             | schematic::place_fields::PLACE_FIELDS
+            | schematic::label_pins::LABEL_PINS
             | wire::route::ROUTE_WIRE
             | BREAK_WIRE
             | DELETE_WIRE_SEGMENT
@@ -7862,6 +7939,9 @@ impl Session {
         if id == schematic::place_fields::PLACE_FIELDS {
             return self.place_fields(params);
         }
+        if id == schematic::label_pins::LABEL_PINS {
+            return self.label_pins(params);
+        }
         if id == wire::route::ROUTE_WIRE {
             return self.route_wire(params);
         }
@@ -7962,6 +8042,10 @@ impl Session {
         if id == BOM || id == EXPORT_BOM {
             self.validate_project_command(id, params)?;
             return self.bom_report(id, params);
+        }
+        if id == CHECK_BOM {
+            self.validate_project_command(id, params)?;
+            return self.bom_findings(params);
         }
         if id == COMPARE_BOM {
             self.validate_project_command(id, params)?;
@@ -8095,6 +8179,10 @@ impl Session {
         if id == CHECK_ASSEMBLY {
             self.validate_project_command(id, params)?;
             return self.assembly_check(params);
+        }
+        if id == board::drc::capability::CHECK_CAPABILITY {
+            self.validate_project_command(id, params)?;
+            return self.capability_report(params);
         }
         if id == UNFILL_ZONES {
             return self.unfill_zones(params);
@@ -8519,6 +8607,10 @@ impl Session {
             self.place_fields(params)?;
             return Ok(self.revision);
         }
+        if id == schematic::label_pins::LABEL_PINS {
+            self.label_pins(params)?;
+            return Ok(self.revision);
+        }
         if id == wire::route::ROUTE_WIRE {
             self.route_wire(params)?;
             return Ok(self.revision);
@@ -8711,6 +8803,7 @@ impl Session {
                 INSPECT_LAYER_GROUPS
                     | SET_OUTPUT_RECIPE
                     | CHECK_ASSEMBLY
+                    | board::drc::capability::CHECK_CAPABILITY
                     | EXPORT_FABRICATION
                     | EXPORT_ASSEMBLY
                     | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
@@ -8836,6 +8929,7 @@ impl Session {
                 | SWAP_FOOTPRINTS
                 | CHECK_DESIGN
                 | CHECK_ASSEMBLY
+                | board::drc::capability::CHECK_CAPABILITY
                 | REFILL_ZONES
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
@@ -9023,6 +9117,7 @@ impl Session {
                 | SLICE_WIRE
                 | JOIN_WIRES
                 | schematic::place_fields::PLACE_FIELDS
+                | schematic::label_pins::LABEL_PINS
                 | wire::route::ROUTE_WIRE
                 | BREAK_WIRE
                 | DELETE_WIRE_SEGMENT
@@ -9242,6 +9337,7 @@ impl Session {
             SLICE_WIRE => self.slice_wire(params)?,
             JOIN_WIRES => self.join_crossing(params)?,
             schematic::place_fields::PLACE_FIELDS => self.place_fields_edit(params)?,
+            schematic::label_pins::LABEL_PINS => self.label_pins_edit(params)?,
             wire::route::ROUTE_WIRE => self.route_wire_edit(params)?,
             MOVE_WIRE_SEGMENT => self.move_wire_segment(params)?,
             MOVE_WIRE_CORNER => self.move_wire_corner(params)?,
@@ -9343,6 +9439,9 @@ impl Session {
             BOM | EXPORT_BOM => {
                 self.bom_report(id, params)?;
             }
+            CHECK_BOM => {
+                self.bom_findings(params)?;
+            }
             COMPARE_BOM => {
                 self.bom_changes(params)?;
             }
@@ -9442,6 +9541,9 @@ impl Session {
             }
             CHECK_ASSEMBLY => {
                 self.assembly_check(params)?;
+            }
+            board::drc::capability::CHECK_CAPABILITY => {
+                self.capability_report(params)?;
             }
             EXPORT_FABRICATION => {
                 self.export_fabrication(params)?;

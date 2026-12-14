@@ -354,7 +354,10 @@ fn an_authored_leading_quote_survives_a_saved_file() {
 fn a_file_that_expands_too_far_is_refused() {
     let references = vec!["R1"; 50_000].join(",");
     let row = format!("References,Value,Description,Quantity\n\"{references}\",1k,{},50000\n", "x".repeat(100_000));
-    let wide = format!("Reference,Value,Quantity{}\n{}", (0..200_000).map(|index| format!(",c{index}")).collect::<String>(), "R1,1k,1\n".repeat(100));
+    // One grouped row exceeds the cell budget before copying any cells, even on wasm32.
+    let wide_references = (1..=128).map(|index| format!("R{index}")).collect::<Vec<_>>().join(",");
+    let wide_columns = (0..200_000).map(|index| format!(",c{index}")).collect::<String>();
+    let wide = format!("References,Value,Quantity{wide_columns}\n\"{wide_references}\",1k,128\n");
     for text in [row, wide] {
         assert!(text.len() < MAX_TEXT_BYTES);
         assert_eq!(side_of(read(&text).unwrap()).unwrap_err(), TOO_LARGE);
