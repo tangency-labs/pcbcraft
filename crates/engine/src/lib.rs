@@ -57,7 +57,10 @@ pub mod sheets;
 pub mod simulation_setup;
 pub mod wire;
 pub use board::assembly::EXPORT_ASSEMBLY;
-pub use board::assembly::bom::{BOM, EXPORT_BOM};
+pub use board::assembly::bom::{
+    BOM, EXPORT_BOM,
+    compare::{COMPARE_BOM, Comparison as BomComparison},
+};
 pub use board::assembly::variants::{
     CREATE_VARIANT, DELETE_VARIANT, INSPECT_VARIANTS, RENAME_VARIANT, SET_VARIANT_OVERRIDES, SET_VARIANT_POPULATION, SET_VARIANT_SUBSTITUTION,
 };
@@ -224,6 +227,8 @@ enum ParamKind {
     ExternalText,
     /// A netlist document's text, bounded before it is parsed.
     NetlistText,
+    /// The text of a BOM file saved earlier.
+    BomText,
     /// A KiCad schematic file's text, bounded so every transport can carry it.
     KicadSchematicText,
     ClipboardUnits,
@@ -453,6 +458,7 @@ enum ParamKind {
     BoardRules,
     HoleSpacing,
     SolderMask,
+    ParallelRuns,
     PlacementOrigin,
     /// A complete fabrication profile document.
     FabricationProfile,
@@ -623,6 +629,9 @@ impl ParamKind {
             Self::ExternalText => json!({"type":"string","maxLength":clipboard_text::MAX_TEXT_BYTES}),
             Self::NetlistText => {
                 json!({"type":"string","maxLength":netlist::compare::MAX_TEXT_BYTES,"description":"Netlist JSON text, at most 8 MiB when encoded as UTF-8."})
+            }
+            Self::BomText => {
+                json!({"type":"string","maxLength":board::assembly::bom::compare::MAX_TEXT_BYTES,"description":"CSV or TSV text of a saved BOM, at most 8 MiB when encoded as UTF-8."})
             }
             Self::KicadSchematicText => json!({"type":"string","maxLength":kicad_import::MAX_TEXT_BYTES,
                 "description":"A .kicad_sch file's text, at most 8 MiB when encoded as UTF-8."}),
@@ -841,6 +850,7 @@ impl ParamKind {
             Self::BoardRules => board::rules::schema(),
             Self::HoleSpacing => board::rules::hole_spacing_schema(),
             Self::SolderMask => board::rules::solder_mask_schema(),
+            Self::ParallelRuns => board::rules::parallel_runs_schema(),
             Self::PlacementOrigin => board::origin::schema(),
             Self::FabricationProfile => board::drc::capability::profile_schema(),
             Self::TestPointTarget => board::test_points::target_schema(),
@@ -1125,7 +1135,8 @@ impl ParamKind {
             Self::ClipboardUnits if serde_json::from_value::<clipboard_text::CoordinateUnits>(value.clone()).is_ok() => Ok(()),
             Self::ExternalText => Err("must be UTF-8 text of at most 64 KiB"),
             Self::NetlistText if value.as_str().is_some_and(|s| s.len() <= netlist::compare::MAX_TEXT_BYTES) => Ok(()),
-            Self::NetlistText => Err("must be UTF-8 text of at most 8 MiB"),
+            Self::BomText if value.as_str().is_some_and(|s| s.len() <= board::assembly::bom::compare::MAX_TEXT_BYTES) => Ok(()),
+            Self::NetlistText | Self::BomText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::KicadSchematicText if value.as_str().is_some_and(|s| s.len() <= kicad_import::MAX_TEXT_BYTES) => Ok(()),
             Self::KicadSchematicText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::ClipboardUnits => Err("must be mm or mil"),
@@ -1617,6 +1628,8 @@ impl ParamKind {
             Self::SolderMask => Err("must be an object with an optional min_mask_sliver_nm length"),
             Self::FabricationProfile if value.is_object() => Ok(()),
             Self::FabricationProfile => Err("must be a fabrication profile document"),
+            Self::ParallelRuns if board::rules::parse_parallel_runs(value).is_ok() => Ok(()),
+            Self::ParallelRuns => Err("must list at most 64 different limits, each with two classes (UUID or null), layers, gap_nm and length_nm"),
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
             Self::PlacementOrigin => Err("must be a board_zero, outline_lower_left or in-range point origin, or null to reset"),
             Self::PlacedPadProperties if board::padstack::valid_properties(value) => Ok(()),
@@ -5036,6 +5049,12 @@ const CATALOG: &[Command] = &[
                 summary: "Optional solder-mask minimum min_mask_sliver_nm; an omitted field is unchecked. Omit the parameter to keep the saved one",
                 kind: ParamKind::SolderMask,
             },
+            Param {
+                name: "parallel_runs",
+                required: false,
+                summary: "Optional limits on how long two nets may run side by side closer than a gap: two net-class UUIDs (null for any net), same or neighboring copper layers, gap_nm and length_nm. Omit the parameter to keep the saved ones; an empty list removes them",
+                kind: ParamKind::ParallelRuns,
+            },
         ],
     },
     Command {
@@ -5571,7 +5590,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: CHECK_DESIGN,
         title: "Check Design Rules",
-        summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing and solder mask slivers, unrouted connections, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
+        summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing, solder mask slivers and parallel run limits, unrouted connections, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
         params: &[
             BOARD,
             Param {
@@ -5837,6 +5856,7 @@ const CATALOG: &[Command] = &[
     },
     board::assembly::bom::BOM_COMMAND,
     board::assembly::bom::EXPORT_COMMAND,
+    board::assembly::bom::compare::COMMAND,
     board::assembly::drawing::COMMAND,
     Command {
         id: EXPORT_FABRICATION,
@@ -7521,6 +7541,7 @@ impl Session {
             | part_instances::model_storage::SET_MODEL_STORAGE
             | BOM
             | EXPORT_BOM
+            | COMPARE_BOM
             | PREVIEW_ASSEMBLY_PROFILE
             | ADOPT_ASSEMBLY_PROFILE
             | SET_SILKSCREEN
@@ -7964,6 +7985,10 @@ impl Session {
         if id == BOM || id == EXPORT_BOM {
             self.validate_project_command(id, params)?;
             return self.bom_report(id, params);
+        }
+        if id == COMPARE_BOM {
+            self.validate_project_command(id, params)?;
+            return self.bom_changes(params);
         }
         if id == INSPECT_LAYER_GROUPS {
             self.validate_project_command(id, params)?;
@@ -8776,6 +8801,8 @@ impl Session {
                     | DELETE_TRACKS
                     | board::matching_groups::report::REPORT
                     | board::route_length::MEASURE_SIGNAL_PATH
+                    // Preparation refuses rules that could affect copper and accepts the others.
+                    | SET_RULES
             )
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
@@ -8787,7 +8814,7 @@ impl Session {
             });
         }
         if check_copper_geometry
-            && id != board::teardrop::EDIT_TEARDROPS
+            && !matches!(id, board::teardrop::EDIT_TEARDROPS | SET_RULES)
             // Unroute cannot regenerate teardrops, and merge can absorb a track referenced by
             // an intent without reporting its loss in preview. Refuse both before planning.
             // The plane-zone commands carry their own restriction: an exact-match confirmation
@@ -9351,6 +9378,9 @@ impl Session {
             }
             BOM | EXPORT_BOM => {
                 self.bom_report(id, params)?;
+            }
+            COMPARE_BOM => {
+                self.bom_changes(params)?;
             }
             ADOPT_ASSEMBLY_PROFILE => self.adopt_assembly_profile(params)?,
             PREVIEW_ASSEMBLY_PROFILE => return Err(CommandError::Unavailable("Use execute for an assembly profile preview.".into())),
@@ -10452,20 +10482,32 @@ impl Session {
     }
 
     /// The compatibility guard still rejects all other board changes when it cannot revalidate
-    /// existing arc or teardrop geometry. Reference intent and the dimension follow setting do not
-    /// affect physical copper, so compare the complete candidate with only those fields
-    /// temporarily restored to their old values.
+    /// existing arc or teardrop geometry. Reference intent, the dimension follow setting and
+    /// parallel run limits do not affect physical copper, so compare the complete candidate with
+    /// only those fields temporarily restored to their old values. Saving a first limit also
+    /// writes board defaults; they count as unchanged while they equal the built-in ones.
     /// The comparison runs on a private copy and never disturbs the shared board.
     fn board_changed_beyond_reference_intent(before: &Arc<board::Board>, after: &Arc<board::Board>) -> bool {
         if Arc::ptr_eq(before, after) {
             return false;
         }
-        if before.reference_intent == after.reference_intent && before.dimension_follow == after.dimension_follow {
+        if before.reference_intent == after.reference_intent && before.dimension_follow == after.dimension_follow && before.rules == after.rules {
             return before != after;
         }
         let mut candidate = (**after).clone();
         candidate.reference_intent = before.reference_intent.clone();
         candidate.dimension_follow = before.dimension_follow;
+        let copper = |rules: &Option<board::rules::Settings>| {
+            let rules = rules.as_ref();
+            (
+                rules.map(|rules| rules.values).unwrap_or_default(),
+                rules.and_then(|rules| rules.hole_spacing),
+                rules.and_then(|rules| rules.solder_mask),
+            )
+        };
+        if copper(&before.rules) == copper(&after.rules) {
+            candidate.rules = before.rules.clone();
+        }
         before.as_ref() != &candidate
     }
 

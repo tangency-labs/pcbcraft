@@ -47,6 +47,8 @@
   HTML; agents read the same rows with `project.bom` and the files with `project.export_bom`.
   Ranked [alternate parts](../automation/part-commands.md#alternate-parts) of a component get
   their own columns after its MPN.
+  **Compare** lists what changed since another build or a BOM file saved earlier, with
+  quantities, changed parts and renumbered designators apart (`project.compare_bom`).
   See [BOM and placement files](../manufacturing/bom-and-placement.md).
 - **Board statistics** from **Analyze → Reports → Statistics** in PCB Layout: board size and area,
   thickness, holes by size, parts per side, object counts and the smallest track, drill, annular
