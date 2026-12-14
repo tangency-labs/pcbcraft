@@ -988,7 +988,7 @@ fn route_from_coincident_bottom_pad_updates_only_the_snapped_net() {
     let (mut h, _) = two_nets();
     let footprints = |h: &Harness<'_, PcbApp>| {
         let p = h.state().session.project().unwrap();
-        p.board_view(p.board_target().unwrap()).unwrap().footprints().collect::<Vec<_>>()
+        p.board_view(p.board_target().unwrap()).unwrap().footprints().map(|fp| fp.into_owned()).collect::<Vec<_>>()
     };
     let before = footprints(&h);
     for fp in &before[2..] {
