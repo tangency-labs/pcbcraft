@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    Command, CommandError, Param, ParamKind, Project, Session,
+    Command, CommandError, Param, ParamKind, Project, Session, WireEndpoint,
     board::{Pad, arc::geometry::ArcGeometry},
     schematic::Point,
     schematic::{Terminal, parse_symbol_id},
