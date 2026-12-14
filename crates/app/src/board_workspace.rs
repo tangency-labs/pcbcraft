@@ -518,7 +518,7 @@ impl PcbApp {
     pub(super) fn router_settings_panel(&mut self, ui: &Ui, area: egui::Rect, dock: egui::Rect) -> egui::Rect {
         use crate::board_tracks::DragPolicy;
         use pcbcraft_chrome::{controls, menu, settings, workspace::panels::Position};
-        use pcbcraft_engine::board::route::Mode;
+        use pcbcraft_engine::board::route::{Mode, Posture};
 
         let enabled = matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
         let unit = self.preferences.units;
@@ -552,6 +552,17 @@ impl PcbApp {
                 }
                 return;
             }
+            ui.add_enabled_ui(enabled && !state.editing_footprint() && !state.tracks.committing(), |ui| {
+                let label = "Track corners";
+                ui.label(label);
+                menu::named_choice(
+                    ui,
+                    label,
+                    &mut state.tracks.corners,
+                    &[(Posture::Diagonal, "diagonal", "45°"), (Posture::Orthogonal, "orthogonal", "90°")],
+                    "router:corners",
+                );
+            });
             ui.add_enabled_ui(available, |ui| {
                 let mut policy = if mode == Mode::ShoveVias { Mode::Shove } else { mode };
                 let routing_label = "Routing new tracks";

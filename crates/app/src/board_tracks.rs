@@ -17,7 +17,7 @@ use pcbcraft_engine::{
     board::{
         arc::{ArcTrack, Direction, geometry::ArcGeometry},
         class_rules::Applied,
-        route::{Mode, NarrowedLeg, ViaMove},
+        route::{Mode, NarrowedLeg, Posture, ViaMove},
         setup::{LayerPurpose, Side},
         track::replacements::Replacement,
         track::{DEFAULT_VIA_DIAMETER_NM, DEFAULT_VIA_DRILL_NM, DEFAULT_WIDTH_NM, MAX_PATH_POINTS, Track, Via},
@@ -293,6 +293,7 @@ pub(super) struct State {
     pub(super) finish_requested: bool,
     pub(super) backspace_requested: bool,
     pub(super) posture_requested: bool,
+    pub(super) corners_requested: bool,
     pub(super) next_section_requested: bool,
     /// Hovering the status-bar Place next section button keeps the preview visible with tail sections dimmed.
     pub(super) next_section_hovered: bool,
@@ -318,6 +319,11 @@ pub(super) struct State {
     committed_move: Option<(i64, i64)>,
     /// Leave each vertex on a 45° diagonal first, then run straight. Toggled with `/`.
     diagonal_first: bool,
+    /// Whether new sections bend at 45° or at 90°. It may change within a route: the sections
+    /// already placed stay as they are.
+    pub(super) corners: Posture,
+    /// The key that switches `corners`, as the routing menu shows it.
+    pub(super) corners_key: String,
     draft: Option<Draft>,
     committed: Option<Committed>,
 }
@@ -358,6 +364,7 @@ impl Default for State {
             finish_requested: false,
             backspace_requested: false,
             posture_requested: false,
+            corners_requested: false,
             next_section_requested: false,
             next_section_hovered: false,
             next_section_menu_hovered: false,
@@ -372,6 +379,8 @@ impl Default for State {
             committed_paths: Vec::new(),
             committed_move: None,
             diagonal_first: false,
+            corners: Posture::default(),
+            corners_key: String::new(),
             draft: None,
             committed: None,
         }
@@ -392,6 +401,7 @@ pub(super) struct Interaction {
 pub(super) struct KeyRequests {
     delete: bool,
     posture: bool,
+    corners: bool,
     backspace: bool,
     finish: bool,
     next_section: bool,
@@ -408,6 +418,7 @@ impl State {
         KeyRequests {
             delete: std::mem::take(&mut self.delete_requested),
             posture: std::mem::take(&mut self.posture_requested),
+            corners: std::mem::take(&mut self.corners_requested),
             backspace: std::mem::take(&mut self.backspace_requested),
             finish: std::mem::take(&mut self.finish_requested),
             next_section: std::mem::take(&mut self.next_section_requested),
@@ -417,6 +428,20 @@ impl State {
             select_connected: std::mem::take(&mut self.connected_requested),
             drag_segment: std::mem::take(&mut self.drag_segment_requested),
         }
+    }
+
+    /// How the next planned section bends: at 45° or 90°, and which leg comes first.
+    pub(super) fn bend(&self) -> planning::Bend {
+        planning::Bend { posture: self.corners, flipped: self.diagonal_first }
+    }
+
+    /// Change between 45° and 90° corners for the sections that follow. Returns the new choice.
+    pub(super) fn switch_corners(&mut self) -> Posture {
+        self.corners = match self.corners {
+            Posture::Diagonal => Posture::Orthogonal,
+            Posture::Orthogonal => Posture::Diagonal,
+        };
+        self.corners
     }
 
     /// Change this view's routing policy before fixing vertices. Existing plans and prepared
@@ -1215,6 +1240,7 @@ enum RouteAction {
     Back,
     Via,
     Posture,
+    Corners,
     Cancel,
     Highlight,
     Walkaround,
@@ -1250,6 +1276,7 @@ fn route_menu(
     draft: Option<&Draft>,
     via: bool,
     mode: Mode,
+    (corners, corners_key): (Posture, &str),
     merge_same_net: bool,
     next_section_hovered: &mut bool,
 ) -> Option<RouteAction> {
@@ -1278,6 +1305,9 @@ fn route_menu(
     }
     if MenuItem::new("Flip track posture").tool_icon(ToolIcon::Track).shortcut("/").show(ui) {
         return Some(RouteAction::Posture);
+    }
+    if MenuItem::new("90° corners").toggle(corners == Posture::Orthogonal).shortcut(corners_key).show(ui) {
+        return Some(RouteAction::Corners);
     }
     menu::separator(ui);
     let can_change = draft.is_none_or(|draft| draft.points.len() == 1);
@@ -1393,7 +1423,7 @@ pub(super) fn interact(
     }
     // Key requests apply to this frame only. Taking them before the disabled-input return keeps
     // a Delete pressed while another gesture owned input from deleting on a later frame.
-    let KeyRequests { delete, posture, backspace, finish, next_section, via, via_side, move_copper, select_connected, drag_segment } =
+    let KeyRequests { delete, posture, corners, backspace, finish, next_section, via, via_side, move_copper, select_connected, drag_segment } =
         state.take_key_requests();
     if state.preparation.committing() || state.planning.committing() {
         let shift_held = ui.input(|input| {
@@ -1504,6 +1534,7 @@ pub(super) fn interact(
                 state.draft.as_ref(),
                 paired_layer(view, layer, hidden).is_some(),
                 state.mode,
+                (state.corners, &state.corners_key),
                 state.merge_same_net,
                 &mut state.next_section_menu_hovered,
             )
@@ -1560,6 +1591,9 @@ pub(super) fn interact(
         if posture || action == Some(RouteAction::Posture) {
             state.diagonal_first = !state.diagonal_first;
         }
+        if corners || action == Some(RouteAction::Corners) {
+            state.switch_corners();
+        }
         if (backspace || action == Some(RouteAction::Back))
             && let Some(draft) = &mut state.draft
         {
@@ -1595,7 +1629,7 @@ pub(super) fn interact(
                         draft,
                         view.target,
                         at,
-                        state.diagonal_first,
+                        state.bend(),
                         sizes,
                         Some(planning::Action::NextSection { finish_if_single: contact.is_some() }),
                     );
@@ -1604,7 +1638,7 @@ pub(super) fn interact(
                     }
                 }
             } else if let Some(draft) = &state.draft {
-                if state.planning.request_next_section_on_current(draft, sizes, state.diagonal_first, state.last_preview) {
+                if state.planning.request_next_section_on_current(draft, sizes, state.bend(), state.last_preview) {
                     if finish {
                         state.planning.finish_pending_vertex();
                     }
@@ -1641,7 +1675,7 @@ pub(super) fn interact(
                 draft,
                 view.target,
                 at,
-                state.diagonal_first,
+                state.bend(),
                 (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
                 Some(planning::Action::Via(next)),
             );
@@ -1663,7 +1697,7 @@ pub(super) fn interact(
                     draft,
                     view.target,
                     at,
-                    state.diagonal_first,
+                    state.bend(),
                     (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
                     Some(planning::Action::Vertex { finish: true }),
                 );
@@ -1681,7 +1715,7 @@ pub(super) fn interact(
                         &draft,
                         view.target,
                         head,
-                        state.diagonal_first,
+                        state.bend(),
                         (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
                         Some(planning::Action::Vertex { finish: true }),
                     );
@@ -1711,7 +1745,7 @@ pub(super) fn interact(
                         &draft,
                         view.target,
                         at,
-                        state.diagonal_first,
+                        state.bend(),
                         (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
                         Some(planning::Action::NextSection { finish_if_single: contact.is_some() }),
                     );
@@ -1720,7 +1754,7 @@ pub(super) fn interact(
                         &draft,
                         view.target,
                         at,
-                        state.diagonal_first,
+                        state.bend(),
                         (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
                         Some(planning::Action::Vertex { finish: contact.is_some() || response.double_clicked() }),
                     );
@@ -2532,14 +2566,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
             state.preview_target = Some((at, contact.is_some()));
             state.last_preview = Some((at, contact.is_some()));
             if let Some(draft) = &state.draft {
-                state.planning.request(
-                    draft,
-                    view.target,
-                    at,
-                    state.diagonal_first,
-                    (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
-                    None,
-                );
+                state.planning.request(draft, view.target, at, state.bend(), (state.width_nm, state.via_diameter_nm, state.via_drill_nm), None);
             }
         } else if !state.planning.committing() {
             return;
