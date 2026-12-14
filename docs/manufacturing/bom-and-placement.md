@@ -273,6 +273,29 @@ Substitution notes are not compared; a substitute shows through its value, packa
 number. **Export file** saves the shown list in the chosen format as
 `<project>[-<variant>]-BOM_Changes`.
 
+## Check the BOM
+
+The BOM table says next to its row count when the BOM has problems. Set **Rows** to **Problems**
+to list them, most serious first, and click one to select its parts in the schematic. Only
+fitted parts of the chosen build count: do-not-populate parts and parts excluded from the BOM
+or the board are left out.
+
+| Check | Level | Finds |
+| --- | --- | --- |
+| **No part number** | Warning | Parts without a manufacturer part number |
+| **Conflicting data** | Error | One part number used with different values, footprints or manufacturers. An empty cell is unknown, not different |
+| **Wrong footprint** | Error | A part whose footprint on the board is not the one assigned to it, because the choice changed and **Update PCB** has not run since. Another revision of the same footprint is accepted |
+| **Empty field** | Error | Parts that leave one of the **Required fields** empty |
+
+Each check can be **Error**, **Warning** or **Off**. **Required fields** takes BOM column names
+separated by commas, such as `Datasheet, LCSC`, in upper or lower case. Put a name that has a
+comma in double quotes: `"Value, tolerance"`. A name that no part has is reported for every part. The levels and names last until the editor closes; they are not
+saved in the project yet.
+
+Parts that share a line of the grouped BOM share their problems. Parts without an
+assigned footprint or not yet placed on the board cannot be compared, and the table says how
+many there are. The checks don't stop an export.
+
 ## When the export is refused
 
 The BOM table and its file exports never need the board. Any BOM or assembly export
@@ -298,6 +321,13 @@ optional `variant`. `project.export_bom` takes a required `format` (`csv`, `tsv`
 suggested `name`, its `encoding` (`utf-8`, or `base64` for `xlsx`) and its
 `contents`. The caller writes the file. Neither needs a board; both are read
 commands, so read-only sessions may run them and `inspect: false` keeps the result.
+
+`project.check_bom` returns [the problems](#check-the-bom) of Base or a `variant`.
+`required_fields` lists column names, and `severity` maps `part_number.missing`,
+`part_number.conflict`, `package.mismatch` or `field.required` to `error`, `warning` or `off`.
+The reply has `findings`, each with its `rule`, `severity`, `message`, `references` and
+`components`, the `counts` per severity, and `unknown`, the number of parts whose footprints
+could not be compared. It is a read command too.
 
 `project.compare_bom` returns [the changes](#compare-two-boms) between an earlier build and
 `variant`. The earlier build is `before_variant` (absent or `null` is Base) or, with

@@ -1247,7 +1247,8 @@ edge, and overlapping footprint courtyards. When Board defaults set the optional
 to each other or to copper of another net. With the optional
 [minimum solder mask sliver](pcb/board-rules.md#solder-mask-sliver) set, it reports
 neighbouring mask openings on one side that leave too narrow a strip of mask between
-them. Courtyards on the same side are
+them. With [parallel run limits](pcb/board-rules.md#parallel-runs), it reports nets that run side
+by side, closer than a gap, for too long. Courtyards on the same side are
 compared by their actual rectangle and closed-polyline shapes after rotation and flip,
 so empty space between separate courtyard elements or inside a concave outline is free.
 Courtyards that only touch at an edge or corner pass; overlap and containment are

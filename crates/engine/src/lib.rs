@@ -59,6 +59,7 @@ pub mod wire;
 pub use board::assembly::EXPORT_ASSEMBLY;
 pub use board::assembly::bom::{
     BOM, EXPORT_BOM,
+    check::{CHECK_BOM, Report as BomReport},
     compare::{COMPARE_BOM, Comparison as BomComparison},
 };
 pub use board::assembly::variants::{
@@ -229,6 +230,10 @@ enum ParamKind {
     NetlistText,
     /// The text of a BOM file saved earlier.
     BomText,
+    /// BOM columns that every part must fill.
+    BomFieldNames,
+    /// A level for any of the BOM check's rules.
+    BomSeverities,
     /// A KiCad schematic file's text, bounded so every transport can carry it.
     KicadSchematicText,
     ClipboardUnits,
@@ -327,6 +332,12 @@ enum ParamKind {
     FanoutPads,
     /// Which way a fan-out via may leave its pad.
     FanoutDirection,
+    /// Pins of one symbol to label, each with an optional name.
+    LabelPins,
+    /// Local, global or hierarchical labels for `schematic.label_pins`.
+    LabelPinStyle,
+    /// Wire length between a pin and its label.
+    LabelPinLength,
     /// Net names that select a footprint's pads for fan-out.
     FanoutNets,
     /// How far past the minimum gap a fan-out via may move from its pad.
@@ -458,6 +469,7 @@ enum ParamKind {
     BoardRules,
     HoleSpacing,
     SolderMask,
+    ParallelRuns,
     PlacementOrigin,
     TestPointTarget,
     PlacedPadProperties,
@@ -628,6 +640,8 @@ impl ParamKind {
             Self::BomText => {
                 json!({"type":"string","maxLength":board::assembly::bom::compare::MAX_TEXT_BYTES,"description":"CSV or TSV text of a saved BOM, at most 8 MiB when encoded as UTF-8."})
             }
+            Self::BomFieldNames => board::assembly::bom::check::names_schema(),
+            Self::BomSeverities => board::assembly::bom::check::severity_schema(),
             Self::KicadSchematicText => json!({"type":"string","maxLength":kicad_import::MAX_TEXT_BYTES,
                 "description":"A .kicad_sch file's text, at most 8 MiB when encoded as UTF-8."}),
             Self::ClipboardUnits => json!({"type":"string","enum":["mm","mil"]}),
@@ -845,6 +859,7 @@ impl ParamKind {
             Self::BoardRules => board::rules::schema(),
             Self::HoleSpacing => board::rules::hole_spacing_schema(),
             Self::SolderMask => board::rules::solder_mask_schema(),
+            Self::ParallelRuns => board::rules::parallel_runs_schema(),
             Self::PlacementOrigin => board::origin::schema(),
             Self::TestPointTarget => board::test_points::target_schema(),
             Self::PlacedPadProperties => {
@@ -1028,6 +1043,9 @@ impl ParamKind {
             Self::PadAddress => board::track::pad_address_schema(),
             Self::FanoutPads => board::track::fanout::pads_schema(),
             Self::FanoutDirection => board::track::fanout::direction_schema(),
+            Self::LabelPins => schematic::label_pins::pins_schema(),
+            Self::LabelPinStyle => json!({"type":"string","enum":["local","global","hierarchical"]}),
+            Self::LabelPinLength => schematic::label_pins::length_schema(),
             Self::FanoutNets => board::track::fanout::nets_schema(),
             Self::FanoutReach => board::track::fanout::reach_schema(),
             Self::SymbolDefinition => json!({"type":"string","minLength":1,"maxLength":64}),
@@ -1129,6 +1147,10 @@ impl ParamKind {
             Self::NetlistText if value.as_str().is_some_and(|s| s.len() <= netlist::compare::MAX_TEXT_BYTES) => Ok(()),
             Self::BomText if value.as_str().is_some_and(|s| s.len() <= board::assembly::bom::compare::MAX_TEXT_BYTES) => Ok(()),
             Self::NetlistText | Self::BomText => Err("must be UTF-8 text of at most 8 MiB"),
+            Self::BomFieldNames if board::assembly::bom::check::is_names(value) => Ok(()),
+            Self::BomFieldNames => Err("must be at most 64 different names of 1 to 128 characters"),
+            Self::BomSeverities if board::assembly::bom::check::is_severity(value) => Ok(()),
+            Self::BomSeverities => Err("must map BOM check rules to error, warning or off"),
             Self::KicadSchematicText if value.as_str().is_some_and(|s| s.len() <= kicad_import::MAX_TEXT_BYTES) => Ok(()),
             Self::KicadSchematicText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::ClipboardUnits => Err("must be mm or mil"),
@@ -1618,6 +1640,8 @@ impl ParamKind {
                 Ok(())
             }
             Self::SolderMask => Err("must be an object with an optional min_mask_sliver_nm length"),
+            Self::ParallelRuns if board::rules::parse_parallel_runs(value).is_ok() => Ok(()),
+            Self::ParallelRuns => Err("must list at most 64 different limits, each with two classes (UUID or null), layers, gap_nm and length_nm"),
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
             Self::PlacementOrigin => Err("must be a board_zero, outline_lower_left or in-range point origin, or null to reset"),
             Self::PlacedPadProperties if board::padstack::valid_properties(value) => Ok(()),
@@ -1934,6 +1958,10 @@ impl ParamKind {
             Self::PadAddress if board::track::pad_address(value).is_some() => Ok(()),
             Self::FanoutPads => board::track::fanout::validate_pads(value),
             Self::FanoutDirection => board::track::fanout::validate_direction(value),
+            Self::LabelPins => schematic::label_pins::validate_pins(value),
+            Self::LabelPinStyle if serde_json::from_value::<schematic::label_pins::Kind>(value.clone()).is_ok() => Ok(()),
+            Self::LabelPinStyle => Err("must be local, global or hierarchical"),
+            Self::LabelPinLength => schematic::label_pins::validate_length(value),
             Self::FanoutNets => board::track::fanout::validate_nets(value),
             Self::FanoutReach => board::track::fanout::validate_reach(value),
             Self::NetLabelStyle if serde_json::from_value::<net_labels::Style>(value.clone()).is_ok() => Ok(()),
@@ -3827,6 +3855,36 @@ const CATALOG: &[Command] = &[
         params: &[TRANSFORMED_ITEMS, MIRROR_AXIS, EXPECTED_REVISION, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
+        id: schematic::label_pins::LABEL_PINS,
+        title: "Label Pins",
+        summary: "Add a short wire and a label to several pins of one placed symbol, facing away from its body. Names are the pin names, or those given with the pins, between an optional prefix and suffix. Connected and no-connect pins, pins without a name and pins whose wire or label would touch something else are skipped and listed with the reason. Names that join several pins, or that an existing net already has, are listed. dry_run returns the same report without editing. One undo step.",
+        params: &[
+            SYMBOL,
+            Param {
+                required: false,
+                name: "pins",
+                summary: "Pins to label, each {pin, name}; name replaces the pin's own name. Omitted labels every pin of the symbol",
+                kind: ParamKind::LabelPins,
+            },
+            Param {
+                required: true,
+                name: "style",
+                summary: "local, global or hierarchical. A hierarchical label takes its direction from the pin type",
+                kind: ParamKind::LabelPinStyle,
+            },
+            Param { required: false, name: "prefix", summary: "Text before every name", kind: ParamKind::Text },
+            Param { required: false, name: "suffix", summary: "Text after every name", kind: ParamKind::Text },
+            Param {
+                required: false,
+                name: "length_nm",
+                summary: "Wire length between pin and label, default 2540000. 0 puts the label on the pin, except for hierarchical labels",
+                kind: ParamKind::LabelPinLength,
+            },
+            Param { required: false, name: "dry_run", summary: "Report the labels without editing the project or history", kind: ParamKind::Flag },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
         id: schematic::place_fields::PLACE_FIELDS,
         title: "Place Symbol Fields",
         summary: "Move reference and value text that covers a symbol body, pin, wire, label, note or other field to the first clear spot around its own symbol. Clear text, hidden fields and, unless include_moved is true, text with a saved offset stay put. Symbols are handled in ID order. Returns the moved fields and the ones with no clear spot, with what they cover; dry_run returns the same report without editing. One undo step.",
@@ -5035,6 +5093,12 @@ const CATALOG: &[Command] = &[
                 summary: "Optional solder-mask minimum min_mask_sliver_nm; an omitted field is unchecked. Omit the parameter to keep the saved one",
                 kind: ParamKind::SolderMask,
             },
+            Param {
+                name: "parallel_runs",
+                required: false,
+                summary: "Optional limits on how long two nets may run side by side closer than a gap: two net-class UUIDs (null for any net), same or neighboring copper layers, gap_nm and length_nm. Omit the parameter to keep the saved ones; an empty list removes them",
+                kind: ParamKind::ParallelRuns,
+            },
         ],
     },
     Command {
@@ -5561,7 +5625,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: CHECK_DESIGN,
         title: "Check Design Rules",
-        summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing and solder mask slivers, unrouted connections, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
+        summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing, solder mask slivers and parallel run limits, unrouted connections, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
         params: &[
             BOARD,
             Param {
@@ -5813,6 +5877,7 @@ const CATALOG: &[Command] = &[
     },
     board::assembly::bom::BOM_COMMAND,
     board::assembly::bom::EXPORT_COMMAND,
+    board::assembly::bom::check::COMMAND,
     board::assembly::bom::compare::COMMAND,
     board::assembly::drawing::COMMAND,
     Command {
@@ -7512,6 +7577,7 @@ impl Session {
             | part_instances::model_storage::SET_MODEL_STORAGE
             | BOM
             | EXPORT_BOM
+            | CHECK_BOM
             | COMPARE_BOM
             | PREVIEW_ASSEMBLY_PROFILE
             | ADOPT_ASSEMBLY_PROFILE
@@ -7582,6 +7648,7 @@ impl Session {
             | SLICE_WIRE
             | JOIN_WIRES
             | schematic::place_fields::PLACE_FIELDS
+            | schematic::label_pins::LABEL_PINS
             | wire::route::ROUTE_WIRE
             | BREAK_WIRE
             | DELETE_WIRE_SEGMENT
@@ -7856,6 +7923,9 @@ impl Session {
         if id == schematic::place_fields::PLACE_FIELDS {
             return self.place_fields(params);
         }
+        if id == schematic::label_pins::LABEL_PINS {
+            return self.label_pins(params);
+        }
         if id == wire::route::ROUTE_WIRE {
             return self.route_wire(params);
         }
@@ -7956,6 +8026,10 @@ impl Session {
         if id == BOM || id == EXPORT_BOM {
             self.validate_project_command(id, params)?;
             return self.bom_report(id, params);
+        }
+        if id == CHECK_BOM {
+            self.validate_project_command(id, params)?;
+            return self.bom_findings(params);
         }
         if id == COMPARE_BOM {
             self.validate_project_command(id, params)?;
@@ -8513,6 +8587,10 @@ impl Session {
             self.place_fields(params)?;
             return Ok(self.revision);
         }
+        if id == schematic::label_pins::LABEL_PINS {
+            self.label_pins(params)?;
+            return Ok(self.revision);
+        }
         if id == wire::route::ROUTE_WIRE {
             self.route_wire(params)?;
             return Ok(self.revision);
@@ -8762,6 +8840,8 @@ impl Session {
                     | DELETE_TRACKS
                     | board::matching_groups::report::REPORT
                     | board::route_length::MEASURE_SIGNAL_PATH
+                    // Preparation refuses rules that could affect copper and accepts the others.
+                    | SET_RULES
             )
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
@@ -8773,7 +8853,7 @@ impl Session {
             });
         }
         if check_copper_geometry
-            && id != board::teardrop::EDIT_TEARDROPS
+            && !matches!(id, board::teardrop::EDIT_TEARDROPS | SET_RULES)
             // Unroute cannot regenerate teardrops, and merge can absorb a track referenced by
             // an intent without reporting its loss in preview. Refuse both before planning.
             // The plane-zone commands carry their own restriction: an exact-match confirmation
@@ -9015,6 +9095,7 @@ impl Session {
                 | SLICE_WIRE
                 | JOIN_WIRES
                 | schematic::place_fields::PLACE_FIELDS
+                | schematic::label_pins::LABEL_PINS
                 | wire::route::ROUTE_WIRE
                 | BREAK_WIRE
                 | DELETE_WIRE_SEGMENT
@@ -9234,6 +9315,7 @@ impl Session {
             SLICE_WIRE => self.slice_wire(params)?,
             JOIN_WIRES => self.join_crossing(params)?,
             schematic::place_fields::PLACE_FIELDS => self.place_fields_edit(params)?,
+            schematic::label_pins::LABEL_PINS => self.label_pins_edit(params)?,
             wire::route::ROUTE_WIRE => self.route_wire_edit(params)?,
             MOVE_WIRE_SEGMENT => self.move_wire_segment(params)?,
             MOVE_WIRE_CORNER => self.move_wire_corner(params)?,
@@ -9334,6 +9416,9 @@ impl Session {
             }
             BOM | EXPORT_BOM => {
                 self.bom_report(id, params)?;
+            }
+            CHECK_BOM => {
+                self.bom_findings(params)?;
             }
             COMPARE_BOM => {
                 self.bom_changes(params)?;
@@ -10436,20 +10521,32 @@ impl Session {
     }
 
     /// The compatibility guard still rejects all other board changes when it cannot revalidate
-    /// existing arc or teardrop geometry. Reference intent and the dimension follow setting do not
-    /// affect physical copper, so compare the complete candidate with only those fields
-    /// temporarily restored to their old values.
+    /// existing arc or teardrop geometry. Reference intent, the dimension follow setting and
+    /// parallel run limits do not affect physical copper, so compare the complete candidate with
+    /// only those fields temporarily restored to their old values. Saving a first limit also
+    /// writes board defaults; they count as unchanged while they equal the built-in ones.
     /// The comparison runs on a private copy and never disturbs the shared board.
     fn board_changed_beyond_reference_intent(before: &Arc<board::Board>, after: &Arc<board::Board>) -> bool {
         if Arc::ptr_eq(before, after) {
             return false;
         }
-        if before.reference_intent == after.reference_intent && before.dimension_follow == after.dimension_follow {
+        if before.reference_intent == after.reference_intent && before.dimension_follow == after.dimension_follow && before.rules == after.rules {
             return before != after;
         }
         let mut candidate = (**after).clone();
         candidate.reference_intent = before.reference_intent.clone();
         candidate.dimension_follow = before.dimension_follow;
+        let copper = |rules: &Option<board::rules::Settings>| {
+            let rules = rules.as_ref();
+            (
+                rules.map(|rules| rules.values).unwrap_or_default(),
+                rules.and_then(|rules| rules.hole_spacing),
+                rules.and_then(|rules| rules.solder_mask),
+            )
+        };
+        if copper(&before.rules) == copper(&after.rules) {
+            candidate.rules = before.rules.clone();
+        }
         before.as_ref() != &candidate
     }
 
