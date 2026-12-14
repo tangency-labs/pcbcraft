@@ -344,8 +344,9 @@ a document undo entry.
 
 In PCB Layout, **View → Panels → Pours** opens the read-only **Pour Inspector** table displaying
 each copper pour's net, layer, priority, pieces, coverage percentage and stitching via count from
-the same fill summary, with Up/Down arrow stepping to highlight pours on the canvas in turn
-without mutating the board.
+the same fill summary. Use Up or Down to highlight one pour at a time on the canvas. If its
+layer is hidden, only the highlighted pour is temporarily shown. Stepping to another pour or
+closing the inspector clears that preview without changing layer visibility or the board.
 
 ### Fill geometry
 

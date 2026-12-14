@@ -54,9 +54,8 @@ fn column_rects(rect: Rect, pad: f32) -> [Rect; 6] {
     out
 }
 
-/// Elide text with a single ellipsis to fit within `max_width`, returning an empty galley when
-/// `max_width <= 0.0`. Callers also clip the painter to the cell rect so text never bleeds into
-/// an adjacent column even in cells narrower than the ellipsis.
+/// Return empty text for nonpositive widths, otherwise shorten overflowing text with an
+/// ellipsis. If even the ellipsis is too wide, the cell painter clips it.
 fn elided(p: &egui::Painter, text: &str, font: FontId, color: Color32, max_width: f32) -> Arc<Galley> {
     if max_width <= 0.0 {
         return p.layout_no_wrap(String::new(), font, color);

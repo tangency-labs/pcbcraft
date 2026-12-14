@@ -30,9 +30,8 @@ pub struct ZoneMetrics {
     pub stitching_vias: usize,
 }
 
-/// Exact on-board area of an authored zone outline (with its authored holes subtracted), clipped
-/// to the closed board region unless the outline lies inside the board or encloses the board's
-/// bounding box.
+/// Exact on-board area of the outline minus its holes. If either region covers the other's
+/// bounding box, use the enclosed region's area; otherwise intersect the two regions.
 fn reference_area_nm2(board: &Regions, board_bounds: Option<[f64; 4]>, board_area: f64, zone: Option<&Zone>) -> Result<f64, String> {
     let Some(zone) = zone else {
         return Ok(board_area);
@@ -51,9 +50,8 @@ fn reference_area_nm2(board: &Regions, board_bounds: Option<[f64; 4]>, board_are
 }
 
 /// Count distinct vias on `view` whose copper physically contacts any retained island of `zone`.
-/// Every through-hole via spans all copper layers; foreign-net vias, and unassigned vias that
-/// connectivity does not join to the zone's net, have clearance cut around them during zone fill,
-/// while explicit inactive or foreign net assignments are skipped before any geometry test.
+/// Skip explicit inactive or foreign net assignments. An unassigned via can still join the
+/// zone's net through connectivity, so check its contact with the filled copper too.
 fn count_stitching_vias(view: BoardView<'_>, zone: &ZoneFill) -> Result<usize, String> {
     if zone.islands.is_empty() || view.vias().is_empty() {
         return Ok(0);
