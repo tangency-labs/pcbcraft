@@ -228,7 +228,8 @@ impl<'a> Surroundings<'a> {
         if let Some(plan) = plan(largest)? {
             return Ok(Some(plan));
         }
-        let (mut low, mut high, mut best) = ((corner.width_nm + 1) / 2, largest, None);
+        let smallest = (corner.width_nm + 1) / 2;
+        let (mut low, mut high, mut best) = (smallest, largest, None);
         for _ in 0..SEARCH_STEPS {
             if high - low < 2 {
                 break;
@@ -239,7 +240,8 @@ impl<'a> Surroundings<'a> {
                 None => high = middle,
             }
         }
-        Ok(best)
+        // The search stops above the smallest radius without trying it.
+        if best.is_none() && smallest < largest { plan(smallest) } else { Ok(best) }
     }
 
     /// Whether an arc keeps what its sharp corner had: every joint and contact, and the distance

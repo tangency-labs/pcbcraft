@@ -147,6 +147,13 @@ fn an_arc_stops_short_of_a_branch_on_the_leg() {
     let reply = rounded(&mut s, &[p(-60., -30.), p(-50., -30.), p(-50., -20.)], 4 * MM);
     let made = arcs(&s, &reply);
     assert!((990_000..=MM).contains(&radius(&made[0])), "{}", radius(&made[0]));
+
+    // Half the track width, the smallest radius, is tried too.
+    let mut s = routed_fixture();
+    run(&mut s, ADD_TRACKS, json!({"layer": layer, "points": [p(-50.125, -35.), p(-50.125, -30.)]})).unwrap();
+    let route = json!({"layer": layer, "width_nm": 250_000, "points": [p(-60., -30.), p(-50., -30.), p(-50., -20.)], "corner_radius_nm": 4 * MM});
+    let reply = run(&mut s, ADD_TRACKS, route).unwrap();
+    assert_eq!(arcs(&s, &reply).iter().map(radius).collect::<Vec<_>>(), [125_000]);
 }
 
 /// A via at a layer change holds the path there, so only the corner on one layer is rounded.
