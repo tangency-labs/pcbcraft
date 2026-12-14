@@ -181,7 +181,8 @@ fn choice(reply: &Value) -> Choice {
 }
 
 impl PcbApp {
-    /// Open the form for the board in the active view. Does nothing without a board or with
+    /// Open the form for the board in the active view. A comparison that shows the earlier board
+    /// returns to the current one, where the points are. Does nothing without a board or with
     /// another dialog open.
     pub(super) fn begin_choose_test_points(&mut self) {
         let view = &self.views.active;
@@ -194,6 +195,8 @@ impl PcbApp {
         let selected_nets: BTreeSet<String> = parts.flat_map(|footprint| footprint.pads).filter_map(|pad| pad.net).collect();
         let (view, unit) = (view.id(), self.preferences.units);
         self.message = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.views.active.board.compare.leave_earlier();
         self.dialog = Dialog::TestPoints(Box::new(Edit {
             view,
             board,
