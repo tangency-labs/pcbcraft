@@ -1052,11 +1052,14 @@ impl CopperEditJob {
         self.work = 0;
         Ok(())
     }
-    /// Initialize the resumable loop-removal planner when `pcb.add_tracks` runs with
-    /// `remove_loops: true`; returns `false` when no loop removal is requested.
+    /// Whether `pcb.add_tracks` asked for `remove_loops: true` and the planner has not run yet.
+    fn needs_loop_removal(&self) -> bool {
+        add_tracks_loop_flags(self.command, &self.params).0 && self.loop_removal.is_none()
+    }
+    /// Initialize the resumable loop-removal planner when [`Self::needs_loop_removal`] asks for it;
+    /// returns `false` when no loop removal is requested.
     fn start_loop_removal(&mut self) -> bool {
-        let (remove_loops, _) = add_tracks_loop_flags(self.command, &self.params);
-        if !remove_loops || self.loop_removal.is_some() {
+        if !self.needs_loop_removal() {
             return false;
         }
         let (Some(candidate), Some(lands)) = (self.candidate.take(), self.lands.clone()) else {
@@ -1242,12 +1245,10 @@ impl CopperEditJob {
         // order, so relation finalization in `finish_prepared` reuses them instead of a second
         // unbudgeted mixed-island walk. Like the straight phases, keep them only when a relation
         // names a placed footprint; the groups describe this same candidate board.
-        if self.needs_relation_islands(&candidate) {
-            self.lands = Some(Arc::new(lands.clone()));
-            self.relation_groups = Some(merged.clone());
-        } else {
-            (self.lands, self.relation_groups) = (None, None);
-        }
+        let (needs_relations, remove_loops) = (self.needs_relation_islands(&candidate), self.needs_loop_removal());
+        self.lands = (needs_relations || remove_loops).then(|| Arc::new(lands.clone()));
+        self.relation_groups = needs_relations.then(|| merged.clone());
+        self.loop_members = remove_loops.then(|| merged.clone());
         let geometry = BoardGeometry::project_contacts(view, lands, copper, members, merged, arcs);
         if let Err(error) = validate_tie_contacts(&source.snapshot, view.target, &geometry, &self.added, &self.moved_footprints) {
             reject_short(defer_short, &mut self.deferred_short, error)?;
@@ -1269,6 +1270,11 @@ impl CopperEditJob {
         }
         if let Some(error) = self.deferred_short.take() {
             return Err(error);
+        }
+        if self.start_loop_removal() {
+            self.phase = PHASE_LOOP_REMOVAL;
+            self.work = 0;
+            return Ok(false);
         }
         self.finish_prepared()?;
         Ok(true)
@@ -1700,7 +1706,7 @@ impl CopperEditJob {
                 return Ok(true);
             }
             3 => {
-                let needs_loop_removal = add_tracks_loop_flags(self.command, &self.params).0 && self.loop_removal.is_none();
+                let needs_loop_removal = self.needs_loop_removal();
                 // A via address is scoped to the project, not to a particular candidate track.
                 // Enumerate local identities once in cancellable batches before resolving policy.
                 if let Some(project) = &self.candidate
