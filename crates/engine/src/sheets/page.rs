@@ -420,16 +420,20 @@ pub(crate) fn adopt(mut project: Arc<Project>) -> Arc<Project> {
 impl Session {
     /// Add `off_sheet` to an object reply when a symbol-placing command (`schematic.place_symbol`,
     /// `schematic.place_resistor`, `schematic.place_unit`, `schematic.place_part`) put its center
-    /// outside the current sheet's paper. With `units`, only the anchor (`x_nm`, `y_nm`) is checked. The edit is kept: this only tells the caller where the paper lies, because
+    /// outside the paper of the sheet it addressed: `sheet` when given, else the only sheet, as
+    /// [`Project::resolve_sheet`] resolves it for the placement. With `units`, only the anchor (`x_nm`, `y_nm`) is checked. The edit is kept: this only tells the caller where the paper lies, because
     /// sheet coordinates have no top-left origin and an agent may assume one. Other commands and
     /// replies are unchanged.
     pub(crate) fn attach_off_sheet(&self, id: &str, params: &Value, reply: &mut Value) {
         if !matches!(id, crate::PLACE_SYMBOL | crate::PLACE_RESISTOR | crate::PLACE_UNIT | crate::part_instances::PLACE_PART) {
             return;
         }
-        let (Some(x_nm), Some(y_nm), Some(page)) =
-            (params["x_nm"].as_i64(), params["y_nm"].as_i64(), self.project.as_ref().and_then(|project| project.page()))
-        else {
+        let page = self.project.as_ref().and_then(|project| {
+            let target = project.resolve_sheet(params["sheet"].as_str()).ok()?;
+            let index = project.sheets().position(|sheet| sheet.target == target)?;
+            project.sheets.get(index)?.page()
+        });
+        let (Some(x_nm), Some(y_nm), Some(page)) = (params["x_nm"].as_i64(), params["y_nm"].as_i64(), page) else {
             return;
         };
         let [top_left, bottom_right] = page.corners();

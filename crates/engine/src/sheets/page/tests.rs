@@ -238,3 +238,32 @@ fn placing_a_symbol_off_the_paper_is_kept_and_reported() {
     let reply = s.execute_without_inspection(crate::PLACE_SYMBOL, &params).unwrap();
     assert!(reply.get("off_sheet").is_some(), "{reply}");
 }
+
+/// A placement addressed to another sheet with `sheet` is checked against that sheet's paper,
+/// not the root sheet's: the published project is addressed from the root sheet again.
+#[test]
+fn off_sheet_uses_the_addressed_sheets_paper() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    apply(&mut s, CREATE_SHEET, json!({"name":"Power"}));
+    let [root, power] = [0, 1].map(|index| s.project().unwrap().sheets().nth(index).unwrap().target);
+    let mm = |value: i64| value * 1_000_000;
+    apply(&mut s, SET_PAGE, json!({"sheet":root.id(),"paper":"a3","orientation":"landscape","at":{"x_nm":0,"y_nm":0}}));
+    apply(&mut s, SET_PAGE, json!({"sheet":power.id(),"paper":"a3","orientation":"landscape","at":{"x_nm":mm(400),"y_nm":0}}));
+    let corners = s.project().unwrap().for_sheet(power).unwrap().page().unwrap().corners();
+    assert_eq!(corners[0], Point { x_nm: mm(400), y_nm: 0 });
+    for (place, inspect) in [(crate::PLACE_SYMBOL, true), (crate::PLACE_RESISTOR, true), (crate::PLACE_SYMBOL, false)] {
+        let mut run = |x_nm: i64| {
+            let mut params = json!({"sheet":power.id(),"x_nm":x_nm,"y_nm":mm(50),"expected_revision":s.revision()});
+            if place == crate::PLACE_SYMBOL {
+                params["definition"] = json!("resistor");
+            }
+            if inspect { s.execute(place, &params).unwrap() } else { s.execute_without_inspection(place, &params).unwrap() }
+        };
+        let on_power = run(mm(450));
+        assert!(on_power.get("off_sheet").is_none(), "{place}: on the Power paper, off the root paper: {}", on_power["off_sheet"]);
+        let off_power = run(mm(50));
+        assert_eq!(off_power["off_sheet"]["paper"]["top_left_nm"], json!([corners[0].x_nm, corners[0].y_nm]), "{place}: {}", off_power["off_sheet"]);
+        assert_eq!(off_power["off_sheet"]["paper"]["bottom_right_nm"], json!([corners[1].x_nm, corners[1].y_nm]), "{place}");
+    }
+}

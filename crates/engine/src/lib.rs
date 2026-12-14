@@ -7953,6 +7953,9 @@ impl Session {
     /// `schematic.place_part` adds `placed_part`, naming the new part and each placed unit's symbol ID.
     /// An edit that leaves a named net connected but without any label or power symbol adds
     /// `net_names_lost`.
+    /// `schematic.place_symbol`, `schematic.place_part`, `schematic.place_unit` and `schematic.place_resistor`
+    /// add `off_sheet`, with the paper's corners, when the symbol's center is outside the paper of the
+    /// sheet they addressed; the placement is kept.
     /// Authorized symbol-field dry runs, annotation and split previews, and track dry runs return proposals or diffs without
     /// publishing edits. Failed commands leave the project intact. Scope refusals precede
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
@@ -8470,6 +8473,9 @@ impl Session {
     /// project inspection. Every other command returns the revision from [`Self::apply`].
     /// Scope and stale-revision refusals come first, as in `execute`.
     /// A reply to an edit that left a named net connected but unnamed carries `net_names_lost`.
+    /// As in `execute`, `schematic.place_symbol`, `schematic.place_part`, `schematic.place_unit` and `schematic.place_resistor`
+    /// add `off_sheet`, with the paper's corners, when the symbol's center is outside the paper of the
+    /// sheet they addressed; the placement is kept.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         self.net_names_lost.clear();
         let mut reply = self.route_without_inspection(id, params)?;
