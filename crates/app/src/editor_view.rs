@@ -1319,10 +1319,10 @@ impl EditorView {
             {
                 self.simulation = None;
             }
+            self.board.pour_inspector = Default::default();
             self.sheet = None;
             // Another document's nets never match, and a stale "show only" would hide every airwire.
             self.board.ratsnest_nets = RatsnestNets::default();
-            self.board.pour_inspector = Default::default();
         }
         if self.sheet.is_none() {
             self.sheet = root.as_ref().map(|p| p.sheet_target());
