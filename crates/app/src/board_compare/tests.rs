@@ -198,7 +198,7 @@ fn a_reported_place_is_shown_on_the_current_board() {
     h.run();
     let board = &h.state().views.active.board;
     assert_eq!(board.compare.shown, Shown::Current);
-    assert!(board.selection.tracks.contains(&track.id));
+    assert!(board.tracks.selected.contains(&track.id));
 }
 
 /// The Modify tools and their keys act on the selection of the current board, so they wait
