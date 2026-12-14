@@ -512,7 +512,7 @@ impl PcbApp {
                 label: "Pair",
                 description: "Route differential pairs on the active copper layer",
                 shortcut: &pair_shortcut,
-                enabled: enabled && self.can_route() && !editing,
+                enabled: enabled && self.can_route() && !editing && !self.views.active.board.tracks.committing(),
                 active: self.views.active.board.tracks.pair.tool,
                 menu_check: None,
             },
