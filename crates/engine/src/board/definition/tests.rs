@@ -502,7 +502,7 @@ fn courtyard_required_false_is_rejected_across_formats_and_drafts() {
     let mut format_8 = header.clone();
     format_8.format = PADSTACK_FORMAT.into();
     let land = format_8.pads[1].land();
-    format_8.pads[1].opposite_copper = Some(LandGeometry { width_nm: land.width_nm + 30_000, height_nm: land.height_nm + 30_000, ..land });
+    format_8.pads[1].opposite_copper = Some(Box::new(LandGeometry { width_nm: land.width_nm + 30_000, height_nm: land.height_nm + 30_000, ..land }));
     let mut format_9 = header;
     format_9.format = LAYER_PADSTACK_FORMAT.into();
     format_9.pads[1].pad_stack = Some(Box::new(PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() }));

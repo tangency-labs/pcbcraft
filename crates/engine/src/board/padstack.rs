@@ -328,7 +328,7 @@ impl PadStack {
 }
 
 /// A present override must be a named-field object. Omit the key for a uniform pad.
-pub(super) fn present_land<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<LandGeometry>, D::Error> {
+pub(super) fn present_land<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Box<LandGeometry>>, D::Error> {
     struct LandObject;
     impl<'de> serde::de::Visitor<'de> for LandObject {
         type Value = LandGeometry;
@@ -341,7 +341,7 @@ pub(super) fn present_land<'de, D: serde::Deserializer<'de>>(deserializer: D) ->
             LandGeometry::deserialize(serde::de::value::MapAccessDeserializer::new(map))
         }
     }
-    deserializer.deserialize_map(LandObject).map(Some)
+    deserializer.deserialize_map(LandObject).map(|land| Some(Box::new(land)))
 }
 
 fn zero(value: &i64) -> bool {

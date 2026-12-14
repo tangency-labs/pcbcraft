@@ -80,7 +80,7 @@ fn placed_padstack(default: LandGeometry, opposite: LandGeometry) -> crate::Sess
     pad.rotation = default.rotation;
     pad.corner_radius_nm = default.corner_radius_nm;
     pad.drill_nm = Some(DRILL_NM);
-    pad.opposite_copper = Some(opposite);
+    pad.opposite_copper = Some(Box::new(opposite));
     definition.validate().unwrap();
     let file = write_saved(&definition).unwrap();
     assert_eq!(read_saved(&file).unwrap().as_ref(), &definition);

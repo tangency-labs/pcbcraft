@@ -139,7 +139,7 @@ pub struct RectPad {
     pub machining: Vec<super::post_machining::Operation>,
     /// Concentric land on the side opposite mounting, for a circular plated hole.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::padstack::present_land")]
-    pub opposite_copper: Option<super::padstack::LandGeometry>,
+    pub opposite_copper: Option<Box<super::padstack::LandGeometry>>,
     /// Optional per-layer copper and process aperture overrides.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub pad_stack: Option<Box<super::padstack::PadStack>>,
@@ -1079,7 +1079,7 @@ impl RectPad {
             self.pad_stack = Some(Box::new(PadStack {
                 copper: vec![CopperOverride {
                     layer: CopperSelector::Opposite,
-                    feature: LayerFeature::Shape { land: OffsetLand { geometry, offset: Point { x_nm: 0, y_nm: 0 } } },
+                    feature: LayerFeature::Shape { land: OffsetLand { geometry: *geometry, offset: Point { x_nm: 0, y_nm: 0 } } },
                 }],
                 ..PadStack::default()
             }));
@@ -1104,7 +1104,7 @@ impl RectPad {
         {
             return false;
         }
-        match (self.copper, self.drill_nm, self.plated_slot, self.opposite_copper.clone()) {
+        match (self.copper, self.drill_nm, self.plated_slot, self.opposite_copper.as_deref().cloned()) {
             (CopperBinding::ComponentSide, None, None, None) => {
                 land.valid(self.center)
                     && match &self.shape {

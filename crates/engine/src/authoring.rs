@@ -2272,7 +2272,7 @@ mod tests {
         let definition = footprint::basic_components("header-1x02-254").unwrap();
         let mut draft = Item::from_footprint(&definition).unwrap();
         let Primitive::Pad { pad: legacy } = draft.objects.get_mut(&1).unwrap() else { panic!("expected pad") };
-        legacy.opposite_copper = Some(crate::board::padstack::LandGeometry { width_nm: legacy.width_nm + 30_000, ..legacy.land() });
+        legacy.opposite_copper = Some(Box::new(crate::board::padstack::LandGeometry { width_nm: legacy.width_nm + 30_000, ..legacy.land() }));
         let Primitive::Pad { pad: current } = draft.objects.get_mut(&2).unwrap() else { panic!("expected pad") };
         let stack = PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() };
         current.pad_stack = Some(Box::new(stack.clone()));
