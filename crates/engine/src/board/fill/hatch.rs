@@ -204,4 +204,31 @@ mod tests {
         lap("gerber");
         println!("hatch steps, total ms: {steps:?}");
     }
+
+    /// A hatched pour around rows of pads and tracks can be written to Gerber at every angle. A
+    /// grid beside rounded clearances leaves some openings whose cut-in would end tangent to one,
+    /// in each of the four directions.
+    #[test]
+    fn a_hatched_pour_around_pads_and_tracks_can_be_fabricated() {
+        let at = |x: i64, y: i64| Point { x_nm: x, y_nm: y };
+        for angle in [0, 15_000, 30_000, 45_000] {
+            let mut solid = Regions::polygon(&[[500_000, 500_000], [29_500_000, 500_000], [29_500_000, 17_500_000], [500_000, 17_500_000]]).unwrap();
+            let mut own = Vec::new();
+            for y in [5 * MM, 9 * MM, 13 * MM] {
+                for (near, far) in [(4_475_000, 5_525_000), (25_525_000, 24_475_000)] {
+                    own.push(Contour::segment(at(near, y), at(near, y), 600_000).unwrap());
+                    let other = Contour::segment(at(far, y), at(far, y), 600_000).unwrap();
+                    solid = clip(&solid, &region(&other, 250_000).unwrap(), Operation::Difference).unwrap();
+                }
+                let track = Contour::segment(at(5_525_000, y), at(24_475_000, y), 250_000).unwrap();
+                solid = clip(&solid, &region(&track, 250_000).unwrap(), Operation::Difference).unwrap();
+            }
+            let contacts: Vec<&Contour> = own.iter().collect();
+            for (line, gap) in [(250_000, 750_000), (200_000, 400_000), (300_000, 1_200_000)] {
+                let hatched = cut(&solid, hatch(line, gap, angle), &contacts, None).unwrap();
+                crate::board::fabrication::check_pour_island(&hatched, crate::board::origin::Frame::BOARD_ZERO)
+                    .unwrap_or_else(|refusal| panic!("{angle} {line}/{gap}: {}", refusal.reason));
+            }
+        }
+    }
 }
