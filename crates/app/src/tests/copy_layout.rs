@@ -45,7 +45,7 @@ fn open_board<'a>(blocks: i64) -> Harness<'a, PcbApp> {
         let footprint = board.footprints().find(|footprint| footprint.id == id).unwrap();
         footprint.pads.iter().find(|pad| pad.number == number).unwrap().center
     };
-    let layer = board.setup().unwrap().copper_stack().first().unwrap().layer;
+    let layer = board.setup().unwrap().copper_stack().next().unwrap().layer;
     let track = json!({"layer":layer,"points":[pad(&ids[0], "2"), pad(&ids[1], "1")],"width_nm":200_000});
     edit(&mut h, ADD_TRACKS, track);
     h.run();
