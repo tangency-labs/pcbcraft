@@ -156,24 +156,55 @@ fn pad_on_net(
 }
 
 /// How far a track of `half_width_nm` leaving the pad copper `land` from `at` along the unit
-/// direction `d` runs before its round end is off the pad, to within a nanometre; never less than
-/// that. A next segment that starts there does not touch the pad, so only one way leads out of it.
+/// direction `d` runs before its round end is off the pad for good, to within a nanometre; never
+/// less than that. On a pad with a notch that is past the last arm in the way. A next segment that
+/// starts there does not touch the pad, so only one way leads out of it.
 fn reach(land: &PadContour, at: Point, d: geometry::Vector, half_width_nm: f64) -> f64 {
-    let outside = |length: f64| {
+    let gap = |length: f64| {
         let tip = Point { x_nm: at.x_nm + (d.0 * length).round() as i64, y_nm: at.y_nm + (d.1 * length).round() as i64 };
-        !land.overlaps_segment(tip, tip, half_width_nm)
+        land.gap(&PadContour::capsule(tip, tip, half_width_nm))
     };
     let bounds = land.bounds();
-    let (mut inside, mut past) = (0., (bounds[2] - bounds[0]).hypot(bounds[3] - bounds[1]) + half_width_nm + 2.);
+    let extent = (bounds[2] - bounds[0]).hypot(bounds[3] - bounds[1]) + half_width_nm + 2.;
+    // Come back from beyond the pad: the end cannot touch it within its distance to it. The
+    // smallest step bounds the walk along an edge that the track only just clears.
+    let (mut inside, mut past) = (extent, extent);
+    while inside > 0. {
+        let clear = gap(inside);
+        if clear <= 0. {
+            break;
+        }
+        past = inside;
+        inside = (inside - clear.max(extent / 1_000.)).max(0.);
+    }
     while past - inside > 1. {
         let middle = (inside + past) / 2.;
-        if outside(middle) {
+        if gap(middle) > 0. {
             past = middle;
         } else {
             inside = middle;
         }
     }
     past
+}
+
+/// [`geometry::escape`] from the pad copper `land`. `None` also when the step onto the track's line
+/// would run over another arm of a pad that is not convex, so the caller takes the plain fan there.
+fn way_out(
+    land: Option<&PadContour>,
+    (pad, reach_nm): (Point, f64),
+    join: Point,
+    onward: geometry::Vector,
+    half_width_nm: f64,
+) -> Option<Vec<Point>> {
+    geometry::escape(pad, reach_nm, join, onward).filter(|points| stays_off(land, points, half_width_nm))
+}
+
+/// Whether a track along `points`, once it has left the pad copper `land` on its first leg, stays
+/// off every other arm of it. Always true for a convex pad, which has none.
+fn stays_off(land: Option<&PadContour>, points: &[Point], half_width_nm: f64) -> bool {
+    let notched = land.filter(|land| land.rounded_core().is_none());
+    !notched.is_some_and(|land| points.windows(2).skip(1).any(|leg| land.overlaps_segment(leg[0], leg[1], half_width_nm)))
 }
 
 /// Concatenate polyline pieces, dropping a point equal to the one before it.
@@ -588,6 +619,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     // onto its coupled line at 45° from there. Where the centerline starts or ends too near the pads for
     // that, the coupled run starts later or ends earlier, as far as its segment has room.
     // `reaches` holds both members' straight lengths at the start and at the end.
+    let half_width_nm = width_nm as f64 / 2.;
     let mut reaches = [[0.; 2]; 2];
     let mut moves = [0.; 2];
     let ends = [(first_run, true), (last_run, false)];
@@ -600,7 +632,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             let (Some(pad), Some(land)) = (pad, &member.lands[end]) else { continue };
             let track = &runs[index][usize::from(side == Side::Right)];
             let (ahead, beside) = geometry::ahead_and_beside(pad, if starting { track[0] } else { track[track.len() - 1] }, d);
-            reaches[end][row] = reach(land, pad, d, width_nm as f64 / 2.);
+            reaches[end][row] = reach(land, pad, d, half_width_nm);
             let step = corner_radius_nm.map_or(beside, |radius| geometry::step_ahead(beside, radius as f64) as f64);
             // Offset and grid rounding move a point by up to 2 nm.
             moves[end] = f64::max(moves[end], reaches[end][row] + step - ahead + 2.);
@@ -661,11 +693,12 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     // with the end pads' index in `reaches` for the fans at pads.
     let least_radius_nm = (width_nm + 1) / 2;
     // The way between a pad and the track's end `at` next to it, with the bends to round.
-    let way = |at: Point, reach_nm: f64, coupled_end: Point, onward: geometry::Vector, key: &str| match corner_radius_nm
+    let way = |land: &Option<PadContour>, at: Point, reach_nm: f64, coupled_end: Point, onward: geometry::Vector, key: &str| match corner_radius_nm
         .and_then(|radius| geometry::rounded_escape(at, reach_nm, coupled_end, onward, radius, least_radius_nm))
+        .filter(|(points, _)| stays_off(land.as_ref(), points, half_width_nm))
     {
         Some((points, radius)) => Ok((points.clone(), points[1..points.len() - 1].iter().map(|corner| (*corner, radius)).collect::<Vec<_>>())),
-        None => match geometry::escape(at, reach_nm, coupled_end, onward) {
+        None => match way_out(land.as_ref(), (at, reach_nm), coupled_end, onward, half_width_nm) {
             Some(points) => Ok((points, Vec::new())),
             None => fan_for(key, at, coupled_end, onward).map(|points| (points, Vec::new())),
         },
@@ -699,7 +732,8 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 }
                 None => {
                     let onward = geometry::direction(coupled[0], coupled[1]);
-                    let (points, bends) = way(member.start.0, reaches[0][member_index], coupled[0], onward, &format!("start_{}", member.role))?;
+                    let (points, bends) =
+                        way(&member.lands[0], member.start.0, reaches[0][member_index], coupled[0], onward, &format!("start_{}", member.role))?;
                     steps_aside.extend(bends.into_iter().map(|(corner, radius)| (member_index, index, corner, radius, Some(0))));
                     points
                 }
@@ -718,7 +752,8 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 }
                 (None, Some((at, _))) => {
                     let onward = geometry::direction(coupled[tail], coupled[tail - 1]);
-                    let (mut out, bends) = way(*at, reaches[1][member_index], coupled[tail], onward, &format!("end_{}", member.role))?;
+                    let (mut out, bends) =
+                        way(&member.lands[1], *at, reaches[1][member_index], coupled[tail], onward, &format!("end_{}", member.role))?;
                     steps_aside.extend(bends.into_iter().map(|(corner, radius)| (member_index, index, corner, radius, Some(1))));
                     out.reverse();
                     plan.fan_out_nm = geometry::path_length(&out);
