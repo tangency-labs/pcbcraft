@@ -1014,6 +1014,8 @@ fn replication_cases(coverage: &mut Coverage) {
     assert_eq!(expected["block"]["targets"].as_array().unwrap().len(), 1);
     assert_eq!(expected["block"]["targets"][0]["parts"].as_array().unwrap().len(), 2);
     coverage.run(&s, &[("pcb.match_block_targets", Payload("block"), params)]);
+    let tie = json!({"ties":[{"capacitor":components[0],"part":components[1],"pins":["1"]}],"expected_revision":null});
+    coverage.run(&s, &[("decoupling.edit", EditReport("decoupling"), tie), ("decoupling.inspect", Payload("decoupling"), json!({}))]);
 }
 
 /// Compare circular arc transforms on a seeded arc board without affecting straight-copper cases.
