@@ -81,19 +81,21 @@ fn total(mass: &Mass) -> String {
 /// The bare board, then the parts: those without a mass first, then the heaviest.
 fn lines(mass: &Mass) -> Vec<Line> {
     let shown = |value: Option<f64>, reason: &Option<String>| value.map_or_else(|| reason.clone().unwrap_or_default(), mass_label);
+    // The line above the table tells what is missing for the board; its reason is too long for a cell.
+    let known = |value: Option<f64>, unknown: &str| value.map_or_else(|| unknown.to_owned(), mass_label);
     let board = &mass.bare_board;
     let mut lines = vec![Line {
         key: "laminate".into(),
         item: "Laminate".into(),
         value: String::new(),
-        mass: shown(board.laminate_mass_mg.value, &board.laminate_mass_mg.unavailable),
+        mass: known(board.laminate_mass_mg.value, "Unknown"),
         component: None,
     }];
     lines.extend(board.copper.iter().map(|layer| Line {
         key: layer.layer.to_string(),
         item: format!("Copper {}", layer.name),
         value: String::new(),
-        mass: shown(layer.mass_mg.value, &layer.mass_mg.unavailable),
+        mass: known(layer.mass_mg.value, if layer.thickness_nm.is_none() { "No thickness" } else { "Unknown" }),
         component: None,
     }));
     let mut parts: Vec<_> = mass.parts.iter().collect();
