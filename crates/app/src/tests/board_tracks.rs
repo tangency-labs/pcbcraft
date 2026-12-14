@@ -4136,6 +4136,14 @@ fn drc_browser_zoom_pick_survives_closing_drc_card() {
     assert!(h.state().views.active.camera.has_pending_frame());
     assert!(h.state().views.active.board.drc.has_deferred_frame_hint());
 
+    // So does a place chosen in another report.
+    h.state_mut().focus_reported_items(fp_pos, board, std::slice::from_ref(&fp));
+    assert!(h.state().views.active.camera.has_pending_frame(), "the report keeps its own deferred frame");
+    assert!(!h.state().views.active.board.drc.has_deferred_frame_hint(), "the report takes the deferred frame over");
+    h.get_by_label(&label).click();
+    h.run();
+    assert!(h.state().views.active.board.drc.has_deferred_frame_hint());
+
     // A zoomed Browser footprint pick in the same covered pane replaces the pending frame and
     // drops DRC's ownership of it.
     let ctx = h.ctx.clone();
