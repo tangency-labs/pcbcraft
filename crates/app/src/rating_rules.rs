@@ -24,6 +24,7 @@ struct Row {
 
 #[derive(Debug)]
 pub(super) struct Edit {
+    /// The sheet view that opened the form.
     source: ViewInput,
     /// The revision the categories were read at.
     revision: u64,
@@ -35,11 +36,6 @@ pub(super) struct Edit {
 }
 
 impl Edit {
-    /// The sheet view that opened the form.
-    pub(super) fn source(&self) -> ViewInput {
-        self.source
-    }
-
     /// The live target prefix `rating_rules:<view>` of this form's controls.
     fn scope(&self) -> String {
         format!("rating_rules:{}", self.source.view().0)
