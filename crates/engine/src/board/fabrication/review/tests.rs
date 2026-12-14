@@ -306,8 +306,7 @@ fn fabrication_review_rejects_crossing_regions_with_nonzero_area() {
 }
 
 /// A copper pour region joins its circular hole by a cut-in, uses multi-quadrant arcs and may
-/// hold several contours; the review draws its exact area within the arc flattening. Arcs stay
-/// refused outside pours, where the writer never emits them.
+/// hold several contours; the review draws its exact area within the arc flattening.
 #[test]
 fn fabrication_review_draws_pour_regions_with_cut_ins_and_arcs() {
     let pour = "G75*\n%TA.AperFunction,Conductor*%\nG36*\nX0Y0D02*\nX10000000Y0D01*\nX10000000Y5000000D01*\nX7000000Y5000000D01*\nG02*\n\
@@ -335,8 +334,56 @@ X10000000Y5000000D01*\nX10000000Y10000000D01*\nX0Y10000000D01*\nX0Y0D01*\nX20000
 
     let open = pour.replace("X0Y0D01*\nX20000000Y0D02*", "X20000000Y0D02*");
     assert!(Package::read(package(&[("top.gbr", &gerber("Copper,L1,Top", &open))]).bytes()).unwrap_err().contains("Gerber region is open"));
-    let pad_arc = "G75*\n%TA.AperFunction,SMDPad,CuDef*%\nG36*\nX0Y0D02*\nG02*\n";
-    assert!(Package::read(package(&[("top.gbr", &gerber("Copper,L1,Top", pad_arc))]).bytes()).unwrap_err().contains("Unsupported Gerber record"));
+}
+
+/// Analytic pad material is written as a pad region whose rounded corners are multi-quadrant
+/// arcs (§4.10.2 allows G02 and G03 in a region). The review draws its area within the arc
+/// flattening and checks each arc as it checks a pour's: G75 must select multi-quadrant mode,
+/// an arc needs its I/J centre, and its radius must agree at both ends.
+#[test]
+fn fabrication_review_draws_arcs_in_pad_regions() {
+    let pad = "G75*\n%TA.AperFunction,SMDPad,CuDef*%\nG36*\nX0Y0D02*\nX3000000Y0D01*\nG03*\nX4000000Y1000000I0J1000000D01*\nG01*\n\
+X4000000Y2000000D01*\nX0Y2000000D01*\nX0Y0D01*\nG37*\n%TD.AperFunction*%\n";
+    let read = |commands: &str| Package::read(package(&[("top.gbr", &gerber("Copper,L1,Top", commands))]).bytes());
+    let review = read(pad).unwrap();
+    let area: f64 = review.layers[0]
+        .marks
+        .iter()
+        .map(|mark| match mark {
+            Mark::Polygon(v) => (v
+                .iter()
+                .zip(v.iter().cycle().skip(1))
+                .map(|(a, b)| (a.x_nm as f64) * (b.y_nm as f64) - (a.y_nm as f64) * (b.x_nm as f64))
+                .sum::<f64>()
+                / 2.)
+                .abs(),
+            other => panic!("{other:?}"),
+        })
+        .sum();
+    // A 3 mm by 2 mm rectangle, a 1 mm square and a quarter disc of 1 mm radius; its chords lie
+    // within 1 µm of the arc, so they remove at most the arc's length times 1 µm.
+    let exact = 7e12 + std::f64::consts::PI * 1e12 / 4.;
+    let flattening = std::f64::consts::PI / 2. * 1e6 * 1e3;
+    assert!(area <= exact && exact - area < flattening, "{area} against {exact}");
+
+    assert!(read(&pad.replace("G75*\n", "")).unwrap_err().contains("Unsupported Gerber record"));
+    assert!(read(&pad.replace("I0J1000000", "")).unwrap_err().contains("Unsupported Gerber region contour"));
+    assert!(read(&pad.replace("I0J1000000", "I0J1500000")).unwrap_err().contains("Gerber arc radius differs at its ends"));
+    assert!(read(&pad.replace("I0J1000000", "I0J0")).unwrap_err().contains("Gerber arc without radius"));
+    let arc_first = pad.replace("X0Y0D02*\nX3000000Y0D01*\nG03*\n", "G03*\nX0Y0I0J1000000D02*\n");
+    assert!(read(&arc_first).unwrap_err().contains("Unsupported Gerber region contour"));
+
+    // A half disc closed while still in circular mode is refused as a pad exactly as it is as
+    // a pour; restoring G01 before G37, as the writer does, reads in both.
+    for function in ["SMDPad,CuDef", "Conductor"] {
+        let half_disc = |restore: &str| {
+            format!(
+                "G75*\n%TA.AperFunction,{function}*%\nG36*\nX0Y0D02*\nX2000000Y0D01*\nG03*\nX0Y0I-1000000J0D01*\n{restore}G37*\nG01*\n%TD.AperFunction*%\n"
+            )
+        };
+        assert!(read(&half_disc("")).unwrap_err().contains("Gerber region is open"), "{function}");
+        assert!(read(&half_disc("G01*\n")).is_ok(), "{function}");
+    }
 }
 
 /// A pour with many tall staggered holes, each joined to the bottom edge by a cut-in, keeps
