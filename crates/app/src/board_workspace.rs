@@ -1335,6 +1335,7 @@ impl PcbApp {
                 .filter(|location| !view.board.hidden_layers.contains(&location.layer.to_string())),
             #[cfg(not(target_arch = "wasm32"))]
             compare: view.board.compare.overlay(project.target),
+            read_only: false,
         };
         let pick = ui
             .push_id(view.widget_id(), |ui| {
