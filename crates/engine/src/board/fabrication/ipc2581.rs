@@ -35,7 +35,6 @@ use crate::{
     },
     schematic::Point,
 };
-use pcbcraft_geometry::planar::Regions;
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
@@ -738,7 +737,7 @@ impl<'a> Sheet<'a> {
     fn bom(&self, xml: &mut Xml, name: &str, step: &str, assembly: &str, numbers: &PartNumbers<'_>, findings: &mut Vec<Value>) -> usize {
         let placed: BTreeMap<_, _> = self.components.iter().map(|component| (component.placement.component, component)).collect();
         // Parts of the BOM without a placement still need a reference of their own.
-        let mut names = Names(self.references.values().cloned().collect());
+        let mut names = Names { used: self.references.values().cloned().collect(), ..Names::default() };
         xml.open("Bom", &[("name", name)]);
         xml.open("BomHeader", &[("assembly", assembly), ("revision", "")]);
         xml.empty("StepRef", &[("name", step)]);
