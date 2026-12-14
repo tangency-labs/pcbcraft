@@ -34,6 +34,8 @@ fn enter(h: &mut Harness<'_, PcbApp>, field: &str, text: &str) {
     h.run();
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
     h.run();
+    h.key_press(Key::Delete);
+    h.run();
     h.get_by_role_and_label(egui::accesskit::Role::TextInput, field).type_text(text);
     h.run();
 }
