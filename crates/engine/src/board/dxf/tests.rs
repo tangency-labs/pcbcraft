@@ -237,7 +237,9 @@ fn units_origin_and_separate_files_follow_the_request() {
 fn teardrops_refuse_their_own_copper_layer() {
     use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record};
     let mut s = routed_fixture();
-    rounded_outline(&mut s);
+    let outline = layer(&s, LayerPurpose::Outline).id;
+    let corners = [(-5, -5), (25, -5), (25, 45), (-5, 45)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+    edit(&mut s, ADD_DRAWING, json!({"layer":outline,"closed":true,"points":corners}));
     let copper = copper_layers(&s);
     let (center, end) = (Point { x_nm: 0, y_nm: 20_000_000 }, Point { x_nm: 600_000, y_nm: 20_000_000 });
     edit(&mut s, ADD_VIA, json!({"at":center,"via_diameter_nm":500_000,"via_drill_nm":300_000}));
@@ -248,8 +250,10 @@ fn teardrops_refuse_their_own_copper_layer() {
     let record = Record { id: Uuid::from_u128(7), via, track, parameters };
     let board = view(&s).target.board;
     let params = json!({"board":board,"expected_revision":s.revision(),"edits":{"add":[record],"remove":[]},"dry_run":false});
-    s.execute(EDIT_TEARDROPS, &params).unwrap();
-    assert!(s.execute(EXPORT_DXF, &json!({"layers":[copper[1]]})).is_err());
+    let reply = s.execute(EDIT_TEARDROPS, &params).unwrap();
+    assert_eq!(view(&s).teardrops().len(), 1, "{reply}");
+    let refused = s.execute(EXPORT_DXF, &json!({"layers":[copper[1]]})).unwrap_err().to_string();
+    assert!(refused.contains("teardrop"), "{refused}");
     assert!(!only(&s, json!({"layers":[copper[0]],"holes":false})).is_empty());
 }
 
