@@ -72,7 +72,8 @@ fn the_chosen_block_takes_the_layout_in_one_undo_step() {
     let (before, revision) = (encode_documents(h.state().session.snapshot().unwrap()).unwrap(), h.state().session.revision());
     let start = places(&h);
     open_form(&mut h);
-    h.get_by_label("Moves 2 parts and adds 2 tracks and vias.");
+    let result = format!("{:?}", h.state().dialog);
+    assert!(h.query_by_label("Moves 2 parts and adds 2 tracks and vias.").is_some(), "{result}");
     let copy_off = |h: &Harness<'_, PcbApp>| h.get_by_label("Copy Layout").accesskit_node().is_disabled();
     assert!(!copy_off(&h));
     click(&mut h, "R5, R6");
