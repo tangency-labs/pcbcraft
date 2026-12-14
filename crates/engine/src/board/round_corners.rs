@@ -644,16 +644,13 @@ fn plan_arc(corner: &Corner, centre: Vec2, centre_nm: Point, (radius, offset): (
 }
 
 /// Refuse a radius below half the track width, where the inside edge of the arc would fold over.
-fn check_radius(corner: &Corner, r: f64) -> Result<(), CommandError> {
-    if 2. * r < corner.width_nm as f64 {
+/// `corner` is named in the message when the radius is for one corner.
+pub(crate) fn check_radius(width_nm: i64, r: f64, corner: Option<Point>) -> Result<(), CommandError> {
+    if 2. * r < width_nm as f64 {
+        let place = corner.map_or_else(String::new, |corner| format!(" at the corner at {}", at(corner)));
         return Err(CommandError::InvalidValue {
             reason: "radius_too_small",
-            message: format!(
-                "a {r:.0} nm radius is less than half the {} nm track width at the corner at {}; use at least {} nm",
-                corner.width_nm,
-                at(corner.at),
-                (corner.width_nm + 1) / 2
-            ),
+            message: format!("a {r:.0} nm radius is less than half the {width_nm} nm track width{place}; use at least {} nm", (width_nm + 1) / 2),
         });
     }
     Ok(())
@@ -704,7 +701,7 @@ pub(super) fn round_pair(
         };
         let inner = if second_inner { &second } else { &first };
         let r = radius.for_width(inner.width_nm);
-        check_radius(inner, r)?;
+        check_radius(inner.width_nm, r, Some(inner.at))?;
         let centre = inner.centre(r);
         let centre_nm = rounded(centre);
         for (plans, (corner, is_inner)) in planned.iter_mut().zip([(&first, !second_inner), (&second, second_inner)]) {
@@ -895,7 +892,7 @@ fn plan(project: &Project, view: BoardView<'_>, selected: &[Uuid], radius: Radiu
             None => None,
         };
         let r = radius.for_width(corner.width_nm);
-        check_radius(corner, r)?;
+        check_radius(corner.width_nm, r, Some(corner.at))?;
         let centre = corner.centre(r);
         let centre_nm = rounded(centre);
         planned[index] = Some(plan_arc(corner, centre, centre_nm, (r, 0.), crate::fresh_id()?)?);

@@ -120,6 +120,46 @@ impl Applied {
         }
         Ok((diameter, drill))
     }
+
+    /// One via size that every policy accepts, for vias placed side by side on several nets. The
+    /// omitted operands start from the largest preference among the policies and are moved into the
+    /// limits they share, a larger diameter before a smaller drill. A given operand is never
+    /// changed. Refused when the policies have no size in common, or when a given operand breaks a
+    /// limit. `None` without policies.
+    pub(crate) fn shared_via_sizes(policies: &[Self], diameter: Option<i64>, drill: Option<i64>) -> Result<Option<(i64, i64)>, CommandError> {
+        use Property::*;
+        let [first, others @ ..] = policies else { return Ok(None) };
+        if others.is_empty() {
+            return first.via_sizes(diameter, drill).map(Some);
+        }
+        for policy in policies {
+            policy.require(&[MinViaDiameterNm, MaxViaDiameterNm, MinViaDrillNm, MaxViaDrillNm, MinAnnularRingNm])?;
+        }
+        let values = |property| policies.iter().map(|policy| policy.value(property)).collect::<Result<Vec<_>, _>>();
+        let largest = |property| values(property).map(|values| values.into_iter().max().unwrap_or_default());
+        let smallest = |property| values(property).map(|values| values.into_iter().min().unwrap_or_default());
+        let (diameters, drills) = ((largest(MinViaDiameterNm)?, smallest(MaxViaDiameterNm)?), (largest(MinViaDrillNm)?, smallest(MaxViaDrillNm)?));
+        let ring = 2 * largest(MinAnnularRingNm)?;
+        let unshared = |what: &str, (least, most): (i64, i64)| {
+            CommandError::InvalidParams(format!(
+                "the net classes of these nets share no via {what}: one needs at least {least} nm and another allows at most {most} nm"
+            ))
+        };
+        if diameters.0 > diameters.1 {
+            return Err(unshared("diameter", diameters));
+        }
+        if drills.0 > drills.1 {
+            return Err(unshared("drill", drills));
+        }
+        let chosen_diameter = diameter.map_or_else(|| largest(PreferredViaDiameterNm).map(|value| value.clamp(diameters.0, diameters.1)), Ok)?;
+        let chosen_drill = drill.map_or_else(|| largest(PreferredViaDrillNm).map(|value| value.clamp(drills.0, drills.1)), Ok)?;
+        let chosen_diameter = if diameter.is_none() { chosen_diameter.max(chosen_drill + ring).min(diameters.1) } else { chosen_diameter };
+        let chosen_drill = if drill.is_none() { chosen_drill.min(chosen_diameter - ring).max(drills.0) } else { chosen_drill };
+        for policy in policies {
+            policy.via_sizes(Some(chosen_diameter), Some(chosen_drill))?;
+        }
+        Ok(Some((chosen_diameter, chosen_drill)))
+    }
 }
 
 /// Deduplicated object policies explain each finding/query without copying complete rule
