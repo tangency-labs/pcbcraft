@@ -355,6 +355,7 @@ impl Comments {
             let selected = self.selected == Some(row.id);
             let response =
                 library_sources::labeled_row(ui, selected, true, &label, &replies).on_hover_text(format!("{} · {}", row.author, row.drawing));
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &label));
             pcbcraft_chrome::automation::publish(ui, &response, format!("comments:{}:comment:{}", view.0, row.id));
             if response.clicked() {
                 self.action = Some(Action::Show(row.id));
