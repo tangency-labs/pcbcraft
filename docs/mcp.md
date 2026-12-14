@@ -559,11 +559,11 @@ string into bytes, append them in order, and parse the combined bytes as UTF-8
 JSON only after `next_cursor` is null. A chunk can end inside a UTF-8 character
 or JSON string. The session caches the serialized summary and SHA-256 once per
 opening, revision, ready copper fill, board-update preview, and undo/redo
-availability, so
-continuation chunks slice the cached bytes instead of rebuilding and re-hashing
-the summary on every call. If the summary changes between chunks, such as after
-a fill changes connectivity, a new board-update preview, or a local edit that changes undo availability without
-advancing the revision, discard what you collected and start again.
+availability. Continuations slice the cached bytes instead of rebuilding and
+re-hashing the summary on every call. If the summary changes between chunks,
+discard what you collected and start again. This can happen at the same revision
+when a fill changes connectivity, a new board-update preview appears, or a local
+edit changes undo availability.
 The 1 MiB limit covers each `inspect_project_page` reply, not `inspect_project`,
 `pcbcraft://project`, a JSON-RPC batch containing many calls, or an arbitrarily
 large caller-provided request ID. Other command results are unchanged.

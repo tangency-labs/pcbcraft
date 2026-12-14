@@ -1155,7 +1155,9 @@ fn inspection_pages_follow_fill_completion_and_removal() {
         let mut bytes = Vec::new();
         loop {
             let hex = page["chunk_hex"].as_str().unwrap();
-            bytes.extend(hex.as_bytes().chunks_exact(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()));
+            let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+            assert!(remainder.is_empty());
+            bytes.extend(pairs.iter().map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()));
             if page["next_cursor"].is_null() {
                 break;
             }
