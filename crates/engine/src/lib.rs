@@ -9471,6 +9471,7 @@ impl Session {
                 simulation_source: None,
                 part: None,
                 no_connects: BTreeMap::new(),
+                alternates: Vec::new(),
             }
         };
         let component_id = component.ordinal;
