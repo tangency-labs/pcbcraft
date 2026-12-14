@@ -323,7 +323,7 @@ fn pads<'p>(placed: &'p Placed<'_, '_, '_>, pins: &[String]) -> Vec<(String, &'p
     let mut found = Vec::new();
     for pin in pins {
         for number in placed.record.pads_for(pin) {
-            found.extend(placed.view.pads.iter().filter(|pad| *pad.number == *number).map(|pad| (pin.clone(), pad)));
+            found.extend(placed.view.pads.iter().filter(|pad| pad.number == number.as_str()).map(|pad| (pin.clone(), pad)));
         }
     }
     found
