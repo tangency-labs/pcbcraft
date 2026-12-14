@@ -1273,6 +1273,15 @@ mod tests {
             centerline_to(&fixed, p(6_000_000, 1_000_000), Bend::default(), style.sizes)
         );
 
+        // A route may start with a step. A 45° leg after it does not change the step's direction.
+        let (first, steps) = course_to(&[p(0, 0)], &[], p(5_000_000, 700_000), style, true);
+        assert_eq!((first.as_slice(), steps.len()), ([p(0, 0), p(5_000_000, 700_000)].as_slice(), 1));
+        let next = Style { offset: false, diagonal_first: true, ..style };
+        let (line, _) = course_to(&first, &steps, p(9_000_000, 2_000_000), next, true);
+        assert!(line.len() > 3, "{line:?}");
+        let drawn = pair_centerline(&line, &steps, 400_000, 500_000).unwrap();
+        assert!(drawn[1].y_nm == 0 && drawn[1].x_nm > 0, "the step still leaves the pads horizontally: {drawn:?}");
+
         let diagonal = [p(0, 0), p(2_000_000, 2_000_000)];
         let (points, steps) = course_to(&diagonal, &[], p(4_000_000, 3_900_000), style, true);
         assert_eq!((points[2], steps.len()), (p(4_000_000, 3_900_000), 1));
