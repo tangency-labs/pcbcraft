@@ -576,8 +576,7 @@ route, and the command turns it into two coupled tracks and checks them.
   no smaller radius; a large one has a straight 45° part. Without a radius it is a 45° leg. The
   step is taken right before the second point, or right after the first with `"early": true`. If the
   second point is too near, the refusal names the distance ahead that the step needs. A step at the
-  first point takes the direction of the next segment that is no step, otherwise the axis on which it
-  moves most.
+  first point runs along the axis on which it moves most, whatever follows it.
 - **Sides.** The positive track takes the side that keeps both fans shortest;
   `positive_side` reports it, looking along the centerline from its first point on screen.
 - **Fan-in and fan-out.** Each track leaves its start pad straight along the centerline until it
