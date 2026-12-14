@@ -11,7 +11,7 @@ use super::{
     statistics::Figure,
     view::BoardView,
 };
-use crate::{CommandError, Session, part_instances::PartInstance};
+use crate::{CommandError, PartInstance, Session};
 use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
