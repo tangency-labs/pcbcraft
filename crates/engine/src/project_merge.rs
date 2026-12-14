@@ -1,0 +1,370 @@
+//! Three-way merge of two edited copies of one project by object identity.
+//!
+//! The inputs are the saved documents of a common ancestor and both copies. Objects are matched
+//! by their saved IDs, never by position or name. New numbered objects of the second copy that
+//! collide with the first copy's get fresh numbers first ([`identity`]); then each document is
+//! merged record by record ([`three_way`]). The result is decoded like any opened project, so a
+//! combination that no longer fits together is refused as a whole. Nothing is read from or
+//! written to disk here, and the inputs are never changed.
+//!
+//! See `docs/design/multiboard-storage.md`, "Merging allocation metadata".
+
+mod identity;
+#[cfg(test)]
+mod tests;
+mod three_way;
+
+use crate::{
+    Project,
+    board::update::{self, Baseline, Package},
+    persistence::{Documents, decode_documents, encode_documents},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::Arc,
+};
+use three_way::Merger;
+
+const ENTRY_POINT: &str = "project.json";
+
+/// One of the two edited copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// The first copy. Its object numbers are kept.
+    Ours,
+    /// The second copy. Its new object numbers change when they collide.
+    Theirs,
+}
+
+/// Why two edits cannot both be taken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// Both copies changed these fields of one object, or the object as a whole when empty.
+    Changed(Vec<String>),
+    /// One copy deleted what the other changed.
+    Deleted(Side),
+    /// Parts of both copies have this reference designator.
+    Designator(String),
+}
+
+/// One conflict, or one that was settled for the chosen side.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conflict {
+    /// The object in words, with its ID and, for a part or footprint, its reference.
+    pub object: String,
+    pub cause: Cause,
+}
+
+impl fmt::Display for Conflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let object = &self.object;
+        match &self.cause {
+            Cause::Changed(fields) if fields.is_empty() => write!(f, "{object} changed on both sides"),
+            Cause::Changed(fields) => write!(f, "{object} changed on both sides: {}", fields.join(", ")),
+            Cause::Deleted(Side::Ours) => write!(f, "{object} was deleted in ours and changed in theirs"),
+            Cause::Deleted(Side::Theirs) => write!(f, "{object} was deleted in theirs and changed in ours"),
+            Cause::Designator(reference) => write!(f, "{object} both have the reference {reference}"),
+        }
+    }
+}
+
+/// The result of a merge without open conflicts.
+#[derive(Debug)]
+pub struct Merged {
+    /// The documents to write. The first copy's own bytes when there was nothing to take over.
+    pub documents: Documents,
+    /// Conflicts that were settled for the preferred side.
+    pub settled: Vec<Conflict>,
+    /// How many of the second copy's new objects may have new numbers; zero when none collided.
+    pub renumbered: u64,
+}
+
+/// Why nothing was merged.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// An input cannot be merged, or the merged project does not fit together.
+    Invalid(String),
+    /// Edits that need a choice, in document order.
+    Conflicts(Vec<Conflict>),
+}
+
+impl From<String> for Refusal {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+
+/// Parsed documents by path. Files that are not JSON are compared as bytes only.
+type Parsed = BTreeMap<String, Value>;
+
+/// Merge `theirs` into `ours`, both edited from `base`. With `prefer`, every conflict is settled
+/// for that side and reported; without it any conflict refuses the merge.
+///
+/// All three must be the same project and store the object number counter, which every project
+/// saved since format 8 does. Returns the first copy's documents unchanged when `theirs` has no
+/// edits or the same ones.
+pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Option<Side>) -> Result<Merged, Refusal> {
+    let open = |name: &str, documents: &Documents| decode_documents(documents).map_err(|error| format!("{name} could not be opened: {error}"));
+    let (base_project, our_project, their_project) = (open("The base", base)?, open("Ours", ours)?, open("Theirs", theirs)?);
+    if our_project.id() != base_project.id() || their_project.id() != base_project.id() {
+        return Err(Refusal::Invalid("The three copies are not the same project: their project IDs differ.".into()));
+    }
+    let unchanged = |documents: &Documents| Merged { documents: documents.clone(), settled: Vec::new(), renumbered: 0 };
+    if theirs == base || theirs == ours {
+        return Ok(unchanged(ours));
+    }
+    if ours == base {
+        return Ok(unchanged(theirs));
+    }
+
+    let (base_json, our_json, mut their_json) = (parse(base)?, parse(ours)?, parse(theirs)?);
+    let counter = |name: &str, documents: &Parsed| {
+        let value = documents.get(ENTRY_POINT).and_then(|entry| entry["numeric_id_high_water"].as_u64());
+        value.ok_or_else(|| format!("{name} has an older format without an object counter. Open and save it once, then merge again."))
+    };
+    let (from, our_last, their_last) = (counter("The base", &base_json)?, counter("Ours", &our_json)?, counter("Theirs", &their_json)?);
+    if our_last < from || their_last < from {
+        return Err(Refusal::Invalid("A copy has used fewer object numbers than the base, so it was not edited from that base.".into()));
+    }
+    let new = identity::Renumber { after: from, last: their_last, shift: our_last - from };
+    let renumbered = if new.needed() { their_last - from } else { 0 };
+    if new.needed() {
+        for (path, document) in &mut their_json {
+            new.document(path, document)?;
+        }
+    }
+
+    // The counter is set below; until then it must not look like an edit.
+    if let Some(entry) = their_json.get_mut(ENTRY_POINT) {
+        entry["numeric_id_high_water"] = json!(our_last);
+    }
+
+    let mut merger = Merger::new(prefer, [&base_json, &our_json, &their_json]);
+    let mut merged = Parsed::new();
+    let mut documents = Documents::new();
+    let paths: BTreeSet<&String> = base.keys().chain(ours.keys()).chain(theirs.keys()).collect();
+    for path in paths {
+        if path.ends_with(".json") {
+            let value = merger.document(path, base_json.get(path), our_json.get(path), their_json.get(path));
+            merged.extend(value.map(|value| (path.clone(), value)));
+        } else {
+            let bytes = merger.bytes(path, base.get(path), ours.get(path), theirs.get(path));
+            documents.extend(bytes.map(|bytes| (path.clone(), bytes.clone())));
+        }
+    }
+    restore_definitions(&mut merged, [&our_json, &their_json]);
+    if let Some(entry) = merged.get_mut(ENTRY_POINT) {
+        entry["numeric_id_high_water"] = json!(our_last + (their_last - from));
+        designators(entry, &our_json, prefer, &mut merger);
+    }
+    reference_numbers(&mut merged, &our_json);
+    generated_numbers(&mut merged, &our_json);
+    let accepted = accepted_state(&mut merged, [&base_json, &our_json, &their_json], [&our_project, &their_project])?;
+    let (conflicts, settled) = merger.finish();
+    if !conflicts.is_empty() {
+        return Err(Refusal::Conflicts(conflicts));
+    }
+
+    for (path, document) in &merged {
+        documents.insert(path.clone(), serde_json::to_vec(document).map_err(|error| format!("{path}: {error}"))?);
+    }
+    let fits = |error| format!("The merged project does not fit together: {error}");
+    let mut project = decode_documents(&documents).map_err(fits)?;
+    if let Some(packages) = accepted {
+        project = accept(project, &packages).map_err(fits)?;
+    }
+    let documents = encode_documents(project).map_err(fits)?;
+    decode_documents(&documents).map_err(fits)?;
+    Ok(Merged { documents, settled, renumbered })
+}
+
+/// Parse every JSON document.
+fn parse(documents: &Documents) -> Result<Parsed, String> {
+    documents
+        .iter()
+        .filter(|(path, _)| path.ends_with(".json"))
+        .map(|(path, bytes)| serde_json::from_slice(bytes).map(|value| (path.clone(), value)).map_err(|error| format!("{path}: {error}")))
+        .collect()
+}
+
+/// Keep a symbol or footprint file that one copy dropped with its last use while the other copy
+/// started to use it. A file no merged record names stays dropped.
+fn restore_definitions(merged: &mut Parsed, sides: [&Parsed; 2]) {
+    let mut used = BTreeSet::new();
+    merged.iter().filter(|(path, _)| !path.starts_with("library/")).for_each(|(_, document)| collect_definitions(document, &mut used));
+    for (kind, name) in used.iter().flat_map(|name| ["symbols", "footprints"].map(|kind| (kind, name))) {
+        let path = format!("library/{kind}/{name}.json");
+        if !merged.contains_key(&path)
+            && let Some(document) = sides.iter().find_map(|side| side.get(&path))
+        {
+            merged.insert(path, document.clone());
+        }
+    }
+}
+
+/// Collect `library/definition.rN` of every record that pins a definition.
+fn collect_definitions(value: &Value, used: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(fields) => {
+            let revision = fields.get("definition_revision").or_else(|| fields.get("revision")).and_then(Value::as_u64);
+            if let (Some(library), Some(definition), Some(revision)) =
+                (fields.get("library").and_then(Value::as_str), fields.get("definition").and_then(Value::as_str), revision)
+            {
+                used.insert(format!("{library}/{definition}.r{revision}"));
+            }
+            fields.values().for_each(|value| collect_definitions(value, used));
+        }
+        Value::Array(items) => items.iter().for_each(|value| collect_definitions(value, used)),
+        _ => {}
+    }
+}
+
+/// Report designators that only the merge made ambiguous. A settled one keeps the preferred
+/// side's part and gives the other the next free number, so neither part is lost.
+fn designators(entry: &mut Value, ours: &Parsed, prefer: Option<Side>, merger: &mut Merger) {
+    let Some(parts) = entry["components"].as_array_mut() else { return };
+    let ours = ours.get(ENTRY_POINT).and_then(|entry| entry["components"].as_array()).into_iter().flatten();
+    let ours: BTreeMap<Option<u64>, &Value> = ours.map(|part| (part["id"].as_u64(), &part["reference"])).collect();
+    let mut holders: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, part) in parts.iter().enumerate() {
+        holders.entry(part["reference"].as_str().unwrap_or_default().to_owned()).or_default().push(index);
+    }
+    let mut taken: BTreeSet<String> = holders.keys().cloned().collect();
+    for (reference, indices) in holders.iter().filter(|(_, indices)| indices.len() > 1) {
+        // The second copy gave a part this reference unless the first copy already shows it there.
+        let theirs = |index: usize| ours.get(&parts[index]["id"].as_u64()) != Some(&&parts[index]["reference"]);
+        let (second, first): (Vec<usize>, Vec<usize>) = indices.iter().copied().partition(|index| theirs(*index));
+        if first.is_empty() || second.is_empty() {
+            continue;
+        }
+        let names = indices.iter().map(|index| format!("component-{}", parts[*index]["id"])).collect::<Vec<_>>().join(" and ");
+        merger.report(Conflict { object: names, cause: Cause::Designator(reference.clone()) });
+        let moved = match prefer {
+            Some(Side::Theirs) => first,
+            Some(Side::Ours) => second,
+            None => continue,
+        };
+        let prefix = reference.trim_end_matches(|c: char| c.is_ascii_digit()).to_owned();
+        for index in moved {
+            let Some(number) = (1_u64..).find(|number| !taken.contains(&format!("{prefix}{number}"))) else { continue };
+            let free = format!("{prefix}{number}");
+            parts[index]["reference"] = json!(free);
+            taken.insert(free);
+        }
+    }
+}
+
+/// Each part also has an automatic number that is unique among the parts with its prefix, whatever
+/// reference it shows. Both copies gave their new parts the same ones. The first copy keeps its
+/// numbers and the other parts move past the highest, so the next new part continues from there.
+fn reference_numbers(merged: &mut Parsed, ours: &Parsed) {
+    let prefixes: BTreeMap<String, String> = merged
+        .iter()
+        .filter_map(|(path, document)| {
+            let name = path.strip_prefix("library/symbols/")?.strip_suffix(".json")?;
+            Some((name.to_owned(), document["reference_prefix"].as_str()?.to_owned()))
+        })
+        .collect();
+    let prefix = |part: &Value| {
+        let name = format!("{}/{}.r{}", part["library"].as_str()?, part["definition"].as_str()?, part["definition_revision"]);
+        prefixes.get(&name).cloned()
+    };
+    let known: BTreeSet<u64> =
+        ours.get(ENTRY_POINT).and_then(|entry| entry["components"].as_array()).into_iter().flatten().filter_map(|part| part["id"].as_u64()).collect();
+    let Some(parts) = merged.get_mut(ENTRY_POINT).and_then(|entry| entry["components"].as_array_mut()) else { return };
+    let mut used: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    let (first, second): (Vec<&mut Value>, Vec<&mut Value>) =
+        parts.iter_mut().partition(|part| part["id"].as_u64().is_some_and(|id| known.contains(&id)));
+    for part in first.into_iter().chain(second) {
+        let (Some(prefix), Some(number)) = (prefix(part), part["reference_number"].as_u64()) else { continue };
+        let used = used.entry(prefix).or_default();
+        if !used.insert(number) {
+            let next = used.last().map_or(1, |last| last + 1);
+            used.insert(next);
+            part["reference_number"] = json!(next);
+        }
+    }
+}
+
+/// The registry that holds net records: with the board's instances, or in the project document.
+fn registries(documents: &mut Parsed) -> impl Iterator<Item = &mut Value> {
+    documents.values_mut().filter_map(|document| {
+        let owner = if document.get("schematic_instances").is_some() { &mut document["schematic_instances"] } else { document };
+        owner.get_mut("net_registry")?.get_mut("records")
+    })
+}
+
+/// Generated net numbers are allocated like object numbers, so both copies use the same ones for
+/// their new nets. The first copy keeps its numbers and the other nets move past the highest.
+fn generated_numbers(merged: &mut Parsed, ours: &Parsed) {
+    let mut ours = ours.clone();
+    let kept: BTreeMap<String, u64> = registries(&mut ours)
+        .flat_map(|records| records.as_array().into_iter().flatten())
+        .filter_map(|record| Some((record["id"].as_str()?.to_owned(), record["generated_number"].as_u64()?)))
+        .collect();
+    for records in registries(merged) {
+        let Some(records) = records.as_array_mut() else { continue };
+        let mut last = records.iter().filter_map(|record| record["generated_number"].as_u64()).max().unwrap_or(0);
+        let used: BTreeSet<u64> = kept.values().copied().collect();
+        for record in records {
+            let Some(number) = record["generated_number"].as_u64() else { continue };
+            if record["id"].as_str().is_some_and(|id| !kept.contains_key(id)) && used.contains(&number) {
+                last += 1;
+                record["generated_number"] = json!(last);
+            }
+        }
+    }
+}
+
+/// The board document of a project with a board.
+fn board(documents: &Parsed) -> Option<&Value> {
+    documents.iter().find(|(path, _)| path.as_str() == "board.json" || path.ends_with("/board.json")).map(|(_, document)| document)
+}
+
+/// Prepare the state the board last accepted from the schematic. It lists whole nets, so two
+/// copies that each accepted a part on the same net cannot be combined row by row. When both
+/// changed it, and neither has an update waiting, the merged board accepts the merged schematic:
+/// this returns the packages to accept it with and leaves a state without nets in the document.
+///
+/// Refuses when one copy still has changes waiting for Update PCB, because the merge could then
+/// accept something nobody reviewed.
+fn accepted_state(merged: &mut Parsed, sides: [&Parsed; 3], projects: [&Arc<Project>; 2]) -> Result<Option<Value>, Refusal> {
+    let [base, ours, theirs] = sides.map(|side| board(side).and_then(|board| board.get("baseline")));
+    let (Some(ours), Some(theirs)) = (ours, theirs) else { return Ok(None) };
+    if ours == theirs || Some(ours) == base || Some(theirs) == base {
+        return Ok(None);
+    }
+    for (project, name) in projects.into_iter().zip(["Ours", "Theirs"]) {
+        let Some(accepted) = &project.board.baseline else { continue };
+        let proposed = Baseline::proposed(project, &Baseline::current_choices(project), accepted.source.clone())?;
+        if !update::preview(accepted, &proposed)?.is_noop() {
+            return Err(Refusal::Invalid(format!(
+                "Both copies updated the board from the schematic, and {} has more changes waiting. Run Update PCB there, save, and merge again.",
+                name.to_lowercase()
+            )));
+        }
+    }
+    let path = merged.keys().find(|path| path.as_str() == "board.json" || path.ends_with("/board.json")).cloned();
+    let Some(baseline) = path.and_then(|path| merged.get_mut(&path)).and_then(|board| board.get_mut("baseline")) else { return Ok(None) };
+    // The newest format without net names; the accepted one is chosen again by `accept`.
+    baseline["format"] = json!(update::QUANTITY_FORMAT);
+    baseline["nets"] = json!([]);
+    Ok(Some(baseline["components"].clone()))
+}
+
+/// Accept the merged schematic on the merged board, with the packages both copies had accepted.
+fn accept(project: Arc<Project>, components: &Value) -> Result<Arc<Project>, String> {
+    let mut packages = BTreeMap::new();
+    for (component, part) in components.as_object().into_iter().flatten() {
+        let Some(package) = part.get("package").filter(|package| !package.is_null()) else { continue };
+        let component: u64 = component.parse().map_err(|_| format!("invalid accepted component {component}"))?;
+        packages.insert(component, serde_json::from_value::<Package>(package.clone()).map_err(|error| error.to_string())?);
+    }
+    let source = update::capture_source(&project).map_err(|error| error.to_string())?;
+    let baseline = Baseline::proposed(&project, &packages, source)?;
+    let mut project = (*project).clone();
+    Arc::make_mut(&mut project.board).baseline = Some(Arc::new(baseline));
+    Ok(Arc::new(project))
+}

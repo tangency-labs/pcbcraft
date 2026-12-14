@@ -1,0 +1,281 @@
+//! Three-way merge of JSON documents whose lists hold identified records.
+use super::{Cause, Conflict, Parsed, Side};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Lists whose records merge field by field. A record of any other list is one unit, because its
+/// fields describe one shape: half of each side's track would be a track nobody drew.
+const FIELDWISE: &[&str] = &["components", "footprints", "symbols"];
+/// Lists of plain object numbers.
+const NUMBERS: &[&str] = &["no_connect_ends"];
+/// Fields that together say where an object is. They are taken from one side.
+const POSE: &[&str] = &["x_nm", "y_nm", "rotation", "bottom", "mirrored"];
+
+/// Collects conflicts and settles them for a preferred side.
+pub(super) struct Merger {
+    prefer: Option<Side>,
+    references: BTreeMap<u64, String>,
+    conflicts: Vec<Conflict>,
+}
+
+impl Merger {
+    /// `documents` supply the references that conflicts name parts by.
+    pub fn new(prefer: Option<Side>, documents: [&Parsed; 3]) -> Self {
+        let parts = documents.into_iter().filter_map(|documents| documents.get(super::ENTRY_POINT)?.get("components")?.as_array()).flatten();
+        let references = parts.filter_map(|part| Some((part["id"].as_u64()?, part["reference"].as_str()?.to_owned()))).collect();
+        Self { prefer, references, conflicts: Vec::new() }
+    }
+
+    pub fn report(&mut self, conflict: Conflict) {
+        self.conflicts.push(conflict);
+    }
+
+    /// Open conflicts, and those settled for the preferred side. One of the two is empty.
+    pub fn finish(self) -> (Vec<Conflict>, Vec<Conflict>) {
+        if self.prefer.is_some() { (Vec::new(), self.conflicts) } else { (self.conflicts, Vec::new()) }
+    }
+
+    /// The side to continue with after a conflict. Without a preference the result is dropped.
+    fn settled<T>(&self, ours: T, theirs: T) -> T {
+        if self.prefer == Some(Side::Theirs) { theirs } else { ours }
+    }
+
+    /// Merge one file that is compared only as a whole.
+    pub fn bytes<'v>(
+        &mut self,
+        path: &str,
+        base: Option<&'v Vec<u8>>,
+        ours: Option<&'v Vec<u8>>,
+        theirs: Option<&'v Vec<u8>>,
+    ) -> Option<&'v Vec<u8>> {
+        if ours == theirs || theirs == base {
+            return ours;
+        }
+        if ours == base {
+            return theirs;
+        }
+        self.report(Conflict { object: format!("The file {path}"), cause: cause(ours.is_none(), theirs.is_none(), Vec::new()) });
+        self.settled(ours, theirs)
+    }
+
+    /// Merge one document. `None` means that the file is absent.
+    pub fn document(&mut self, path: &str, base: Option<&Value>, ours: Option<&Value>, theirs: Option<&Value>) -> Option<Value> {
+        // Pinned definitions are immutable, so two different files under one name are two parts.
+        if path.starts_with("library/") || [ours, theirs].contains(&None) {
+            return self.unit(&format!("The file {path}"), base, ours, theirs);
+        }
+        self.fields(path, "", base, ours, theirs)
+    }
+
+    /// Take the changed side of something that cannot be split.
+    fn unit(&mut self, object: &str, base: Option<&Value>, ours: Option<&Value>, theirs: Option<&Value>) -> Option<Value> {
+        if let Some(value) = one_side(base, ours, theirs) {
+            return value.cloned();
+        }
+        self.report(Conflict { object: object.to_owned(), cause: cause(ours.is_none(), theirs.is_none(), Vec::new()) });
+        self.settled(ours, theirs).cloned()
+    }
+
+    /// Merge the value of `key` in the document at `path`.
+    fn fields(&mut self, path: &str, key: &str, base: Option<&Value>, ours: Option<&Value>, theirs: Option<&Value>) -> Option<Value> {
+        if let Some(value) = one_side(base, ours, theirs) {
+            return value.cloned();
+        }
+        let object = if key.is_empty() { format!("The file {path}") } else { format!("`{key}` in {path}") };
+        match (ours, theirs) {
+            // The writer picks the lowest format that holds the records, so the higher one is
+            // needed for what its side added. Opening the result checks that it holds both.
+            (Some(Value::String(left)), Some(Value::String(right))) if key == "format" => Some(Value::String(newer(left, right).to_owned())),
+            // Replaced afterwards, see `accepted_state`.
+            (Some(Value::Object(left)), Some(Value::Object(right))) if key == "baseline" => Some(self.baseline(base, left, right)),
+            (Some(Value::Object(left)), Some(Value::Object(right))) => {
+                let base = base.and_then(Value::as_object);
+                let keys: BTreeSet<&String> = left.keys().chain(right.keys()).collect();
+                let merged = keys.into_iter().filter_map(|name| {
+                    let value = self.fields(path, name, base.and_then(|base| base.get(name)), left.get(name), right.get(name))?;
+                    Some((name.clone(), value))
+                });
+                Some(Value::Object(merged.collect()))
+            }
+            (Some(Value::Array(left)), Some(Value::Array(right))) => {
+                let empty = Vec::new();
+                let before = base.and_then(Value::as_array).unwrap_or(&empty);
+                match (records(key, before), records(key, left), records(key, right)) {
+                    (Some(before), Some(left), Some(right)) => Some(Value::Array(self.list(key, &before, &left, &right))),
+                    _ => self.unit(&object, base, ours, theirs),
+                }
+            }
+            // A list that one side emptied or started is a list without records there.
+            (None, Some(Value::Array(_))) | (Some(Value::Array(_)), None) if base.is_none_or(Value::is_array) => {
+                let empty = Value::Array(Vec::new());
+                let merged = self.fields(path, key, base, Some(ours.unwrap_or(&empty)), Some(theirs.unwrap_or(&empty)))?;
+                merged.as_array().is_some_and(|items| !items.is_empty()).then_some(merged)
+            }
+            _ => self.unit(&object, base, ours, theirs),
+        }
+    }
+
+    /// Merge two lists of records by identity. The order is by identity when every input has it,
+    /// and otherwise the first copy's order with the other's additions at the end.
+    fn list(&mut self, list: &str, base: &[(Key, &Value)], ours: &[(Key, &Value)], theirs: &[(Key, &Value)]) -> Vec<Value> {
+        let index = |records: &[(Key, &Value)]| records.iter().map(|(key, value)| (key.clone(), (*value).clone())).collect::<BTreeMap<_, _>>();
+        let (before, left, right) = (index(base), index(ours), index(theirs));
+        let mut keys: Vec<&Key> = ours.iter().chain(theirs).map(|(key, _)| key).collect();
+        let sorted = [base, ours, theirs].iter().all(|records| records.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        let mut seen = BTreeSet::new();
+        keys.retain(|key| seen.insert(*key));
+        if sorted {
+            keys.sort();
+        }
+        keys.into_iter()
+            .filter_map(|key| {
+                let (base, ours, theirs) = (before.get(key), left.get(key), right.get(key));
+                let name = self.name(list, key, [ours, theirs, base].into_iter().flatten().next());
+                match (ours, theirs) {
+                    (Some(Value::Object(left)), Some(Value::Object(right))) if FIELDWISE.contains(&list) => {
+                        self.record(&name, base.and_then(Value::as_object), left, right).map(Value::Object)
+                    }
+                    _ => self.unit(&name, base, ours, theirs),
+                }
+            })
+            .collect()
+    }
+
+    /// Merge one record field by field, with at most one conflict that names every field.
+    fn record(
+        &mut self,
+        name: &str,
+        base: Option<&Map<String, Value>>,
+        ours: &Map<String, Value>,
+        theirs: &Map<String, Value>,
+    ) -> Option<Map<String, Value>> {
+        let before = |key: &str| base.and_then(|base| base.get(key));
+        let pose = |fields: &Map<String, Value>| POSE.iter().map(|key| fields.get(*key).cloned()).collect::<Vec<_>>();
+        let (old, left, right) = (base.map(pose), pose(ours), pose(theirs));
+        let mut clashes = Vec::new();
+        let from_theirs = if left == right || Some(&right) == old.as_ref() {
+            false
+        } else if Some(&left) == old.as_ref() {
+            true
+        } else {
+            clashes.push("position".to_owned());
+            self.settled(false, true)
+        };
+        let mut merged = Map::new();
+        let keys: BTreeSet<&String> = ours.keys().chain(theirs.keys()).collect();
+        for key in keys {
+            let (left, right) = (ours.get(key), theirs.get(key));
+            let value = if POSE.contains(&key.as_str()) {
+                if from_theirs { right } else { left }
+            } else {
+                one_side(before(key), left, right).unwrap_or_else(|| {
+                    clashes.push(key.clone());
+                    self.settled(left, right)
+                })
+            };
+            merged.extend(value.map(|value| (key.clone(), value.clone())));
+        }
+        if !clashes.is_empty() {
+            self.report(Conflict { object: name.to_owned(), cause: Cause::Changed(clashes) });
+        }
+        Some(merged)
+    }
+
+    /// Combine the parts of two accepted states by component. Nets are rebuilt by the caller.
+    fn baseline(&mut self, base: Option<&Value>, ours: &Map<String, Value>, theirs: &Map<String, Value>) -> Value {
+        let empty = Map::new();
+        let parts = |state: Option<&Value>| state.and_then(|state| state.get("components")?.as_object()).cloned().unwrap_or_default();
+        let before = parts(base);
+        let left = ours.get("components").and_then(Value::as_object).unwrap_or(&empty);
+        let right = theirs.get("components").and_then(Value::as_object).unwrap_or(&empty);
+        let keys: BTreeSet<&String> = left.keys().chain(right.keys()).collect();
+        let components = keys.into_iter().filter_map(|key| {
+            let name = format!("The accepted package of {}", self.part(key.parse().unwrap_or_default()));
+            let package = |part: Option<&Value>| part.and_then(|part| part.get("package")).cloned();
+            let (ours, theirs) = (left.get(key), right.get(key));
+            // Reference, value and the other copied fields come from the schematic again.
+            let value =
+                if package(ours) == package(theirs) && ours.is_some() { ours.cloned() } else { self.unit(&name, before.get(key), ours, theirs) };
+            value.map(|value| (key.clone(), value))
+        });
+        let components: Map<String, Value> = components.collect();
+        let mut merged = ours.clone();
+        merged.insert("components".into(), Value::Object(components));
+        Value::Object(merged)
+    }
+
+    /// `R1 (component-5)`, or the plain ID for a part without a known reference.
+    fn part(&self, id: u64) -> String {
+        match self.references.get(&id) {
+            Some(reference) => format!("{reference} (component-{id})"),
+            None => format!("component-{id}"),
+        }
+    }
+
+    /// A record in words.
+    fn name(&self, list: &str, key: &Key, record: Option<&Value>) -> String {
+        let reference = record.and_then(|record| self.references.get(&record.get("component")?.as_u64()?));
+        let with = |text: String| reference.map_or(text.clone(), |reference| format!("{text} of {reference}"));
+        match (list, key) {
+            ("components", Key::Number(id)) => self.part(*id),
+            ("footprints", Key::Number(id)) => with(format!("footprint-{id}")),
+            ("symbols", Key::Number(id)) => with(format!("symbol-{id}")),
+            (_, Key::Number(id)) => format!("object {id} in `{list}`"),
+            (_, Key::Text(id)) => format!("{id} in `{list}`"),
+        }
+    }
+}
+
+/// The identity of a record in its list.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    Number(u64),
+    Text(String),
+}
+
+/// Every record of a list with its identity, or `None` when the list is not a set of identified
+/// records: a path's points, for example, are one shape. Object numbers in [`NUMBERS`] identify
+/// themselves.
+fn records<'v>(list: &str, items: &'v [Value]) -> Option<Vec<(Key, &'v Value)>> {
+    let identity = |item: &Value| {
+        let id = match item {
+            Value::Object(fields) => fields.get("id").or_else(|| fields.get("component"))?,
+            Value::Number(_) if NUMBERS.contains(&list) => item,
+            _ => return None,
+        };
+        match id {
+            Value::Number(id) => id.as_u64().map(Key::Number),
+            Value::String(id) => Some(Key::Text(id.clone())),
+            _ => None,
+        }
+    };
+    let records: Vec<_> = items.iter().map(|item| Some((identity(item)?, item))).collect::<Option<_>>()?;
+    let distinct: BTreeSet<&Key> = records.iter().map(|(key, _)| key).collect();
+    (distinct.len() == records.len()).then_some(records)
+}
+
+/// The result when at most one side changed, where the inner `None` is an absent value.
+fn one_side<'v>(base: Option<&'v Value>, ours: Option<&'v Value>, theirs: Option<&'v Value>) -> Option<Option<&'v Value>> {
+    if ours == theirs || theirs == base {
+        Some(ours)
+    } else if ours == base {
+        Some(theirs)
+    } else {
+        None
+    }
+}
+
+/// The cause of a conflict from which sides are absent.
+fn cause(ours_absent: bool, theirs_absent: bool, fields: Vec<String>) -> Cause {
+    match (ours_absent, theirs_absent) {
+        (true, _) => Cause::Deleted(Side::Ours),
+        (_, true) => Cause::Deleted(Side::Theirs),
+        _ => Cause::Changed(fields),
+    }
+}
+
+/// The format tag with the higher number, such as `pcbcraft-sheet/12` over `pcbcraft-sheet/6`.
+fn newer<'v>(ours: &'v str, theirs: &'v str) -> &'v str {
+    let number = |format: &str| format.rsplit_once('/').and_then(|(_, number)| number.parse::<u32>().ok());
+    if number(theirs) > number(ours) { theirs } else { ours }
+}

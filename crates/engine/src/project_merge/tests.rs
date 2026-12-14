@@ -1,0 +1,307 @@
+use super::{identity::Renumber, *};
+use crate::{
+    CONNECT_PINS, DELETE_SYMBOL, PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session,
+    board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
+};
+
+fn apply(session: &mut Session, command: &str, mut params: Value) {
+    params["expected_revision"] = json!(session.revision());
+    session.apply(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"));
+}
+
+/// Place a resistor symbol with a chosen footprint in column `column` and return its symbol ID.
+fn symbol(session: &mut Session, column: i64) -> String {
+    apply(session, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":column * 12_700_000,"y_nm":0}));
+    let project = session.project().unwrap();
+    let (symbol, component) = (project.symbols().last().unwrap().id(), project.symbols.last().unwrap().component);
+    apply(
+        session,
+        ASSIGN_FOOTPRINT,
+        json!({"component":format!("component-{component}"),"library":"basic-components","definition":"resistor-0402",
+            "definition_revision":4,"mapping":{"1":"1","2":"2"}}),
+    );
+    symbol
+}
+
+/// Add a resistor to the schematic and the board, accepting it first when the board has a
+/// baseline, and return its symbol ID.
+fn resistor(session: &mut Session, column: i64) -> String {
+    let symbol = symbol(session, column);
+    if session.project().unwrap().board.baseline.is_some() {
+        update_board(session);
+    }
+    let component = session.project().unwrap().symbols.last().unwrap().component;
+    apply(session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":format!("component-{component}"),"x_nm":column * 5_000_000,"y_nm":0}));
+    symbol
+}
+
+fn connect(session: &mut Session, from: &str, pin: &str, to: &str, other: &str) {
+    apply(session, CONNECT_PINS, json!({"from":{"symbol":from,"terminal":pin},"to":{"symbol":to,"terminal":other}}));
+}
+
+/// Accept the schematic on the board.
+fn update_board(session: &mut Session) {
+    let board = session.project().unwrap().board_target().unwrap().board;
+    apply(session, crate::PREVIEW_UPDATE, json!({"board":board}));
+    let token = session.cached_board_update().unwrap().plan_token;
+    apply(session, crate::APPLY_UPDATE, json!({"board":board,"plan_token":token}));
+}
+
+fn save(session: &Session) -> Documents {
+    encode_documents(session.snapshot().unwrap()).unwrap()
+}
+
+fn open(documents: &Documents) -> Session {
+    let mut session = Session::default();
+    session.open_snapshot(decode_documents(documents).unwrap());
+    session
+}
+
+/// Two connected resistors that the board has accepted.
+fn base() -> Documents {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let (first, second) = (resistor(&mut session, 0), resistor(&mut session, 1));
+    connect(&mut session, &first, "2", &second, "1");
+    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    apply(&mut session, crate::INITIALIZE_UPDATE_BASELINE, json!({}));
+    save(&session)
+}
+
+/// The base with one edit.
+fn edited(base: &Documents, edit: impl FnOnce(&mut Session)) -> Documents {
+    let mut session = open(base);
+    edit(&mut session);
+    save(&session)
+}
+
+fn rename(session: &mut Session, symbol: &str, reference: &str) {
+    apply(session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":reference,"value":"10k"}));
+}
+
+fn references(project: &Project) -> Vec<String> {
+    let mut all: Vec<_> = project.components().map(|part| part.reference().to_owned()).collect();
+    all.sort();
+    all
+}
+
+fn conflicts(result: Result<Merged, Refusal>) -> Vec<String> {
+    match result {
+        Err(Refusal::Conflicts(conflicts)) => conflicts.iter().map(ToString::to_string).collect(),
+        other => panic!("expected conflicts: {other:?}"),
+    }
+}
+
+fn add_track(session: &mut Session, y_nm: i64) {
+    let layer = session.project().unwrap().boards().next().unwrap().setup().unwrap().copper_stack().next().unwrap().layer;
+    apply(session, crate::ADD_TRACKS, json!({"layer":layer,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":y_nm},{"x_nm":3_000_000,"y_nm":y_nm}]}));
+}
+
+/// Each copy adds a part, its footprint, a wire to the shared net and a track, and accepts them on
+/// the board. All new numbers collide. The merge keeps both, wired to the right parts, and the
+/// board has accepted exactly the merged schematic.
+#[test]
+fn both_copies_add_a_connected_part_and_a_track() {
+    let base = base();
+    let first = open(&base).project().unwrap().symbols()[0].id();
+    let add = |name: &'static str, column: i64, extra: i64| {
+        let first = first.clone();
+        edited(&base, move |session| {
+            for index in 0..extra {
+                resistor(session, 10 + index);
+            }
+            let part = resistor(session, column);
+            rename(session, &part, name);
+            connect(session, &first, "2", &part, "1");
+            update_board(session);
+            add_track(session, column * 4_000_000);
+        })
+    };
+    // Equal and different counters.
+    for extra in [0, 2] {
+        let (ours, theirs) = (add("R50", 3, 0), add("R60", 4, extra));
+        // Only the designators of the extra parts are free to clash, and they do not.
+        let merged = merge(&base, &ours, &theirs, None).unwrap();
+        assert!(merged.renumbered > 0 && merged.settled.is_empty());
+        let project = decode_documents(&merged.documents).unwrap();
+        assert_eq!(project.components().count(), 4 + extra as usize);
+        assert!(references(&project).iter().any(|name| name == "R50") && references(&project).iter().any(|name| name == "R60"));
+        let view = project.boards().next().unwrap();
+        assert_eq!((view.footprints().count(), view.tracks().len()), (4 + extra as usize, 2));
+        for footprint in view.footprints() {
+            assert!(!footprint.reference.to_string().is_empty(), "{}", footprint.id);
+        }
+        let baseline = project.board.baseline.as_ref().unwrap();
+        assert!(baseline.nets.iter().any(|net| net.terminals.len() == 4), "{:?}", baseline.nets);
+        let proposed = Baseline::proposed(&project, &Baseline::current_choices(&project), baseline.source.clone()).unwrap();
+        assert!(update::preview(baseline, &proposed).unwrap().is_noop());
+        // The next object gets a number neither copy used.
+        let mut session = open(&merged.documents);
+        resistor(&mut session, 8);
+        assert_eq!(encode_documents(decode_documents(&save(&session)).unwrap()).unwrap(), save(&session));
+    }
+}
+
+/// Merging takes over nothing when a side has no edits of its own, and writes the same bytes.
+#[test]
+fn a_side_without_edits_gives_the_other_side_unchanged() {
+    let base = base();
+    let ours = edited(&base, |session| add_track(session, 4_000_000));
+    for (theirs, expected) in [(&ours, &ours), (&base, &ours)] {
+        assert_eq!(&merge(&base, &ours, theirs, None).unwrap().documents, expected);
+        assert_eq!(&merge(&base, theirs, &ours, None).unwrap().documents, expected);
+    }
+    assert_eq!(merge(&base, &base, &base, None).unwrap().documents, base);
+}
+
+fn move_footprint(documents: &Documents, x_nm: i64) -> Documents {
+    edited(documents, |session| {
+        let footprint = session.project().unwrap().boards().next().unwrap().footprints().next().unwrap().id;
+        apply(session, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":footprint,"x_nm":x_nm,"y_nm":9_000_000,"rotation":0,"side":"front"}));
+    })
+}
+
+/// A footprint moved to two places is one conflict, and a chosen side settles it.
+#[test]
+fn two_places_for_one_footprint_are_one_conflict() {
+    let base = base();
+    let (ours, theirs) = (move_footprint(&base, -20_000_000), move_footprint(&base, -30_000_000));
+    let found = conflicts(merge(&base, &ours, &theirs, None));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("of R1 changed on both sides: position"), "{found:?}");
+    for (side, x_nm) in [(Side::Ours, -20_000_000), (Side::Theirs, -30_000_000)] {
+        let merged = merge(&base, &ours, &theirs, Some(side)).unwrap();
+        assert_eq!(merged.settled.len(), 1);
+        let project = decode_documents(&merged.documents).unwrap();
+        assert_eq!(project.boards().next().unwrap().footprints().next().unwrap().position.x_nm, x_nm);
+    }
+}
+
+/// Different fields of one part merge, and the same field is a conflict that names it.
+#[test]
+fn part_fields_merge_one_by_one() {
+    let base = base();
+    let symbols: Vec<String> = open(&base).project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    let set = |symbol: &str, reference: &str, value: &str| {
+        edited(&base, |session| apply(session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":reference,"value":value})))
+    };
+    let value = open(&base).project().unwrap().components().next().unwrap().value().to_owned();
+    let merged = merge(&base, &set(&symbols[0], "R7", &value), &set(&symbols[0], "R1", "4k7"), None).unwrap();
+    let project = decode_documents(&merged.documents).unwrap();
+    let part = project.components().next().unwrap();
+    assert_eq!((part.reference(), part.value()), ("R7", "4k7"));
+    let found = conflicts(merge(&base, &set(&symbols[0], "R1", "1k"), &set(&symbols[0], "R1", "2k"), None));
+    assert_eq!(found, ["R1 (component-2) changed on both sides: value"]);
+}
+
+/// Two new parts with one designator are reported. A chosen side keeps it and the other part gets
+/// the next free number.
+#[test]
+fn equal_designators_of_new_parts_are_reported_and_neither_part_is_lost() {
+    let base = base();
+    let add = |column| edited(&base, |session| drop(resistor(session, column)));
+    let (ours, theirs) = (add(3), add(4));
+    let found = conflicts(merge(&base, &ours, &theirs, None));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].ends_with("both have the reference R3"), "{found:?}");
+    for side in [Side::Ours, Side::Theirs] {
+        let project = decode_documents(&merge(&base, &ours, &theirs, Some(side)).unwrap().documents).unwrap();
+        assert_eq!(references(&project), ["R1", "R2", "R3", "R4"]);
+        let kept = project.components().find(|part| part.reference() == "R3").unwrap().id();
+        let footprint = project.boards().next().unwrap().footprints().find(|footprint| footprint.reference.to_string() == "R3").unwrap();
+        assert_eq!(footprint.position.x_nm, if side == Side::Ours { 15_000_000 } else { 20_000_000 }, "{kept}");
+    }
+}
+
+/// A part deleted on one side and changed on the other is a conflict. Wiring a new part to a part
+/// that the other side deleted cannot be opened, and nothing is merged.
+#[test]
+fn deletions_do_not_leave_broken_references() {
+    let base = base();
+    let session = open(&base);
+    let symbol = session.project().unwrap().symbols()[1].id();
+    let component = session.project().unwrap().symbols[1].component;
+    let deleted = edited(&base, |session| apply(session, DELETE_SYMBOL, json!({"symbol":symbol})));
+    let changed = edited(&base, |session| rename(session, &symbol, "R2"));
+    let found = conflicts(merge(&base, &deleted, &changed, None));
+    assert!(found.iter().any(|line| *line == format!("R2 (component-{component}) was deleted in ours and changed in theirs")), "{found:?}");
+    let wired = edited(&base, |session| {
+        let part = self::symbol(session, 4);
+        connect(session, &symbol, "2", &part, "1");
+    });
+    match merge(&base, &deleted, &wired, None) {
+        Err(Refusal::Invalid(message)) => assert!(message.starts_with("The merged project does not fit together"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// When both copies accepted board updates and one has more waiting, the merge would accept it
+/// unseen, so it is refused.
+#[test]
+fn an_update_that_still_waits_is_not_accepted_by_merging() {
+    let base = base();
+    let ours = edited(&base, |session| {
+        let part = resistor(session, 3);
+        rename(session, &part, "R50");
+        update_board(session);
+    });
+    let theirs = edited(&base, |session| {
+        let part = resistor(session, 4);
+        rename(session, &part, "R60");
+        update_board(session);
+        let first = session.project().unwrap().symbols()[0].id();
+        connect(session, &first, "1", &part, "2");
+    });
+    match merge(&base, &ours, &theirs, None) {
+        Err(Refusal::Invalid(message)) => assert!(message.contains("theirs has more changes waiting"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Other projects, copies that are older than the base, and files without the counter are refused.
+#[test]
+fn unrelated_inputs_are_refused() {
+    let first = base();
+    let ours = edited(&first, |session| add_track(session, 4_000_000));
+    let other = base();
+    assert!(matches!(merge(&first, &ours, &other, None), Err(Refusal::Invalid(message)) if message.contains("not the same project")));
+    let later = edited(&first, |session| drop(resistor(session, 3)));
+    assert!(matches!(merge(&later, &ours, &first, None), Err(Refusal::Invalid(message)) if message.contains("not edited from that base")));
+}
+
+/// Every known place of an object number moves with it. Text, lengths and net rows do not, and a
+/// number that cannot be told apart is refused by its path.
+#[test]
+fn renumbering_moves_references_and_refuses_unknown_numbers() {
+    let new = Renumber { after: 10, last: 20, shift: 5 };
+    let mut document = json!({
+        "symbols":[{"id":11,"component":9,"reference":"component-12","x_nm":12}],
+        "wires":[{"id":12,"from":{"symbol":11,"pin":"12"},"to":{"net_label":13}}],
+        "no_connect_ends":[9,14],
+        "components":{"12":{"package":{"mapping":{"12":"12"}}},"3":{}},
+        "population":{"15":true},
+        "path":{"from":{"footprint":"footprint-16","pad":"16"}},
+        "local_nets":[{"id":12,"name":"A"},{"footprint":12,"pad":"1","net":12}],
+        "counter":21
+    });
+    new.document("sheet.json", &mut document).unwrap();
+    assert_eq!(
+        document,
+        json!({
+            "symbols":[{"id":16,"component":9,"reference":"component-12","x_nm":12}],
+            "wires":[{"id":17,"from":{"symbol":16,"pin":"12"},"to":{"net_label":18}}],
+            "no_connect_ends":[9,19],
+            "components":{"17":{"package":{"mapping":{"12":"12"}}},"3":{}},
+            "population":{"20":true},
+            "path":{"from":{"footprint":"footprint-21","pad":"16"}},
+            "local_nets":[{"id":12,"name":"A"},{"footprint":17,"pad":"1","net":12}],
+            "counter":21
+        })
+    );
+    for (unknown, path) in [(json!({"future":{"ordinal":12}}), "future.ordinal"), (json!({"by_part":{"12":1}}), "by_part.12")] {
+        let error = new.document("board.json", &mut unknown.clone()).unwrap_err();
+        assert!(error.starts_with("board.json:") && error.contains(&format!("`{path}`")), "{error}");
+    }
+    let mut library = json!({"objects":[{"ordinal":12}]});
+    new.document("library/symbols/a/b.r1.json", &mut library).unwrap();
+}
