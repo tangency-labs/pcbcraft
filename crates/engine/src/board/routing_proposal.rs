@@ -483,6 +483,10 @@ impl Session {
     /// Refuses read-only sessions, stale authority (any edit, undo/redo, reopen or pour change
     /// after capture), locked-copper tampering and net shorts, without silently rebasing.
     pub fn apply_routing_proposal(&mut self, proposal: &RoutingProposal) -> Result<u64, CommandError> {
+        self.apply_routing_proposal_checked(proposal, || {})
+    }
+
+    fn apply_routing_proposal_checked(&mut self, proposal: &RoutingProposal, before_publish: impl FnOnce()) -> Result<u64, CommandError> {
         self.authorize_command(ADD_TRACKS)?;
         if !proposal.is_current(self) {
             return Err(CommandError::StaleRevision { current: self.revision() });
@@ -532,7 +536,26 @@ impl Session {
         // Keep Remove pours shared across undo/redo. The live cache keys completed fills by
         // board source, so the new board cannot reuse a result from before the additions.
         candidate.board_fill = Arc::clone(&source.authority().snapshot().board_fill);
-        self.change(candidate)?;
+        let prepared = self.prepare_change(candidate)?;
+        before_publish();
+        // Another session sharing the source can change pour policy during DRC or preparation.
+        // Check after adoption while history and previews can still be restored exactly.
+        let current = self.revision();
+        self.publish_checked(prepared, |_| {
+            if !proposal.authority.fill_is_current() {
+                return Err(CommandError::StaleRevision { current });
+            }
+            Ok(())
+        })?;
+        if self.observer.is_some() {
+            let params = serde_json::json!({
+                "target": proposal.authority.target(),
+                "expected_revision": proposal.authority.revision(),
+                "tracks": proposal.tracks().collect::<Vec<_>>(),
+                "vias": proposal.vias().collect::<Vec<_>>(),
+            });
+            self.report_committed("pcb.apply_routing_proposal", &params);
+        }
         Ok(self.revision())
     }
 }

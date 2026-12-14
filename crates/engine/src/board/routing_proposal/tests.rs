@@ -744,11 +744,51 @@ fn first_assigned_via_uses_unplaced_class_for_overlay_search() {
     let (promoted, address) = session.project().unwrap().with_via_target(&json!(active)).unwrap();
     session.change(promoted).unwrap();
     session.apply(crate::DELETE_FOOTPRINTS, &json!({"footprints":ids,"expected_revision":session.revision()})).unwrap();
+    check_first_via_spacing(&fixture, address);
+}
+
+#[test]
+fn first_assigned_via_on_a_new_schematic_net_uses_synthetic_class_spacing() {
+    let mut fixture = routing_fixture();
+    let session = &mut fixture.session;
+    for x in [20_000_000, 30_000_000] {
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().skip(2).map(|symbol| (symbol.id(), symbol.component)).collect();
+    session
+        .apply(
+            CONNECT_PINS,
+            &json!({
+                "from":{"symbol":symbols[0].0,"terminal":"1"},
+                "to":{"symbol":symbols[1].0,"terminal":"1"},
+                "expected_revision":session.revision()
+            }),
+        )
+        .unwrap();
+    let project = session.project().unwrap();
+    let terminal = project.component_terminal(symbols[0].1, "1").unwrap();
+    let net = project.net_class_target_for_endpoint(project.sheet_target(), crate::WireEndpoint::Terminal(terminal)).unwrap().unwrap();
+    session
+        .apply(crate::net_classes::CREATE, &json!({"name":"Wide","rules":{"clearance_nm":500_000},"expected_revision":session.revision()}))
+        .unwrap();
+    let class = session.project().unwrap().net_classes().definitions[0].id;
+    session.apply(crate::nets::SET_CLASSES, &json!({"target":net,"classes":[class],"expected_revision":session.revision()})).unwrap();
+    let (promoted, address) = session.project().unwrap().with_via_target(&json!(net)).unwrap();
+    session.change(promoted).unwrap();
+    let project = session.project().unwrap();
+    assert!(!project.board_intent_is_accepted());
+    assert!(project.accepted_net_memberships().ids[&address.net] >= project.board.baseline.as_ref().unwrap().nets.len());
+    check_first_via_spacing(&fixture, address);
+}
+
+fn check_first_via_spacing(fixture: &BoardFixture, address: crate::nets::NetAddress) {
+    let session = &fixture.session;
+    let target = session.project().unwrap().board_target().unwrap();
     let query = session.clearance_query(target, 200_000).unwrap();
     assert_eq!(query.authority().clearance_nm(), 200_000);
     let b = RoutingProposal::source_index_at(&query, fixture.front, fixture.pad_a).unwrap();
     let edge = query.objects()[b].contour.bounds()[0] as i64;
-    let mut via = build_five_track_proposal(&fixture, &query).vias().next().unwrap().clone();
+    let mut via = build_five_track_proposal(fixture, &query).vias().next().unwrap().clone();
     via.net_assignment = Some(address);
     for gap in [300_000, 500_000] {
         via.at = Point { x_nm: edge - via.diameter_nm / 2 - gap, y_nm: 0 };
@@ -758,6 +798,9 @@ fn first_assigned_via_uses_unplaced_class_for_overlay_search() {
         assert_eq!(report.is_clean(), gap == 500_000);
         let decision = report.results[0].1.decisions.iter().find(|d| d.obstacle == ObstacleId::Source(b)).unwrap();
         assert_eq!(decision.clearance_nm, 500_000);
+        let drc = proposal.check_drc().unwrap();
+        let violation = drc.new_violations.iter().any(|v| v.kind == Kind::Clearance && v.message.contains("0.500 mm"));
+        assert_eq!(violation, gap == 300_000, "{:?}", drc.new_violations);
     }
 }
 
@@ -820,6 +863,101 @@ fn separate_unnamed_pad_islands_cannot_be_joined_by_their_stubs() {
         retry.add_track(segment(fixture.front, tip(pad), Point { x_nm: pad.x_nm, y_nm: -5_000_000 }), None, None).unwrap();
     }
     session.apply_routing_proposal(&retry).unwrap();
+}
+
+#[derive(Debug, Default)]
+struct EditLog(std::sync::Mutex<Vec<crate::edits::CommittedEdit>>);
+
+impl crate::edits::EditObserver for EditLog {
+    fn opened(&self, _: Arc<Project>) {}
+
+    fn committed(&self, edit: crate::edits::CommittedEdit) {
+        self.0.lock().unwrap().push(edit);
+    }
+}
+
+#[test]
+fn recovery_observes_only_committed_proposals_and_history() {
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let proposal = build_five_track_proposal(&fixture, &query);
+    let log = Arc::new(EditLog::default());
+    let session = &mut fixture.session;
+    session.observe_edits(Some(log.clone()));
+    proposal.check_overlay(&query).unwrap();
+    proposal.check_drc().unwrap();
+    session.apply_routing_proposal(&RoutingProposal::new(&query)).unwrap();
+    let other_rules = session.clearance_query(target, 300_000).unwrap();
+    assert_refused(session, &RoutingProposal::new(&other_rules));
+    assert!(log.0.lock().unwrap().is_empty());
+    let revision = session.apply_routing_proposal(&proposal).unwrap();
+    assert!(matches!(session.apply_routing_proposal(&proposal), Err(CommandError::StaleRevision { .. })));
+    {
+        let events = log.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let edit = &events[0];
+        assert_eq!(edit.command, "pcb.apply_routing_proposal");
+        assert_eq!(edit.revision, revision);
+        assert!(Arc::ptr_eq(&edit.project, &session.snapshot().unwrap()));
+        assert_eq!(edit.params["target"], json!(target));
+        assert_eq!(edit.params["expected_revision"], query.authority().revision());
+        assert_eq!(edit.params["tracks"], json!(proposal.tracks().collect::<Vec<_>>()));
+        assert_eq!(edit.params["vias"], json!(proposal.vias().collect::<Vec<_>>()));
+    }
+    for (index, command) in ["edit.undo", "edit.redo"].into_iter().enumerate() {
+        session.apply(command, &json!({})).unwrap();
+        let events = log.0.lock().unwrap();
+        assert_eq!(events.len(), index + 2);
+        let edit = events.last().unwrap();
+        assert_eq!(edit.command, command);
+        assert_eq!(edit.revision, session.revision());
+        assert!(Arc::ptr_eq(&edit.project, &session.snapshot().unwrap()));
+    }
+}
+
+#[test]
+fn shared_pour_revocation_after_preparation_rolls_back_publication() {
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let proposal = build_five_track_proposal(&fixture, &query);
+    fixture.session.apply_routing_proposal(&proposal).unwrap();
+    fixture.session.apply("edit.undo", &json!({})).unwrap();
+    let snapshot = fixture.session.snapshot().unwrap();
+    let bytes = encode_documents(snapshot.clone()).unwrap();
+    let mut other = Session::default();
+    other.open_snapshot(snapshot.clone());
+    let log = Arc::new(EditLog::default());
+    fixture.session.observe_edits(Some(log.clone()));
+    for refresh in [false, true] {
+        let query = fixture.session.clearance_query(target, 200_000).unwrap();
+        let proposal = build_five_track_proposal(&fixture, &query);
+        let session = &mut fixture.session;
+        let current = session.revision();
+        let history = (session.undo.len(), session.redo.len());
+        assert!(history.0 > 0 && history.1 > 0);
+        // Interleave the second session deterministically after both DRC passes.
+        let result = session.apply_routing_proposal_checked(&proposal, || {
+            if refresh {
+                other.prepare_zone_fill(target, true).unwrap();
+            }
+        });
+        if !refresh {
+            assert_eq!(result.unwrap(), current + 1);
+            session.apply("edit.undo", &json!({})).unwrap();
+            log.0.lock().unwrap().clear();
+            continue;
+        }
+        assert_eq!(result, Err(CommandError::StaleRevision { current }));
+        assert_eq!(session.revision(), current);
+        assert_eq!((session.undo.len(), session.redo.len()), history);
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
+        assert!(log.0.lock().unwrap().is_empty());
+        session.apply("edit.redo", &json!({})).unwrap();
+        assert_eq!(session.project().unwrap().board.tracks.len(), 5);
+    }
 }
 
 #[test]
