@@ -1214,6 +1214,10 @@ fn a_track_rounds_its_corners_while_routing() {
     h.run();
     let first = radius(&h).expect("a step up from sharp corners rounds them");
     let zoom = h.state().views.active.camera.zoom();
+    // A click in a test takes the pointer away again; the wheel needs it over the canvas.
+    let pointer = self::at(&h, at(6, 1));
+    h.hover_at(pointer);
+    h.run();
     h.event(egui::Event::MouseWheel {
         source: egui::MouseWheelSource::Unknown,
         unit: egui::MouseWheelUnit::Line,

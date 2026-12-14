@@ -46,7 +46,8 @@ impl RoundedPath {
             .map(|(ends, (width_nm, layer))| Track {
                 id: Uuid::nil(),
                 locked: false,
-                layer: Uuid::from_u128(*layer as u128),
+                // An arc on the nil layer would be refused.
+                layer: Uuid::from_u128(*layer as u128 + 1),
                 width_nm: *width_nm,
                 start: ends[0],
                 end: ends[1],
