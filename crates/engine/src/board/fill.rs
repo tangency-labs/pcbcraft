@@ -364,7 +364,8 @@ struct ZoneSources<'a> {
 /// An island below `min_island_area_nm2` is removed whatever it touches. Otherwise an island
 /// with no same-net contact is removed when the zone removes unconnected islands or when it is
 /// below `min_unconnected_island_area_nm2`. A hatched zone's openings are cut before contacts and
-/// areas are taken; the islands as they were before that are returned beside the fill.
+/// areas are taken; the kept islands as they were before that are returned beside the
+/// fill, in the same order.
 fn zone_fill(
     view: BoardView<'_>,
     (zone, layer): (&Zone, Uuid),
@@ -482,6 +483,8 @@ fn zone_fill(
     let mut solid = Vec::new();
     for island in islands {
         check_cancel(canceled)?;
+        // The solid island that a hatched one was cut from.
+        let mut uncut = None;
         let island = match zone.options.hatch {
             Some(setting) => {
                 let own: Vec<_> = objects
@@ -492,7 +495,7 @@ fn zone_fill(
                     .map(|o| &o.object.contour)
                     .collect();
                 let hatched = hatch::cut(&island, setting, &own, canceled)?;
-                solid.push(island);
+                uncut = Some(island);
                 hatched
             }
             None => island,
@@ -505,7 +508,11 @@ fn zone_fill(
             o.net == Some(zone.net) && o.object.layers.contains(&layer) && near(bounds, o.object.contour.bounds(), cuts::BOUND_RESERVE_NM)
         }) {
             check_cancel(canceled)?;
-            if island_contacts_copper(&island, &object.object)? {
+            // A pad or via keeps a solid collar, so it touches the hatched copper exactly when it
+            // touches the solid island, which is far quicker to test. A track may end in an opening.
+            let collared = matches!(object.object.kind, ObjectKind::Pad | ObjectKind::Via);
+            let copper = uncut.as_ref().filter(|_| collared).unwrap_or(&island);
+            if island_contacts_copper(copper, &object.object)? {
                 contacts.push(index);
             }
         }
@@ -541,6 +548,7 @@ fn zone_fill(
         } else {
             let mesh = island.display_mesh(5_000).map_err(|e| e.to_string())?;
             result.islands.push(Island { region: island, mesh, contacts });
+            solid.extend(uncut);
         }
     }
     if let Some((pads, thermals, mut spokes)) = thermal_diagnostics {
@@ -549,7 +557,11 @@ fn zone_fill(
             removed_pad_contacts.extend(pads.iter().copied());
         }
         if let Some(thermals) = thermals.filter(|_| !removed_pad_contacts.is_empty()) {
-            templates::recount_retained_spokes(&thermals, &pads, &mut spokes, &removed_pad_contacts, &result.islands, canceled)?;
+            // A hatch never breaks a spoke, so the solid islands give the same counts.
+            let regions =
+                if solid.is_empty() { result.islands.iter().map(|island| &island.region).collect::<Vec<_>>() } else { solid.iter().collect() };
+            let retained: Vec<_> = regions.into_iter().zip(&result.islands).map(|(region, island)| (region, island.contacts.as_slice())).collect();
+            templates::recount_retained_spokes(&thermals, &pads, &mut spokes, &removed_pad_contacts, &retained, canceled)?;
         }
         starved_thermals(view, (zone, layer), pads.into_iter().map(|index| &objects[index]).zip(spokes), fill);
     }

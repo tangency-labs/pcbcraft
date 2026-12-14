@@ -2659,6 +2659,27 @@ fn foreign_zones_stay_out_of_the_openings() {
     }
 }
 
+/// A hatched island that the zone's settings remove leaves no clearance behind: another net's zone
+/// pours there as if the hatched zone had never reached it.
+#[test]
+fn a_removed_hatched_island_does_not_hold_other_zones_back() {
+    let mut s = two_islands(true);
+    set_hatch(&mut s, json!({"line_width_nm":250_000,"gap_nm":750_000})).unwrap();
+    let zone = view(&s).zones()[0].clone();
+    let high = Options { priority: 1, ..zone.options.clone() };
+    s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zone.id,"options":high,"expected_revision":s.revision()})).unwrap();
+    let other = {
+        let geometry = BoardGeometry::new(view(&s));
+        obstacles(view(&s), &geometry).unwrap().into_iter().find(|o| o.pad && o.net.is_some() && o.net != Some(zone.net)).unwrap().object.name
+    };
+    let target = view(&s).net_class_target_for_copper(&other).unwrap().unwrap();
+    s.apply(ADD_ZONE, &json!({"target":target,"layer":zone.layers[0],"points":zone.points,"options":Options{connection:Connection::Solid,..Options::default()},"expected_revision":s.revision()})).unwrap();
+    let result = compute(view(&s)).unwrap();
+    assert_eq!(result.zones.iter().find(|filled| filled.net == zone.net).unwrap().dropped, 1);
+    let low = result.zones.iter().find(|filled| filled.net != zone.net).unwrap();
+    assert!(low.islands.iter().any(|island| island.region.contains([50_000_000, 15_000_000]).unwrap() == Some(true)), "{:?}", low.removed);
+}
+
 /// Lines thinner than the board's minimum track, an angle of a quarter turn and a missing gap are
 /// refused and change nothing.
 #[test]

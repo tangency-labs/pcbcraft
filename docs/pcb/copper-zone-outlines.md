@@ -158,9 +158,10 @@ leave square openings:
 - **Hatch gap** is the side of one opening.
 - **Hatch angle** turns the grid counterclockwise, from 0 to under 90 degrees.
 
-A solid border one line wide follows the edge of the zone and every clearance in it, and surrounds the
+A solid border one line wide, or up to 3 µm wider, follows the edge of the zone and every clearance in it, and surrounds the
 zone's own pads and vias, so no line ends free. An opening that a border leaves with less than 15% of
-its area is filled. Hatching only removes copper from a finished solid fill and never divides an
+its area is filled. One that the border leaves with an edge too short for a Gerber file is cut up to
+0.04 mm smaller on each side, or filled. Hatching only removes copper from a finished solid fill and never divides an
 island, so the same pads and vias stay connected. The grid starts at the board's zero point, so
 neighbouring zones with the same settings line up. Other zones treat a hatched zone as its solid
 outline and do not pour into the openings.
@@ -278,7 +279,8 @@ cut-ins, pairs of coincident segments, as the Gerber specification requires
 (§4.10), so no clear polarity is written. Cut-ins are horizontal; when one would
 meet a circular edge tangentially, which the specification forbids, or would leave
 an arc piece that cannot be written within tolerance, all cut-ins of that contour
-turn to another direction. Circular boundary pieces stay
+turn to another direction. When no direction suits every hole, the cut-ins that would be
+refused start up to 0.256 mm beside their hole's corner instead. Circular boundary pieces stay
 circular arcs (`G75` with `G02`/`G03`), split at quarter turns. Every vertex and arc
 centre is rounded once to the file's 1 nm resolution, so lines and the arcs that
 stay arcs lie within about 2 nm of the fill. Arcs whose end points are less than

@@ -329,12 +329,13 @@ pub(super) fn thermal_cuts(
 /// cannot break that piece unless a dropped island touched the pad. Keep the memoized counts
 /// for all other pads. For affected pads the retained copper is already cleared of foreign
 /// material; clip each direction to it and use the same continuous pad-to-outside-gaps test.
+/// `retained` is each kept island with the objects that touch it.
 pub(super) fn recount_retained_spokes(
     thermals: &[Thermal],
     pad_indices: &[usize],
     counts: &mut [usize],
     removed: &BTreeSet<usize>,
-    retained: &[Island],
+    retained: &[(&Regions, &[usize])],
     canceled: Option<&AtomicBool>,
 ) -> Result<(), String> {
     let mut gaps = None;
@@ -343,7 +344,7 @@ pub(super) fn recount_retained_spokes(
         if *count == 0 || !removed.contains(index) {
             continue;
         }
-        let islands: Vec<_> = retained.iter().filter(|island| island.contacts.contains(index)).map(|island| &island.region).collect();
+        let islands: Vec<_> = retained.iter().filter(|(_, contacts)| contacts.contains(index)).map(|(region, _)| *region).collect();
         *count = if islands.is_empty() {
             0
         } else {
@@ -510,7 +511,7 @@ mod tests {
 
         // A pad can touch both the dropped and retained material. Discard the west
         // direction, but count the two retained pieces of the east direction only once.
-        let retained = [east, second_east].map(|region| Island { mesh: region.display_mesh(5_000).unwrap(), region, contacts: vec![7] });
+        let retained = [(&east, [7].as_slice()), (&second_east, [7].as_slice())];
         let mut counts = [2];
         recount_retained_spokes(&[thermal], &[7], &mut counts, &BTreeSet::from([7]), &retained, None).unwrap();
         assert_eq!(counts, [1]);
