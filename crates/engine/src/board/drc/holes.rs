@@ -200,7 +200,7 @@ impl HoleCheck {
         } else {
             format!("Hole-to-hole distance {} is below the {} rule", mm(gap), mm(limit as f64))
         };
-        Some(violation(Kind::HoleToHole, message, (&hole.name, &hole.contour), (&near.name, &near.contour)))
+        Some(violation(Kind::HoleToHole, message, super::Measure::new(gap, limit), (&hole.name, &hole.contour), (&near.name, &near.contour)))
     }
 
     /// The holes this pass inspects, in report order.
@@ -273,7 +273,13 @@ impl HoleCheck {
         } else {
             format!("Hole-to-copper distance {} is below the {} rule", mm(gap), mm(limit as f64))
         };
-        violation(Kind::HoleToCopper, message, (&hole.name, &hole.contour), (name, &geometry.items[candidate].contour))
+        violation(
+            Kind::HoleToCopper,
+            message,
+            super::Measure::new(gap, limit),
+            (&hole.name, &hole.contour),
+            (name, &geometry.items[candidate].contour),
+        )
     }
 }
 
