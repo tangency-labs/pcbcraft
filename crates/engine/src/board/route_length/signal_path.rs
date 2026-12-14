@@ -517,7 +517,6 @@ fn net_name(view: BoardView<'_>, net: usize) -> String {
 /// The series chain chosen between two pads.
 struct Selection {
     from_net: usize,
-    to_net: usize,
     /// The parts the chain's steps index.
     parts: Vec<SeriesPart>,
     chain: Chain,
@@ -645,7 +644,7 @@ impl<'a> PlacedFootprints<'a> {
                 automatic_chain(&parts, from_net, to_net, &pad_counts, &name)
             }
         };
-        Ok(Selection { from_net, to_net, parts, chain })
+        Ok(Selection { from_net, parts, chain })
     }
 }
 
