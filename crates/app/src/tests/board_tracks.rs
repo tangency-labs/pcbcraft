@@ -9668,6 +9668,20 @@ fn circular_board_alt_pickup_is_optional_and_returns_to_normal() {
     circular_hover_modifiers(&mut h, edge, alt);
     assert!(h.state().views.active.board.tracks.radius.active);
     assert!(!h.state().views.active.board.tracks.radius.approaching(), "Alt starts the arc at the existing head without a separate entry click");
+    // Alt with the wheel still changes the corner radius, not the zoom.
+    let zoom = h.state().views.active.camera.zoom();
+    for (delta, rounds) in [(1., true), (-1., false)] {
+        h.event(egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0., delta),
+            phase: egui::TouchPhase::Move,
+            modifiers: alt,
+        });
+        h.run();
+        assert_eq!(h.state().views.active.board.tracks.corner_radius.requested().is_some(), rounds);
+    }
+    assert_eq!(h.state().views.active.camera.zoom(), zoom);
     assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
     circular_hover_modifiers(&mut h, Point { x_nm: 2_000_000, y_nm: -10_000_000 }, Modifiers::NONE);
     assert!(h.state().views.active.board.tracks.tool);

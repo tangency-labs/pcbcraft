@@ -468,11 +468,13 @@ impl State {
     }
 
     /// Apply this frame's corner radius steps for the armed track tool: those queued by the
-    /// shortcuts and the menu, and the wheel turned with Alt held. The ribbon field follows, also
+    /// shortcuts and the menu, and the wheel turned with Alt held, also where holding Alt follows a
+    /// circle. The ribbon field follows, also
     /// while it is being edited, and the new value shows at the pointer for a moment. Without the
     /// tool or with input disabled, queued steps are dropped.
     pub(super) fn step_corner_radius(&mut self, response: &Response, enabled: bool, unit: units::Unit, keymap: &crate::keymap::Keymap) {
-        if !self.tool || self.pair.tool || self.bundle.tool || self.radius.active || !enabled {
+        let routing = self.tool && !self.radius.active || self.radius.temporary();
+        if !routing || self.pair.tool || self.bundle.tool || !enabled {
             self.corner_radius.steps = 0;
             return;
         }
@@ -775,6 +777,7 @@ impl State {
         self.via_target = None;
         self.via_choices = None;
         self.draft = None;
+        self.reduced_corners = Default::default();
         self.take_key_requests();
         self.moving = None;
         self.segment = None;

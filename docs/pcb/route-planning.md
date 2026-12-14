@@ -631,9 +631,9 @@ contacts, shorts, net-class track widths and footprint rule areas. The reply's `
 report gives each member's `points` (the whole path through the via centres), its `sections`
 (`layer` and `points` per run), the `arcs` of rounded corners (the sharp `corner`, `center`, `start`, `end`, `direction` and
 `layer`), total `length_nm`, `barrel_nm` (the via barrels between the
-layers each via joins, from the stackup, `null` where a stratum has no thickness; a via at the
-route's end counts between the outermost layers where it meets a pad, via, track or arc, the
-arriving track's layer included: a via reached on L2 that also meets tracks on L1 and L3 counts
+layers each via joins, from the stackup, `null` where a stratum has no thickness; a via
+counts between the outermost layers where it meets a pad, via, track or arc, the
+route's own tracks included: a via reached on L2 that also meets tracks on L1 and L3 counts
 from L1 to L3),
 `with_vias_nm`, `coupled_nm`, `fan_in_nm` at the start and end, the new `track_ids`, `arc_ids`
 and `via_ids` (empty on a dry run) and `routed`: the net's routed length with and without barrels
@@ -642,10 +642,10 @@ on the routed board. `points` and `sections` keep the sharp corners; `length_nm`
 follow the arcs; the measured path leaves out track
 copper inside a pad or via land, so through a via pair it is shorter by the steps out to the
 vias. `vias` lists each via pair: its vertex `at`, `from_layer` and `to_layer`,
-its `span` (`kind: "through"` and the first and last copper layer), `pitch_nm`, `barrel_nm`
-and each member's via centre and ID. `coupled.gap_nm` is the measured edge-to-edge gap of the
+its `span` (`kind: "through"` and the first and last copper layer), `pitch_nm`, `barrel_nm` from
+the one layer to the other and each member's via centre and ID. `coupled.gap_nm` is the measured edge-to-edge gap of the
 coupled runs and `skew_nm` the positive minus the negative length, counting via barrels as
-`pcb.measure_routes` does when the stackup gives them. `end_layer` is the layer the route ends
+`pcb.measure_routes` does when the stackup gives them for both members. `end_layer` is the layer the route ends
 on. `dry_run` runs every check and changes nothing.
 
 Live MCP calls plan and validate on the copper worker, like `pcb.tune_track_length`.
