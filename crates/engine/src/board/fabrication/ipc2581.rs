@@ -26,9 +26,9 @@ use crate::{
         Footprint,
         assembly::{self, BomRow, Tables},
         definition::{FootprintDefinition, GraphicPurpose, PadShape},
-        materials::Construction,
+        materials::{Construction, MaterialRef},
         origin::Frame,
-        setup::{CopperRole, LayerPurpose, Side, Stratum},
+        setup::{BoardSetup, CopperRole, LayerPurpose, Side, Stratum, ThicknessBasis},
         slot::ResolvedPlatedSlot,
         via_protection::ViaProtection,
         view::BoardView,
@@ -452,6 +452,8 @@ struct Sheet<'a> {
     nets: BTreeMap<String, String>,
     /// Written name of every copper layer, top first.
     copper: Vec<(Uuid, String)>,
+    /// The parts this build fits, by ordinal.
+    fitted: BTreeSet<u64>,
 }
 
 impl BoardView<'_> {
@@ -468,7 +470,8 @@ impl BoardView<'_> {
         let fabrication = self.plotted_fabrication(Selection::default(), Some(&mut plots)).map_err(CommandError::Unavailable)?;
         let frame = fabrication.origin.frame();
         let profile = self.one_piece(frame).map_err(CommandError::Unavailable)?;
-        let rows = Tables::new(project, variant)?.bom_rows();
+        let tables = Tables::new(project, variant)?;
+        let rows = tables.bom_rows();
         let mut findings = Vec::new();
 
         let mut layer_names = Names::default();
@@ -480,6 +483,7 @@ impl BoardView<'_> {
             packages: Vec::new(),
             nets: BTreeMap::new(),
             copper: Vec::new(),
+            fitted: tables.fitted_parts(),
         };
         sheet.place(&mut findings)?;
         sheet.name_nets(&plots, &mut findings);
@@ -743,7 +747,9 @@ impl<'a> Sheet<'a> {
                     self.ref_des(xml, component, &populate);
                 } else {
                     unplaced += 1;
-                    xml.empty("RefDes", &[("name", &names.allocate(&row.reference, "Part")), ("populate", &populate)]);
+                    let written = names.allocate(&row.reference, "Part");
+                    renamed(findings, "reference", &row.reference, &written);
+                    xml.empty("RefDes", &[("name", &written), ("populate", &populate)]);
                 }
             }
             xml.open("Characteristics", &[("category", "ELECTRICAL")]);
@@ -757,7 +763,8 @@ impl<'a> Sheet<'a> {
         if !excluded.is_empty() {
             xml.open("BomItem", &[("OEMDesignNumberRef", &numbers.excluded), ("quantity", "0"), ("category", "MECHANICAL")]);
             for component in &excluded {
-                self.ref_des(xml, component, "false");
+                // Left out of the order, which says nothing about fitting it.
+                self.ref_des(xml, component, &self.fitted.contains(&component.placement.component).to_string());
             }
             xml.empty("Characteristics", &[("category", "MECHANICAL")]);
             xml.close();
@@ -794,32 +801,21 @@ impl<'a> Sheet<'a> {
         let mut copper = self.copper.iter();
         let mut specs = Vec::new();
         for stratum in &setup.stackup().strata {
-            let (layer, material, weight) = match stratum {
-                Stratum::Copper { base_copper, .. } => (copper.next().map(|(_, name)| name), None, base_copper.and_then(|foil| foil.weight_milli_oz)),
-                Stratum::Dielectric { material, construction, .. } => {
-                    let named = construction.iter().flat_map(|construction| match construction {
-                        Construction::Core { material, .. } => vec![material.as_ref()],
-                        Construction::Prepreg { plies } => plies.iter().map(|ply| ply.material.as_ref()).collect(),
-                    });
-                    let mut names: Vec<_> = named
-                        .flatten()
-                        .filter_map(|wanted| setup.materials().iter().find(|known| known.reference() == *wanted))
-                        .map(|known| known.name.as_str())
-                        .collect();
-                    names.dedup();
-                    let material = if names.is_empty() { material.clone() } else { Some(names.join(", ")) };
-                    (dielectrics.next(), material, None)
-                }
+            let (layer, weight) = match stratum {
+                Stratum::Copper { base_copper, .. } => (copper.next().map(|(_, name)| name), base_copper.and_then(|foil| foil.weight_milli_oz)),
+                Stratum::Dielectric { .. } => (dielectrics.next(), None),
             };
-            let stated = material.is_some() || weight.is_some();
-            let Some(layer) = layer.filter(|_| stated) else {
+            let (kind, facts) = stated_facts(setup, stratum);
+            let Some(layer) = layer.filter(|_| !facts.is_empty() || weight.is_some()) else {
                 specs.push(None);
                 continue;
             };
             xml.open("Spec", &[("name", layer)]);
-            if let Some(material) = material {
-                xml.open("General", &[("type", "MATERIAL")]);
-                xml.empty("Property", &[("text", &material)]);
+            if !facts.is_empty() {
+                xml.open("General", &[("type", kind)]);
+                for fact in &facts {
+                    xml.empty("Property", &[("text", fact)]);
+                }
                 xml.close();
             }
             if let Some(weight) = weight {
@@ -919,12 +915,12 @@ impl<'a> Sheet<'a> {
         xml.open("StackupGroup", &[("name", group), ("thickness", &length(sum)), ("tolPlus", &length(0)), ("tolMinus", &length(0))]);
         let (mut copper, mut dielectrics) = (self.copper.iter(), dielectrics.iter());
         for (index, stratum) in stackup.strata.iter().enumerate() {
-            let (layer, tolerance) = match stratum {
-                Stratum::Copper { thickness_tolerance_nm, .. } => (copper.next().map(|(_, name)| name), thickness_tolerance_nm),
-                Stratum::Dielectric { thickness_tolerance_nm, .. } => (dielectrics.next(), thickness_tolerance_nm),
+            let layer = match stratum {
+                Stratum::Copper { .. } => copper.next().map(|(_, name)| name),
+                Stratum::Dielectric { .. } => dielectrics.next(),
             };
             let Some(layer) = layer else { continue };
-            let tolerance = length(tolerance.unwrap_or(0));
+            let tolerance = length(tolerance_nm(stratum).unwrap_or(0));
             let thickness = length(stratum.thickness_nm().unwrap_or(0));
             let sequence = (index + 1).to_string();
             let attributes = [
@@ -954,6 +950,10 @@ impl<'a> Sheet<'a> {
         if overall == 0 {
             note(findings, "unknown_board_thickness", 1, "The board has no finished thickness and is written with 0. Set it in Board Setup.".into());
         }
+        // Without a thickness there is no tolerance to state either.
+        let loose = stackup.strata.iter().filter(|stratum| stratum.thickness_nm().is_some() && tolerance_nm(stratum).is_none()).count()
+            + usize::from(stackup.finished_thickness_nm.is_some() && stackup.finished_thickness_tolerance_nm.is_none());
+        note(findings, "unknown_tolerance", loose, format!("{loose} thicknesses have no tolerance in Board Setup and are written with 0."));
         if let Some(minimum) = stackup.declared_minimum_thickness_nm {
             note(
                 findings,
@@ -1149,6 +1149,59 @@ impl<'a> Sheet<'a> {
             format!("{machined} counterbores and countersinks are not written. Send the machining schedules too."),
         );
     }
+}
+
+/// What Board Setup states about a stratum besides the values the format has fields for, as texts
+/// with the specification type they belong to.
+fn stated_facts(setup: &BoardSetup, stratum: &Stratum) -> (&'static str, Vec<String>) {
+    let short = |nm: i64| format!("{} mm", trimmed(&length(nm)));
+    let (construction, label) = match stratum {
+        Stratum::Copper { base_copper, thickness_basis, .. } => {
+            let foil = base_copper.and_then(|foil| foil.thickness_nm).map(|nm| format!("Base foil thickness {}", short(nm)));
+            let least = (*thickness_basis == Some(ThicknessBasis::Minimum)).then(|| "The finished thickness is a minimum".to_owned());
+            return ("INSTRUCTION", foil.into_iter().chain(least).collect());
+        }
+        Stratum::Dielectric { material, construction, .. } => (construction, material.clone()),
+    };
+    let named = |wanted: &Option<MaterialRef>| {
+        let known = setup.materials().iter().find(|known| Some(known.reference()) == *wanted)?;
+        Some(
+            [Some(&known.name), known.manufacturer.as_ref(), known.product.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    };
+    let glass = |style: &Option<String>| style.as_ref().map(|style| format!("glass {style}"));
+    let join = |facts: Vec<Option<String>>| facts.into_iter().flatten().collect::<Vec<_>>().join(", ");
+    let built = match construction {
+        None => Vec::new(),
+        Some(Construction::Core { material, glass_construction }) => vec![join(vec![named(material), glass(glass_construction)])],
+        Some(Construction::Prepreg { plies }) => plies
+            .iter()
+            .enumerate()
+            .map(|(index, ply)| {
+                let resin = ply.resin_content_ppm.map(|ppm| format!("resin {}%", trimmed(&format!("{}.{:04}", ppm / 10_000, ppm % 10_000))));
+                let facts = join(vec![named(&ply.material), glass(&ply.glass_style), resin, ply.nominal_thickness_nm.map(short)]);
+                format!("Ply {}: {}", index + 1, if facts.is_empty() { "not specified" } else { &facts })
+            })
+            .collect(),
+    };
+    ("MATERIAL", label.into_iter().chain(built).filter(|fact| !fact.is_empty()).collect())
+}
+
+/// The stated tolerance on a stratum's thickness.
+fn tolerance_nm(stratum: &Stratum) -> Option<i64> {
+    match stratum {
+        Stratum::Copper { thickness_tolerance_nm, .. } | Stratum::Dielectric { thickness_tolerance_nm, .. } => *thickness_tolerance_nm,
+    }
+}
+
+/// A decimal number without trailing zeros.
+fn trimmed(number: &str) -> &str {
+    number.trim_end_matches('0').trim_end_matches('.')
 }
 
 /// One named text of a BOM line.

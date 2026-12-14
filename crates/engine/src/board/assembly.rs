@@ -336,6 +336,11 @@ impl<'a> Tables<'a> {
         if grouped { self.grouped(&bom) } else { self.bom(&bom) }
     }
 
+    /// The ordinals of the parts this build fits, also of those left out of the BOM.
+    pub(super) fn fitted_parts(&self) -> std::collections::BTreeSet<u64> {
+        self.parts.iter().filter(|part| self.fitted(part)).map(|part| part.ordinal).collect()
+    }
+
     /// The parts of the per-part BOM with the cells that tell ordered parts apart, for formats
     /// that write the BOM themselves.
     pub(super) fn bom_rows(&self) -> Vec<BomRow> {

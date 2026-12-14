@@ -227,6 +227,65 @@ fn the_authored_pin_one_is_marked() {
     assert_eq!(pin_one(&mut s), "2");
 }
 
+/// A part left out of the BOM keeps its fitted state, and a BOM part without a placement whose
+/// reference the format cannot hold is reported.
+#[test]
+fn fitting_does_not_follow_the_bom_exclusion() {
+    let mut s = round_trip_fixture().unwrap();
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    for (index, omitted) in [(0, false), (2, true)] {
+        let attributes = crate::schematic::fields::Attributes { exclude_from_bom: true, do_not_populate: omitted, ..Default::default() };
+        let metadata = crate::schematic::fields::Metadata { attributes, ..Default::default() };
+        s.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbols[index],"metadata":metadata,"expected_revision":s.revision()})).unwrap();
+    }
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":-50_800_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let added = s.project().unwrap().symbols.last().unwrap().id();
+    s.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":added,"reference":"R:1","expected_revision":s.revision()})).unwrap();
+    let report = export(&mut s);
+    let document = Document::parse(text(&report)).unwrap();
+    let populated: BTreeMap<_, _> =
+        all(&document, "RefDes").into_iter().map(|part| (part.attribute("name").unwrap(), part.attribute("populate").unwrap())).collect();
+    assert_eq!(populated, BTreeMap::from([("R1", "true"), ("R2", "true"), ("R3", "false"), ("R_1", "true")]));
+    let renames = report["findings"].as_array().unwrap().iter().filter(|finding| finding["object"] == "reference");
+    assert_eq!(renames.map(|finding| finding["exported"].as_str().unwrap()).collect::<Vec<_>>(), ["R_1"]);
+}
+
+/// Plies, core glass, foil and a minimum thickness are written as texts of their layer.
+#[test]
+fn construction_details_are_written() {
+    let mut s = round_trip_fixture().unwrap();
+    let mut setup = s.inspect()["project"]["board"]["setup"].clone();
+    setup["materials"] = json!([{"id":uuid::Uuid::from_u128(7),"revision":1,"name":"Bond sheet","manufacturer":"Example"}]);
+    let material = json!({"id":uuid::Uuid::from_u128(7),"revision":1});
+    let ply = |id: u128| json!({"id":uuid::Uuid::from_u128(id)});
+    let mut known = ply(8);
+    for (key, value) in
+        [("material", material), ("glass_style", json!("1080")), ("resin_content_ppm", json!(625_000)), ("nominal_thickness_nm", json!(75_000))]
+    {
+        known[key] = value;
+    }
+    let strata = setup["stackup"]["strata"].as_array_mut().unwrap();
+    strata[0]["base_copper"] = json!({"thickness_nm":18_000});
+    (strata[0]["thickness_nm"], strata[0]["thickness_basis"]) = (json!(35_000), json!("minimum"));
+    strata[1]["construction"] = json!({"kind":"prepreg","plies":[known, ply(9)]});
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":s.revision()})).unwrap();
+    let report = export(&mut s);
+    let document = Document::parse(text(&report)).unwrap();
+    check_references(&document);
+    let texts: Vec<_> = all(&document, "Property").into_iter().filter_map(|property| property.attribute("text")).collect();
+    assert_eq!(
+        texts,
+        [
+            "Base foil thickness 0.018 mm",
+            "The finished thickness is a minimum",
+            "Ply 1: Bond sheet, Example, glass 1080, resin 62.5%, 0.075 mm",
+            "Ply 2: not specified"
+        ]
+    );
+    let loose = report["findings"].as_array().unwrap().iter().find(|finding| finding["kind"] == "unknown_tolerance").unwrap();
+    assert_eq!(loose["count"], 1);
+}
+
 /// Stackup requirements the file cannot state are reported.
 #[test]
 fn unwritten_stackup_requirements_are_reported() {
