@@ -9,7 +9,7 @@ use pcbcraft_engine::{decoupling::EDIT, persistence::encode_documents};
 fn open<'a>() -> (Harness<'a, PcbApp>, Vec<String>) {
     let mut h = routable();
     h.state_mut().preferences.units = Unit::Mm;
-    let parts: Vec<_> = h.state().session.project().unwrap().symbols().iter().map(|symbol| format!("component-{}", symbol.component)).collect();
+    let parts: Vec<_> = h.state().session.project().unwrap().symbols().iter().map(|symbol| symbol.component_id()).collect();
     let revision = h.state().session.revision();
     let tie = json!([{"capacitor":parts[0],"part":parts[1],"pins":["1"],"max_distance_nm":1_000_000}]);
     h.state_mut().run(EDIT, &json!({"ties":tie,"expected_revision":revision}));
@@ -86,7 +86,7 @@ fn ties_are_taken_away_and_bad_distances_refused() {
 fn different_limits_are_kept_until_edited() {
     let mut h = routable();
     h.state_mut().preferences.units = Unit::Mm;
-    let parts: Vec<_> = h.state().session.project().unwrap().symbols().iter().map(|symbol| format!("component-{}", symbol.component)).collect();
+    let parts: Vec<_> = h.state().session.project().unwrap().symbols().iter().map(|symbol| symbol.component_id()).collect();
     let revision = h.state().session.revision();
     let ties = json!([
         {"capacitor":parts[0],"part":parts[1],"pins":["1"],"max_distance_nm":1_000_000},
