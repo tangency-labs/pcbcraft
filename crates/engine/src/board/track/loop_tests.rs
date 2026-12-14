@@ -3264,7 +3264,7 @@ fn an_unrelated_arc_does_not_stop_loop_removal() {
 
     let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(pads[0], pads[1], -4 * MM), false);
     assert_eq!(ids(&report, "removed_tracks"), sorted(old));
-    assert_eq!(ids(&report, "removed_arcs"), []);
+    assert_eq!(ids(&report, "removed_arcs"), Vec::<Uuid>::new());
     assert_eq!(all_arcs(&s), arcs);
 }
 
