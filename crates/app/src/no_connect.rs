@@ -615,20 +615,19 @@ impl PcbApp {
                         {
                             remove = Some(target.clone());
                         }
-                        match waiver {
-                            Some(Waiver::Add(id)) => {
-                                if controls::named_button(ui, input.is_some(), "Waive…", waiver_target("waive", id)).clicked()
-                                    && let (Some(source), Some(report)) = (input, current_report)
-                                {
+                        let Some(waiver) = waiver else { return };
+                        let (name, action, id) = match waiver {
+                            Waiver::Add(id) => ("Waive…", "waive", id),
+                            Waiver::Remove(id) => ("Remove waiver", "remove_waiver", id),
+                        };
+                        if controls::named_button(ui, input.is_some(), name, waiver_target(action, id)).clicked() {
+                            match (waiver, input, current_report) {
+                                (Waiver::Add(_), Some(source), Some(report)) => {
                                     waive = Some(erc_waivers::Draft::new(source, report, id.clone(), summary.clone()));
                                 }
+                                (Waiver::Add(_), ..) => {}
+                                (Waiver::Remove(_), ..) => unwaive = Some(id.clone()),
                             }
-                            Some(Waiver::Remove(id)) => {
-                                if controls::named_button(ui, input.is_some(), "Remove waiver", waiver_target("remove_waiver", id)).clicked() {
-                                    unwaive = Some(id.clone());
-                                }
-                            }
-                            None => {}
                         }
                     });
                 }

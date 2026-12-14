@@ -1237,7 +1237,9 @@ fn an_erc_finding_is_waived_with_a_reason_and_restored() {
 
     // Marking the pin ends its finding, so the waiver restored by Undo has nothing to accept.
     h.state_mut().run("edit.undo", &json!({}));
+    h.run();
     click(&mut h, "Run again");
+    h.run();
     h.get_by_label("Waived: 1 · Stale waivers: 0");
     let target = h.state().session.erc_report().unwrap().0.waived[0].finding.clone();
     let pcbcraft_engine::erc::waivers::Finding::Pin(finding) = target else { panic!("a pin was waived") };
@@ -1246,6 +1248,7 @@ fn an_erc_finding_is_waived_with_a_reason_and_restored() {
     assert_eq!(h.state().message, None);
     h.run();
     click(&mut h, "Run again");
+    h.run();
     h.get_by_label("Waived: 0 · Stale waivers: 1");
     h.get_by_label("Waived finding no longer found · J1 pin 2 · Unconnected pin · Spare pin");
 }
