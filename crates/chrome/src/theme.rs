@@ -60,9 +60,8 @@ pub const WIRE_CURSOR_GAP: f32 = 3.0;
 pub const WIRE_CURSOR_TARGET_RADIUS: f32 = 7.0;
 /// Radius of the dot marking the snapped free point under the wiring crosshair, in logical points.
 pub const WIRE_CURSOR_SNAP_RADIUS: f32 = 2.0;
-/// Radius in logical points of a connected branch dot, kept visible at every canvas zoom.
-/// Its eight-point diameter distinguishes a connection from a plain wire crossing.
-pub const SCHEMATIC_JUNCTION_RADIUS: f32 = 4.0;
+/// Radius of a connected branch dot as a multiple of the drawn wire width.
+pub const SCHEMATIC_JUNCTION_RADIUS_RATIO: f32 = 1.25;
 /// Half the side of the open square on an unconnected wire end.
 pub const SCHEMATIC_DANGLING_HALF_SIZE: f32 = 2.5;
 /// Radius of the ring marking where Slice will split a wire.
@@ -352,25 +351,25 @@ impl Tokens {
     /// The dark palette using the same layout metrics as the light theme.
     pub const fn dark() -> Self {
         let mut t = Self::light();
-        t.app_bar = Color32::from_rgb(28, 31, 38);
-        t.app_bar_tab = Color32::from_rgb(53, 59, 71);
-        t.ribbon_tab_text = Color32::from_rgb(170, 206, 247);
-        t.panel = Color32::from_rgb(39, 43, 52);
-        t.panel_header = Color32::from_rgb(47, 52, 62);
-        t.border = Color32::from_rgb(63, 69, 82);
-        t.text = Color32::from_rgb(222, 226, 232);
-        t.text_dim = Color32::from_rgb(148, 155, 168);
-        t.accent = Color32::from_rgb(58, 136, 238);
-        t.accent_soft = Color32::from_rgb(42, 70, 110);
-        t.hover = Color32::from_rgb(54, 61, 74);
-        t.field = Color32::from_rgb(30, 34, 41);
-        t.error = Color32::from_rgb(240, 110, 110);
-        t.canvas = Color32::from_rgb(46, 52, 64);
+        t.app_bar = Color32::from_rgb(35, 37, 39);
+        t.app_bar_tab = Color32::from_rgb(57, 62, 64);
+        t.ribbon_tab_text = Color32::from_rgb(232, 242, 255);
+        t.panel = Color32::from_rgb(48, 51, 53);
+        t.panel_header = Color32::from_rgb(59, 63, 65);
+        t.border = Color32::from_rgb(81, 87, 90);
+        t.text = Color32::from_rgb(240, 242, 241);
+        t.text_dim = Color32::from_rgb(177, 186, 185);
+        t.accent = Color32::from_rgb(48, 133, 232);
+        t.accent_soft = Color32::from_rgb(24, 63, 111);
+        t.hover = Color32::from_rgb(67, 75, 75);
+        t.field = Color32::from_rgb(37, 40, 41);
+        t.error = Color32::from_rgb(255, 128, 128);
+        t.canvas = Color32::from_rgb(59, 62, 64);
         t.backdrop = t.canvas;
-        t.canvas_ink = Color32::from_rgb(148, 155, 168);
-        t.canvas_grid = Color32::from_rgb(85, 93, 108);
-        t.symbol_body = Color32::from_rgb(80, 74, 52);
-        t.schematic_paper = Color32::from_rgb(32, 36, 45);
+        t.canvas_ink = Color32::from_rgb(181, 189, 188);
+        t.canvas_grid = Color32::from_rgb(100, 106, 109);
+        t.symbol_body = Color32::from_rgb(100, 89, 55);
+        t.schematic_paper = Color32::from_rgb(43, 46, 48);
         t.schematic_wire = Color32::from_rgb(111, 210, 160);
         t.schematic_no_connect = Color32::from_rgb(110, 175, 255);
         t.schematic_highlight = Color32::from_rgb(240, 192, 106);
@@ -388,8 +387,8 @@ impl Tokens {
         t.with_home(true).with_dialogs(true)
     }
 
-    /// Derive the paged window colours from the palette. In dark these land on SolidCraft's own
-    /// dialog values; in light the bands sit between the panel and its header, on a white body.
+    /// Derive the paged window colours from the palette. Dark dialogs use the panel and header directly.
+    /// Light dialogs use intermediate bands on a white body.
     /// Selection uses the same accent pair as menus and the ribbon tab.
     pub const fn with_dialogs(mut self, dark: bool) -> Self {
         self.dialog_body = if dark { self.panel } else { self.field };
@@ -412,9 +411,9 @@ impl Tokens {
         self.file_border = self.border;
         // Captions sit on cards and tinted tiles, so they lean further toward the text than `text_dim`.
         self.file_dim = mix(self.text_dim, self.text, 0.35);
-        self.file_rail = if dark { mix(self.accent, self.app_bar, 0.45) } else { mix(self.accent, self.text, 0.15) };
+        self.file_rail = if dark { mix(self.accent, self.app_bar, 0.62) } else { mix(self.accent, self.text, 0.15) };
         // The light rail is already near the accent, so its hover deepens instead of brightening.
-        self.file_rail_hover = if dark { mix(self.file_rail, self.accent, 0.25) } else { mix(self.file_rail, self.text, 0.2) };
+        self.file_rail_hover = if dark { mix(self.file_rail, self.accent, 0.14) } else { mix(self.file_rail, self.text, 0.2) };
         self.file_rail_ink = if dark { self.text } else { self.panel };
         self.file_primary = self.accent_soft;
         self.file_primary_ink = self.ribbon_tab_text;
@@ -449,6 +448,11 @@ impl Tokens {
         self
     }
 
+    /// Keep the active tab underline visible against its fill across app bar palettes.
+    pub(crate) fn tab_indicator(&self) -> Color32 {
+        legible_on(self.accent, &[self.app_bar_tab], 3.0)
+    }
+
     /// The palette for a widget drawn in `ui`: [`Self::on_app_bar`] inside the app bar's own
     /// `Ui` tree ([`crate::shell::in_app_bar`]), else [`Self::get`]. Menus, dropdown lists and
     /// tooltips opened from the bar are separate root `Ui`s, so they get the body palette.
@@ -461,7 +465,12 @@ impl Tokens {
     /// The schematic canvas draws with it, so field text, wires, highlights and selection keep
     /// colours chosen for that canvas rather than a theme's interface text and accent.
     pub fn plain() -> Self {
-        if is_dark() { Self::dark() } else { Self::light() }
+        if is_dark() {
+            // Keep the original drawing selection colour independent of the UI accent.
+            Self { accent: Color32::from_rgb(58, 136, 238), ..Self::dark() }
+        } else {
+            Self::light()
+        }
     }
 
     /// The palette the schematic and symbol drawings use: [`Self::plain`] under PCBcraft's own
@@ -767,6 +776,49 @@ pub fn install_themes() {
     solidcraft_look::themes::install();
 }
 
+/// Use the same dark surfaces in shared controls, Home and the theme preview.
+pub(crate) fn shared_dark() -> solidcraft_theme::Tokens {
+    let t = Tokens::dark();
+    let mut shared = solidcraft_theme::Tokens {
+        app_bar: t.app_bar,
+        app_bar_text: t.text,
+        app_bar_separator: t.border,
+        app_bar_tab_active: t.app_bar_tab,
+        toolbar: t.panel,
+        control_fill: t.field,
+        panel: t.panel,
+        panel_header: t.panel_header,
+        field: t.field,
+        hover: t.hover,
+        border: t.border,
+        text: t.text,
+        text_dim: t.text_dim,
+        dialog_body: t.dialog_body,
+        dialog_footer: t.dialog_footer,
+        dialog_rule: t.dialog_rule,
+        dialog_bg: t.panel_header,
+        dialog_border: t.border,
+        form_ink: t.text,
+        form_dim: t.form_dim,
+        file_background: t.file_background,
+        file_surface: t.file_surface,
+        file_border: t.file_border,
+        file_dim: t.file_dim,
+        ..solidcraft_theme::Tokens::dark()
+    }
+    .with_accent(t.accent, true);
+    shared.accent_soft = t.accent_soft;
+    shared.selected_bg = t.selected_bg;
+    shared.selected_ink = t.ribbon_tab_text;
+    shared.file_rail = t.file_rail;
+    shared.file_rail_hover = t.file_rail_hover;
+    shared.file_rail_ink = t.file_rail_ink;
+    shared.file_primary = t.file_primary;
+    shared.file_primary_ink = t.file_primary_ink;
+    shared.file_primary_border = t.file_primary_border;
+    shared
+}
+
 /// Switch to the dark or light palette and style the widgets to match. Call it when the choice
 /// changes, not every frame: it asks for a repaint.
 pub fn apply(ctx: &egui::Context, dark: bool) {
@@ -783,7 +835,8 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool, theme: Option<&ThemeFile>) {
     let icons = theme.and_then(|theme| theme_files::resolve_icon_palette(theme, &Default::default()));
     DARK.set(dark);
     solidcraft_theme::set_dark(dark);
-    solidcraft_theme::set_custom(resolved.map(|tokens| solidcraft_theme::Custom { dark, tokens }));
+    let shared = resolved.or_else(|| dark.then(shared_dark));
+    solidcraft_theme::set_custom(shared.map(|tokens| solidcraft_theme::Custom { dark, tokens }));
     // The shared renderer's icons and PCBcraft's own ribbon icons take the same palette.
     solidcraft_ui_kit::icons::set_theme_palette(icons.map(|palette| (dark, palette)));
     let themed = resolved.map(|tokens| Tokens::themed(dark, &tokens).with_icon_palette(icons.as_ref()));
@@ -823,6 +876,7 @@ mod tests {
             for surface in [t.panel, t.panel_header, t.field, t.app_bar, t.app_bar_tab] {
                 assert!(contrast(t.text, surface) >= 4.5);
             }
+            assert!(contrast(t.tab_indicator(), t.app_bar_tab) >= 3.0);
             assert!(contrast(t.text, t.accent_soft) >= 4.5);
             assert!(contrast(t.ribbon_tab_text, t.accent_soft) >= 4.5);
             assert!(contrast(t.text_dim, t.panel) >= 4.5);
@@ -998,11 +1052,21 @@ mod tests {
         assert_eq!(Tokens::get().panel, resolved.panel);
         assert_eq!(solidcraft_theme::Tokens::get().panel, resolved.panel);
         assert_eq!(ctx.global_style().visuals.panel_fill, resolved.panel);
-        assert_eq!(Tokens::plain(), Tokens::dark(), "the canvas keeps the plain palette of the base");
+        assert_eq!(Tokens::plain().canvas, Tokens::dark().canvas);
         assert_eq!(row_ink(false, Color32::BLACK), Color32::BLACK, "an unselected row keeps its ink");
         assert_ne!(Tokens::get().panel, Tokens::plain().panel);
         apply(&ctx, true);
         assert_eq!(Tokens::get(), Tokens::dark());
+        let shared = solidcraft_theme::Tokens::get();
+        let t = Tokens::get();
+        assert_eq!((shared.panel, shared.accent, shared.selected_bg), (t.panel, t.accent, t.selected_bg));
+        assert_eq!((shared.toolbar, shared.control_fill), (t.panel, t.field));
+        assert_eq!((shared.file_rail, shared.file_primary_border), (t.file_rail, t.file_primary_border));
+        assert_eq!(shared.file_primary_border, shared.accent);
+        assert_eq!(shared.file_primary, shared.selected_bg);
+        assert_eq!(Tokens::drawing().accent, Color32::from_rgb(58, 136, 238));
+        assert_ne!(Tokens::drawing().accent, t.accent);
+        apply(&ctx, false);
         assert_eq!(solidcraft_theme::custom(), None);
     }
 

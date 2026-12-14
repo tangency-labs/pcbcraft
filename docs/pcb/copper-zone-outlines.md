@@ -130,9 +130,12 @@ wider copper and inside corners are unchanged. Thermal spokes narrower than the
 minimum width are removed as well, so keep the spoke width at least as large.
 Copper exactly as wide as the minimum width is kept; at an odd width in
 nanometres, copper 1 nm narrower is kept too. Where such copper leaves
-the geometry kernel too thin a core to work with, that island is trimmed with a
-radius up to 3 µm smaller, so copper up to 6 µm narrower than the width can
-also stay there.
+the geometry kernel too thin a core to work with, that part of the island is
+trimmed with a radius up to 3 µm smaller, so copper up to 6 µm narrower than
+the width can also stay there. Holes far enough apart not to
+affect each other are handled separately, so a large island with many holes can
+be trimmed as long as each part is within the geometry kernel's limits. An
+island that cannot be divided this way is trimmed as a whole, under the same limits.
 A thermal zone whose minimum width exceeds its spoke width is still accepted,
 but Properties shows a warning beside the field and fill inspection lists it
 under the zone's `warnings` with reason `min_width_exceeds_spoke_width`. The

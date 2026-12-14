@@ -469,7 +469,8 @@ these types and functions for existing callers, while keeping display-only
 labels, readouts and the unit button. New human-readable callers can depend on
 `pcbcraft-units` directly without chrome or a view's display preference. A typed
 suffix overrides the explicitly supplied default unit; bare human-entered values
-require that default. The extraction preserves syntax, rounding, representable
+require that default. Arithmetic in a typed length (#1417) is evaluated in the same parser and
+rounded once, at the end. The extraction preserves syntax, rounding, representable
 precision and overflow errors. Board Properties footprint X/Y, track width and
 via pad/drill fields use the same parser (#281): they show exact editable text,
 never re-enter untouched text, and refuse unknown units or values outside the

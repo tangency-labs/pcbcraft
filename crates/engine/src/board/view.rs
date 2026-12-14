@@ -654,7 +654,16 @@ impl<'a> BoardView<'a> {
 
     /// Project physical pads, their owned copper artwork, and holes without technical graphics.
     pub(super) fn footprints_for_copper(self) -> impl Iterator<Item = FootprintView<'a>> {
-        self.resolve_footprints(self.project.board.footprints().iter(), ProjectionArtwork::PadCopper)
+        self.copper_of(self.project.board.footprints().iter())
+    }
+
+    /// [`Self::footprints_for_copper`] for some of this board's placements. They share one
+    /// accepted-net index, which is not built when there are none.
+    pub(super) fn copper_of<'s>(self, placements: impl Iterator<Item = &'a super::Footprint> + 's) -> impl Iterator<Item = FootprintView<'a>> + 's
+    where
+        'a: 's,
+    {
+        self.resolve_footprints(placements, ProjectionArtwork::PadCopper)
     }
 
     /// Resolve a bounded placement range without constructing skipped footprint graphics.
