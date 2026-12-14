@@ -1275,12 +1275,17 @@ mod tests {
         assert_eq!(canonical_key("Ctrl+NotAKey"), None);
         assert_eq!(canonical_key(&"A".repeat(MAX_KEY_BYTES + 1)), None);
 
-        // Platform chord formatting via solidcraft_ui_kit::chord_label_for_platform.
+        // Platform chord formatting via pcbcraft_chrome::chord_label_for_platform.
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Shift+S", true), "Cmd+Shift+S");
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Alt+Backspace", true), "Option+Backspace");
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Cmd+K", true), "Ctrl+Cmd+K");
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Shift+S", false), "Ctrl+Shift+S");
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Alt+Backspace", false), "Alt+Backspace");
+        // Punctuation keys show their character.
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Slash", false), "Ctrl+/");
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Slash", true), "Cmd+/");
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Period", false), ".");
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Plus", false), "Ctrl+Plus");
     }
 
     #[test]
