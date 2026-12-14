@@ -1,8 +1,5 @@
 //! Waiving a design check finding from the DRC card, by name as a live client does.
-use super::{
-    assembly_export::{live_click, live_harness},
-    *,
-};
+use super::{assembly_export::live_click, board_tracks::routable, *};
 use pcbcraft_engine::persistence::encode_documents;
 
 /// Let the checker finish through ordinary frames.
@@ -26,9 +23,12 @@ fn counts(h: &Harness<'_, PcbApp>) -> (usize, usize, usize) {
 /// waiver counts it again, each in one Undo step; Cancel changes nothing.
 #[test]
 fn a_finding_is_waived_with_a_reason_and_restored() {
-    let mut h = live_harness();
-    click(&mut h, "Choose workspace");
-    click(&mut h, "PCB Layout");
+    // This board has an unrouted connection and no outline.
+    let mut h = routable();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
     click_tab(&mut h, "Analyze");
     click(&mut h, "Run design rules check");
     finish(&mut h);
