@@ -22,6 +22,8 @@ Each capacitor has at most one tie. Nothing is tied automatically.
    supply pins are chosen already. With several capacitors, each one gets the supply pins on its own net.
 4. Enter a **Max distance**, or leave it blank to use the **Default distance**, which applies to
    every tie in the project without its own.
+   **Mixed** means that the capacitors have different distances. They keep them unless you enter a
+   new one.
 
 The list shows how far each capacitor is now. **OK** stores the ties in one undo step. Part
 **None** removes them.

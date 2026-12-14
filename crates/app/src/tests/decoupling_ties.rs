@@ -14,14 +14,19 @@ fn open<'a>() -> (Harness<'a, PcbApp>, Vec<String>) {
     let tie = json!([{"capacitor":parts[0],"part":parts[1],"pins":["1"],"max_distance_nm":1_000_000}]);
     h.state_mut().run(EDIT, &json!({"ties":tie,"expected_revision":revision}));
     assert_eq!(h.state().message, None);
+    open_form(&mut h);
+    (h, parts)
+}
+
+/// Select every part and open the form from the Modify menu.
+fn open_form(h: &mut Harness<'_, PcbApp>) {
     let ids = h.state().session.project().unwrap().boards().next().unwrap().footprints().map(|footprint| footprint.id).collect();
     h.state_mut().views.active.board.selection = ids;
     h.run();
-    click(&mut h, "Modify menu");
-    click(&mut h, "Decoupling…");
+    click(h, "Modify menu");
+    click(h, "Decoupling…");
     assert!(matches!(h.state().dialog, Dialog::Decoupling(_)));
     h.run();
-    (h, parts)
 }
 
 fn enter(h: &mut Harness<'_, PcbApp>, field: &str, text: &str) {
@@ -73,6 +78,38 @@ fn ties_are_taken_away_and_bad_distances_refused() {
     h.get_by_label("Not tied");
     click(&mut h, "OK");
     assert!(h.state().session.project().unwrap().decoupling().is_empty());
+}
+
+/// Capacitors with different limits and parts keep them while another field is edited, and an
+/// edited limit goes to the ties they have.
+#[test]
+fn different_limits_are_kept_until_edited() {
+    let mut h = routable();
+    h.state_mut().preferences.units = Unit::Mm;
+    let parts: Vec<_> = h.state().session.project().unwrap().symbols().iter().map(|symbol| format!("component-{}", symbol.component)).collect();
+    let revision = h.state().session.revision();
+    let ties = json!([
+        {"capacitor":parts[0],"part":parts[1],"pins":["1"],"max_distance_nm":1_000_000},
+        {"capacitor":parts[1],"part":parts[0],"pins":["2"],"max_distance_nm":2_000_000},
+    ]);
+    h.state_mut().run(EDIT, &json!({"ties":ties,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let stored = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().decoupling().ties.clone();
+    let before = stored(&h);
+
+    open_form(&mut h);
+    enter(&mut h, "Default distance (mm)", "20");
+    click(&mut h, "OK");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!((stored(&h), h.state().session.project().unwrap().decoupling().max_distance_nm), (before.clone(), Some(20_000_000)));
+
+    open_form(&mut h);
+    enter(&mut h, "Max distance (mm)", "3");
+    click(&mut h, "OK");
+    let after = stored(&h);
+    assert!(after.iter().all(|tie| tie.max_distance_nm == Some(3_000_000)), "{after:?}");
+    let target = |ties: &[pcbcraft_engine::decoupling::Tie]| ties.iter().map(|tie| (tie.capacitor, tie.part, tie.pins.clone())).collect::<Vec<_>>();
+    assert_eq!(target(&after), target(&before));
 }
 
 /// Without a capacitor in the selection there is nothing to tie.

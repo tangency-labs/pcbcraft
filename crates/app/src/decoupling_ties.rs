@@ -29,6 +29,8 @@ struct Capacitor {
     choices: Vec<Choice>,
     /// Its stored tie: the part and the pins.
     tie: Option<(String, Vec<String>)>,
+    /// The tie's own limit.
+    limit_nm: Option<i64>,
 }
 
 impl Capacitor {
@@ -55,6 +57,10 @@ pub(super) struct Edit {
     pins: Vec<String>,
     /// The ties' own limit; blank for the default.
     limit: String,
+    /// The capacitors have different limits, and each keeps its own until the field is edited.
+    mixed: bool,
+    /// The limit field was edited.
+    limit_edited: bool,
     default_limit: String,
     /// The request the preview is for.
     key: Option<Value>,
@@ -107,10 +113,24 @@ impl Edit {
     }
 
     /// The command parameters the fields describe, without revision, or why there are none.
+    /// Without a chosen part, an edited limit applies to the ties the capacitors already have.
     fn request(&self) -> Result<Value, String> {
         let limit = optional_length(&self.limit, self.unit, "Max distance")?;
         let mut params = json!({"default_max_distance_nm":optional_length(&self.default_limit, self.unit, "Default distance")?});
         match self.part.as_str() {
+            "" if self.limit_edited => {
+                let ties: Vec<_> = self
+                    .capacitors
+                    .iter()
+                    .filter_map(|capacitor| Some((capacitor, capacitor.tie.as_ref()?)))
+                    .map(|(capacitor, (part, pins))| json!({"capacitor":capacitor.id,"part":part,"pins":pins,"max_distance_nm":limit}))
+                    .collect();
+                if !ties.is_empty() {
+                    params["ties"] = json!(ties);
+                } else if limit.is_some() {
+                    return Err("Choose a part.".into());
+                }
+            }
             "" => {}
             NONE => {
                 let tied: Vec<_> = self.capacitors.iter().filter(|capacitor| capacitor.tie.is_some()).map(|capacitor| &capacitor.id).collect();
@@ -121,10 +141,13 @@ impl Edit {
             part => {
                 let single = self.capacitors.len() == 1;
                 let pins = |capacitor: &Capacitor| if single { Some(self.pins.clone()) } else { capacitor.pins(part) };
+                let own = |capacitor: &Capacitor| if self.mixed { capacitor.limit_nm } else { limit };
                 let ties: Vec<_> = self
                     .capacitors
                     .iter()
-                    .filter_map(|capacitor| Some(json!({"capacitor":capacitor.id,"part":part,"pins":pins(capacitor)?,"max_distance_nm":limit})))
+                    .filter_map(|capacitor| {
+                        Some(json!({"capacitor":capacitor.id,"part":part,"pins":pins(capacitor)?,"max_distance_nm":own(capacitor)}))
+                    })
                     .collect();
                 if single && self.pins.is_empty() {
                     return Err("Choose at least one pin.".into());
@@ -198,13 +221,12 @@ impl PcbApp {
         let Some(project) = self.session.project().filter(|_| !selected.is_empty()) else { return };
         let ties = project.decoupling();
         let ids: Vec<String> = selected.iter().map(|(id, _)| id.clone()).collect();
-        let mut limits = Vec::new();
         let capacitors: Vec<_> = selected
             .into_iter()
             .zip(decoupling::choices(project, &ids))
             .map(|((id, reference), mut choices)| {
                 let stored = ties.ties.iter().find(|tie| format!("component-{}", tie.capacitor) == id);
-                limits.push(stored.and_then(|tie| tie.max_distance_nm));
+                let limit_nm = stored.and_then(|tie| tie.max_distance_nm);
                 let tie = stored.map(|tie| (format!("component-{}", tie.part), tie.pins.clone()));
                 if let Some((part, pins)) = &tie
                     && !choices.iter().any(|choice| choice.part == *part)
@@ -215,7 +237,7 @@ impl PcbApp {
                         choices.push(Choice { part: part.clone(), reference, pins: pins.iter().map(pin).collect() });
                     }
                 }
-                Capacitor { id, reference, choices, tie }
+                Capacitor { id, reference, choices, tie, limit_nm }
             })
             .collect();
         let offered = |part: &&String| capacitors.iter().any(|capacitor| capacitor.choices.iter().any(|choice| choice.part == **part));
@@ -224,7 +246,8 @@ impl PcbApp {
         let part = others.iter().find(offered).or(tied.filter(offered)).cloned().unwrap_or_default();
         let unit = self.preferences.units;
         let text = |limit: Option<i64>| limit.map_or_else(String::new, |limit| units::edit_label(limit, unit));
-        let shared = limits.first().copied().flatten().filter(|first| limits.iter().all(|limit| *limit == Some(*first)));
+        let first = capacitors.first().and_then(|capacitor| capacitor.limit_nm);
+        let mixed = capacitors.iter().any(|capacitor| capacitor.limit_nm != first);
         let mut edit = Edit {
             view: self.views.active.id(),
             revision: self.session.revision(),
@@ -232,7 +255,9 @@ impl PcbApp {
             unit,
             part,
             pins: Vec::new(),
-            limit: text(shared),
+            limit: text(first.filter(|_| !mixed)),
+            mixed,
+            limit_edited: false,
             default_limit: text(ties.max_distance_nm),
             key: None,
             preview: Err(String::new()),
@@ -355,8 +380,12 @@ fn fields(ui: &mut Ui, edit: &mut Edit, scope: &str) {
         properties::named_multi_choice(ui, "Pins", (scope, "pins"), &mut edit.pins, &options, &format!("{scope}:pins"));
     }
     let symbol = edit.unit.symbol();
-    properties::named_text(ui, &format!("Max distance ({symbol})"), &mut edit.limit, format!("{scope}:limit"))
-        .on_hover_text("Blank uses the default distance.");
+    let hint = if edit.mixed { "Mixed" } else { "" };
+    let limit = properties::text_hint(ui, &format!("Max distance ({symbol})"), &mut edit.limit, hint);
+    automation::publish(ui, &limit, format!("{scope}:limit"));
+    if limit.on_hover_text("Blank uses the default distance.").changed() {
+        (edit.mixed, edit.limit_edited) = (false, true);
+    }
     properties::named_text(ui, &format!("Default distance ({symbol})"), &mut edit.default_limit, format!("{scope}:default"))
         .on_hover_text("For every tie in the project without its own distance. Blank for no limit.");
 }
