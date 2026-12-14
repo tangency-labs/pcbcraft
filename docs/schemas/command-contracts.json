@@ -10644,8 +10644,14 @@
                         "pattern": "^footprint-[1-9][0-9]*$",
                         "type": "string"
                       },
+                      "source_reference": {
+                        "type": "string"
+                      },
                       "target": {
                         "pattern": "^footprint-[1-9][0-9]*$",
+                        "type": "string"
+                      },
+                      "target_reference": {
                         "type": "string"
                       }
                     },
