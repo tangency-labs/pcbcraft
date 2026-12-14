@@ -1013,7 +1013,10 @@ bounds (pads, courtyard and fabrication outlines, not silkscreen): **Align to Le
 **Vertically** keeps the physical outermost parts fixed and makes the gaps between
 them equal to nanometer precision. Overlapping selections are refused if distribution
 would move an outermost part or change the selection's span. Each is one
-undo step. With one footprint selected, Properties edits its **X**, **Y** and
+undo step. With exactly two selected, **Swap Parts** exchanges their positions, rotations
+and sides in one undo step: each part's origin lands where the other's was. Attached track
+ends follow their pads as in a move, so a swap that would join two nets is refused, and so
+is one with a locked part. With one footprint selected, Properties edits its **X**, **Y** and
 **Rotation** exactly (in the display units and whole degrees) and switches its **Side**
 between Top and Bottom; each change is one undo step through the same transform command
 as M, R and F, keeping the other values. **F** (or **Layout → Modify → Flip**) moves the hovered or selected
