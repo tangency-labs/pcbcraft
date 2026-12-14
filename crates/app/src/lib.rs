@@ -2333,11 +2333,7 @@ impl PcbApp {
                         }));
                     }
                     if self.views.active.board.tracks.pair.tool {
-                        ui.label(dim(if self.views.active.board.tracks.pair.routing() {
-                            "Route pair · Click to fix a vertex · Click an end pad of the pair to finish there · / flip · O offset · . , radius · V via pair · Backspace undo · Enter or End finish · Esc cancel"
-                        } else {
-                            "Route pair · Click a pad of a saved differential pair · Esc cancel"
-                        }));
+                        ui.label(dim(self.views.active.board.tracks.pair.prompt(&self.keymap)));
                     }
                     if let Some(status) = self.views.active.board.tracks.preparation_status() {
                         ui.label(dim(status));
