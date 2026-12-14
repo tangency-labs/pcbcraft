@@ -16,6 +16,13 @@ fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
     h.run();
 }
 
+/// Whether the open form lets the user choose the sheets.
+fn offers_sheets(h: &mut Harness<'_, PcbApp>) -> bool {
+    let ctx = h.ctx.clone();
+    let found = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":"dialog:schematic_pdf:sheets"})).unwrap();
+    !found["handles"].as_array().unwrap().is_empty()
+}
+
 /// What the command returns for `params`.
 fn command(h: &mut Harness<'_, PcbApp>, params: Value) -> (String, Vec<u8>) {
     let reply = h.state_mut().session.execute(pcbcraft_engine::schematic_pdf::EXPORT_PDF, &params).unwrap();
@@ -41,7 +48,7 @@ fn the_file_menu_exports_all_sheets_or_the_open_one() {
     h.run();
     click(&mut h, "File");
     click_handle(&mut h, "file:export_schematic_pdf");
-    assert!(h.query_by_label("Sheets").is_none(), "one sheet leaves nothing to choose");
+    assert!(!offers_sheets(&mut h), "one sheet leaves nothing to choose");
     click_handle(&mut h, "dialog:schematic_pdf:cancel");
     assert!(matches!(h.state().dialog, Dialog::None));
     assert!(h.state().fabrication_exports.captured_file.is_none());
@@ -52,6 +59,7 @@ fn the_file_menu_exports_all_sheets_or_the_open_one() {
     let expected = command(&mut h, json!({}));
     click(&mut h, "File");
     click_handle(&mut h, "file:export_schematic_pdf");
+    assert!(offers_sheets(&mut h));
     click_handle(&mut h, "dialog:schematic_pdf:ok");
     assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
     assert_eq!(saved(&mut h), expected);
