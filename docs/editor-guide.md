@@ -722,8 +722,10 @@ exclusion prevents new placement. With reviewed board updates enabled, excluding
 an existing placement stages its removal for Apply; otherwise remove its footprint before excluding
 its component. **Exclude from bill of materials** leaves the part out of both
 [BOM files](manufacturing/bom-and-placement.md) and **Exclude from pick-and-place files** out of
-the placement file only; the
-simulation flag is retained intent for a future consumer.
+the placement file only. **Exclude from simulation** leaves the part's model out of
+[Simulation](schematic/simulation.md) while its wires still define their nets. Power symbols
+such as GND and VCC still join their nets with this setting enabled, and GND can still set the
+reference net.
 
 **Reset changes** discards the compact draft, and **Cancel** discards the
 expanded draft. Attached wires follow coordinate changes through the same contact
@@ -1013,7 +1015,10 @@ bounds (pads, courtyard and fabrication outlines, not silkscreen): **Align to Le
 **Vertically** keeps the physical outermost parts fixed and makes the gaps between
 them equal to nanometer precision. Overlapping selections are refused if distribution
 would move an outermost part or change the selection's span. Each is one
-undo step. With one footprint selected, Properties edits its **X**, **Y** and
+undo step. With exactly two selected, **Swap Parts** exchanges their positions, rotations
+and sides in one undo step: each part's origin lands where the other's was. Attached track
+ends follow their pads as in a move, so a swap that would join two nets is refused, and so
+is one with a locked part. With one footprint selected, Properties edits its **X**, **Y** and
 **Rotation** exactly (in the display units and whole degrees) and switches its **Side**
 between Top and Bottom; each change is one undo step through the same transform command
 as M, R and F, keeping the other values. **F** (or **Layout → Modify → Flip**) moves the hovered or selected
@@ -1538,6 +1543,10 @@ one definition share its history while retaining independent navigation and
 selection. Closing a pane retains the definition and any unapplied fields.
 Definition placements currently last for the session, with the last saved project
 arrangement retained while definition panes are open.
+
+On the desktop, the picker also offers **Simulation** for a schematic view: DC, AC and
+transient analyses with current flow, probes and waveforms on the open sheet. See
+[Simulate a schematic](schematic/simulation.md).
 
 In either library canvas, select a polyline or polygon to show its vertices.
 Right-click an edge to add a vertex or right-click a corner to remove one.

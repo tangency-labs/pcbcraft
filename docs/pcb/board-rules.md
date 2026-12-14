@@ -11,7 +11,7 @@ cancelling the form changes no project data.
 | Copper clearance | 0.2 mm | Minimum spacing between different intended nets |
 | Minimum track width | 0.15 mm | Hard minimum checked against existing tracks |
 | Board edge clearance | 0.3 mm | Minimum copper-to-outline spacing |
-| Minimum annular ring | 0.1 mm | Minimum radial via copper around the drill |
+| Minimum annular ring | 0.1 mm | Minimum radial copper around the drill of a via or plated pad, or around a plated slot |
 | Minimum / maximum via diameter | 0.050001 / 10 mm | Supported outer-diameter bounds |
 | Minimum / maximum via drill | 0.05 / 9.999999 mm | Supported drill-diameter bounds |
 | Preferred track width | 0.25 mm | Initial width for upcoming routes |
