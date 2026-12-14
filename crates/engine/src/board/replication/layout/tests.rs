@@ -125,7 +125,8 @@ fn parts_and_copper_without_a_counterpart_are_listed() {
     assert_eq!((pose(&session, &ids[5]), &report["skipped_copper"]["count"]), (stands, &json!(0)));
     session.apply("edit.undo", &json!({})).unwrap();
 
-    let loose = run(&mut session, crate::ADD_TRACKS, json!({"layer":copper_layers(&session)[0],"points":[p(0, -9 * MM), p(MM, -9 * MM)]})).unwrap();
+    let layer = copper_layers(&session)[0];
+    let loose = run(&mut session, crate::ADD_TRACKS, json!({"layer":layer,"points":[p(0, -9 * MM), p(MM, -9 * MM)]})).unwrap();
     let mut more = items.clone();
     more["tracks"].as_array_mut().unwrap().push(loose["track_ids"][0].clone());
     let report = run(&mut session, COPY_BLOCK_LAYOUT, json!({"items":more,"targets":[{"parts":pairs(&ids, 1)}]})).unwrap()["block_layout"].clone();
@@ -219,13 +220,9 @@ fn tight_copies_report_their_findings() {
     assert_eq!(far["block_layout"]["clearance"]["count"], 0);
     session.apply("edit.undo", &json!({})).unwrap();
     let start = pad(&session, &ids[0], "2");
-    let neighbour = p(start.x_nm + 30 * MM, 20 * MM);
-    run(
-        &mut session,
-        crate::ADD_TRACKS,
-        json!({"layer":copper_layers(&session)[0],"points":[p(neighbour.x_nm + 600_000, neighbour.y_nm - MM), p(neighbour.x_nm + 600_000, neighbour.y_nm + MM)],"width_nm":200_000}),
-    )
-    .unwrap();
+    let edge = start.x_nm + 30 * MM + 600_000;
+    let beside = json!({"layer":copper_layers(&session)[0],"points":[p(edge, 19 * MM), p(edge, 21 * MM)],"width_nm":200_000});
+    run(&mut session, crate::ADD_TRACKS, beside).unwrap();
     let params = json!({"items":items,"targets":[{"parts":pairs(&ids, 1),"at":p(30 * MM, 20 * MM)}],"anchor":ids[0]});
     let report = run(&mut session, COPY_BLOCK_LAYOUT, params).unwrap()["block_layout"].clone();
     assert!(report["clearance"]["count"].as_u64().unwrap() >= 1, "{report:#}");
