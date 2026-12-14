@@ -35,6 +35,9 @@ pub(crate) const MAX_TARGETS: usize = 64;
 /// Most objects or findings one list of the report names; its `count` is always complete.
 const MAX_LISTED: usize = 50;
 
+/// Why a target is refused when part of its copy has no valid coordinates.
+const OUT_OF_RANGE: &str = "the copied layout would reach outside the coordinate range";
+
 /// One pair of corresponding parts, by footprint ID.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,7 +143,7 @@ struct Target {
 impl Target {
     /// Where a point of the source block goes.
     fn place(&self, point: Point) -> Result<Point, CommandError> {
-        transformed(point, self.from, self.to, self.quarter_turns)
+        transformed(point, self.from, self.to, self.quarter_turns).map_err(|_| invalid(OUT_OF_RANGE))
     }
 }
 
@@ -377,7 +380,7 @@ fn place_parts(next: &mut Project, targets: &[Target]) -> Result<Vec<u64>, Comma
             (placed.reference_offset, placed.reference_text) = (source.reference_offset, source.reference_text);
             if placed != *current {
                 if !placed.valid() {
-                    return Err(invalid("the copied layout would place a part outside the coordinate range"));
+                    return Err(invalid(OUT_OF_RANGE));
                 }
                 Arc::make_mut(&mut next.board).footprints[index] = placed;
                 moved.push(to);
