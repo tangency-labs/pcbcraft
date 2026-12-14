@@ -581,12 +581,19 @@ fn start_ends(view: BoardView<'_>, layer: Uuid, hit: Hit) -> Result<(BoardPair, 
 /// the grid laid from the start midpoint (Ctrl bypasses the grid). A click is refused on a
 /// pair pad whose partner cannot be found and on the copper of any other net's pad. Near open ends
 /// of the pair's own tracks on the route's layer, the route runs straight into them.
-fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, draft: &Draft, snap_to_grid: bool) -> (Target, Option<Refusal>) {
+fn target_at(
+    pointer: Pos2,
+    camera: &Camera,
+    rect: Rect,
+    view: BoardView<'_>,
+    draft: &Draft,
+    (snap_to_grid, pitch_nm): (bool, i64),
+) -> (Target, Option<Refusal>) {
     let free = Target::Free(grid_from(pointer, camera, rect, draft.start.midpoint(), snap_to_grid));
     let Ok(layer) = Uuid::parse_str(draft.current_layer()) else { return (free, None) };
     let hit = pad_at(pointer, camera, rect, view, layer);
     if !hit.as_ref().is_some_and(|hit| hit.over)
-        && let Some(open) = draft.open.iter().find(|open| open.layer == layer && open.under(pointer, camera, rect))
+        && let Some(open) = draft.open.iter().find(|open| open.layer == layer && open.fits(pitch_nm) && open.under(pointer, camera, rect))
     {
         return (Target::Open(*open), None);
     }
@@ -860,7 +867,7 @@ pub(super) fn interact(
             Ok((pair, start, clearance_nm)) => {
                 let points = vec![start.midpoint()];
                 state.pair.drop_draft();
-                let open = open_pairs(view, &pair, state.pair.width_nm + state.pair.gap_nm);
+                let open = open_pairs(view, &pair);
                 state.pair.draft = Some(Draft {
                     source,
                     layer: layer.to_owned(),
@@ -879,7 +886,7 @@ pub(super) fn interact(
         }
         return out;
     };
-    let (target, refusal) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
+    let (target, refusal) = target_at(pointer, camera, rect, view, draft, (snap_to_grid, state.pair.sizes().pitch_nm));
     if let Some(refusal) = refusal {
         out.error = Some(refusal.message());
         return out;
@@ -923,7 +930,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {
         let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
         // A click on a pair pad whose partner cannot be found is refused, so nothing is previewed there.
-        let (target, refusal) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
+        let (target, refusal) = target_at(pointer, camera, rect, view, draft, (snap_to_grid, state.pair.sizes().pitch_nm));
         (state.pair.target, state.pair.off_route) = match refusal {
             None => (Some(target), None),
             Some(Refusal::OffRoute(reason)) => (Some(target), Some(reason)),
@@ -1004,7 +1011,12 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         };
         let landed = !matches!(target, Target::Free(_));
         // Like the outlined pads, the open ends that the route can finish on are marked.
-        for at in draft.open.iter().filter(|open| open.layer.to_string() == draft.current_layer()).flat_map(|open| open.ends) {
+        for at in draft
+            .open
+            .iter()
+            .filter(|open| open.layer.to_string() == draft.current_layer() && open.fits(pair.sizes().pitch_nm))
+            .flat_map(|open| open.ends)
+        {
             pcbcraft_chrome::board::drawing_target(painter, camera.screen(at, rect));
         }
         for pad in [&draft.start.positive, &draft.start.negative].into_iter().chain(end.into_iter().flat_map(|end| [&end.positive, &end.negative])) {

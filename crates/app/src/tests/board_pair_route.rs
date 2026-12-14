@@ -493,6 +493,16 @@ fn a_pair_routed_from_both_sides_meets_in_the_middle() {
                 h.run();
             }
             hover_until_previewed(&mut h, p(middle + 50_000, line + 40_000));
+            // Tracks farther apart would miss the open ends, so these are no longer offered.
+            let select = |h: &mut Harness<'_, PcbApp>, gap_nm| {
+                h.state_mut().views.active.board.tracks.pair.select(crate::board_tracks::pair::Size::Gap, gap_nm).unwrap();
+                h.run();
+                let request = h.state().views.active.board.tracks.pair.requested().unwrap();
+                request["centerline"].as_array().unwrap().last().unwrap()["y_nm"] == line
+            };
+            assert!(!select(&mut h, 1_000_000));
+            assert!(select(&mut h, gap));
+            hover_until_previewed(&mut h, p(middle + 50_000, line + 40_000));
             click_board(&mut h, p(middle + 50_000, line + 40_000));
             for _ in 0..300 {
                 if h.state().session.revision() != revision {

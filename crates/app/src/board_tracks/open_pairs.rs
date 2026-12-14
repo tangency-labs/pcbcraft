@@ -2,6 +2,7 @@
 //! pair can meet them.
 use super::*;
 use pcbcraft_engine::board::track::{BoardPair, SidewaysStep};
+use std::collections::{HashMap, HashSet};
 
 /// Two open track ends side by side, one of each member, that a route can run straight into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +12,9 @@ pub(super) struct OpenPair {
     pub(super) ends: [Point; 2],
     /// The direction in which the tracks go on from there, as steps of -1, 0 or 1 on each axis.
     onward: (i64, i64),
+    /// The distance between the tracks, centre to centre, and the width of the narrower one.
+    pitch_nm: f64,
+    width_nm: f64,
 }
 
 /// How a route is to come to open ends.
@@ -55,10 +59,9 @@ fn along_and_beside(from: Point, to: Point, d: (i64, i64)) -> (i64, i64) {
     (x * d.0 + y * d.1, x * d.1 - y * d.0)
 }
 
-/// The places on any layer where both members of `pair` end in the open side by side, close enough
-/// to the route's `pitch_nm` for its tracks to run straight into them. None on a board whose copper
+/// The places on any layer where both members of `pair` end in the open side by side. None on a board whose copper
 /// nets cannot be resolved, such as one with teardrops.
-pub(super) fn open_pairs(view: BoardView<'_>, pair: &BoardPair, pitch_nm: i64) -> Vec<OpenPair> {
+pub(super) fn open_pairs(view: BoardView<'_>, pair: &BoardPair) -> Vec<OpenPair> {
     let Ok(copper) = view.copper_presentation(false) else { return Vec::new() };
     let [positive, negative] = [pair.positive, pair.negative].map(|membership| {
         let name = view.net_membership_name(membership);
@@ -73,9 +76,8 @@ pub(super) fn open_pairs(view: BoardView<'_>, pair: &BoardPair, pitch_nm: i64) -
             let (ahead, beside) = along_and_beside(a.at, b.at, a.onward);
             let scale = if a.onward.0 != 0 && a.onward.1 != 0 { std::f64::consts::SQRT_2 } else { 1. };
             let width = a.width_nm.min(b.width_nm) as f64;
-            // Where the pitches differ, each new track still has to land on the old one.
-            if ahead.abs() as f64 / scale <= width && ((beside.abs() as f64 / scale) - pitch_nm as f64).abs() <= width / 2. {
-                found.push(OpenPair { layer: a.layer, ends: [a.at, b.at], onward: a.onward });
+            if ahead.abs() as f64 / scale <= width {
+                found.push(OpenPair { layer: a.layer, ends: [a.at, b.at], onward: a.onward, pitch_nm: beside.abs() as f64 / scale, width_nm: width });
             }
         }
     }
@@ -109,6 +111,14 @@ fn open_ends(view: BoardView<'_>, on_net: impl Fn(Uuid) -> bool) -> Vec<End> {
             }
         }
     }
+    // Nearly every end lies exactly on the next item's or on a via, which a lookup tells. Only the few that
+    // are left are measured against the rest of the net.
+    let mut met: HashMap<(Uuid, i64, i64), usize> = HashMap::new();
+    for (_, end) in &ends {
+        *met.entry((end.layer, end.at.x_nm, end.at.y_nm)).or_default() += 1;
+    }
+    let on_via: HashSet<_> = vias.iter().map(|via| (via.at.x_nm, via.at.y_nm)).collect();
+    ends.retain(|(_, End { layer, at, .. })| met[&(*layer, at.x_nm, at.y_nm)] == 1 && !on_via.contains(&(at.x_nm, at.y_nm)));
     let free = |id: Uuid, end: &End| {
         let reach = |width_nm: i64| width_nm as f64 / 2.;
         let touched = tracks.iter().any(|track| {
@@ -133,6 +143,12 @@ fn open_ends(view: BoardView<'_>, on_net: impl Fn(Uuid) -> bool) -> Vec<End> {
 }
 
 impl OpenPair {
+    /// Whether tracks `pitch_nm` apart, centre to centre, run straight into these: each has to land
+    /// on the old one.
+    pub(super) fn fits(&self, pitch_nm: i64) -> bool {
+        (self.pitch_nm - pitch_nm as f64).abs() <= self.width_nm / 2.
+    }
+
     /// The point midway between the two ends, level with the one that is farther back, so both new
     /// tracks reach their end.
     pub(super) fn middle(&self) -> Point {
@@ -278,7 +294,13 @@ mod tests {
 
     /// Open ends 300 µm apart that go on downwards from around (10 mm, 5 mm).
     fn down() -> OpenPair {
-        OpenPair { layer: Uuid::nil(), ends: [p(9_850_000, 5_000_000), p(10_150_000, 5_000_000)], onward: (0, 1) }
+        OpenPair {
+            layer: Uuid::nil(),
+            ends: [p(9_850_000, 5_000_000), p(10_150_000, 5_000_000)],
+            onward: (0, 1),
+            pitch_nm: 300_000.,
+            width_nm: 200_000.,
+        }
     }
 
     /// Flipped, from pads that lie one above the other.
@@ -332,6 +354,13 @@ mod tests {
         let straight = [p(9_995_000, 1_000_000), p(9_995_000, 2_000_000)];
         let (line, steps) = down().course(&straight, &[], Approach { flipped: false, ..APPROACH });
         assert_eq!((line, steps), (vec![straight[0], straight[1], end], vec![SidewaysStep { at: 1, early: false }]));
+    }
+
+    /// The distance between new tracks may differ by half the width of the old ones.
+    #[test]
+    fn only_tracks_about_as_far_apart_fit() {
+        assert!(down().fits(300_000) && down().fits(400_000) && down().fits(200_000));
+        assert!(!down().fits(401_000) && !down().fits(199_000));
     }
 
     /// Ends that are not level meet at the one farther back.
