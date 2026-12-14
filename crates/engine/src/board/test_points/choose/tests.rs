@@ -179,6 +179,16 @@ fn a_blocked_net_moves_the_pick_in_its_way() {
     assert_eq!(survey.pick(&[1, 2], &request).len(), 1);
 }
 
+/// A connector can have more nets than a fan-out filter takes, and the form names all of them.
+#[test]
+fn many_nets_can_be_named() {
+    let mut session = routed_fixture();
+    let nets: Vec<_> = (0..MAX_NETS).map(|index| format!("N{index}")).collect();
+    let params = request(&session, "fabrication", "top", json!({"nets":nets}));
+    let error = session.execute(CHOOSE_TEST_POINTS, &params).unwrap_err().to_string();
+    assert!(error.contains("no placed pad is on a net named N0"), "{error}");
+}
+
 /// Unknown nets, missing limits and stale revisions are refused before anything changes.
 #[test]
 fn malformed_requests_are_refused() {
@@ -187,6 +197,7 @@ fn malformed_requests_are_refused() {
     for (field, value) in [
         ("nets", json!(["NO SUCH NET"])),
         ("nets", json!([])),
+        ("nets", json!((0..=MAX_NETS).map(|index| format!("N{index}")).collect::<Vec<_>>())),
         ("side", json!("both")),
         ("purpose", json!("probe")),
         ("spacing_nm", json!(-1)),

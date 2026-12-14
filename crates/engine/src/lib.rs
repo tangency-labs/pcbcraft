@@ -323,6 +323,8 @@ enum ParamKind {
     FanoutDirection,
     /// Net names that select a footprint's pads for fan-out.
     FanoutNets,
+    /// Net names that get test points, as many as a large selection of parts has.
+    TestPointNets,
     /// How far past the minimum gap a fan-out via may move from its pad.
     FanoutReach,
     Coordinate,
@@ -1022,7 +1024,8 @@ impl ParamKind {
             Self::PadAddress => board::track::pad_address_schema(),
             Self::FanoutPads => board::track::fanout::pads_schema(),
             Self::FanoutDirection => board::track::fanout::direction_schema(),
-            Self::FanoutNets => board::track::fanout::nets_schema(),
+            Self::FanoutNets => board::track::fanout::nets_schema(board::track::fanout::MAX_NET_FILTER),
+            Self::TestPointNets => board::track::fanout::nets_schema(board::test_points::choose::MAX_NETS),
             Self::FanoutReach => board::track::fanout::reach_schema(),
             Self::SymbolDefinition => json!({"type":"string","minLength":1,"maxLength":64}),
             Self::Displacement => json!({"type": "integer", "minimum": -2 * MAX_CENTER_NM, "maximum": 2 * MAX_CENTER_NM}),
@@ -1930,6 +1933,8 @@ impl ParamKind {
             Self::FanoutPads => board::track::fanout::validate_pads(value),
             Self::FanoutDirection => board::track::fanout::validate_direction(value),
             Self::FanoutNets => board::track::fanout::validate_nets(value),
+            Self::TestPointNets if board::track::fanout::distinct_nets(value, board::test_points::choose::MAX_NETS) => Ok(()),
+            Self::TestPointNets => Err("must list 1 to 4096 distinct net names"),
             Self::FanoutReach => board::track::fanout::validate_reach(value),
             Self::NetLabelStyle if serde_json::from_value::<net_labels::Style>(value.clone()).is_ok() => Ok(()),
             Self::PasteLabelStyle if matches!(value.as_str(), Some("local" | "global")) => Ok(()),
@@ -5908,7 +5913,7 @@ const CATALOG: &[Command] = &[
                 name: "nets",
                 required: false,
                 summary: "Names of the nets to cover; omitted covers every net with two or more pads",
-                kind: ParamKind::FanoutNets,
+                kind: ParamKind::TestPointNets,
             },
             Param { name: "dry_run", required: false, summary: "Report the choice without changing the project or history", kind: ParamKind::Flag },
         ],
