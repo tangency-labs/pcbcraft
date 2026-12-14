@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 /// Align or distribute the addressed footprints by their bounds or at a set pitch, in one undo step.
 pub const ALIGN_FOOTPRINTS: &str = "pcb.align_footprints";
+/// Exchange the position, rotation and side of two placed footprints.
+pub const SWAP_FOOTPRINTS: &str = "pcb.swap_footprints";
 /// Largest distance between two valid placement origins along one axis.
 pub(crate) const MAX_FOOTPRINT_PITCH_NM: i64 = 2 * MAX_CENTER_NM;
 /// The alignment modes, as MCP clients name them.
@@ -360,6 +362,58 @@ impl Session {
             .filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-"))
             .collect();
         Ok(PlannedMove { next: Some(next), moved, poses, dragged })
+    }
+}
+
+impl Session {
+    /// Exchange the position, rotation and side of the two `footprints` in one undo step. Track
+    /// ends on their pads follow them as in [`Self::set_footprint_transform`], with the same
+    /// refusals; parts placed alike change nothing. `dry_run: true` plans and refuses the same way
+    /// but publishes nothing.
+    pub(crate) fn swap_footprints(&mut self, params: &Value) -> Result<DraggedTracks, CommandError> {
+        let planned = self.swapped_footprints(params)?;
+        self.commit_planned_move(planned.next, planned.poses, params)?;
+        Ok(planned.dragged)
+    }
+
+    /// Plan [`Self::swap_footprints`] without publishing it. Parts that follow either one to keep
+    /// a driving dimension move with it (see `relations::follow`). Refuses a request that
+    /// doesn't name two different footprints of the board, or names a locked one.
+    pub(crate) fn swapped_footprints(&self, params: &Value) -> Result<PlannedMove, CommandError> {
+        self.check_revision(params)?;
+        let project = self.open_project()?;
+        let ids: Option<Vec<u64>> = params["footprints"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|id| id.as_str().and_then(|id| crate::schematic::wiring::parse_id(id, "footprint-")))
+            .collect();
+        let [first, second] = ids.as_deref().unwrap_or_default() else {
+            return Err(CommandError::InvalidParams("select exactly two footprints to swap".into()));
+        };
+        if first == second {
+            return Err(CommandError::InvalidParams("select two different footprints to swap".into()));
+        }
+        project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        require_unlocked_placements(project, [project.board.placement(*first), project.board.placement(*second)])?;
+        let index =
+            |id: &u64| project.board.footprints.binary_search_by_key(id, |f| f.id).map_err(|_| CommandError::NotFound("unknown footprint ID".into()));
+        let (first_index, second_index) = (index(first)?, index(second)?);
+        let pose = |footprint: &Footprint| (footprint.x_nm, footprint.y_nm, footprint.rotation, footprint.bottom);
+        let (first_pose, second_pose) = (pose(&project.board.footprints[first_index]), pose(&project.board.footprints[second_index]));
+        if first_pose == second_pose {
+            return Ok(PlannedMove::unchanged(project));
+        }
+        let mut next = project.clone();
+        let board = Arc::make_mut(&mut next.board);
+        for (index, pose) in [(first_index, second_pose), (second_index, first_pose)] {
+            let footprint = &mut board.footprints[index];
+            (footprint.x_nm, footprint.y_nm, footprint.rotation, footprint.bottom) = pose;
+        }
+        let followers = super::relations::follow(project, &mut next, &std::collections::BTreeSet::from([*first, *second]))?;
+        let moved = [*first, *second].into_iter().chain(followers).map(|id| format!("footprint-{id}")).collect();
+        let dragged = super::track::carry_copper(project, &mut next, &moved)?;
+        Ok(PlannedMove { next: Some(next), moved, poses: vec![*first, *second], dragged })
     }
 }
 
