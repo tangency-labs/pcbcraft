@@ -255,11 +255,15 @@ impl<'a> BoardView<'a> {
     fn tied_placements(self) -> BTreeMap<u64, Placed<'a>> {
         let project = self.project();
         let wanted: BTreeSet<u64> = project.decoupling.ties.iter().flat_map(|tie| [tie.capacitor, tie.part]).collect();
-        let records = || project.board.footprints().iter().filter(|record| record.schematic_owner().is_some_and(|owner| wanted.contains(&owner)));
         if wanted.is_empty() {
             return BTreeMap::new();
         }
-        self.copper_of(records()).zip(records()).filter_map(|(view, record)| Some((record.schematic_owner()?, Placed { record, view }))).collect()
+        let records = project.board.footprints().iter().filter(|record| record.schematic_owner().is_some_and(|owner| wanted.contains(&owner)));
+        let placed = self.copper_of(records).filter_map(|view| {
+            let record = self.placement(&view.id)?;
+            Some((record.schematic_owner()?, Placed { record, view }))
+        });
+        placed.collect()
     }
 
     /// Measure one tie between the placements in `placed`. `None` when the capacitor itself is gone.
