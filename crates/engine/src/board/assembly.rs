@@ -1,6 +1,11 @@
 //! Assembly outputs: a per-part BOM, a grouped BOM and a placement file, generated from one
 //! project snapshot for one physical board, for Base or one named [`variants`] build.
-//! A variant's fitted choice replaces Base DNP below; it changes nothing else.
+//! A variant's fitted choice replaces Base DNP below. Its field overrides and substituted parts
+//! replace the Base cells of the parts they name (see [`Variant::effective`]), so they also decide
+//! which parts share a grouped row; a variant with substituted parts adds a Substitution and an
+//! Electrical suitability column, which say each substitution is mapping-compatible only and that
+//! its electrical suitability is not verified. A not-fitted part keeps its overrides but stays
+//! DNP, out of the grouped quantities and out of the placement file.
 //!
 //! The BOM counts physical part instances, so a multi-unit part is one row. It lists every part
 //! that belongs on the board (not `exclude_from_board`) and is not `exclude_from_bom`, placed or
@@ -30,7 +35,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
 };
-use variants::Variant;
+use variants::{MAPPING_COMPATIBLE, NOT_VERIFIED, SUBSTITUTION_COLUMNS, Variant};
 
 /// Generate the BOM and placement files of a board, for Base or one variant, without editing it.
 pub const EXPORT_ASSEMBLY: &str = "pcb.export_assembly";
@@ -105,6 +110,20 @@ impl Session {
 /// Refuse a board whose placed parts no longer match the schematic: the BOM would then list
 /// parts the board does not carry, or packages it does not have. Update PCB resolves each.
 fn unsynchronized(project: &Project) -> Result<(), CommandError> {
+    let reasons = pending_parts(project);
+    if reasons.is_empty() {
+        return Ok(());
+    }
+    Err(CommandError::Unavailable(format!(
+        "The board does not match the schematic: {}. Apply Update PCB, then export the BOM and placement files again.",
+        reasons.join("; ")
+    )))
+}
+
+/// Why the board's parts differ from the schematic, one phrase per kind of difference, such as
+/// `R2 removed from the schematic or kept off the board`. Empty when Update PCB would neither
+/// remove a part nor change a package or pad map. Nets are not compared.
+pub(super) fn pending_parts(project: &Project) -> Vec<String> {
     let assignments = project.package_assignments();
     let [mut removed, mut package, mut mapping] = [Vec::new(), Vec::new(), Vec::new()];
     for footprint in project.board.footprints() {
@@ -148,13 +167,7 @@ fn unsynchronized(project: &Project) -> Result<(), CommandError> {
             reasons.push(format!("{} {reason}", natural_list(references)));
         }
     }
-    if reasons.is_empty() {
-        return Ok(());
-    }
-    Err(CommandError::Unavailable(format!(
-        "The board does not match the schematic: {}. Apply Update PCB, then export the BOM and placement files again.",
-        reasons.join("; ")
-    )))
+    reasons
 }
 
 /// The most custom-field cells one BOM may hold: 2048 parts with 2048 distinct custom fields.
@@ -176,8 +189,8 @@ fn natural_list(mut references: Vec<&str>) -> String {
 }
 
 /// One BOM part: its row cells after the reference, and how it is populated.
-struct Part<'a> {
-    part: &'a PartInstance,
+struct Part<'s> {
+    part: &'s PartInstance,
     cells: Vec<String>,
 }
 
@@ -197,8 +210,9 @@ impl Grid {
 /// The three tables of one snapshot, sharing one column set. The BOM needs only the schematic;
 /// the placement file also needs the board's placements and origin.
 pub(crate) struct Tables<'a> {
-    /// Parts that belong on the board, in natural reference order.
-    parts: Vec<&'a PartInstance>,
+    /// Parts that belong on the board, in natural reference order, as the exported build lists
+    /// them (with the variant's overrides and substitutes).
+    parts: Vec<Cow<'a, PartInstance>>,
     /// Whether a BOM part states a tolerance, which adds the Tolerance column after Description.
     tolerance: bool,
     /// Whether a BOM part with a selected manufacturer part has a tolerance requirement, which
@@ -206,20 +220,39 @@ pub(crate) struct Tables<'a> {
     required: bool,
     /// Custom field columns: lower-case name to its header, the spelling first seen.
     custom: BTreeMap<String, String>,
+    /// Manufacturer, MPN and Note headers for each alternate rank any BOM part lists, after MPN.
+    alternates: Vec<String>,
     /// Each part's placement; board-only placements have no part.
     placed: BTreeMap<u64, &'a Footprint>,
     /// Each part's package name: its package choice's definition, else a legacy placement's.
     footprints: BTreeMap<u64, String>,
     /// The exported variant; none exports Base.
     variant: Option<&'a Variant>,
+    /// Whether a listed part is substituted, which adds the substitution columns.
+    substituted: bool,
 }
 
 impl<'a> Tables<'a> {
-    /// Collect the parts, columns and packages of `project` for Base or `variant`. A project
-    /// with no board has no placements, so its footprints come from the package choices alone.
+    /// Collect the parts, columns and packages of `project` for Base or `variant`. With a
+    /// variant, each part is listed as that build lists it ([`Variant::effective`]: Base, then its
+    /// substitute, then its field overrides), and a substituted part adds the substitution
+    /// columns. A project with no board has no placements, so its footprints come from the
+    /// package choices alone.
+    ///
+    /// :raises: [`CommandError::Unavailable`] when [`Variant::effective`] cannot list a part (a
+    /// substitute's library field the part cannot hold), or when the custom field cells exceed
+    /// the table budget.
     pub(crate) fn new(project: &'a Project, variant: Option<&'a Variant>) -> Result<Self, CommandError> {
         let mut parts: Vec<_> = project.components.values().filter(|part| !part.metadata.attributes.exclude_from_board).collect();
         parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));
+        let parts = parts
+            .into_iter()
+            .map(|part| variant.map_or(Ok(Cow::Borrowed(part)), |variant| variant.effective(part)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(CommandError::Unavailable)?;
+        let substituted = variant.is_some_and(|variant| {
+            parts.iter().any(|part| !part.metadata.attributes.exclude_from_bom && variant.substitutions.contains_key(&part.ordinal))
+        });
         let mut custom = BTreeMap::new();
         for part in parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom) {
             for (id, field) in &part.metadata.fields {
@@ -233,18 +266,23 @@ impl<'a> Tables<'a> {
         let tolerance = listed().any(|part| tolerance(part).is_some() || required_tolerance(part).is_some());
         let required =
             listed().any(|part| part.part.as_ref().is_some_and(|selection| selection.manufacturer.is_some()) && required_tolerance(part).is_some());
+        let ranks = listed().map(|part| part.alternates.len()).max().unwrap_or_default();
+        let alternates: Vec<_> =
+            (1..=ranks).flat_map(|rank| ["Manufacturer", "MPN", "Note"].map(|cell| format!("Alternate {rank} {cell}"))).collect();
         // Mark a custom header as in the component table until no fixed or earlier header is
         // written the same, comparing the cells as written (after the formula guard).
-        let mut headers: BTreeSet<_> = FIXED.iter().map(|fixed| fixed.to_lowercase()).collect();
+        let added = SUBSTITUTION_COLUMNS.iter().filter(|_| substituted);
+        let mut headers: BTreeSet<_> = FIXED.iter().chain(added).map(|fixed| fixed.to_lowercase()).collect();
         if tolerance {
             headers.insert(TOLERANCE_HEADER.to_lowercase());
         }
         if required {
             headers.insert(REQUIRED_TOLERANCE_HEADER.to_lowercase());
         }
+        headers.extend(alternates.iter().map(|header| header.to_lowercase()));
         for header in custom.values_mut() {
             while !headers.insert(cell(header).to_lowercase()) {
-                header.push_str(" (custom field)");
+                header.push_str(CUSTOM_FIELD_MARK);
             }
         }
         let placed: BTreeMap<_, _> =
@@ -264,7 +302,7 @@ impl<'a> Tables<'a> {
                 project.board.definition_for(footprint).map_or_else(|| footprint.definition.clone(), |definition| definition.name.clone())
             });
         }
-        Ok(Self { parts, tolerance, required, custom, placed, footprints, variant })
+        Ok(Self { parts, tolerance, required, custom, alternates, placed, footprints, variant, substituted })
     }
 
     /// Whether the exported build fits `part`: the variant's choice, else Base DNP.
@@ -287,9 +325,10 @@ impl<'a> Tables<'a> {
         if grouped { self.grouped(&bom) } else { self.bom(&bom) }
     }
 
-    /// Value, Footprint, Manufacturer, MPN, then the named, tolerance and required tolerance
-    /// (when the BOM has those columns) and custom field cells.
-    fn bom_part(&self, part: &'a PartInstance) -> Part<'a> {
+    /// Value, Footprint, Manufacturer, MPN, the alternates' manufacturer, MPN and note by rank,
+    /// then the named, tolerance and required tolerance (when the BOM has those columns) and
+    /// custom field cells, then the substitution cells when the table has them.
+    fn bom_part<'s>(&self, part: &'s PartInstance) -> Part<'s> {
         let field = |id: &str| part.metadata.fields.get(id).map_or("", |field| field.value.as_str()).to_owned();
         // Each custom name's first field, looked up once per column below.
         let mut named = BTreeMap::new();
@@ -297,7 +336,13 @@ impl<'a> Tables<'a> {
             named.entry(field.name.to_lowercase()).or_insert(field.value.as_str());
         }
         let mut cells = vec![part.display_value().into_owned(), self.footprint(part)];
-        cells.extend(ORDERING.iter().chain(NAMED.iter().map(|(id, _)| id)).map(|id| field(id)));
+        cells.extend(ORDERING.iter().map(|id| field(id)));
+        let ranked = part
+            .alternates
+            .iter()
+            .map(|alternate| [alternate.manufacturer.clone(), alternate.mpn.clone(), alternate.note.clone().unwrap_or_default()]);
+        cells.extend(ranked.chain(std::iter::repeat_with(<[String; 3]>::default)).take(self.alternates.len() / 3).flatten());
+        cells.extend(NAMED.iter().map(|(id, _)| field(id)));
         if self.tolerance {
             cells.push(tolerance(part).unwrap_or_default());
         }
@@ -305,6 +350,10 @@ impl<'a> Tables<'a> {
             cells.push(required_tolerance(part).unwrap_or_default());
         }
         cells.extend(self.custom.keys().map(|name| named.get(name).copied().unwrap_or_default().to_owned()));
+        if self.substituted {
+            let substitute = self.variant.is_some_and(|variant| variant.substitutions.contains_key(&part.ordinal));
+            cells.extend(if substitute { [MAPPING_COMPATIBLE, NOT_VERIFIED] } else { ["", ""] }.map(str::to_owned));
+        }
         Part { part, cells }
     }
 
@@ -312,15 +361,41 @@ impl<'a> Tables<'a> {
         self.footprints.get(&part.ordinal).cloned().unwrap_or_default()
     }
 
-    /// The headers from Value through the custom fields; Tolerance only when a part states one,
-    /// Required Tolerance only when a part with a selected manufacturer part has a requirement.
+    /// The headers from Value through the custom fields; alternate columns only up to the most
+    /// alternates a part lists, Tolerance only when a part states one, Required Tolerance only
+    /// when a part with a selected manufacturer part has a requirement, then the substitution
+    /// columns when the table has them.
     fn columns(&self) -> impl Iterator<Item = &str> {
         ["Value", "Footprint", "Manufacturer", "MPN"]
             .into_iter()
+            .chain(self.alternates.iter().map(String::as_str))
             .chain(NAMED.iter().map(|(_, header)| *header))
             .chain(self.tolerance.then_some(TOLERANCE_HEADER))
             .chain(self.required.then_some(REQUIRED_TOLERANCE_HEADER))
             .chain(self.custom.values().map(String::as_str))
+            .chain(SUBSTITUTION_COLUMNS.into_iter().filter(|_| self.substituted))
+    }
+
+    /// The custom field columns' lower-case names, whatever marks their headers carry.
+    pub(crate) fn custom_names(&self) -> impl Iterator<Item = &str> {
+        self.custom.keys().map(String::as_str)
+    }
+
+    /// What each column of the per-part BOM holds, in order: for a custom field its name without
+    /// the marks its header may carry.
+    fn contents(&self) -> Vec<Contents> {
+        let generated = 4 + self.alternates.len() + NAMED.len() + usize::from(self.tolerance) + usize::from(self.required);
+        let custom = self.custom.iter().map(|(key, header)| {
+            let mut name = header.as_str();
+            while name.to_lowercase() != *key {
+                let Some(unmarked) = name.strip_suffix(CUSTOM_FIELD_MARK) else { break };
+                name = unmarked;
+            }
+            Contents::Custom(name.to_owned())
+        });
+        let notes = SUBSTITUTION_COLUMNS.iter().filter(|_| self.substituted).map(|_| Contents::Note);
+        // Reference first, and DNP, Component ID and Quantity last.
+        (0..=generated).map(|_| Contents::Generated).chain(custom).chain(notes).chain([const { Contents::Generated }; 3]).collect()
     }
 
     fn bom(&self, parts: &[Part]) -> Grid {
@@ -335,11 +410,16 @@ impl<'a> Tables<'a> {
         Grid { header, rows }
     }
 
-    /// Populated parts with equal cells share a row; references keep their natural order.
+    /// Populated parts with equal cells share a row; references keep their natural order. A
+    /// reference with a comma has a row of its own, so that the references of a row can be told apart.
     fn grouped(&self, parts: &[Part]) -> Grid {
         let mut groups: Vec<(&[String], Vec<&str>)> = Vec::new();
         let mut index = BTreeMap::<&[String], usize>::new();
         for Part { part, cells } in parts.iter().filter(|part| self.fitted(part.part)) {
+            if part.reference().contains(',') {
+                groups.push((cells, vec![part.reference()]));
+                continue;
+            }
             match index.entry(cells.as_slice()) {
                 Entry::Occupied(entry) => groups[*entry.get()].1.push(part.reference()),
                 Entry::Vacant(entry) => {
@@ -398,6 +478,20 @@ fn required_tolerance(part: &PartInstance) -> Option<String> {
     part.part.as_ref()?.required_tolerance()
 }
 
+/// What one column of a BOM holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Contents {
+    /// A column PCBCraft names.
+    Generated,
+    /// A note about substituted parts, which does not describe the part itself.
+    Note,
+    /// The custom field of this name.
+    Custom(String),
+}
+
+/// Added to a custom field's header that a fixed column already uses.
+const CUSTOM_FIELD_MARK: &str = " (custom field)";
+
 /// Whether a field ID is a custom field rather than one with a fixed column.
 fn is_custom(id: &str) -> bool {
     !ORDERING.contains(&id) && !NAMED.iter().any(|(named, _)| *named == id)
@@ -414,15 +508,18 @@ fn csv(lines: impl Iterator<Item = String>) -> String {
 /// RFC 4180: quote a cell that holds a comma, a double quote or a line break, doubling quotes.
 /// A cell a spreadsheet would read as a formula (it starts with `=`, `+`, `-`, `@`, a tab or a
 /// carriage return, CWE-1236) gets a leading single quote first. A plain decimal number, such
-/// as a negative coordinate, is not a formula and keeps its sign.
+/// as a negative coordinate, is not a formula and keeps its sign. Authored text that already looks
+/// guarded gets one more quote, so that taking one off always gives the authored text.
 fn cell(text: &str) -> Cow<'_, str> {
     let text = guard(text);
     if text.contains([',', '"', '\r', '\n']) { format!("\"{}\"", text.replace('"', "\"\"")).into() } else { text }
 }
 
-/// Give a cell a spreadsheet would read as a formula a leading single quote (see [`cell`]).
+/// Give a cell a spreadsheet would read as a formula, or that already looks guarded, a leading
+/// single quote (see [`cell`]).
 pub(crate) fn guard(text: &str) -> Cow<'_, str> {
-    if text.starts_with(['=', '+', '-', '@', '\t', '\r']) && !is_number(text) { format!("'{text}").into() } else { text.into() }
+    let formula = text.trim_start_matches('\'');
+    if formula.starts_with(['=', '+', '-', '@', '\t', '\r']) && !is_number(formula) { format!("'{text}").into() } else { text.into() }
 }
 
 /// An optionally signed decimal number: digits with at most one interior decimal point.

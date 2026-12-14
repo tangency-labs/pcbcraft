@@ -560,11 +560,11 @@ impl<'q> Planner<'q> {
         }
         let authority = self.query.authority();
         if let Some(via) = via
-            && let Some(area) = authority.restricted_area(via, &self.copper, Restriction::Vias)?
+            && let Some(area) = authority.restricted_area(via, &self.copper, Restriction::Vias, &source.intended_nets)?
         {
             return block("rule_area", area, None, None);
         }
-        if let Some(area) = authority.restricted_area(stub, &[layer], Restriction::Tracks)? {
+        if let Some(area) = authority.restricted_area(stub, &[layer], Restriction::Tracks, &source.intended_nets)? {
             return block("rule_area", area, None, None);
         }
         for (contour, layers) in via.map(|v| (v, &self.copper[..])).into_iter().chain([(stub, std::slice::from_ref(&layer))]) {

@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+
 use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Response, Vec2, pos2, vec2};
 use pcbcraft_chrome::{grid, theme};
 use pcbcraft_engine::{
@@ -10,6 +12,13 @@ use crate::preferences::{Navigation, ScrollAction, ZoomAround};
 use crate::schematic_canvas::grid_bounds;
 
 const MIN_ZOOM: f32 = 0.005;
+/// The farthest a corner of a picture's region may lie from the origin along either axis. Nothing
+/// on a sheet or a board reaches farther, and the camera keeps its precision up to there.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const REGION_LIMIT_NM: i64 = MAX_CENTER_NM + MAX_PIN_OFFSET_NM;
+/// The smallest zoom of a picture, which shows all that was asked for however small the image is.
+#[cfg(not(target_arch = "wasm32"))]
+const PICTURE_MIN_ZOOM: f32 = f32::MIN_POSITIVE;
 /// One manual navigation range for project and definition editors.
 pub(super) const MAX_ZOOM: f32 = 1024.0;
 /// Whole-board automatic framing retains its useful overview scale.
@@ -106,6 +115,20 @@ impl CameraState {
 enum FitRequest {
     Initial,
     Explicit,
+    /// For a picture, which shows the whole board however small the image is.
+    #[cfg(not(target_arch = "wasm32"))]
+    Picture,
+}
+
+impl FitRequest {
+    /// The smallest zoom this fit may choose.
+    fn min_zoom(self) -> f32 {
+        match self {
+            Self::Initial | Self::Explicit => MIN_ZOOM,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Picture => PICTURE_MIN_ZOOM,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -349,7 +372,7 @@ impl Camera {
     }
 
     /// Canvas-relative bounds of the selected board objects at the current zoom, including
-    /// track and graphic widths and via lands. Nothing when no selected object is on this board.
+    /// track and graphic widths, via lands and circular arc copper. Nothing when no selected object is on this board.
     pub(crate) fn board_selection_bounds(
         &self,
         board: pcbcraft_engine::board::view::BoardView<'_>,
@@ -368,9 +391,17 @@ impl Camera {
             let half = (drawing.stroke_nm.unwrap_or(0) + 1) / 2;
             drawing_extent(board.resolved_drawing(&drawing).into_owned()).flat_map(move |point| extents(point, half))
         });
+        // Selected circular arcs contribute their swept copper bounds.
+        let arcs = board.arc_tracks().iter().filter(|arc| selection.arcs.contains(&arc.id)).flat_map(|arc| {
+            let bounds = pcbcraft_engine::board::arc::geometry::ArcGeometry::from_track(arc).ok().map(|geometry| geometry.bounds());
+            bounds.into_iter().flat_map(|[left, top, right, bottom]| {
+                [Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 }, Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 }]
+            })
+        });
         footprints
             .chain(tracks)
             .chain(vias)
+            .chain(arcs)
             .chain(zones)
             .chain(drawings)
             .fold(Rect::NOTHING, |bounds, point| bounds.union(Rect::from_pos(self.screen(point, Rect::ZERO))))
@@ -534,7 +565,7 @@ impl Camera {
 
     /// Center already projected bounds only when they are outside the usable region. Keep a
     /// label margin where space permits; a visible selection never nudges the camera.
-    fn reveal_bounds(&mut self, bounds: Rect) {
+    pub(crate) fn reveal_bounds(&mut self, bounds: Rect) {
         if let Some(uncovered) = self.uncovered
             && uncovered.is_positive()
             && bounds.is_finite()
@@ -597,6 +628,13 @@ impl Camera {
         self.cancel_zoom();
         self.center_requested = None;
         self.fit_requested = Some(FitRequest::Explicit);
+    }
+
+    /// Fit the whole board into a picture, at any scale that takes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn request_picture_fit(&mut self) {
+        self.request_fit();
+        self.fit_requested = Some(FitRequest::Picture);
     }
 
     /// Fit a freshly opened document when its canvas is shown, even after switching or splitting.
@@ -765,7 +803,7 @@ impl Camera {
         {
             self.performance_rect = Some(rect);
         }
-        if self.fit_requested.take().is_some() {
+        if let Some(request) = self.fit_requested.take() {
             *self = Self {
                 uncovered: self.uncovered,
                 snap_nm: self.snap_nm,
@@ -773,7 +811,10 @@ impl Camera {
                 mirrored: self.mirrored,
                 ..Self::default()
             };
-            let copper = project.tracks().iter().flat_map(|track| [track.start, track.end]).chain(project.vias().iter().map(|via| via.at));
+            // Copper counts with its width, so a track or via at the edge of the board is not cut.
+            let tracks = project.tracks().iter().flat_map(|track| [track.start, track.end].map(|end| extents(end, (track.width_nm + 1) / 2)));
+            let vias = project.vias().iter().map(|via| extents(via.at, (via.diameter_nm + 1) / 2));
+            let copper = tracks.chain(vias).flatten();
             let arcs = project.arc_tracks().iter().filter_map(|arc| {
                 let geometry = pcbcraft_engine::board::arc::geometry::ArcGeometry::from_track(arc).ok()?;
                 let [left, top, right, bottom] = geometry.bounds();
@@ -793,7 +834,7 @@ impl Camera {
                     bounds.union(Rect::from_pos((self.screen(point, rect) - rect.center()).to_pos2()).expand(theme::SCHEMATIC_FIT_MARGIN))
                 });
             if bounds.is_finite() {
-                self.fit_bounds(bounds, rect, BOARD_FIT_MAX_ZOOM);
+                self.fit_bounds(bounds, rect, request.min_zoom()..=BOARD_FIT_MAX_ZOOM);
             } else {
                 self.zoom = INITIAL_BOARD_ZOOM;
                 self.offset = self.uncovered_center();
@@ -830,7 +871,7 @@ impl Camera {
             };
             let bounds =
                 points.fold(Rect::NOTHING, |bounds, point| bounds.union(Rect::from_pos((self.screen(point, rect) - rect.center()).to_pos2())));
-            self.fit_bounds(bounds, rect, MAX_ZOOM);
+            self.fit_bounds(bounds, rect, MIN_ZOOM..=MAX_ZOOM);
         }
         // After Fit, which resets the camera.
         #[cfg(not(target_arch = "wasm32"))]
@@ -1021,6 +1062,32 @@ impl Camera {
     /// floating cards.
     /// Drawing that lies off the paper stays in view too.
     fn fit(&mut self, project: &Project, rect: Rect) {
+        self.fit_within(project, rect, MIN_ZOOM..=1.0);
+    }
+
+    /// Frame `region` at the largest scale that shows all of it in `rect`, or the whole sheet as
+    /// Fit does, for a picture without an editor. The caller keeps the region within the sheet's
+    /// coordinate range. A small sheet is enlarged up to `zoom_limit`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn frame_sheet(&mut self, project: &Project, region: Option<[Point; 2]>, rect: Rect, zoom_limit: f32) {
+        match region {
+            Some(region) => self.frame_region(region, rect),
+            None => self.fit_within(project, rect, PICTURE_MIN_ZOOM..=zoom_limit),
+        }
+    }
+
+    /// Frame `region`, whose sides must not be empty, at the largest scale that shows all of it in
+    /// `rect`. The caller keeps its corners within [`REGION_LIMIT_NM`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn frame_region(&mut self, [min, max]: [Point; 2], rect: Rect) {
+        let points = |from: i64, to: i64| (to - from) as f32 / GRID_NM as f32 * theme::SCHEMATIC_GRID_SPACING;
+        let size = vec2(points(min.x_nm, max.x_nm), points(min.y_nm, max.y_nm));
+        self.zoom = (rect.width() / size.x).min(rect.height() / size.y).clamp(PICTURE_MIN_ZOOM, MAX_ZOOM);
+        self.center_on(Point { x_nm: min.x_nm.midpoint(max.x_nm), y_nm: min.y_nm.midpoint(max.y_nm) });
+    }
+
+    /// [`Self::fit`] with the range of zoom it may choose from.
+    fn fit_within(&mut self, project: &Project, rect: Rect, zooms: RangeInclusive<f32>) {
         *self =
             Self { uncovered: self.uncovered, snap_nm: self.snap_nm, snap_enabled: self.snap_enabled, mirrored: self.mirrored, ..Self::default() };
         let mut bounds = Rect::NOTHING;
@@ -1054,22 +1121,57 @@ impl Camera {
             .iter()
             .map(|text| crate::sheet_text::extent(&text.resolved(project)))
             .chain(project.graphics().iter().map(|graphic| graphic.extent()))
+            .chain(moved_names(project))
         {
             let drawn = Rect::from_two_pos(self.screen(min, rect), self.screen(max, rect)).translate(-rect.center().to_vec2());
             bounds = bounds.union(drawn.expand(theme::SCHEMATIC_FIT_MARGIN));
         }
-        self.fit_bounds(bounds, rect, 1.0);
+        self.fit_bounds(bounds, rect, zooms);
     }
 
-    /// Fit resolved document bounds in the unobscured viewport, retaining the grid spacing.
-    fn fit_bounds(&mut self, bounds: Rect, rect: Rect, zoom_limit: f32) {
+    /// Fit resolved document bounds in the unobscured viewport at a zoom within `zooms`, retaining
+    /// the grid spacing.
+    fn fit_bounds(&mut self, bounds: Rect, rect: Rect, zooms: RangeInclusive<f32>) {
         if bounds.is_finite() {
             let size = self.uncovered.map_or(rect.size(), |clear| clear.size());
             let available = (size - Vec2::splat(2.0 * theme::SCHEMATIC_FIT_MARGIN)).max(Vec2::splat(1.0));
-            self.zoom = (available.x / bounds.width()).min(available.y / bounds.height()).clamp(MIN_ZOOM, zoom_limit);
+            self.zoom = (available.x / bounds.width()).min(available.y / bounds.height()).clamp(*zooms.start(), *zooms.end());
             self.offset = self.uncovered_center() - bounds.center().to_vec2() * self.zoom;
         }
     }
+}
+
+/// Model corners of every visible label name and symbol field with a position of its own, which may
+/// be far from its label or symbol. Text in its automatic place is within the fit margin. The
+/// sheet's stroke font stands in for the canvas font, as Fit has no context to measure with.
+fn moved_names(project: &Project) -> Vec<[Point; 2]> {
+    fn moved(owner: Point, offset: Point, text: String, rotation: u16, height_nm: i64, align: pcbcraft_engine::schematic::TextAlign) -> [Point; 2] {
+        let at = Point { x_nm: owner.x_nm.saturating_add(offset.x_nm), y_nm: owner.y_nm.saturating_add(offset.y_nm) };
+        crate::sheet_text::extent(&pcbcraft_engine::sheet_text::Text { id: 0, text, at, rotation, height_nm, align })
+    }
+    let labels = project.net_labels().iter().filter_map(|label| {
+        let text = label.text.as_ref().filter(|text| text.visible)?;
+        let Point { x_nm, y_nm } = text.offset?;
+        let offset = match label.rotation {
+            90 => Point { x_nm: y_nm, y_nm: -x_nm },
+            180 => Point { x_nm: -x_nm, y_nm: -y_nm },
+            270 => Point { x_nm: -y_nm, y_nm: x_nm },
+            _ => Point { x_nm, y_nm },
+        };
+        let shown = project.resolved_net_name(&label.name);
+        let name = if text.show_name { format!("Net name: {shown}") } else { shown.to_string() };
+        Some(moved(label.at, offset, name, text.rotation, text.height_nm, text.align))
+    });
+    let placed = |symbol: &&pcbcraft_engine::schematic::SymbolPlacement| symbol.field_layout.values().any(|layout| layout.offset.is_some());
+    let fields = project.symbols().iter().filter(placed).flat_map(|symbol| {
+        let drawn = project.component(symbol).map(|component| {
+            let reference = symbol.display_reference(component.reference());
+            pcbcraft_engine::schematic::fields::drawn_resolved(project, symbol, &reference, &component.display_value(), &component.metadata)
+        });
+        let own = drawn.into_iter().flatten().filter(|field| field.layout.offset.is_some());
+        own.map(|field| moved(symbol.position, field.offset, field.text, field.layout.rotation, field.layout.height_nm, field.align))
+    });
+    labels.chain(fields).collect()
 }
 
 /// This frame's separate logarithmic wheel/pinch deltas and direct pan in points.
@@ -1106,12 +1208,14 @@ fn wheel(events: &[Event], viewport_height: f32, navigation: Navigation) -> Whee
     out
 }
 
-/// Frame text by its glyph strokes and full circles by their analytic centerline extrema.
+/// Frame text by its glyph strokes, codes by their clear margin and full circles by their analytic centerline extrema.
 /// Callers add stroke padding when fitting these bounds to the viewport.
 fn drawing_extent(drawing: pcbcraft_engine::board::drawing::Drawing) -> impl Iterator<Item = Point> {
     let paths = drawing.text_paths();
     let circle = pcbcraft_engine::board::circular_guide::drawing_geometry(&drawing);
-    let mut points = if drawing.text.is_none() { drawing.points } else { Vec::new() };
+    let code = drawing.code_bounds();
+    let mut points = if drawing.is_anchored() { Vec::new() } else { drawing.points };
+    points.extend(code.into_iter().flat_map(|area| area.corners()));
     if let Some((c, r)) = circle {
         points.extend(
             [(r, 0.), (0., r), (-r, 0.), (0., -r)]
@@ -1299,6 +1403,21 @@ fn board_extent(footprint: pcbcraft_engine::board::view::FootprintView<'_>) -> i
         }))
         .chain(footprint.non_plated_holes.into_iter().flat_map(|hole| extents(hole.center, (hole.diameter_nm + 1) / 2)))
         .chain(footprint.mechanical_slots.into_iter().flat_map(|slot| slot.extents()))
+}
+
+/// The low and high corners of the box around a placed footprint's copper, artwork and holes;
+/// its position twice when it has none.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn footprint_box(footprint: &pcbcraft_engine::board::view::FootprintView<'_>) -> [Point; 2] {
+    let mut bounds: Option<[Point; 2]> = None;
+    extend_footprint_points(footprint, &mut |point| {
+        let [low, high] = bounds.unwrap_or([point; 2]);
+        bounds = Some([
+            Point { x_nm: low.x_nm.min(point.x_nm), y_nm: low.y_nm.min(point.y_nm) },
+            Point { x_nm: high.x_nm.max(point.x_nm), y_nm: high.y_nm.max(point.y_nm) },
+        ]);
+    });
+    bounds.unwrap_or([footprint.position; 2])
 }
 
 /// Opposite corners of a square enclosing a round opening or stroke cap.

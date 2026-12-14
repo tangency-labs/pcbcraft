@@ -31,6 +31,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
             | super::tune::TUNE_TRACK_LENGTH
+            | super::pair_route::ROUTE_PAIR
             | crate::board::radius_route::ROUTE_RADIUS
             | crate::board::circular_guide::ROUTE_GUIDE
             | SET_TRACK_WIDTH
@@ -601,11 +602,13 @@ impl Session {
     }
 }
 impl CopperEditJob {
-    /// Whether this replacement or radius-route job is a dry run, whose validated candidate is dropped
+    /// Whether this replacement, pair-route or radius-route job is a dry run, whose validated candidate is dropped
     /// before the result so committing it changes no board, revision or history.
     fn is_replacement_dry_run(&self) -> bool {
-        matches!(self.command, REPLACE_TRACK_PATH | crate::board::radius_route::ROUTE_RADIUS | crate::board::circular_guide::ROUTE_GUIDE)
-            && self.params["dry_run"].as_bool() == Some(true)
+        matches!(
+            self.command,
+            REPLACE_TRACK_PATH | super::pair_route::ROUTE_PAIR | crate::board::radius_route::ROUTE_RADIUS | crate::board::circular_guide::ROUTE_GUIDE
+        ) && self.params["dry_run"].as_bool() == Some(true)
     }
 
     /// Take the finished report, wrapped in the tune's envelope when this job is a planned
@@ -1002,7 +1005,7 @@ impl CopperEditJob {
     /// Run shared candidate validation, relation finalization (reusing the budgeted island build
     /// when relations exist) and document-size checking here on the worker so dry runs match
     /// apply and committing on the editor thread only publishes the prepared snapshot.
-    /// A replacement dry run drops its candidate after those checks pass.
+    /// A replacement or pair-route dry run drops its candidate after those checks pass.
     fn finish_prepared(&mut self) -> Result<(), CommandError> {
         let mut candidate = self.candidate.take();
         let (loop_removal, dry_run) = self.take_loop_removal_report(candidate.as_deref());
@@ -1420,8 +1423,13 @@ impl CopperEditJob {
                     refuse_loop_flags_with_displacements(self.command, &self.params)?;
                     self.displacements = replacements::Changes::from_params(&self.params)?;
                 }
+                // A pair route plans and builds its candidate here, on the worker, from the snapshot.
                 let CandidateEdit { candidate, added, route, replacements, report, first_segment_width_nm, contact_check, created } =
-                    edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?;
+                    if self.command == super::pair_route::ROUTE_PAIR {
+                        super::pair_route::candidate(&self.context.source, &self.params)?
+                    } else {
+                        edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?
+                    };
                 self.created = created;
                 self.added = added;
                 self.route = route;
@@ -1430,7 +1438,7 @@ impl CopperEditJob {
                 self.replacement_origins = replacements;
                 self.first_segment_width_nm = first_segment_width_nm;
                 self.candidate = candidate.map(Arc::new);
-                if matches!(self.command, ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | REPLACE_TRACK_PATH)
+                if matches!(self.command, ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | REPLACE_TRACK_PATH | super::pair_route::ROUTE_PAIR)
                     && let Some(candidate) = &self.candidate
                 {
                     let view =

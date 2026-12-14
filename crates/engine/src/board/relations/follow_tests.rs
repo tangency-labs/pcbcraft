@@ -8,42 +8,42 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// Each placement's native position in ID order.
-fn positions(s: &Session) -> Vec<(i64, i64)> {
+pub(super) fn positions(s: &Session) -> Vec<(i64, i64)> {
     s.project().unwrap().board.footprints().iter().map(|f| (f.x_nm, f.y_nm)).collect()
 }
 
 /// The live signed measure of one listed row.
-fn measured(s: &mut Session, id: &Value) -> i64 {
+pub(super) fn measured(s: &mut Session, id: &Value) -> i64 {
     let rows = run(s, LIST, json!({})).unwrap()["relations"].as_array().unwrap().clone();
     rows.into_iter().find(|r| &r["id"] == id).unwrap()["measure"]["signed_nm"].as_i64().unwrap()
 }
 
 /// The native ID string of one placement.
-fn footprint_id(s: &Session, index: usize) -> String {
+pub(super) fn footprint_id(s: &Session, index: usize) -> String {
     format!("footprint-{}", s.project().unwrap().board.footprints()[index].id)
 }
 
 /// Add a dimension and make it driving at its current measure.
-fn driving(s: &mut Session, kind: &str, a: Value, b: Value) -> Value {
+pub(super) fn driving(s: &mut Session, kind: &str, a: Value, b: Value) -> Value {
     let id = add(s, kind, a, b);
     run(s, EDIT, json!({"id":id,"edit":{"driving":true}})).unwrap();
     id
 }
 
 /// Move placements by a whole-nanometre step through the native selection move.
-fn shift(s: &mut Session, indexes: &[usize], dx_nm: i64, dy_nm: i64) -> Result<Value, CommandError> {
+pub(super) fn shift(s: &mut Session, indexes: &[usize], dx_nm: i64, dy_nm: i64) -> Result<Value, CommandError> {
     let footprints: Vec<_> = indexes.iter().map(|&i| footprint_id(s, i)).collect();
     run(s, MOVE_ITEMS, json!({"items":{"footprints":footprints},"dx_nm":dx_nm,"dy_nm":dy_nm}))
 }
 
 /// Turn one placement in place through the native transform command.
-fn turn(s: &mut Session, index: usize, rotation: u16) -> Result<Value, CommandError> {
+pub(super) fn turn(s: &mut Session, index: usize, rotation: u16) -> Result<Value, CommandError> {
     let f = s.project().unwrap().board.footprints()[index].clone();
     run(s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":format!("footprint-{}", f.id),"x_nm":f.x_nm,"y_nm":f.y_nm,"rotation":rotation}))
 }
 
 /// Part 1 sits 3 mm above the others so a vertical dimension to it has a nonzero measure.
-fn raised() -> Session {
+pub(super) fn raised() -> Session {
     let mut s = fixture(false);
     let f = s.project().unwrap().board.footprints()[1].clone();
     let params = json!({"footprint":format!("footprint-{}", f.id),"x_nm":f.x_nm,"y_nm":f.y_nm + 3_000_000,"rotation":0});
@@ -291,4 +291,136 @@ fn the_move_preview_places_the_followers_as_the_committed_move_does() {
     assert_ne!(committed.board.footprints()[1], source.board.footprints()[1], "part 1 follows");
     assert_eq!(preview.board.footprints(), committed.board.footprints());
     assert_eq!(preview.board.tracks, committed.board.tracks);
+}
+
+/// The dimension-connected group of some placements, as the canvas drag takes it.
+fn group(s: &Session, indexes: &[usize]) -> std::collections::BTreeSet<String> {
+    let project = s.project().unwrap();
+    let picked = indexes.iter().map(|&i| footprint_id(s, i)).collect();
+    project.board_view(project.board_target().unwrap()).unwrap().dimension_group(&picked)
+}
+
+/// Drag placements by a whole-nanometre step as the canvas does: one selection move of their
+/// whole dimension-connected group.
+fn drag(s: &mut Session, indexes: &[usize], dx_nm: i64, dy_nm: i64) -> Result<Value, CommandError> {
+    let footprints = group(s, indexes);
+    run(s, MOVE_ITEMS, json!({"items":{"footprints":footprints},"dx_nm":dx_nm,"dy_nm":dy_nm}))
+}
+
+/// A drag moves every part tied to the dragged one by driving dimensions by the same step on
+/// both axes, from either end of a dimension; every dimension keeps its measure and one undo
+/// restores all.
+#[test]
+fn a_drag_moves_the_whole_dimension_connected_group_rigidly() {
+    let mut s = raised();
+    let (a0, a1, a2) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 1, "fp.origin", None), pick(&mut s, 2, "fp.origin", None));
+    let across = driving(&mut s, "horizontal", a0.clone(), a2);
+    let up = driving(&mut s, "vertical", a0, a1);
+    let (h, v) = (measured(&mut s, &across), measured(&mut s, &up));
+    let start = positions(&s);
+    let all: std::collections::BTreeSet<_> = (0..3).map(|i| footprint_id(&s, i)).collect();
+    assert_eq!((group(&s, &[1]), group(&s, &[2])), (all.clone(), all), "the group is the same from any part");
+
+    drag(&mut s, &[0], 1_000_000, -2_000_000).unwrap();
+    let moved = positions(&s);
+    let expected: Vec<_> = start.iter().map(|&(x, y)| (x + 1_000_000, y - 2_000_000)).collect();
+    assert_eq!(moved, expected, "the whole group moves by the drag");
+    assert_eq!((measured(&mut s, &across), measured(&mut s, &up)), (h, v));
+
+    drag(&mut s, &[2], 3_000_000, 4_000_000).unwrap();
+    let expected: Vec<_> = moved.iter().map(|&(x, y)| (x + 3_000_000, y + 4_000_000)).collect();
+    assert_eq!(positions(&s), expected, "dragging a driven part moves its anchor and the anchor's other parts");
+
+    s.execute("edit.undo", &Value::Null).unwrap();
+    assert_eq!(positions(&s), moved);
+}
+
+/// A drag of a group that a dimension holds to the board origin is refused with that dimension
+/// named and nothing changes, whichever part is dragged; a drag along the free axis moves the
+/// whole group. A locked part of the group refuses the drag too.
+#[test]
+fn a_drag_of_a_group_held_to_the_board_origin_is_refused_with_the_dimension_named() {
+    let mut s = raised();
+    let (a0, a2) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 2, "fp.origin", None));
+    let held = driving(&mut s, "horizontal", origin(), a0.clone());
+    driving(&mut s, "horizontal", a0, a2);
+    for index in [0, 2] {
+        let error = unchanged(&mut s, |s| drag(s, &[index], 1_000_000, 1_000_000));
+        assert_eq!((&error.details()["reason"], &error.details()["rows"]["id"]), (&json!("held_by_origin"), &held), "{error}");
+        assert!(error.to_string().contains(held.as_str().unwrap()), "{error}");
+    }
+    let start = positions(&s);
+    drag(&mut s, &[2], 0, 1_000_000).unwrap();
+    let moved = positions(&s);
+    assert_eq!((moved[0], moved[1], moved[2]), ((start[0].0, start[0].1 + 1_000_000), start[1], (start[2].0, start[2].1 + 1_000_000)));
+
+    let mut locked = s.project().unwrap().clone();
+    Arc::make_mut(&mut locked.board).footprints[0].locked = true;
+    s.open_snapshot(Arc::new(locked));
+    let error = unchanged(&mut s, |s| drag(s, &[2], 0, 1_000_000));
+    assert!(error.to_string().contains("Locked footprints"), "{error}");
+}
+
+/// Reference dimensions only measure: they tie no group, so a drag on a board with reference
+/// dimensions only places exactly what the same drag places on a board without dimensions.
+#[test]
+fn a_drag_with_reference_dimensions_only_moves_the_selection_alone() {
+    let mut plain = raised();
+    let mut s = raised();
+    let (a0, a1) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 1, "fp.origin", None));
+    add(&mut s, "horizontal", a0, a1);
+    assert_eq!(group(&s, &[0]), std::collections::BTreeSet::from([footprint_id(&s, 0)]));
+    for session in [&mut plain, &mut s] {
+        drag(session, &[0], 1_000_000, 2_000_000).unwrap();
+    }
+    assert_eq!(s.project().unwrap().board.footprints(), plain.project().unwrap().board.footprints());
+}
+
+/// The drag preview shows the whole group and its track ends exactly where the committed drag
+/// puts them.
+#[test]
+fn the_drag_preview_places_the_group_as_the_committed_drag_does() {
+    let (mut s, layer) = routed();
+    let (a0, a1) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 1, "fp.origin", None));
+    driving(&mut s, "horizontal", a0, a1);
+    let on_f = pad_center(&s, 1, "2");
+    track(&mut s, layer, on_f, crate::schematic::Point { x_nm: on_f.x_nm, y_nm: on_f.y_nm + 6_000_000 });
+    let source = s.snapshot().unwrap();
+    let items = crate::board::clipboard::BoardSelection::parse(&json!({"footprints":group(&s, &[0])})).unwrap();
+    let plan = crate::board::movement::MovePlan::new(source.clone(), source.board_target().unwrap(), items).unwrap();
+    let delta = crate::schematic::Point { x_nm: 2_000_000, y_nm: 1_000_000 };
+    let preview = plan.followed(plan.at(delta).unwrap()).unwrap();
+
+    drag(&mut s, &[0], delta.x_nm, delta.y_nm).unwrap();
+    let committed = s.project().unwrap();
+    let (old, new) = (&source.board.footprints()[1], &committed.board.footprints()[1]);
+    assert_eq!((new.x_nm, new.y_nm), (old.x_nm + delta.x_nm, old.y_nm + delta.y_nm), "part 1 moves with the drag");
+    assert_eq!(preview.board.footprints(), committed.board.footprints());
+    assert_eq!(preview.board.tracks, committed.board.tracks);
+}
+
+/// A saved live dimension can name a part that is no longer on the board; the group of a drag
+/// leaves that part out, so the drag reaches the ordinary move review of that lost dimension
+/// instead of a refusal of the selection, and moves once the loss is accepted.
+#[test]
+fn a_drag_group_leaves_out_a_part_missing_from_the_board() {
+    let mut s = raised();
+    let (a0, a1) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 1, "fp.origin", None));
+    driving(&mut s, "horizontal", a0, a1);
+    let (first, missing) = (footprint_id(&s, 0), footprint_id(&s, 1));
+    let mut dangling = s.project().unwrap().clone();
+    Arc::make_mut(&mut dangling.board).footprints.remove(1);
+    s.open_snapshot(Arc::new(dangling));
+    let picked = std::collections::BTreeSet::from([first.clone()]);
+    let project = s.project().unwrap();
+    let group = project.board_view(project.board_target().unwrap()).unwrap().dimension_group(&picked);
+    assert!(!group.contains(&missing), "{group:?}");
+    assert_eq!(group, picked);
+    let params = json!({"items":{"footprints":group},"dx_nm":1_000_000,"dy_nm":0});
+    let error = unchanged(&mut s, |s| run(s, MOVE_ITEMS, params.clone()));
+    assert_eq!(error.details()["reason"], json!("would_lose"), "{error}");
+    let start = positions(&s)[0];
+    let preview = reviewed(&mut s, MOVE_ITEMS, params);
+    run(&mut s, APPLY, decision(&preview)).unwrap();
+    assert_eq!(positions(&s)[0], (start.0 + 1_000_000, start.1));
 }
