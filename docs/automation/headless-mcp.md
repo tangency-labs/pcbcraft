@@ -691,7 +691,8 @@ change the arrangement instead. See
 Library authoring actions now include atomic `replace_many`, `resize_rectangle`
 (resize one rectangle; attached symbol pins follow unless `shape_only`), `edit_pins` (symbol
 pins of any unit changed, added and deleted in one step, numbers unchanged), group `transform`,
-`duplicate`, typed-primitives `paste` and rectangular `array`, alongside the
+`duplicate`, typed-primitives `paste`, rectangular `array` and `circular_array` of
+footprint pads, alongside the
 existing insert/replace/delete/history operations. They all require the current
 library document revision. Array row/column vectors and transform pivot/offset
 use integer-nanometre `Point` objects; copies allocate unused terminal/pad
