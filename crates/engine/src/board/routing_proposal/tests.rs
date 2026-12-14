@@ -36,13 +36,31 @@ fn routing_fixture() -> BoardFixture {
 /// Build a synthetic two-footprint board with a closed outline and one or two connected two-pad
 /// nets strictly through shared engine commands.
 fn build_routing_fixture(connect_second_net: bool) -> BoardFixture {
+    fixture_with_pairs(connect_second_net, false, None)
+}
+
+fn fixture_with_pairs(connect_second_net: bool, extra_pair: bool, cutout_x: Option<i64>) -> BoardFixture {
     let mut session = Session::default();
     session.apply("project.new", &json!({"name":"Proposal fixture","create_board":true})).unwrap();
-    for index in 0..2 {
+    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+    for index in 0..if extra_pair { 4 } else { 2 } {
         session.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     }
     let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
-    let definition = definition::basic_components("resistor-0402").unwrap();
+    let mut definition = definition::basic_components("resistor-0402").unwrap();
+    if let Some(x) = cutout_x {
+        let part = Arc::make_mut(&mut definition);
+        part.library = "routing-tests".into();
+        part.id = "notched-resistor".into();
+        part.source = definition::Source { kind: "original".into(), reference: "Routing test geometry".into(), locator: "Test fixture".into() };
+        part.format = definition::USER_ARTWORK_FORMAT.into();
+        part.outline_cutouts =
+            vec![[(-1, 3), (1, 3), (1, 5), (-1, 5)].map(|(dx, dy)| Point { x_nm: x + dx * 1_000_000, y_nm: dy * 1_000_000 }).to_vec()];
+        part.validate().unwrap();
+        let mut project = session.project().unwrap().clone();
+        Arc::make_mut(&mut project.board).definitions.insert(definition.key(), definition.clone());
+        session.open_snapshot(Arc::new(project));
+    }
     for (index, (_, component)) in symbols.iter().enumerate() {
         session
             .apply(
@@ -62,8 +80,8 @@ fn build_routing_fixture(connect_second_net: bool) -> BoardFixture {
                 PLACE_ASSIGNED_FOOTPRINT,
                 &json!({
                     "component": format!("component-{component}"),
-                    "x_nm": index as i64 * 12_000_000,
-                    "y_nm": 0,
+                    "x_nm": (index as i64 % 2) * 12_000_000,
+                    "y_nm": (index as i64 / 2) * -5_000_000,
                     "expected_revision": session.revision(),
                 }),
             )
@@ -79,6 +97,18 @@ fn build_routing_fixture(connect_second_net: bool) -> BoardFixture {
             }),
         )
         .unwrap();
+    if extra_pair {
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({
+                    "from":{"symbol":symbols[2].0,"terminal":"1"},
+                    "to":{"symbol":symbols[3].0,"terminal":"1"},
+                    "expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+    }
     if connect_second_net {
         session
             .apply(
@@ -91,9 +121,6 @@ fn build_routing_fixture(connect_second_net: bool) -> BoardFixture {
             )
             .unwrap();
     }
-    session
-        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
-        .unwrap();
     session.apply(INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
 
     let project = session.project().unwrap();
@@ -665,4 +692,157 @@ fn removing_pours_after_apply_survives_undo_and_redo() {
     }
     session.execute(fill::REFILL_ZONES, &json!({})).unwrap();
     assert!(view(&session).completed_zone_fill().is_some());
+}
+
+#[test]
+fn overlay_resolves_tangent_and_longer_chains_without_hints() {
+    let fixture = build_routing_fixture(true);
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 0).unwrap();
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let a = fixture.pad_a;
+    let b = fixture.pad_a_other;
+    for end in [b, fixture.pad_b] {
+        for long in [false, true] {
+            let mut proposal = RoutingProposal::new(&query);
+            let y = if long || end != b { 3_000_000 } else { 0 };
+            let left = point(a.x_nm, y);
+            let right = point(end.x_nm, y);
+            let mut add = |from, to| proposal.add_track(segment(fixture.front, from, to), None, None).unwrap();
+            if y != 0 {
+                add(a, left);
+                add(right, end);
+            }
+            let mid = (left.x_nm + right.x_nm) / 2;
+            add(left, point(mid - 125_000, y));
+            add(point(mid + 125_000, y), right);
+            let report = proposal.check_overlay(&query).unwrap();
+            assert_eq!(report.is_clean(), end != b);
+            assert_eq!(report.findings.iter().any(|finding| finding.decision.conflicting_nets), end == b);
+        }
+    }
+}
+
+#[test]
+fn first_assigned_via_uses_unplaced_class_for_overlay_search() {
+    let mut fixture = fixture_with_pairs(false, true, None);
+    let session = &mut fixture.session;
+    let target = session.project().unwrap().board_target().unwrap();
+    let view = session.project().unwrap().board_view(target).unwrap();
+    let ids: Vec<_> = view.footprints().skip(2).map(|fp| fp.id).collect();
+    let initial = session.clearance_query(target, 200_000).unwrap();
+    let pos = Point { x_nm: fixture.pad_a.x_nm, y_nm: -5_000_000 };
+    let pad = &initial.objects()[RoutingProposal::source_index_at(&initial, fixture.front, pos).unwrap()];
+    let net = view.net_class_target_for_copper(&pad.name).unwrap().unwrap();
+    session
+        .apply(crate::net_classes::CREATE, &json!({"name":"Wide","rules":{"clearance_nm":500_000},"expected_revision":session.revision()}))
+        .unwrap();
+    let class = session.project().unwrap().net_classes().definitions[0].id;
+    session.apply(crate::nets::SET_CLASSES, &json!({"target":net,"classes":[class],"expected_revision":session.revision()})).unwrap();
+    let view = session.project().unwrap().board_view(target).unwrap();
+    let active = view.net_class_target_for_copper(&pad.name).unwrap().unwrap();
+    let (promoted, address) = session.project().unwrap().with_via_target(&json!(active)).unwrap();
+    session.change(promoted).unwrap();
+    session.apply(crate::DELETE_FOOTPRINTS, &json!({"footprints":ids,"expected_revision":session.revision()})).unwrap();
+    let query = session.clearance_query(target, 200_000).unwrap();
+    assert_eq!(query.authority().clearance_nm(), 200_000);
+    let b = RoutingProposal::source_index_at(&query, fixture.front, fixture.pad_a).unwrap();
+    let edge = query.objects()[b].contour.bounds()[0] as i64;
+    let mut via = build_five_track_proposal(&fixture, &query).vias().next().unwrap().clone();
+    via.net_assignment = Some(address);
+    for gap in [300_000, 500_000] {
+        via.at = Point { x_nm: edge - via.diameter_nm / 2 - gap, y_nm: 0 };
+        let mut proposal = RoutingProposal::new(&query);
+        proposal.add_via(via.clone(), None, None).unwrap();
+        let report = proposal.check_overlay(&query).unwrap();
+        assert_eq!(report.is_clean(), gap == 500_000);
+        let decision = report.results[0].1.decisions.iter().find(|d| d.obstacle == ObstacleId::Source(b)).unwrap();
+        assert_eq!(decision.clearance_nm, 500_000);
+    }
+}
+
+#[test]
+fn crossing_footprint_cutout_refuses_publication() {
+    for crossing in [true, false] {
+        let x = if crossing { -10_000_000 } else { -6_000_000 };
+        let mut fixture = fixture_with_pairs(false, false, Some(x));
+        let session = &mut fixture.session;
+        let target = session.project().unwrap().board_target().unwrap();
+        assert_eq!(session.project().unwrap().board_view(target).unwrap().profile_drawings().is_err(), crossing);
+        let query = session.clearance_query(target, 200_000).unwrap();
+        let mut proposal = RoutingProposal::new(&query);
+        let start = Point { x_nm: -9_500_000, y_nm: 4_000_000 };
+        let end = Point { x_nm: -8_000_000, y_nm: start.y_nm };
+        proposal.add_track(segment(fixture.front, start, end), None, None).unwrap();
+        if crossing {
+            assert_refused(session, &proposal);
+        } else {
+            session.apply_routing_proposal(&proposal).unwrap();
+        }
+    }
+}
+
+#[test]
+fn via_centers_must_be_free_on_the_board_and_in_the_proposal() {
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let valid = build_five_track_proposal(&fixture, &query);
+    let mut duplicate = valid.vias().next().unwrap().clone();
+    duplicate.id = fresh_id().unwrap();
+    let mut repeated = valid.clone();
+    repeated.add_via(duplicate.clone(), None, None).unwrap();
+    assert_refused(&mut fixture.session, &repeated);
+    fixture.session.apply_routing_proposal(&valid).unwrap();
+    let mut occupied = RoutingProposal::new(&fixture.session.clearance_query(target, 200_000).unwrap());
+    occupied.add_via(duplicate, None, None).unwrap();
+    assert_refused(&mut fixture.session, &occupied);
+}
+
+#[test]
+fn separate_unnamed_pad_islands_cannot_be_joined_by_their_stubs() {
+    let mut fixture = routing_fixture();
+    let a = fixture.pad_a_other;
+    let b = Point { x_nm: a.x_nm + 12_000_000, y_nm: 0 };
+    let tip = |p: Point| Point { x_nm: p.x_nm, y_nm: -4_000_000 };
+    let session = &mut fixture.session;
+    for pad in [a, b] {
+        session.apply(ADD_TRACKS, &json!({"board":fixture.board,"layer":fixture.front,"width_nm":DEFAULT_WIDTH_NM,"points":[pad,tip(pad)],"expected_revision":session.revision()})).unwrap();
+    }
+    let target = session.project().unwrap().board_target().unwrap();
+    let query = session.clearance_query(target, 200_000).unwrap();
+    let mut bridge = RoutingProposal::new(&query);
+    bridge.add_track(segment(fixture.front, tip(a), tip(b)), None, None).unwrap();
+    assert!(matches!(bridge.candidate_project(), Err(CommandError::InvalidParams(message)) if message.contains("separate unassigned")));
+    assert_refused(session, &bridge);
+    let mut retry = RoutingProposal::new(&query);
+    for pad in [a, b] {
+        retry.add_track(segment(fixture.front, tip(pad), Point { x_nm: pad.x_nm, y_nm: -5_000_000 }), None, None).unwrap();
+    }
+    session.apply_routing_proposal(&retry).unwrap();
+}
+
+#[test]
+fn preview_refuses_revoked_pour_authority_even_after_refill() {
+    use crate::board::{fill, track::tests::view, zones::Connection};
+    let mut session = fill::tests::fixture(Connection::Solid, 0);
+    let board = view(&session);
+    board.fill_for_check().unwrap();
+    let query = session.clearance_query(board.target, 200_000).unwrap();
+    let proposal = RoutingProposal::new(&query);
+    proposal.check_drc().unwrap();
+    for command in [fill::UNFILL_ZONES, fill::REFILL_ZONES] {
+        session.execute(command, &json!({})).unwrap();
+        let before = view(&session).completed_zone_fill();
+        assert!(matches!(proposal.check_drc(), Err(CommandError::Unavailable(_))));
+        assert!(matches!(proposal.candidate_project(), Err(CommandError::Unavailable(_))));
+        let after = view(&session).completed_zone_fill();
+        if let Some((generation, fill)) = before {
+            let (current, retained) = after.unwrap();
+            assert_eq!(generation, current);
+            assert!(Arc::ptr_eq(&fill, &retained));
+        } else {
+            assert!(after.is_none());
+        }
+    }
 }

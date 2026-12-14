@@ -88,6 +88,10 @@ impl Authority {
     pub(crate) fn snapshot(&self) -> &Arc<Project> {
         &self.snapshot
     }
+    /// Check after copying pour policy: explicit changes always replace the token, even on refill.
+    pub(super) fn fill_is_current(&self) -> bool {
+        Arc::ptr_eq(&self.fill_authority, &self.snapshot.fill_authority())
+    }
     /// Completed zone fill of the captured board under this capture's pour authority, read
     /// without starting, claiming or waiting for fill work. `None` means pours are pending,
     /// failed or removed, or that a repour, removal or source change has replaced the fill
