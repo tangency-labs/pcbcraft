@@ -18,7 +18,7 @@ use crate::nets::{ClassTarget, PairState};
 use geometry::{Offset, Side};
 use sideways::Expanded;
 
-mod geometry;
+pub(super) mod geometry;
 mod sideways;
 pub use sideways::{SidewaysStep, pair_centerline, run_direction, step_ahead};
 pub(crate) use sideways::{schema as sideways_steps_schema, validate as validate_sideways_steps};
@@ -177,7 +177,7 @@ fn reach(land: &PadContour, at: Point, d: geometry::Vector, half_width_nm: f64) 
 }
 
 /// Concatenate polyline pieces, dropping a point equal to the one before it.
-fn join(pieces: &[&[Point]]) -> Vec<Point> {
+pub(super) fn join(pieces: &[&[Point]]) -> Vec<Point> {
     let mut points: Vec<Point> = Vec::new();
     for point in pieces.iter().flat_map(|piece| piece.iter()) {
         if points.last() != Some(point) {

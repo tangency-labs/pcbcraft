@@ -743,6 +743,65 @@ arcs at once; a corner that other copper leaves less room settles when the candi
 checked. To round corners of tracks already on the board, use
 [`pcb.round_track_corners`](round-corners.md).
 
+## Several nets side by side
+
+`pcb.route_bundle` routes 2 to 32 nets next to each other along one centerline you give, in
+one undo step: a memory, display or connector bus. Like the pair router it does not search for
+a path.
+
+```json
+{"command": "pcb.route_bundle", "params": {
+  "layer": "<copper layer UUID>",
+  "starts": [
+    {"footprint": "footprint-1", "pad": "1"},
+    {"via": "<via UUID>"},
+    {"track": "<track UUID>", "at": "end"}
+  ],
+  "centerline": [{"x_nm": 7000000, "y_nm": 6000000}, {"x_nm": 23000000, "y_nm": 6000000}],
+  "gap_nm": 200000,
+  "dry_run": true, "expected_revision": 12
+}}
+```
+
+- **Starts and ends.** Each start is a pad, a via or one end of a track, on a net of its own.
+  `ends`, when given, lists one place for each start in the same order and on the same net.
+  Without it the tracks stop beside the centerline's last point.
+- **Order.** The tracks take their places from the left of the centerline to its right in the
+  order their starts lie across its first segment, so no two have to cross. `lane` in the
+  report counts them from 0. If the ends lie in another order, the command names two nets that
+  would cross and refuses. It does not choose another order or change pin assignments.
+- **Spacing.** Neighbouring tracks are `gap_nm` apart, edge to edge, along the whole
+  centerline, through 45° and 90° turns too. The bundle is centred on the centerline. Positions round to whole
+  nanometres, which can widen a gap by a few nanometres and never narrows one.
+- **Width.** `width_nm` applies to every track. Without it each net uses its preferred width
+  from its net classes or the board rules, so widths can differ within a bundle.
+- **Fans.** Each track joins its start, and its end, in at most two segments: a 45° leg and a
+  straight one. The 45° legs go next to the pads, or next to the bundle when the pads are closer
+  together than the tracks. Where the pads do not leave room for `gap_nm`, the fans come closer
+  than that, but never within clearance.
+
+- **Rounded bends.** `corner_radius_nm` turns every bend of the bundle into one arc per track about
+  the same centre. The innermost track gets this radius and each other track as much more as it lies
+  further out, so the gaps hold through the bend; they are 6 nm wider than `gap_nm`, so rounding to
+  whole nanometres never takes them below your clearance. A radius without room is refused with the
+  largest one that fits. The bends of a single track beside its pad get the same radius or the largest
+  that fits, and stay sharp where there is no room. Boards with teardrops refuse a radius.
+
+For a row of pads, start the centerline in front of the row and run it away from the pads. A
+centerline that runs along the row has every start at the same place across the route, and is
+usually refused because the tracks would cross neighbouring pads.
+
+The command refuses, with the board, revision and history unchanged, when a start is on no net,
+two starts share a net, a pad's copper on the layer lies beside the pad's own point, `gap_nm` is below the clearance between two neighbours, a bend is too
+short for the width of the bundle, or a track would come within clearance of another track, of
+other copper or of the board edge. The message names the nets, the segment or the obstacle. The
+tracks then pass the same checks as `pcb.add_tracks`, and `dry_run` runs all of them without
+changing anything.
+
+`length_spread_nm` is the difference between the longest and the shortest track; even it out
+with [Length tuning](length-tuning.md). Not yet covered: a canvas tool and layer changes within
+the bundle. Two nets of a differential pair belong in [`pcb.route_pair`](#differential-pairs).
+
 ## Measurement
 
 `board_perf walkaround ARTIFACT ENVIRONMENT_JSON ITERATIONS REPORT` times complete
