@@ -50,12 +50,16 @@ const PAPER: [f64; 2] = [841.89, 595.28];
 const MARGIN: f64 = 36.;
 const TITLE: f64 = 12.;
 /// Room above the board for the drawing title and project name.
-const TITLE_BAND: f64 = 30.;
+const TITLE_BAND: f64 = 33.;
+/// From the first title line to the second.
+const TITLE_LINE: f64 = 17.;
 const OUTLINE_WIDTH: f64 = 1.;
 const PART_WIDTH: f64 = 0.5;
 const NOTE_WIDTH: f64 = 0.5;
 /// Line width of the cross over a part that is not fitted.
 const CROSS_WIDTH: f64 = 1.2;
+/// Grey of that cross, so that the reference printed over it can still be read.
+const CROSS_INK: [u8; 3] = [150; 3];
 /// Reference designators never print smaller than this, so a large board stays readable.
 const MIN_TEXT: f64 = 4.;
 
@@ -263,7 +267,7 @@ impl BoardView<'_> {
             let name_width = page.text_width(TITLE, &heading).map_err(pdf)?;
             let available_width = PAPER[0] - 2. * MARGIN;
             let name_size = if name_width > available_width { TITLE * available_width / name_width } else { TITLE };
-            page.text([MARGIN, title_y - 14.], name_size, 0., TextAlign::Start, &heading).map_err(pdf)?;
+            page.text([MARGIN, title_y - TITLE_LINE], name_size, 0., TextAlign::Start, &heading).map_err(pdf)?;
             for drawing in &outline {
                 page.path(drawing.points.iter().map(|&point| frame.map(point, mirrored)), OUTLINE_WIDTH, true, Fill::None);
             }
@@ -274,8 +278,12 @@ impl BoardView<'_> {
                 for (points, closed) in &part.outlines {
                     page.path(points.iter().map(|&point| frame.map(point, mirrored)), PART_WIDTH, *closed, Fill::None);
                 }
-                for line in part.cross().into_iter().flatten() {
-                    page.path(line.map(|point| frame.map(point, mirrored)), CROSS_WIDTH, false, Fill::None);
+                if let Some(lines) = part.cross() {
+                    page.set_ink(CROSS_INK);
+                    for line in lines {
+                        page.path(line.map(|point| frame.map(point, mirrored)), CROSS_WIDTH, false, Fill::None);
+                    }
+                    page.set_ink([0; 3]);
                 }
                 if let Some(label) = &part.label {
                     let [at, toward] = [label.at, label.toward].map(|point| frame.map(point, mirrored));
