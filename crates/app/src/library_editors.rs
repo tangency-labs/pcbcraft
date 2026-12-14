@@ -322,7 +322,7 @@ impl Editors {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn hold_picker(&mut self) -> impl FnOnce() + use<> {
         let send = self.files.stand_in();
-        move || send.send(Ok(io::Outcome::Cancelled)).unwrap()
+        move || assert!(send.send(Ok(io::Outcome::Cancelled)).is_ok())
     }
     /// Inspection identifies each document and its own revision, never the project revision.
     #[cfg(not(target_arch = "wasm32"))]

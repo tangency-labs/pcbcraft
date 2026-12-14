@@ -167,7 +167,7 @@ impl State {
     pub(super) fn hold_picker(&mut self) -> impl FnOnce() + use<> {
         let (send, receive) = mpsc::sync_channel(1);
         self.reading = Some(receive);
-        move || send.send(Ok(None)).unwrap()
+        move || assert!(send.send(Ok(None)).is_ok())
     }
 
     /// Read a copy on a worker: `path`, or the file the person picks, starting in `directory`.
