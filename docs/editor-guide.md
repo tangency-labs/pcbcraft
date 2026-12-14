@@ -1528,7 +1528,9 @@ reported in place of the wider-path reason when a path has both. If removing the
 planned paths would disconnect surviving copper, if a materialized split tail
 would touch copper outside the island, or if that split-tail external-copper
 check reaches its narrow-phase pair cap, the island keeps all of its old copper
-instead of failing with `cap_exceeded`. Previewing loop
+instead of failing with `cap_exceeded`. If the split tails would put the board
+above 65,536 tracks, the new route stays and the island keeps all its old
+tracks and vias. Previewing loop
 removals without changing the board requires both `remove_loops: true` and
 `dry_run: true`; the preview returns the same `loop_removal` diff (including
 `split_tracks` and `kept_vias`). On a board that stores circular arcs, loop

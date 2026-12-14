@@ -307,7 +307,11 @@ materialized split tail would touch copper outside the island (including a
 split tail already accepted on an earlier island), or if that split-tail
 external-copper check reaches its narrow-phase pair cap, the island keeps all
 its old copper and still lists the reasons above (without returning
-`cap_exceeded`). Overly dense contact clusters that exceed the loop-removal
+`cap_exceeded`). If the island's splits would exceed the 65,536-track board
+limit after accounting for whole tracks removed on that island, the new route
+stays but none of that island's tracks or vias are removed. The external check
+conservatively includes earlier islands' original copper as well as accepted
+tails. Overly dense contact clusters that exceed the loop-removal
 contact or expansion bound are refused with `cap_exceeded` without mutating the
 board.
 When `remove_loops` is true without `dry_run`, the response is `revision`,

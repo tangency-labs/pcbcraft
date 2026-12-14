@@ -56,6 +56,12 @@ const MAX_INTERIOR_CONTACTS: usize = 65_536;
 /// resumable spatial index over the split tails instead of testing every tail directly.
 pub(super) const TAIL_INDEX_THRESHOLD: usize = 16;
 
+// A cancelled split leaves no tails in the report. Observe the index build in stepped tests.
+#[cfg(test)]
+thread_local! {
+    pub(super) static INDEXED_TAILS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Result of loop removal for one `pcb.add_tracks` edit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoopRemovalReport {
@@ -4016,7 +4022,14 @@ async fn verify_split_tails_clear_external_copper_async(
         return true;
     }
 
-    let tail_index = if tail_contours.len() >= TAIL_INDEX_THRESHOLD { Some(PairIndex::new_async(&tail_contours, WORK_CHUNK).await) } else { None };
+    let tail_index = if tail_contours.len() >= TAIL_INDEX_THRESHOLD {
+        let index = PairIndex::new_async(&tail_contours, WORK_CHUNK).await;
+        #[cfg(test)]
+        INDEXED_TAILS.set(tail_contours.len());
+        Some(index)
+    } else {
+        None
+    };
     let mut search = Search::default();
     let mut narrow_checks = 0usize;
 

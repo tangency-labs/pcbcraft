@@ -4690,6 +4690,7 @@ fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
             "remove_loops": true,
             "expected_revision": s.revision(),
         });
+        loops::INDEXED_TAILS.set(0);
         let mut job = s.prepare_copper_edit(ADD_TRACKS, &params).unwrap();
         let mut steps = 0usize;
         loop {
@@ -4698,6 +4699,7 @@ fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
                 break;
             }
         }
+        assert_eq!(loops::INDEXED_TAILS.get(), baseline_tails, "indexed tail count at shift_y={shift_y}");
         assert!(steps > 1, "indexed split-tail check must yield cooperatively under budget = 1 (shift_y={shift_y}), got {steps} step(s)");
         let prepared = job.take_result().unwrap().unwrap();
         let report = prepared.loop_removal().unwrap().report(board(&s), false);
