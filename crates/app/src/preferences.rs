@@ -985,9 +985,9 @@ impl PreferencesWindow {
             ctx.request_repaint();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let PageData { preferences, import_theme, scheme_file, saved_scheme, libraries, pending_scale, saving, request, .. } = data;
+        let PageData { preferences, keymap, import_theme, scheme_file, saved_scheme, libraries, pending_scale, saving, request, .. } = data;
         #[cfg(target_arch = "wasm32")]
-        let PageData { preferences, import_theme, scheme_file, saved_scheme, libraries, pending_scale, .. } = data;
+        let PageData { preferences, keymap, import_theme, scheme_file, saved_scheme, libraries, pending_scale, .. } = data;
         self.seen = preferences.clone();
         self.import_theme |= import_theme;
         self.scheme_file = scheme_file.or(self.scheme_file);

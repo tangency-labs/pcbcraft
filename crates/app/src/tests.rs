@@ -3397,31 +3397,33 @@ fn opening_ai_settings_while_preferences_open_preserves_shortcut_snapshot() {
     assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("J"));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct MemoryStorage(std::collections::HashMap<String, String>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl eframe::Storage for MemoryStorage {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.to_owned(), value);
+    }
+
+    fn remove_string(&mut self, key: &str) {
+        self.0.remove(key);
+    }
+
+    fn flush(&mut self) {}
+}
+
 /// Finishing a project open (`Update::Opened` or `Update::OpenedExample`) while Preferences
 /// (or an Add Agent dialog waiting to return to it) is open restores the last-applied shortcut
 /// snapshot for `keymap.custom` and `pcbcraft.shortcuts` and stops active shortcut capture.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn finishing_project_open_dismisses_unapplied_preferences_and_stops_capture() -> Result<(), String> {
-    #[derive(Default)]
-    struct MemoryStorage(std::collections::HashMap<String, String>);
-
-    impl eframe::Storage for MemoryStorage {
-        fn get_string(&self, key: &str) -> Option<String> {
-            self.0.get(key).cloned()
-        }
-
-        fn set_string(&mut self, key: &str, value: String) {
-            self.0.insert(key.to_owned(), value);
-        }
-
-        fn remove_string(&mut self, key: &str) {
-            self.0.remove(key);
-        }
-
-        fn flush(&mut self) {}
-    }
-
     fn click_target(h: &mut Harness<'_, PcbApp>, name: &str) -> Result<(), String> {
         let target = pcbcraft_chrome::automation::targets(&h.ctx)
             .into_iter()

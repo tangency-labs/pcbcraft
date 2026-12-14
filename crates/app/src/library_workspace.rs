@@ -786,11 +786,13 @@ impl PcbApp {
                 if self.library_mutation_busy() || self.library_sources.busy() || self.library_editors.busy() {
                     return Err("Finish the current library operation first.".into());
                 }
+                self.dismiss_unapplied_preferences();
                 self.dialog = Dialog::NewLibrary(Default::default());
                 Ok(())
             }
             Action::Add if path.is_some() => self.acquire_library(ctx, None, true, path),
             Action::Add => {
+                self.dismiss_unapplied_preferences();
                 self.dialog = Dialog::AddLibrary(None);
                 Ok(())
             }
@@ -819,6 +821,7 @@ impl PcbApp {
             Action::Refresh | Action::Relocate => {
                 #[cfg(target_arch = "wasm32")]
                 if matches!(action, Action::Refresh) {
+                    self.dismiss_unapplied_preferences();
                     self.dialog = Dialog::AddLibrary(source);
                     return Ok(());
                 }

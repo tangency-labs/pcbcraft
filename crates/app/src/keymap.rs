@@ -629,6 +629,14 @@ impl Keymap {
         self.filter.trim().to_lowercase()
     }
 
+    pub(crate) fn start_capture(&mut self, id: &str, slot: usize) {
+        self.slot = slot;
+        self.capturing = Some(id.to_owned());
+        self.recorder.start();
+        self.conflict = None;
+        self.message = None;
+    }
+
     /// Cancel any active recording, conflict banner, or status message.
     pub(crate) fn stop_capture(&mut self) {
         self.capturing = None;
@@ -1388,11 +1396,7 @@ impl Keymap {
         match action {
             Some((pair, "capture")) => {
                 let (id, slot) = pair.split_once('\n').unwrap_or((&pair, "0"));
-                self.slot = slot.parse().unwrap_or(0);
-                self.capturing = Some(id.to_owned());
-                self.recorder.start();
-                self.conflict = None;
-                self.message = None;
+                self.start_capture(id, slot.parse().unwrap_or(0));
             }
             Some((id, "remove")) => {
                 let _ = self.clear(&id);

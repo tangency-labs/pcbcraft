@@ -24,6 +24,7 @@ impl PcbApp {
     /// Open the native picker after the unsaved-project decision.
     pub(super) fn pick_kicad_source(&mut self, ctx: &egui::Context) {
         if let Err(error) = self.begin_kicad_import(KiCadInput::Picker, ctx) {
+            self.dismiss_unapplied_preferences();
             self.dialog = Dialog::KiCadImport(Status::Failed(error));
         }
     }
@@ -33,6 +34,7 @@ impl PcbApp {
         self.files.import_kicad(input, self.session.revision(), ctx)?;
         self.file_notice = None;
         self.message = None;
+        self.dismiss_unapplied_preferences();
         self.dialog = Dialog::KiCadImport(Status::Loading);
         Ok(())
     }
@@ -49,6 +51,7 @@ impl PcbApp {
         self.home = false;
         self.message = None;
         self.file_notice = Some("KiCad project imported".into());
+        self.dismiss_unapplied_preferences();
         self.dialog = Dialog::KiCadImport(Status::Imported(report));
     }
 
