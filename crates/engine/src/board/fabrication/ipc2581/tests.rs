@@ -193,25 +193,20 @@ fn inner_lands_keep_their_pin() {
     let land = || (PadShape::Circle, 2_000_000, 2_000_000, 0, 0);
     let pitch = Point { x_nm: 4_000_000, y_nm: 0 };
     let at = Point { x_nm: 10_000_000, y_nm: 10_000_000 };
-    let mut s = footprint_fixture(&[land(), land()], (0, false), (Point { x_nm: 0, y_nm: 0 }, pitch), at, Some(0), None, &[]);
+    // The fixture states every pad after the second as unconnected.
+    let mut s = footprint_fixture(&[land(), land(), land()], (0, false), (Point { x_nm: 0, y_nm: 0 }, pitch), at, Some(0), None, &[]);
     let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(s.project.as_mut().unwrap()).board);
     let definition = std::sync::Arc::make_mut(board.definitions.values_mut().next().unwrap());
     let copper = [CopperSelector::Mounting, CopperSelector::Opposite].map(|layer| CopperOverride { layer, feature: LayerFeature::Omitted });
     definition.pads[0].pad_stack = Some(Box::new(PadStack { copper: copper.into(), ..PadStack::default() }));
-    let pins = |session: &mut Session| {
-        let report = export(session);
-        let document = Document::parse(text(&report)).unwrap();
-        check_references(&document);
+    let report = export(&mut s);
+    let document = Document::parse(text(&report)).unwrap();
+    check_references(&document);
+    let pins = |number: &str| {
         let drawn = all(&document, "Pad").into_iter().filter_map(|pad| pad.children().find(|child| child.has_tag_name((NAMESPACE, "PinRef"))));
-        ["1", "2"].map(|number| drawn.clone().filter(|pin| pin.attribute("pin") == Some(number)).count())
+        drawn.filter(|pin| pin.attribute("pin") == Some(number)).count()
     };
-    assert_eq!(pins(&mut s), [2, 4]);
-    let project = std::sync::Arc::make_mut(s.project.as_mut().unwrap());
-    let component = project.board.footprints()[0].component;
-    let board = std::sync::Arc::make_mut(&mut project.board);
-    let placement = board.footprints_mut().iter_mut().find(|footprint| footprint.component == component).unwrap();
-    placement.unconnected_pads = vec!["1".into()];
-    assert_eq!(pins(&mut s), [0, 4]);
+    assert_eq!(["1", "2", "3"].map(pins), [2, 4, 0]);
 }
 
 /// Pin one is the pad the footprint names, and the pad numbered 1 without one.
@@ -344,7 +339,7 @@ fn changed_layer_and_package_names_are_reported() {
         .filter(|finding| finding["kind"] == "renamed")
         .map(|finding| ["object", "name", "exported"].map(|key| finding[key].as_str().unwrap()))
         .collect();
-    assert_eq!(renames, [["layer", "Silk:Top", "Silk_Top"], ["package", "Chip:0402", "Chip_0402"]].into());
+    assert_eq!(renames, [["layer", "Silk:Top", "Silk_Top"], ["package", "Chip:0402", "Chip_0402"], ["part", "R Chip:0402", "R Chip_0402"]].into());
     assert!(all(&document, "Layer").iter().any(|layer| layer.attribute("name") == Some("Laminate")));
     assert_eq!(all(&document, "StackupGroup")[0].attribute("name"), Some("Laminate_2"));
 }
