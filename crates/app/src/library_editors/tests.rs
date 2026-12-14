@@ -3523,7 +3523,7 @@ fn apply_local_footprint_clears_auxiliary_overlays_on_return_view() {
 /// and unrelated project edits when footprint A is still active.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn apply_local_footprint_rejects_stale_draft_when_source_footprint_changes() {
+fn preview_and_apply_local_footprint_reject_stale_draft_when_source_footprint_changes() {
     let mut app = PcbApp::default();
     let ctx = Context::default();
     app.run("project.new", &json!({"name":"Stale local footprint draft test","create_board":true}));
@@ -3601,8 +3601,20 @@ fn apply_local_footprint_rejects_stale_draft_when_source_footprint_changes() {
     let rev_after_b = app.session.revision();
     let assignment_b = app.session.project().unwrap().footprint_assignments().into_iter().find(|a| a["component"] == component).unwrap();
 
-    // Applying the second stale copy must fail, preserve variant B, and leave second_doc open.
+    // The same Edit copy envelope must be rejected by both engine commands at B's current revision.
     let second_rev = app.library_editors.documents[&second_doc].session.revision();
+    let draft = app.library_editors.documents[&second_doc].session.snapshot();
+    let params = json!({"part_instance":component,"item":draft.as_ref(),"expected_revision":rev_after_b});
+    let before = app.session.snapshot().unwrap();
+    for command in ["library.preview_local_footprint", "library.apply_local_footprint"] {
+        let error = app.session.execute(command, &params).unwrap_err();
+        assert!(error.to_string().contains("stale"), "{command}: {error}");
+        assert_eq!(app.session.revision(), rev_after_b);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert!(Arc::ptr_eq(&draft, &app.library_editors.documents[&second_doc].session.snapshot()));
+    }
+
+    // Applying through the editor must also leave the second draft open.
     let err = app
         .run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":second_doc,"expected_revision":second_rev}))
         .unwrap_err();
@@ -3624,6 +3636,10 @@ fn apply_local_footprint_rejects_stale_draft_when_source_footprint_changes() {
         &json!({"symbol":symbol_id,"reference":"R99","value":"10k","expected_revision":app.session.revision()}),
     );
     app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":20_000_000,"y_nm":0,"expected_revision":app.session.revision()}));
+    let params = json!({"part_instance":component,"item":draft.as_ref(),"expected_revision":app.session.revision()});
+    let preview = app.session.execute("library.preview_local_footprint", &params).unwrap();
+    assert_eq!(preview["reference"], "R99");
+    assert_eq!(preview["applied"], false);
     let second_rev = app.library_editors.documents[&second_doc].session.revision();
     app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":second_doc,"expected_revision":second_rev})).unwrap();
     assert_eq!(app.message.as_deref(), Some("Applied Project-only footprint variant to R99."));

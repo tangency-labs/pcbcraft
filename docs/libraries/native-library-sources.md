@@ -346,6 +346,11 @@ Footprint Editor's Library menu or Library ribbon tab (or run
 `app.library_apply_local_footprint` in live MCP, or `library.preview_local_footprint`
 / `library.apply_local_footprint` in headless or live MCP).
 
+**Edit copy** records the exact source library, footprint ID and revision in the
+`forked_footprint` field of the draft. Preview and Apply reject that draft if the
+instance now uses another footprint, even at the current project revision. The
+draft stays open. Renaming the instance does not invalidate the copy.
+
 Applying a variant pins a fresh immutable footprint under `project-<project-uuid>`
 at revision `1` with origin provenance recorded in `source.reference`, updates the
 targeted part instance in one project undo step, and returns to the layout. For

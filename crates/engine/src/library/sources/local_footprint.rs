@@ -65,6 +65,14 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
         return Err(CommandError::InvalidParams("Placed footprint definition disagrees with the pinned package choice.".into()));
     }
 
+    if let Some(origin) = &item.forked_footprint
+        && (origin.library != pinned.library || origin.id != pinned.id || origin.revision != pinned.revision)
+    {
+        return Err(CommandError::InvalidParams(
+            "This footprint draft is stale because the part instance's footprint changed; fork the current footprint again.".into(),
+        ));
+    }
+
     let old_pads: BTreeSet<&str> = pinned.pads.iter().map(|pad| pad.number.as_str()).collect();
     let new_pads: BTreeSet<&str> = derived.pads.iter().map(|pad| pad.number.as_str()).collect();
     if old_pads != new_pads {
