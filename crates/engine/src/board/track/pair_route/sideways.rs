@@ -100,7 +100,8 @@ pub(super) fn expand(points: &[Point], steps: &[SidewaysStep], radius_nm: f64) -
 
 /// The centerline that `pcb.route_pair` follows for these points and steps, with both bends of each
 /// step, for a pair of `pitch_nm` centre to centre and the command's `corner_radius_nm` (zero for
-/// sharp corners). Refused as the command refuses the step.
+/// sharp corners). Only the steps are checked: refused when one has no segment after it or no room for
+/// its bends. The command also refuses segments and turns that a pair cannot follow.
 pub fn pair_centerline(points: &[Point], steps: &[SidewaysStep], pitch_nm: i64, corner_radius_nm: i64) -> Result<Vec<Point>, String> {
     expand(points, steps, centre_radius(pitch_nm, corner_radius_nm)).map(|line| line.points)
 }
