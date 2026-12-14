@@ -16,7 +16,8 @@
 //! Holes, the clearances around other copper, are joined to their outer contour with
 //! horizontal cut-ins: pairs of fully-coincident linear segments (§§4.10.3, 4.10.4.7). A contour
 //! where one would be tangent to an arc, which §4.10 forbids, takes all its cut-ins along another
-//! axis direction. No clear polarity is used, so the image does not depend on the order of
+//! axis direction, and when each direction has such a hole, starts those cut-ins a little along
+//! their holes. No clear polarity is used, so the image does not depend on the order of
 //! objects in the file.
 //!
 //! Conversion error from the analytic boundary, per written segment: a line is within √2/2 nm
