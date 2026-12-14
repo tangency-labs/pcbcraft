@@ -194,6 +194,19 @@ fn a_pad_of_another_net_explains_why_the_group_cannot_end_there() {
     click_board(&mut h, wrong);
     assert_eq!(h.state().message, Some(format!("{reason}. Click an outlined pad to finish there.")));
     assert_eq!(group(&h).progress(), (2, true));
+
+    // Taken back and started with another pad, the group ends where its new tracks do.
+    for _ in 0..2 {
+        h.key_press(Key::Backspace);
+        h.run();
+    }
+    assert_eq!(group(&h).progress(), (1, false));
+    assert!(h.state().views.active.board.tracks.end_pads().is_none());
+    click_board(&mut h, wrong);
+    click_board(&mut h, p(3_000_000, 2_000_000));
+    assert_eq!(group(&h).progress(), (2, true));
+    let ends = marked(&h);
+    assert!(ends.len() == 2 && ends.contains(&(other, "2".to_owned())), "{ends:?}");
 }
 
 /// A menu or chooser open elsewhere pauses the tool but keeps the picked pads and vertices.
