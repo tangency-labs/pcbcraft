@@ -196,6 +196,11 @@ pub(super) struct Overlays<'a> {
     pub(super) reference: Option<crate::board_reference_check::Location>,
     /// The new routes of an open Straighten Tracks review.
     pub(super) straighten: Option<&'a crate::board_straighten::Edit>,
+    /// Changes since an earlier version of the board.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) compare: Option<crate::board_compare::Overlay>,
+    /// The canvas only draws this board, so saved teardrops do not stop it.
+    pub(super) read_only: bool,
 }
 
 /// Project the engine's outward-rounded AABB through the shared camera. Sorting the projected
@@ -256,7 +261,7 @@ fn paint_reference_location(
 /// Circular arcs are picked, box-selected, moved, rotated and deleted like other copper, beside
 /// ordinary straight-track and via edits. On a board with arcs, footprint transforms are refused
 /// with a notice, because the engine carries only straight copper there; saved teardrops refuse
-/// all editing. Track placement publishes only through the checked copper job.
+/// all editing, and the canvas with it unless the overlays mark it read-only. Track placement publishes only through the checked copper job.
 /// Pad presses cannot start footprint/track drags; captured reference moves retain their
 /// ordinary source, enabled-input and focus checks while crossing pad copper.
 /// Eligible pad presses take priority over owner/track picks, and idle Shift+Space cycles
@@ -290,7 +295,9 @@ pub(super) fn show(
     keymap: &crate::keymap::Keymap,
     outline_preview: Option<&crate::board_outline_corners::CanvasPreview<'_>>,
 ) -> Interaction {
-    if let Err(error) = project.require_no_teardrops() {
+    if !overlays.read_only
+        && let Err(error) = project.require_no_teardrops()
+    {
         state.zones.delete_requested = false;
         state.drawing.delete_requested = false;
         state.tracks.take_key_requests();
@@ -1102,6 +1109,10 @@ pub(super) fn show(
     }
     if let Some(review) = overlays.straighten {
         review.paint_canvas(&p, rect, camera, &state.hidden_layers);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(compare) = &overlays.compare {
+        compare.paint(&p, camera, rect, &state.hidden_layers);
     }
     if let Some((window, crossing, hits, released)) = marquee
         && let Some(drag) = &state.box_drag

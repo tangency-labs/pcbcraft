@@ -571,9 +571,23 @@ failures, such as a missing parent folder elsewhere, return `unavailable`. The
 opened project is never written, and `file.save` keeps writing to the opened
 project, not to the copy.
 
+To see what changed on the board since an earlier version, compare it with
+another saved copy of the project:
+
+```json
+{"command":"file.compare_board","params":{"path":"/absolute/path/earlier-copy"}}
+```
+
+The copy is only read. The session's unsaved edits are part of the comparison,
+which lists added, removed and changed objects with their old and new values
+([what is compared](../pcb/board-object-diff.md)). `limit` takes 0 to 256 changes, 256 by
+default, and `counts` is complete either way. A copy that cannot be opened returns
+`unavailable`; a project without this board returns `invalid_params`.
+
 Every other `file.` command still returns `needs_live_editor`. `list_commands`,
-`describe_command` and `describe_commands` list `file.save` and `file.save_as`
-with the session's scope; a `--read-only` session refuses both with `out_of_scope`.
+`describe_command` and `describe_commands` list `file.save`, `file.save_as` and
+`file.compare_board` with the session's scope; a `--read-only` session refuses all
+three with `out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:
 
@@ -602,8 +616,8 @@ Queries, data exports and transient previews remain available, including
 session, `pcb.export_fabrication` pours a missing zone fill in memory, as
 `pcb.check_design` does, so an unpoured board exports without `pcb.refill_zones`
 ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). Project edits,
-Undo/Redo, Cut, library-source changes, `file.save` and `file.save_as` return
-`out_of_scope` without changing the snapshot or writing a file. Startup does
+Undo/Redo, Cut, library-source changes, `file.save`, `file.save_as` and
+`file.compare_board` return `out_of_scope` without changing the snapshot or writing a file. Startup does
 not recover an interrupted folder save;
 if recovery is needed, have the owner open the project normally first. A command
 added to the catalog must be explicitly classified as a read before a read-only
