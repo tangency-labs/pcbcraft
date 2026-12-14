@@ -42,7 +42,7 @@ fn set_areas(s: &mut Session, areas: &[RuleArea]) {
     let mut project = (*s.snapshot().unwrap()).clone();
     for definition in Arc::make_mut(&mut project.board).definitions.values_mut() {
         let definition = Arc::make_mut(definition);
-        definition.format = crate::board::definition::write_format(&definition.artwork, areas).into();
+        definition.format = crate::board::definition::write_format(&definition.pads, &definition.non_plated_holes, &definition.artwork, areas).into();
         definition.rule_areas = areas.to_vec();
         definition.validate().unwrap();
     }
@@ -268,14 +268,14 @@ fn an_exception_needs_and_keeps_format_24() {
     use crate::board::definition::{CURRENT_FORMAT, read_saved, write_format, write_saved};
     let mut definition = (*crate::board::definition::basic_components("resistor-0402").unwrap()).clone();
     definition.rule_areas = vec![area("shield", &[Restriction::Tracks], &[])];
-    assert_eq!(write_format(&definition.artwork, &definition.rule_areas), CURRENT_FORMAT);
+    assert_eq!(write_format(&definition.pads, &definition.non_plated_holes, &definition.artwork, &definition.rule_areas), CURRENT_FORMAT);
     definition.format = CURRENT_FORMAT.into();
     let plain = write_saved(&definition).unwrap();
     assert!(!String::from_utf8(plain).unwrap().contains("allow_pad_nets"));
 
     definition.rule_areas = vec![area("shield", &[Restriction::Tracks], &["1"])];
     assert!(write_saved(&definition).unwrap_err().contains(PAD_NET_AREA_FORMAT));
-    definition.format = write_format(&definition.artwork, &definition.rule_areas).into();
+    definition.format = write_format(&definition.pads, &definition.non_plated_holes, &definition.artwork, &definition.rule_areas).into();
     assert_eq!(definition.format, PAD_NET_AREA_FORMAT);
     let bytes = write_saved(&definition).unwrap();
     assert_eq!(*read_saved(&bytes).unwrap(), definition);

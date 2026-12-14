@@ -351,7 +351,12 @@ fn mixed_footprint_keeps_current_format_through_hole_removal() {
     pad.copper = CopperBinding::AllCopper;
     pad.drill_nm = Some(500_000);
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
-    let hole = crate::board::definition::CircularNpth { center: Point { x_nm: -6_000_000, y_nm: 0 }, diameter_nm: 500_000, machining: Vec::new() };
+    let hole = crate::board::definition::CircularNpth {
+        center: Point { x_nm: -6_000_000, y_nm: 0 },
+        diameter_nm: 500_000,
+        machining: Vec::new(),
+        finished_hole: None,
+    };
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole: hole.clone() } }).unwrap();
     let npth = *editor.snapshot().objects.last_key_value().unwrap().0;
 

@@ -1036,6 +1036,7 @@ pub(crate) mod command {
                     center: local,
                     diameter_nm: 400_000,
                     machining: vec![Operation::Counterbore { side, diameter_nm: 1_000_000, depth_nm: 300_000 }],
+                    finished_hole: None,
                 });
                 session.open_snapshot(snapshot);
                 view(&session).require_post_machining_support().unwrap();

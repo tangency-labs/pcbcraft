@@ -255,7 +255,8 @@ fn board_solid_uses_finished_thickness_and_rotated_pad_drill_centres() {
 #[test]
 fn cuts_footprint_non_plated_holes_at_their_finished_diameter() {
     let mut editor = pcbcraft_engine::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
-    let hole = CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() };
+    let hole =
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None };
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     let item = editor.snapshot();
     let definition = item.footprint().unwrap();

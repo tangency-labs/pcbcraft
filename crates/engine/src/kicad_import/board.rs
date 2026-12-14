@@ -537,7 +537,12 @@ fn convert(
                             if !machining.is_empty() {
                                 imported.report.note("post-machined non-plated holes retained; clearance and fabrication require machining support");
                             }
-                            definition.non_plated_holes.push(CircularNpth { center: anchor, diameter_nm: drill.size_nm[0], machining });
+                            definition.non_plated_holes.push(CircularNpth {
+                                center: anchor,
+                                diameter_nm: drill.size_nm[0],
+                                machining,
+                                finished_hole: None,
+                            });
                         }
                         return Ok(());
                     }
@@ -1886,6 +1891,7 @@ fn convert_pad(
         opposite_copper: None,
         pad_stack: (stack != PadStack::default()).then(|| Box::new(stack)),
         process: convert_pad_process(pad.pad_process, bottom, version),
+        finished_hole: None,
     };
     if !native.valid() {
         return Err("land geometry or finished hole cannot be represented exactly".into());
@@ -4687,7 +4693,12 @@ mod tests {
         assert_eq!(mounting.rotation, 90);
         assert_eq!(
             mounting.non_plated_holes,
-            [CircularNpth { center: Point { x_nm: 21_000_000, y_nm: 27_000_000 }, diameter_nm: 2_000_000, machining: Vec::new() }]
+            [CircularNpth {
+                center: Point { x_nm: 21_000_000, y_nm: 27_000_000 },
+                diameter_nm: 2_000_000,
+                machining: Vec::new(),
+                finished_hole: None
+            }]
         );
         assert_eq!(fiducial.pads.len(), 1);
         assert!(fiducial.pads[0].net.is_none());

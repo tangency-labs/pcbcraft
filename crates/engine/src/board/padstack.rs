@@ -549,7 +549,9 @@ pub(crate) fn validate_footprint(
         if !default.is_some_and(|default| {
             let mut default = default.clone();
             default.process = None;
+            default.finished_hole = None;
             pad.process.is_none()
+                && pad.finished_hole.is_none()
                 && pad.number == *number
                 && pad.center == default.center
                 && pad.copper == default.copper
@@ -558,6 +560,9 @@ pub(crate) fn validate_footprint(
         }) {
             return Err(format!("Footprint {} has an invalid board override for pad {number}", footprint.id));
         }
+        // The library's tolerance still applies, so it must also fit the overridden hole.
+        let hole = super::definition::RectPad { finished_hole: default.and_then(|default| default.finished_hole), ..pad.clone() };
+        hole.validate_finished_hole().map_err(|why| format!("Footprint {} pad {number}: {why}", footprint.id))?;
         let process = default
             .and_then(|default| default.process)
             .unwrap_or_default()
@@ -632,11 +637,16 @@ impl crate::Session {
             .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
         let mut default = properties.default.clone();
         let inherited_process = default.process.take();
+        let inherited_hole = default.finished_hole.take();
         if let Some(pad) = &mut replacement {
             if pad.process.is_some() && pad.process != inherited_process {
                 return Err(CommandError::InvalidParams("Edit pad zone process settings in the footprint definition.".into()));
             }
             pad.process = None;
+            if pad.finished_hole.is_some() && pad.finished_hole != inherited_hole {
+                return Err(CommandError::InvalidParams("Edit the hole tolerance and press-fit in the footprint definition.".into()));
+            }
+            pad.finished_hole = None;
         }
         if replacement.as_ref() == Some(&default) {
             replacement = None;

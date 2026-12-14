@@ -23,7 +23,8 @@ statement, [assembly label](#assembly-label) settings, or
 A footprint with [filled silkscreen artwork](#filled-silkscreen-artwork) uses
 `pcbcraft-footprint/23` instead, and one with a rule area that
 [allows the nets of some pads](footprint-schema-v14.md#allow-the-nets-of-some-pads)
-uses `pcbcraft-footprint/24`.
+uses `pcbcraft-footprint/24`. One with a
+[hole tolerance or press-fit](footprint-schema-v14.md#hole-tolerance-and-press-fit) uses `pcbcraft-footprint/25`.
 Published and project-pinned revisions retain their original formats and addresses.
 
 | Document | Format | Machine-readable schema |
@@ -42,6 +43,7 @@ Published and project-pinned revisions retain their original formats and address
 | Current write format for any footprint without filled artwork: format 21 plus optional courtyard height bands and courtyard requirement | `pcbcraft-footprint/22` | [Format 22 schema](../schemas/footprint-v22.schema.json) |
 | Current write format for a footprint with filled silkscreen artwork: format 22 plus solid fill on closed silkscreen shapes | `pcbcraft-footprint/23` | [Format 23 schema](../schemas/footprint-v23.schema.json) |
 | Current write format for a footprint with a rule area that allows pad nets: format 22 plus `allow_pad_nets`, with optional filled silkscreen | `pcbcraft-footprint/24` | [Format 24 schema](../schemas/footprint-v24.schema.json) |
+| Current write format for a footprint with a hole tolerance or press-fit: format 24 plus `finished_hole`, with rule areas that allow pad nets optional | `pcbcraft-footprint/25` | [Format 25 schema](../schemas/footprint-v25.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).
@@ -533,7 +535,8 @@ openings use `pcbcraft-library-item/11`.
 A courtyard height band or `courtyard_required` moves the draft to
 `pcbcraft-library-item/13`, which also carries every format-11 feature, and
 filled silkscreen artwork moves it to `pcbcraft-library-item/16`. A rule area that
-allows pad nets moves it to `pcbcraft-library-item/17`, which carries all of these.
+allows pad nets moves it to `pcbcraft-library-item/17`, and a hole tolerance or press-fit
+to `pcbcraft-library-item/18`, which carries all of these.
 Each format keeps stable primitive IDs, draft state and revision allocation. Drafts may have
 no pads; a footprint with at least one non-plated hole can also be exported with
 zero pads. Export validates the published definition against the footprint contract.

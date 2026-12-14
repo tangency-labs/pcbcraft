@@ -5,7 +5,7 @@ mod gerber;
 pub(super) mod test_netlist;
 
 use super::{Artifact, MACHINING_HEADER, Manifest, NPTH_MACHINING_SUFFIX, PTH_MACHINING_SUFFIX, via_schedule};
-use crate::schematic::Point;
+use crate::{board::finished_hole::FinishedHole, schematic::Point};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Cursor, Read},
@@ -121,6 +121,9 @@ impl Mark {
 pub struct Tool {
     pub number: u32,
     pub diameter_nm: i64,
+    /// Tolerance and press-fit the file states for this tool.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_hole: Option<FinishedHole>,
     pub hits: usize,
 }
 

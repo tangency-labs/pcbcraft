@@ -69,6 +69,7 @@ fn circular_npth_native_codec_is_lazy_and_closed() {
         center: Point { x_nm: MAX_OFFSET_NM, y_nm: -MAX_OFFSET_NM },
         diameter_nm: MAX_OFFSET_NM,
         machining: Vec::new(),
+        finished_hole: None,
     });
     assert_eq!(write_saved(&definition).unwrap_err(), "footprint format does not match its authored hole content");
     definition.format = NPTH_FORMAT.into();
@@ -476,7 +477,12 @@ fn courtyard_required_false_is_rejected_across_formats_and_drafts() {
     format_1.format = LEGACY_FORMAT.into();
     let mut format_4 = smd.clone();
     format_4.format = NPTH_FORMAT.into();
-    format_4.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() });
+    format_4.non_plated_holes.push(CircularNpth {
+        center: Point { x_nm: 0, y_nm: 3_000_000 },
+        diameter_nm: 1_000_000,
+        machining: Vec::new(),
+        finished_hole: None,
+    });
     let mut format_5 = smd.clone();
     format_5.format = SLOT_FORMAT.into();
     let pad = &mut format_5.pads[0];
@@ -571,7 +577,12 @@ fn courtyard_band_with_slot_and_npth_round_trips() {
     pad.copper = CopperBinding::AllCopper;
     pad.drill_nm = None;
     pad.plated_slot = Some(crate::board::slot::PlatedSlot::new(200_000, 400_000, 0).unwrap());
-    definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() });
+    definition.non_plated_holes.push(CircularNpth {
+        center: Point { x_nm: 0, y_nm: 3_000_000 },
+        diameter_nm: 1_000_000,
+        machining: Vec::new(),
+        finished_hole: None,
+    });
     definition.format = CURRENT_FORMAT.into();
     definition.artwork.push(banded(GraphicPurpose::Courtyard, 4_000_000, Some(0), Some(2_000_000)));
     let bytes = write_saved(&definition).unwrap();
@@ -664,7 +675,12 @@ fn courtyard_height_drafts_take_their_own_library_item_format() {
     // all, and removing the band falls back to the hole format.
     let mut holes = (*original).clone();
     holes.format = CURRENT_FORMAT.into();
-    holes.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() });
+    holes.non_plated_holes.push(CircularNpth {
+        center: Point { x_nm: 0, y_nm: 3_000_000 },
+        diameter_nm: 1_000_000,
+        machining: Vec::new(),
+        finished_hole: None,
+    });
     let mut slotted = holes.clone();
     let pad = &mut slotted.pads[0];
     pad.center = Point { x_nm: -3_000_000, y_nm: 0 };
@@ -753,7 +769,12 @@ fn assembly_label_native_codec_round_trips_format_21() {
     }
     let mut mixed = (*basic_components("resistor-0402").unwrap()).clone();
     mixed.format = MIXED_HOLES_FORMAT.into();
-    mixed.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 2_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() });
+    mixed.non_plated_holes.push(CircularNpth {
+        center: Point { x_nm: 0, y_nm: 2_000_000 },
+        diameter_nm: 1_000_000,
+        machining: Vec::new(),
+        finished_hole: None,
+    });
     let saved_mixed = write_saved(&mixed).unwrap();
     let read_mixed = read_saved(&saved_mixed).unwrap();
     assert_eq!(*read_mixed, mixed);
@@ -782,7 +803,12 @@ fn assembly_label_native_codec_round_trips_format_21() {
     let mut unknown = value;
     unknown["format"] = json!("pcbcraft-footprint/2");
     assert_eq!(read_saved(&serde_json::to_vec(&unknown).unwrap()).unwrap_err(), "unsupported footprint format pcbcraft-footprint/2");
-    definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 2_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() });
+    definition.non_plated_holes.push(CircularNpth {
+        center: Point { x_nm: 0, y_nm: 2_000_000 },
+        diameter_nm: 1_000_000,
+        machining: Vec::new(),
+        finished_hole: None,
+    });
     assert_eq!(*read_saved(&write_saved(&definition).unwrap()).unwrap(), definition, "format 21 also carries holes");
     definition.pads[0].pad_stack = Some(Box::new(crate::board::padstack::PadStack {
         mounting_mask: Some(crate::board::padstack::LayerFeature::Omitted),
@@ -1150,7 +1176,8 @@ fn place_mounting_fixture(item: &crate::authoring::Item, connected: bool) -> Ses
 fn mounting_route_fixture(connected: bool) -> Session {
     use crate::authoring::{Action, Item, Kind, Primitive};
     let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
-    let hole = CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() };
+    let hole =
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None };
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     place_mounting_fixture(editor.snapshot().as_ref(), connected)
 }
@@ -1274,7 +1301,9 @@ fn circular_npth_is_mechanical_through_transform_copy_history_and_reopen() {
             .execute(
                 editor.revision(),
                 Action::Insert {
-                    primitive: Primitive::NonPlatedHole { hole: CircularNpth { center, diameter_nm: 3_200_000, machining: Vec::new() } },
+                    primitive: Primitive::NonPlatedHole {
+                        hole: CircularNpth { center, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
+                    },
                 },
             )
             .unwrap();
@@ -1288,8 +1317,9 @@ fn circular_npth_is_mechanical_through_transform_copy_history_and_reopen() {
     wrong_envelope["format"] = json!("pcbcraft-library-item/1");
     assert_eq!(Item::decode(&serde_json::to_vec(&wrong_envelope).unwrap()).unwrap_err(), "Invalid or oversized native library item.");
     let current = editor.revision();
-    let invalid =
-        Action::Insert { primitive: Primitive::NonPlatedHole { hole: CircularNpth { center: centers[0], diameter_nm: 0, machining: Vec::new() } } };
+    let invalid = Action::Insert {
+        primitive: Primitive::NonPlatedHole { hole: CircularNpth { center: centers[0], diameter_nm: 0, machining: Vec::new(), finished_hole: None } },
+    };
     for (revision, expected) in [
         (current - 1, "Library document changed; inspect it before editing."),
         (current, "invalid circular non-plated hole count, centre or finished diameter"),
