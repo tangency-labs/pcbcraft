@@ -5,6 +5,8 @@ mod overlaps;
 pub(crate) use overlaps::Cache as OverlapCache;
 mod selection;
 mod sheet;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod snapshot;
 mod tool_menu;
 pub(crate) use tool_menu::Action as ToolAction;
 mod thumbnail;
@@ -316,6 +318,7 @@ pub(crate) enum SymbolAction {
     Mirror(pcbcraft_engine::schematic::MirrorAxis),
     EditFields,
     AssignFootprint,
+    LabelPins,
     Delete,
 }
 
@@ -1187,6 +1190,7 @@ pub(crate) fn show(
                 ),
                 ("Edit Fields…", ToolIcon::Settings, edit_key.as_str(), SymbolAction::EditFields),
                 ("Assign Footprint…", ToolIcon::Footprint, "", SymbolAction::AssignFootprint),
+                ("Label Pins…", ToolIcon::NetLabel, "", SymbolAction::LabelPins),
                 ("Delete", ToolIcon::Delete, "Del", SymbolAction::Delete),
             ];
             rows.into_iter().find_map(|(label, icon, key, action)| {

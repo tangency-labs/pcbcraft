@@ -18,7 +18,7 @@
   workspace picker, with Draw/Library/View ribbons, mixed splits, detach/dock/native windows,
   per-pane navigation/selection and primitive properties, integrated pin leads/labels/styles, oval
   and alphanumeric pads, editable curves/text and technical layers, generated footprint references
-  with editable default offsets, group transforms, numbered duplication/arrays, internal clipboard,
+  with editable default offsets, group transforms, numbered duplication and row/column or circular pad arrays, internal clipboard,
   native validation, separate undo, draft-save/open/export, desktop native-folder publication with
   stable item identities and immutable revisions.
 - Generic/orderable part documents inside Parts Library with exact symbol/package references,
