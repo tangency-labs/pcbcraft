@@ -455,7 +455,7 @@ mod live {
                                 "required": ["net_ties", "jumper_groups"]
                             }
                         }],
-                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference, courtyard_required (footprints only) and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_simulation_parameters requires parameters, a complete name-to-SPICE-scalar map for an existing semiconductor model; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas; set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing/discard_height_bands (replacing keeps the one height band the replaced courtyards share; different bands are refused unless discard_height_bands is true); undo/redo. Courtyard outline/artwork primitives accept optional height_min_nm/height_max_nm (integral nm in 0..=100_000_000, min <= max, canonicalized to integer). Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
+                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; circular_array objects (footprint pads) and circle {center,radius_nm,count,start_degrees,direction:\"clockwise\"|\"counterclockwise\",rotate}, where the selected pads become the first copy at start_degrees (whole degrees counterclockwise from +X) and rotate turns each copy with its place; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference, courtyard_required (footprints only) and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_simulation_parameters requires parameters, a complete name-to-SPICE-scalar map for an existing semiconductor model; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas (an area's optional allow_pad_nets lists pads of this footprint whose nets may enter it); set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing/discard_height_bands (replacing keeps the one height band the replaced courtyards share; different bands are refused unless discard_height_bands is true); undo/redo. Courtyard outline/artwork primitives accept optional height_min_nm/height_max_nm (integral nm in 0..=100_000_000, min <= max, canonicalized to integer). Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
@@ -1491,6 +1491,37 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "view.apply_preset",
+            title: "Apply View Preset",
+            summary: "Apply a built-in or saved view preset to one board view, as Layers › View presets does: layer visibility and, for a saved one, its overlays, selection filters and active layer. Names are in inspect_editor.view_presets. Changes no project data or undo history.",
+            params: &[VIEW, Param { name: "preset", summary: "The preset's name, ignoring case", required: true, kind: Kind::Name }],
+        },
+        WindowCommand {
+            id: "view.save_preset",
+            title: "Save View Preset",
+            summary: "Save what one board view shows as a named view preset in the person's settings, as Save this view does. An existing saved preset is refused unless replace is true. Up to 32.",
+            params: &[
+                VIEW,
+                Param { name: "name", summary: "Its name, unique ignoring case", required: true, kind: Kind::Name },
+                Param { name: "replace", summary: "Replace the saved preset that has this name", required: false, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
+            id: "view.rename_preset",
+            title: "Rename View Preset",
+            summary: "Rename a saved view preset. Built-in presets cannot be renamed.",
+            params: &[
+                Param { name: "preset", summary: "The saved preset's current name", required: true, kind: Kind::Name },
+                Param { name: "name", summary: "Its new name, unique ignoring case", required: true, kind: Kind::Name },
+            ],
+        },
+        WindowCommand {
+            id: "view.delete_preset",
+            title: "Delete View Preset",
+            summary: "Delete a saved view preset. Views that show it stay as they are. This can't be undone.",
+            params: &[Param { name: "preset", summary: "The saved preset's name", required: true, kind: Kind::Name }],
+        },
+        WindowCommand {
             id: "view.set_panel_position",
             title: "Panel Position",
             summary: "Float or dock Layers, Properties or Selection filters in this view.",
@@ -2250,7 +2281,7 @@ mod live {
                             .map(|board|board.layers().iter().filter(|layer|layer.purpose==pcbcraft_engine::board::setup::LayerPurpose::Copper)
                                 .map(|layer|json!({"layer":layer.id,"color":crate::board_appearance::hex(app.board_appearance.color(board,layer)),"overridden":app.board_appearance.overridden(board.target,&layer.id.to_string())})).collect::<Vec<_>>()),
                         "drawing_selection": view.board.drawing.selected,
-                        "drawing_tool": view.board.drawing.tool.map(|tool| match tool {crate::board_drawing::Tool::Lines=>"lines",crate::board_drawing::Tool::Rectangle=>"rectangle"}),
+                        "drawing_tool": view.board.drawing.tool.map(|tool| match tool {crate::board_drawing::Tool::Lines=>"lines",crate::board_drawing::Tool::Rectangle=>"rectangle",crate::board_drawing::Tool::Code=>"code"}),
                     })),
                 });
                 // Added outside the literal above, which is at serde_json's macro recursion limit.
@@ -2302,6 +2333,7 @@ mod live {
             "library_preferences": app.library_preferences,
         });
         // Added outside the literal above, which is near serde_json's macro recursion limit.
+        inspection["view_presets"] = app.view_presets.inspect();
         // The dialog report is desktop-only, like live control; the browser build reports null.
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2685,6 +2717,14 @@ mod live {
                     let layers = board.layers().iter().map(|layer| layer.id.to_string()).collect::<Vec<_>>();
                     self.views.view_mut(view).ok_or("The addressed view closed")?.board.set_layer_visibility(layers, active_only);
                 }
+                ("view.apply_preset", Some((view, _)), _) => self.apply_view_preset(view, params["preset"].as_str().unwrap_or_default())?,
+                ("view.save_preset", Some((view, _)), _) => {
+                    self.save_view_preset(view, params["name"].as_str().unwrap_or_default(), params["replace"].as_bool() == Some(true))?;
+                }
+                ("view.rename_preset", _, _) => {
+                    self.rename_view_preset(params["preset"].as_str().unwrap_or_default(), params["name"].as_str().unwrap_or_default())?;
+                }
+                ("view.delete_preset", _, _) => self.delete_view_preset(params["preset"].as_str().unwrap_or_default())?,
                 ("view.set_layer", Some((view, _)), _) => {
                     if self.views.view(view).is_some_and(|view| view.render.is_some()) {
                         if params["active"].as_bool() == Some(true) {
@@ -2920,6 +2960,7 @@ mod live {
                         for id in &kept_schemes {
                             window.keep_scheme_for_cancel(&self.preferences, id);
                         }
+                        self.preferences_cancel = Some(window.rollback());
                     }
                     self.library_preferences = libraries;
                     self.sync_library_preferences();

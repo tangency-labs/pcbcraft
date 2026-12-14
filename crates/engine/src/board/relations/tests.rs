@@ -1872,7 +1872,7 @@ fn a_eco_compat_exact_base_command_contracts() {
     crate::command_api::check_snapshot(&current, "commands", &described, crate::command_api::COMMAND_API_VERSION).unwrap();
     let arms = current["commands"][PREVIEW]["params"]["properties"]["intent"]["oneOf"].as_array().unwrap();
     let mut seen = std::collections::BTreeSet::new();
-    assert_eq!(arms.len(), 17);
+    assert_eq!(arms.len(), 18);
     for arm in arms {
         let id = arm["properties"]["command"]["const"].as_str().unwrap();
         assert!(seen.insert(id));
@@ -1946,9 +1946,17 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             board::fabrication::EXPORT_FABRICATION => {
                 assert!(props.remove("recipe").is_some());
+                // The optional bare-board test netlist (#1425) adds one switch to the export settings.
+                let configuration = props["configuration"]["oneOf"][1]["properties"].as_object_mut().unwrap();
+                assert_eq!(configuration.remove("test_netlist"), Some(json!({"type": "boolean"})));
                 let params = now["params"].as_object_mut().unwrap();
                 assert_eq!(params.remove("if"), Some(json!({"required": ["recipe"]})));
                 assert_eq!(params.remove("then"), Some(json!({"properties": {"configuration": {"type": "null"}}})));
+            }
+            // The saved export settings take the same optional test netlist switch (#1425).
+            crate::SET_OUTPUT_RECIPE => {
+                let content = props["content"]["oneOf"][1]["properties"].as_object_mut().unwrap();
+                assert_eq!(content.remove("test_netlist"), Some(json!({"type": "boolean"})));
             }
             // Optional solder mask entries added to the shared stackup schema (#907). Reference
             // intent ships as optional ECO inputs on the two setup commands.
@@ -1975,6 +1983,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             crate::ADD_DRAWING | crate::SET_DRAWING => {
                 assert!(props.remove("arcs").is_some());
+                // An optional printed code (#1382); omission keeps the other drawing kinds.
+                assert!(props.remove("code").is_some());
             }
             // Optional multi-unit placement (#917): which units, columns and the gap between them.
             crate::part_instances::PLACE_PART => {
@@ -2043,6 +2053,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::part_instances::SET_FIELDS => {
                 let row = props["edits"]["items"]["properties"].as_object_mut().unwrap();
                 assert_eq!(row.remove("tolerance"), Some(json!({"type": "string", "maxLength": 2048})));
+                // Optional ranked alternate parts (#1377).
+                assert_eq!(row.remove("alternates"), Some(crate::part_instances::alternates::schema()));
             }
             // Optional copper layer list of a zone on several layers (#1062). Creation takes
             // exactly one of `layer` or `layers`, so `layer` is no longer required there; editing

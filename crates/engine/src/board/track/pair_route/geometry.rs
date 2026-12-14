@@ -1,0 +1,220 @@
+//! Pure differential-pair geometry: two tracks offset from one centerline at a constant pitch,
+//! and the short fan-in that joins each track to its pad.
+//!
+//! The centerline runs at multiples of 45° and turns by at most 90° at a vertex. Each offset
+//! track keeps the same perpendicular distance from every centerline segment: at a bend its
+//! vertex is the mitre point where the two offset lines meet, so the inner and outer tracks stay
+//! exactly one pitch apart through 45° and 90° corners. Offset vertices are rounded to whole
+//! nanometres away from the centerline, so rounding never brings the tracks closer than asked.
+
+use crate::schematic::Point;
+
+/// A unit direction or normal in board nanometres.
+pub(crate) type Vector = (f64, f64);
+
+/// Which side of the centerline a track runs on, looking along the centerline from its first
+/// point on screen (y down). A centerline drawn left to right has its left side above it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Side {
+    Left,
+    Right,
+}
+
+impl Side {
+    /// `+1` for the left side and `-1` for the right side, the factor on the left normal.
+    fn sign(self) -> f64 {
+        match self {
+            Self::Left => 1.,
+            Self::Right => -1.,
+        }
+    }
+
+    /// The opposite side.
+    pub(crate) fn other(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+
+    /// The report name, `left` or `right`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
+/// The unit direction from `a` to `b`; `(0, 0)` when they coincide.
+pub(crate) fn direction(a: Point, b: Point) -> Vector {
+    let (dx, dy) = ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
+    let length = dx.hypot(dy);
+    if length == 0. { (0., 0.) } else { (dx / length, dy / length) }
+}
+
+/// The normal on the left of a direction, looking along it on screen with y down.
+fn left_normal((dx, dy): Vector) -> Vector {
+    (dy, -dx)
+}
+
+/// The dot product of two vectors.
+fn dot(a: Vector, b: Vector) -> f64 {
+    a.0 * b.0 + a.1 * b.1
+}
+
+/// The straight distance between two points in nanometres.
+pub(crate) fn distance(a: Point, b: Point) -> f64 {
+    ((b.x_nm - a.x_nm) as f64).hypot((b.y_nm - a.y_nm) as f64)
+}
+
+/// The summed segment length of a polyline in nanometres; zero for fewer than two points.
+pub(crate) fn path_length(points: &[Point]) -> f64 {
+    points.windows(2).map(|pair| distance(pair[0], pair[1])).sum()
+}
+
+/// Whether the step from `a` to `b` runs horizontally, vertically or at exactly 45°.
+pub(crate) fn is_octilinear(a: Point, b: Point) -> bool {
+    let (dx, dy) = (b.x_nm - a.x_nm, b.y_nm - a.y_nm);
+    dx == 0 || dy == 0 || dx.abs() == dy.abs()
+}
+
+/// Round an offset component to whole nanometres away from zero, so the rounded point is never
+/// nearer the centerline than the exact one. Values within a micro-nanometre of a whole number
+/// keep that number.
+fn away(value: f64) -> i64 {
+    let magnitude = (value.abs() - 1e-6).ceil().max(0.) as i64;
+    if value < 0. { -magnitude } else { magnitude }
+}
+
+/// The orientation of `c` relative to the line `a`→`b`: positive, negative or zero.
+fn orient(a: Point, b: Point, c: Point) -> i128 {
+    let (abx, aby) = (i128::from(b.x_nm - a.x_nm), i128::from(b.y_nm - a.y_nm));
+    let (acx, acy) = (i128::from(c.x_nm - a.x_nm), i128::from(c.y_nm - a.y_nm));
+    abx * acy - aby * acx
+}
+
+/// Whether `c`, already collinear with `a`→`b`, lies within that segment's bounding box.
+fn within(a: Point, b: Point, c: Point) -> bool {
+    c.x_nm >= a.x_nm.min(b.x_nm) && c.x_nm <= a.x_nm.max(b.x_nm) && c.y_nm >= a.y_nm.min(b.y_nm) && c.y_nm <= a.y_nm.max(b.y_nm)
+}
+
+/// Whether two closed segments share at least one point, touching ends and collinear overlap
+/// included. Exact on integer coordinates.
+fn segments_meet(a: Point, b: Point, c: Point, d: Point) -> bool {
+    let (o1, o2, o3, o4) = (orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b));
+    if o1.signum() * o2.signum() < 0 && o3.signum() * o4.signum() < 0 {
+        return true;
+    }
+    (o1 == 0 && within(a, b, c)) || (o2 == 0 && within(a, b, d)) || (o3 == 0 && within(c, d, a)) || (o4 == 0 && within(c, d, b))
+}
+
+/// Check a centerline before offsetting it. Refuses, naming the offending point or segment by
+/// its zero-based index: two coincident consecutive points, a segment that is not at a
+/// multiple of 45°, a turn sharper than 90° at an interior point, and a centerline that
+/// crosses or touches itself between non-adjacent segments. A straight-through interior point
+/// is accepted.
+pub(crate) fn check_centerline(points: &[Point]) -> Result<(), String> {
+    if points.len() < 2 {
+        return Err("the centerline needs at least two points".into());
+    }
+    for (index, pair) in points.windows(2).enumerate() {
+        if pair[0] == pair[1] {
+            return Err(format!("centerline points {index} and {} coincide", index + 1));
+        }
+        if !is_octilinear(pair[0], pair[1]) {
+            return Err(format!(
+                "centerline segment {index} from ({}, {}) to ({}, {}) is not at a multiple of 45°; pair routing needs horizontal, vertical or 45° segments",
+                pair[0].x_nm, pair[0].y_nm, pair[1].x_nm, pair[1].y_nm
+            ));
+        }
+    }
+    for (index, triple) in points.windows(3).enumerate() {
+        if dot(direction(triple[0], triple[1]), direction(triple[1], triple[2])) < -1e-9 {
+            return Err(format!("the centerline turns by more than 90° at point {}; use 45° or 90° turns", index + 1));
+        }
+    }
+    let segments = points.len() - 1;
+    for first in 0..segments {
+        for second in first + 2..segments {
+            if segments_meet(points[first], points[first + 1], points[second], points[second + 1]) {
+                return Err(format!("the centerline crosses or touches itself at segments {first} and {second}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One offset track, or why the pitch does not fit a bend.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Offset {
+    /// The track's vertices, one per centerline point.
+    Track(Vec<Point>),
+    /// Centerline segment `segment` is shorter than `needed_nm` on this side: the mitres at its
+    /// two ends would make the inner track vanish or run backwards.
+    TooTight { segment: usize, length_nm: i64, needed_nm: i64 },
+}
+
+/// Offset a checked centerline (see [`check_centerline`]) by `half_pitch_nm` to `side`.
+/// End vertices move along their segment's normal; an interior vertex moves to the mitre point
+/// `h (n1 + n2) / (1 + n1·n2)`, which lies `h` from both adjacent segments' lines. Every offset
+/// segment must keep at least 2 nm along its centerline segment's direction, so that rounding
+/// cannot collapse it; otherwise [`Offset::TooTight`] names the segment and the centerline
+/// length it would need.
+pub(crate) fn offset(points: &[Point], side: Side, half_pitch_nm: f64) -> Offset {
+    let directions: Vec<Vector> = points.windows(2).map(|pair| direction(pair[0], pair[1])).collect();
+    let sign = side.sign();
+    let exact: Vec<Vector> = (0..points.len())
+        .map(|index| {
+            let before = index.checked_sub(1).map(|i| left_normal(directions[i]));
+            let after = directions.get(index).map(|d| left_normal(*d));
+            let shift = match (before, after) {
+                (Some(n1), Some(n2)) => {
+                    let scale = half_pitch_nm / (1. + dot(n1, n2));
+                    ((n1.0 + n2.0) * scale, (n1.1 + n2.1) * scale)
+                }
+                (Some(n), None) | (None, Some(n)) => (n.0 * half_pitch_nm, n.1 * half_pitch_nm),
+                (None, None) => (0., 0.),
+            };
+            (shift.0 * sign, shift.1 * sign)
+        })
+        .collect();
+    for (segment, d) in directions.iter().enumerate() {
+        let length = distance(points[segment], points[segment + 1]);
+        let along = length + dot((exact[segment + 1].0 - exact[segment].0, exact[segment + 1].1 - exact[segment].1), *d);
+        if along < 2. {
+            return Offset::TooTight { segment, length_nm: length.round() as i64, needed_nm: (length - along + 2.).ceil() as i64 };
+        }
+    }
+    Offset::Track(
+        points.iter().zip(&exact).map(|(point, shift)| Point { x_nm: point.x_nm + away(shift.0), y_nm: point.y_nm + away(shift.1) }).collect(),
+    )
+}
+
+/// The points from `pad` to `join` in at most two segments at multiples of 45°, ending in the
+/// direction closest to `onward`, the unit direction of the track the fan joins. A diagonal and
+/// a straight leg can be taken in either order; the order whose last leg turns least into
+/// `onward` wins, the diagonal first on a tie. `[join]` when the pad centre is the join point.
+/// `None` when even the better order would turn back by more than 90° into the track.
+pub(crate) fn fan(pad: Point, join: Point, onward: Vector) -> Option<Vec<Point>> {
+    if pad == join {
+        return Some(vec![join]);
+    }
+    let candidates = if is_octilinear(pad, join) {
+        vec![vec![pad, join]]
+    } else {
+        let (dx, dy) = (join.x_nm - pad.x_nm, join.y_nm - pad.y_nm);
+        let diagonal = dx.abs().min(dy.abs());
+        let (sx, sy) = (dx.signum() * diagonal, dy.signum() * diagonal);
+        vec![
+            vec![pad, Point { x_nm: pad.x_nm + sx, y_nm: pad.y_nm + sy }, join],
+            vec![pad, Point { x_nm: join.x_nm - sx, y_nm: join.y_nm - sy }, join],
+        ]
+    };
+    let score = |points: &Vec<Point>| dot(direction(points[points.len() - 2], join), onward);
+    let best = candidates.into_iter().reduce(|best, next| if score(&next) > score(&best) + 1e-12 { next } else { best })?;
+    (score(&best) >= -1e-9).then_some(best)
+}
+
+#[cfg(test)]
+mod tests;

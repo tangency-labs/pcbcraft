@@ -697,11 +697,13 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::nets::FIND_CLASS_CANDIDATES
                 | pcbcraft_engine::nets::intent::INSPECT
                 | pcbcraft_engine::nets::SHEET_OVERVIEW
+                | pcbcraft_engine::page_references::LIST
                 | pcbcraft_engine::nets::INSPECT_APPEARANCE
                 | pcbcraft_engine::board::class_rules::ROUTE_RULES
                 | pcbcraft_engine::board::replication::MATCH_BLOCK_TARGETS
                 | pcbcraft_engine::board::power::TRACK_CAPACITY
                 | pcbcraft_engine::board::region::INSPECT_REGION
+                | pcbcraft_engine::board::matching_objects::FIND_MATCHING
                 | pcbcraft_engine::board::power::VOLTAGE_DROP
                 | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
                 | pcbcraft_engine::board::route_length::MEASURE_ROUTES
@@ -730,6 +732,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::COMPLETE_PACKAGES
                 | pcbcraft_engine::part_instances::SET_FIELDS
                 | pcbcraft_engine::JOIN_WIRES
+                | pcbcraft_engine::schematic::place_fields::PLACE_FIELDS
                 | pcbcraft_engine::wire::route::ROUTE_WIRE
                 | pcbcraft_engine::no_connect::CHECK
                 | pcbcraft_engine::pin_functions::SET
@@ -741,11 +744,14 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::EXPORT_FABRICATION
                 | pcbcraft_engine::board::arc::SET_ARCS
                 | pcbcraft_engine::board::arc::TRANSFORM_ARCS
+                | pcbcraft_engine::board::round_corners::ROUND_CORNERS
                 | pcbcraft_engine::MERGE_TRACKS
                 | pcbcraft_engine::EDIT_OUTLINE_CORNERS
+                | pcbcraft_engine::board::artwork_import::IMPORT_ARTWORK
                 | pcbcraft_engine::SET_OUTLINE_DIMENSION
                 | pcbcraft_engine::REPLACE_TRACK_PATH
                 | pcbcraft_engine::TUNE_TRACK_LENGTH
+                | pcbcraft_engine::ROUTE_PAIR
                 | pcbcraft_engine::board::radius_route::ROUTE_RADIUS
                 | pcbcraft_engine::board::circular_guide::ROUTE_GUIDE
                 | pcbcraft_engine::board::circular_guide::INSPECT_GUIDES
@@ -780,8 +786,9 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
 }
 
 /// Dispatch with the serving backend's version before invoking engine handlers.
-/// Symbol-field, net-label, pair and symbol-arrangement previews return the engine result even when
-/// inspection is disabled.
+/// Symbol-field, net-label, pair, symbol-arrangement and variant override/substitution previews
+/// return the engine result even when inspection is disabled (the engine's
+/// `execute_without_inspection` answers a variant dry run with its preview).
 /// Other commands with `inspect: false` answer the engine's inspection-free result: the revision,
 /// plus `dragged_tracks` and `courtyard_overlaps` for footprint moves. `project.inspect` reads an
 /// optional `board_view` projection and refuses an unknown one as invalid parameters.

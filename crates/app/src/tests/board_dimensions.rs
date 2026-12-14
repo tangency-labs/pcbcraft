@@ -194,3 +194,159 @@ fn relation_visibility_changes_only_the_addressed_view() {
     h.run();
     assert_eq!((in_pane(&h, addressed), in_pane(&h, active)), (0, 1), "activating a pane keeps each pane's switches");
 }
+
+/// Make dimension `id` driving at its current value over live MCP.
+fn make_driving(h: &mut Harness<'_, PcbApp>, id: &Value) {
+    let revision = h.state().session.revision();
+    command(h, "pcb.edit_relation", json!({"id":id,"edit":{"driving":true},"expected_revision":revision})).unwrap();
+    h.run();
+}
+
+/// Each footprint's board position, in board order.
+fn positions(h: &Harness<'_, PcbApp>) -> Vec<pcbcraft_engine::schematic::Point> {
+    let project = h.state().session.project().unwrap();
+    project.board_view(project.board_target().unwrap()).unwrap().footprints().map(|f| f.position).collect()
+}
+
+/// Press on the `index`th footprint, drag it by `by` screen points and hold the button. Returns
+/// the drop position.
+fn hold_footprint_drag(h: &mut Harness<'_, PcbApp>, index: usize, by: egui::Vec2) -> egui::Pos2 {
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let from = h.state().views.active.camera.screen(positions(h)[index], canvas);
+    h.hover_at(from);
+    h.run();
+    h.drag_at(from);
+    h.run();
+    h.hover_at(from + by);
+    h.run();
+    from + by
+}
+
+/// Dragging a part on the canvas moves the part a driving dimension ties it to by the same
+/// step on both axes, shown before release, in one undo step; the dimension keeps its value.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dragging_a_dimensioned_part_moves_its_whole_group() {
+    let mut h = super::board_ratsnest::board(true);
+    let id = relate(&mut h, "horizontal");
+    make_driving(&mut h, &id);
+    let (before, revision) = (positions(&h), h.state().session.revision());
+    let drop = hold_footprint_drag(&mut h, 0, egui::vec2(120., 80.));
+    assert!(h.state().views.active.board.movement.active(), "the drag carries the whole group from the start");
+    h.drop_at(drop);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1, "one edit for the whole group");
+    let after = positions(&h);
+    let step = (after[0].x_nm - before[0].x_nm, after[0].y_nm - before[0].y_nm);
+    assert!(step.0 != 0 && step.1 != 0, "the drag moved the part on both axes: {step:?}");
+    assert_eq!((after[1].x_nm - before[1].x_nm, after[1].y_nm - before[1].y_nm), step, "the partner moves by the same step");
+    assert_eq!(painted_text(&h, &ten_mm(&h, true)).len(), 1, "the dimension keeps its value");
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(positions(&h), before);
+}
+
+/// Dragging a part of a group that a dimension holds to the board origin is refused with that
+/// dimension named, and nothing moves.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dragging_a_group_held_to_the_board_origin_is_refused_with_the_dimension_named() {
+    let mut h = super::board_ratsnest::board(true);
+    let first = {
+        let project = h.state().session.project().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap().footprints().next().unwrap().id.clone()
+    };
+    // The first part leaves the board origin so a dimension from the origin has a length.
+    let revision = h.state().session.revision();
+    command(&mut h, "pcb.move_items", json!({"items":{"footprints":[first]},"dx_nm":-5_000_000,"dy_nm":0,"expected_revision":revision})).unwrap();
+    let id = relate(&mut h, "horizontal");
+    make_driving(&mut h, &id);
+    let (revision, pick) = (h.state().session.revision(), origin_pick(&mut h, 0));
+    let held = command(
+        &mut h,
+        "pcb.add_relation",
+        json!({"relation":{"kind":"horizontal","refs":[{"tag":"board.origin"},pick]},"expected_revision":revision}),
+    )
+    .unwrap()["id"]
+        .clone();
+    h.run();
+    make_driving(&mut h, &held);
+    let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let drop = hold_footprint_drag(&mut h, 1, egui::vec2(120., 80.));
+    assert!(h.state().views.active.board.movement.active(), "the drag takes the whole group");
+    h.drop_at(drop);
+    h.run();
+    let message = h.state().message.clone().unwrap_or_default();
+    assert!(message.contains(held.as_str().unwrap()), "the refusal names the dimension: {message}");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes, "nothing moves");
+}
+
+/// A part tied to the dragged one but hidden (every back-side layer off) cannot join a canvas
+/// group move, so the drag moves the dragged part as a single-part drag does, and the native
+/// move keeps the driving dimension by carrying the hidden partner along its axis.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dragging_a_part_tied_to_a_hidden_part_still_moves() {
+    let mut h = super::board_tracks::routable();
+    let (second, at) = {
+        let project = h.state().session.project().unwrap();
+        let footprint = project.board_view(project.board_target().unwrap()).unwrap().footprints().nth(1).unwrap();
+        (footprint.id.clone(), footprint.position)
+    };
+    let revision = h.state().session.revision();
+    command(
+        &mut h,
+        pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint":second,"x_nm":at.x_nm,"y_nm":at.y_nm,"rotation":0,"side":"back","expected_revision":revision}),
+    )
+    .unwrap();
+    h.run();
+    let id = relate(&mut h, "horizontal");
+    make_driving(&mut h, &id);
+    let back: Vec<String> = {
+        let project = h.state().session.project().unwrap();
+        let setup = project.board_view(project.board_target().unwrap()).unwrap().setup().unwrap();
+        setup.layers().iter().filter(|l| l.side == Some(pcbcraft_engine::board::setup::Side::Back)).map(|l| l.id.to_string()).collect()
+    };
+    h.state_mut().views.active.board.hidden_layers.extend(back);
+    h.run();
+    let (before, revision) = (positions(&h), h.state().session.revision());
+    let drop = hold_footprint_drag(&mut h, 0, egui::vec2(120., 80.));
+    h.drop_at(drop);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1, "the drag is not dropped");
+    let after = positions(&h);
+    let step = (after[0].x_nm - before[0].x_nm, after[0].y_nm - before[0].y_nm);
+    assert!(step.0 != 0 && step.1 != 0, "the drag moved the part on both axes: {step:?}");
+    assert_eq!(after[1].x_nm - before[1].x_nm, step.0, "the hidden partner keeps the horizontal dimension");
+}
+
+/// With locked placements left out of selection, a drag of a part that a driving dimension ties
+/// to a locked part is refused with the locked part named, and nothing moves, so the group never
+/// loses its shape; a drag along the free axis is refused too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dragging_a_part_tied_to_a_locked_part_is_refused_when_locked_parts_are_not_selectable() {
+    let mut h = super::board_ratsnest::board(true);
+    let id = relate(&mut h, "horizontal");
+    make_driving(&mut h, &id);
+    let path = h.state().session.project().unwrap().board_document_path().unwrap();
+    let mut documents = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let mut board: Value = serde_json::from_slice(&documents[&path]).unwrap();
+    // There is no footprint lock command; seed the native flag on the second placement.
+    board["footprints"][1]["locked"] = json!(true);
+    let locked = format!("footprint-{}", board["footprints"][1]["id"]);
+    documents.insert(path, serde_json::to_vec(&board).unwrap());
+    h.state_mut().session.open_snapshot(pcbcraft_engine::persistence::decode_documents(&documents).unwrap());
+    h.state_mut().views.active.filters.include_locked = false;
+    h.run();
+    let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let drop = hold_footprint_drag(&mut h, 0, egui::vec2(0., 80.));
+    h.drop_at(drop);
+    h.run();
+    let message = h.state().message.clone().unwrap_or_default();
+    assert!(message.contains("Locked footprints") && message.contains(&locked), "the refusal names the locked part: {message}");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes, "nothing moves");
+}

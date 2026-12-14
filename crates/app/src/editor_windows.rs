@@ -583,6 +583,15 @@ impl PcbApp {
             Dialog::OutlineCorners(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::SelectMatching(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::Code(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::ArtworkImport(edit) => {
+                self.views.bind(edit.view);
+            }
             Dialog::ViaZoneNet(choice) => {
                 self.views.bind(choice.source().view());
             }

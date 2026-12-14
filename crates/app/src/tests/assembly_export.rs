@@ -281,6 +281,34 @@ fn a_removed_part_is_reported_and_cleared_in_the_variants_table() {
     assert!(h.state_mut().session.execute(EXPORT_ASSEMBLY, &json!({"variant":id})).is_ok());
 }
 
+/// A field override for a deleted part, with no fitted choice, is named apart from stale choices:
+/// the table offers no Clear removed parts for it and points to the engine command that clears
+/// it, after which the variant exports again.
+#[test]
+fn a_removed_part_override_points_to_its_clear_command() {
+    let mut h = live_harness();
+    let (component, _) = first_component(&h);
+    let id = "00000000-0000-0000-0000-000000000085";
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":id,"name":"Lite"}));
+    edit(&mut h, pcbcraft_engine::SET_VARIANT_OVERRIDES, json!({"variant":id,"overrides":{component.as_str():{"description":"Lite build"}}}));
+    let symbols: Vec<String> = h.state().session.project().unwrap().symbols().iter().map(|symbol| symbol.id().to_string()).collect();
+    for symbol in symbols {
+        edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":symbol}));
+    }
+
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:Variants");
+    let label = format!("Field overrides or substituted parts for removed parts: {component}");
+    assert!(h.query_by_label_contains(&label).is_some());
+    assert!(h.query_by_label_contains(pcbcraft_engine::SET_VARIANT_OVERRIDES).is_some());
+    assert!(h.query_by_label_contains("Choices for removed parts").is_none());
+    assert!(h.query_by_label("Clear removed parts").is_none(), "the button clears fitted choices only");
+    assert!(h.state_mut().session.execute(EXPORT_ASSEMBLY, &json!({"variant":id})).is_err());
+    edit(&mut h, pcbcraft_engine::SET_VARIANT_OVERRIDES, json!({"variant":id,"overrides":{component.as_str():null}}));
+    assert!(variants(&h)[0].overrides.is_empty());
+    assert!(h.state_mut().session.execute(EXPORT_ASSEMBLY, &json!({"variant":id})).is_ok());
+}
+
 /// A project with only a schematic: R1 and R2 valued 10k, R3 valued 4k7, no board.
 fn schematic_harness<'a>() -> Harness<'a, PcbApp> {
     let mut h = harness();
@@ -410,6 +438,102 @@ fn bom_table_remembers_its_choices_when_reopened() {
     live_click(&mut h, "toolbar:Reports:BOM");
     assert_eq!(choice(&h, "Build").as_deref(), Some("Base"), "a deleted variant falls back to Base");
     assert_eq!((choice(&h, "Rows").as_deref(), choice(&h, "Format").as_deref()), (Some("Grouped"), Some("Excel (XLSX)")));
+}
+
+/// Compare lists what changed since another build in place of the BOM: a part left out and a
+/// changed value are two rows, the export holds the same list, and choosing Nothing brings
+/// the BOM back.
+#[test]
+fn bom_table_compares_two_builds() {
+    let mut h = schematic_harness();
+    let parts: Vec<_> = h.state().session.project().unwrap().components().map(|part| part.id()).collect();
+    let lite = "00000000-0000-4000-8000-000000001415";
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":lite,"name":"Lite"}));
+    edit(&mut h, pcbcraft_engine::SET_VARIANT_POPULATION, json!({"variant":lite,"population":{parts[1].as_str():false}}));
+    edit(&mut h, pcbcraft_engine::SET_VARIANT_OVERRIDES, json!({"variant":lite,"overrides":{parts[2].as_str():{"value":"5k1"}}}));
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:build");
+    live_click(&mut h, &format!("dialog:bom:build:{lite}"));
+    live_click(&mut h, "dialog:bom:compare");
+    let options = command(&mut h, "ui.handles", json!({"window":0,"prefix":"dialog:bom:compare:"})).unwrap();
+    let names: Vec<_> = options["handles"].as_array().unwrap().iter().map(|item| item["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["dialog:bom:compare:none", "dialog:bom:compare:base", "dialog:bom:compare:file"], "the build isn't compared with itself");
+    live_click(&mut h, "dialog:bom:compare:base");
+    assert!(h.query_by_label("2 differences").is_some());
+    assert!(h.query_by_label("Quantity changed").is_some() && h.query_by_label("Removed R2").is_some());
+    assert!(h.query_by_label("Part changed").is_some());
+    assert!(h.query_by_label("Rows").is_none(), "a comparison has one row form");
+
+    live_click(&mut h, "dialog:bom:export");
+    let (name, bytes) = h.state().fabrication_exports.captured_file.clone().expect("a file was handed to the save worker");
+    let expected = h.state().session.export_bom_changes(&json!({"format":"csv","variant":lite})).unwrap();
+    assert_eq!((name.as_str(), &bytes), (expected.name.as_str(), &expected.bytes));
+    assert!(name.ends_with("-Lite-BOM_Changes.csv"), "{name}");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+
+    edit(&mut h, pcbcraft_engine::SET_VARIANT_OVERRIDES, json!({"variant":lite,"overrides":{parts[2].as_str():null}}));
+    assert!(h.query_by_label("1 difference").is_some(), "an edit refreshes the open comparison");
+    live_click(&mut h, "dialog:bom:compare");
+    live_click(&mut h, "dialog:bom:compare:none");
+    assert!(h.query_by_label("3 rows · 3 parts").is_some());
+}
+
+/// A BOM saved earlier is the other side once its file is read; nothing is compared before that,
+/// a file that isn't a BOM says why, and opening another project forgets the file.
+#[test]
+fn bom_table_compares_with_a_saved_file() {
+    let mut h = schematic_harness();
+    let saved = h.state().session.export_bom(&json!({"format":"csv"})).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(&saved.name);
+    std::fs::write(&path, &saved.bytes).unwrap();
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:compare");
+    live_click(&mut h, "dialog:bom:compare:file");
+    assert!(h.query_by_label("No file chosen").is_some());
+    assert!(h.get_by_label("Export file").accesskit_node().is_disabled());
+
+    h.state_mut().bom_file = Some(crate::assembly_export::FileJob::ready(&h.state().session, crate::assembly_export::read_bom_file(&path)));
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert!(h.query_by_label(&saved.name).is_some());
+    assert!(h.query_all_by_label("No differences").next().is_some());
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    edit(&mut h, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"value":"22k"}));
+    assert!(h.query_by_label("No differences").is_none(), "the changed value is listed");
+    assert!(h.query_by_label("What changed").is_some());
+    assert!(h.query_by_label("Manufacturer").is_none(), "a column without any text is left out");
+
+    std::fs::write(&path, "Part,Count\nR1,1\n").unwrap();
+    h.state_mut().bom_file = Some(crate::assembly_export::FileJob::ready(&h.state().session, crate::assembly_export::read_bom_file(&path)));
+    h.run();
+    assert!(h.query_by_label_contains("It has no Reference column").is_some());
+
+    let refused = crate::assembly_export::read_bom_file(directory.path());
+    let error = refused.clone().unwrap_err();
+    h.state_mut().bom_file = Some(crate::assembly_export::FileJob::ready(&h.state().session, refused.clone()));
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert!(h.query_by_label_contains(&error).is_some(), "the reason is shown beside the file");
+    assert!(h.query_by_label(&saved.name).is_some(), "the file chosen before stays");
+    std::fs::write(&path, &saved.bytes).unwrap();
+    h.state_mut().bom_file = Some(crate::assembly_export::FileJob::ready(&h.state().session, crate::assembly_export::read_bom_file(&path)));
+    h.run();
+    assert!(h.query_by_label_contains(&error).is_none(), "the next file clears it");
+
+    let late = crate::assembly_export::FileJob::ready(&h.state().session, refused);
+    live_click(&mut h, "dialog:bom:close");
+    h.state_mut().run("project.new", &json!({}));
+    assert_eq!(h.state().message, None);
+    h.state_mut().bom_file = Some(late);
+    h.run();
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert!(h.query_by_label("No file chosen").is_some(), "the file belonged to the other project");
+    assert!(h.query_by_label_contains(&error).is_none(), "so did the chooser's error");
 }
 
 /// The BOM table's Profile choice offers the board's adopted assembly profiles; picking one
