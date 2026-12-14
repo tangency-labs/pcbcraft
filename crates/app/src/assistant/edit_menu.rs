@@ -66,6 +66,7 @@ mod tests {
 
     use super::*;
 
+    /// Check selection and focus in both themes by injecting clipboard events into the draft.
     #[test]
     fn right_click_preserves_selection_and_routes_clipboard_back_to_draft() {
         for dark in [false, true] {

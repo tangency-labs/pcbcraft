@@ -1,6 +1,7 @@
 //! Presentation only. Keep the original agent events and local edit receipts in order.
+use super::chat::ToolTitle;
 use super::{Item, MAX_TOOL_DETAIL, chrome, conversation_item};
-use craft_agents::acp::{BRIDGE_PREFIX, ToolStatus};
+use craft_agents::acp::ToolStatus;
 use egui::Ui;
 use serde_json::Value;
 
@@ -58,15 +59,11 @@ fn group_label(run: &[Item]) -> Option<(&str, String)> {
     Some((id, label))
 }
 
-/// Only shorten PCBcraft bridge names. Other MCP servers keep their original identity.
-fn action<'a>(title: &'a str, input: Option<&'a Value>) -> &'a str {
-    let name = title
-        .strip_prefix("mcp__")
-        .and_then(|name| name.strip_prefix(BRIDGE_PREFIX))
-        .and_then(|name| name.strip_prefix('-'))
-        .and_then(|name| name.split_once("__"))
-        .filter(|(nonce, _)| nonce.len() == 12 && nonce.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map_or(title, |(_, name)| name);
+/// Only shorten names identified as PCBcraft calls when the event arrived.
+fn action<'a>(title: &'a ToolTitle, input: Option<&'a Value>) -> &'a str {
+    let Some(name) = title.pcbcraft.as_deref() else {
+        return &title.raw;
+    };
     if name == "execute" || name.starts_with("execute: ") {
         let command = input.and_then(|args| args.get("command")).and_then(Value::as_str).or_else(|| name.strip_prefix("execute: "));
         return command.map_or("Run command", |id| pcbcraft_engine::command(id).map_or(id, |c| c.title));
@@ -78,7 +75,7 @@ fn action<'a>(title: &'a str, input: Option<&'a Value>) -> &'a str {
         "inspect_editor" => "Inspect editor",
         "cross_probe" => "Cross-probe",
         "resolve_counterparts" => "Find linked items",
-        _ => title,
+        _ => &title.raw,
     }
 }
 
@@ -99,7 +96,7 @@ fn failure_summary(output: &str) -> Option<String> {
 }
 
 /// Keep the original call details available beneath the human-readable status.
-pub(super) fn tool(ui: &mut Ui, id: &str, title: &str, status: Option<ToolStatus>, input: Option<&Value>, output: Option<&str>, active: bool) {
+pub(super) fn tool(ui: &mut Ui, id: &str, title: &ToolTitle, status: Option<ToolStatus>, input: Option<&Value>, output: Option<&str>, active: bool) {
     let name = action(title, input);
     let (state, label) = match status {
         Some(ToolStatus::Completed) => (chrome::ToolState::Done, name.to_owned()),
@@ -110,7 +107,7 @@ pub(super) fn tool(ui: &mut Ui, id: &str, title: &str, status: Option<ToolStatus
     };
     let summary = output.filter(|_| status == Some(ToolStatus::Failed)).and_then(failure_summary);
     chrome::tool_card(ui, ("assistant_tool", id), &label, state, summary.as_deref(), |ui| {
-        ui.monospace(title.chars().take(MAX_TOOL_DETAIL).collect::<String>());
+        ui.monospace(title.raw.chars().take(MAX_TOOL_DETAIL).collect::<String>());
         if let Some(input) = input {
             ui.monospace(input.to_string().chars().take(MAX_TOOL_DETAIL).collect::<String>());
         }
@@ -128,20 +125,27 @@ mod tests {
 
     const EXECUTE: &str = "mcp__pcbcraft-app-6bf7bdfe757d__execute";
 
+    fn title(raw: &str, pcbcraft: Option<&str>) -> ToolTitle {
+        ToolTitle { raw: raw.to_owned(), pcbcraft: pcbcraft.map(str::to_owned) }
+    }
+
+    /// Check both verified PCBcraft titles and unrelated names that resemble them.
     #[test]
     fn titles_preserve_unrelated_tools_and_missing_arguments() {
-        assert_eq!(action(EXECUTE, None), "Run command");
-        assert_eq!(action("execute: schematic.draw_wire", None), "Draw Wire");
-        assert_eq!(action("mcp__pcbcraft-app-6bf7bdfe757d__describe_commands", None), "Read command details");
-        let other = "mcp__elsewhere__execute";
-        assert_eq!(action(other, Some(&json!({"command":"schematic.draw_wire"}))), other);
+        assert_eq!(action(&title(EXECUTE, Some("execute")), None), "Run command");
+        let api = "execute: schematic.draw_wire";
+        assert_eq!(action(&title(api, Some(api)), None), "Draw Wire");
+        assert_eq!(action(&title("mcp__pcbcraft-app-6bf7bdfe757d__describe_commands", Some("describe_commands")), None), "Read command details");
+        for other in ["mcp__elsewhere__execute", "execute", api, "list_commands", EXECUTE] {
+            assert_eq!(action(&title(other, None), Some(&json!({"command":"schematic.draw_wire"}))), other);
+        }
     }
 
     #[test]
     fn successful_runs_expand_and_leave_failures_visible() {
         let tool = |id: &str, status| Item::Tool {
             id: id.to_owned(),
-            title: EXECUTE.to_owned(),
+            title: title(EXECUTE, Some("execute")),
             input: Some(json!({"command":"schematic.draw_wire"})),
             status: Some(status),
             output: (status == ToolStatus::Failed).then(|| json!({"error":{"message":"No matching pin"}}).to_string()),

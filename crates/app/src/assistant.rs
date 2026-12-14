@@ -690,12 +690,14 @@ impl Assistant {
 
     /// Show outstanding approvals and pending cancellation ahead of ordinary activity.
     fn connection_status(&self) -> chrome::Status {
+        if !self.chat.approvals.is_empty() {
+            return chrome::Status::Waiting;
+        }
         match self.chat.state {
             State::Disconnected => chrome::Status::Disconnected,
             State::Connecting => chrome::Status::Connecting,
             State::Ready => chrome::Status::Ready,
             State::Running if !self.chat.turn_open() => chrome::Status::Stopping,
-            State::Running if !self.chat.approvals.is_empty() => chrome::Status::Waiting,
             State::Running => chrome::Status::Working,
             State::SignIn(_) => chrome::Status::SignIn,
             State::Failed(_) => chrome::Status::Failed,
@@ -1340,6 +1342,31 @@ mod chat_tests {
         assert!(h.query_by_label("Working…").is_none());
         click(&mut h, "Expand Assistant");
         h.get_by_label("Minimize Assistant");
+        Ok(())
+    }
+
+    #[test]
+    fn minimized_assistant_shows_an_approval_after_the_turn_ends() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut h, script, _endpoint) = harness_with_agent()?;
+        open_turn(&mut h);
+        click(&mut h, "Minimize Assistant");
+        push(
+            &script,
+            Event::Permission {
+                key: 8,
+                title: "Read agent notes".to_owned(),
+                kind: Some("read".to_owned()),
+                options: vec![option("yes", "allow_once"), option("no", "reject_once")],
+            },
+        );
+        push(&script, Event::TurnEnded { reason: "end_turn".into() });
+        h.run_steps(4);
+        assert_eq!(h.state().assistant.chat.state, State::Ready);
+        h.get_by_label("Needs approval");
+        click(&mut h, "Expand Assistant");
+        click(&mut h, "no");
+        h.get_by_label("Ready");
+        assert!(h.query_by_label("Needs approval").is_none());
         Ok(())
     }
 
