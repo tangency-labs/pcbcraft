@@ -816,6 +816,25 @@ Like the editor, the picture leaves out references, values and other component
 text at small scales. `component_text` is then `false`: request a region or a
 larger image to read them. The default size shows this text on an A4 sheet.
 
-Personal settings, such as a custom paper colour, are not used. For a board
-picture in 3D see [`pcb.render_snapshot`](../pcb/board-3d-view.md), and for the
+`pcb.render_layout` does the same for the 2D PCB layout: copper, zone fills,
+silkscreen, drawings, net names, airwires and dimensions. It takes `region`,
+`theme`, `width` and `height` as above, with the whole board and 1600 × 1200 pixels
+by default, and:
+
+| Parameter | Meaning |
+| --- | --- |
+| `board` | Board UUID. Required when the project has several boards. |
+| `layers` | UUIDs of the layers to show. By default all except fabrication and courtyard, as in a new board view. |
+| `side` | `top` (default) or `bottom`. From the bottom, x runs from right to left. |
+
+The shown copper layer nearest to the viewer is drawn in front; the result names
+it as `active_layer` and lists the shown `layers`. Zones are filled for the
+picture when the session has no current fill, and `copper_pours` says whether the
+fills are shown: `none` (no zones), `filled`, `hidden` (no shown layer has a filled
+zone), `removed` or `unavailable` (the fill failed, or a zone's net no longer
+exists). `region` always holds board coordinates, so for the bottom side the left
+edge of the image is `region.max.x_nm`.
+
+Personal settings, such as a custom paper colour or layer colours, are not used.
+For a board picture in 3D see [`pcb.render_snapshot`](../pcb/board-3d-view.md), and for the
 live editor window [`ui.screenshot`](ui-automation.md).
