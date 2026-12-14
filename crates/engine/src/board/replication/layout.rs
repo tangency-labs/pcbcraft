@@ -15,7 +15,7 @@ use crate::{
         clipboard::BoardSelection,
         track::{DraggedTracks, Track, Via},
         transform::PlannedMove,
-        view::{BoardTarget, BoardView},
+        view::BoardView,
     },
     clipboard::transformed,
     schematic::{Point, wiring::parse_id},
