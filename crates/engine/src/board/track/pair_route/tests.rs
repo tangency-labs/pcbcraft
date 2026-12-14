@@ -886,6 +886,32 @@ fn a_change_at_the_last_point_ends_on_the_via_pair() {
     assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
 }
 
+/// Where a route ends on vias, the barrel of a via that lands on copper of its net on the new layer
+/// counts, and the other one does not.
+#[test]
+fn the_last_barrel_counts_where_its_via_lands_on_copper() {
+    let mut f = fixture();
+    let back = copper_layers(&f.s)[1];
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(15 * MM, 6 * MM)]);
+    params["layer_changes"] = json!([change(1, back)]);
+    params["dry_run"] = json!(true);
+    let reply = route(&mut f.s, params.clone()).unwrap();
+    let at: Point = serde_json::from_value(reply["route_pair"]["vias"][0]["positive"]["at"].clone()).unwrap();
+    let beyond = p(at.x_nm, at.y_nm - 3 * MM);
+    let project = f.s.project().unwrap();
+    let net = project.differential_pairs()[0].positive;
+    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net});
+    apply(&mut f.s, crate::ADD_VIA, json!({"at":beyond,"target":target}));
+    apply(&mut f.s, crate::ADD_TRACKS, json!({"layer":back,"width_nm":200_000,"points":[beyond, at]}));
+    params["expected_revision"] = json!(f.s.revision());
+    let reply = route(&mut f.s, params).unwrap();
+    let report = &reply["route_pair"];
+    assert_eq!((&report["positive"]["barrel_nm"], &report["negative"]["barrel_nm"]), (&json!(1_550_000), &json!(0)));
+    assert_eq!(report["positive"]["with_vias_nm"].as_i64(), report["positive"]["length_nm"].as_i64().map(|length| length + 1_550_000));
+    let skew = report["positive"]["length_nm"].as_i64().unwrap() - report["negative"]["length_nm"].as_i64().unwrap() + 1_550_000;
+    assert_eq!(report["skew_nm"], json!(skew));
+}
+
 /// On a pad shaped like a U the straight way out ends past the second arm, and a 45° step that
 /// would cross an arm again is not taken.
 #[test]
@@ -993,4 +1019,33 @@ fn a_layer_change_keeps_its_point_when_a_sharp_step_bends_there() {
     let mut params = request(&f, &step);
     params["sideways_steps"] = json!([{"at":u64::MAX}]);
     assert!(route(&mut f.s, params).is_err());
+}
+
+/// Classes that only ask for a wide annular ring leave the preferred sizes unfit together. An omitted
+/// size is then fitted to the given one, as for a single net.
+#[test]
+fn omitted_via_sizes_fit_a_wide_annular_ring() {
+    let mut f = fixture();
+    let back = copper_layers(&f.s)[1];
+    let pair = f.s.project().unwrap().differential_pairs()[0].clone();
+    apply(&mut f.s, crate::net_classes::CREATE, json!({"name":"Ring","rules":{"min_annular_ring_nm":200_000}}));
+    for net in [pair.positive, pair.negative] {
+        let project = f.s.project().unwrap();
+        let class = project.net_classes().definitions.iter().find(|definition| definition.name == "Ring").unwrap().id;
+        let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net };
+        apply(&mut f.s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
+    }
+    for (given, expected) in [
+        (json!({"via_diameter_nm":800_000}), (800_000, 300_000)),
+        (json!({"via_drill_nm":300_000}), (700_000, 300_000)),
+        (json!({}), (700_000, 300_000)),
+    ] {
+        let mut params = request(&f, &[p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(18 * MM, 6 * MM)]);
+        params["layer_changes"] = json!([change(1, back)]);
+        params["dry_run"] = json!(true);
+        params.as_object_mut().unwrap().extend(given.as_object().unwrap().clone());
+        let reply = route(&mut f.s, params).unwrap();
+        let report = &reply["route_pair"];
+        assert_eq!((&report["via_diameter_nm"], &report["via_drill_nm"]), (&json!(expected.0), &json!(expected.1)), "given {given}");
+    }
 }
