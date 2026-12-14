@@ -1,0 +1,67 @@
+//! File › Export Schematic PDF…: the form gives the PDF of `schematic.export_pdf` to the export slot.
+
+use super::*;
+use base64::Engine as _;
+
+/// Resolve a live handle to its displayed position and send an ordinary pointer click.
+fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
+    let ctx = h.ctx.clone();
+    let point = h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":handle})).unwrap();
+    let at = egui::pos2(point["x"].as_f64().unwrap() as f32, point["y"].as_f64().unwrap() as f32);
+    h.hover_at(at);
+    h.run_steps(1);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([button(true), button(false)]);
+    h.run_steps(2);
+    h.run();
+}
+
+/// What the command returns for `params`.
+fn command(h: &mut Harness<'_, PcbApp>, params: Value) -> (String, Vec<u8>) {
+    let reply = h.state_mut().session.execute(pcbcraft_engine::schematic_pdf::EXPORT_PDF, &params).unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD.decode(reply["file"]["contents"].as_str().unwrap()).unwrap();
+    (reply["file"]["name"].as_str().unwrap().to_owned(), bytes)
+}
+
+/// Finish the captured save, as the save worker would.
+fn saved(h: &mut Harness<'_, PcbApp>) -> (String, Vec<u8>) {
+    let file = h.state_mut().fabrication_exports.captured_file.take().expect("the PDF was handed to the save worker");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(file.0.clone().into()))).unwrap();
+    h.run();
+    file
+}
+
+/// With one sheet the form only asks for the colours. With more it also offers the open sheet,
+/// and Cancel saves nothing.
+#[test]
+fn the_file_menu_exports_all_sheets_or_the_open_one() {
+    let mut h = harness();
+    h.state_mut().automation.observing = true;
+    h.run();
+    click(&mut h, "File");
+    click_handle(&mut h, "file:export_schematic_pdf");
+    assert!(h.query_by_label("Sheets").is_none(), "one sheet leaves nothing to choose");
+    click_handle(&mut h, "dialog:schematic_pdf:cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().fabrication_exports.captured_file.is_none());
+
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::CREATE_SHEET, &json!({"name":"Inputs","expected_revision":revision}));
+    h.run();
+    let expected = command(&mut h, json!({}));
+    click(&mut h, "File");
+    click_handle(&mut h, "file:export_schematic_pdf");
+    click_handle(&mut h, "dialog:schematic_pdf:ok");
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+    assert_eq!(saved(&mut h), expected);
+    assert!(h.query_by_label("Saved schematic PDF").is_some(), "the status bar names the saved file");
+
+    let open = h.state().views.active.snapshot(&h.state().session).unwrap().sheet_target().sheet;
+    let expected = command(&mut h, json!({"sheet":open,"style":"color"}));
+    h.state_mut().open_schematic_pdf();
+    let Dialog::SchematicPdf(edit) = &mut h.state_mut().dialog else { panic!("the form is open") };
+    edit.choose("open", "color");
+    h.run();
+    click_handle(&mut h, "dialog:schematic_pdf:ok");
+    assert_eq!(saved(&mut h), expected);
+}

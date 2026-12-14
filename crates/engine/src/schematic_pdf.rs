@@ -1,5 +1,6 @@
 //! Read-only vector export of an addressed sheet or a project hierarchy.
 
+pub(crate) mod command;
 mod navigation;
 mod occurrences;
 pub(crate) mod pdf;
@@ -16,6 +17,8 @@ use crate::{
     schematic::{GRID_NM, Point, Shape, SymbolPlacement, TextAlign, WireEndpoint, fields::Layout, place},
     sheets::{page::Page, template::Align},
 };
+
+pub use command::{EXPORT_PDF, SchematicPdf};
 
 const PT_PER_NM: f64 = 72. / 25_400_000.;
 const STROKE_NM: i64 = 180_000;

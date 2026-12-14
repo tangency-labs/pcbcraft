@@ -537,6 +537,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.check_no_connects", Read, json!({})),
             ("schematic.copy", Payload("clipboard"), json!({"items":symbols,"expected_revision":null})),
             ("schematic.cut", Cut, json!({"items":symbols,"expected_revision":null})),
+            ("schematic.export_pdf", Payload("file"), json!({})),
             ("schematic.delete_bus", Edit, json!({"id":bus,"expected_revision":null})),
             ("schematic.delete_bus_entry", Edit, json!({"id":entry,"expected_revision":null})),
             ("schematic.delete_items", CaptureEdit, json!({"items":symbols,"expected_revision":null})),
