@@ -40,6 +40,8 @@ struct Cursor {
     offset: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     summary_sha256: Option<[u8; 32]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routed_sha256: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,13 +49,14 @@ struct SummaryKey {
     opening: Uuid,
     revision: u64,
     update_plan_token: Option<Uuid>,
+    ready_fill: Option<crate::board::fill::SlotStamp>,
     can_undo: bool,
     can_redo: bool,
 }
 
 /// One disposable serialized project summary for paged `kind: "summary"` reads.
 /// Never retained by authored history snapshots; rebuilt when the opening, revision,
-/// board-update preview or undo/redo availability changes.
+/// ready zone fill, board-update preview or undo/redo availability changes.
 #[derive(Debug)]
 pub(crate) struct CachedSummary {
     key: SummaryKey,
@@ -93,19 +96,30 @@ impl Session {
         }
         let project = self.project().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let opening = self.inspection_opening.get_or_init(crate::fresh_id).clone()?;
-        let mut position = Cursor { project: project.id(), opening, revision: self.revision(), kind: request.kind, offset: 0, summary_sha256: None };
+        let mut position = Cursor {
+            project: project.id(),
+            opening,
+            revision: self.revision(),
+            kind: request.kind,
+            offset: 0,
+            summary_sha256: None,
+            routed_sha256: None,
+        };
         if let Some(cursor) = request.cursor {
             if cursor.project != position.project || cursor.opening != position.opening {
                 return Err(CommandError::InvalidParams("inspection cursor is from a different project opening".into()));
             }
-            if cursor.kind != position.kind || cursor.offset == 0 || cursor.summary_sha256.is_some() != (cursor.kind == Kind::Summary) {
+            if cursor.kind != position.kind
+                || cursor.offset == 0
+                || cursor.summary_sha256.is_some() != (cursor.kind == Kind::Summary)
+                || cursor.routed_sha256.is_some() != matches!(cursor.kind, Kind::Track | Kind::Via)
+            {
                 return Err(CommandError::InvalidParams("inspection cursor does not match this collection".into()));
             }
             if cursor.revision != position.revision {
                 return Err(CommandError::StaleRevision { current: position.revision });
             }
-            position.offset = cursor.offset;
-            position.summary_sha256 = cursor.summary_sha256;
+            position = cursor;
         }
         let mut result = json!({
             "project": project.id(),
@@ -129,13 +143,19 @@ impl Session {
                 count,
                 |(sheet, symbol, pin)| json!({"sheet": sheet, "endpoint": {"symbol": symbol.id(), "terminal": pin}}),
             ),
-            Kind::Track => {
-                let tracks = project.board_target().and_then(|board| project.board_view(board)).map(|board| board.inspect_routed().tracks);
-                collect(tracks.unwrap_or_default().into_iter(), position.offset, count, std::convert::identity)
-            }
-            Kind::Via => {
-                let vias = project.board_target().and_then(|board| project.board_view(board)).map(|board| board.inspect_routed().vias);
-                collect(vias.unwrap_or_default().into_iter(), position.offset, count, std::convert::identity)
+            Kind::Track | Kind::Via => {
+                let routed = project.boards().next().map(|board| board.inspect_routed()).unwrap_or_default();
+                let rows = if position.kind == Kind::Track { routed.tracks } else { routed.vias };
+                // Fill can complete or disappear at fixed revision. Hash the same projection we page,
+                // not a slot generation sampled separately from the island pass.
+                let mut hash = Sha256::new();
+                serde_json::to_writer(&mut hash, &rows).map_err(|_| CommandError::Unavailable("could not encode routed inspection".into()))?;
+                let digest: [u8; 32] = hash.finalize().into();
+                if position.routed_sha256.is_some_and(|prior| prior != digest) {
+                    return Err(CommandError::InvalidParams("routed inspection changed; restart without a cursor".into()));
+                }
+                position.routed_sha256 = Some(digest);
+                collect(rows.into_iter(), position.offset, count, std::convert::identity)
             }
         }?;
         result["items"] = json!(items);
@@ -144,9 +164,19 @@ impl Session {
     }
 
     /// Return the cached compact JSON bytes and SHA-256 of [`Self::inspect`] for the current
-    /// opening, revision, board-update preview and undo/redo availability, building once on a miss.
+    /// opening, revision, ready fill, board-update preview and undo/redo availability.
     fn cached_summary(&self, opening: Uuid) -> Result<(Arc<[u8]>, [u8; 32]), CommandError> {
+        use crate::board::fill::FillObservation;
+
+        // A pending slot can become ready during inspection. Capture the stamp and material
+        // together; suppressed, pending and failed slots all project bare routed copper.
+        let board = self.project().and_then(|project| project.boards().next());
+        let (ready_fill, fill) = match board.map(|view| view.observe_zone_fill().1) {
+            Some(FillObservation::Ready { stamp, fill }) => (Some(stamp), Some(fill)),
+            _ => (None, None),
+        };
         let key = SummaryKey {
+            ready_fill,
             opening,
             revision: self.revision(),
             update_plan_token: self.board_update_plan_token(),
@@ -158,7 +188,9 @@ impl Session {
         {
             return Ok((Arc::clone(&entry.bytes), entry.sha256));
         }
-        let bytes = serde_json::to_vec(&self.inspect()).map_err(|_| CommandError::Unavailable("could not encode the project summary".into()))?;
+        let prepared = board.map(|view| (view.target, view.inspect_routed_from(fill.as_deref())));
+        let summary = self.inspect_with_prepared_vias(Default::default(), prepared);
+        let bytes = serde_json::to_vec(&summary).map_err(|_| CommandError::Unavailable("could not encode the project summary".into()))?;
         let sha256: [u8; 32] = Sha256::digest(&bytes).into();
         let bytes: Arc<[u8]> = Arc::from(bytes);
         if let Ok(mut cache) = self.inspection_summary_cache.try_lock() {

@@ -544,7 +544,10 @@ pass the reply's `next_cursor` object as `cursor`; a null `next_cursor` means
 the collection is exhausted. Treat the cursor as opaque and reuse it only in
 the session that issued it. If an edit, undo, redo, project reopen, close or
 save metadata change invalidates it, restart without a cursor. Reads do not
-change the revision or undo history.
+change the revision or undo history. A copper fill can complete or be removed
+without advancing the revision. If that changes the requested track or via
+records, the continuation returns `invalid_params`; discard the earlier pages
+and restart without a cursor. Terminal pages do not depend on fill.
 
 The existing `inspect_project` snapshot tool and `pcbcraft://project` resource
 keep their prior behavior and limits (unlimited in headless MCP, 16 MiB live
@@ -555,10 +558,11 @@ reply limits. Omit `page_size` for summary chunks. Decode each `chunk_hex`
 string into bytes, append them in order, and parse the combined bytes as UTF-8
 JSON only after `next_cursor` is null. A chunk can end inside a UTF-8 character
 or JSON string. The session caches the serialized summary and SHA-256 once per
-opening, revision, board-update preview, and undo/redo availability, so
+opening, revision, ready copper fill, board-update preview, and undo/redo
+availability, so
 continuation chunks slice the cached bytes instead of rebuilding and re-hashing
 the summary on every call. If the summary changes between chunks, such as after
-a new board-update preview or a local edit that changes undo availability without
+a fill changes connectivity, a new board-update preview, or a local edit that changes undo availability without
 advancing the revision, discard what you collected and start again.
 The 1 MiB limit covers each `inspect_project_page` reply, not `inspect_project`,
 `pcbcraft://project`, a JSON-RPC batch containing many calls, or an arbitrarily
