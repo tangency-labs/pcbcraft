@@ -108,6 +108,35 @@ fn a_new_comment_attaches_to_the_selection_or_the_clicked_spot() {
     assert_eq!(h.state().comments.selected, Some(added.id));
 }
 
+/// While a net is highlighted, a clicked spot is a place on that net.
+#[test]
+fn a_new_comment_attaches_to_the_highlighted_net() {
+    let (mut h, _) = crate::tests::board_ratsnest_nets::two_nets_with(true);
+    let net = h.state().session.project().unwrap().net_identity_names().into_iter().find(|(_, name)| name == "NA").unwrap().0;
+    let app = h.state_mut();
+    let (view, target) = (app.views.active.id(), app.views.active.board.target.unwrap());
+    let board = app.session.project().unwrap().board_view(target).unwrap();
+    let member = (0..).find(|&member| board.net_membership_name(member).as_deref() == Some("NA")).unwrap();
+    let source = Some(crate::net_highlight::Source::Board(member));
+    app.views.set_net_probe(view, &app.session, source, app.preferences.selection_follow).unwrap();
+    let spot = Point { x_nm: 3_000_000, y_nm: 4_000_000 };
+    app.comments.open = true;
+    app.preferences.comment_author = "Ada".into();
+    app.comments.draft = Some(Draft { text: "Keep this short".into(), spot: Some((Place::Board(target.board), spot)) });
+    h.run();
+    assert_eq!(h.state().comments.subject.as_ref().unwrap().label, "net NA");
+    click(&mut h, "Add");
+    let added = h.state().session.project().unwrap().review_comments().values().next().unwrap();
+    assert_eq!((&added.anchor.object, added.anchor.at), (&Some(Object::Net(net)), spot));
+    assert_eq!(h.state().comments.rows[0].subject, "Net NA");
+
+    // Without the highlight the same click is only a spot.
+    h.state_mut().views.clear_net_probe();
+    h.state_mut().comments.draft = Some(Draft { text: "Here".into(), spot: Some((Place::Board(target.board), spot)) });
+    h.run();
+    assert!(h.state().comments.subject.as_ref().unwrap().object.is_none());
+}
+
 #[test]
 fn a_refused_comment_keeps_the_typed_text() {
     let mut h = commented();

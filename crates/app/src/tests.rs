@@ -32,7 +32,7 @@ mod board_outline_corners;
 mod board_outline_dimensions;
 mod board_properties;
 mod board_ratsnest;
-mod board_ratsnest_nets;
+pub(crate) mod board_ratsnest_nets;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use board_ratsnest_nets::{ratsnest_nets, two_nets as two_nets_harness};
 mod board_tracks;

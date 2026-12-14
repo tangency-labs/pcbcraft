@@ -15,7 +15,7 @@ use pcbcraft_engine::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{Dialog, PcbApp, ViewId, editor_view::DocumentTarget, editor_view::EditorView};
+use crate::{Dialog, PcbApp, ViewId, editor_view::DocumentTarget, editor_view::EditorView, net_highlight::Probe};
 
 /// Which comments the list and the canvas show.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,7 +67,7 @@ struct Draft {
 struct Subject {
     place: Place,
     object: Option<Object>,
-    /// Given for a spot. An object's own position is used otherwise.
+    /// Given for a spot or a net. An object's own position is used otherwise.
     at: Option<Point>,
     label: String,
 }
@@ -141,7 +141,7 @@ fn object_name(project: &Project, object: &Object) -> Option<String> {
         Object::Pin(pin) => format!("{} pin {}", symbol(&pin.symbol)?, pin.terminal),
         Object::Footprint(id) => footprint(id)?,
         Object::Pad(pad) => format!("{} pad {}", footprint(&pad.footprint)?, pad.pad),
-        Object::Net(_) => "Net".into(),
+        Object::Net(id) => project.net_identity_names().get(id).map_or_else(|| "Net".into(), |name| format!("Net {name}")),
         Object::Track(_) => "Track".into(),
         Object::Arc(_) => "Arc track".into(),
         Object::Via(_) => "Via".into(),
@@ -268,8 +268,9 @@ fn written(ui: &mut Ui, author: &str, created: &str, text: &str) {
 }
 
 impl Comments {
-    /// Read the comments again after an edit, and what a new comment would attach to.
-    fn refresh(&mut self, session: &Session, view: &EditorView) {
+    /// Read the comments again after an edit, and what a new comment would attach to: the selected
+    /// object, or the clicked spot. `net` is the net highlighted in `view`; the spot is then on it.
+    fn refresh(&mut self, session: &Session, view: &EditorView, net: Option<&Probe>) {
         let Some(project) = session.project() else {
             let (open, markers, rect) = (self.open, self.markers, self.rect);
             *self = Self { open, markers, rect, ..Self::default() };
@@ -302,7 +303,12 @@ impl Comments {
                 return Some(Subject { place, object: Some(object), at: None, label });
             }
             let (place, at) = spot.filter(|(drawn, _)| *drawn == place)?;
-            Some(Subject { place, object: None, at: Some(at), label: "the clicked spot".into() })
+            let end = net.and_then(|net| net.schematic.as_ref()?.first().copied());
+            let net = net.zip(end.and_then(|end| project.net_identity_at(end)));
+            Some(match net {
+                Some((net, id)) => Subject { place, object: Some(Object::Net(id)), at: Some(at), label: format!("net {}", net.name) },
+                None => Subject { place, object: None, at: Some(at), label: "the clicked spot".into() },
+            })
         });
     }
 
@@ -470,7 +476,8 @@ fn author_field(ui: &mut Ui, author: &mut String, handle: String) {
 impl PcbApp {
     /// Read the comments before the cards and canvases of this window are drawn.
     pub(super) fn refresh_comments(&mut self) {
-        self.comments.refresh(&self.session, &self.views.active);
+        let net = self.views.net_probe_for(self.views.active.id(), &self.session);
+        self.comments.refresh(&self.session, &self.views.active, net);
     }
 
     /// Whether comments can be changed now: no dialog, Home or pending file action owns input.

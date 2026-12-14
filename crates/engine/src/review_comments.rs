@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    Command, CommandError, Param, ParamKind, Project, Session,
+    Command, CommandError, Param, ParamKind, Project, Session, WireEndpoint,
     board::{Pad, arc::geometry::ArcGeometry},
     schematic::Point,
     schematic::{Terminal, parse_symbol_id},
@@ -454,6 +454,20 @@ impl Project {
     /// Whether a live net record has this ID.
     fn has_net(&self, id: Uuid) -> bool {
         self.net_registry.records.iter().any(|record| record.id == id && matches!(record.state, crate::nets::State::Active {}))
+    }
+
+    /// The identity a comment stores for the net that `endpoint` is on. `None` when the endpoint is
+    /// on no net, or on one without a stored identity.
+    pub fn net_identity_at(&self, endpoint: WireEndpoint) -> Option<Uuid> {
+        let row = self.borrowed_electrical_connectivity().net_index_for_endpoint(endpoint)?;
+        self.persistent_net_ids().ok()?.get(row).copied().flatten()
+    }
+
+    /// The names of the nets that have a stored identity.
+    pub fn net_identity_names(&self) -> BTreeMap<Uuid, String> {
+        let graph = self.borrowed_electrical_connectivity();
+        let ids = self.persistent_net_ids().unwrap_or_default();
+        ids.into_iter().enumerate().filter_map(|(row, id)| Some((id?, graph.net_name(row)))).collect()
     }
 
     /// One comment as commands report it.

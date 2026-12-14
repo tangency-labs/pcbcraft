@@ -11,7 +11,10 @@ and in PCB Layout. The Net Inspector uses the same place, so opening one closes 
 - The list shows open, resolved or all comments. Click one to center its object and read the
   thread. A comment on another sheet or on the board opens that document.
 - **Add comment…** attaches to the selected part, pin, pad, track, via or zone. With nothing
-  selected, click a spot on the canvas. The card shows what the comment will be on.
+  selected, click a spot on the canvas. While a net is highlighted, the comment is on that net and
+  marked at the spot. This needs a net that the project stores something about, such as a net
+  class or a pair; on any other net the comment is on the spot. The card shows what the comment
+  will be on.
 - In a thread you can reply, resolve, reopen and delete. Each is one undo step.
 - A speech bubble marks each comment in the list on the canvas. Resolved ones are outlines.
   Click a bubble to open its thread. **Show on canvas** hides the bubbles.
