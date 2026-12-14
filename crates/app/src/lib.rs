@@ -549,6 +549,8 @@ pub struct PcbApp {
     preferences_cancel: Option<(Preferences, Preferences)>,
     /// The BOM table's last choices, restored when it opens again in this session.
     bom_table: assembly_export::Table,
+    /// A BOM file being chosen for the table's comparison.
+    bom_file: Option<assembly_export::FileJob>,
     #[cfg(not(target_arch = "wasm32"))]
     updater: desktop_update::Updater,
     /// Whether the Home page replaces the ribbon and canvas. The project stays open behind it.
