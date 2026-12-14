@@ -516,8 +516,11 @@ fn split_panes_keep_their_ratsnest_filters_across_multilayer_zone_refreshes() {
 
 /// Extract painted airwire segments with a specific resolved stroke colour from the active PCB canvas.
 fn airwires_with_color(h: &Harness<'_, PcbApp>, custom: Option<egui::Color32>) -> Vec<[egui::Pos2; 2]> {
+    airwire_strokes(h, pcbcraft_chrome::board::airwire_color(custom))
+}
+
+fn airwire_strokes(h: &Harness<'_, PcbApp>, expected: egui::Color32) -> Vec<[egui::Pos2; 2]> {
     let canvas = h.get_by_label("PCB canvas").rect();
-    let expected = pcbcraft_chrome::board::airwire_color(custom);
     h.output()
         .shapes
         .iter()
@@ -1025,9 +1028,27 @@ fn route_from_coincident_bottom_pad_updates_only_the_snapped_net() {
     assert!(
         matches!(h.state().views.active.board.tracks.route_contact(), Some(crate::board_appearance::RouteContact::Pad { membership, .. }) if *membership == pad(2).net_membership)
     );
+    // Check the canvas consumes the snap, not just that the contact stored it.
+    h.hover_at(start.lerp(end, 0.5));
+    h.run_steps(60);
+    let tip = h.state().views.active.board.tracks.live_route_preview().unwrap().tip;
+    let tip_px = h.state().views.active.camera.screen(tip, rect);
+    assert!(tip_px.distance(start) > 2. && tip_px.distance(end) > 2.);
+    let lines = airwires(&h);
+    assert_eq!(lines.len(), 1, "the live Back airwire should be emphasized");
+    let [a, b] = lines[0];
+    assert!(
+        (a.distance(tip_px) < 1.5 && b.distance(end) < 1.5) || (b.distance(tip_px) < 1.5 && a.distance(end) < 1.5),
+        "expected an airwire from the draft tip to the Back destination"
+    );
+
     h.hover_at(end);
     h.run_steps(60);
+    assert_eq!(h.state().views.active.board.tracks.live_route_preview().unwrap().tip, pad(3).center);
     assert!(airwires(&h).is_empty());
+    // Recomputing Front instead would leave the committed Back line dimmed by routing focus.
+    let dim = pcbcraft_chrome::board::copper_emphasis(pcbcraft_chrome::board::airwire_color(None), Some(false));
+    assert!(airwire_strokes(&h, dim).is_empty(), "stale Back airwire under routing focus");
 }
 
 /// Board branches use the same active layer and net highlight as the PCB panels.
