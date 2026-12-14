@@ -2953,7 +2953,10 @@ pub(super) fn paint_draft(
         let layers = segment_layers(&draft.start, &changes, path.len());
         let rounded = state.corner_radius.requested().map(|_| state.rounded(&path, &layers, widths.as_deref()));
         let lines = rounded.as_ref().map(|rounded| {
-            |part| rounded.lines(part).into_iter().map(|(first, line)| (first, line.iter().map(|at| camera.screen(*at, rect)).collect())).collect()
+            move |part: std::ops::Range<usize>| -> Vec<(usize, Vec<Pos2>)> {
+                let screen = |line: Vec<Point>| line.into_iter().map(|at| camera.screen(at, rect)).collect();
+                rounded.lines(part).into_iter().map(|(first, line)| (first, screen(line))).collect()
+            }
         });
         let path: Vec<_> = path.into_iter().map(|point| camera.screen(point, rect)).collect();
         let width_at = |i: usize| width_px(camera, rect, widths.as_ref().map_or(state.width_nm, |widths| widths[i]));
