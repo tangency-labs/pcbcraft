@@ -12,9 +12,7 @@
 //!
 //! **End pads.** A click on another pad of one of the nets finishes there. Every other net ends on its
 //! pad nearest to the clicked one: pads of the same footprint first, then any footprint.
-use super::course::{
-    Candidates, EndPads, Hit, NoEnd, Pad, Refusal, Sizes, Style, corner_arc, course_to, distance2, grid_from, pad_at, same_route, with_arcs,
-};
+use super::course::{Candidates, EndPads, Hit, NoEnd, Pad, Refusal, Sizes, Style, corner_arc, course_to, grid_from, pad_at, same_route, with_arcs};
 use super::planning::Bend;
 use super::radius_step::{CornerRadius, Note, label_at};
 use super::*;

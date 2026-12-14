@@ -39,8 +39,7 @@
 //! without it: such a sliver cannot carry two offset tracks, and at the end pads their fans
 //! take up the small offset instead.
 use super::course::{
-    Candidates, EndPads, Hit, NoEnd, Pad, Refusal, Sizes, Style, corner_arc, course_from_via, course_to, distance2, grid_from, pad_at, same_route,
-    with_arcs,
+    Candidates, EndPads, Hit, NoEnd, Pad, Refusal, Sizes, Style, corner_arc, course_from_via, course_to, grid_from, pad_at, same_route, with_arcs,
 };
 use super::open_pairs::{Approach, OpenPair, open_pairs};
 use super::planning::Bend;
