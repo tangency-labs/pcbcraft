@@ -153,6 +153,7 @@ type Description = (&'static str, Option<&'static str>, Option<Cow<'static, str>
 fn describe(dialog: &Dialog) -> Option<Description> {
     Some(match dialog {
         Dialog::None => return None,
+        Dialog::WaiveErc(_) => ("waive_erc_finding", Some("Waive Finding"), fixed(dialog_target!("waive_erc_finding", "cancel"))),
         Dialog::RatingRules(edit) => ("rating_rules", Some("Voltage Ratings"), owned(edit.dismiss_target())),
         Dialog::NoConnects(_) => ("no_connect_check", Some("Electrical rules check"), fixed(dialog_target!("no_connect_check", "close"))),
         #[cfg(not(target_arch = "wasm32"))]
@@ -378,6 +379,7 @@ mod tests {
             | Dialog::Bom(_)
             | Dialog::NoConnects(_)
             | Dialog::RatingRules(_)
+            | Dialog::WaiveErc(_)
             | Dialog::Sheet(_)
             | Dialog::Text(_)
             | Dialog::NetLabel(_)

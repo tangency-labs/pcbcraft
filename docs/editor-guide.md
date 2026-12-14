@@ -480,7 +480,7 @@ MCP reads the same report. ERC checks no-connect markers and open endpoints,
 [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md),
 and, for part categories with a rating rule, [voltage ratings](schematic/voltage-ratings.md)
 against the declared net voltages. Parts it cannot compare are listed as not checked.
-A finding can be [accepted with a reason](schematic/erc-waivers.md), which takes it out of the count.
+**Waive…** [accepts a finding with a reason](schematic/erc-waivers.md), which takes it out of the count.
 Choose **Show** to navigate to an unmatched label finding. Parent sheet-pin mismatch,
 boundary direction, type-conflict and power-driver checks are not part of this report.
 See the [identity and storage contract](schematic/no-connect-markers.md).

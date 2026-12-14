@@ -66,6 +66,7 @@ mod editor_layout;
 mod editor_view;
 mod editor_windows;
 mod editor_workspace;
+mod erc_waivers;
 mod example_projects;
 mod external_clipboard;
 mod field_actions;
@@ -360,6 +361,8 @@ enum Dialog {
     NoConnects(Box<no_connect::Inspection>),
     /// Which category field holds the voltage rating, and how much of it may be used.
     RatingRules(Box<rating_rules::Edit>),
+    /// The reason for accepting one ERC finding.
+    WaiveErc(Box<erc_waivers::Draft>),
     #[cfg(not(target_arch = "wasm32"))]
     KiCadImport(kicad_import_ui::Status),
     /// Project-wide component rows with a previewed grouped field edit.
@@ -3556,6 +3559,7 @@ impl PcbApp {
         match std::mem::take(&mut self.dialog) {
             Dialog::NoConnects(inspection) => self.no_connect_dialog(ctx, inspection),
             Dialog::RatingRules(edit) => self.rating_rules_dialog(ctx, edit),
+            Dialog::WaiveErc(draft) => self.waive_erc_dialog(ctx, draft),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::KiCadImport(status) => self.kicad_import_dialog(ctx, status),
             Dialog::ComponentTable(table) => self.component_table_dialog(ctx, table),

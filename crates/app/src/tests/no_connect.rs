@@ -1,4 +1,4 @@
-use super::*;
+use super::{assembly_export::live_click, *};
 use pcbcraft_engine::{PLACE_SYMBOL, no_connect, persistence::encode_documents};
 
 /// Original multi-pin connector exercises several unused terminals at desktop and compact sizes.
@@ -1188,15 +1188,66 @@ fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
     h.get_by_label("Show J1 pin 2").focus();
     h.run();
     assert!(h.get_by_label("Show J1 pin 2").is_focused());
-    for next in ["Show J1 pin 3", "Show J1 pin 4", "Show J1 pin 1", "Remove marker", "Run again", "Voltage ratings…", "Close"] {
+    let waive = "Waive…";
+    for next in [waive, "Show J1 pin 3", waive, "Show J1 pin 4", waive, "Show J1 pin 1", "Remove marker", "Run again", "Voltage ratings…", "Close"]
+    {
         h.key_press(Key::Tab);
         h.run();
-        assert!(h.get_by_label(next).is_focused(), "Tab reaches {next}");
+        assert!(h.get_all_by_label(next).any(|node| node.is_focused()), "Tab reaches {next}");
     }
     h.key_press(Key::Escape);
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None));
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "Escape keeps the report");
+}
+
+/// Waive… asks for a reason and takes the finding out of the count, and the waived finding can be
+/// shown or counted again. Connecting the pin makes the waiver stale. Cancel changes nothing.
+#[test]
+fn an_erc_finding_is_waived_with_a_reason_and_restored() {
+    let mut h = marked_editor();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    open_erc(&mut h);
+    let key = h.state().session.erc_report().unwrap().0.no_connect().unwrap().findings[0].key.clone();
+    let waive = format!("dialog:no_connect_check:waive:{key}");
+    let revision = h.state().session.revision();
+
+    live_click(&mut h, &waive);
+    h.get_by_label("J1 pin 2 · Unconnected pin");
+    assert!(h.get_by_label("Waive").accesskit_node().is_disabled(), "a reason is required");
+    live_click(&mut h, "dialog:waive_erc_finding:cancel");
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    assert_eq!(h.state().session.revision(), revision);
+
+    live_click(&mut h, &waive);
+    h.event(egui::Event::Text("Spare pin".into()));
+    h.run();
+    live_click(&mut h, "dialog:waive_erc_finding:waive");
+    h.get_by_label("No-connect markers: 1 · Findings: 2");
+    h.get_by_label("Waived: 1 · Stale waivers: 0");
+    h.get_by_label("Waived · J1 pin 2 · Unconnected pin · Spare pin");
+    h.get_by_label("Show J1 pin 2");
+    assert_eq!(h.state().session.revision(), revision + 1);
+
+    live_click(&mut h, &format!("dialog:no_connect_check:remove_waiver:{key}"));
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    assert!(h.query_by_label_contains("Waived").is_none());
+
+    // Marking the pin ends its finding, so the waiver restored by Undo has nothing to accept.
+    h.state_mut().run("edit.undo", &json!({}));
+    click(&mut h, "Run again");
+    h.get_by_label("Waived: 1 · Stale waivers: 0");
+    let target = h.state().session.erc_report().unwrap().0.waived[0].finding.clone();
+    let pcbcraft_engine::erc::waivers::Finding::Pin(finding) = target else { panic!("a pin was waived") };
+    let mark = json!({"target":finding.target,"marked":true,"expected_revision":h.state().session.revision()});
+    h.state_mut().run(pcbcraft_engine::no_connect::SET, &mark);
+    assert_eq!(h.state().message, None);
+    h.run();
+    click(&mut h, "Run again");
+    h.get_by_label("Waived: 0 · Stale waivers: 1");
+    h.get_by_label("Waived finding no longer found · J1 pin 2 · Unconnected pin · Spare pin");
 }
 
 /// Showing the dialog before any run says "Not run" and offers Run again.

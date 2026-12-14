@@ -4,10 +4,18 @@ Accept one finding of the electrical rules check (ERC) with a reason, such as a 
 open on purpose. The finding leaves the counts and stays in the report with its reason, so a clean
 result means that nothing new was found.
 
+## Waive a finding
+
+1. Choose **Analyze → ERC**.
+2. Choose **Waive…** under the finding and enter the reason. The check runs again.
+
+Waived findings stay at the end of the list with their reasons. **Remove waiver** counts a finding
+again. Each is one Undo step.
+
 ## When a waiver stops applying
 
 A waiver accepts the finding together with the circuit behind it. When that circuit changes, the
-finding counts again and the waiver is listed as stale.
+finding counts again and the waiver is listed as stale. **Waive…** then offers the old reason.
 
 | Finding | What the waiver depends on |
 | --- | --- |
@@ -51,6 +59,15 @@ For a bus finding, add `sheet` with the sheet's UUID from the finding.
 each with its `status` and `waiver`. Both lists are omitted when empty. `pcbcraft-cli check` uses
 the same report, so a waived finding does not fail it. `schematic.check_no_connects` runs one rule
 on its own and ignores waivers.
+
+In the ERC dialog, live MCP clients can use these targets, where `KEY` is the finding's key. For a
+bus finding, `@` and the sheet's UUID follow the key.
+
+| Target | Control |
+| --- | --- |
+| `dialog:no_connect_check:waive:KEY` | **Waive…** |
+| `dialog:no_connect_check:remove_waiver:KEY` | **Remove waiver** |
+| `dialog:waive_erc_finding:reason`, `:waive`, `:cancel` | The fields and buttons of the Waive Finding form |
 
 A project holds up to 1000 waivers. They are
 [saved with the project](../formats/native-project-storage.md), one per line.
