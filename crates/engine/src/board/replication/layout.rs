@@ -238,11 +238,9 @@ fn track_shape(track: &Track) -> TrackShape {
 }
 
 /// Clearance findings that involve a moved part or new copper, as the design check words them.
-/// New copper gets its ID only when the copy is made, so it is named `SOURCE@TARGET` after the
-/// object it copies and the number of its target, counted from 1. A dry run then reports the same.
+/// New copper goes by [`Copied::name`], so a dry run reports the same.
 fn clearance_findings(next: BoardView<'_>, moved: &BTreeSet<String>, copied: &Copied) -> Result<Value, CommandError> {
-    let names: BTreeMap<String, String> =
-        copied.added.iter().map(|(id, copy)| (id.to_string(), format!("{}@{}", copy.source, copy.target + 1))).collect();
+    let names: BTreeMap<String, String> = copied.added.keys().filter_map(|id| Some((id.to_string(), copied.name(id)?))).collect();
     let added: BTreeSet<&str> = names.values().map(String::as_str).collect();
     let edited = |name: &str| added.contains(name) || name.split_once(':').is_some_and(|(footprint, _)| moved.contains(footprint));
     let mut findings = next.clearance_findings(&names, edited).map_err(CommandError::Unavailable)?;
@@ -392,7 +390,7 @@ impl Session {
             "removed": listed("copper", &removed),
             "skipped_copper": listed("copper", &copied.skipped),
             "detached_copper": listed("copper", &detached),
-            "conflicting_vias": listed("vias", &copied.conflicts),
+            "conflicting_vias": listed("vias", copied.conflicts.iter().map(|id| copied.name(id).unwrap_or_else(|| id.to_string())).collect::<BTreeSet<_>>()),
             "clearance": clearance,
         });
         let dragged = DraggedTracks { board: Some(board.board), tracks: Vec::new() };
@@ -496,6 +494,14 @@ struct Copy {
 
 /// A via with the one net it joins, if any.
 type PlacedVia = (Via, Option<usize>);
+
+impl Copied {
+    /// `SOURCE@TARGET` for new copper: the object it copies and the number of its target, counted
+    /// from 1. New copper gets its ID only when the copy is made, so a dry run could not name it.
+    fn name(&self, id: &Uuid) -> Option<String> {
+        self.added.get(id).map(|copy| format!("{}@{}", copy.source, copy.target + 1))
+    }
+}
 
 /// What [`copy_copper`] added and left out.
 #[derive(Default)]
@@ -620,8 +626,12 @@ fn copy_copper(
             copied.arcs += 1;
             board.arcs.push(copy);
         }
-        board.arcs.sort_by_key(|arc| arc.id);
     }
+    // Copper is kept by ID, and deleting the old routing looks it up that way.
+    let board = Arc::make_mut(&mut next.board);
+    board.tracks.sort_by_key(|track| track.id);
+    board.vias.sort_by_key(|via| via.id);
+    board.arcs.sort_by_key(|arc| arc.id);
     Ok(copied)
 }
 
