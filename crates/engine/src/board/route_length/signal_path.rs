@@ -668,7 +668,7 @@ pub(crate) fn signal_path(
     through: Option<&[Value]>,
 ) -> Result<Value, CommandError> {
     let footprints = PlacedFootprints::new(view);
-    let Selection { from_net, parts, chain, .. } = footprints.select(from, to, through)?;
+    let Selection { from_net, parts, chain } = footprints.select(from, to, through)?;
     let name = |net: usize| net_name(view, net);
     let mut report = json!({
         "version": REPORT_VERSION,
