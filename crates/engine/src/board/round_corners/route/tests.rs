@@ -128,6 +128,7 @@ fn a_corner_that_cannot_round_stays_sharp() {
     assert_eq!(reply["track_ids"].as_array().unwrap().len(), 2);
 
     let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
     let widths = json!({"layer": layer, "points": path, "segment_widths_nm": [250_000, 400_000], "corner_radius_nm": MM});
     let reply = run(&mut s, ADD_TRACKS, widths).unwrap();
     assert_eq!(reply["reduced_corners"], json!([{"at": corner, "radius_nm": 0}]));
