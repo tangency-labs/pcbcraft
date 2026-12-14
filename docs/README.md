@@ -44,11 +44,13 @@ before treating an older plan as implemented behavior.
 | Tools, shortcuts, views and project files | [Editor guide](editor-guide.md) · [Schematic keyboard shortcuts](schematic/keyboard-shortcuts.md) · [Board keyboard shortcuts](pcb/board-keyboard-shortcuts.md) · [Library editor keyboard shortcuts](libraries/library-editor-keyboard-shortcuts.md) |
 | Net names, labels and power symbols | [Named nets and power symbols](schematic/net-labels.md) |
 | Sheet hierarchy and interfaces | [Hierarchical sheets](schematic/hierarchical-sheets.md) |
+| Show the other pages of a signal beside its labels | [Page references](schematic/page-references.md) |
 | Review reference designators | [Schematic annotation preview](schematic/annotation.md) |
 | Selection exchange and reuse | [Copy and paste](schematic/clipboard.md) |
 | Intentional unused connections | [No-connect markers](schematic/no-connect-markers.md) · [ERC pin-type conflict table](schematic/erc-pin-conflict-table.md) |
 | Redraw selected wires around obstacles | [Wire cleanup](schematic/wire-cleanup.md) |
 | Line up or space out symbols with their wiring | [Align and distribute symbols](schematic/align-distribute.md) |
+| Add a wire and a label to many pins of a part | [Label pins](schematic/label-pins.md) |
 | Move reference and value text clear of parts and wires | [Place symbol fields](schematic/place-fields.md) |
 | Free text on sheets | [Text notes](schematic/sheet-text.md), [document text expressions](schematic/text-expressions.md) |
 | Lines and rectangles on sheets | [Sheet drawings](schematic/sheet-graphics.md) |
