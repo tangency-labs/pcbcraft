@@ -43,6 +43,8 @@ pub(super) enum Kind {
     Bom,
     /// One assembly drawing PDF from Output Setup.
     Drawing,
+    /// One fabrication drawing PDF from Output Setup.
+    FabricationDrawing,
 }
 
 impl Kind {
@@ -53,6 +55,7 @@ impl Kind {
             Self::Assembly => "BOM and placement ZIP",
             Self::Bom => "BOM file",
             Self::Drawing => "assembly drawing",
+            Self::FabricationDrawing => "fabrication drawing",
         }
     }
 
@@ -63,6 +66,7 @@ impl Kind {
             Self::Assembly => "BOM and placement export",
             Self::Bom => "BOM export",
             Self::Drawing => "assembly drawing export",
+            Self::FabricationDrawing => "fabrication drawing export",
         }
     }
 }
@@ -240,6 +244,7 @@ fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Res
         Kind::Assembly => ("Save BOM and placement files", "Zip archive"),
         Kind::Bom => ("Save BOM", "BOM file"),
         Kind::Drawing => ("Save assembly drawing", "PDF document"),
+        Kind::FabricationDrawing => ("Save fabrication drawing", "PDF document"),
     };
     let mut dialog = rfd::FileDialog::new().set_title(title).set_file_name(name).add_filter(filter, &[extension]);
     if let Some(directory) = directory {

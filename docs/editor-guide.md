@@ -1324,7 +1324,9 @@ and leaves them in the design. Repeated generation from the same captured inputs
 exporter build produces the same archive. The stem determines filenames, and exporter
 versions appear in the Gerber header. Saving can be cancelled, busy or fail at the
 destination; generation alone is not a successful save. Run DRC first: outputs do not
-check the design. **Generate assembly drawing** in the same form saves the board's
+check the design. **Generate fabrication drawing** in the same form saves a PDF with the
+outline, the [drill table and the stackup](manufacturing/fabrication-drawing.md) for the
+fabricator. **Generate assembly drawing** saves the board's
 [assembly drawing](manufacturing/assembly-drawings.md#in-the-editor) PDF, with notes from the
 chosen User layer.
 

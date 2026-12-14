@@ -124,6 +124,7 @@ pub fn is_read_command(id: &str) -> bool {
             | EXPORT_FABRICATION
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
+            | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
             | board::specctra::EXPORT_SPECCTRA_DSN
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | crate::INSPECT_VARIANTS

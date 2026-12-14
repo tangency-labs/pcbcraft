@@ -1,0 +1,182 @@
+use super::*;
+use crate::{
+    ADD_VIA,
+    board::{
+        drc::tests::outline,
+        track::tests::{routed_fixture, view},
+    },
+    schematic_pdf::tests::{kids, objects, text_runs},
+};
+use std::collections::BTreeSet;
+
+/// Every text of one page of the document, with its position.
+fn texts(bytes: &[u8], page: usize) -> Vec<(String, [f64; 6])> {
+    let objects = objects(bytes);
+    text_runs(&objects, kids(&objects)[page])
+}
+
+/// The table texts of the first page that stand on the same line as `label`, from left to right.
+fn line(bytes: &[u8], label: &str) -> Vec<String> {
+    let mut texts = texts(bytes, 0);
+    texts.retain(|(_, at)| at[4] >= PAPER[0] - MARGIN - TABLE_WIDTH);
+    let y = texts.iter().find(|(text, _)| text == label).unwrap_or_else(|| panic!("{label} in {texts:?}")).1[5];
+    let mut line: Vec<_> = texts.into_iter().filter(|(_, at)| (at[5] - y).abs() < 0.01).collect();
+    line.sort_by(|(_, a), (_, b)| a[4].total_cmp(&b[4]));
+    line.into_iter().map(|(text, _)| text).collect()
+}
+
+/// The routed two-layer fixture with an outline and two sizes of vias.
+fn fixture() -> Session {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    for (x, drill) in [(2_000_000, 300_000), (4_000_000, 300_000), (6_000_000, 400_000)] {
+        let revision = s.revision();
+        s.apply(ADD_VIA, &json!({"at":{"x_nm":x,"y_nm":30_000_000},"via_diameter_nm":800_000,"via_drill_nm":drill,"expected_revision":revision}))
+            .unwrap();
+    }
+    s
+}
+
+/// Each tool's row carries the size and count its drill file holds, and the totals add them up.
+#[test]
+fn the_drill_table_counts_what_the_drill_files_hold() {
+    let s = fixture();
+    let drawing = view(&s).fabrication_drawing().unwrap();
+    assert!(drawing.name.ends_with("-Fabrication_Drawing.pdf"), "{}", drawing.name);
+    let files = view(&s).fabrication_outputs().unwrap();
+    let mut total = 0;
+    for (suffix, name, plating) in [("-PTH.drl", "PTH", "Plated"), ("-NPTH.drl", "NPTH", "Non-plated")] {
+        let Some(file) = files.iter().find(|file| file.name.ends_with(suffix)) else { continue };
+        let (header, body) = file.contents.split_once('%').unwrap();
+        for tool in header.lines().filter_map(|line| line.strip_prefix('T')) {
+            let (number, size) = tool.split_once('C').unwrap();
+            let hits = body.lines().skip_while(|line| *line != format!("T{number}")).skip(1).take_while(|line| line.starts_with('X')).count();
+            total += hits;
+            assert_eq!(line(&drawing.bytes, &format!("{name} T{number}")), [&format!("{name} T{number}"), size, plating, &hits.to_string(), "0"]);
+        }
+    }
+    assert!(total >= 3);
+    assert_eq!(line(&drawing.bytes, "Total"), ["Total", &total.to_string(), "0"]);
+}
+
+/// A changed hole size moves its holes to another row.
+#[test]
+fn a_changed_hole_size_updates_the_drawing() {
+    let mut s = fixture();
+    let before = view(&s).fabrication_drawing().unwrap();
+    let revision = s.revision();
+    s.apply(
+        ADD_VIA,
+        &json!({"at":{"x_nm":8_000_000,"y_nm":30_000_000},"via_diameter_nm":900_000,"via_drill_nm":450_000,"expected_revision":revision}),
+    )
+    .unwrap();
+    let after = view(&s).fabrication_drawing().unwrap();
+    assert_ne!(before.bytes, after.bytes);
+    assert!(texts(&after.bytes, 0).iter().any(|(text, _)| text == "0.450"));
+    assert!(!texts(&before.bytes, 0).iter().any(|(text, _)| text == "0.450"));
+}
+
+/// The stackup rows follow Board Setup, and what it leaves open says so.
+#[test]
+fn the_stackup_states_board_setup_and_marks_the_unknown() {
+    let mut s = fixture();
+    let open = view(&s).fabrication_drawing().unwrap();
+    assert_eq!(line(&open.bytes, "Finished thickness"), ["Finished thickness", UNKNOWN]);
+    assert_eq!(line(&open.bytes, "Copper layers"), ["Copper layers", "2"]);
+    assert_eq!(line(&open.bytes, "Size"), ["Size", "30 × 40"]);
+
+    let mut setup = serde_json::to_value(view(&s).setup().unwrap()).unwrap();
+    setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
+    setup["stackup"]["finished_thickness_tolerance_nm"] = json!(160_000);
+    let strata = setup["stackup"]["strata"].as_array_mut().unwrap();
+    strata[0]["thickness_nm"] = json!(35_000);
+    strata[0]["thickness_basis"] = json!("minimum");
+    strata[0]["base_copper"] = json!({"weight_milli_oz":500});
+    strata[1]["material"] = json!("FR-4");
+    strata[1]["thickness_nm"] = json!(1_500_000);
+    strata[1]["thickness_tolerance_nm"] = json!(50_000);
+    let revision = s.revision();
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":revision})).unwrap();
+    let stated = view(&s).fabrication_drawing().unwrap();
+    assert_eq!(line(&stated.bytes, "Finished thickness"), ["Finished thickness", "1.6 ±0.16"]);
+    assert_eq!(line(&stated.bytes, "Dielectric"), ["Dielectric", "FR-4", "1.5", "±0.05"]);
+    let board = view(&s);
+    let names: Vec<_> =
+        board.setup().unwrap().copper_stack().map(|copper| board.layers().into_iter().find(|layer| layer.id == copper.layer).unwrap().name).collect();
+    assert_eq!(line(&stated.bytes, &names[0]), [names[0].as_str(), "Copper, foil 0.5 oz", "min. 0.035"]);
+    assert_eq!(line(&stated.bytes, &names[1])[1], "Copper");
+}
+
+/// Plies are named with their count, and a construction without a material says so.
+#[test]
+fn plies_are_counted_and_unknown_materials_are_marked() {
+    let s = fixture();
+    let setup = view(&s).setup().unwrap();
+    let ply = |style: &str| PrepregPly { glass_style: Some(style.into()), ..PrepregPly::new().unwrap() };
+    let plies = Construction::Prepreg { plies: vec![ply("1080"), ply("1080"), ply("2116")] };
+    assert_eq!(dielectric(setup, Some(&plies), None), "Prepreg: 2 × 1080 + 2116");
+    let core = Construction::Core { material: None, glass_construction: None };
+    assert_eq!(dielectric(setup, Some(&core), None), "Core: Not specified");
+    assert_eq!(dielectric(setup, None, None), UNKNOWN);
+}
+
+/// Every tool gets a sign of its own, also past the drawn combinations.
+#[test]
+fn every_tool_has_its_own_symbol() {
+    let symbols: Vec<_> = (0..40).map(|index| Symbol::new(index, &format!("PTH T{}", index + 1))).collect();
+    let distinct: BTreeSet<_> = symbols.iter().map(|symbol| format!("{symbol:?}")).collect();
+    assert_eq!(distinct.len(), symbols.len());
+    assert_eq!(symbols[39], Symbol::Named("PTH T40".into()));
+}
+
+/// The printed scale is one a ruler can be held against, and the board fits at it.
+#[test]
+fn scales_are_usual_ones_that_fit() {
+    for (fit, label) in [(40., "10:1"), (2.9, "2:1"), (1.7, "1.5:1"), (1., "1:1"), (0.9, "1:1.5"), (0.6, "1:2"), (0.3, "1:4")] {
+        let (factor, ratio) = usual_scale(fit);
+        assert_eq!(ratio, label);
+        assert!(factor <= fit);
+    }
+}
+
+/// Rows that do not fit beside the board continue on another page under the headings.
+#[test]
+fn long_tables_continue_on_more_pages() {
+    let row = |index: i64| Tool {
+        symbol: Symbol::new(index as usize, "T"),
+        name: format!("PTH T{index}"),
+        size: "0.300".into(),
+        plating: DrillPlating::Plated,
+        diameter_nm: 300_000,
+        openings: vec![[Point { x_nm: 0, y_nm: 0 }, Point { x_nm: index % 2, y_nm: 0 }]],
+    };
+    let tools: Vec<_> = (0..120).map(row).collect();
+    let s = fixture();
+    let outline: Vec<_> = view(&s).profile_drawings().unwrap().into_iter().filter(|drawing| drawing.closed).collect();
+    let (pages, bytes) = view(&s).draw_fabrication("Long", &outline, &tools).unwrap();
+    assert!(pages > 1);
+    let printed: Vec<_> = (0..pages).flat_map(|page| texts(&bytes, page)).collect();
+    for index in 0..120 {
+        assert_eq!(printed.iter().filter(|(text, _)| *text == format!("PTH T{index}")).count(), 1, "{index}");
+    }
+    assert!(printed.iter().any(|(text, _)| text == "Drill table (continued)"));
+    assert!(printed.iter().all(|(_, at)| at[5] >= MARGIN - TEXT), "inside the page");
+    assert_eq!(printed.iter().filter(|(text, _)| text == "60").count(), 2, "holes and slots are totalled apart");
+}
+
+/// The command returns the same bytes each time and after reopening, edits nothing, and is
+/// refused without an outline.
+#[test]
+fn the_command_repeats_itself_and_needs_an_outline() {
+    let mut s = fixture();
+    let revision = s.revision();
+    let reply = s.execute(EXPORT_FABRICATION_DRAWING, &json!({})).unwrap();
+    assert_eq!((&reply["pages"], s.revision()), (&json!(1), revision));
+    let bytes = base64::engine::general_purpose::STANDARD.decode(reply["file"]["contents"].as_str().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(s.snapshot().unwrap());
+    assert_eq!(bytes, view(&reopened).fabrication_drawing().unwrap().bytes);
+
+    let Err(CommandError::Unavailable(message)) = view(&routed_fixture()).fabrication_drawing() else { panic!("an unoutlined board is refused") };
+    assert!(message.contains("Board Outline"), "{message}");
+}
