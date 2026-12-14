@@ -164,12 +164,14 @@ impl Project {
         let mut rows = Vec::new();
         let mut reads: BTreeMap<Reference, PendingRead> = BTreeMap::new();
         for footprint in self.board.footprints() {
-            let component = self.components.get(&footprint.component).filter(|_| footprint.component != 0);
-            let reference = footprint.board_reference.clone().or_else(|| component.map(|part| part.reference.clone())).unwrap_or_default();
+            let owner = footprint.schematic_owner();
+            // A footprint whose component was deleted keeps its owner and accepted reference
+            // while it waits for a reviewed update; with no live component it is unbound.
+            let component = owner.and_then(|owner| self.components.get(&owner));
             let mut row = Row {
                 footprint: format!("footprint-{}", footprint.id),
-                component: component.map(crate::schematic::PartInstance::id),
-                reference,
+                component: owner.map(|owner| format!("component-{owner}")),
+                reference: footprint.reference_on(self).unwrap_or_default().to_owned(),
                 state: State::Unbound,
                 model: None,
                 mode: None,
@@ -199,9 +201,15 @@ impl Project {
             let index = rows.len();
             if embedded {
                 let path = assets::model_asset_path(&record.geometry.sha256);
-                match self.asset_payloads.get(&path).filter(|bytes| bytes.len() as u64 == record.geometry.size_bytes) {
-                    Some(bytes) => {
+                match self.asset_payloads.get(&path) {
+                    Some(bytes) if bytes.len() as u64 == record.geometry.size_bytes => {
                         reads.entry(model.clone()).or_insert_with(|| (record.clone(), Bytes::Embedded(bytes.clone()), Vec::new())).2.push(index);
+                    }
+                    // Another record with the same SHA-256 adopted these bytes; their size
+                    // differs from this record's, so only this record reports a mismatch.
+                    Some(bytes) => {
+                        row.state = State::HashMismatch;
+                        row.reason = Some(format!("{path} has {} bytes; the record says {}", bytes.len(), record.geometry.size_bytes));
                     }
                     None if self.rejected_model_assets.contains(&path) => {
                         row.state = State::HashMismatch;

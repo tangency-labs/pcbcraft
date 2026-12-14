@@ -8566,6 +8566,8 @@ impl Session {
                     | board::specctra::EXPORT_SPECCTRA_DSN
                     | PREVIEW_REFERENCE_RENAME
                     | board::reference_check::CHECK
+                    // Reads model bytes only, never copper, so arcs and teardrops never block it.
+                    | board::model_states::INSPECT_MODEL_STATES
                     | board::via_nets::INSPECT_VIA_CONTACTS
                     | board::circular_guide::INSPECT_GUIDES
                     | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
@@ -8597,7 +8599,6 @@ impl Session {
                     | board::movement::MOVE_ITEMS
                     | board::route_quality::ROUTE_QUALITY
                     | board::placement_report::PLACEMENT_REPORT
-                    | board::model_states::INSPECT_MODEL_STATES
                     | board::region::INSPECT_REGION
                     | board::route_length::MEASURE_ROUTES
                     | board::route::PLAN_ROUTE

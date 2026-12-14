@@ -37,6 +37,16 @@ fn bound(id: &str) -> Json {
 /// requests from `library` by SHA-256, counting each in `reads`, then place each part and its
 /// footprint, in order.
 fn board(parts: &[Part], records: &[(&str, &[u8], &str)], library: BTreeMap<String, Vec<u8>>, reads: Arc<AtomicUsize>) -> Session {
+    let records: Vec<_> = records.iter().map(|(model, bytes, redistribution)| record(model, bytes, redistribution)).collect();
+    let mut session = unplaced_board(parts, &records, library, reads);
+    for (index, part) in parts.iter().enumerate() {
+        place_with_footprint(&mut session, part.id, index);
+    }
+    session
+}
+
+/// Install `parts` and `records` as [`board`] does, without placing any part.
+fn unplaced_board(parts: &[Part], records: &[ModelRecord], library: BTreeMap<String, Vec<u8>>, reads: Arc<AtomicUsize>) -> Session {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     let mut documents = documents();
@@ -50,17 +60,14 @@ fn board(parts: &[Part], records: &[(&str, &[u8], &str)], library: BTreeMap<Stri
         }
         documents.insert(format!("parts/{}.json", part.id), document.to_string());
     }
-    for (model, bytes, redistribution) in records {
-        documents.insert(format!("models/{model}.json"), record(model, bytes, redistribution).encode().unwrap());
+    for record in records {
+        documents.insert(format!("models/{}.json", record.id), record.encode().unwrap());
     }
     let source = NativeSource::load(&documents).unwrap().with_model_reader(move |record: &ModelRecord| {
         reads.fetch_add(1, Ordering::SeqCst);
         library.get(&record.geometry.sha256).cloned().ok_or_else(|| "not in this library".into())
     });
     session.install_library_source("native-parts", Arc::new(source)).unwrap();
-    for (index, part) in parts.iter().enumerate() {
-        place_with_footprint(&mut session, part.id, index);
-    }
     session
 }
 
@@ -197,4 +204,40 @@ fn capture_reads_nothing_and_a_canceled_job_reports_nothing() {
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert_eq!(state_of(&mut session, "R1"), "bound");
     assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+/// Two Embed records naming the same SHA-256 with different sizes: the bytes match one, which
+/// keeps them, and only the other reports `hash_mismatch`, not `geometry_unavailable`.
+#[test]
+fn a_record_whose_size_differs_from_shared_bytes_reports_a_mismatch() {
+    let parts = [Part { id: "box", model: bound("box-body") }, Part { id: "wrong", model: bound("wrong-body") }];
+    let mut wrong = serde_json::to_value(record("wrong-body", BOX, "allowed")).unwrap();
+    wrong["geometry"]["size_bytes"] = json!(BOX.len() + 1);
+    let records = [record("box-body", BOX, "allowed"), serde_json::from_value(wrong).unwrap()];
+    let mut session = unplaced_board(&parts, &records, library(&[BOX]), Arc::default());
+    place_with_footprint(&mut session, "box", 0);
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+    // Placing a part whose model cannot be embedded is not refused; it stays Embed without bytes.
+    place_with_footprint(&mut session, "wrong", 1);
+    let reply = session.execute(INSPECT_MODEL_STATES, &json!({})).unwrap();
+    let rows = reply["model_states"]["footprints"].as_array().unwrap();
+    let got: Vec<_> = rows.iter().map(|row| (row["state"].as_str().unwrap(), row["mode"].as_str().unwrap())).collect();
+    assert_eq!(got, [("bound", "embed"), ("hash_mismatch", "embed")], "{reply:#}");
+    assert!(rows[1]["reason"].as_str().unwrap().contains(&format!("{} bytes", BOX.len())), "{}", rows[1]);
+}
+
+/// A footprint whose component was deleted after the update baseline keeps its component and
+/// accepted reference in the report while it waits for review, and is unbound.
+#[test]
+fn a_footprint_pending_removal_keeps_its_identity() {
+    let parts = [Part { id: "box", model: bound("box-body") }];
+    let mut session = board(&parts, &[("box-body", BOX, "allowed")], library(&[BOX]), Arc::default());
+    let component = session.project().unwrap().components.values().next().unwrap().id();
+    apply(&mut session, crate::INITIALIZE_UPDATE_BASELINE, json!({}));
+    let symbol = session.project().unwrap().symbols()[0].id();
+    apply(&mut session, crate::DELETE_SYMBOL, json!({"symbol":symbol}));
+    assert!(session.project().unwrap().components.is_empty());
+    let reply = session.execute(INSPECT_MODEL_STATES, &json!({})).unwrap();
+    let row = &reply["model_states"]["footprints"][0];
+    assert_eq!((&row["component"], &row["reference"], &row["state"]), (&json!(component), &json!("R1"), &json!("unbound")), "{reply:#}");
 }
