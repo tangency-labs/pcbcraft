@@ -1049,11 +1049,13 @@ mod tests {
     }
 
     /// A rounded corner is drawn along its arc, from where the arc leaves one line to where it
-    /// meets the other.
+    /// meets the other, on its own layer only.
     #[test]
     fn a_rounded_corner_is_drawn_as_its_arc() {
-        let arc = json!({"corner":p(10_000, 0),"center":p(6_000, 4_000),"start":p(6_000, 0),"end":p(10_000, 4_000),"direction":"clockwise"});
-        let path = with_arcs(&[p(0, 0), p(10_000, 0), p(10_000, 10_000)], &[corner_arc(&arc).unwrap()]);
+        let arc = json!({"layer":"front","corner":p(10_000, 0),"center":p(6_000, 4_000),"start":p(6_000, 0),"end":p(10_000, 4_000),"direction":"clockwise"});
+        let (corner, arcs) = ([p(0, 0), p(10_000, 0), p(10_000, 10_000)], [corner_arc(&arc).unwrap()]);
+        assert_eq!(with_arcs(&corner, "back", &arcs), corner, "an arc on another layer is not this corner's");
+        let path = with_arcs(&corner, "front", &arcs);
         assert_eq!((path[0], path[1]), (p(0, 0), p(6_000, 0)));
         assert_eq!(path[path.len() - 2..], [p(10_000, 4_000), p(10_000, 10_000)]);
         for point in &path[1..path.len() - 1] {
