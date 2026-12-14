@@ -493,17 +493,7 @@ impl<'q> Planner<'q> {
                     first_block.get_or_insert(block);
                     continue;
                 }
-                let via = Via {
-                    id: crate::fresh_id()?,
-                    net_assignment: None,
-                    locked: false,
-                    protection: None,
-                    at,
-                    diameter_nm,
-                    drill_nm,
-                    test_points: Default::default(),
-                    stitch_group: None,
-                };
+                let via = through_via(at, diameter_nm, drill_nm)?;
                 let stub = Track { id: crate::fresh_id()?, locked: false, layer, width_nm, start: center, end: at };
                 self.overlay.add(via.id, via_contour, self.copper.clone(), Some(index))?;
                 self.overlay.add(stub.id, stub_contour, vec![layer], Some(index))?;
@@ -599,6 +589,21 @@ impl<'q> Planner<'q> {
         }
         Ok(None)
     }
+}
+
+/// Make a through via that inherits its net from the touching stub.
+fn through_via(at: Point, diameter_nm: i64, drill_nm: i64) -> Result<Via, CommandError> {
+    Ok(Via {
+        id: crate::fresh_id()?,
+        net_assignment: None,
+        locked: false,
+        protection: None,
+        at,
+        diameter_nm,
+        drill_nm,
+        test_points: Default::default(),
+        stitch_group: None,
+    })
 }
 
 /// Candidate directions as integer unit vectors (diagonals are normalized later), in the fixed
@@ -786,7 +791,7 @@ impl Planning {
 }
 
 impl Session {
-    /// Plan, validate and publish a fan-out through the shared copper-edit job, as the live
+    /// Plan, validate and publish a pad edit through the shared copper-edit job, as the live
     /// editor does. Returns the per-pad report with the new revision.
     pub(crate) fn plan_pads(&mut self, command: &str, params: &Value) -> Result<Value, CommandError> {
         let mut job = self.prepare_copper_edit(command, params)?;

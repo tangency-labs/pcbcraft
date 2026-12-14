@@ -576,4 +576,12 @@ fn escape_pads_inner_and_outer_bga_rows_share_one_review_and_undo() {
     assert!(session.execute(ESCAPE_PADS, &params).is_err());
     session.apply("edit.undo", &Json::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    // Continue both routes from the reported coordinates, without looking up a pad or via.
+    session.apply("edit.redo", &Json::Null).unwrap();
+    for row in rows.as_array().unwrap() {
+        let end = &row["endpoint"];
+        let next = json!({"x_nm":end["x_nm"],"y_nm":end["y_nm"].as_i64().unwrap()-500_000});
+        apply(&mut session, crate::ADD_TRACKS, json!({"layer":row["exit_layer"],"points":[end,next],"width_nm":250_000}));
+    }
+    assert_eq!(session.project().unwrap().board_view(target).unwrap().tracks().len(), 5);
 }

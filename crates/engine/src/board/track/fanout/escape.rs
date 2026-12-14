@@ -5,6 +5,7 @@ use crate::board::setup::CopperRole;
 
 /// Escape explicitly selected surface pads to a usable routing layer and open endpoint.
 pub const ESCAPE_PADS: &str = "pcb.escape_pads";
+
 /// One accepted signal escape, kept until the candidate is built.
 struct Escaped {
     pad: (String, String),
@@ -16,6 +17,7 @@ struct Escaped {
     via: Option<Via>,
     tracks: Vec<Track>,
 }
+
 impl Planner<'_> {
     /// Bounding box of all pads belonging to footprint on layer, used to ensure a direct
     /// surface escape exits the footprint's pad array rather than stopping trapped inside a BGA.
@@ -40,6 +42,7 @@ impl Planner<'_> {
         }
         bounds
     }
+
     /// Plan one pad: refuse it with a reason, or stage its tracks (and optional via) for later
     /// pads to see. Yields one work unit per candidate spot, so a cancelled job stops between
     /// candidates.
@@ -193,17 +196,7 @@ impl Planner<'_> {
                     let Some((exit_layer, endpoint, exit_contour)) = chosen_exit else {
                         continue;
                     };
-                    let via = Via {
-                        id: crate::fresh_id()?,
-                        net_assignment: None,
-                        locked: false,
-                        protection: None,
-                        at: via_at,
-                        diameter_nm,
-                        drill_nm,
-                        test_points: Default::default(),
-                        stitch_group: None,
-                    };
+                    let via = through_via(via_at, diameter_nm, drill_nm)?;
                     let stub = Track { id: crate::fresh_id()?, locked: false, layer: pad_layer, width_nm, start: center, end: via_at };
                     let exit_track = Track { id: crate::fresh_id()?, locked: false, layer: exit_layer, width_nm, start: via_at, end: endpoint };
                     self.overlay.add(via.id, via_contour, self.copper.clone(), Some(index))?;
@@ -230,6 +223,7 @@ impl Planner<'_> {
         Ok(Err(refusal))
     }
 }
+
 /// Project a candidate onto the same grid as plane fan-out.
 fn offset(origin: Point, unit: [f64; 2], distance: f64) -> Point {
     Point { x_nm: grid(origin.x_nm as f64 + unit[0] * distance), y_nm: grid(origin.y_nm as f64 + unit[1] * distance) }
@@ -242,6 +236,7 @@ fn extent_along(bounds: [f64; 4], center: Point, unit: [f64; 2]) -> f64 {
         .map(|corner| (corner[0] - center.x_nm as f64) * unit[0] + (corner[1] - center.y_nm as f64) * unit[1])
         .fold(0., f64::max)
 }
+
 /// Plan every addressed pad against the prepared query, in request order, and build the candidate
 /// board. Earlier accepted escapes are obstacles for later pads. A preview, an all-or-nothing
 /// request with a refused pad, or a request with no accepted pad returns no candidate.
@@ -279,14 +274,14 @@ pub(super) async fn prepare(
             let tracks_json: Vec<_> =
                 done.tracks.iter().map(|t| json!({"layer":t.layer,"start":t.start,"end":t.end,"width_nm":t.width_nm})).collect();
             let mut row = json!({
-            "pad":{"footprint":done.pad.0,"pad":done.pad.1},
-            "net":done.net,
-            "net_id":done.net_id,
-            "direction":direction_name(done.direction),
-            "exit_layer":done.exit_layer,
-            "endpoint":done.endpoint,
-            "via":done.via.as_ref().map(|v| json!({"at":v.at,"diameter_nm":v.diameter_nm,"drill_nm":v.drill_nm})),
-            "tracks":tracks_json,
+                "pad":{"footprint":done.pad.0,"pad":done.pad.1},
+                "net":done.net,
+                "net_id":done.net_id,
+                "direction":direction_name(done.direction),
+                "exit_layer":done.exit_layer,
+                "endpoint":done.endpoint,
+                "via":done.via.as_ref().map(|v| json!({"at":v.at,"diameter_nm":v.diameter_nm,"drill_nm":v.drill_nm})),
+                "tracks":tracks_json,
             });
             if apply {
                 if let Some(via) = &done.via {
@@ -298,12 +293,12 @@ pub(super) async fn prepare(
         })
         .collect();
     let report = json!({
-    "board":target.board,
-    "dry_run":request.dry_run,
-    "all_or_nothing":request.all_or_nothing,
-    "applied":apply,
-    "escaped":rows,
-    "refused":refused,
+        "board":target.board,
+        "dry_run":request.dry_run,
+        "all_or_nothing":request.all_or_nothing,
+        "applied":apply,
+        "escaped":rows,
+        "refused":refused,
     });
     let mut envelope = serde_json::Map::with_capacity(2);
     envelope.insert("revision".into(), json!(query.authority().revision()));
