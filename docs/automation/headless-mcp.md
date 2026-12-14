@@ -185,6 +185,11 @@ across sheets (`global_label`, `power_symbol`, `hierarchical_label`, `sheet_pin`
 the nets that reach that sheet; an unknown sheet is `not_found`. Results are kept
 with `inspect: false`. See [hierarchical sheets](../schematic/hierarchical-sheets.md).
 
+`project.page_references` lists, for each global label, hierarchical label and
+sheet pin, the pages and frame zones where its signal appears on other sheets.
+`project.set_page_references` shows or hides them beside the labels. See
+[page references](../schematic/page-references.md).
+
 `pcb.export_netlist` takes `board` and `dry_run` and returns the same shape for
 one board: `<project name>-<board name>-netlist.json`, format `pcbcraft-netlist/2` with `basis: accepted`, the
 components, packages, terminal pads and nets the board accepted at its last

@@ -99,6 +99,7 @@ mod no_connect;
 mod offscreen;
 mod output_setup;
 mod pad_properties;
+mod page_references;
 mod pair_editor;
 mod part_documents;
 mod parts_browser;
