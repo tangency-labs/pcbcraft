@@ -48,6 +48,11 @@ fn apply(s: &mut Session, command: &str, mut params: Value) {
 /// y = 7 mm (the negative net); both nets are promoted and saved as one differential pair. The
 /// spare part's terminal 1 joins terminal 1 of the part at (5, 5) mm on a third net.
 fn fixture() -> Fixture {
+    fixture_on(2)
+}
+
+/// [`fixture`] on a board with this many copper layers.
+fn fixture_on(copper_layers: usize) -> Fixture {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     let places = [(5 * MM, 5 * MM), (5 * MM, 7 * MM), (25 * MM, 5 * MM), (25 * MM, 7 * MM), (15 * MM, 15 * MM)];
@@ -71,7 +76,7 @@ fn fixture() -> Fixture {
     apply(&mut s, CONNECT_PINS, json!({"from":terminal(1, "2"),"to":terminal(3, "1")}));
     // The spare part's pad 1 shares a third net with the unused left pad at (5, 5) mm.
     apply(&mut s, CONNECT_PINS, json!({"from":terminal(4, "1"),"to":terminal(0, "1")}));
-    apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":copper_layers,"resolve_existing_footprints":true}));
     apply(&mut s, INITIALIZE_BASELINE, json!({}));
     for index in [0, 1] {
         let anchor = terminal(index, "2");
@@ -731,6 +736,32 @@ fn the_last_barrel_counts_where_its_via_lands_on_copper() {
     assert_eq!(report["positive"]["with_vias_nm"].as_i64(), report["positive"]["length_nm"].as_i64().map(|length| length + 1_550_000));
     let skew = report["positive"]["length_nm"].as_i64().unwrap() - report["negative"]["length_nm"].as_i64().unwrap() + 1_550_000;
     assert_eq!(report["skew_nm"], json!(skew));
+}
+
+/// A through via at the route's end that meets copper of its net on an inner layer only counts the
+/// barrel down to that layer.
+#[test]
+fn the_last_barrel_counts_down_to_the_layer_it_meets() {
+    let mut f = fixture_on(4);
+    let board = view(&f.s).target.board;
+    crate::board::power::tests::command::drop_command::known_thickness(&mut f.s, board);
+    let stack = copper_stack(view(&f.s));
+    assert_eq!((stack.len(), stack[0]), (4, f.layer));
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(15 * MM, 6 * MM)]);
+    params["layer_changes"] = json!([change(1, stack[3])]);
+    params["dry_run"] = json!(true);
+    let reply = route(&mut f.s, params.clone()).unwrap();
+    let at: Point = serde_json::from_value(reply["route_pair"]["vias"][0]["positive"]["at"].clone()).unwrap();
+    let beyond = p(at.x_nm, at.y_nm - 3 * MM);
+    let project = f.s.project().unwrap();
+    let net = project.differential_pairs()[0].positive;
+    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net});
+    apply(&mut f.s, crate::ADD_VIA, json!({"at":beyond,"target":target}));
+    apply(&mut f.s, crate::ADD_TRACKS, json!({"layer":stack[1],"width_nm":200_000,"points":[beyond, at]}));
+    params["expected_revision"] = json!(f.s.revision());
+    let reply = route(&mut f.s, params).unwrap();
+    let report = &reply["route_pair"];
+    assert_eq!((&report["positive"]["barrel_nm"], &report["negative"]["barrel_nm"]), (&json!(1_550_000), &json!(0)));
 }
 
 /// On a pad shaped like a U the straight way out ends past the second arm, and a 45° step that
