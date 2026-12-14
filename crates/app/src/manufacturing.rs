@@ -181,19 +181,22 @@ impl PcbApp {
         Ok(())
     }
 
-    /// Leave focus alone during a dialog, native picker, modal catalog, project operation, save or package read.
+    /// Leave focus alone during an inline draft, dialog, native picker, modal catalog, project operation, save or package read.
     /// Only the current export can start, once, on the first unblocked frame.
     pub(super) fn open_saved_fabrication_when_ready(&mut self, ctx: &egui::Context) {
         if !self.fabrication_exports.auto_open_pending() {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let choosing_copy = self.views.all_mut().any(|view| view.board.compare.reading_copy());
+        let choosing_file = crate::native_picker::NativePicker::busy(ctx) || self.views.all_mut().any(|view| view.board.compare.reading_copy());
         #[cfg(target_arch = "wasm32")]
-        let choosing_copy = false;
+        let choosing_file = false;
         let blocked = self.home
+            || self.views.editing_text()
             || self.files.busy()
-            || choosing_copy
+            || choosing_file
+            || self.theme_import.busy()
+            || self.canvas_scheme_files.busy()
             || self.library_editors.busy()
             || self.library_sources.busy()
             || self.project_action_pending()

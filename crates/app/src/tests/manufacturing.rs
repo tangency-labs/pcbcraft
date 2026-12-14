@@ -1000,7 +1000,17 @@ fn replacing_the_project_while_preferences_is_open_discards_the_saved_request() 
 
 #[test]
 fn native_pickers_keep_focus_until_dismissed_then_open_the_saved_zip_once() {
-    for compare in [true, false] {
+    enum Picker {
+        Compare,
+        Library,
+        Theme,
+        Scheme,
+        OpenSetup,
+        SaveSetup,
+        AbandonedSetup,
+    }
+    use Picker::*;
+    for picker in [Compare, Library, Theme, Scheme, OpenSetup, SaveSetup, AbandonedSetup] {
         let dir = tempfile::tempdir().unwrap();
         let storage = PreferencesStorage::default();
         let mut h = board_with_storage(&storage);
@@ -1010,10 +1020,31 @@ fn native_pickers_keep_focus_until_dismissed_then_open_the_saved_zip_once() {
         click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
         click(&mut h, "Generate ZIP");
         std::fs::write(&path, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
-        let dismiss: Box<dyn FnOnce()> = if compare {
-            Box::new(h.state_mut().views.active.board.compare.hold_picker())
-        } else {
-            Box::new(h.state_mut().library_editors.hold_picker())
+        let dismiss: Box<dyn FnOnce()> = match picker {
+            Compare => Box::new(h.state_mut().views.active.board.compare.hold_picker()),
+            Library => Box::new(h.state_mut().library_editors.hold_picker()),
+            Theme => {
+                let sender = h.state_mut().theme_import.stand_in(1);
+                Box::new(move || assert!(sender.send(Ok(None)).is_ok()))
+            }
+            Scheme => {
+                let sender = h.state_mut().canvas_scheme_files.stand_in(1);
+                Box::new(move || assert!(sender.send(Ok(crate::canvas_scheme_files::Outcome::Cancelled)).is_ok()))
+            }
+            OpenSetup | SaveSetup | AbandonedSetup => {
+                let ctx = h.ctx.clone();
+                h.state_mut().place_simulation(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+                let project = h.state().session.snapshot().unwrap();
+                let flow = h.state_mut().views.active.simulation.as_mut().unwrap();
+                let finish = flow.hold_setup_picker(&ctx, &project, matches!(picker, SaveSetup));
+                if matches!(picker, AbandonedSetup) {
+                    // The panel stops polling and drops its receiver before the worker exits.
+                    assert!(flow.deactivate());
+                    Box::new(move || drop(finish))
+                } else {
+                    Box::new(finish)
+                }
+            }
         };
         h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
         h.run_steps(3);
@@ -1031,6 +1062,44 @@ fn native_pickers_keep_focus_until_dismissed_then_open_the_saved_zip_once() {
         h.run();
         assert_eq!(h.state().views.active.id(), board);
     }
+}
+
+#[test]
+fn automatic_review_waits_for_a_typed_inline_reference_to_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    let path = dir.path().join("inline.zip");
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, "Generate ZIP");
+    std::fs::write(&path, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Schematic");
+    let schematic = h.state().views.active.id();
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().begin_inline_text(source, crate::inline_text::Target::Symbol { symbol: "symbol-2".into(), field: "reference".into() });
+    h.run();
+    clear_name(&mut h);
+    h.get_by_label("Edit Reference").type_text("R42");
+    h.run();
+    let focus = h.ctx.memory(|memory| memory.focused()).expect("inline draft has focus");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(focus));
+    assert!(h.state().views.editing_text());
+    assert_eq!(h.state().views.active.id(), schematic);
+    assert!(!h.state().views.is_split());
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().components().next().unwrap().reference(), "R42");
+    let view = h.state().views.active.id();
+    assert_ne!(view, schematic);
+    assert_eq!(wait_for_pane(&mut h, view, |state| state["reading"] == false)["package"]["filename"], "inline.zip");
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, schematic);
+    h.run();
+    assert_eq!(h.state().views.active.id(), schematic);
 }
 
 #[test]

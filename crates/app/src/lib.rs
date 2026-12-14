@@ -90,6 +90,8 @@ mod manufacturing;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_preview;
 mod native_part_properties;
+#[cfg(not(target_arch = "wasm32"))]
+mod native_picker;
 mod native_sources;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_viewport;

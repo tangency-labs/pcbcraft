@@ -115,8 +115,7 @@ impl Draft {
         }
         #[cfg(all(not(test), not(target_arch = "wasm32")))]
         {
-            let viewport = ctx.viewport_id();
-            let ctx = ctx.clone();
+            let picker = crate::native_picker::NativePicker::start(ctx);
             if let Err(error) = std::thread::Builder::new().name("issue-report-save".into()).spawn(move || {
                 let result = match rfd::FileDialog::new()
                     .set_title("Save issue report")
@@ -128,7 +127,7 @@ impl Draft {
                     None => Ok("Report save canceled."),
                 };
                 let _ = send.send(result);
-                ctx.request_repaint_of(viewport);
+                drop(picker);
             }) {
                 self.notice = Some(format!("Could not start saving the report. {error}"));
                 return;

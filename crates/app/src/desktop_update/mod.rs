@@ -231,6 +231,7 @@ impl Updater {
         let Some(Ok(Check::Available(release))) = &self.check else { return };
         let release = release.clone();
         self.message = None;
+        let picker = (!choice.install).then(|| crate::native_picker::NativePicker::start(ctx));
         let job = run(ctx, "update-download", move || {
             if choice.install {
                 #[cfg(target_os = "linux")]
@@ -241,7 +242,9 @@ impl Updater {
                 let message = Err("In-place AppImage updates require Linux.".to_owned());
                 return Some(Download { installed: message.is_ok(), message });
             }
-            let message = save_package(release, choice.package, &choice.name)?;
+            let folder = rfd::FileDialog::new().set_title("Choose where to save the verified update").pick_folder()?;
+            drop(picker);
+            let message = save_to(release, choice.package, &choice.name, folder);
             Some(Download { message, installed: false })
         });
         match job {
@@ -258,12 +261,6 @@ fn install_image(release: Release, name: &str, target: appimage::Target) -> Resu
     release.download(name, &mut staged)?;
     target.replace(staged)?;
     Ok(format!("PCBcraft {} will run the next time you open this AppImage.", release.version()))
-}
-
-/// Prompt for a destination on the worker thread. Cancellation leaves no files behind.
-fn save_package(release: Release, package: Package, name: &str) -> Option<ResultMessage> {
-    let folder = rfd::FileDialog::new().set_title("Choose where to save the verified update").pick_folder()?;
-    Some(save_to(release, package, name, folder))
 }
 
 /// Publish a verified download without overwriting a preexisting file at the destination.

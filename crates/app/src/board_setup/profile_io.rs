@@ -39,18 +39,20 @@ impl Files {
         }
         let ticket = self.next.checked_add(1).ok_or("Profile request limit reached")?;
         let (send, receive) = mpsc::sync_channel(1);
-        let ctx = ctx.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let picker = crate::native_picker::NativePicker::start(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         std::thread::Builder::new()
             .name("board-setup-profile".into())
             .spawn(move || {
                 let result = native(save);
                 let _ = send.send(result);
-                ctx.request_repaint();
+                drop(picker);
             })
             .map_err(|e| e.to_string())?;
         #[cfg(target_arch = "wasm32")]
         {
+            let ctx = ctx.clone();
             let picker = save.is_none().then(pick_profile);
             wasm_bindgen_futures::spawn_local(async move {
                 let result = web(save, picker).await;
