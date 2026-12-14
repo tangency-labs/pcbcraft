@@ -190,11 +190,13 @@ Other board edits work beside arcs: footprints, graphics, zones, rules, board
 setup, locks, via protection, reference text, board relations and Update PCB.
 Straight tracks and vias keep their ordinary edits too.
 
-When a footprint moves, its attached straight tracks follow and the arcs stay.
+When a footprint moves, its attached straight tracks follow and arcs that are
+not selected with it stay.
 The move is refused, with the name of the part, when an arc ends on one of its
 pads. Replace that arc with straight tracks or delete it, then move the part. A
 move that would bring a pad or a carried track onto an arc of another net is
-refused as a short.
+refused as a short. Update PCB accepts the schematic's parts and nets without
+checking them against routed copper, straight or curved, so run DRC after it.
 
 These edits are still refused on a board with arcs:
 

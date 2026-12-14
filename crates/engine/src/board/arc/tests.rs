@@ -219,7 +219,15 @@ fn invalid_arcs_fail_atomically_on_the_shared_command_path() {
 fn unsupported_consumers_refuse_curves_instead_of_using_the_chord() {
     let (mut s, arc) = fixture();
     let selection = super::super::clipboard::BoardSelection { footprints: view(&s).footprint_ids().collect(), ..Default::default() };
+    let pads: Vec<_> = view(&s)
+        .footprints()
+        .flat_map(|footprint| footprint.pads.iter().map(|pad| format!("{}:{}", footprint.id, pad.number)).collect::<Vec<_>>())
+        .collect();
+    let class_targets = |s: &Session| pads.iter().map(|pad| view(s).net_class_target_for_copper(pad).unwrap()).collect::<Vec<_>>();
+    let without_arcs = class_targets(&s);
     s.apply(SET_ARCS, &params(&s, &[arc])).unwrap();
+    assert!(!pads.is_empty());
+    assert_eq!(class_targets(&s), without_arcs, "an arc that touches no pad changes no pad's net");
     let v = view(&s);
     let target = v.target;
     assert!(v.copper().is_ok());
@@ -230,7 +238,6 @@ fn unsupported_consumers_refuse_curves_instead_of_using_the_chord() {
     assert_eq!(v.require_linear_copper().unwrap_err(), UNSUPPORTED);
     let part = v.footprint_ids().next().unwrap();
     assert!(v.carried_tracks(&part, Point { x_nm: 0, y_nm: 0 }, 0, false).unwrap().is_empty(), "no arc ends on this part");
-    assert_unavailable(v.net_class_target_for_copper("anything").err().unwrap(), UNSUPPORTED);
     assert!(v.route_rules_at(Point { x_nm: 0, y_nm: 0 }, None).is_ok(), "route contacts use the exact arc geometry");
     let report = v.check_design(Default::default());
     assert!(!report.counts.contains_key(&super::super::drc::Kind::UnsupportedGeometry));
