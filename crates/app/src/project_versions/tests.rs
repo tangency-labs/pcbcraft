@@ -65,11 +65,9 @@ fn run(h: &mut App, command: &str, params: &Value) -> Result<(), String> {
     h.state_mut().run_window_command(&ctx, command, params)
 }
 
-/// Run frames until no worker is left, and return what live clients read.
+/// Paint frames, as a visible window does, until no worker is left, and return what live clients read.
 fn settle(h: &mut App) -> Value {
-    let ctx = h.ctx.clone();
     for _ in 0..1000 {
-        h.state_mut().native_project_tick(&ctx, std::time::Duration::ZERO);
         h.step();
         let state = h.state().inspect_versions();
         if state["busy"] != true {

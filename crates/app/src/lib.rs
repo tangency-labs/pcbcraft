@@ -4173,6 +4173,8 @@ impl PcbApp {
         self.finish_view_actions(&ctx);
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_versions(&ctx);
         for view in self.views.all_mut() {
             // Canvas input runs after the card; use its final selection before publication.
             #[cfg(not(target_arch = "wasm32"))]
