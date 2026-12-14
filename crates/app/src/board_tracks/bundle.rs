@@ -21,6 +21,7 @@ use pcbcraft_engine::{
     board::track::{MAX_WIDTH_NM, MIN_WIDTH_NM, SidewaysStep, bundle_route::MAX_NETS, bundle_span_nm, pair_centerline},
 };
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// A shorter drag is a click.
 const SMALLEST_BOX_PX: f32 = 4.;
@@ -531,9 +532,12 @@ fn bundle_menu(
 /// has several pads in the box.
 fn pick_box(state: &mut State, view: BoardView<'_>, source: ViewInput, layer: &str, hits: Vec<Hit>) -> Result<(), String> {
     let layer_id = Uuid::parse_str(layer).map_err(|error| error.to_string())?;
-    let count = |membership: Option<usize>| hits.iter().filter(|hit| hit.membership == membership).count();
-    let (single, several): (Vec<bool>, Vec<bool>) = hits.iter().map(|hit| count(hit.membership)).map(|count| (count == 1, count > 1)).unzip();
-    let ambiguous = hits.iter().zip(&several).find(|(_, several)| **several).and_then(|(hit, _)| hit.membership);
+    let mut pads_of = BTreeMap::<usize, usize>::new();
+    for membership in hits.iter().filter_map(|hit| hit.membership) {
+        *pads_of.entry(membership).or_default() += 1;
+    }
+    let several = |hit: &Hit| hit.membership.is_some_and(|membership| pads_of.get(&membership).is_some_and(|count| *count > 1));
+    let ambiguous = hits.iter().find(|hit| several(hit)).and_then(|hit| hit.membership);
     let mut draft = state.bundle.draft.take().unwrap_or_else(|| Draft {
         source,
         layer: layer.to_owned(),
@@ -542,7 +546,7 @@ fn pick_box(state: &mut State, view: BoardView<'_>, source: ViewInput, layer: &s
         steps: Vec::new(),
     });
     let mut refusal = if hits.is_empty() { Some("The box holds no pad with a net on this layer.".to_owned()) } else { None };
-    for (hit, _) in hits.into_iter().zip(single).filter(|(_, single)| *single) {
+    for hit in hits.into_iter().filter(|hit| !several(hit)) {
         if hit.membership.is_some_and(|membership| draft.member(membership).is_some()) {
             continue;
         }
