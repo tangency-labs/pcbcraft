@@ -3,7 +3,7 @@ use crate::{
     SessionScope,
     board::{
         clipboard::{BoardFragment, BoardPasteOptions, BoardSelection},
-        diff::{Change, MAX_REPORTED_CHANGES, ObjectKind, compare},
+        diff::{Change, MAX_REPORTED_CHANGES, ObjectId, ObjectKind, compare},
         track::tests::{routed_fixture, view},
     },
     persistence::{
@@ -1235,7 +1235,7 @@ fn board_diff_reports_stitch_group_changes() {
     let diff = compare(&before, &grouped, target, MAX_REPORTED_CHANGES).unwrap();
     assert_eq!(diff.counts.changed, 1);
     assert_eq!(diff.changes[0].kind, ObjectKind::Via);
-    assert_eq!(diff.changes[0].id, vias[0]);
+    assert_eq!(diff.changes[0].id, ObjectId::Uuid(vias[0]));
     match &diff.changes[0].change {
         Change::Changed { properties } => {
             assert_eq!(properties["stitch_group"].before, None);
@@ -1248,7 +1248,7 @@ fn board_diff_reports_stitch_group_changes() {
     let removed = s.snapshot().unwrap();
     let remove_diff = compare(&grouped, &removed, target, MAX_REPORTED_CHANGES).unwrap();
     assert_eq!(remove_diff.counts.removed, 1);
-    assert_eq!(remove_diff.changes[0].id, vias[0]);
+    assert_eq!(remove_diff.changes[0].id, ObjectId::Uuid(vias[0]));
 }
 
 /// Multiple large stitch groups round-trip and remove independently without touching siblings.
