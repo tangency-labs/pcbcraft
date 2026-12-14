@@ -109,18 +109,9 @@ impl Draft {
             Target::Free(point) => self.course_to(*point, style, true),
             Target::Pads(ends) => self.course_to(ends.midpoint(), style, false),
             Target::Open(open) => {
-                let Sizes { pitch_nm, span_nm, radius_nm } = style.sizes;
-                // The room for a 90° bend of the outer track, and a little for the fans' rounding.
-                let lead_nm = radius_nm + span_nm + 10_000;
                 let (a, b) = (self.start.positive.center, self.start.negative.center);
                 let side_by_side = (a.x_nm - b.x_nm).abs() > (a.y_nm - b.y_nm).abs();
-                let approach = Approach {
-                    near_nm: pitch_nm / 2,
-                    lead_nm,
-                    orthogonal: style.bend.posture == Posture::Orthogonal,
-                    flipped: style.bend.flipped,
-                    exit: if side_by_side { (0, 1) } else { (1, 0) },
-                };
+                let approach = Approach::new(style, side_by_side, 0);
                 open.course(&self.points, &self.steps, approach)
             }
         }

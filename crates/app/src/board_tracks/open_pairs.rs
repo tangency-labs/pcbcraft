@@ -1,7 +1,9 @@
-//! Open ends of a pair that is already routed part of the way, so that a new route of the same
-//! pair can meet them.
+//! Open ends of a pair or a group of tracks that is already routed part of the way, so that a new
+//! route of the same nets can meet them.
+use super::course::{Sizes, Style};
 use super::*;
 use pcbcraft_engine::board::track::{BoardPair, SidewaysStep};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 /// Two open track ends side by side, one of each member, that a route can run straight into.
@@ -14,6 +16,19 @@ pub(super) struct OpenPair {
     onward: (i64, i64),
     /// The distance between the tracks, centre to centre, and the width of the narrower one.
     pitch_nm: i64,
+    width_nm: i64,
+}
+
+/// Open ends side by side, one for each net of a group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OpenGroup {
+    /// One end per net, in the order in which the nets were asked for.
+    pub(super) ends: Vec<Point>,
+    /// The same ends as `pcb.route_bundle` takes them; `None` when one of them belongs to an arc.
+    pub(super) joints: Option<Vec<Value>>,
+    /// As for [`OpenPair`].
+    onward: (i64, i64),
+    /// The width of the narrowest track.
     width_nm: i64,
 }
 
@@ -32,9 +47,31 @@ pub(super) struct Approach {
     pub(super) exit: (i64, i64),
 }
 
+impl Approach {
+    /// The approach of tracks drawn in `style` from pads that lie side by side or above each other.
+    /// `fan_nm` is the room the tracks need before the ends to close up or spread to them.
+    pub(super) fn new(style: Style, side_by_side: bool, fan_nm: i64) -> Self {
+        let Sizes { pitch_nm, span_nm, radius_nm } = style.sizes;
+        Self {
+            near_nm: pitch_nm / 2,
+            // The room for a 90° bend of the outer track, and a little for the fans' rounding.
+            lead_nm: radius_nm + span_nm + fan_nm + 10_000,
+            orthogonal: style.bend.posture == Posture::Orthogonal,
+            flipped: style.bend.flipped,
+            exit: if side_by_side { (0, 1) } else { (1, 0) },
+        }
+    }
+}
+
+/// Tracks this close to the line of open ones run straight into them: the two halves are rounded to
+/// whole nanometres on their own, and with rounded corners lie a few nanometres farther apart.
+const STRAIGHT_NM: f64 = 200.;
+
 /// An end of a track or arc: the direction in which its copper goes on from there, and its width.
 #[derive(Clone, Copy)]
 struct End {
+    /// The track it belongs to and which end of it this is; `None` for an arc.
+    track: Option<(Uuid, &'static str)>,
     layer: Uuid,
     at: Point,
     onward: (i64, i64),
@@ -59,22 +96,24 @@ fn along_and_beside(from: Point, to: Point, d: (i64, i64)) -> (i64, i64) {
     (x * d.0 + y * d.1, x * d.1 - y * d.0)
 }
 
+/// What one of the steps of [`along_and_beside`] counts for along `d`: 1, or √2 on a diagonal.
+fn scale(d: (i64, i64)) -> f64 {
+    if d.0 != 0 && d.1 != 0 { std::f64::consts::SQRT_2 } else { 1. }
+}
+
 /// The places on any layer where both members of `pair` end in the open side by side. None on a board whose copper
 /// nets cannot be resolved, such as one with teardrops.
 pub(super) fn open_pairs(view: BoardView<'_>, pair: &BoardPair) -> Vec<OpenPair> {
-    let Ok(copper) = view.copper_presentation(false) else { return Vec::new() };
-    let [positive, negative] = [pair.positive, pair.negative].map(|membership| {
-        let name = view.net_membership_name(membership);
-        open_ends(view, |id| name.is_some() && copper.names.get(&id) == name.as_ref())
-    });
+    let ends = open_ends(view, &[pair.positive, pair.negative]);
+    let [positive, negative] = ends.as_slice() else { return Vec::new() };
     let mut found = Vec::new();
-    for a in &positive {
-        for b in &negative {
+    for a in positive {
+        for b in negative {
             if a.layer != b.layer || a.onward != b.onward {
                 continue;
             }
             let (ahead, beside) = along_and_beside(a.at, b.at, a.onward);
-            let scale = if a.onward.0 != 0 && a.onward.1 != 0 { std::f64::consts::SQRT_2 } else { 1. };
+            let scale = scale(a.onward);
             let width_nm = a.width_nm.min(b.width_nm);
             if ahead.abs() as f64 / scale <= width_nm as f64 {
                 found.push(OpenPair {
@@ -90,62 +129,196 @@ pub(super) fn open_pairs(view: BoardView<'_>, pair: &BoardPair) -> Vec<OpenPair>
     found
 }
 
-/// The ends of the tracks and arcs on a net, picked by `on_net`, that touch no pad, via or other
-/// copper of that net.
-fn open_ends(view: BoardView<'_>, on_net: impl Fn(Uuid) -> bool) -> Vec<End> {
-    let tracks: Vec<_> = view.tracks().iter().filter(|track| on_net(track.id)).collect();
-    let arcs: Vec<_> =
-        view.arc_tracks().iter().filter(|arc| on_net(arc.id)).filter_map(|arc| Some((arc, ArcGeometry::from_track(arc).ok()?))).collect();
-    let vias: Vec<_> = view.vias().iter().filter(|via| on_net(via.id)).collect();
-    let mut ends: Vec<(Uuid, End)> = Vec::new();
-    for track in &tracks {
-        for (at, other) in [(track.start, track.end), (track.end, track.start)] {
-            let course = ((other.x_nm - at.x_nm) as f64, (other.y_nm - at.y_nm) as f64);
-            // Offset tracks are rounded to whole nanometres.
-            if let Some(onward) = octilinear(course, 3.) {
-                ends.push((track.id, End { layer: track.layer, at, onward, width_nm: track.width_nm }));
-            }
+/// The places on `layer` where tracks of every one of `nets` end in the open side by side: each open
+/// end of the first net with the nearest one of every other net that goes on in the same direction.
+/// None on a board whose copper nets cannot be resolved.
+pub(super) fn open_groups(view: BoardView<'_>, layer: Uuid, nets: &[usize]) -> Vec<OpenGroup> {
+    let mut ends = open_ends(view, nets);
+    for ends in &mut ends {
+        ends.retain(|end| end.layer == layer);
+    }
+    let Some((first, others)) = ends.split_first() else { return Vec::new() };
+    let beside_seed = |seed: &End| {
+        let mut group = vec![*seed];
+        for ends in others {
+            let level = ends.iter().filter(|end| {
+                let (ahead, beside) = along_and_beside(seed.at, end.at, seed.onward);
+                end.onward == seed.onward && ahead.abs() <= beside.abs() + end.width_nm
+            });
+            group.push(*level.min_by_key(|end| super::course::distance2(seed.at, end.at))?);
         }
-    }
-    for (arc, _) in &arcs {
-        let clockwise = arc.direction == pcbcraft_engine::board::arc::Direction::Clockwise;
-        for (at, ahead) in [(arc.start, 1.), (arc.end, -1.)] {
-            let (x, y) = ((at.x_nm - arc.center.x_nm) as f64, (at.y_nm - arc.center.y_nm) as f64);
-            let sign = if clockwise { -ahead } else { ahead };
-            if let Some(onward) = octilinear((-y * sign, x * sign), 10.) {
-                ends.push((arc.id, End { layer: arc.layer, at, onward, width_nm: arc.width_nm }));
-            }
-        }
-    }
-    // Nearly every end lies exactly on the next item's or on a via, which a lookup tells. Only the few that
-    // are left are measured against the rest of the net.
-    let mut met: HashMap<(Uuid, i64, i64), usize> = HashMap::new();
-    for (_, end) in &ends {
-        *met.entry((end.layer, end.at.x_nm, end.at.y_nm)).or_default() += 1;
-    }
-    let on_via: HashSet<_> = vias.iter().map(|via| (via.at.x_nm, via.at.y_nm)).collect();
-    ends.retain(|(_, End { layer, at, .. })| met[&(*layer, at.x_nm, at.y_nm)] == 1 && !on_via.contains(&(at.x_nm, at.y_nm)));
-    let free = |id: Uuid, end: &End| {
-        let reach = |width_nm: i64| width_nm as f64 / 2.;
-        let touched = tracks.iter().any(|track| {
-            track.id != id && track.layer == end.layer && {
-                let (along, _) = pcbcraft_engine::board::movement::track_projection(end.at, track);
-                let on = |a: i64, b: i64| a as f64 + (b - a) as f64 * along.clamp(0., 1.);
-                let (x, y) = (on(track.start.x_nm, track.end.x_nm), on(track.start.y_nm, track.end.y_nm));
-                (x - end.at.x_nm as f64).hypot(y - end.at.y_nm as f64) <= reach(track.width_nm)
-            }
-        }) || arcs.iter().any(|(arc, geometry)| {
-            arc.id != id && arc.layer == end.layer && geometry.distance_to_point((end.at.x_nm as f64, end.at.y_nm as f64)) <= reach(arc.width_nm)
-        }) || vias.iter().any(|via| super::course::distance2(via.at, end.at) as f64 <= reach(via.diameter_nm).powi(2));
-        !touched
+        let joint = |end: &End| end.track.map(|(track, at)| serde_json::json!({"track": track, "at": at}));
+        Some(OpenGroup {
+            ends: group.iter().map(|end| end.at).collect(),
+            joints: group.iter().map(joint).collect(),
+            onward: seed.onward,
+            width_nm: group.iter().map(|end| end.width_nm).min()?,
+        })
     };
-    ends.retain(|(id, end)| free(*id, end));
-    if ends.is_empty() {
-        return Vec::new();
+    first.iter().filter_map(beside_seed).collect()
+}
+
+/// For each of `nets`, the ends of its tracks and arcs that touch no pad, via or other copper of that
+/// net. Nothing when the board's copper nets cannot be resolved.
+fn open_ends(view: BoardView<'_>, nets: &[usize]) -> Vec<Vec<End>> {
+    let Ok(copper) = view.copper_presentation(false) else { return Vec::new() };
+    let mut places = HashMap::new();
+    for (index, membership) in nets.iter().enumerate() {
+        if let Some(name) = view.net_membership_name(*membership) {
+            places.insert(name, index);
+        }
     }
-    let lands: Vec<_> = view.footprints().flat_map(|footprint| footprint.pads).collect();
-    ends.retain(|(_, end)| !lands.iter().any(|pad| pad.copper_land_on(end.layer).is_some_and(|land| land.contains_point(end.at))));
-    ends.into_iter().map(|(_, end)| end).collect()
+    let place = |id: &Uuid| copper.names.get(id).and_then(|name| places.get(name)).copied();
+    let mut copper = vec![NetCopper::default(); nets.len()];
+    for track in view.tracks() {
+        if let Some(index) = place(&track.id) {
+            copper[index].tracks.push(track);
+        }
+    }
+    for arc in view.arc_tracks() {
+        if let Some(index) = place(&arc.id)
+            && let Ok(geometry) = ArcGeometry::from_track(arc)
+        {
+            copper[index].arcs.push((arc, geometry));
+        }
+    }
+    for via in view.vias() {
+        if let Some(index) = place(&via.id) {
+            copper[index].vias.push(via);
+        }
+    }
+    let mut found: Vec<Vec<End>> = copper.iter().map(NetCopper::open_ends).collect();
+    if found.iter().any(|ends| !ends.is_empty()) {
+        let lands: Vec<_> = view.footprints().flat_map(|footprint| footprint.pads).collect();
+        for ends in &mut found {
+            ends.retain(|end| !lands.iter().any(|pad| pad.copper_land_on(end.layer).is_some_and(|land| land.contains_point(end.at))));
+        }
+    }
+    found
+}
+
+/// The routed copper of one net.
+#[derive(Clone, Default)]
+struct NetCopper<'a> {
+    tracks: Vec<&'a Track>,
+    arcs: Vec<(&'a ArcTrack, ArcGeometry)>,
+    vias: Vec<&'a Via>,
+}
+
+impl NetCopper<'_> {
+    /// The ends of the tracks and arcs that touch nothing else of this copper.
+    fn open_ends(&self) -> Vec<End> {
+        let Self { tracks, arcs, vias } = self;
+        let mut ends: Vec<(Uuid, End)> = Vec::new();
+        for track in tracks {
+            for (at, other, name) in [(track.start, track.end, "start"), (track.end, track.start, "end")] {
+                let course = ((other.x_nm - at.x_nm) as f64, (other.y_nm - at.y_nm) as f64);
+                // Offset tracks are rounded to whole nanometres.
+                if let Some(onward) = octilinear(course, 3.) {
+                    ends.push((track.id, End { track: Some((track.id, name)), layer: track.layer, at, onward, width_nm: track.width_nm }));
+                }
+            }
+        }
+        for (arc, _) in arcs {
+            let clockwise = arc.direction == pcbcraft_engine::board::arc::Direction::Clockwise;
+            for (at, ahead) in [(arc.start, 1.), (arc.end, -1.)] {
+                let (x, y) = ((at.x_nm - arc.center.x_nm) as f64, (at.y_nm - arc.center.y_nm) as f64);
+                let sign = if clockwise { -ahead } else { ahead };
+                if let Some(onward) = octilinear((-y * sign, x * sign), 10.) {
+                    ends.push((arc.id, End { track: None, layer: arc.layer, at, onward, width_nm: arc.width_nm }));
+                }
+            }
+        }
+        // Nearly every end lies exactly on the next item's or on a via, which a lookup tells. Only the few that
+        // are left are measured against the rest of the net.
+        let mut met: HashMap<(Uuid, i64, i64), usize> = HashMap::new();
+        for (_, end) in &ends {
+            *met.entry((end.layer, end.at.x_nm, end.at.y_nm)).or_default() += 1;
+        }
+        let on_via: HashSet<_> = vias.iter().map(|via| (via.at.x_nm, via.at.y_nm)).collect();
+        ends.retain(|(_, End { layer, at, .. })| met[&(*layer, at.x_nm, at.y_nm)] == 1 && !on_via.contains(&(at.x_nm, at.y_nm)));
+        let free = |id: Uuid, end: &End| {
+            let reach = |width_nm: i64| width_nm as f64 / 2.;
+            let touched = tracks.iter().any(|track| {
+                track.id != id && track.layer == end.layer && {
+                    let (along, _) = pcbcraft_engine::board::movement::track_projection(end.at, track);
+                    let on = |a: i64, b: i64| a as f64 + (b - a) as f64 * along.clamp(0., 1.);
+                    let (x, y) = (on(track.start.x_nm, track.end.x_nm), on(track.start.y_nm, track.end.y_nm));
+                    (x - end.at.x_nm as f64).hypot(y - end.at.y_nm as f64) <= reach(track.width_nm)
+                }
+            }) || arcs.iter().any(|(arc, geometry)| {
+                arc.id != id && arc.layer == end.layer && geometry.distance_to_point((end.at.x_nm as f64, end.at.y_nm as f64)) <= reach(arc.width_nm)
+            }) || vias.iter().any(|via| super::course::distance2(via.at, end.at) as f64 <= reach(via.diameter_nm).powi(2));
+            !touched
+        };
+        ends.retain(|(id, end)| free(*id, end));
+        ends.into_iter().map(|(_, end)| end).collect()
+    }
+}
+
+/// The point midway between the two outermost of `ends`, level with the one that lies farthest along
+/// `onward`, so every new track reaches its end. The origin without ends.
+fn middle_of(ends: &[Point], onward: (i64, i64)) -> Point {
+    let Some((a, b)) = outermost(ends, onward) else { return Point { x_nm: 0, y_nm: 0 } };
+    let mut middle = Point { x_nm: (a.x_nm + b.x_nm).div_euclid(2), y_nm: (a.y_nm + b.y_nm).div_euclid(2) };
+    let step = ahead_on(onward, ends.iter().map(|end| along_and_beside(middle, *end, onward).0).max().unwrap_or(0));
+    middle.x_nm += onward.0 * step;
+    middle.y_nm += onward.1 * step;
+    middle
+}
+
+/// The two of `ends` that lie farthest apart across `onward`. `None` without ends.
+fn outermost(ends: &[Point], onward: (i64, i64)) -> Option<(Point, Point)> {
+    let beside = |end: &&Point| along_and_beside(Point { x_nm: 0, y_nm: 0 }, **end, onward).1;
+    Some((*ends.iter().min_by_key(beside)?, *ends.iter().max_by_key(beside)?))
+}
+
+/// Whether the pointer is on the line between `a` and `b`.
+fn between(a: Point, b: Point, pointer: Pos2, camera: &Camera, rect: Rect) -> bool {
+    let [a, b] = [a, b].map(|end| camera.screen(end, rect));
+    let along = if a == b { 0. } else { ((pointer - a).dot(b - a) / (b - a).length_sq()).clamp(0., 1.) };
+    pointer.distance(a + (b - a) * along) <= SNAP_PX * 1.5
+}
+
+impl OpenGroup {
+    /// How new tracks of these widths, in the order of the nets and `gap_nm` apart, meet these ends:
+    /// `Some(0)` when they run straight into them, else the length they need to close up or spread to them.
+    /// `None` when the ends lie too far apart for that, or when one of them belongs to an arc, which
+    /// a track can only run straight into.
+    pub(super) fn fan_nm(&self, widths_nm: &[i64], gap_nm: i64) -> Option<i64> {
+        let place = |end: Point| along_and_beside(self.middle(), end, self.onward);
+        let mut across: Vec<(i64, i64)> = self.ends.iter().zip(widths_nm).map(|(end, width_nm)| (place(*end).1, *width_nm)).collect();
+        across.sort_unstable();
+        let mut lane = 0.;
+        let mut lanes = vec![lane];
+        for pair in across.windows(2) {
+            lane += gap_nm as f64 + (pair[0].1 + pair[1].1) as f64 / 2.;
+            lanes.push(lane);
+        }
+        let scale = scale(self.onward);
+        let extent = (across.last()?.0 - across.first()?.0) as f64 / scale;
+        let off = across.iter().zip(&lanes).map(|((beside, _), at)| (*beside as f64 / scale - (at - lane / 2.)).abs()).fold(0., f64::max);
+        let uneven = self.ends.iter().map(|end| -place(*end).0).max()? as f64 / scale;
+        if off <= STRAIGHT_NM && uneven <= self.width_nm as f64 {
+            return Some(0);
+        }
+        (self.joints.is_some() && extent <= lane * 3.).then(|| (off + uneven).ceil() as i64)
+    }
+
+    /// Where the centerline of the new tracks ends, as for [`OpenPair::middle`].
+    pub(super) fn middle(&self) -> Point {
+        middle_of(&self.ends, self.onward)
+    }
+
+    /// Whether the pointer is on one of the ends or between them.
+    pub(super) fn under(&self, pointer: Pos2, camera: &Camera, rect: Rect) -> bool {
+        outermost(&self.ends, self.onward).is_some_and(|(a, b)| between(a, b, pointer, camera, rect))
+    }
+
+    /// The fixed centerline vertices and steps extended to the ends; see [`course_into`].
+    pub(super) fn course(&self, points: &[Point], steps: &[SidewaysStep], approach: Approach) -> (Vec<Point>, Vec<SidewaysStep>) {
+        course_into((self.middle(), self.onward), points, steps, approach)
+    }
 }
 
 impl OpenPair {
@@ -158,95 +331,90 @@ impl OpenPair {
     /// The point midway between the two ends, level with the one that is farther back, so both new
     /// tracks reach their end.
     pub(super) fn middle(&self) -> Point {
-        let [a, b] = self.ends;
-        let (dx, dy) = self.onward;
-        let mut middle = Point { x_nm: (a.x_nm + b.x_nm).div_euclid(2), y_nm: (a.y_nm + b.y_nm).div_euclid(2) };
-        let ahead = [a, b].map(|end| along_and_beside(middle, end, self.onward).0).into_iter().max().unwrap_or(0);
-        let step = if dx != 0 && dy != 0 { ahead / 2 } else { ahead };
-        middle.x_nm += dx * step;
-        middle.y_nm += dy * step;
-        middle
+        middle_of(&self.ends, self.onward)
     }
 
     /// Whether the pointer is on the two ends or between them.
     pub(super) fn under(&self, pointer: Pos2, camera: &Camera, rect: Rect) -> bool {
-        let [a, b] = self.ends.map(|end| camera.screen(end, rect));
-        let along = if a == b { 0. } else { ((pointer - a).dot(b - a) / (b - a).length_sq()).clamp(0., 1.) };
-        pointer.distance(a + (b - a) * along) <= SNAP_PX * 1.5
+        between(self.ends[0], self.ends[1], pointer, camera, rect)
     }
 
-    /// The fixed centerline vertices and steps extended to [`Self::middle`], arriving in the
-    /// direction in which the tracks go on.
-    ///
-    /// A last vertex almost in line with them is moved into line, along its own leg where it has one:
-    /// the grid of the new route seldom meets the one of the old. From elsewhere the route runs
-    /// straight out of the pads or on from the vertex, turns by 45° and turns again in line with the
-    /// tracks. Without room for that, or flipped, it bends once, or a second time `lead_nm` before the
-    /// ends. The command explains a course it cannot follow.
-    pub(super) fn course(
-        &self,
-        points: &[Point],
-        steps: &[SidewaysStep],
-        Approach { near_nm, lead_nm, orthogonal, flipped, exit }: Approach,
-    ) -> (Vec<Point>, Vec<SidewaysStep>) {
-        let (to, d) = (self.middle(), self.onward);
-        let (mut line, mut steps) = (points.to_vec(), steps.to_vec());
-        let Some(&last) = line.last() else { return (vec![to], steps) };
-        let at = line.len() - 1;
-        let (ahead, beside) = along_and_beside(last, to, d);
-        if ahead > 0 && beside.abs() <= near_nm {
-            let leg = at.checked_sub(1).filter(|before| !steps.iter().any(|step| step.at == *before));
-            let before = leg.and_then(|before| octilinear(((last.x_nm - line[before].x_nm) as f64, (last.y_nm - line[before].y_nm) as f64), 0.));
-            match before {
-                // At the pads the route may start anywhere between them.
-                _ if at == 0 => line[0] = Point { x_nm: to.x_nm - d.0 * ahead_on(d, ahead), y_nm: to.y_nm - d.1 * ahead_on(d, ahead) },
-                Some(p) if p.0 * d.1 != p.1 * d.0 => {
-                    let t = beside / (p.0 * d.1 - p.1 * d.0);
-                    line[at] = Point { x_nm: last.x_nm + p.0 * t, y_nm: last.y_nm + p.1 * t };
-                }
-                _ if beside != 0 => steps.push(SidewaysStep { at, early: flipped }),
-                _ => {}
-            }
-            line.push(to);
-            return (line, steps);
-        }
-        let out = match at.checked_sub(1) {
-            Some(before) => (last.x_nm - line[before].x_nm, last.y_nm - line[before].y_nm),
-            None => {
-                let sign = if (to.x_nm - last.x_nm) * exit.0 + (to.y_nm - last.y_nm) * exit.1 < 0 { -1 } else { 1 };
-                (exit.0 * sign, exit.1 * sign)
-            }
-        };
-        if !orthogonal
-            && !flipped
-            && let Some(between) = straight_out(last, (out.0.signum(), out.1.signum()), to, d, lead_nm)
-        {
-            line.extend(between);
-            line.push(to);
-            return (line, steps);
-        }
-        let arriving = |from: Point, to: Point| {
-            let mut ways = bends(from, to, orthogonal);
-            if flipped {
-                ways.reverse();
-            }
-            ways
-        };
-        let onto = |from: Point, to: Point| octilinear(((to.x_nm - from.x_nm) as f64, (to.y_nm - from.y_nm) as f64), 0.);
-        if let Some(bend) = arriving(last, to).into_iter().find(|bend| onto(*bend, to) == Some(d)) {
-            line.extend([bend, to]);
-            return (line, steps);
-        }
-        let lead = ahead_on(d, if d.0 != 0 && d.1 != 0 { (lead_nm as f64 * std::f64::consts::SQRT_2).ceil() as i64 } else { lead_nm });
-        let before = Point { x_nm: to.x_nm - d.0 * lead, y_nm: to.y_nm - d.1 * lead };
-        // The way whose last leg turns least into the open tracks.
-        let turn = |bend: &Point| onto(*bend, before).map_or(i64::MIN, |leg| leg.0 * d.0 + leg.1 * d.1);
-        let ways = arriving(last, before);
-        let best = ways.iter().copied().reduce(|best, next| if turn(&next) > turn(&best) { next } else { best });
-        line.extend(best.filter(|bend| *bend != last && *bend != before));
-        line.extend([before, to].into_iter().filter(|point| *point != last));
-        (line, steps)
+    /// The fixed centerline vertices and steps extended to the ends; see [`course_into`].
+    pub(super) fn course(&self, points: &[Point], steps: &[SidewaysStep], approach: Approach) -> (Vec<Point>, Vec<SidewaysStep>) {
+        course_into((self.middle(), self.onward), points, steps, approach)
     }
+}
+
+/// The fixed centerline vertices and steps extended to `to`, arriving in the direction `d` in which
+/// the open tracks go on from there.
+///
+/// A last vertex almost in line with them is moved into line, along its own leg where it has one:
+/// the grid of the new route seldom meets the one of the old. From elsewhere the route runs
+/// straight out of the pads or on from the vertex, turns by 45° and turns again in line with the
+/// tracks. Without room for that, or flipped, it bends once, or a second time `lead_nm` before the
+/// ends. The command explains a course it cannot follow.
+fn course_into(
+    (to, d): (Point, (i64, i64)),
+    points: &[Point],
+    steps: &[SidewaysStep],
+    Approach { near_nm, lead_nm, orthogonal, flipped, exit }: Approach,
+) -> (Vec<Point>, Vec<SidewaysStep>) {
+    let (mut line, mut steps) = (points.to_vec(), steps.to_vec());
+    let Some(&last) = line.last() else { return (vec![to], steps) };
+    let at = line.len() - 1;
+    let (ahead, beside) = along_and_beside(last, to, d);
+    if ahead > 0 && beside.abs() <= near_nm {
+        let leg = at.checked_sub(1).filter(|before| !steps.iter().any(|step| step.at == *before));
+        let before = leg.and_then(|before| octilinear(((last.x_nm - line[before].x_nm) as f64, (last.y_nm - line[before].y_nm) as f64), 0.));
+        match before {
+            // At the pads the route may start anywhere between them.
+            _ if at == 0 => line[0] = Point { x_nm: to.x_nm - d.0 * ahead_on(d, ahead), y_nm: to.y_nm - d.1 * ahead_on(d, ahead) },
+            Some(p) if p.0 * d.1 != p.1 * d.0 => {
+                let t = beside / (p.0 * d.1 - p.1 * d.0);
+                line[at] = Point { x_nm: last.x_nm + p.0 * t, y_nm: last.y_nm + p.1 * t };
+            }
+            _ if beside != 0 => steps.push(SidewaysStep { at, early: flipped }),
+            _ => {}
+        }
+        line.push(to);
+        return (line, steps);
+    }
+    let out = match at.checked_sub(1) {
+        Some(before) => (last.x_nm - line[before].x_nm, last.y_nm - line[before].y_nm),
+        None => {
+            let sign = if (to.x_nm - last.x_nm) * exit.0 + (to.y_nm - last.y_nm) * exit.1 < 0 { -1 } else { 1 };
+            (exit.0 * sign, exit.1 * sign)
+        }
+    };
+    if !orthogonal
+        && !flipped
+        && let Some(between) = straight_out(last, (out.0.signum(), out.1.signum()), to, d, lead_nm)
+    {
+        line.extend(between);
+        line.push(to);
+        return (line, steps);
+    }
+    let arriving = |from: Point, to: Point| {
+        let mut ways = bends(from, to, orthogonal);
+        if flipped {
+            ways.reverse();
+        }
+        ways
+    };
+    let onto = |from: Point, to: Point| octilinear(((to.x_nm - from.x_nm) as f64, (to.y_nm - from.y_nm) as f64), 0.);
+    if let Some(bend) = arriving(last, to).into_iter().find(|bend| onto(*bend, to) == Some(d)) {
+        line.extend([bend, to]);
+        return (line, steps);
+    }
+    let lead = ahead_on(d, if d.0 != 0 && d.1 != 0 { (lead_nm as f64 * std::f64::consts::SQRT_2).ceil() as i64 } else { lead_nm });
+    let before = Point { x_nm: to.x_nm - d.0 * lead, y_nm: to.y_nm - d.1 * lead };
+    // The way whose last leg turns least into the open tracks.
+    let turn = |bend: &Point| onto(*bend, before).map_or(i64::MIN, |leg| leg.0 * d.0 + leg.1 * d.1);
+    let ways = arriving(last, before);
+    let best = ways.iter().copied().reduce(|best, next| if turn(&next) > turn(&best) { next } else { best });
+    line.extend(best.filter(|bend| *bend != last && *bend != before));
+    line.extend([before, to].into_iter().filter(|point| *point != last));
+    (line, steps)
 }
 
 /// `steps` along `d`, as counted by [`along_and_beside`], on each axis of `d`.
@@ -367,6 +535,24 @@ mod tests {
     fn only_tracks_about_as_far_apart_fit() {
         assert!(down().fits(300_000) && down().fits(400_000) && down().fits(200_000));
         assert!(!down().fits(401_000) && !down().fits(199_000));
+    }
+
+    /// New tracks run straight into ends that lie as they do. Others get room to spread to them, unless
+    /// they would spread far, and arcs take no tracks that do not run straight on.
+    #[test]
+    fn a_group_runs_straight_into_ends_like_its_own_or_spreads_to_them() {
+        let group = OpenGroup { ends: vec![p(0, 0), p(800_000, 0), p(300_000, 0)], joints: Some(Vec::new()), onward: (0, 1), width_nm: 200_000 };
+        let widths = [200_000, 400_000, 200_000];
+        assert_eq!(group.middle(), p(400_000, 0));
+        assert_eq!(group.fan_nm(&[200_000; 3], 100_000), Some(100_000), "the middle track lies 100 µm off");
+        let even = OpenGroup { ends: vec![p(0, 0), p(700_000, 0), p(300_000, 0)], ..group.clone() };
+        assert_eq!((even.fan_nm(&widths, 100_000), even.fan_nm(&widths, 100_006)), (Some(0), Some(0)));
+        assert_eq!(even.fan_nm(&widths, 200_000), Some(100_000));
+        assert_eq!(even.fan_nm(&[50_000; 3], 50_000), None, "more than three times as wide");
+        let arcs = OpenGroup { joints: None, ..even.clone() };
+        assert_eq!((arcs.fan_nm(&widths, 100_000), arcs.fan_nm(&widths, 200_000)), (Some(0), None));
+        let uneven = OpenGroup { ends: vec![p(0, 0), p(700_000, 500_000), p(300_000, 0)], ..even };
+        assert_eq!((uneven.middle(), uneven.fan_nm(&widths, 100_000)), (p(350_000, 500_000), Some(500_000)));
     }
 
     /// Ends that are not level meet at the one farther back.

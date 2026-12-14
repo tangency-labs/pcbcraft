@@ -11,8 +11,10 @@
 //! same keys for the posture, the corners, sideways steps and the corner radius.
 //!
 //! **End pads.** A click on another pad of one of the nets finishes there. Every other net ends on its
-//! pad nearest to the clicked one: pads of the same footprint first, then any footprint.
+//! pad nearest to the clicked one: pads of the same footprint first, then any footprint. Clicking
+//! where tracks of all the nets end in the open side by side joins them there.
 use super::course::{Candidates, EndPads, Hit, NoEnd, Pad, Refusal, Sizes, Style, corner_arc, course_to, grid_from, pad_at, same_route, with_arcs};
+use super::open_pairs::{Approach, OpenGroup, open_groups};
 use super::planning::Bend;
 use super::radius_step::{CornerRadius, Note, label_at};
 use super::*;
@@ -48,6 +50,9 @@ struct Draft {
     steps: Vec<SidewaysStep>,
     /// The pads it can end on, once found.
     ends: Option<EndPads>,
+    /// The nets that open ends were last looked up for, and the places where tracks of all of them
+    /// end in the open for this route to meet.
+    open: (Vec<usize>, Vec<OpenGroup>),
 }
 
 impl Draft {
@@ -83,16 +88,20 @@ impl Draft {
     }
 }
 
-/// The middle of the box around `points`; the origin without any.
-fn middle(points: impl Iterator<Item = Point>) -> Point {
-    let bounds = points.fold(None, |bounds: Option<(Point, Point)>, at| {
+/// The lowest and highest corner of the box around `points`; `None` without any.
+fn bounds(points: impl Iterator<Item = Point>) -> Option<(Point, Point)> {
+    points.fold(None, |bounds: Option<(Point, Point)>, at| {
         let (low, high) = bounds.unwrap_or((at, at));
         Some((
             Point { x_nm: low.x_nm.min(at.x_nm), y_nm: low.y_nm.min(at.y_nm) },
             Point { x_nm: high.x_nm.max(at.x_nm), y_nm: high.y_nm.max(at.y_nm) },
         ))
-    });
-    let (low, high) = bounds.unwrap_or((Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 0, y_nm: 0 }));
+    })
+}
+
+/// The middle of the box around `points`; the origin without any.
+fn middle(points: impl Iterator<Item = Point>) -> Point {
+    let (low, high) = bounds(points).unwrap_or((Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 0, y_nm: 0 }));
     Point { x_nm: (low.x_nm + high.x_nm).div_euclid(2), y_nm: (low.y_nm + high.y_nm).div_euclid(2) }
 }
 
@@ -103,6 +112,8 @@ enum Target {
     Free(Point),
     /// The pads the tracks end on, in the order of the members.
     Pads(Vec<Pad>),
+    /// Open ends of tracks of every net, and the room the tracks need to close up or spread to them.
+    Open(Box<OpenGroup>, i64),
     /// A pad that a click picks or takes out, so no tracks are shown.
     Pick(Pad),
 }
@@ -224,9 +235,15 @@ impl BundleTool {
     }
 
     /// Find the pads where every track of the route in progress finds its end, if not yet done.
-    /// While pads are picked, also after taking the route back, there are none.
+    /// While pads are picked, also after taking the route back, there are none. The open ends that the
+    /// picked nets share are looked up again whenever the nets change.
     pub(super) fn find_end_pads(&mut self, view: BoardView<'_>) {
         let Some(draft) = &mut self.draft else { return };
+        let nets: Vec<usize> = draft.members.iter().map(|member| member.membership).collect();
+        if draft.open.0 != nets {
+            let groups = Uuid::parse_str(&draft.layer).ok().filter(|_| nets.len() > 1).map(|layer| open_groups(view, layer, &nets));
+            draft.open = (nets, groups.unwrap_or_default());
+        }
         if draft.points.is_empty() {
             draft.ends = None;
             return;
@@ -304,7 +321,10 @@ impl BundleTool {
             (1, _) => "Pick more pads · Click a picked pad to take it out".to_owned(),
             (_, false) => format!("Pick more pads, or click beside them to start the tracks · / flip{} · Backspace undo", keys()),
             (_, true) => {
-                format!("Click to fix a vertex · Click an end pad to finish there · / flip{} · Backspace undo · Enter or End finish", keys())
+                format!(
+                    "Click to fix a vertex · Click an end pad or open ends of the group to finish · / flip{} · Backspace undo · Enter or End finish",
+                    keys()
+                )
             }
         };
         format!("Track group · {next} · Esc cancel")
@@ -325,6 +345,14 @@ impl BundleTool {
     fn widths(&self) -> Vec<i64> {
         let members = self.draft.iter().flat_map(|draft| &draft.members);
         members.map(|member| self.width_override.unwrap_or(member.width_nm)).collect()
+    }
+
+    /// The open ends that the tracks at their present sizes can join, each with the room they need
+    /// to close up or spread to them.
+    fn open(&self) -> Vec<(&OpenGroup, i64)> {
+        let (widths, gap_nm) = (self.widths(), self.gap_nm());
+        let groups = self.draft.iter().flat_map(|draft| &draft.open.1);
+        groups.filter_map(|group| Some((group, group.fan_nm(&widths, gap_nm)?))).collect()
     }
 
     /// The widest track, or the width that the first one would get.
@@ -446,11 +474,25 @@ fn end_pads(view: BoardView<'_>, layer: Uuid, draft: &Draft, hit: &Hit) -> Resul
 }
 
 /// The target under the pointer. A click is refused where end pads cannot be found and, once the
-/// route left its pads, on the copper of a pad of another net.
-fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, draft: &Draft, snap_to_grid: bool) -> (Target, Option<Refusal>) {
+/// route left its pads, on the copper of a pad of another net. Near the `open` ends that the tracks can
+/// join, the route runs to them.
+fn target_at(
+    pointer: Pos2,
+    camera: &Camera,
+    rect: Rect,
+    view: BoardView<'_>,
+    (draft, open): (&Draft, &[(&OpenGroup, i64)]),
+    snap_to_grid: bool,
+) -> (Target, Option<Refusal>) {
     let free = Target::Free(grid_from(pointer, camera, rect, draft.middle(), snap_to_grid));
     let Ok(layer) = Uuid::parse_str(&draft.layer) else { return (free, None) };
-    let Some(hit) = pad_at(pointer, camera, rect, view, layer) else { return (free, None) };
+    let hit = pad_at(pointer, camera, rect, view, layer);
+    if !hit.as_ref().is_some_and(|hit| hit.over)
+        && let Some((group, fan_nm)) = open.iter().find(|(group, _)| group.under(pointer, camera, rect))
+    {
+        return (Target::Open(Box::new((*group).clone()), *fan_nm), None);
+    }
+    let Some(hit) = hit else { return (free, None) };
     let Some(index) = hit.membership.and_then(|membership| draft.member(membership)) else {
         return if draft.points.is_empty() { (Target::Pick(hit.pad), None) } else { (free, hit.off_route(view, "group").map(Refusal::OffRoute)) };
     };
@@ -468,6 +510,11 @@ fn course(draft: &Draft, target: &Target, style: Style) -> Option<(Vec<Point>, V
     let (to, extend) = match target {
         Target::Free(point) => (*point, true),
         Target::Pads(pads) => (middle(pads.iter().map(|pad| pad.center)), false),
+        Target::Open(group, fan_nm) => {
+            let (low, high) = bounds(draft.members.iter().map(|member| member.pad.center))?;
+            let approach = Approach::new(style, high.x_nm - low.x_nm > high.y_nm - low.y_nm, *fan_nm);
+            return Some(group.course(&draft.course(), &draft.steps, approach));
+        }
         Target::Pick(_) => return None,
     };
     Some(course_to(&draft.course(), &draft.steps, to, style, extend))
@@ -498,6 +545,10 @@ fn params(tool: &BundleTool, target: &Target, corners: Posture, board: Uuid, dry
     }
     if let Target::Pads(pads) = target {
         params["ends"] = pads.iter().map(Pad::address).collect();
+    }
+    // Tracks that run straight into the open ones need no join, which would add a step of a few nanometres.
+    if let Target::Open(group, 1..) = target {
+        params["ends"] = json!(group.joints.as_ref()?);
     }
     if dry_run {
         params["dry_run"] = json!(true);
@@ -596,6 +647,7 @@ fn pick_box(state: &mut State, view: BoardView<'_>, source: ViewInput, layer: &s
         points: Vec::new(),
         steps: Vec::new(),
         ends: None,
+        open: Default::default(),
     });
     let mut refusal = if hits.is_empty() { Some("The box holds no pad with a net on this layer.".to_owned()) } else { None };
     for hit in hits.into_iter().filter(|hit| !several(hit)) {
@@ -778,7 +830,7 @@ pub(super) fn interact(
         out.advanced = out.error.is_none();
         return out;
     };
-    let (target, refusal) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
+    let (target, refusal) = target_at(pointer, camera, rect, view, (draft, &state.bundle.open()), snap_to_grid);
     if let Some(refusal) = refusal {
         out.error = Some(refusal.message());
         return out;
@@ -790,7 +842,7 @@ pub(super) fn interact(
             out.error = pad_at(pointer, camera, rect, view, layer_id).and_then(|hit| pick(state, view, source, layer, hit).err());
             out.advanced = out.error.is_none();
         }
-        Target::Pads(_) => match commit(state, view.target.board, Some(target)) {
+        Target::Pads(_) | Target::Open(..) => match commit(state, view.target.board, Some(target)) {
             Ok(command) => out.command = Some(command),
             Err(error) => out.error = Some(error),
         },
@@ -826,7 +878,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {
         let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
         // A click on a pad whose group cannot find its ends is refused, so nothing is previewed there.
-        let (target, refusal) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
+        let (target, refusal) = target_at(pointer, camera, rect, view, (draft, &state.bundle.open()), snap_to_grid);
         (state.bundle.target, state.bundle.off_route) = match refusal {
             None => (Some(target), None),
             Some(Refusal::OffRoute(reason)) => (Some(target), Some(reason)),
@@ -905,7 +957,12 @@ pub(super) fn paint(
         for member in &draft.members {
             pcbcraft_chrome::board::drawing_target(painter, camera.screen(member.pad.center, rect));
         }
+        // Like the outlined pads, the open ends that the route can finish on are marked.
+        for at in tool.open().iter().flat_map(|(group, _)| &group.ends) {
+            pcbcraft_chrome::board::drawing_target(painter, camera.screen(*at, rect));
+        }
         match &tool.target {
+            Some(Target::Open(group, _)) => aim = Some((group.middle(), true)),
             Some(Target::Pads(pads)) => {
                 for pad in pads {
                     pcbcraft_chrome::board::drawing_target(painter, camera.screen(pad.center, rect));
