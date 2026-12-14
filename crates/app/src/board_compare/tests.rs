@@ -231,6 +231,38 @@ fn selected_parts_stay_put_while_the_earlier_board_is_shown() {
     assert_eq!(h.state().session.revision(), revision + 1, "the keys work again on the current board");
 }
 
+/// Delete pressed over the earlier board is dropped, not kept for the moment the current board
+/// is shown again, and Keep layout waits like the other edits.
+#[test]
+fn delete_over_the_earlier_board_leaves_the_current_one_alone() {
+    let (mut h, _folder, copy) = board_and_copy();
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    let tracks = |h: &App| -> Vec<uuid::Uuid> {
+        let project = h.state().session.project().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap().tracks().iter().map(|track| track.id).collect()
+    };
+    let before = tracks(&h);
+    let follow = "Turn parts with their dimension-connected group";
+    assert!(crate::tests::ribbon_enabled(&mut h, follow, "Place", "Keep layout"));
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    assert!(!crate::tests::ribbon_enabled(&mut h, follow, "Place", "Keep layout"));
+    for key in [egui::Key::Delete, egui::Key::Backspace] {
+        h.state_mut().views.active.board.tracks.selected = [before[0]].into();
+        h.key_press(key);
+        h.run();
+    }
+    h.state_mut().views.active.board.compare.shown = Shown::Current;
+    h.run();
+    assert_eq!(tracks(&h), before);
+    h.state_mut().views.active.board.tracks.selected = [before[0]].into();
+    h.run();
+    h.key_press(egui::Key::Delete);
+    h.run();
+    assert_eq!(tracks(&h).len(), before.len() - 1, "Delete works again on the current board");
+}
+
 /// Saved teardrops stop the canvas of a board that can be edited, but not this view of one.
 #[test]
 fn an_earlier_board_with_teardrops_is_drawn() {

@@ -3248,10 +3248,13 @@ impl PcbApp {
             // A Delete/Backspace chord bound to an action that runs here (Shift+Delete, say) stays for
             // that action's own dispatch below.
             let board_actions = keymap::active_in(keymap::Scope::Board);
-            if ctx.input_mut(|i| {
+            let delete = ctx.input_mut(|i| {
                 self.keymap.consume_unbound_key(i, Key::Delete, &board_actions)
                     || (backspace_deletes && self.keymap.consume_unbound_key(i, Key::Backspace, &board_actions))
-            }) {
+            });
+            // The earlier board's canvas never takes a deletion request, so one made there would
+            // delete from the current board once the comparison closes.
+            if delete && !board_clipboard::shows_earlier(&self.views.active.board) {
                 if !board_clipboard::busy(&self.views.active.board) {
                     self.delete_board_items();
                 } else if !self.views.active.board.tracks.selected.is_empty() {

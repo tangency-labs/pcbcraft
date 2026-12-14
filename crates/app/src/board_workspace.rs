@@ -210,7 +210,7 @@ impl PcbApp {
                 label: "Keep layout",
                 description: "Turn parts with their dimension-connected group",
                 shortcut: "",
-                enabled,
+                enabled: enabled && !crate::board_clipboard::shows_earlier(&self.views.active.board),
                 active: keeps_layout,
                 menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
             },
