@@ -100,6 +100,37 @@ fn fans_join_their_track_with_the_smallest_turn() {
     assert_eq!(fan(p(2_000_000, 0), p(0, 0), east), None);
 }
 
+/// A track leaves its pad straight, then steps over at 45°, then runs on; with little room the
+/// straight part shrinks first. Every step stays on the 45° grid, on diagonals too.
+#[test]
+fn tracks_leave_their_pads_straight() {
+    let east = (1., 0.);
+    assert_eq!(escape(p(0, 0), 250., p(1_000, 100), east), Some(vec![p(0, 0), p(250, 0), p(350, 100), p(1_000, 100)]));
+    assert_eq!(escape(p(0, 0), 250., p(300, -100), east), Some(vec![p(0, 0), p(200, 0), p(300, -100)]));
+    assert_eq!(escape(p(0, 0), 250., p(99, 100), east), None);
+    assert_eq!(escape(p(0, 0), 250., p(1_000, 0), east), Some(vec![p(0, 0), p(250, 0), p(1_000, 0)]));
+    let north = (0., -1.);
+    assert_eq!(escape(p(0, 0), 250., p(-100, -350), north), Some(vec![p(0, 0), p(0, -250), p(-100, -350)]));
+    for (to, beside) in [(p(1, 1), p(1_000, 900)), (p(1, 1), p(900, 1_000)), (p(-1, 1), p(-1_000, 900)), (p(1, -1), p(900, -1_000))] {
+        let d = direction(p(0, 0), to);
+        let path = escape(p(0, 0), 250., beside, d).unwrap();
+        assert_eq!(path.len(), 4, "{path:?}");
+        assert!(path.windows(2).all(|pair| is_octilinear(pair[0], pair[1]) && dot(direction(pair[0], pair[1]), d) > 0.7), "{path:?}");
+        assert_eq!(direction(path[0], path[1]), d);
+        assert_eq!(direction(path[2], path[3]), d);
+    }
+}
+
+/// Two ends share a short run evenly, and one end's spare room goes to the other.
+#[test]
+fn two_ends_share_the_room_of_one_run() {
+    assert_eq!(share(1_000., [300., 400.]), [300., 400.]);
+    assert_eq!(share(1_000., [900., 800.]), [500., 500.]);
+    assert_eq!(share(1_000., [900., 200.]), [800., 200.]);
+    assert_eq!(share(1_000., [200., 900.]), [200., 800.]);
+    assert_eq!(share(-5., [200., 900.]), [0., 0.]);
+}
+
 /// `along` stays on the 45° grid and never moves less than asked: an axis step is exact, a
 /// diagonal step moves the same whole number of nanometres on both axes, rounded up.
 #[test]

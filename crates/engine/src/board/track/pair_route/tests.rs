@@ -137,7 +137,7 @@ fn from_line(a: Point, b: Point, c: Point) -> f64 {
 }
 
 /// A straight pair between two pairs of 0402 pads: both tracks fan in from their start pads in
-/// a diagonal and a straight leg, run 0.4 mm apart center to center and fan out to their end
+/// a straight, a diagonal and a straight leg, run 0.4 mm apart center to center and fan out to their end
 /// pads. The routed length `pcb.measure_routes` reports is the track's own length. One Undo
 /// removes both tracks, and the routed board saves and reopens unchanged.
 #[test]
@@ -164,15 +164,15 @@ fn routes_a_straight_pair_between_two_pad_pairs() {
         assert_eq!(row["coupled_nm"], 16 * MM, "{member}");
         assert_eq!(row["fan_in_nm"], json!({"start":fan,"end":fan}), "{member}");
         assert_eq!(row["length_nm"], 16 * MM + 2 * fan, "{member}");
-        assert_eq!(row["track_ids"].as_array().unwrap().len(), 5, "{member}: two fan legs at each end and the coupled run");
+        assert_eq!(row["track_ids"].as_array().unwrap().len(), 7, "{member}: three fan legs at each end and the coupled run");
         assert_eq!(row["routed"]["path"]["status"], "measured", "{member}: {}", row["routed"]);
         assert!((row["routed"]["path"]["length_nm"].as_i64().unwrap() - row["length_nm"].as_i64().unwrap()).abs() <= 2, "{member}: {row}");
     }
     assert_eq!(points(&reply, "positive")[0], p(5_525_000, 5 * MM));
-    assert_eq!(points(&reply, "positive")[2], p(7 * MM, 5_800_000));
-    assert_eq!(points(&reply, "negative")[2], p(7 * MM, 6_200_000));
+    assert_eq!(points(&reply, "positive")[3], p(7 * MM, 5_800_000));
+    assert_eq!(points(&reply, "negative")[3], p(7 * MM, 6_200_000));
     assert_eq!(report["skew_nm"], 0);
-    assert_eq!(view(&f.s).tracks().len(), 10);
+    assert_eq!(view(&f.s).tracks().len(), 14);
 
     let saved = encode_documents(f.s.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&saved).unwrap();
@@ -273,6 +273,54 @@ fn a_corner_radius_bends_both_tracks_about_one_centre() {
     route(&mut f.s, params).unwrap();
     f.s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(f.s.snapshot().unwrap().board, before.board);
+}
+
+/// Two short steps sideways are rounded like long ones: rounding to whole nanometres turns a short
+/// segment enough to look askew beside its partner. Only a step too short for the radius is refused.
+#[test]
+fn a_short_shift_sideways_is_rounded() {
+    let mut f = fixture();
+    let mut shift = |step: i64, radius: i64| {
+        let mut params = request(&f, &[p(7 * MM, 6 * MM), p(10 * MM, 6 * MM), p(10 * MM + step, 6 * MM + step), p(14 * MM, 6 * MM + step)]);
+        params["corner_radius_nm"] = json!(radius);
+        params["dry_run"] = json!(true);
+        route(&mut f.s, params)
+    };
+    for step in (430_000..1_500_000).step_by(37_001) {
+        let reply = shift(step, 500_000).unwrap_or_else(|error| panic!("{step} nm: {error}"));
+        assert_eq!(reply["route_pair"]["positive"]["arcs"].as_array().unwrap().len(), 2, "{step} nm");
+        let gap = &reply["route_pair"]["coupled"]["gap_nm"];
+        assert!(gap["min"].as_i64() >= Some(200_000) && gap["max"].as_i64() <= Some(200_010), "{step} nm: {gap}");
+    }
+    let error = shift(300_000, 500_000).unwrap_err();
+    assert!(error.contains("does not fit") && error.contains("largest radius that fits there"), "{error}");
+}
+
+/// A centerline that starts and ends midway between the pads: each track leaves its pad straight
+/// to the pad's edge, steps onto its line at 45°, and the pair closes in only after that.
+#[test]
+fn tracks_leave_pads_straight_when_the_centerline_starts_between_them() {
+    let mut f = fixture();
+    let mut params = request(&f, &[p(5_525_000, 6 * MM), p(24_475_000, 6 * MM)]);
+    params["end_positive"] = f.end[0].clone();
+    params["end_negative"] = f.end[1].clone();
+    let reply = route(&mut f.s, params).unwrap();
+    for (member, row) in [("positive", 5 * MM), ("negative", 7 * MM)] {
+        let path = points(&reply, member);
+        assert_eq!(path.len(), 6, "{member}: {path:?}");
+        assert_eq!((path[0], path[5]), (p(5_525_000, row), p(24_475_000, row)), "{member}");
+        // The 0402 land reaches past its centre, and the step is as long as it is wide.
+        assert!(path[1].y_nm == row && (100_000..600_000).contains(&(path[1].x_nm - path[0].x_nm)), "{member}: {path:?}");
+        assert_eq!(path[2].x_nm - path[1].x_nm, 800_000, "{member}: {path:?}");
+        assert_eq!((path[2].y_nm - row).abs(), 800_000, "{member}: {path:?}");
+        assert_eq!(path[3].y_nm, path[2].y_nm, "{member}");
+        assert_eq!(path[1].x_nm - path[0].x_nm, path[5].x_nm - path[4].x_nm, "{member}: both ends alike");
+        let row = &reply["route_pair"][member];
+        assert_eq!(row["routed"]["path"]["status"], "measured", "{member}: {row}");
+    }
+    assert_eq!(reply["route_pair"]["skew_nm"], 0);
+    let gap = &reply["route_pair"]["coupled"]["gap_nm"];
+    assert_eq!(*gap, json!({"min":200_000,"max":200_000}));
 }
 
 /// A radius the bends have no room for, or one below half the track width, is refused, and so is

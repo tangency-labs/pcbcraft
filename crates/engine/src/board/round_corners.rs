@@ -33,6 +33,9 @@ pub const MAX_RADIUS_WIDTHS: f64 = 100.0;
 const PITCH_TOLERANCE_NM: f64 = 2.0;
 /// Sine of the largest angle between two segment directions still treated as parallel.
 const PARALLEL_SINE: f64 = 1e-6;
+/// How far rounding the two ends of a segment to whole nanometres can move one end sideways
+/// against the other.
+const ENDS_ROUNDING_NM: f64 = 2.0;
 /// A new arc may come this much closer than the replaced corner did: integer centres and
 /// tangent points each round by up to about a nanometre.
 const CLEARANCE_SLACK_NM: f64 = 2.0;
@@ -237,9 +240,17 @@ impl Corner {
     }
 }
 
-/// Whether two unit directions point the same way within [`PARALLEL_SINE`].
-fn parallel(a: Vec2, b: Vec2) -> bool {
-    cross(a, b).abs() < PARALLEL_SINE && dot(a, b) > 0.
+/// Whether two segments, each from its corner to its far end, run parallel: within
+/// [`PARALLEL_SINE`], and within what [`ENDS_ROUNDING_NM`] turns segments of their lengths. Without
+/// the second part a short segment of a planned pair would not count as parallel to its partner.
+fn parallel(a: (Point, Point), b: (Point, Point)) -> bool {
+    let (a, b) = (vector(a.0, a.1), vector(b.0, b.1));
+    let (long, other) = (norm(a), norm(b));
+    if long == 0. || other == 0. {
+        return false;
+    }
+    let rounding = ENDS_ROUNDING_NM / long + ENDS_ROUNDING_NM / other;
+    cross(a, b).abs() / (long * other) < PARALLEL_SINE + rounding && dot(a, b) > 0.
 }
 
 /// Whether two of `selected` meet end to end at an angle on one layer. This only looks at the
@@ -384,7 +395,9 @@ fn partner(a: &Corner, b: &Corner) -> Option<(Corner, f64, bool)> {
         return None;
     }
     for candidate in [b.clone(), b.reversed()] {
-        if !parallel(a.d1, candidate.d1) || !parallel(a.d2, candidate.d2) {
+        if !parallel((a.incoming.1, a.at), (candidate.incoming.1, candidate.at))
+            || !parallel((a.at, a.outgoing.1), (candidate.at, candidate.outgoing.1))
+        {
             continue;
         }
         let offset = vector(a.at, candidate.at);

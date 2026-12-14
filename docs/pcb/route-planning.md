@@ -570,8 +570,11 @@ route, and the command turns it into two coupled tracks and checks them.
   [Round Corners](round-corners.md).
 - **Sides.** The positive track takes the side that keeps both fans shortest;
   `positive_side` reports it, looking along the centerline from its first point on screen.
-- **Fan-in and fan-out.** Each track joins its start pad centre in at most two segments, a 45°
-  leg and a straight one, ordered so the fan turns least into the coupled run. With
+- **Fan-in and fan-out.** Each track leaves its start pad straight along the centerline until it
+  reaches the pad's edge, steps onto its line at 45°, and the pair runs at its gap from there.
+  Where the centerline starts between the pads, the coupled run starts later to make room for
+  that; on a short first segment the straight part shrinks, then the step is taken inside the
+  pad. With
   `end_positive` and `end_negative` (both or neither) the tracks fan out to those pads the same
   way. Without them the tracks end beside the centerline's last point, half a pitch to each
   side; the last entry of each member's `points` is where to continue.

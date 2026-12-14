@@ -107,9 +107,11 @@ struct Member {
     start: (Point, Value),
     /// End pad centre and address, when end pads were given.
     end: Option<(Point, Value)>,
+    /// The copper of the start pad and, when given, the end pad.
+    lands: [Option<PadContour>; 2],
 }
 
-/// Resolve one pad parameter on `layer`: where a track meets it and its address. The pad must exist, have
+/// Resolve one pad parameter on `layer`: where a track meets it, its address and its copper. The pad must exist, have
 /// copper on the route's layer, and belong to `membership`; each refusal names the parameter,
 /// the pad and its footprint reference, and the nets involved.
 fn pad_on_net(
@@ -119,7 +121,7 @@ fn pad_on_net(
     key: &str,
     layer: Uuid,
     (role, membership, net_name): (&str, usize, &str),
-) -> Result<(Point, Value), CommandError> {
+) -> Result<(Point, Value, PadContour), CommandError> {
     let name = crate::board::power::pad_name(params, key)?;
     let (footprint_id, number) = name.split_once(':').unwrap_or((&name, ""));
     let footprint = view
@@ -144,7 +146,27 @@ fn pad_on_net(
     let at = pad
         .contact_on(layer)
         .ok_or_else(|| CommandError::InvalidParams(format!("{key}: pad {number} of {reference} has no copper a track can end on")))?;
-    Ok((at, params[key].clone()))
+    Ok((at, params[key].clone(), object.contour.clone()))
+}
+
+/// How far a track leaving the pad copper `land` from `at` along the unit direction `d` runs before
+/// its centre reaches the pad's edge, to within a nanometre; never less than that.
+fn reach(land: &PadContour, at: Point, d: geometry::Vector) -> f64 {
+    let outside = |length: f64| {
+        let tip = Point { x_nm: at.x_nm + (d.0 * length).round() as i64, y_nm: at.y_nm + (d.1 * length).round() as i64 };
+        PadContour::capsule(tip, tip, 0.).gap(land) > 0.
+    };
+    let bounds = land.bounds();
+    let (mut inside, mut past) = (0., (bounds[2] - bounds[0]).hypot(bounds[3] - bounds[1]) + 2.);
+    while past - inside > 1. {
+        let middle = (inside + past) / 2.;
+        if outside(middle) {
+            past = middle;
+        } else {
+            inside = middle;
+        }
+    }
+    past
 }
 
 /// Concatenate polyline pieces, dropping a point equal to the one before it.
@@ -347,6 +369,10 @@ fn shared_bends<'a>(planned: &[Planned], run: impl Fn(usize, usize) -> &'a Vec<P
 /// at least a via diameter plus the clearance between the nets apart, centre to centre, and the
 /// next run starts `spread` beyond the vertex with the tracks stepping back in at 45°.
 ///
+/// Each track leaves its pad straight along the centerline to the pad's edge, then steps onto its
+/// coupled line at 45° (see [`geometry::escape`]). Where the centerline starts or ends between the
+/// pads, the coupled run is shortened for that as far as its segment has room.
+///
 /// With `corner_radius_nm`, every bend of the coupled runs becomes an arc on both tracks about one
 /// centre, with that radius on the inner track. Corners where a track fans in or out stay sharp.
 ///
@@ -452,10 +478,11 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     for (role, net, membership, name) in
         [("positive", pair.positive, positive_membership, positive_name), ("negative", pair.negative, negative_membership, negative_name)]
     {
-        let start = pad_on_net(view, &query, params, &format!("start_{role}"), layer, (role, membership, &name))?;
+        let (at, address, land) = pad_on_net(view, &query, params, &format!("start_{role}"), layer, (role, membership, &name))?;
         let end_key = format!("end_{role}");
         let end = params.get(&end_key).map(|_| pad_on_net(view, &query, params, &end_key, end_layer, (role, membership, &name))).transpose()?;
-        members.push(Member { role, net, name, membership, start, end });
+        let (end, end_land) = end.map(|(at, address, land)| ((at, address), land)).unzip();
+        members.push(Member { role, net, name, membership, start: (at, address), end, lands: [Some(land), end_land] });
     }
 
     // Via sizes, and how far each track steps out to its via so that the vias are at least a
@@ -523,18 +550,67 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     for section in &sections {
         runs.push([offset(section, Side::Left)?, offset(section, Side::Right)?]);
     }
-    let run = |index: usize, side: Side| &runs[index][usize::from(side == Side::Right)];
     // The positive track takes the side that keeps its pad fans shortest.
     let (first_run, last_run) = (0, runs.len() - 1);
     let cost = |positive: Side| {
         let ends = |member: &Member, side: Side| {
-            let (start, finish) = (run(first_run, side), run(last_run, side));
+            let row = usize::from(side == Side::Right);
+            let (start, finish) = (&runs[first_run][row], &runs[last_run][row]);
             geometry::distance(member.start.0, start[0]) + member.end.as_ref().map_or(0., |(at, _)| geometry::distance(*at, finish[finish.len() - 1]))
         };
         ends(&members[0], positive) + ends(&members[1], positive.other())
     };
     let positive_side = if cost(Side::Right) < cost(Side::Left) { Side::Right } else { Side::Left };
     let sides = [positive_side, positive_side.other()];
+
+    // Each track leaves its pad straight along the centerline to the pad's edge and steps onto its
+    // coupled line at 45° from there. Where the centerline starts or ends too near the pads for
+    // that, the coupled run starts later or ends earlier, as far as its segment has room.
+    // `reaches` holds both members' straight lengths at the start and at the end.
+    let mut reaches = [[0.; 2]; 2];
+    let mut moves = [0.; 2];
+    let ends = [(first_run, true), (last_run, false)];
+    for (end, &(index, starting)) in ends.iter().enumerate() {
+        let line = &sections[index].centerline;
+        let d = if starting { geometry::direction(line[0], line[1]) } else { geometry::direction(line[line.len() - 1], line[line.len() - 2]) };
+        for (member, side) in members.iter().zip(sides).enumerate().map(|(row, (member, side))| ((row, member), side)) {
+            let (row, member) = member;
+            let pad = if starting { Some(member.start.0) } else { member.end.as_ref().map(|(at, _)| *at) };
+            let (Some(pad), Some(land)) = (pad, &member.lands[end]) else { continue };
+            let track = &runs[index][usize::from(side == Side::Right)];
+            let (ahead, beside) = geometry::ahead_and_beside(pad, if starting { track[0] } else { track[track.len() - 1] }, d);
+            reaches[end][row] = reach(land, pad, d);
+            // Offset and grid rounding move a point by up to 2 nm.
+            moves[end] = f64::max(moves[end], reaches[end][row] + beside - ahead + 2.);
+        }
+    }
+    let room = |index: usize, starting: bool| {
+        let line = &sections[index].centerline;
+        let last = line.len() - 1;
+        let (a, b) = if starting { (0, 1) } else { (last, last - 1) };
+        let bend = match if starting { (last > 1).then_some(2) } else { last.checked_sub(2) } {
+            Some(c) => geometry::bend_room(line[a], line[b], line[c], half_pitch, corner_radius_nm.unwrap_or(0) as f64),
+            None => 0.,
+        };
+        // What is left must stay a track after rounding.
+        geometry::distance(line[a], line[b]) - bend - 10.
+    };
+    moves = if first_run == last_run && sections[first_run].centerline.len() == 2 {
+        geometry::share(room(first_run, true), moves)
+    } else {
+        [moves[0].min(room(first_run, true).max(0.)), moves[1].min(room(last_run, false).max(0.))]
+    };
+    for (&(index, starting), length) in ends.iter().zip(moves) {
+        if length >= 1. {
+            let line = &mut sections[index].centerline;
+            let (a, b) = if starting { (0, 1) } else { (line.len() - 1, line.len() - 2) };
+            line[a] = geometry::along(line[a], geometry::direction(line[a], line[b]), length.floor() as i64);
+        }
+    }
+    for index in [first_run, last_run] {
+        runs[index] = [offset(&sections[index], Side::Left)?, offset(&sections[index], Side::Right)?];
+    }
+    let run = |index: usize, side: Side| &runs[index][usize::from(side == Side::Right)];
 
     // Via pairs: each member's via steps out from its track's end before the pair.
     let stackup = crate::board::power::voltage_drop::graph::StackupFacts::collect(project);
@@ -567,7 +643,13 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             let tail = coupled.len() - 1;
             let fan_in = match section.from_via {
                 Some(via) => fan_for(&via_key(via), via_pairs[via].centers[member_index], coupled[0], geometry::direction(coupled[0], coupled[1]))?,
-                None => fan_for(&format!("start_{}", member.role), member.start.0, coupled[0], geometry::direction(coupled[0], coupled[1]))?,
+                None => {
+                    let onward = geometry::direction(coupled[0], coupled[1]);
+                    match geometry::escape(member.start.0, reaches[0][member_index], coupled[0], onward) {
+                        Some(points) => points,
+                        None => fan_for(&format!("start_{}", member.role), member.start.0, coupled[0], onward)?,
+                    }
+                }
             };
             let fan_out = match (section.to_via, &member.end) {
                 (Some(via), _) => {
@@ -581,8 +663,11 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                     out
                 }
                 (None, Some((at, _))) => {
-                    let mut out =
-                        fan_for(&format!("end_{}", member.role), *at, coupled[tail], geometry::direction(coupled[tail], coupled[tail - 1]))?;
+                    let onward = geometry::direction(coupled[tail], coupled[tail - 1]);
+                    let mut out = match geometry::escape(*at, reaches[1][member_index], coupled[tail], onward) {
+                        Some(points) => points,
+                        None => fan_for(&format!("end_{}", member.role), *at, coupled[tail], onward)?,
+                    };
                     out.reverse();
                     plan.fan_out_nm = geometry::path_length(&out);
                     out
