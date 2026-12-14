@@ -228,3 +228,151 @@ fn tight_copies_report_their_findings() {
     assert!(report["clearance"]["count"].as_u64().unwrap() >= 1, "{report:#}");
     assert!(report["clearance"]["findings"][0]["items"].as_array().unwrap().iter().any(|item| item.as_str().unwrap().starts_with(&ids[3])));
 }
+
+/// A new track beside other copper is named after its source and target, so a dry run reports the
+/// same findings as the copy itself.
+#[test]
+fn findings_of_new_copper_are_the_same_in_a_dry_run() {
+    let (mut session, ids, items) = channels(2);
+    let layer = copper_layers(&session)[0];
+    let at = p(30 * MM, 20 * MM);
+    let (anchor, west) = (pose(&session, &ids[0]), view(&session).vias()[0].at);
+    let x = at.x_nm + west.x_nm - anchor.0 - 250_000;
+    let beside = json!({"layer":layer,"points":[p(x, 20 * MM + 500_000), p(x, 22 * MM)],"width_nm":200_000});
+    let other = run(&mut session, crate::ADD_TRACKS, beside).unwrap()["track_ids"][0].clone();
+    let mut params = json!({"items":items,"targets":[{"parts":pairs(&ids, 1),"at":at}],"anchor":ids[0],"dry_run":true});
+    let planned = run(&mut session, COPY_BLOCK_LAYOUT, params.clone()).unwrap()["block_layout"].clone();
+    params["dry_run"] = json!(false);
+    let done = run(&mut session, COPY_BLOCK_LAYOUT, params).unwrap()["block_layout"].clone();
+    assert_eq!(planned, done);
+    let findings = done["clearance"]["findings"].as_array().unwrap();
+    let named = |item: &Value| items["tracks"].as_array().unwrap().iter().any(|track| *item == format!("{}@1", track.as_str().unwrap()));
+    assert!(findings.iter().any(|f| f["items"].as_array().unwrap().contains(&other) && f["items"].as_array().unwrap().iter().any(named)), "{done:#}");
+}
+
+/// With replacement on, routing that already is what the copy would be stays with its IDs, so a
+/// repeated request changes nothing. Only what differs goes.
+#[test]
+fn a_repeated_replacement_changes_nothing() {
+    let (mut session, ids, items) = channels(2);
+    let params = json!({"items":items,"targets":[{"parts":pairs(&ids, 1)}],"anchor":ids[0],"replace_routing":true});
+    run(&mut session, COPY_BLOCK_LAYOUT, params.clone()).unwrap();
+    let before = session.snapshot().unwrap();
+    let again = run(&mut session, COPY_BLOCK_LAYOUT, params.clone()).unwrap()["block_layout"].clone();
+    assert_eq!((&again["changed"], &again["removed"]["count"]), (&json!(false), &json!(0)), "{again:#}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+
+    let node = pad(&session, &ids[3], "1");
+    let stub = json!({"layer":copper_layers(&session)[0],"points":[node, p(node.x_nm, node.y_nm - 2 * MM)],"width_nm":200_000});
+    let old = run(&mut session, crate::ADD_TRACKS, stub).unwrap()["track_ids"].clone();
+    let report = run(&mut session, COPY_BLOCK_LAYOUT, params).unwrap()["block_layout"].clone();
+    assert_eq!(report["removed"], json!({"count":1,"copper":old}));
+    assert_eq!(report["added"], json!({"tracks":0,"arcs":0,"vias":0}));
+}
+
+/// A net that also has an accepted pin on a part that is not placed is shared, so its routing
+/// stays.
+#[test]
+fn routing_of_a_net_with_an_unplaced_part_stays() {
+    let (mut session, ids, items) = channels(2);
+    let node = pad(&session, &ids[3], "1");
+    let stub = json!({"layer":copper_layers(&session)[0],"points":[node, p(node.x_nm, node.y_nm - 2 * MM)],"width_nm":200_000});
+    run(&mut session, crate::ADD_TRACKS, stub).unwrap();
+    let mut two = pairs(&ids, 1);
+    two.as_array_mut().unwrap().pop();
+    run(&mut session, crate::board::clipboard::DELETE, json!({"items":{"footprints":[ids[5]]}})).unwrap();
+    let params = json!({"items":items,"targets":[{"parts":two}],"anchor":ids[0],"replace_routing":true});
+    let report = run(&mut session, COPY_BLOCK_LAYOUT, params).unwrap()["block_layout"].clone();
+    assert_eq!(report["removed"]["count"], 0, "{report:#}");
+}
+
+/// The place and looks of the reference text are copied, its own words are not, and a track whose
+/// pad did not move is not called detached.
+#[test]
+fn reference_text_takes_the_looks_and_keeps_its_words() {
+    let (mut session, ids, items) = channels(2);
+    let params = json!({"items":items,"targets":[{"parts":pairs(&ids, 1)}],"anchor":ids[0]});
+    run(&mut session, COPY_BLOCK_LAYOUT, params.clone()).unwrap();
+    for (id, text) in [(&ids[0], json!({"text":"SOURCE","rotation":90})), (&ids[4], json!({"text":"KEPT"}))] {
+        run(&mut session, crate::board::reference::SET_REFERENCE_TEXT, json!({"footprint":id,"appearance":text})).unwrap();
+    }
+    let report = run(&mut session, COPY_BLOCK_LAYOUT, params).unwrap()["block_layout"].clone();
+    let text = |id: &str| {
+        let placed = session.project().unwrap().board.placement(parse_id(id, "footprint-").unwrap()).unwrap();
+        placed.reference_text.clone()
+    };
+    let (turned, kept) = (text(&ids[3]).unwrap(), text(&ids[4]).unwrap());
+    assert_eq!((turned.text, turned.rotation), (None, Some(90)));
+    assert_eq!((kept.text.as_deref(), kept.rotation), (Some("KEPT"), None));
+    assert_eq!((&report["moved"]["count"], &report["detached_copper"]["count"]), (&json!(1), &json!(0)), "{report:#}");
+}
+
+/// A copied piece of a route that would only touch copper of a third net is refused, although it
+/// joins no two nets.
+#[test]
+fn a_copy_on_another_net_is_refused() {
+    let (mut session, ids, mut items) = channels(3);
+    // The back track alone: at its target it meets no pad of its own net.
+    let back = copper_layers(&session)[1];
+    let piece = view(&session).tracks().iter().find(|track| track.layer == back).unwrap().clone();
+    items["tracks"] = json!([piece.id]);
+    items["vias"] = json!([]);
+    let anchor = pose(&session, &ids[0]);
+    let at = p(60 * MM, 60 * MM);
+    let there = |point: Point| p(point.x_nm - anchor.0 + at.x_nm, point.y_nm - anchor.1 + at.y_nm);
+    // A route of the third channel's node that crosses the place of the copy on the back.
+    let (middle, node) = (there(piece.start), pad(&session, &ids[6], "1"));
+    run(&mut session, crate::ADD_VIA, json!({"at":node})).unwrap();
+    run(&mut session, crate::ADD_TRACKS, json!({"layer":back,"points":[node, middle],"width_nm":200_000})).unwrap();
+    let before = session.snapshot().unwrap();
+    let params = json!({"items":items,"targets":[{"parts":pairs(&ids, 1),"at":at}],"anchor":ids[0]});
+    let error = run(&mut session, COPY_BLOCK_LAYOUT, params).unwrap_err().to_string();
+    assert!(error.contains("another net"), "{error}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// A via of another size in the place of a copied one stays and is listed, unless the routing is
+/// replaced.
+#[test]
+fn a_different_via_in_the_way_is_listed() {
+    let (mut session, ids, items) = channels(2);
+    let params = json!({"items":items,"targets":[{"parts":pairs(&ids, 1)}],"anchor":ids[0]});
+    run(&mut session, COPY_BLOCK_LAYOUT, params.clone()).unwrap();
+    let sources = items["vias"].as_array().unwrap();
+    let copied = view(&session).vias().iter().find(|via| !sources.contains(&json!(via.id))).unwrap().clone();
+    let mut edited = session.project().unwrap().clone();
+    Arc::make_mut(&mut edited.board).vias.iter_mut().find(|via| via.id == copied.id).unwrap().drill_nm -= 50_000;
+    session.open_snapshot(Arc::new(edited));
+    let report = run(&mut session, COPY_BLOCK_LAYOUT, params.clone()).unwrap()["block_layout"].clone();
+    assert_eq!((&report["changed"], &report["conflicting_vias"]), (&json!(false), &json!({"count":1,"vias":[copied.id]})));
+    let mut replace = params;
+    replace["replace_routing"] = json!(true);
+    let report = run(&mut session, COPY_BLOCK_LAYOUT, replace).unwrap()["block_layout"].clone();
+    assert_eq!((&report["removed"], &report["added"]["vias"]), (&json!({"count":1,"copper":[copied.id]}), &json!(1)));
+    assert_eq!(report["conflicting_vias"]["count"], 0);
+}
+
+/// A via with a chosen net is copied without it where the target's net has no identity to assign,
+/// if copper gives the copy that net. Alone it is refused.
+#[test]
+fn a_chosen_via_net_that_cannot_follow_needs_contact() {
+    let (mut session, ids, mut items) = channels(2);
+    let via = items["vias"][0].clone();
+    let rows = session.project().unwrap().inspect_net_registry().unwrap()["nets"].as_array().unwrap().clone();
+    let assigned = |session: &mut Session, anchor: &Value| {
+        run(session, crate::SET_VIA_NET, json!({"vias":[via],"target":{"kind":"derived","anchor":anchor}})).is_ok()
+            && view(session).routed_copper_presentation().is_ok()
+            && session.project().unwrap().board.vias.iter().any(|placed| json!(placed.id) == via && placed.net_assignment.is_some())
+    };
+    assert!(rows.iter().any(|row| assigned(&mut session, &row["anchor"])));
+    let before = session.snapshot().unwrap();
+    let request = |items: &Value| json!({"items":items,"targets":[{"parts":pairs(&ids, 1)}],"anchor":ids[0]});
+    run(&mut session, COPY_BLOCK_LAYOUT, request(&items)).unwrap();
+    assert_eq!(node_groups(&session, &ids, 1), 1);
+    session.apply("edit.undo", &json!({})).unwrap();
+
+    (items["tracks"], items["vias"]) = (json!([]), json!([via]));
+    let error = run(&mut session, COPY_BLOCK_LAYOUT, request(&items)).unwrap_err().to_string();
+    assert!(error.contains("cannot be assigned"), "{error}");
+    assert!(session.project().unwrap().same_document(&before));
+}

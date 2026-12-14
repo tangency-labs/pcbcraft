@@ -419,6 +419,7 @@ enum ParamKind {
     ViaMoves,
     /// Targets of a copied block layout: part pairs with an optional position and rotation.
     BlockLayoutTargets,
+    BlockLayoutItems,
     AlignMode,
     /// Side of a tuned segment its meander bumps rise on.
     MeanderSide,
@@ -816,6 +817,7 @@ impl ParamKind {
             Self::LayerChanges => board::track::layer_changes_schema(),
             Self::ViaMoves => board::track::replacements::via_moves_schema(),
             Self::BlockLayoutTargets => board::replication::layout::targets_schema(),
+            Self::BlockLayoutItems => board::replication::layout::items_schema(),
             Self::TrackReplacements => board::track::replacements::schema(),
             Self::TrackEnds => {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"items":{"type":"object","properties":{"track":{"type":"string","format":"uuid"},"start":point_schema(),"end":point_schema(),"bends":{"type":"array","maxItems":board::track::MAX_PATH_POINTS-2,"items":point_schema()}},"required":["track","start","end"],"additionalProperties":false}})
@@ -1783,6 +1785,7 @@ impl ParamKind {
             }
             Self::SchematicGrid => Err("must be a whole number of nanometers from 10,000 to 25,400,000 (1000 mil), the editor's grid range"),
             Self::BlockLayoutTargets => board::replication::layout::validate_targets(value),
+            Self::BlockLayoutItems => board::replication::layout::validate_items(value),
             Self::LayerChanges => Err("must contain layer changes with a vertex index and a copper layer UUID"),
             Self::ViaDiameter => Err("must be a via pad diameter from 50001 to 10000000 nanometers"),
             Self::ViaDrill => Err("must be a via drill from 50000 to 9999999 nanometers"),
@@ -5130,7 +5133,7 @@ const CATALOG: &[Command] = &[
                 name: "items",
                 required: true,
                 summary: "The source block: placed footprints with the tracks, vias and arcs to copy; no zones or drawings",
-                kind: ParamKind::BoardSelection,
+                kind: ParamKind::BlockLayoutItems,
             },
             Param {
                 name: "targets",
