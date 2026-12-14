@@ -177,6 +177,22 @@ pub(super) fn region(contour: &Contour, margin: i64) -> Result<Regions, String> 
     contour.planar_region(|p| [p.x_nm, p.y_nm], margin).map_err(|e| e.to_string())
 }
 
+/// Offset a board or pour outline that new copper is cut back from, with lines and arcs where
+/// possible: the cut becomes part of the pour's own outline, and a free-form curve in it would
+/// stop a later minimum-width pass or export. Where the kernel refuses the exact distance, the
+/// cut is up to [`OPENING_RETRIES`] steps of [`OPENING_RETRY_STEP_NM`] farther away, never
+/// nearer. Keeps the free-form outline when there is no line and arc form at all, so that the
+/// pour itself still fills.
+///
+/// # Errors
+/// Returns the kernel's message when it cannot offset the outline at all.
+fn keep_away(outline: &Regions, distance_nm: i64) -> Result<Regions, String> {
+    let farther = |step: i64| distance_nm + distance_nm.signum() * step * OPENING_RETRY_STEP_NM;
+    (0..=OPENING_RETRIES)
+        .find_map(|step| outline.offset_line_arc(farther(step)).ok())
+        .map_or_else(|| outline.offset(distance_nm).map_err(|error| error.to_string()), Ok)
+}
+
 /// Test the actual copper boundary, including a circular track's authored end cap.
 pub(super) fn intersects_copper(island: &Regions, contour: &Contour, margin: i64) -> Result<bool, String> {
     if let Some(arc) = contour.arc_geometry() {
@@ -392,7 +408,7 @@ fn zone_fill(
             {
                 continue;
             }
-            let expanded = island.region.offset(margin).map_err(|e| format!("expanding zone {} for clearance: {e}", other.id))?;
+            let expanded = keep_away(&island.region, margin).map_err(|e| format!("expanding zone {} for clearance: {e}", other.id))?;
             cuts::add_plane(&mut cuts, expanded, canceled)?;
         }
     }
@@ -400,7 +416,7 @@ fn zone_fill(
         check_cancel(canceled)?;
         let polygon = zone_material(other)?;
         let pair_clearance = clearance.max(other.options.clearance_nm.unwrap_or(rules.clearance_nm) + CLEARANCE_RESERVE_NM);
-        cuts.push(Keepout::plane(polygon.offset(pair_clearance).map_err(|e| e.to_string())?));
+        cuts.push(Keepout::plane(keep_away(&polygon, pair_clearance)?));
     }
     check_cancel(canceled)?;
     let mut thermals = Vec::new();
@@ -545,13 +561,9 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
     let mut kept = Vec::new();
     let mut removed = Vec::new();
     for island in material.islands() {
-        let mut attempt = 0;
-        let opened = loop {
-            match open_island(&island, radius - attempt * OPENING_RETRY_STEP_NM, canceled) {
-                Ok(opened) => break opened,
-                Err(error) if error.retry && attempt < OPENING_RETRIES => attempt += 1,
-                Err(error) => return Err(error.message),
-            }
+        let opened = match open_in_parts(&island, radius, canceled)? {
+            Some(opened) => opened,
+            None => with_smaller_radii(radius, |radius| open_island(&island, radius, canceled))?,
         };
         if opened.is_empty() {
             let area_nm2 = island.area().map_err(|e| e.to_string())?.value_nm2;
@@ -562,6 +574,48 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
         }
     }
     Ok((kept, removed))
+}
+
+/// How far apart, beyond twice the radius, parts of an island must be to be opened separately.
+const PART_RESERVE_NM: i64 = 1_000;
+
+/// Open the outline of an island and each group of nearby holes on their own, and put the
+/// results together. A hole changes the opening only within twice the radius, so the result is
+/// that of the whole island, while no step has to hold all of its edges. `None` means that the
+/// island has no separate parts, or that one of them failed: the caller opens it whole, and a
+/// failure then names the problem of the whole island.
+///
+/// # Errors
+/// Returns cancellation only.
+fn open_in_parts(island: &Regions, radius: i64, canceled: Option<&AtomicBool>) -> Result<Option<Regions>, String> {
+    let Ok((stock, groups)) = island.separate_holes(2 * radius + PART_RESERVE_NM) else { return Ok(None) };
+    if groups.is_empty() {
+        return Ok(None);
+    }
+    let mut closed = Vec::with_capacity(groups.len());
+    for group in groups {
+        match with_smaller_radii(radius, |radius| close_holes(&group, radius, canceled)) {
+            Ok(holes) => closed.push(holes),
+            Err(_) => return check_cancel(canceled).map(|()| None),
+        }
+    }
+    match with_smaller_radii(radius, |radius| open_island(&stock, radius, canceled)) {
+        Ok(opened) if !opened.is_empty() => Ok(opened.subtract_independent_enclosed(&closed).ok().flatten()),
+        _ => check_cancel(canceled).map(|()| None),
+    }
+}
+
+/// Try an opening at `radius`, then at [`OPENING_RETRIES`] radii each
+/// [`OPENING_RETRY_STEP_NM`] smaller while the kernel refuses it.
+fn with_smaller_radii(radius: i64, open: impl Fn(i64) -> Result<Regions, OpeningError>) -> Result<Regions, String> {
+    let mut attempt = 0;
+    loop {
+        match open(radius - attempt * OPENING_RETRY_STEP_NM) {
+            Ok(opened) => return Ok(opened),
+            Err(error) if error.retry && attempt < OPENING_RETRIES => attempt += 1,
+            Err(error) => return Err(error.message),
+        }
+    }
 }
 
 /// Why [`open_island`] failed: cancellation is never retried, a kernel refusal may be.
@@ -586,6 +640,22 @@ fn open_island(island: &Regions, radius: i64, canceled: Option<&AtomicBool>) -> 
     check_cancel(canceled).map_err(cancel)?;
     let grown = core.offset_line_arc(radius).map_err(|e| kernel(e.to_string()))?;
     clip(&grown, island, Operation::Intersection).map_err(kernel)
+}
+
+/// Fill the copper between these holes that is narrower than twice the radius: grow them, shrink
+/// them back, and keep all of the original holes. This is [`open_island`] seen from the holes.
+///
+/// # Errors
+/// Returns cancellation, or a kernel refusal marked as retryable.
+fn close_holes(holes: &Regions, radius: i64, canceled: Option<&AtomicBool>) -> Result<Regions, OpeningError> {
+    check_cancel(canceled).map_err(|message| OpeningError { message, retry: false })?;
+    if holes.is_convex() {
+        return Ok(holes.clone());
+    }
+    let kernel = |message: String| OpeningError { message, retry: true };
+    let grown = holes.offset_line_arc(radius).map_err(|e| kernel(e.to_string()))?;
+    let closed = grown.offset_line_arc(-radius).map_err(|e| kernel(e.to_string()))?;
+    clip(&closed, holes, Operation::Union).map_err(kernel)
 }
 
 /// Report each pad that some but too few spokes reach. A pad that no spoke reaches gets no
@@ -669,7 +739,7 @@ pub(in crate::board) fn compute_cancellable(
             let inset = inset
                 .get_or_init(|| {
                     let edge = view.effective_rules().values.edge_clearance_nm + CLEARANCE_RESERVE_NM;
-                    board.offset(-edge).map_err(|e| e.to_string())
+                    keep_away(&board, -edge)
                 })
                 .as_ref()
                 .map_err(Clone::clone)?;

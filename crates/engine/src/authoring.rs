@@ -2,6 +2,7 @@
 pub mod ball_grid;
 #[cfg(test)]
 mod basics_tests;
+pub mod circular_array;
 pub mod courtyard;
 mod operations;
 pub mod pin_edit;
@@ -457,7 +458,7 @@ pub struct ChangeRecord {
 }
 
 /// Validated transactions shared by forms, canvas tools and live MCP.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     /// Select a drawing without changing the identities of its primitives or logical terminals.
@@ -522,6 +523,11 @@ pub enum Action {
         row_step: Point,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         numbering: Option<ArrayNumbering>,
+    },
+    /// Repeat pads around a circle as one step; see [`circular_array::Circle`].
+    CircularArray {
+        objects: Vec<u64>,
+        circle: circular_array::Circle,
     },
     Metadata {
         name: String,
@@ -1697,6 +1703,7 @@ impl Session {
                             }
                         }
                     }
+                    Action::CircularArray { objects, circle } => circular_array::apply(&mut next, &objects, circle, &mut cursor)?,
                     Action::SetSimulationParameters { parameters } => {
                         let binding = next
                             .simulation
@@ -2009,6 +2016,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::Duplicate { .. } => "duplicate",
         Action::Paste { .. } => "paste",
         Action::Array { .. } => "array",
+        Action::CircularArray { .. } => "circular_array",
         Action::Metadata { .. } => "metadata",
         Action::SetSimulationParameters { .. } => "set_simulation_parameters",
         Action::SetUserArtwork { .. } => "set_user_artwork",
@@ -2051,7 +2059,14 @@ fn summarize_change(
     ball_grid::natural_sort(&mut added_pads);
     renamed.sort_by(|a, b| ball_grid::natural_cmp(&a.1, &b.1));
     let renamed_pads: Vec<String> = renamed.into_iter().map(|(old, new)| format!("{old} -> {new}")).collect();
-    let summary = if let Some((rows, columns)) = ball_grid_spec {
+    let summary = if operation == "circular_array" {
+        let span = match (added_pads.first(), added_pads.last()) {
+            (Some(first), Some(last)) if first != last => format!(" ({first}..{last})"),
+            (Some(only), _) => format!(" ({only})"),
+            _ => String::new(),
+        };
+        format!("Circular array: {} pads added{span}.", added_pads.len())
+    } else if let Some((rows, columns)) = ball_grid_spec {
         let mut all_pads: Vec<&str> =
             after.objects.values().filter_map(|p| if let Primitive::Pad { pad } = p { Some(pad.number.as_str()) } else { None }).collect();
         all_pads.sort_by(|a, b| ball_grid::natural_cmp(a, b));
