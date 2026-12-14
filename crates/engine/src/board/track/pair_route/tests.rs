@@ -349,7 +349,8 @@ fn a_sideways_step_keeps_the_direction_and_the_radius() {
             assert!(gap["min"].as_i64() >= Some(200_000) && gap["max"].as_i64() <= Some(200_010), "{sideways}: {gap}");
             let board = &f.s.project().unwrap().board;
             for member in ["positive", "negative"] {
-                assert_eq!(report[member]["routed"]["net_length_nm"], report[member]["length_nm"], "{sideways}: {reply}");
+                let lengths = [&report[member]["routed"]["net_length_nm"], &report[member]["length_nm"]].map(|nm| nm.as_i64().unwrap());
+                assert!(lengths[0].abs_diff(lengths[1]) <= 2, "{sideways}: {reply}");
                 let ids = report[member]["arc_ids"].as_array().unwrap();
                 let arcs: Vec<_> = ids.iter().map(|id| board.arcs.iter().find(|arc| json!(arc.id) == *id).unwrap()).collect();
                 assert_eq!(arcs.len(), 2, "{sideways}");
@@ -382,6 +383,31 @@ fn a_sideways_step_keeps_the_direction_and_the_radius() {
     params["dry_run"] = json!(true);
     let reply = route(&mut f.s, params).unwrap();
     assert!(reply["route_pair"]["positive"]["arcs"].as_array().is_none_or(Vec::is_empty), "{reply}");
+}
+
+/// Whole nanometres turn the short leg of a small step, the more the smaller it is. Such a step is
+/// still taken, keeps the clearance and leaves no sliver between its arcs.
+#[test]
+fn a_tiny_sideways_step_is_rounded_too() {
+    let mut f = fixture();
+    for radius in [100_000, 500_000, 1_234_567, 3 * MM] {
+        for sideways in [1_000, 2_540, 5_001, 10_000, 25_400, 50_800, 63_500, 127_000, -12_700, -33_333] {
+            let end = p(10 * MM + 3 * MM, 6 * MM + sideways);
+            let mut params = request(&f, &[p(7 * MM, 6 * MM), p(10 * MM, 6 * MM), end, p(end.x_nm + MM, end.y_nm)]);
+            params["corner_radius_nm"] = json!(radius);
+            params["sideways_steps"] = json!([{"at":1}]);
+            let reply = route(&mut f.s, params).unwrap_or_else(|error| panic!("{sideways} nm at {radius} nm: {error}"));
+            let report = &reply["route_pair"];
+            assert!(report["coupled"]["gap_nm"]["min"].as_i64() >= Some(200_000), "{sideways} nm at {radius} nm: {report}");
+            for member in ["positive", "negative"] {
+                let ids = report[member]["track_ids"].as_array().unwrap();
+                for track in f.s.project().unwrap().board.tracks.iter().filter(|track| ids.contains(&json!(track.id))) {
+                    assert!(geometry::distance(track.start, track.end) > 200., "{sideways} nm at {radius} nm: {track:?}");
+                }
+            }
+            f.s.apply("edit.undo", &json!({})).unwrap();
+        }
+    }
 }
 
 /// A centerline that starts and ends midway between the pads: each track leaves its pad straight
