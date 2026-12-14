@@ -4,6 +4,9 @@ pub(crate) mod fields;
 mod overlaps;
 pub(crate) use overlaps::Cache as OverlapCache;
 mod selection;
+mod sheet;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod snapshot;
 mod tool_menu;
 pub(crate) use tool_menu::Action as ToolAction;
 mod thumbnail;
@@ -315,6 +318,7 @@ pub(crate) enum SymbolAction {
     Mirror(pcbcraft_engine::schematic::MirrorAxis),
     EditFields,
     AssignFootprint,
+    LabelPins,
     Delete,
 }
 
@@ -550,20 +554,7 @@ pub(crate) fn show(
     let overlap_index = overlap_cache.get(project, revision, &painter, camera.unit_step());
     let screen = |point| camera.screen(point, rect);
     let unit_step = camera.unit_step();
-    painter.extend(backdrop(&painter, project, camera, rect, rect, Rect::EVERYTHING, display));
     let moving_items = matches!(tool, Some(Tool::MoveItems { .. }));
-    // Drawings go beneath the electrical objects, which stay readable over them.
-    crate::sheet_graphics::paint(
-        ui,
-        rect,
-        camera,
-        project,
-        tool.as_ref(),
-        graphic_pointer,
-        selected,
-        display.hatch_unconfirmed_previews,
-        preview_selection || moving_items,
-    );
     // Keep wire selection for subsequent commands, but give the active draft the wire accent.
     let selected_leg_ink = selected_leg.filter(|_| !wiring);
     let mut whole_wires = if wiring { Default::default() } else { selected.wires.clone() };
@@ -572,7 +563,7 @@ pub(crate) fn show(
     }
     // A transformed snapshot already contains the preview's pin positions and orientation.
     // Overriding them with the captured starting symbol would draw wires to its old rotation.
-    let moved_wires = if group_preview.is_some() { None } else { moved.clone() };
+    let moves_wires = group_preview.is_none();
     let appearances: wires::Appearances = draft.appearances(project, revision, !std::ptr::eq(project, base_project));
     let no_highlight = Default::default();
     let highlighted_wires = if wiring { &no_highlight } else { &highlighted.wires };
@@ -593,7 +584,7 @@ pub(crate) fn show(
                     preview_wires.insert(id);
                 }
             }
-        } else if let Some((moving_sym, _)) = &moved_wires {
+        } else if let Some((moving_sym, _)) = moved.as_ref().filter(|_| moves_wires) {
             let terminals: std::collections::BTreeSet<_> = moving_sym.terminals().into_iter().collect();
             for wire in project.wires() {
                 if wire.endpoints().iter().any(|end| matches!(end, WireEndpoint::Terminal(pin) if terminals.contains(pin))) {
@@ -602,92 +593,7 @@ pub(crate) fn show(
             }
         }
     }
-    wires::paint(
-        &painter,
-        rect,
-        project,
-        camera,
-        moved_wires,
-        &whole_wires,
-        highlighted_wires,
-        net,
-        &appearances,
-        display.appearance,
-        display.hatch_unconfirmed_previews,
-        &preview_wires,
-    );
     let bus_pointer = response.hover_pos().or_else(|| response.interact_pointer_pos()).filter(|p| rect.contains(*p)).map(|p| camera.snap(p, rect));
-    crate::bus::paint(ui, rect, camera, project, tool.as_ref(), bus_pointer, selected_bus, display.appearance, display.hatch_unconfirmed_previews);
-    if group_preview.is_some()
-        && let Some(target) = reshape_target
-        && !matches!(target, Anchor::Free(_))
-    {
-        wires::paint_attachment(&painter, rect, project, camera, target);
-    }
-    if let Some(leg) = selected_leg_ink {
-        let offset = match (&tool, reshape_target) {
-            (Some(Tool::Reshape { drag, .. }), Some(Anchor::Free(to))) if group_preview.is_some() => {
-                Point { x_nm: to.x_nm - drag.grabbed.x_nm, y_nm: to.y_nm - drag.grabbed.y_nm }
-            }
-            _ => Point { x_nm: 0, y_nm: 0 },
-        };
-        wires::paint_selected_leg(
-            &painter,
-            rect,
-            camera,
-            leg,
-            offset,
-            &appearances,
-            display.appearance,
-            display.hatch_unconfirmed_previews && preview_wires.contains(&leg.wire),
-        );
-    }
-    let visible = rect.expand((unit_step * 5.0).max(theme::SCHEMATIC_FIT_MARGIN));
-    for symbol in project
-        .symbols()
-        .iter()
-        .filter(|s| !selected.symbols.contains(&s.id()))
-        .chain(project.symbols().iter().filter(|s| selected.symbols.contains(&s.id())))
-    {
-        let position = moved.as_ref().filter(|(moving, _)| moving.id() == symbol.id()).map_or(symbol.position, |(_, point)| *point);
-        let center = screen(position);
-        if let Some(graphics) = visible_symbol_graphics(ui.ctx(), project, symbol, center, visible, unit_step) {
-            let color = if selected.symbols.contains(&symbol.id()) {
-                tokens.accent
-            } else if highlighted.symbols.contains(&symbol.id()) {
-                tokens.schematic_highlight
-            } else {
-                tokens.text
-            };
-            let is_preview_symbol = moved.as_ref().is_some_and(|(m, _)| m.id() == symbol.id())
-                || ((preview_selection || moving_items) && selected.symbols.contains(&symbol.id()));
-            paint_symbol_with_state(
-                &painter,
-                graphics,
-                center,
-                unit_step,
-                symbol.turns(),
-                symbol.is_mirrored(),
-                Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color),
-                surface_at(project, symbol.position, display.appearance),
-                pcbcraft_chrome::preview_style::PreviewState::commit(display.hatch_unconfirmed_previews && is_preview_symbol),
-            );
-        }
-    }
-
-    fields::paint(ui, project, camera, rect, selected, highlighted, tool.as_ref(), input_enabled && filters.symbols, editing, sources);
-    crate::inspection_selection::paint_pins(&painter, camera, rect, project, inspection, counterparts);
-    if let Some(net) = net {
-        for &end in net {
-            if matches!(end, WireEndpoint::Terminal(_) | WireEndpoint::Label(_) | WireEndpoint::SheetPin(_))
-                && let Some(at) = project.endpoint_position(end)
-                && rect.contains(screen(at))
-            {
-                painter.circle_stroke(screen(at), 4.0, Stroke::new(1.5, tokens.schematic_highlight));
-            }
-        }
-    }
-    overlap_index.paint(ui, response.id, project, camera, rect);
     let mut preview_nc_symbols = std::collections::BTreeSet::new();
     let mut preview_nc_attachments = std::collections::BTreeSet::new();
     if display.hatch_unconfirmed_previews {
@@ -727,54 +633,76 @@ pub(crate) fn show(
             }
         }
     }
-    crate::no_connect::paint(
-        ui,
-        &painter,
-        project,
-        camera,
-        rect,
-        selected,
-        highlighted,
-        display.hatch_unconfirmed_previews,
-        &preview_nc_symbols,
-        &preview_nc_attachments,
-    );
-    crate::net_labels::paint(
-        ui,
-        rect,
-        camera,
-        project,
-        tool.as_ref(),
-        label_placement,
-        selected,
-        net,
-        editing,
-        display.hatch_unconfirmed_previews,
-        preview_selection || moving_items,
-    );
-    crate::sheet_text::paint(
-        ui,
-        rect,
-        camera,
-        project,
-        tool.as_ref(),
-        text_pointer,
-        selected,
-        display.hatch_unconfirmed_previews,
-        preview_selection || moving_items,
-    );
-    crate::hierarchy::paint(
-        &painter,
-        rect,
-        camera,
-        project,
-        tool.as_ref(),
-        response.hover_pos().filter(|_| filters.sheets),
-        selected_hierarchy,
-        display.hatch_unconfirmed_previews,
+    let sheet = sheet::Sheet { painter: &painter, project, camera, rect, display, appearances: &appearances };
+    let overlay = sheet::Overlay {
+        tool: tool.as_ref(),
+        moved: moved.as_ref(),
+        moves_wires,
         preview_selection,
         preview_hierarchy,
-    );
+        preview_wires: &preview_wires,
+        preview_nc_symbols: &preview_nc_symbols,
+        preview_nc_attachments: &preview_nc_attachments,
+        selected,
+        highlighted,
+        selected_wires: &whole_wires,
+        highlighted_wires,
+        selected_bus,
+        selected_hierarchy,
+        net,
+        editing,
+        sources,
+        graphic_at: graphic_pointer,
+        bus_at: bus_pointer,
+        label_at: label_placement,
+        text_at: text_pointer,
+        pointer: response.hover_pos().filter(|_| filters.sheets),
+    };
+    sheet.wiring(&overlay);
+    if group_preview.is_some()
+        && let Some(target) = reshape_target
+        && !matches!(target, Anchor::Free(_))
+    {
+        wires::paint_attachment(&painter, rect, project, camera, target);
+    }
+    if let Some(leg) = selected_leg_ink {
+        let offset = match (&tool, reshape_target) {
+            (Some(Tool::Reshape { drag, .. }), Some(Anchor::Free(to))) if group_preview.is_some() => {
+                Point { x_nm: to.x_nm - drag.grabbed.x_nm, y_nm: to.y_nm - drag.grabbed.y_nm }
+            }
+            _ => Point { x_nm: 0, y_nm: 0 },
+        };
+        wires::paint_selected_leg(
+            &painter,
+            rect,
+            camera,
+            leg,
+            offset,
+            &appearances,
+            display.appearance,
+            display.hatch_unconfirmed_previews && preview_wires.contains(&leg.wire),
+        );
+    }
+    let grabs_text = input_enabled && filters.symbols && tool.is_none();
+    sheet.symbols(&overlay, |bounds| {
+        if grabs_text && ui.rect_contains_pointer(bounds) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            painter.rect_stroke(bounds.expand(2.), 2., Stroke::new(1., tokens.accent), egui::StrokeKind::Outside);
+        }
+    });
+    crate::inspection_selection::paint_pins(&painter, camera, rect, project, inspection, counterparts);
+    if let Some(net) = net {
+        for &end in net {
+            if matches!(end, WireEndpoint::Terminal(_) | WireEndpoint::Label(_) | WireEndpoint::SheetPin(_))
+                && let Some(at) = project.endpoint_position(end)
+                && rect.contains(screen(at))
+            {
+                painter.circle_stroke(screen(at), 4.0, Stroke::new(1.5, tokens.schematic_highlight));
+            }
+        }
+    }
+    overlap_index.paint(ui, response.id, project, camera, rect);
+    sheet.annotations(&overlay, |mark| mark.announce(ui));
     // Handles go over the symbols, so a corner under a symbol's outline can still be grabbed.
     if !whole_wire_drag
         && matches!(tool, None | Some(Tool::Reshape { .. }))
@@ -1354,6 +1282,7 @@ pub(crate) fn show(
                 ),
                 ("Edit Fields…", ToolIcon::Settings, edit_key.as_str(), SymbolAction::EditFields),
                 ("Assign Footprint…", ToolIcon::Footprint, "", SymbolAction::AssignFootprint),
+                ("Label Pins…", ToolIcon::NetLabel, "", SymbolAction::LabelPins),
                 ("Delete", ToolIcon::Delete, "Del", SymbolAction::Delete),
             ];
             rows.into_iter().find_map(|(label, icon, key, action)| {
@@ -1921,22 +1850,12 @@ fn shape_bounds<'a>(shapes: impl Iterator<Item = &'a Shape>) -> Rect {
     })
 }
 
-/// Where an upright label sits on its anchor after the symbol turns. Half a turn swaps start
-/// and end so a label inside a body edge stays inside; a quarter turn centers it.
+/// Where an upright label sits on its anchor in the symbol's pose (see [`TextAlign::in_pose`]).
 fn text_anchor(align: TextAlign, turns: u8, mirrored: bool) -> Align2 {
-    let align = if mirrored {
-        match align {
-            TextAlign::Start => TextAlign::End,
-            TextAlign::End => TextAlign::Start,
-            TextAlign::Middle => TextAlign::Middle,
-        }
-    } else {
-        align
-    };
-    match (align, turns % 4) {
-        (TextAlign::Middle, _) | (_, 1 | 3) => Align2::CENTER_CENTER,
-        (TextAlign::Start, 0) | (TextAlign::End, 2) => Align2::LEFT_CENTER,
-        _ => Align2::RIGHT_CENTER,
+    match align.in_pose(turns, mirrored) {
+        TextAlign::Start => Align2::LEFT_CENTER,
+        TextAlign::Middle => Align2::CENTER_CENTER,
+        TextAlign::End => Align2::RIGHT_CENTER,
     }
 }
 
@@ -1960,6 +1879,9 @@ fn body(definition: &pcbcraft_engine::schematic::SymbolUnit, turns: u8, mirrored
 /// turned with the symbol. Background-filled library graphics take the shared symbol-body
 /// colour. `background` is the colour of the surface under the symbol (see [`surface_at`]);
 /// lettering anchored on one of the symbol's Solid fills is drawn in it, so it stays readable.
+/// `graphics` are in library coordinates and get their pose here: native lettering is posed as a
+/// whole ([`pcbcraft_engine::library_graphics::Graphic::in_pose`]), while plain text stays
+/// horizontal and only its anchor and alignment follow the symbol.
 /// Part instance fields are drawn separately so their layout never changes the body or pins.
 #[allow(clippy::too_many_arguments)]
 fn paint_symbol(
@@ -2020,7 +1942,7 @@ fn paint_symbol_with_state(
             Shape::Graphic(graphic) => {
                 let pcbcraft_engine::library_graphics::Geometry::Text { at, .. } = &graphic.geometry else { return false };
                 if step >= theme::SCHEMATIC_MIN_GRID_SPACING {
-                    let text = crate::definition_graphics::symbol_text(graphic, turns, mirrored);
+                    let text = graphic.in_pose(turns, mirrored);
                     crate::definition_graphics::paint_lettering(painter, &fills, *at, project, color, background, |painter, ink| {
                         crate::definition_graphics::paint(
                             painter,

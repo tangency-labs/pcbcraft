@@ -10,7 +10,7 @@ use pcbcraft_chrome::{MenuItem, Tokens, canvas_text, shell, theme};
 use pcbcraft_engine::{
     Project, SheetTarget,
     hierarchy::{self as engine, Direction, PinEdge},
-    schematic::{GRID_NM, PinOrientation, Point},
+    schematic::{GRID_NM, PinOrientation, Point, TextAlign, WireEndpoint},
 };
 use serde_json::json;
 
@@ -213,6 +213,7 @@ pub(super) fn paint(
         },
         _ => (None, None),
     };
+    let references = crate::page_references::Shown::of(project, step);
     for block in project.sheet_symbols() {
         let moving_this = moving.is_some_and(|(kind, id, _)| kind == Kind::Sheet && id == Some(block.id));
         let at = moving.filter(|(kind, id, _)| *kind == Kind::Sheet && *id == Some(block.id)).and_then(|(_, _, at)| at).unwrap_or(block.at);
@@ -254,6 +255,9 @@ pub(super) fn paint(
             if let Some((text, galley)) = ink.text {
                 painter.galley(text.min, galley, text_color);
             }
+            if let Some(references) = &references {
+                references.paint_pin(painter, pin.label.id, pin.edge, camera.screen(point, rect), tokens.text);
+            }
         }
         if (selected == Some((Kind::Sheet, block.id)) || pointer.is_some_and(|p| bounds.expand(theme::SCHEMATIC_HANDLE_HIT_RADIUS).contains(p)))
             && matches!(tool, None | Some(Tool::SheetGesture { .. }))
@@ -275,16 +279,20 @@ pub(super) fn paint(
         let color = if selected == Some((Kind::Label, label.id)) { tokens.accent } else { tokens.schematic_wire };
         let hatched = hatch_unconfirmed_previews
             && (moving_this || preview_items.contains(&(Kind::Label, label.id)) || (preview_selection && selected == Some((Kind::Label, label.id))));
-        paint_label_with_state(
-            painter,
-            camera.screen(at, rect),
-            &project.resolved_net_name(&label.name),
-            label.direction,
-            label.orientation(),
-            step,
-            color,
-            hatched,
-        );
+        let (pos, name, orientation) = (camera.screen(at, rect), project.resolved_net_name(&label.name), label.orientation());
+        paint_label_with_state(painter, pos, &name, label.direction, orientation, step, color, hatched);
+        if let Some(references) = &references {
+            let ink = label_ink(painter, pos, &name, label.direction, orientation, step, color);
+            let reach = ink.text.map_or(0., |text| text.galley.size().x) + step * 1.65;
+            let (axis, align) = match orientation {
+                PinOrientation::Right => (Vec2::X, TextAlign::Start),
+                PinOrientation::Left => (-Vec2::X, TextAlign::End),
+                PinOrientation::Up => (-Vec2::Y, TextAlign::Start),
+                PinOrientation::Down => (Vec2::Y, TextAlign::End),
+            };
+            let turned = matches!(orientation, PinOrientation::Up | PinOrientation::Down);
+            references.paint(painter, WireEndpoint::Label(label.id), pos + axis * reach, align, turned, tokens.schematic_wire);
+        }
     }
     if let Some((kind, None, Some(at))) = moving {
         let pos = camera.screen(at, rect);

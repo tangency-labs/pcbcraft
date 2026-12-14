@@ -127,7 +127,7 @@ pub fn drawing_with_state(
             let ink = if selected && !preview { s.selection } else { color };
             crate::preview_style::hatched_polyline(p, &points, closed, width.unwrap_or(1.5), ink);
             if selected {
-                drawing_vertices(p, points);
+                drawing_vertices(p, &points, closed);
             }
             return;
         }
@@ -156,22 +156,59 @@ pub fn drawing_with_state(
         }));
     }
     if selected {
-        drawing_vertices(p, points);
+        drawing_vertices(p, &points, closed);
     }
 }
 
 /// Draw the shared handles for an editable PCB canvas path, in the canvas scheme's selection
 /// colour.
-pub fn drawing_vertices(p: &Painter, points: impl IntoIterator<Item = Pos2>) {
-    vertex_handles(p, points, canvas_scheme::active().selection);
+pub fn drawing_vertices(p: &Painter, points: &[Pos2], closed: bool) {
+    path_handles(p, points, closed, canvas_scheme::active().selection);
 }
 
-/// Draw the shared handles for an editable canvas path: white squares bordered in `color`, so
-/// they stand out on light and dark canvases and on ink of the same colour. Canvases outside the
-/// PCB scheme, such as the symbol editor, pass their own colour.
+/// Side of a full-size canvas handle.
+const HANDLE_SIDE: f32 = 9.;
+
+/// Draw a handle on each vertex of an editable path. A vertex with both neighbours close on
+/// screen gets a smaller handle, or none when they are closer still, so a path with many vertices
+/// stays visible between its handles; zooming in brings them back. The ends of an open path keep
+/// full-size handles. Where a vertex can be grabbed does not depend on its handle.
+pub fn path_handles(p: &Painter, points: &[Pos2], closed: bool, color: Color32) {
+    for (&point, side) in points.iter().zip(path_handle_sides(points, closed)) {
+        if let Some(side) = side {
+            handle(p, point, side, color);
+        }
+    }
+}
+
+/// Handle side for each vertex of a path: half the distance to its farther neighbour, at most
+/// [`HANDLE_SIDE`], and `None` below 3 points.
+fn path_handle_sides(points: &[Pos2], closed: bool) -> Vec<Option<f32>> {
+    let count = points.len();
+    (0..count)
+        .map(|i| {
+            if count < 3 || !closed && (i == 0 || i == count - 1) {
+                return Some(HANDLE_SIDE);
+            }
+            let gap = points[i].distance(points[(i + count - 1) % count]).max(points[i].distance(points[(i + 1) % count]));
+            Some((gap / 2.).min(HANDLE_SIDE)).filter(|side| *side >= 3.)
+        })
+        .collect()
+}
+
+/// Draw one white square handle with sides of `side` points, bordered inside in `color`. A handle
+/// smaller than [`HANDLE_SIDE`] gets a thinner border, so its white centre still shows.
+fn handle(p: &Painter, center: Pos2, side: f32, color: Color32) {
+    let border = Stroke::new(if side < HANDLE_SIDE { 1. } else { 1.5 }, color);
+    p.rect(Rect::from_center_size(center, vec2(side, side)), 0, Color32::WHITE, border, egui::StrokeKind::Inside);
+}
+
+/// Draw full-size handles at `points`, such as the corners of a box: white squares bordered in
+/// `color`, so they stand out on light and dark canvases and on ink of the same colour. Canvases
+/// outside the PCB scheme, such as the symbol editor, pass their own colour.
 pub fn vertex_handles(p: &Painter, points: impl IntoIterator<Item = Pos2>, color: Color32) {
     for point in points {
-        p.rect(Rect::from_center_size(point, vec2(9., 9.)), 0, Color32::WHITE, Stroke::new(1.5, color), egui::StrokeKind::Inside);
+        handle(p, point, HANDLE_SIDE, color);
     }
 }
 
@@ -1625,5 +1662,21 @@ mod selection_tests {
     fn selected_copper_keeps_lightening_when_the_layer_is_the_selection_colour() {
         let phosphor = Color32::from_rgb(0x4d, 0xff, 0x79);
         assert_eq!(selected_copper(phosphor, phosphor), copper_emphasis(phosphor, Some(true)));
+    }
+
+    /// A many-sided outline keeps its line visible: handles shrink as it is zoomed out, then
+    /// disappear. A corner with one distant neighbour and the ends of an open path stay full size.
+    #[test]
+    fn crowded_path_handles_shrink_then_disappear() {
+        let circle = |radius: f32| -> Vec<Pos2> {
+            (0..64).map(|i| egui::pos2(0., 0.) + radius * egui::Vec2::angled(i as f32 * std::f32::consts::TAU / 64.)).collect()
+        };
+        assert!(path_handle_sides(&circle(400.), true).iter().all(|side| *side == Some(HANDLE_SIDE)));
+        assert!(path_handle_sides(&circle(100.), true).iter().all(|side| side.is_some_and(|side| (4.0..6.0).contains(&side))));
+        assert!(path_handle_sides(&circle(30.), true).iter().all(Option::is_none));
+        let open = path_handle_sides(&circle(30.), false);
+        assert_eq!((open[0], open[1], open[63]), (Some(HANDLE_SIDE), None, Some(HANDLE_SIDE)));
+        let chamfered = [egui::pos2(0., 0.), egui::pos2(100., 0.), egui::pos2(102., 2.), egui::pos2(102., 100.), egui::pos2(0., 100.)];
+        assert!(path_handle_sides(&chamfered, true).iter().all(|side| *side == Some(HANDLE_SIDE)));
     }
 }

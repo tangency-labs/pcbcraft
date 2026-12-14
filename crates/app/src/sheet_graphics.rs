@@ -5,7 +5,7 @@ use crate::{
     PcbApp, ViewInput,
     schematic_canvas::{Camera, Click, Tool},
 };
-use egui::{Key, Modifiers, Pos2, Rect, Response, Ui};
+use egui::{Key, Modifiers, Painter, Pos2, Rect, Response, Ui};
 use pcbcraft_chrome::{MenuItem, Tokens, shell, units};
 use pcbcraft_engine::{
     Project, SheetTarget,
@@ -211,7 +211,7 @@ fn stroke_hatched(painter: &egui::Painter, camera: &Camera, rect: Rect, graphic:
 /// already-placed segments stay solid while unconfirmed draw/reshape/move previews hatch.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint(
-    ui: &Ui,
+    painter: &Painter,
     rect: Rect,
     camera: &Camera,
     project: &Project,
@@ -221,7 +221,6 @@ pub(crate) fn paint(
     hatch_unconfirmed_previews: bool,
     preview_selection: bool,
 ) {
-    let painter = ui.painter_at(rect);
     let tokens = Tokens::drawing();
     let editing = match tool {
         Some(Tool::Graphic { draft: Draft::Handle { graphic, .. }, .. }) => Some(graphic.id),
@@ -232,9 +231,9 @@ pub(crate) fn paint(
         let is_selected = selected.graphics.contains(&graphic.object_id());
         let ink = if is_selected { tokens.accent } else { tokens.text };
         if hatch_unconfirmed_previews && preview_selection && is_selected {
-            stroke_hatched(&painter, camera, rect, graphic, ink);
+            stroke_hatched(painter, camera, rect, graphic, ink);
         } else {
-            stroke(&painter, camera, rect, graphic, ink, &mut budget);
+            stroke(painter, camera, rect, graphic, ink, &mut budget);
         }
     }
     if let Some(Tool::Graphic { draft, .. }) = tool {
@@ -249,7 +248,7 @@ pub(crate) fn paint(
                                 stroke_width_nm: engine::DEFAULT_STROKE_NM,
                                 style: LineStyle::Solid,
                             };
-                            stroke(&painter, camera, rect, &placed, tokens.accent, &mut budget);
+                            stroke(painter, camera, rect, &placed, tokens.accent, &mut budget);
                         }
                         let tail = SheetGraphic {
                             id: 0,
@@ -257,12 +256,12 @@ pub(crate) fn paint(
                             stroke_width_nm: engine::DEFAULT_STROKE_NM,
                             style: LineStyle::Solid,
                         };
-                        stroke_hatched(&painter, camera, rect, &tail, tokens.accent);
+                        stroke_hatched(painter, camera, rect, &tail, tokens.accent);
                     }
                 }
                 _ => {
                     if let Some(graphic) = preview(draft, pointer) {
-                        stroke_hatched(&painter, camera, rect, &graphic, tokens.accent);
+                        stroke_hatched(painter, camera, rect, &graphic, tokens.accent);
                     }
                 }
             }
@@ -273,7 +272,7 @@ pub(crate) fn paint(
                 (Draft::Draw { .. }, None) => None,
             };
             if let Some(graphic) = pending {
-                stroke(&painter, camera, rect, &graphic, tokens.accent, &mut budget);
+                stroke(painter, camera, rect, &graphic, tokens.accent, &mut budget);
             }
         }
         if let (Draft::Draw { points, .. }, Some(pointer)) = (draft, pointer) {
@@ -814,7 +813,7 @@ mod tests {
         assert_ne!(tokens.accent, tokens.text);
         let render = |tool: &Tool, pointer: Point, hatch: bool| {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                paint(ui, rect, &camera, &project, Some(tool), Some(pointer), &Selection::default(), hatch, false);
+                paint(&ui.painter_at(rect), rect, &camera, &project, Some(tool), Some(pointer), &Selection::default(), hatch, false);
             });
             output.textures_delta.clear();
             output.shapes.into_iter().map(|clipped| clipped.shape).collect::<Vec<_>>()

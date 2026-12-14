@@ -5,7 +5,7 @@ use crate::{
     PcbApp, ViewInput, Workspace,
     schematic_canvas::{Camera, Click, Tool, surface_underlay},
 };
-use egui::{Key, Modifiers, Pos2, Rect, Response, Stroke, Ui};
+use egui::{Key, Modifiers, Painter, Pos2, Rect, Response, Stroke, Ui};
 use pcbcraft_chrome::{Tokens, preview_style, theme};
 use pcbcraft_engine::{
     Project,
@@ -149,7 +149,7 @@ fn extend_capped(points: &mut Vec<Point>, at: Point) -> bool {
 /// already clicked stay solid in the placed bus colour.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint(
-    ui: &Ui,
+    painter: &Painter,
     rect: Rect,
     camera: &Camera,
     project: &Project,
@@ -163,7 +163,6 @@ pub(crate) fn paint(
     if project.buses().is_empty() && project.bus_entries().is_empty() && !drawing {
         return;
     }
-    let painter = ui.painter_at(rect);
     let tokens = Tokens::drawing();
     let screen = |point: Point| camera.screen(point, rect);
     let heavy = theme::SCHEMATIC_SYMBOL_STROKE * 3.0;
@@ -185,7 +184,7 @@ pub(crate) fn paint(
         let item = Item::Bus(bus.id);
         let points: Vec<_> = bus.points.iter().map(|&p| screen(shift(item, p))).collect();
         if moved(item) {
-            preview_style::hatched_polyline(&painter, &points, false, heavy, color(item));
+            preview_style::hatched_polyline(painter, &points, false, heavy, color(item));
         } else {
             line(points, Stroke::new(heavy, color(item)));
         }
@@ -195,7 +194,7 @@ pub(crate) fn paint(
         let (a, b) = (shift(item, entry.at), shift(item, entry.wire_end()));
         let ends = [screen(a), screen(b)];
         if moved(item) {
-            preview_style::hatched_segment(&painter, ends, theme::SCHEMATIC_SYMBOL_STROKE, color(item));
+            preview_style::hatched_segment(painter, ends, theme::SCHEMATIC_SYMBOL_STROKE, color(item));
         } else {
             line(ends.to_vec(), Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color(item)));
         }
@@ -219,7 +218,7 @@ pub(crate) fn paint(
             let mut tail = points[points.len() - 1..].to_vec();
             extend(&mut tail, to);
             let tail: Vec<_> = tail.into_iter().map(screen).collect();
-            preview_style::hatched_polyline(&painter, &tail, false, heavy, tokens.accent);
+            preview_style::hatched_polyline(painter, &tail, false, heavy, tokens.accent);
         }
         (Some(Tool::Bus { points, .. }), Some(to)) if !points.is_empty() => {
             let mut chain = points.clone();
@@ -227,7 +226,7 @@ pub(crate) fn paint(
             painter.add(egui::Shape::line(chain.into_iter().map(screen).collect(), Stroke::new(heavy, tokens.accent)));
         }
         (Some(Tool::BusEntry { direction, .. }), Some(at)) if hatch => {
-            preview_style::hatched_segment(&painter, [screen(at), screen(entry_end(at, *direction))], theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent);
+            preview_style::hatched_segment(painter, [screen(at), screen(entry_end(at, *direction))], theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent);
         }
         (Some(Tool::BusEntry { direction, .. }), Some(at)) => {
             painter.line_segment([screen(at), screen(entry_end(at, *direction))], Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent));
@@ -584,7 +583,7 @@ mod tests {
                 let paper = pcbcraft_chrome::paper::Appearance { canvas: other, surround, paper: None };
                 let surface = |x_nm| crate::schematic_canvas::surface_at(project, Point { x_nm, y_nm: 0 }, paper);
                 assert_eq!([surface(0), surface(25_400_000)], [surround, other], "the bus crosses the page edge");
-                paint(ui, ui.max_rect(), &Camera::default(), project, None, None, None, paper, false);
+                paint(&ui.painter_at(ui.max_rect()), ui.max_rect(), &Camera::default(), project, None, None, None, paper, false);
             });
             h.run();
             let lines = h.output().shapes.iter().filter_map(|shape| match &shape.shape {
@@ -629,7 +628,7 @@ mod tests {
         let tool = Tool::Bus { revision: session.revision(), points: vec![p(-2, 0), p(-1, 0)] };
         let render = |hatch: bool| {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                paint(ui, rect, &camera, &project, Some(&tool), Some(p(1, 0)), None, Default::default(), hatch);
+                paint(&ui.painter_at(rect), rect, &camera, &project, Some(&tool), Some(p(1, 0)), None, Default::default(), hatch);
             });
             output.textures_delta.clear();
             output.shapes.into_iter().map(|clipped| clipped.shape).collect::<Vec<_>>()

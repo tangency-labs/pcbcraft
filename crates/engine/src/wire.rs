@@ -330,20 +330,23 @@ impl Project {
             })
         };
         let ends = terminals.map(WireEndpoint::Terminal);
-        let connectivity = self.connectivity();
+        let connectivity = crate::phase_timing::timed("connectivity", || self.connectivity());
         let own: BTreeSet<_> = ends.iter().filter_map(|end| connectivity.net_index_for_endpoint(*end)).collect();
         let foreign = |end: WireEndpoint| !ends.contains(&end) && connectivity.net_index_for_endpoint(end).is_none_or(|net| !own.contains(&net));
         // Contacts already at either end exist before this wire; only the route can add new ones.
-        let points: Vec<_> = self
-            .symbols
-            .iter()
-            .flat_map(|symbol| symbol.terminals().into_iter().map(WireEndpoint::Terminal).zip(symbol.pins()))
-            .chain(self.hierarchy_endpoints())
-            .filter(|(end, at)| near(&[*at]) && foreign(*end) && *at != a && *at != b)
-            .map(|(_, at)| at)
-            .collect();
-        let routes: Vec<_> =
-            self.wires.iter().filter(|wire| foreign(wire.endpoints[0])).map(|wire| self.wire_path(wire)).filter(|route| near(route)).collect();
+        let (points, routes) = crate::phase_timing::timed("obstacles", || {
+            let points: Vec<_> = self
+                .symbols
+                .iter()
+                .flat_map(|symbol| symbol.terminals().into_iter().map(WireEndpoint::Terminal).zip(symbol.pins()))
+                .chain(self.hierarchy_endpoints())
+                .filter(|(end, at)| near(&[*at]) && foreign(*end) && *at != a && *at != b)
+                .map(|(_, at)| at)
+                .collect();
+            let routes: Vec<_> =
+                self.wires.iter().filter(|wire| foreign(wire.endpoints[0])).map(|wire| self.wire_path(wire)).filter(|route| near(route)).collect();
+            (points, routes)
+        });
         let clear = |path: &[Point]| {
             points.iter().all(|at| !path_contains_point(path, *at))
                 && routes.iter().all(|route| {
@@ -352,7 +355,8 @@ impl Project {
                         && path.windows(2).all(|leg| route.windows(2).all(|other| heal::overlap(leg, other).is_none()))
                 })
         };
-        if clear(&wire_path(&Wire { ordinal: 0, endpoints: ends, bends: None, locked: false }, a, b)) {
+        if crate::phase_timing::timed("derived_check", || clear(&wire_path(&Wire { ordinal: 0, endpoints: ends, bends: None, locked: false }, a, b)))
+        {
             return Ok(None);
         }
         let mut detours: Vec<_> = detours

@@ -4,7 +4,7 @@ use crate::{
     Dialog, PcbApp, ViewInput,
     schematic_canvas::{Camera, Click, Tool},
 };
-use egui::{Key, Modifiers, Pos2, Rect, Response, Ui};
+use egui::{Key, Modifiers, Painter, Pos2, Rect, Response, Ui};
 use pcbcraft_chrome::{MenuItem, Tokens, shell, units};
 use pcbcraft_engine::{
     Project, SheetTarget,
@@ -186,7 +186,7 @@ fn stroke_paths(painter: &egui::Painter, paths: &[Vec<Point>], to_screen: impl F
 /// Paint committed notes and the placement preview with the stroke font used everywhere else.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
-    ui: &Ui,
+    painter: &Painter,
     rect: Rect,
     camera: &Camera,
     project: &Project,
@@ -196,12 +196,11 @@ pub(super) fn paint(
     hatch_unconfirmed_previews: bool,
     preview_selection: bool,
 ) {
-    let painter = ui.painter_at(rect);
     let tokens = Tokens::drawing();
     let scale = camera.unit_step() / GRID_NM as f32;
     let draw = |text: &Text, ink, hatched: bool| {
         let projected = text.resolved(project);
-        let lettering = lettering(ui.ctx(), &projected);
+        let lettering = lettering(painter.ctx(), &projected);
         let width = (lettering.stroke_nm as f32 * scale).max(pcbcraft_chrome::authoring::MIN_DRAWING_STROKE);
         if hatched {
             let mut text_bounds = Rect::NOTHING;
@@ -211,10 +210,10 @@ pub(super) fn paint(
                 }
             }
             if text_bounds.is_finite() {
-                pcbcraft_chrome::preview_style::hatched_rect(&painter, text_bounds.expand(3.0), ink, false);
+                pcbcraft_chrome::preview_style::hatched_rect(painter, text_bounds.expand(3.0), ink, false);
             }
         }
-        stroke_paths(&painter, &lettering.paths, |p| camera.screen(p, rect), width, ink);
+        stroke_paths(painter, &lettering.paths, |p| camera.screen(p, rect), width, ink);
     };
     for text in project.texts() {
         let is_selected = selected.texts.contains(&text.object_id());

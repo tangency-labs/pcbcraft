@@ -781,6 +781,9 @@ fn mixed_pane_close_buttons_preserve_the_surviving_view() {
                 let camera = h.state().views.view(remaining).unwrap().camera.screen(origin, egui::Rect::ZERO);
                 let before = h.state().session.inspect();
                 let path = h.state().views.view(closed).unwrap().sheet_path(&h.state().session).unwrap();
+                let header = h.get_by_label(&path).rect();
+                h.hover_at(header.center());
+                h.run();
                 click(&mut h, &format!("Close view {path}"));
                 assert!(h.state().views.view(closed).is_none(), "size={size:?} focused={focused:?} closed={closed:?}");
                 assert_eq!(h.state().views.active.id(), remaining);
@@ -962,7 +965,7 @@ fn footprint_rotation_follows_the_screen_in_both_board_views() {
             h.run();
             assert_eq!(placement(&h)["rotation"], 0, "Shift+R reverses R");
             assert!((pad_direction(&h) - initial).length() < 0.01);
-            click(&mut h, "Rotate selected footprint or text counterclockwise");
+            click(&mut h, "Rotate selected footprint, text or circular tracks counterclockwise");
             assert_eq!(placement(&h)["rotation"], if flipped { 270 } else { 90 });
             let before_move = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
             h.hover_at(origin);
@@ -1166,7 +1169,7 @@ fn footprint_hotkeys_and_ribbon_preserve_exact_quarter_turns() {
     assert_eq!(changed["y_nm"], 1_270_000);
     assert_eq!(changed["rotation"], 90);
     for _ in 0..3 {
-        click(&mut h, "Rotate selected footprint or text counterclockwise");
+        click(&mut h, "Rotate selected footprint, text or circular tracks counterclockwise");
     }
     assert_eq!(placement(&h)["rotation"], 0);
     let center = board_point(&h, Point { x_nm: -2_540_000, y_nm: 1_270_000 });
