@@ -19,7 +19,7 @@ impl NativePicker {
     }
 
     fn id() -> Id {
-        Id::new("pcbcraft-native-file-pickers")
+        Id::unique("pcbcraft-native-file-pickers")
     }
 }
 
