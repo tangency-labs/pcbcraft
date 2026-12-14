@@ -891,6 +891,16 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             }
         }
     }
+    // Whether a via at the route's end meets a pad, via, track or arc on its new layer. The checks
+    // above refuse copper of any other net there.
+    let end_joins = [0, 1].map(|member: usize| {
+        via_pairs.last().filter(|via| via.at == last).is_some_and(|via| {
+            let land = PadContour::capsule(via.centers[member], via.centers[member], via_radius);
+            query.objects().iter().any(|object| {
+                !object.mechanical && object.kind != clearance::ObjectKind::Other && object.layers.contains(&via.to) && object.contour.touches(&land)
+            })
+        })
+    });
     drop(query);
 
     // The candidate: both members' tracks in path order, positive first, then the arcs and vias.
@@ -946,8 +956,11 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     for (a, b) in rounded.arcs[0].iter().zip(&rounded.arcs[1]).take(rounded.shared) {
         coupled_gaps.push(curve(a)?.gap(&curve(b)?));
     }
-    // The barrel of a via pair that the route ends on joins no copper on its other layer yet.
-    let barrel_nm = via_pairs.iter().filter(|via| via.at < last).try_fold(0_i64, |total, via| via.barrel_nm.map(|barrel| total + barrel));
+    // Via barrels in use: every one except that of a via at the route's end which joins no copper.
+    let barrel_nm = |member: usize| {
+        let mut used = via_pairs.iter().filter(|via| via.at < last || end_joins[member]);
+        used.try_fold(0_i64, |total, via| via.barrel_nm.map(|barrel| total + barrel))
+    };
     let board = source.target.board;
     let report_member = |index: usize, target: &Value| {
         let member = &members[index];
@@ -955,6 +968,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         let saved_nm = rounded.saved_nm[index];
         let [start_saved_nm, end_saved_nm, own_saved_nm] = own_saved_nm(index);
         let length_nm = (geometry::path_length(&plan.points) - saved_nm).round() as i64;
+        let barrel_nm = barrel_nm(index);
         json!({
             "net": member.net,
             "name": member.name,
