@@ -109,11 +109,13 @@ struct Checked {
     errors: usize,
     warnings: usize,
     lines: Vec<String>,
+    /// Remarks that are not findings, printed after the list however long it is.
+    notes: Vec<String>,
     report: Value,
 }
 
 impl Checked {
-    /// The heading with both counts, then the first [`PRINTED`] findings.
+    /// The heading with both counts, the first [`PRINTED`] findings, then the notes.
     fn summary(&self, title: &str) -> String {
         let mut text = format!("{title}: {}, {}\n", counted(self.errors, "error"), counted(self.warnings, "warning"));
         for line in self.lines.iter().take(PRINTED) {
@@ -122,6 +124,9 @@ impl Checked {
         let hidden = (self.errors + self.warnings).saturating_sub(self.lines.len().min(PRINTED));
         if hidden > 0 {
             let _ = writeln!(text, "  {hidden} more; use --json for the full report");
+        }
+        for note in &self.notes {
+            let _ = writeln!(text, "  note: {note}");
         }
         text
     }
@@ -271,14 +276,14 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
         add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
     }
     found.sort_by_key(|(severity, _)| *severity != "error");
-    if let Some(unchecked) = ratings.map(|report| report.total_not_checked).filter(|count| *count > 0) {
-        found.push(("note", format!("note: voltage rating not checked for {}", counted(unchecked, "part"))));
-    }
+    let unchecked = ratings.map_or(0, |report| report.total_not_checked);
+    let notes = if unchecked > 0 { vec![format!("voltage rating not checked for {}", counted(unchecked, "part"))] } else { Vec::new() };
     let errors = report.total_errors();
     Ok(Checked {
         errors,
         warnings: report.total_findings.saturating_sub(errors),
         lines: found.into_iter().map(|(_, line)| line).collect(),
+        notes,
         report: reply["erc_report"].take(),
     })
 }
@@ -318,7 +323,7 @@ fn design(session: &mut Session, complete: bool) -> Result<Checked, String> {
     }
     let lines = violations.iter().take(PRINTED).map(violation_line).collect();
     report["violations"] = Value::Array(violations);
-    Ok(Checked { errors: total, warnings: 0, lines, report })
+    Ok(Checked { errors: total, warnings: 0, lines, notes: Vec::new(), report })
 }
 
 /// One design-check finding: its kind, message and board position.
