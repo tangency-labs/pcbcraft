@@ -15,7 +15,7 @@ use crate::{
         clipboard::BoardSelection,
         track::{DraggedTracks, Track, Via},
         transform::PlannedMove,
-        view::BoardTarget,
+        view::{BoardTarget, BoardView},
     },
     clipboard::transformed,
     schematic::{Point, wiring::parse_id},
@@ -93,25 +93,29 @@ fn invalid(message: impl ToString) -> CommandError {
 struct Nets {
     /// Each placement's pads in footprint order.
     pads: BTreeMap<u64, Vec<Option<usize>>>,
-    /// Tracks, arcs and vias that lie on exactly one net.
+    /// Tracks, arcs and vias that join exactly one net.
     copper: BTreeMap<Uuid, usize>,
     /// How many pads each net has on the board.
     pad_count: BTreeMap<usize, usize>,
 }
 
 impl Nets {
-    fn new(geometry: &BoardGeometry) -> Self {
+    /// Pads count by the net assigned to them, so copper that crosses an open pad does not give
+    /// it one. Copper counts by the net of everything it joins.
+    fn new(view: BoardView<'_>, geometry: &BoardGeometry) -> Self {
         let mut nets = Self { pads: BTreeMap::new(), copper: BTreeMap::new(), pad_count: BTreeMap::new() };
-        for object in geometry.items.iter().filter(|object| !object.mechanical) {
-            let net = if let [net] = object.intended_nets[..] { Some(net) } else { None };
-            if object.kind == ObjectKind::Pad {
-                let Some(footprint) = object.name.split_once(':').and_then(|(id, _)| parse_id(id, "footprint-")) else { continue };
-                nets.pads.entry(footprint).or_default().push(net);
-                if let Some(net) = net {
-                    *nets.pad_count.entry(net).or_default() += 1;
-                }
-            } else if let (Some(net), Ok(id)) = (net, Uuid::parse_str(&object.name)) {
-                nets.copper.insert(id, net);
+        let lands = super::super::track::lands(view);
+        let assigned = super::super::via_nets::node_membership(view.project(), &lands, &[], &[], &view.project().board_intent_memberships());
+        for (land, net) in lands.iter().zip(assigned) {
+            let Some(footprint) = parse_id(&land.key.0, "footprint-") else { continue };
+            nets.pads.entry(footprint).or_default().push(net);
+            if let Some(net) = net {
+                *nets.pad_count.entry(net).or_default() += 1;
+            }
+        }
+        for object in geometry.items.iter().filter(|object| !object.mechanical && object.kind != ObjectKind::Pad) {
+            if let ([net], Ok(id)) = (&object.intended_nets[..], Uuid::parse_str(&object.name)) {
+                nets.copper.insert(id, *net);
             }
         }
         nets
@@ -246,7 +250,7 @@ impl Session {
         let requests: Vec<Request> = serde_json::from_value(params["targets"].clone()).map_err(|error| invalid(format!("targets: {error}")))?;
 
         let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?;
-        let nets = Nets::new(&geometry);
+        let nets = Nets::new(view, &geometry);
         let (graph, _, by_footprint) = accepted_graph(project)?;
         let class = |id: u64| by_footprint.get(&id).map(|&part| graph.parts[part].class);
         let mut taken = source.clone();
