@@ -592,6 +592,9 @@ impl PcbApp {
             Dialog::ArtworkImport(edit) => {
                 self.views.bind(edit.view);
             }
+            Dialog::TestPoints(edit) => {
+                self.views.bind(edit.view);
+            }
             Dialog::ViaZoneNet(choice) => {
                 self.views.bind(choice.source().view());
             }
