@@ -14,15 +14,19 @@
 //! body style than the normal one. Buses, bus entries and bus labels join no net and are drawn
 //! after the wiring. The finished project
 //! is checked against KiCad's nets, worked out from the file alone. Sheet text and text boxes
-//! become text notes, one per KiCad text. Drawings and other appearance the native model doesn't hold
-//! are left out and listed in the [`Report`].
+//! become text notes, one per KiCad text, and graphic lines and rectangles become drawings (see
+//! [`drawings`]). Other drawings and appearance the native model doesn't hold are left out and
+//! listed in the [`Report`].
 
 pub mod board;
 mod buses;
+mod drawings;
 pub mod hierarchy;
 mod notes;
 pub mod project_settings;
+pub mod symbol_library;
 mod symbols;
+mod text_variables;
 mod wiring;
 
 #[cfg(test)]
@@ -318,13 +322,22 @@ fn at(p: Point) -> Value {
 /// can't be read or imported exactly; nothing outside the returned value changes either way.
 /// New IDs are seeded by `name` and `text`, so the same input gives the same project.
 pub fn import(text: &str, name: &str) -> Result<Imported, CommandError> {
+    import_with_settings(text, name, None)
+}
+
+/// Import a flat schematic with optional project settings. Electrical variables must be
+/// verifiable from explicitly declared project variables; unsupported contexts are refused.
+pub fn import_with_settings(text: &str, name: &str, settings: Option<&Value>) -> Result<Imported, CommandError> {
     if text.len() > MAX_TEXT_BYTES {
         return Err(CommandError::CapExceeded(format!("A KiCad schematic may be at most {} MiB.", MAX_TEXT_BYTES >> 20)));
     }
     let _ids = crate::id_entropy::SeededScope::new(&[b"kicad-schematic", name.as_bytes(), text.as_bytes()]);
     let schematic =
         pcbcraft_kicad::read_schematic(text).map_err(|e| CommandError::InvalidParams(format!("The KiCad schematic can't be read: {e}")))?;
-    import_sheet(schematic, name, None, &[], &mut PlacementState::default()).map(|(imported, _)| imported).map_err(Blocked::into_error)
+    text_variables::validate_source(&schematic, settings, true)?;
+    let (mut imported, _) = import_sheet(schematic, name, None, &[], &mut PlacementState::default()).map_err(Blocked::into_error)?;
+    text_variables::finish(&mut imported, settings)?;
+    Ok(imported)
 }
 
 type SheetNets = BTreeSet<BTreeSet<hierarchy::Contact>>;
@@ -399,7 +412,6 @@ fn import_sheet(
     // check, none of which they take part in.
     let bus_plan = buses::plan(&mut schematic, &interface_labels, &sheet_pins, &mut refusals);
     refuse_unsupported(&schematic, &mut refusals);
-    report.add("sheet drawings left out", schematic.graphics.len());
 
     // Convert each library symbol a placed symbol uses, under a distinct native ID.
     let mut converted: BTreeMap<&str, symbols::Converted> = BTreeMap::new();
@@ -519,6 +531,8 @@ fn import_sheet(
     builder.wire(&schematic, &segments, &placed, &converted, &pins, &bus_plan.entry_wire_ends(), &mut report)?;
     let room = crate::sheet_text::MAX_TEXTS.saturating_sub(builder.project()?.texts().len());
     builder.notes(&notes::notes(&schematic.texts, &schematic.text_boxes, room, &mut report))?;
+    let room = crate::sheet_graphics::MAX_GRAPHICS.saturating_sub(builder.project()?.graphics().len());
+    builder.drawings(&drawings::drawings(&schematic.graphics, room, &mut report))?;
     builder.buses(&bus_plan, &mut report)?;
     builder.page(schematic.paper.as_ref(), &mut report)?;
     let project = builder.session.snapshot().ok_or_else(|| CommandError::InvalidParams("the imported project is missing".into()))?;
@@ -951,6 +965,16 @@ impl Builder {
         }
         self.high = self.session.project().map_or(0, Project::highest_id);
         self.session.apply(id, &params).map(|_| ()).map_err(step(what))
+    }
+
+    /// Draw each line and rectangle, in order. [`drawings::drawings`] already left out what the
+    /// sheet can't take.
+    fn drawings(&mut self, drawings: &[crate::sheet_graphics::SheetGraphic]) -> Result<(), CommandError> {
+        for drawing in drawings {
+            let params = json!({"shape": drawing.shape, "stroke_width_nm": drawing.stroke_width_nm, "style": drawing.style});
+            self.apply(crate::sheet_graphics::ADD, params, "drawing a line or rectangle")?;
+        }
+        Ok(())
     }
 
     /// Place each note, in order. [`notes::notes`] already left out what the sheet can't take.

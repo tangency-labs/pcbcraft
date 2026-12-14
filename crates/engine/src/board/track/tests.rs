@@ -20,7 +20,7 @@ fn pad_contours_test_contact_with_round_track_ends() {
             role_membership: None,
             plated_slot: None,
             group: 0,
-            asymmetric_drill: None,
+            round_drill: None,
             center: Point { x_nm: 0, y_nm: 0 },
             shape: shape.clone(),
             analytic: None,

@@ -915,6 +915,9 @@ fn ratsnest_class_filters_net_inspector_all_and_deleted_class_cleanup() {
     assert_eq!(h.get_by_label("Show ratsnest for NA").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
     assert_eq!(h.get_by_label("Show ratsnest for NB").accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
 
+    assert!(h.get_by_label("Show ratsnest for NB").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Show ratsnest for NA").accesskit_node().is_disabled());
+
     // Also hide NA via per-net filter: combined count becomes 2 of 2 and both eyes show hidden.
     h.state_mut().run_window_command(&ctx, "view.set_ratsnest_net", &json!({"view":view_id,"action":"hide","net":na})).unwrap();
     h.run();
@@ -954,4 +957,94 @@ fn ratsnest_class_filters_net_inspector_all_and_deleted_class_cleanup() {
     let inspected = crate::window_commands::inspect_editor(h.state());
     let view_entry = inspected["views"].as_array().unwrap().iter().find(|v| v["id"] == view_id).unwrap();
     assert!(view_entry["board"]["ratsnest_classes"]["colors"].get(ephemeral_class.to_string()).is_none());
+
+    click(&mut h, "View");
+    click(&mut h, "Toggle Net Inspector");
+    h.state_mut().run_window_command(&ctx, "view.set_ratsnest_class", &json!({"view":view_id,"action":"hide","class":gnd_class})).unwrap();
+    let settings = &mut h.state_mut().views.active.board.ratsnest_classes;
+    for i in 1..crate::editor_view::MAX_RATSNEST_CLASSES {
+        settings.set_color(Uuid::from_u128(i as u128), Some([0, 1, 2])).unwrap();
+    }
+    assert!(settings.set_color(gnd_class, Some([0, 0, 255])).is_err());
+    h.state_mut().run_window_command(&ctx, "view.set_ratsnest_class_color", &json!({"view":view_id,"class":gnd_class,"color":"#0000FF"})).unwrap();
+    h.run();
+    let settings = &h.state().views.active.board.ratsnest_classes;
+    assert_eq!(settings.colors_hex().len(), 2);
+    assert_eq!(settings.class_color(signal_class), Some(red));
+    assert_eq!(settings.class_color(gnd_class), Some(egui::Color32::BLUE));
+    assert!(settings.hides_class(gnd_class));
+    let at = nets.iter().find(|row| row.0 == nb).unwrap().2;
+    let screen = h.state().views.active.camera.screen(at, h.get_by_label("PCB canvas").rect());
+    super::tool_modes::right_click(&mut h, screen);
+    h.get_by_label("Ratsnest for NB hidden by class filter");
+    assert!(h.query_by_label("Hide ratsnest for NB").is_none());
+    assert!(h.query_by_label("Show only ratsnest for NB").is_none());
+    click(&mut h, "Show all ratsnest");
+    assert!(!h.state().views.active.board.ratsnest_classes.hides_class(gnd_class));
+}
+
+#[test]
+fn route_from_coincident_bottom_pad_updates_only_the_snapped_net() {
+    let (mut h, _) = two_nets();
+    let footprints = |h: &Harness<'_, PcbApp>| {
+        let p = h.state().session.project().unwrap();
+        p.board_view(p.board_target().unwrap()).unwrap().footprints().map(|fp| fp.into_owned()).collect::<Vec<_>>()
+    };
+    let before = footprints(&h);
+    for fp in &before[2..] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint":fp.id,"x_nm":fp.position.x_nm,"y_nm":0,"rotation":180,"side":"back","expected_revision":revision}),
+        );
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    }
+    h.run();
+    click(&mut h, "Expand Board layers");
+    click(&mut h, "Set active layer Bottom");
+    // Only the back net is visible: recomputing the front net would leave its airwire on screen.
+    let front = ratsnest_nets(&mut h).into_iter().find(|row| row.1 == "NA").unwrap().0;
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_ratsnest_net", &json!({"view":view,"action":"hide","net":front})).unwrap();
+    h.run();
+    assert_eq!(airwires(&h).len(), 1);
+    let fps = footprints(&h);
+    let pad = |i: usize| fps[i].pads.iter().find(|p| p.number == "2").unwrap();
+    assert_eq!(pad(0).center, pad(2).center);
+    assert_ne!(pad(0).net_membership, pad(2).net_membership);
+    let rect = h.get_by_label("PCB canvas").rect();
+    let start = h.state().views.active.camera.screen(pad(2).center, rect);
+    let end = h.state().views.active.camera.screen(pad(3).center, rect);
+    h.key_press(Key::X);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.run();
+    assert!(
+        matches!(h.state().views.active.board.tracks.route_contact(), Some(crate::board_appearance::RouteContact::Pad { membership, .. }) if *membership == pad(2).net_membership)
+    );
+    h.hover_at(end);
+    h.run_steps(60);
+    assert!(airwires(&h).is_empty());
+}
+
+/// Board branches use the same active layer and net highlight as the PCB panels.
+#[test]
+fn board_tree_changes_layer_and_highlight_without_edits() {
+    let (mut h, _) = two_nets();
+    let before = h.state().session.snapshot().unwrap();
+    click(&mut h, "Expand Board layers");
+    let board = before.board_view(before.board_target().unwrap()).unwrap();
+    let layer = board.layers().into_iter().find(|l| l.name == "Bottom").unwrap();
+    click(&mut h, "Set active layer Bottom");
+    assert_eq!(h.state().views.active.board.active_layer, Some(layer.id.to_string()));
+    click(&mut h, "Collapse Board layers");
+    click(&mut h, "Expand Nets");
+    let member = board.footprints().flat_map(|fp| fp.pads.into_iter()).find_map(|pad| pad.net_membership).unwrap();
+    let name = board.net_membership_name(member).unwrap();
+    click(&mut h, &format!("Highlight net {name}"));
+    assert_eq!(h.state().views.net_probe.as_ref().unwrap().board_membership, Some(member));
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }

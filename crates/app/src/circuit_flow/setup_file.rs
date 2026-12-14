@@ -104,12 +104,43 @@ fn import() -> Result<Outcome, String> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err("The simulation setup exceeds 64 KiB.".into());
     }
-    let setup: Saved = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    parse(&bytes).map(|setup| Outcome::Imported(Box::new(setup)))
+}
+
+/// Decode a supported standalone setup and require a sheet identity for the current version.
+fn parse(bytes: &[u8]) -> Result<Saved, String> {
+    let setup: Saved = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     if !matches!(setup.format.as_str(), SHEET_FORMAT | PIN_CURRENT_FORMAT | FORMAT | SINGLE_SOURCE_FORMAT) {
         return Err(format!("Unsupported simulation setup format {}.", setup.format));
     }
     if setup.format == SHEET_FORMAT && setup.sheet.is_none() {
         return Err("The simulation setup is missing its schematic sheet.".into());
     }
-    Ok(Outcome::Imported(Box::new(setup)))
+    Ok(setup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Earlier standalone formats can omit fields introduced in later versions.
+    #[test]
+    fn legacy_simulation_setup_versions_keep_their_analysis_and_probes() {
+        for (format, probe) in [
+            (SINGLE_SOURCE_FORMAT, json!({"anchor":{"Wire":"wire-1"},"reading":{"Voltage":"out"}})),
+            (FORMAT, json!({"anchor":{"WirePoint":{"id":"wire-1","at":{"x_nm":0,"y_nm":0}}},"reading":{"Voltage":"out"}})),
+            (
+                PIN_CURRENT_FORMAT,
+                json!({"anchor":{"Pin":{"symbol":"symbol-1","number":"1"}},"reading":{"PinCurrent":{"symbol":"symbol-1","number":"1"}}}),
+            ),
+        ] {
+            let setup = json!({"format":format,"project":"legacy","setup":{"stop_ms":10},"probes":[probe]});
+            let decoded = parse(&serde_json::to_vec(&setup).unwrap()).unwrap();
+            assert_eq!(decoded.setup.stop_ms, 10.0);
+            assert_eq!(decoded.setup.start_ms, Setup::default().start_ms);
+            assert!(decoded.sheet.is_none());
+            assert_eq!(serde_json::to_value(&decoded.probes).unwrap(), setup["probes"]);
+        }
+    }
 }

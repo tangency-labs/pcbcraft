@@ -57,3 +57,22 @@ hole whose drill is offset from its pad and a via ending on an inner layer the
 board doesn't have, and a text box an import leaves out. The second adds two
 footprints that hold only a silkscreen line: one whose reference no schematic
 part has, and one with an empty reference.
+
+The symbol library fixtures were written for PCBcraft from KiCad's published
+[symbol library format documentation](https://dev-docs.kicad.org/en/file-formats/sexpr-symbol-lib/).
+Their symbols and artwork are original. `symbols-kicad6.kicad_sym` was written
+by hand in KiCad 6 form (file format `20211014`). KiCad CLI 10.0.8 was run as a
+black box to save it as `symbols-kicad10.kicad_sym`, with
+`kicad-cli sym upgrade --force -o symbols-kicad10.kicad_sym symbols-kicad6.kicad_sym`,
+and as the unpacked `symbols-kicad10.kicad_symdir`, by giving an existing
+`.kicad_symdir` folder as the output. Both are committed as KiCad wrote them,
+with CRLF line endings; the hand-written files use LF.
+KiCad refuses to load a library with a broken `extends`, so
+`symbols-broken.kicad_sym` was written by hand and KiCad didn't save it.
+
+| File | What it exercises |
+| --- | --- |
+| `symbols-kicad6.kicad_sym` | A resistor with datasheet, `ki_description`, keywords and footprint filters; a symbol extending it with its own value and footprint, and one extending that with its own keywords; a two-unit gate with shared supply pins in unit 0 and an alternate body that connects alike; a power symbol; a symbol with a hidden power input |
+| `symbols-kicad10.kicad_sym` | The same resaved by KiCad 10: symbols sorted by name, `ki_description` turned into `Description`, the gate's `(body_styles demorgan)` added, and derived symbols' keywords and footprint filters written as their parents' |
+| `symbols-kicad10.kicad_symdir/` | The same as an unpacked library, one file per symbol, with `extends` across files |
+| `symbols-broken.kicad_sym` | A symbol extending one that isn't there, two symbols extending each other, a symbol with an unknown unit item, a name used twice and an unknown top-level item |

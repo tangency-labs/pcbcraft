@@ -1,0 +1,101 @@
+use super::*;
+
+/// A point from millimetre-scaled whole nanometres.
+fn p(x_nm: i64, y_nm: i64) -> Point {
+    Point { x_nm, y_nm }
+}
+
+/// The signed perpendicular distance of `c` from the line through `a` and `b`.
+fn from_line(a: Point, b: Point, c: Point) -> f64 {
+    let d = direction(a, b);
+    let n = left_normal(d);
+    (c.x_nm - a.x_nm) as f64 * n.0 + (c.y_nm - a.y_nm) as f64 * n.1
+}
+
+/// Unwrap an offset track.
+fn track(offset: Offset) -> Vec<Point> {
+    match offset {
+        Offset::Track(points) => points,
+        other => panic!("expected a track, got {other:?}"),
+    }
+}
+
+/// A straight centerline offsets to two parallels exactly one half pitch either side; left is
+/// above (smaller y) a centerline drawn left to right.
+#[test]
+fn a_straight_centerline_offsets_to_two_parallels() {
+    let line = [p(0, 0), p(10_000_000, 0)];
+    assert_eq!(track(offset(&line, Side::Left, 200_000.)), vec![p(0, -200_000), p(10_000_000, -200_000)]);
+    assert_eq!(track(offset(&line, Side::Right, 200_000.)), vec![p(0, 200_000), p(10_000_000, 200_000)]);
+}
+
+/// A 90° bend made of two 45° corners keeps both tracks one half pitch from every centerline
+/// segment, inner and outer alike, so the tracks stay one pitch apart through the bend. Rounding
+/// only ever moves a vertex away from the centerline, never nearer.
+#[test]
+fn two_forty_five_degree_corners_keep_the_pitch_on_both_tracks() {
+    let line = [p(0, 0), p(10_000_000, 0), p(12_000_000, 2_000_000), p(12_000_000, 10_000_000)];
+    check_centerline(&line).unwrap();
+    let half = 225_000.;
+    let left = track(offset(&line, Side::Left, half));
+    let right = track(offset(&line, Side::Right, half));
+    for (segment, pair) in line.windows(2).enumerate() {
+        for (points, sign) in [(&left, 1.), (&right, -1.)] {
+            for end in [points[segment], points[segment + 1]] {
+                let distance = from_line(pair[0], pair[1], end) * sign;
+                assert!((half - 0.01..half + 1.5).contains(&distance), "segment {segment}: {distance} nm from the centerline");
+            }
+            assert!(is_octilinear(points[segment], points[segment + 1]) || segment == 1, "segment {segment} stays octilinear");
+        }
+        let apart = from_line(right[segment], right[segment + 1], left[segment]);
+        assert!((2. * half - 0.5..2. * half + 3.).contains(&apart), "segment {segment}: tracks {apart} nm apart");
+    }
+    // The outer track (left of a right-turning bend) is longer than the inner one.
+    assert!(path_length(&left) > path_length(&right));
+}
+
+/// A short segment between two corners that turn the same way leaves no room for the inner
+/// track; the refusal names the segment and the centerline length it would need.
+#[test]
+fn a_bend_too_tight_for_the_pitch_is_refused_with_the_length_needed() {
+    let line = [p(0, 0), p(10_000_000, 0), p(10_100_000, 100_000), p(10_100_000, 5_000_000)];
+    check_centerline(&line).unwrap();
+    let half = 200_000.;
+    let inner = offset(&line, Side::Right, half);
+    let Offset::TooTight { segment, length_nm, needed_nm } = inner else { panic!("expected a refusal, got {inner:?}") };
+    assert_eq!(segment, 1);
+    assert_eq!(length_nm, 141_421);
+    // Each 45° corner shortens the inner side by h·tan(22.5°).
+    let expected = 2. * half * (std::f64::consts::PI / 8.).tan();
+    assert!((needed_nm as f64 - expected).abs() <= 3., "{needed_nm} vs {expected}");
+    // The outer side fits on its own.
+    track(offset(&line, Side::Left, half));
+}
+
+/// Centerline refusals name the point or segment at fault.
+#[test]
+fn malformed_centerlines_are_refused() {
+    let off_grid = check_centerline(&[p(0, 0), p(10_000_000, 1_000_000)]).unwrap_err();
+    assert!(off_grid.contains("segment 0") && off_grid.contains("45°"), "{off_grid}");
+    let doubled = check_centerline(&[p(0, 0), p(0, 0), p(1, 0)]).unwrap_err();
+    assert!(doubled.contains("coincide"), "{doubled}");
+    let acute = check_centerline(&[p(0, 0), p(10, 0), p(0, 10)]).unwrap_err();
+    assert!(acute.contains("more than 90°") && acute.contains("point 1"), "{acute}");
+    let crossing = check_centerline(&[p(0, 0), p(10, 0), p(10, 10), p(5, 10), p(5, -5)]).unwrap_err();
+    assert!(crossing.contains("segments 0 and 3"), "{crossing}");
+    check_centerline(&[p(0, 0), p(10, 0), p(20, 0), p(30, 10)]).unwrap();
+}
+
+/// A fan from a pad off the track's axis takes the diagonal first so it joins the track
+/// straight on; a pad already on a 45° line takes one segment; a pad ahead of the join point,
+/// which would make the fan turn back, is refused.
+#[test]
+fn fans_join_their_track_with_the_smallest_turn() {
+    let east = (1., 0.);
+    assert_eq!(fan(p(0, 0), p(1_475_000, 800_000), east), Some(vec![p(0, 0), p(800_000, 800_000), p(1_475_000, 800_000)]));
+    let south = (0., 1.);
+    assert_eq!(fan(p(0, 0), p(1_475_000, 800_000), south), Some(vec![p(0, 0), p(675_000, 0), p(1_475_000, 800_000)]));
+    assert_eq!(fan(p(0, 0), p(500, 500), east), Some(vec![p(0, 0), p(500, 500)]));
+    assert_eq!(fan(p(7, 7), p(7, 7), east), Some(vec![p(7, 7)]));
+    assert_eq!(fan(p(2_000_000, 0), p(0, 0), east), None);
+}

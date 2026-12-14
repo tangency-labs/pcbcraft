@@ -514,3 +514,143 @@ fn a_pour_at_one_pad_does_not_make_an_unrouted_pad_ambiguous() {
     let path = &reply["route_length"]["path"];
     assert_eq!(path["status"], "not_connected", "{path}");
 }
+
+/// A board outline and one same-net zone as a 2 mm square centred on `at`, on the
+/// routed-path fixture. `selector` gets this session's `[front, back]` copper layers and
+/// returns the zone's `layer` or `layers` parameter, since layer IDs differ per session.
+/// Zones are left unpoured.
+fn routed_path_with_zone(selector: impl Fn(&[uuid::Uuid]) -> Value, at: Point) -> (Session, Value, Value, Value) {
+    let (mut session, from, to, target, _) = routed_path();
+    let selector = selector(&copper_layers(&session));
+    let board = view(&session).target.board;
+    let net: uuid::Uuid = target["net"].as_str().unwrap().parse().unwrap();
+    let edge = view(&session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    session
+        .apply(
+            crate::ADD_DRAWING,
+            &json!({"board":board,"layer":edge,"points":[
+                {"x_nm":-20_000_000,"y_nm":-20_000_000},{"x_nm":20_000_000,"y_nm":-20_000_000},
+                {"x_nm":20_000_000,"y_nm":20_000_000},{"x_nm":-20_000_000,"y_nm":20_000_000}],
+                "closed":true,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let mut params = json!({"board":board,"points":[
+        {"x_nm":at.x_nm - 1_000_000,"y_nm":at.y_nm - 1_000_000},{"x_nm":at.x_nm + 1_000_000,"y_nm":at.y_nm - 1_000_000},
+        {"x_nm":at.x_nm + 1_000_000,"y_nm":at.y_nm + 1_000_000},{"x_nm":at.x_nm - 1_000_000,"y_nm":at.y_nm + 1_000_000}],
+        "net":net,"expected_revision":session.revision()});
+    for (key, value) in selector.as_object().unwrap() {
+        params[key] = value.clone();
+    }
+    session.apply(crate::board::zones::ADD_ZONE, &params).unwrap();
+    (session, from, to, target)
+}
+
+/// The middle of the fixture path's bottom segment, which runs 3 mm below the pads.
+fn bottom_middle(session: &Session, from: &Value, to: &Value) -> Point {
+    let (a, b) = (center(session, from), center(session, to));
+    Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm - 3_000_000 }
+}
+
+/// The path report before any fill, after a refill and after Remove pours. Each later
+/// report must equal the first, so use it only where the fill leaves no gap at the path (see
+/// `outline_flags_a_path_the_completed_fill_leaves_clear` for one that does).
+fn path_across_fill_states(session: &mut Session, from: &Value, to: &Value, target: &Value) -> Value {
+    let board = view(session).target.board;
+    assert!(view(session).filled_zones().is_none(), "the zone starts unpoured");
+    let pending = measure(session, target, Some((from, to))).unwrap()["route_length"]["path"].clone();
+    session.apply(crate::REFILL_ZONES, &json!({"board":board})).unwrap();
+    assert!(view(session).completed_zone_fill().is_some(), "the refill completed");
+    let filled = measure(session, target, Some((from, to))).unwrap()["route_length"]["path"].clone();
+    assert_eq!(filled, pending, "a refill does not change the path report");
+    session.execute(crate::UNFILL_ZONES, &json!({})).unwrap();
+    let removed = measure(session, target, Some((from, to))).unwrap()["route_length"]["path"].clone();
+    assert_eq!(removed, pending, "removing pours does not change the path report");
+    pending
+}
+
+/// #1167: a path through a same-net zone is `ambiguous` before the zone is poured, not
+/// `measured` until a refill happens to run.
+#[test]
+fn zone_contact_is_ambiguous_with_or_without_a_fill() {
+    let (session, from, to, _, _) = routed_path();
+    let middle = bottom_middle(&session, &from, &to);
+    let (mut session, from, to, target) = routed_path_with_zone(|layers| json!({"layer": layers[0]}), middle);
+    let path = path_across_fill_states(&mut session, &from, &to, &target);
+    assert_eq!(path["status"], "ambiguous", "{path}");
+    assert!(path["reasons"][0].as_str().unwrap().contains("same-net zone"), "{path}");
+}
+
+/// A same-net zone the path does not touch leaves it `measured` in every fill state.
+#[test]
+fn zone_clear_of_the_path_is_measured_with_or_without_a_fill() {
+    let (mut session, from, to, target) = routed_path_with_zone(|layers| json!({"layer": layers[0]}), Point { x_nm: -18_000_000, y_nm: -18_000_000 });
+    let path = path_across_fill_states(&mut session, &from, &to, &target);
+    assert_eq!(path["status"], "measured", "{path}");
+}
+
+/// An outline stands in only on its zone's layers: a back-only zone over the top-layer path
+/// leaves it `measured`, and the same outline on both layers makes it `ambiguous`.
+#[test]
+fn zone_outline_counts_only_on_its_layers() {
+    let (session, from, to, _, _) = routed_path();
+    let middle = bottom_middle(&session, &from, &to);
+
+    let (mut session, from, to, target) = routed_path_with_zone(|layers| json!({"layer": layers[1]}), middle);
+    let path = path_across_fill_states(&mut session, &from, &to, &target);
+    assert_eq!(path["status"], "measured", "a back-only zone does not touch top copper: {path}");
+
+    let (mut session, from, to, target) = routed_path_with_zone(
+        |layers| {
+            // Zones list their layers in ascending ID order.
+            let mut both = [layers[0], layers[1]];
+            both.sort();
+            json!({"layers": both})
+        },
+        middle,
+    );
+    let path = path_across_fill_states(&mut session, &from, &to, &target);
+    assert_eq!(path["status"], "ambiguous", "a zone on both layers touches the top path: {path}");
+}
+
+/// #1167: the outline stand-in errs only towards `ambiguous`. A same-net zone whose outline
+/// covers the path's bottom segment but whose minimum island area exceeds the outline's own
+/// area keeps no fill: minimum-area removal drops an island whatever copper it touches. The
+/// path is `ambiguous` while unpoured, `measured` once that completed fill is current, and
+/// `ambiguous` again after Remove pours. With no area limit the same zone's fill touches the
+/// path (see `zone_contact_is_ambiguous_with_or_without_a_fill`), so the gap is the removal's.
+#[test]
+fn outline_flags_a_path_the_completed_fill_leaves_clear() {
+    use crate::board::{fill::RemovalReason, zones::Options};
+    let (session, from, to, _, _) = routed_path();
+    let middle = bottom_middle(&session, &from, &to);
+    // The 2 mm square outline encloses 4 mm², so a 5 mm² limit removes all of its fill.
+    let options = Options { min_island_area_nm2: 5_000_000_000_000, ..Options::default() };
+    let (mut session, from, to, target) = routed_path_with_zone(|layers| json!({"layer": layers[0], "options": options}), middle);
+    let board = view(&session).target.board;
+    let zone = view(&session).zones()[0].id;
+
+    assert!(view(&session).filled_zones().is_none(), "the zone starts unpoured");
+    let pending = measure(&mut session, &target, Some((&from, &to))).unwrap()["route_length"]["path"].clone();
+    assert_eq!(pending["status"], "ambiguous", "the outline covers the path: {pending}");
+    assert!(pending["reasons"][0].as_str().unwrap().contains("same-net zone"), "{pending}");
+
+    session.apply(crate::REFILL_ZONES, &json!({"board":board})).unwrap();
+    let (_, fill) = view(&session).completed_zone_fill().expect("the refill completed and is current");
+    let poured = fill.zones.iter().find(|filled| filled.id == zone).expect("the zone was filled");
+    assert!(poured.islands.is_empty(), "no island of the zone is retained");
+    assert!(!poured.removed.is_empty(), "the fill produced material and then removed it");
+    assert!(poured.removed.iter().all(|island| island.reason == RemovalReason::MinimumArea), "{:?}", poured.removed);
+    let y = middle.y_nm as f64;
+    assert!(
+        poured.removed.iter().any(|island| island.bounds_nm[1] <= y && y <= island.bounds_nm[3]),
+        "a removed island spanned the path segment: {:?}",
+        poured.removed
+    );
+    let filled = measure(&mut session, &target, Some((&from, &to))).unwrap()["route_length"]["path"].clone();
+    assert_eq!(filled["status"], "measured", "the completed fill leaves the path clear: {filled}");
+
+    session.execute(crate::UNFILL_ZONES, &json!({})).unwrap();
+    assert!(view(&session).completed_zone_fill().is_none(), "Remove pours leaves no current fill");
+    let removed = measure(&mut session, &target, Some((&from, &to))).unwrap()["route_length"]["path"].clone();
+    assert_eq!(removed, pending, "without a current fill the outline flags the path again");
+}

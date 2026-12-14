@@ -427,3 +427,99 @@ fn fabrication_review_refuses_pour_arcs_whose_radii_differ() {
     }
     assert!(read("X0Y1000003", "I-1000000J0").is_ok());
 }
+
+/// The artwork area of a layer whose polygon marks do not overlap.
+fn polygon_area(marks: &[Mark]) -> f64 {
+    marks
+        .iter()
+        .filter_map(|mark| match mark {
+            Mark::Polygon(vertices) => Some(vertices),
+            _ => None,
+        })
+        .map(|vertices| {
+            let edges = vertices.iter().zip(vertices.iter().cycle().skip(1));
+            edges.map(|(a, b)| a.x_nm as f64 * b.y_nm as f64 - a.y_nm as f64 * b.x_nm as f64).sum::<f64>().abs() / 2.
+        })
+        .sum()
+}
+
+/// A filled footprint circle is plotted as one sampled region, and the exported package reopens
+/// in Manufacturing with that fill intact, on either board side and beside a filled rectangle.
+#[test]
+fn filled_footprint_circle_survives_export_and_reopen() {
+    use crate::{Session, kicad_import};
+    let schematic = r#"(kicad_sch (version 20231120)
+      (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+        (symbol "R_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+      (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")))"#;
+    for (side, plot) in [("F", "-Silkscreen_Top.gbr"), ("B", "-Silkscreen_Bottom.gbr")] {
+        let board = format!(
+            r#"(kicad_pcb (version 20260206)
+              (gr_rect (start 0 0) (end 25 25) (layer "Edge.Cuts"))
+              (footprint "Test:Mark" (at 10 10) (layer "{side}.Cu") (property "Reference" "R1")
+                (pad "1" smd circle (at 0 0) (size 1 1) (layers "{side}.Cu" "{side}.Mask"))
+                (fp_circle (center 5 5) (end 6 5) (stroke (width 0) (type solid)) (fill solid) (layer "{side}.SilkS"))
+                (fp_rect (start -5 -5) (end -4 -4) (stroke (width 0) (type solid)) (fill solid) (layer "{side}.SilkS"))))"#
+        );
+        let imported = kicad_import::board::import(kicad_import::import(schematic, "Filled circle").unwrap(), &board).unwrap();
+        let mut session = Session::default();
+        session.open_snapshot(imported.project);
+        let outputs = session.project().unwrap().boards().next().unwrap().fabrication_outputs().unwrap();
+        let silk = outputs.iter().find(|output| output.name.ends_with(plot)).unwrap();
+        assert_eq!(silk.contents.matches("G36*").count(), 2, "one region per filled shape");
+
+        let review = Package::read(Archive::new(&outputs).unwrap().bytes()).unwrap();
+        let layer = review.layers.iter().find(|layer| layer.name == silk.name).unwrap();
+        // The 1 mm radius circle loses less than 0.1 % of its area to its 96 sides.
+        let expected = std::f64::consts::PI * 1e12 + 1e12;
+        let area = polygon_area(&layer.marks);
+        assert!((area - expected).abs() < 4e9, "{side}: {area} is not {expected}");
+        let covered = |x: f64, y: f64| layer.marks.iter().any(|mark| matches!(mark, Mark::Polygon(v) if inside(v, x, y)));
+        // Find the circle by its extent, so the check does not repeat the placement transform.
+        let circle = |x: f64, y: f64| covered(x, y) && covered(x + 0.9e6, y + 1.) && covered(x - 0.9e6, y + 1.) && covered(x + 1., y + 0.9e6);
+        let centres = [(15e6, -15e6), (15e6, -5e6), (5e6, -15e6), (5e6, -5e6)];
+        assert_eq!(centres.iter().filter(|(x, y)| circle(x + 10., y + 10.)).count(), 1, "{side}: the circle is filled to its edge");
+    }
+}
+
+/// Region contours up to the longest filled drawing are read with their whole interior; a longer
+/// one is refused.
+#[test]
+fn fabrication_review_reads_long_region_contours_up_to_the_drawing_limit() {
+    let circle = |sides: usize| {
+        let at = |index: usize| {
+            let angle = std::f64::consts::TAU * (index % sides) as f64 / sides as f64;
+            format!("X{}Y{}", (1e8 * angle.cos()).round() as i64, (1e8 * angle.sin()).round() as i64)
+        };
+        let draws: String = (1..=sides).map(|index| format!("{}D01*\n", at(index))).collect();
+        gerber("Legend,Top", &format!("%TA.AperFunction,Material*%\nG36*\n{}D02*\n{draws}G37*\n%TD.AperFunction*%\n", at(0)))
+    };
+    let limit = crate::board::drawing::MAX_FILLED_POINTS;
+    for sides in [63, 64, 96, limit] {
+        let review = Package::read(package(&[("silk.gbr", &circle(sides))]).bytes()).unwrap();
+        let angle = std::f64::consts::TAU / sides as f64;
+        let expected = sides as f64 / 2. * angle.sin() * 1e16;
+        let area = polygon_area(&review.layers[0].marks);
+        assert!((area / expected - 1.).abs() < 1e-6, "{sides} sides: {area} is not {expected}");
+    }
+    assert!(Package::read(package(&[("silk.gbr", &circle(limit + 1))]).bytes()).unwrap_err().contains("Unsupported Gerber region contour"));
+}
+
+/// A contour that crosses itself is refused at any length, with or without repeated points.
+#[test]
+fn fabrication_review_refuses_crossing_region_contours_of_any_length() {
+    let region = |points: &[(i64, i64)]| {
+        let draws: String = points[1..].iter().map(|(x, y)| format!("X{x}Y{y}D01*\n")).collect();
+        let (x, y) = points[0];
+        gerber("Legend,Top", &format!("%TA.AperFunction,Material*%\nG36*\nX{x}Y{y}D02*\n{draws}G37*\n%TD.AperFunction*%\n"))
+    };
+    let refused = |points: &[(i64, i64)]| Package::read(package(&[("silk.gbr", &region(points))]).bytes()).unwrap_err().contains("crossing edges");
+    // An uneven bow tie, so its signed area is not zero.
+    let mut padded = vec![(0, 0), (10_000_000, 10_000_000), (0, 10_000_000), (8_000_000, 0)];
+    padded.resize(70, (0, 0));
+    assert!(refused(&padded), "a short contour padded with repeated points");
+    // The same bow tie with its first leg split into 100 edges.
+    let mut long: Vec<_> = (0..=100).map(|step| (step * 100_000, step * 100_000)).collect();
+    long.extend([(0, 10_000_000), (8_000_000, 0), (0, 0)]);
+    assert!(refused(&long), "a long contour");
+}

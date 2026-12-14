@@ -113,7 +113,7 @@ fn lock_round_trips_and_unlocked_saves_keep_their_bytes() {
     assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), unlocked, "unlocking restores the earlier bytes");
 }
 
-/// The reader accepts a lock only in sheet/12, sheet/16 or sheet/17, which require one, and never an explicit false, so older builds refuse a
+/// The reader accepts a lock only in sheet/12, sheet/16, sheet/17 or sheet/20, which require one, and never an explicit false, so older builds refuse a
 /// locked sheet by its format; the legacy single document cannot save one.
 #[test]
 fn older_formats_refuse_wire_locks() {
@@ -211,7 +211,7 @@ fn locks_and_multi_line_notes_save_as_sheet_format_16() {
     };
     assert!(edit(&unlocked).unwrap_err().contains("wire locks"), "sheet/16 requires a locked wire");
     assert!(edit(&|v| v["texts"][0]["text"] = json!("First")).unwrap_err().contains("multi-line text notes"), "sheet/16 requires a line break");
-    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/18")).unwrap_err().contains("saved by a newer PCBCraft"));
+    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/21")).unwrap_err().contains("saved by a newer PCBCraft"));
 
     s.apply(
         crate::sheet_text::SET,
@@ -277,7 +277,7 @@ fn locks_beside_buses_save_as_sheet_format_17() {
         v.as_object_mut().unwrap().remove("buses");
     };
     assert!(edit(&both, &without_bus).unwrap_err().contains("requires a bus or bus entry"), "sheet/17 requires a bus record");
-    assert!(edit(&both, &relabel("pcbcraft-sheet/18")).unwrap_err().contains("saved by a newer PCBCraft"));
+    assert!(edit(&both, &relabel("pcbcraft-sheet/21")).unwrap_err().contains("saved by a newer PCBCraft"));
 
     set_locked(&mut s, &[&wire], false).unwrap();
     assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), bus_only, "unlocking writes sheet/15 and its earlier bytes");

@@ -3,9 +3,9 @@
 //! and live MCP clients do; the canvas only previews, picks and routes keys.
 use crate::{
     PcbApp, ViewInput, Workspace,
-    schematic_canvas::{Camera, Click, Tool},
+    schematic_canvas::{Camera, Click, Tool, surface_underlay},
 };
-use egui::{Key, Modifiers, Pos2, Rect, Response, Stroke, Ui};
+use egui::{Key, Modifiers, Painter, Pos2, Rect, Response, Stroke, Ui};
 use pcbcraft_chrome::{Tokens, theme};
 use pcbcraft_engine::{
     Project,
@@ -141,13 +141,24 @@ fn extend_capped(points: &mut Vec<Point>, at: Point) -> bool {
 }
 
 /// Paint buses heavy, entries as plain diagonal strokes, open bus and entry ends as small
-/// squares, a moved item at its pointer offset and the active tool's preview.
-pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, tool: Option<&Tool>, pointer: Option<Point>, selected: Option<Item>) {
+/// squares, a moved item at its pointer offset and the active tool's preview. Ink matching the
+/// canvas, the paper or the surround of `paper` gets the same contrasting underlay as a wire, so
+/// no part disappears where it crosses the page edge.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint(
+    painter: &Painter,
+    rect: Rect,
+    camera: &Camera,
+    project: &Project,
+    tool: Option<&Tool>,
+    pointer: Option<Point>,
+    selected: Option<Item>,
+    paper: pcbcraft_chrome::paper::Appearance,
+) {
     let drawing = matches!(tool, Some(Tool::Bus { .. } | Tool::BusEntry { .. }));
     if project.buses().is_empty() && project.bus_entries().is_empty() && !drawing {
         return;
     }
-    let painter = ui.painter_at(rect);
     let tokens = Tokens::drawing();
     let screen = |point: Point| camera.screen(point, rect);
     let heavy = theme::SCHEMATIC_SYMBOL_STROKE * 3.0;
@@ -158,21 +169,29 @@ pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, too
         _ => point,
     };
     let color = |item: Item| if selected == Some(item) { tokens.accent } else { tokens.schematic_wire };
+    let line = |points: Vec<Pos2>, ink: Stroke| {
+        if let Some(underlay) = surface_underlay(ink, paper) {
+            painter.add(egui::Shape::line(points.clone(), underlay));
+        }
+        painter.add(egui::Shape::line(points, ink));
+    };
     for bus in project.buses() {
         let item = Item::Bus(bus.id);
-        let points = bus.points.iter().map(|&p| screen(shift(item, p))).collect();
-        painter.add(egui::Shape::line(points, Stroke::new(heavy, color(item))));
+        line(bus.points.iter().map(|&p| screen(shift(item, p))).collect(), Stroke::new(heavy, color(item)));
     }
     for entry in project.bus_entries() {
         let item = Item::Entry(entry.id);
         let (a, b) = (shift(item, entry.at), shift(item, entry.wire_end()));
-        painter.line_segment([screen(a), screen(b)], Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color(item)));
+        line(vec![screen(a), screen(b)], Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color(item)));
     }
     if tool.is_none() {
         let half = theme::SCHEMATIC_DANGLING_HALF_SIZE;
         for point in project.bus_dangling_points() {
             let mark = Rect::from_center_size(screen(point), egui::vec2(2.0 * half, 2.0 * half));
-            painter.rect_stroke(mark, 0, Stroke::new(1.0, tokens.schematic_wire), egui::StrokeKind::Middle);
+            let ink = Stroke::new(1.0, tokens.schematic_wire);
+            for stroke in surface_underlay(ink, paper).into_iter().chain([ink]) {
+                painter.rect_stroke(mark, 0, stroke, egui::StrokeKind::Middle);
+            }
         }
     }
     match (tool, pointer) {
@@ -504,6 +523,52 @@ mod tests {
         assert_eq!(corner.len(), engine::MAX_POINTS);
         assert_eq!(corner.last(), Some(&p(last.x_nm + 100, last.y_nm)), "the corner ends the prefix");
         assert!(engine::Bus { id: 1, points: corner }.validate().is_ok());
+    }
+
+    /// An unselected bus and entry that start outside the page, in the surround's colour, get a
+    /// contrasting underlay although the bus ends on the page; ink apart from every surface is
+    /// painted alone.
+    #[test]
+    fn ink_matching_the_surround_gets_an_underlay() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &json!({"name":"Buses"})).unwrap();
+        session
+            .apply("schematic.draw_bus", &json!({"points":[{"x_nm":0,"y_nm":0},{"x_nm":25_400_000,"y_nm":0}],"expected_revision":session.revision()}))
+            .unwrap();
+        session
+            .apply("schematic.place_bus_entry", &json!({"x_nm":12_700_000,"y_nm":0,"direction":"down_right","expected_revision":session.revision()}))
+            .unwrap();
+        let sheet = session.project().unwrap().sheet_target().id();
+        let corner = Point { x_nm: 19_050_000, y_nm: -12_700_000 };
+        session
+            .apply(
+                "sheet.set_page",
+                &json!({"sheet":sheet,"paper":"a4","orientation":"landscape","at":corner,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let project = session.project().unwrap();
+        let widths = |matching: bool| {
+            let mut h = egui_kittest::Harness::new_ui(|ui| {
+                let tokens = Tokens::drawing();
+                let other = egui::Color32::from_rgb(1, 2, 3);
+                let surround = if matching { tokens.schematic_wire } else { other };
+                let paper = pcbcraft_chrome::paper::Appearance { canvas: other, surround, paper: None };
+                let surface = |x_nm| crate::schematic_canvas::surface_at(project, Point { x_nm, y_nm: 0 }, paper);
+                assert_eq!([surface(0), surface(25_400_000)], [surround, other], "the bus crosses the page edge");
+                paint(&ui.painter_at(ui.max_rect()), ui.max_rect(), &Camera::default(), project, None, None, None, paper);
+            });
+            h.run();
+            let lines = h.output().shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Path(path) => Some(path.stroke.width),
+                egui::Shape::LineSegment { stroke, .. } => Some(stroke.width),
+                _ => None,
+            });
+            lines.collect::<Vec<_>>()
+        };
+        let (bus, entry) = (theme::SCHEMATIC_SYMBOL_STROKE * 3.0, theme::SCHEMATIC_SYMBOL_STROKE);
+        assert_eq!(widths(false), [bus, entry]);
+        let cued = widths(true);
+        assert!(cued.len() == 4 && cued[0] > bus && cued[1] == bus && cued[2] > entry && cued[3] == entry, "{cued:?}");
     }
 
     /// The nearer pick wins, so a bus under the pointer beats an entry farther away, and an

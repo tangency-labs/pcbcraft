@@ -8,7 +8,10 @@ use pcbcraft_chrome::{
     properties, shell,
     workspace::{RibbonTool, ToolIcon},
 };
-use pcbcraft_engine::{CREATE_VARIANT, DELETE_VARIANT, RENAME_VARIANT, SET_VARIANT_POPULATION, schematic::fields::new_id};
+use pcbcraft_engine::{
+    CREATE_VARIANT, DELETE_VARIANT, RENAME_VARIANT, SET_VARIANT_OVERRIDES, SET_VARIANT_POPULATION, SET_VARIANT_SUBSTITUTION,
+    schematic::fields::new_id,
+};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -96,7 +99,10 @@ impl PcbApp {
                 nested: false,
             })
             .collect();
-        let stale = variant.map(|variant| variant.stale(&project)).unwrap_or_default();
+        // The table clears stale fitted choices; field overrides and substitutions are edited
+        // through the engine commands only, so their stale entries point there.
+        let stale = variant.map(|variant| variant.stale_choices(&project)).unwrap_or_default();
+        let stale_entries = variant.map(|variant| variant.stale_entries(&project)).unwrap_or_default();
         let options: Vec<(String, String)> = variants.iter().map(|variant| (variant.id.to_string(), variant.name.clone())).collect();
         let options: Vec<(&str, String)> = options.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
         let named = !table.name.trim().is_empty();
@@ -142,6 +148,12 @@ impl PcbApp {
                     stale.join(", ")
                 )));
                 clear = controls::button(ui, "Clear removed parts").clicked();
+            }
+            if !stale_entries.is_empty() {
+                ui.label(shell::error(format!(
+                    "Field overrides or substituted parts for removed parts: {}. The variant cannot be exported until they are cleared with {SET_VARIANT_OVERRIDES} and {SET_VARIANT_SUBSTITUTION} (null); Clear removed parts does not clear them.",
+                    stale_entries.join(", ")
+                )));
             }
             if let Some(error) = &table.error {
                 ui.label(shell::error(error));

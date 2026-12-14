@@ -57,6 +57,8 @@ pub(crate) enum Edit {
     /// A paper or frame choice, as the same [`Action::SetPage`] or [`Action::SetTemplate`] the
     /// sheet's Browser context menu produces.
     Page(Action),
+    /// Parameters of [`pcbcraft_engine::page_references::SET`], without the revision.
+    PageReferences(serde_json::Value),
 }
 
 impl Change {
@@ -251,6 +253,25 @@ fn paper_rows(ui: &mut Ui, sheet: SheetTarget, page: Page, handle: &str) -> Opti
         .then(|| Action::SetTemplate { sheet, template: keys.iter().position(|key| key == &frame).map(|index| frames[index].reference()) })
 }
 
+/// Choose how many other places of a signal the project lists beside each label, or none. Returns
+/// the parameters of [`pcbcraft_engine::page_references::SET`] when a different choice is picked.
+fn reference_row(ui: &mut Ui, project: &Project, handle: &str) -> Option<serde_json::Value> {
+    let current = project.page_reference_settings().map(|settings| settings.limit);
+    let mut limits = std::collections::BTreeSet::from([3, 5, 10, 20]);
+    limits.extend(current);
+    let keys: Vec<_> = limits.iter().map(|limit| (*limit, limit.to_string())).collect();
+    let mut options = vec![("off", "Off".to_owned())];
+    options.extend(keys.iter().map(|(limit, key)| (key.as_str(), if *limit == 1 { "1 place".to_owned() } else { format!("Up to {limit} places") })));
+    let before = current.map_or("off".to_owned(), |limit| limit.to_string());
+    let mut picked = before.clone();
+    let id = ui.scope_id().with("page_references");
+    chrome::named_choice(ui, "At labels", id, &mut picked, &options, &format!("{handle}:limit"));
+    (picked != before).then(|| match picked.parse::<u8>() {
+        Ok(limit) => serde_json::json!({"show":true,"limit":limit}),
+        Err(_) => serde_json::json!({"show":false}),
+    })
+}
+
 /// Draw the sheet heading, its paper group and the sheet and project parameter groups. Returns
 /// the edit to submit; the host runs it and reports errors. A sheet without paper (only an old
 /// format not yet adopted) omits the paper group.
@@ -273,7 +294,8 @@ pub(crate) fn show(
         chrome::group(ui, "Sheet parameters", |ui| scope_rows(ui, project, sheet, Scope::Sheet, drafts, &format!("{handle}:parameter:sheet")));
     let project_change =
         chrome::group(ui, "Project parameters", |ui| scope_rows(ui, project, sheet, Scope::Project, drafts, &format!("{handle}:parameter:project")));
-    page_change.map(Edit::Page).or(sheet_change.or(project_change).map(Edit::Parameter))
+    let reference_change = chrome::group(ui, "Page references", |ui| reference_row(ui, project, &format!("{handle}:page_references")));
+    page_change.map(Edit::Page).or(sheet_change.or(project_change).map(Edit::Parameter)).or(reference_change.map(Edit::PageReferences))
 }
 
 #[cfg(test)]

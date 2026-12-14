@@ -1116,6 +1116,7 @@ fn locked_placements_refuse_direct_edits_atomically() {
         (ALIGN_FOOTPRINTS, json!({"board":board,"footprints":ids,"mode":"left"})),
         (ALIGN_FOOTPRINTS, json!({"board":board,"footprints":ids,"mode":"distribute_x"})),
         (ALIGN_FOOTPRINTS, json!({"board":board,"footprints":ids,"mode":"distribute_x","pitch_nm":5_080_000})),
+        (crate::SWAP_FOOTPRINTS, json!({"board":board,"footprints":[ids[0], ids[1]]})),
         (DELETE_FOOTPRINTS, json!({"board":board,"footprints":ids})),
         (DELETE, json!({"board":board,"items":items})),
     ];

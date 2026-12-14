@@ -216,6 +216,16 @@ impl RoutedNets {
         self.pads.get(footprint).and_then(|pads| pads.get(pad)).and_then(|id| self.names.get(id)).map_or("", String::as_str)
     }
 
+    /// The name of one intended membership, spelled as [`Self::pad_name`] spells it.
+    pub(super) fn member_name(&self, id: usize) -> Option<&str> {
+        self.names.get(&id).map(String::as_str)
+    }
+
+    /// Every name in use.
+    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
+        self.names.values().map(String::as_str)
+    }
+
     /// Unnamed copper gets an explicit empty field. An unresolved or shorted island gets
     /// no .N so CAM does not mistake an unknown net for deliberately unconnected copper.
     pub(super) fn object(&self, id: Uuid) -> Object<'_> {

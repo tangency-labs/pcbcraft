@@ -68,12 +68,11 @@
 ### Available
 
 - Saved layouts under File → Layouts, per-layout activation and management, naming dialogs,
-  confirmation before deletion and user-local save/reopen restoration, one Browser tree for
-  Sheets/Boards and their symbols, nets and footprints, navigation and selection within the focused
-  pane.
-- Ordinary Browser clicks retain the current workspace, with explicit context actions for
-  cross-workspace opening. Symbol, net and footprint rows frame their object on double click or
-  through Zoom to Selection in their context menu.
+  confirmation before deletion and user-local save/reopen restoration, a Browser that follows
+  the focused pane’s workspace and preserves each tree’s fold state.
+- Schematic sheets, symbols and nets in Schematic, and boards, footprints, pad-connected
+  nets and layers in PCB Layout. Double-click a symbol, schematic net or footprint to
+  frame it, or choose Zoom to Selection in its context menu.
 - Shared tree-row metrics and disclosure controls in Symbol/Footprint editors, and a closable,
   draggable header per split or detached pane, with no document tab strip in the main single view.
 - Drag-out creates a window in the same running instance, with same-window pane reordering that

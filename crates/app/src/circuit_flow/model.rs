@@ -10,6 +10,7 @@ use pcbcraft_engine::{
     library::{SYMBOL_FORMAT_V10, SYMBOL_FORMAT_V11, SimulationBinding, SimulationModel, parts::Quantity},
     netlist::{ComponentKind, Netlist, TerminalRef},
     schematic::{SymbolDefinition, Wire, WireEndpoint},
+    wire::path_contains_point,
 };
 use pcbcraft_simulation::{
     Complex64, Drive, Element, Model, Samples, SourceKind, analyze_sources,
@@ -17,7 +18,7 @@ use pcbcraft_simulation::{
     spice::{Directive, Scale},
 };
 
-use super::Setup;
+use super::{Setup, SetupAnalysis};
 
 /// Signed contributions of solved terminal currents to a wire's current.
 type CurrentWeights = Vec<(Arc<TerminalRef>, f64)>;
@@ -324,6 +325,7 @@ pub(super) fn solve(project: &Project, setup: &Setup) -> Result<Run, String> {
             connectivity.endpoints(group).filter_map(move |endpoint| Some((endpoint, net?)))
         })
         .collect();
+    let mut contacts = None;
     // Bound the total optional preview table across this analysis.
     let mut loop_budget = 131_072usize;
     let mut approximated = BTreeSet::new();
@@ -340,7 +342,23 @@ pub(super) fn solve(project: &Project, setup: &Setup) -> Result<Run, String> {
             let local_terminals: BTreeSet<_> = from.iter().chain(&to).copied().filter_map(terminal).collect();
             let whole_net = netlist.nets[net].terminals.iter().all(|terminal| local_terminals.contains(terminal));
             let current_weights = if !whole_net {
-                None
+                // A net can span wire islands. Apply Kirchhoff's current law on the
+                // side of a cut with no connection to another island.
+                let (outlets, tapped_wires) = contacts.get_or_insert_with(|| wire_outlets(project));
+                if cycle || tapped_wires.contains(&wire.ordinal()) {
+                    None
+                } else {
+                    let isolated = match (from.is_disjoint(outlets), to.is_disjoint(outlets)) {
+                        (true, false) => Some((from, 1.0)),
+                        (false, true) => Some((to, -1.0)),
+                        _ => None,
+                    };
+                    isolated.and_then(|(side, direction)| {
+                        let weights: CurrentWeights =
+                            side.into_iter().filter_map(modeled_terminal).map(|(pin, polarity)| (pin, direction * polarity)).collect();
+                        (!weights.is_empty()).then_some(weights)
+                    })
+                }
             } else if cycle {
                 if approximated.insert(net)
                     && let Some(values) = estimate_loop(project, &from, modeled_terminal, &mut loop_budget)
@@ -357,6 +375,52 @@ pub(super) fn solve(project: &Project, setup: &Setup) -> Result<Run, String> {
         .collect();
     let sweep_current = sources.iter().any(|source| Some(source.id.as_str()) == sweep_source && source.kind == SourceKind::Current);
     Ok(Run { data, log_frequency, first_fall, sweep_current, wires, components, net_names, terminals })
+}
+
+/// Identify the places a drawn wire island can carry current to another island.
+/// A marker inside a wire can inject current along its length, so there is no
+/// single current for that wire. Treat both ends as potential outlets for other cuts.
+fn wire_outlets(project: &Project) -> (BTreeSet<WireEndpoint>, BTreeSet<u64>) {
+    let mut outlets: BTreeSet<_> = project.hierarchy_endpoints().map(|(end, _)| end).collect();
+    let mut points: Vec<_> = project.net_labels().iter().filter(|label| label.style.contact()).map(|label| label.at).collect();
+    for (end, _, point) in project.power_terminals() {
+        outlets.insert(end);
+        points.push(point);
+    }
+    // These pin contacts can also join islands without a drawn wire. Treat
+    // shared appearances conservatively when calculating an exact cut current.
+    for symbol in project.symbols() {
+        let mut pins = BTreeMap::new();
+        for (pin, at) in symbol.terminals().into_iter().zip(symbol.pins()) {
+            let end = WireEndpoint::Terminal(pin);
+            if symbol.definition.units().len() > 1 {
+                outlets.insert(end);
+            }
+            if let Some(previous) = pins.insert((at.x_nm, at.y_nm), end) {
+                outlets.extend([previous, end]);
+            }
+        }
+    }
+    let mut tapped = BTreeSet::new();
+    if !points.is_empty() {
+        for wire in project.wires() {
+            let path = project.wire_path(wire);
+            let [from, to] = wire.endpoints();
+            for &point in &points {
+                if path.first() == Some(&point) {
+                    outlets.insert(from);
+                }
+                if path.last() == Some(&point) {
+                    outlets.insert(to);
+                }
+                if path.first() != Some(&point) && path.last() != Some(&point) && path_contains_point(&path, point) {
+                    outlets.extend([from, to]);
+                    tapped.insert(wire.ordinal());
+                }
+            }
+        }
+    }
+    (outlets, tapped)
 }
 
 /// Approximate loop currents from terminal injections and the drawn lengths.
@@ -426,6 +490,80 @@ mod tests {
     use crate::circuit_flow::{Mode, VoltageSource, Wave};
     use pcbcraft_engine::{CONNECT_PINS, PLACE_SYMBOL, Session, library::sources::symbol_digest};
     use serde_json::json;
+
+    /// Power symbols and named wires carry DC through separate drawn islands in either direction.
+    #[test]
+    fn wire_current_follows_ground_symbols_and_named_supply() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let mut symbols = Vec::new();
+        for (library, definition, x, y, value) in [
+            ("simulation", "voltage-source", 0, 0, "Voltage source"),
+            ("basic-components", "resistor", 50_800_000, 0, "1k"),
+            ("power", "gnd", 0, 25_400_000, "GND"),
+            ("power", "gnd", 50_800_000, 25_400_000, "GND"),
+        ] {
+            let symbol = session.libraries().latest_symbol(library, definition).unwrap();
+            session
+                .apply(
+                    PLACE_SYMBOL,
+                    &json!({
+                        "library":library,"definition":definition,"definition_revision":symbol.revision(),
+                        "definition_digest":symbol_digest(&symbol).unwrap(),"x_nm":x,"y_nm":y,"value":value,
+                        "expected_revision":session.revision()
+                    }),
+                )
+                .unwrap();
+            symbols.push(session.project().unwrap().symbols().last().unwrap().id());
+        }
+        let mut labels = Vec::new();
+        for x in [0, 50_800_000] {
+            session
+                .apply(
+                    pcbcraft_engine::net_labels::ADD,
+                    &json!({"name":"SUPPLY","style":"global","x_nm":x,"y_nm":-25_400_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            labels.push(session.project().unwrap().net_labels().last().unwrap().object_id());
+        }
+        let pin = |index: usize, terminal: &str| json!({"symbol":symbols[index],"terminal":terminal});
+        let label = |index: usize| json!({"net_label":labels[index]});
+        for (from, to) in [(pin(0, "1"), label(0)), (label(1), pin(1, "1")), (pin(1, "2"), pin(3, "1")), (pin(2, "1"), pin(0, "2"))] {
+            let project = session.project().unwrap();
+            let ends = [&from, &to].map(|end| project.endpoint_position(WireEndpoint::parse(end).unwrap()).unwrap());
+            let path = pcbcraft_engine::schematic::orthogonal_path(ends, true);
+            session
+                .apply(
+                    pcbcraft_engine::DRAW_WIRE,
+                    &json!({"from":from,"to":to,"bends":path[1..path.len()-1],"auto_heal":false,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+        }
+
+        let project = session.project().unwrap();
+        let run = solve(project, &Setup { mode: Mode::Dc, ..Setup::default() }).unwrap();
+        assert_eq!(run.lookup(Signal::Voltage, "GND", 0), Some(Complex64::ZERO));
+        assert_eq!(project.wires().len(), 4);
+        for wire in project.wires() {
+            let reading = &run.wires[&wire.id()];
+            let current = run.probe_wire_current(reading, 0).unwrap();
+            assert!((current.re - 0.005).abs() < 1e-9, "{}: {current}", wire.id());
+            assert!(!reading.is_estimated());
+        }
+
+        let source_pin = WireEndpoint::parse(&pin(0, "1")).unwrap();
+        let at = project.endpoint_position(source_pin).unwrap();
+        let supply_wire = project.wires().iter().find(|wire| wire.endpoints().contains(&source_pin)).unwrap().id();
+        session
+            .apply(
+                pcbcraft_engine::net_labels::ADD,
+                &json!({"name":"SUPPLY","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        // This second attachment bypasses the source's drawn supply wire.
+        let run = solve(session.project().unwrap(), &Setup { mode: Mode::Dc, ..Setup::default() }).unwrap();
+        assert_eq!(run.probe_wire_current(&run.wires[&supply_wire], 0), None);
+    }
 
     #[test]
     fn independent_sources_support_ground_dc_sweeps_and_ac() {

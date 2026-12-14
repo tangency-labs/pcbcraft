@@ -199,7 +199,7 @@ fn validate(query: &ClearanceQuery, request: &Request, budget: usize) -> Result<
     if request.previous.len() > super::track::MAX_PATH_POINTS || request.previous.iter().any(|point| !crate::wire::valid_point(point)) {
         return Err(CommandError::InvalidParams("Previous routes must contain at most 256 bounded board points.".into()));
     }
-    shove::validate_fixed(query, &request.fixed)?;
+    shove::validate_fixed(query, request)?;
     super::geometry::Contour::segment(request.head, request.target, request.width_nm)?;
     if request.width_nm < query.authority().rules().values.min_track_width_nm {
         return Err(CommandError::InvalidParams("Track width cannot weaken the board minimum.".into()));

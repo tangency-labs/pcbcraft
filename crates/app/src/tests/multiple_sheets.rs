@@ -328,7 +328,8 @@ fn reopened_arrangement_keeps_sheet_targets_and_board_return_navigation() {
     let power = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
     click(&mut h, "Power");
     h.state_mut().views.active.camera.center_on(pcbcraft_engine::schematic::Point { x_nm: 10_000_000, y_nm: 20_000_000 });
-    crate::tests::open_browser_row(&mut h, "Board Board", "Open in PCB layout");
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
     let state = h.state().views.saved_state(&h.state().session).unwrap();
     let documents = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let mut app = PcbApp::default();
@@ -504,10 +505,16 @@ fn paper_preferences_are_optional_and_cancelable() {
         click(&mut h, "Preferences");
         assert!(h.get_by_role_and_label(egui::Role::ColorWell, "Sheet color").accesskit_node().is_disabled());
         assert!(!h.get_by_role_and_label(egui::Role::ColorWell, "Canvas color").accesskit_node().is_disabled());
+        let hint = "The page and the area around it both use the canvas color.";
+        assert!(h.query_by_label(hint).is_some(), "Uniform says what surrounds the page");
         click(&mut h, "Shaded");
         assert_eq!(h.state().preferences.schematic_paper_background, PaperBackground::Shaded);
+        assert!(h.query_by_label(hint).is_none());
         click(&mut h, "Custom");
         assert!(!h.get_by_role_and_label(egui::Role::ColorWell, "Sheet color").accesskit_node().is_disabled());
+        // The toolkit window's page is shorter than the old modal's: bring the row into view.
+        h.get_by_role_and_label(egui::Role::ColorWell, "Canvas color").scroll_to_me();
+        h.run();
         h.get_by_role_and_label(egui::Role::ColorWell, "Canvas color").click();
         h.run();
         assert!(egui::Popup::is_any_open(&h.ctx), "the canvas colour picker opens");

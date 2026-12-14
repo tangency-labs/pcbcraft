@@ -132,6 +132,8 @@ fn label(kind: Kind) -> &'static str {
         Kind::CourtyardOverlap => "Courtyard overlap",
         Kind::SilkscreenClearance => "Silkscreen clearance",
         Kind::SilkscreenUnavailable => "Silkscreen check unavailable",
+        Kind::MaskSliver => "Solder mask sliver",
+        Kind::MaskSliverUnavailable => "Solder mask sliver check unavailable",
         Kind::RuleArea => "Rule area",
     }
 }
@@ -452,7 +454,11 @@ impl Drc {
                 units::label(report.rules.edge_clearance_nm, unit),
                 units::label(report.rules.min_annular_ring_nm, unit),
             );
-            for (name, value) in [("hole to hole", report.hole_spacing.hole_to_hole_nm), ("hole to copper", report.hole_spacing.hole_to_copper_nm)] {
+            for (name, value) in [
+                ("hole to hole", report.hole_spacing.hole_to_hole_nm),
+                ("hole to copper", report.hole_spacing.hole_to_copper_nm),
+                ("mask sliver", report.solder_mask.min_mask_sliver_nm),
+            ] {
                 if let Some(value) = value {
                     rules.push_str(&format!(" · {name} ≥ {}", units::label(value, unit)));
                 }

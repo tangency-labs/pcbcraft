@@ -120,8 +120,6 @@ impl Assistant {
         if self.settings.show_features {
             self.ensure_detection(ui.ctx());
         }
-        ui.heading("AI");
-        ui.separator();
         if pcbcraft_chrome::controls::checkbox(ui, &mut self.settings.show_features, "Show AI features").changed() {
             self.settings_changed = true;
             if !self.settings.show_features {

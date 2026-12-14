@@ -704,3 +704,142 @@ fn disconnected_move_from_unnamed_net_onto_named_net_preserves_split_lineage() {
     assert_eq!(inspect_intent_requirement(&mut s4, &vcc_d_target)["review"], json!("current"));
     round_trip(&s4);
 }
+
+/// The wiring graph a commit leaves cached is the one a fresh build gives: the same groups,
+/// authored names and display names, after a new net, a merge, a split and a label edit.
+/// Reconciling checks the records once, because the edited snapshot was checked already. A merge
+/// or split also hashes the earlier project for its history, and that encoding checks it again.
+#[test]
+fn a_commit_keeps_a_graph_equal_to_a_fresh_build_and_validates_once() {
+    let validations = || super::super::validation::RECORD_VALIDATIONS.with(std::cell::Cell::get);
+    let (mut s, pins) = circuit(6, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let check = |s: &Session, step: &str| {
+        let project = s.project().unwrap();
+        let cached = project.named_graph.get().unwrap_or_else(|| panic!("{step} left the graph cold"));
+        let fresh = project.build_named_graph(None);
+        assert_eq!(cached.nets, fresh.nets, "{step}");
+        assert_eq!(cached.names, fresh.names, "{step}");
+        assert_eq!(cached.display_names, fresh.display_names, "{step}");
+        assert!(project.net_registry.has_records_proof(project), "{step}");
+        project.net_registry.validate(project).unwrap();
+    };
+    check(&s, "first net");
+
+    let before = validations();
+    connect(&mut s, &pins[2], &pins[3]);
+    assert_eq!(validations() - before, 1, "new net");
+    check(&s, "new net");
+
+    let before = validations();
+    let middle = connect(&mut s, &pins[1], &pins[2]);
+    assert_eq!(validations() - before, 2, "merge");
+    check(&s, "merge");
+
+    let before = validations();
+    apply(&mut s, crate::DELETE_WIRE, json!({"wire": middle}));
+    assert_eq!(validations() - before, 2, "split");
+    check(&s, "split");
+
+    let project = s.project().unwrap();
+    let at = project.terminal_position(project.symbols()[4].terminals()[0]).unwrap();
+    apply(&mut s, crate::net_labels::ADD, json!({"name": "SENSE", "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm}));
+    check(&s, "label");
+    round_trip(&s);
+}
+
+/// An edit of a snapshot that was never validated still checks the registry it starts from.
+#[test]
+fn an_unproven_source_registry_is_validated_before_reconciling() {
+    let (mut s, pins) = circuit(4, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let before = s.snapshot().unwrap();
+    connect(&mut s, &pins[2], &pins[3]);
+    let mut after = Project::clone(&s.snapshot().unwrap());
+    after.net_registry = before.net_registry.clone();
+    after.named_graph = Arc::default();
+
+    let mut unproven = Project::clone(&before);
+    let mut records = unproven.net_registry.records.to_vec();
+    records[0].generated_number = Some(0);
+    Arc::make_mut(&mut unproven.net_registry).records = Arc::new(records);
+    unproven.named_graph = Arc::default();
+    assert!(!unproven.net_registry.has_records_proof(&unproven));
+    let error = after.clone().reconcile_nets(Some(&unproven)).unwrap_err();
+    assert!(error.to_string().contains("Generated net numbers must be positive"), "{error}");
+    after.reconcile_nets(Some(&before)).unwrap();
+}
+
+/// Build three resistors joined only by same-name local labels on their first pins, promote the
+/// net, delete its primary label and check that the surviving labels keep the ID; then move the
+/// freed resistor away and wire its pin back to a neighbouring label. With `partner`, the freed
+/// pin also stays wired to a fourth resistor, so the delete leaves an unnamed two-pin branch.
+fn delete_primary_label_then_rejoin(board: bool, partner: bool) {
+    let (mut s, pins) = circuit(4, board);
+    let mut labels = Vec::new();
+    for pin in &pins[..3] {
+        let at = s.project().unwrap().terminal_position(crate::Terminal::parse(pin).unwrap()).unwrap();
+        apply(&mut s, crate::net_labels::ADD, json!({"name": "SIG", "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm}));
+        labels.push(s.project().unwrap().net_labels().last().unwrap().id);
+    }
+    let original = promote(&mut s, &pins[0]);
+    let primary = s.project().unwrap().net_registry.record(original).unwrap().primary.clone();
+    assert_eq!(primary.kind, AnchorKind::Label);
+    let (index, deleted) = labels.iter().enumerate().find(|(_, label)| primary.object == **label).map(|(i, l)| (i, *l)).unwrap();
+    if partner {
+        connect(&mut s, &pins[index], &pins[3]);
+        assert_eq!(id_for(&s, &pins[3]), original);
+    }
+
+    apply(&mut s, crate::net_labels::DELETE, json!({"id": format!("net-label-{deleted}")}));
+    for label in labels.iter().filter(|label| **label != deleted) {
+        let target = json!({"net_label": format!("net-label-{label}")});
+        assert_eq!(id_for(&s, &target), original, "a surviving same-name label lost the net ID when the primary label was deleted");
+    }
+    let record = s.project().unwrap().net_registry.record(original).unwrap().clone();
+    assert!(matches!(record.state, State::Active {}));
+    assert_ne!(record.primary, primary);
+    if partner {
+        let branch = id_for(&s, &pins[3]);
+        assert_ne!(branch, original, "the unnamed branch left by the deleted label must not take the net ID");
+        let lineage = &s.project().unwrap().net_registry.record(branch).unwrap().lineage;
+        assert!(lineage.iter().any(|source| source.net == Some(original)));
+    }
+    round_trip(&s);
+
+    let freed = pins[index]["symbol"].as_str().unwrap().to_owned();
+    apply(&mut s, crate::MOVE_SYMBOL, json!({"symbol": freed, "x_nm": index as i64 * 25_400_000, "y_nm": 20_000_000}));
+    // Route to the label of a neighbouring resistor through the gap between the two columns.
+    let neighbour = if index == 0 { 1 } else { index - 1 };
+    let target = json!({"net_label": format!("net-label-{}", labels[neighbour])});
+    let terminal_at = |s: &Session, pin: &Value| s.project().unwrap().terminal_position(crate::Terminal::parse(pin).unwrap()).unwrap();
+    let (from, to) = (terminal_at(&s, &pins[index]), terminal_at(&s, &pins[neighbour]));
+    let middle = (from.x_nm + to.x_nm) / 2;
+    let bends = json!([{"x_nm": middle, "y_nm": from.y_nm}, {"x_nm": middle, "y_nm": to.y_nm}]);
+    apply(&mut s, crate::DRAW_WIRE, json!({"from": pins[index], "to": target, "bends": bends}));
+    let joined = if partner { &pins[..] } else { &pins[..3] };
+    for pin in joined {
+        assert_eq!(id_for(&s, pin), original, "wiring the freed pin back to a same-name label changed the net ID");
+    }
+    assert!(matches!(s.project().unwrap().net_registry.record(original).unwrap().state, State::Active {}));
+    round_trip(&s);
+}
+
+/// Deleting the primary label of a label-only net keeps the ID on the other same-name labels.
+#[test]
+fn deleting_the_primary_label_keeps_the_id_on_same_name_labels() {
+    delete_primary_label_then_rejoin(false, false);
+}
+
+/// The same edit on a project with a board keeps the ID in board scope too.
+#[test]
+fn deleting_the_primary_label_keeps_the_id_on_a_board_project() {
+    delete_primary_label_then_rejoin(true, false);
+}
+
+/// A freed pin that stays wired to another part leaves an unnamed branch; the same-name labels
+/// still keep the ID and the later re-join is a continuation, not a fresh merge.
+#[test]
+fn deleting_the_primary_label_of_a_wired_pin_keeps_the_id_on_same_name_labels() {
+    delete_primary_label_then_rejoin(false, true);
+}

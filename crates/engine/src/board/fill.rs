@@ -329,7 +329,8 @@ fn layer_message(view: BoardView<'_>, zone: &Zone, layer: Uuid, message: String)
 
 struct ZoneSources<'a> {
     objects: &'a [Obstacle],
-    footprint_keepouts: &'a [PourKeepout],
+    /// Pour exclusions on placed footprints, each with the nets it lets through.
+    footprint_keepouts: &'a [(PourKeepout, BTreeSet<Uuid>)],
 }
 
 /// Generate one zone on one of its copper layers, `(zone, layer)`, against an immutable board
@@ -354,7 +355,8 @@ fn zone_fill(
     let base = clip(&outline, inset, Operation::Intersection).map_err(|err| format!("clip zone to board: {err}"))?;
     let bounds = base.bounds_nm();
     let mut cuts = Vec::new();
-    for keepout in view.pour_keepouts().iter().chain(footprint_keepouts).filter(|area| area.layers.contains(&layer)) {
+    let excluded = footprint_keepouts.iter().filter(|(_, allowed)| !allowed.contains(&zone.net)).map(|(area, _)| area);
+    for keepout in view.pour_keepouts().iter().chain(excluded).filter(|area| area.layers.contains(&layer)) {
         check_cancel(canceled)?;
         let region = super::zones::material(&keepout.points, &keepout.holes).map_err(|e| format!("{}: {e}", keepout.name))?;
         if bounds.zip(region.bounds_nm()).is_some_and(|(stock, exclusion)| near(stock, exclusion, cuts::BOUND_RESERVE_NM)) {
@@ -403,10 +405,13 @@ fn zone_fill(
     check_cancel(canceled)?;
     let mut thermals = Vec::new();
     let mut thermal_pads = Vec::new();
+    // Net-class thermal intent replaces the zone's own connection, gap and spoke width; pad and
+    // footprint overrides still win in `Process::resolve`. Clearances above are unaffected.
+    let thermal_options = view.project().effective_zone_options(zone)?;
     let scope =
         objects.iter().enumerate().filter(|(_, obstacle)| obstacle.net == Some(zone.net) && obstacle.object.layers.contains(&layer) && obstacle.pad);
     for (index, pad) in scope {
-        let (connection, thermal_gap, spoke_width) = pad.process.resolve(&zone.options, pad.through_hole);
+        let (connection, thermal_gap, spoke_width) = pad.process.resolve(&thermal_options, pad.through_hole);
         if connection == Connection::Solid {
             continue;
         }
@@ -632,8 +637,17 @@ pub(in crate::board) fn compute_cancellable(
         return Ok(Arc::new(fill));
     }
     use super::footprint_rule_area::Restriction;
-    let footprint_keepouts: Vec<_> =
-        super::footprint_rule_area::placed(view, |area| area.disallow.contains(&Restriction::Pours))?.into_iter().map(|placed| placed.area).collect();
+    let areas = super::footprint_rule_area::placed(view, |area| area.disallow.contains(&Restriction::Pours))?;
+    // Zones carry persistent nets, so an area's pad nets are matched in that form. A pad whose
+    // persistent net is missing or ambiguous lets no zone through.
+    let persistent = if areas.iter().any(|placed| !placed.exception.nets().is_empty()) { persistent_memberships(view)? } else { BTreeMap::new() };
+    let footprint_keepouts: Vec<_> = areas
+        .into_iter()
+        .map(|placed| {
+            let allowed: BTreeSet<_> = placed.exception.nets().iter().filter_map(|net| persistent.get(net).copied().flatten()).collect();
+            (placed.area, allowed)
+        })
+        .collect();
     let sources = ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts };
     let board = board_region(view)?;
     let inset = std::cell::OnceCell::new();
@@ -672,6 +686,30 @@ pub(in crate::board) fn compute_cancellable(
     }
     join_contacts(&geometry.members, root, &mut fill, canceled)?;
     Ok(Arc::new(fill))
+}
+
+/// Reuse the displayed pour during a drag. Object indices and roots refer to the new pose,
+/// so rebuild contacts rather than inheriting any old pad or carried-track connections.
+pub(super) fn preview_copper(view: BoardView<'_>, ready: &Fill) -> Result<Copper, String> {
+    let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
+    let membership = persistent_memberships(view)?;
+    let mut fill = Fill { board: view.target, zones: ready.zones.clone(), problems: Vec::new(), copper, members, island_components: Vec::new() };
+    for zone in &mut fill.zones {
+        for island in &mut zone.islands {
+            island.contacts.clear();
+            for (node, object) in geometry.items.iter().enumerate() {
+                if let [net] = geometry.fill_intended_nets(node)
+                    && membership.get(net) == Some(&Some(zone.net))
+                    && object.layers.contains(&zone.layer)
+                    && island_contacts_copper(&island.region, object)?
+                {
+                    island.contacts.push(node);
+                }
+            }
+        }
+    }
+    join_contacts(&geometry.members, |node| geometry.items[node].island, &mut fill, None)?;
+    Ok(fill.copper)
 }
 
 /// Merge physical roots through actual retained fill regions, including overlaps between
@@ -772,6 +810,8 @@ fn check_cancel(canceled: Option<&AtomicBool>) -> Result<(), String> {
     if canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) { Err("Zone fill canceled.".into()) } else { Ok(()) }
 }
 
+#[cfg(test)]
+mod class_thermal_tests;
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -880,9 +920,10 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                             authored,
                             zone.layer,
                             format!(
-                                "Filled copper cannot be written to Gerber at {}: {} Fabrication export refuses this zone until the copper nearby changes.",
+                                "Filled copper cannot be written to Gerber at {}: {} Fabrication export refuses this zone until the fill here changes.{}",
                                 refusal.location(),
-                                refusal.reason
+                                refusal.reason,
+                                super::fabrication::min_width_advice(authored.options.min_width_nm)
                             ),
                         ),
                         at: refusal.at,

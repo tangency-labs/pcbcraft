@@ -182,7 +182,8 @@ impl NetInspector {
                     ui.label(shell::dim("No nets with pads on this board"));
                 }
                 let check_classes = classes.has_hidden_filter();
-                let net_hidden = |id: Uuid| filter.hides(Some(id)) || (check_classes && classes.hides(&board.net_class_ids(id)));
+                let class_hidden = |id: Uuid| check_classes && classes.hides(&board.net_class_ids(id));
+                let net_hidden = |id: Uuid| filter.hides(Some(id)) || class_hidden(id);
                 let hidden = rows.iter().filter(|row| net_hidden(row.id)).count();
                 if accepted && (!filter.is_default() || check_classes) {
                     ui.horizontal(|ui| {
@@ -199,18 +200,24 @@ impl NetInspector {
                     ui.push_id(row.id, |ui| {
                         ui.horizontal(|ui| {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let visible = !net_hidden(row.id);
+                                let blocked = class_hidden(row.id);
+                                let visible = !blocked && !filter.hides(Some(row.id));
                                 if accepted {
-                                    let eye = pcbcraft_chrome::board::ratsnest_net_visibility(ui, &row.name, visible);
+                                    let eye = ui
+                                        .add_enabled_ui(!blocked, |ui| pcbcraft_chrome::board::ratsnest_net_visibility(ui, &row.name, visible))
+                                        .inner
+                                        .on_disabled_hover_text("Hidden by the net class filter. Change Net classes or choose Show all ratsnest.");
                                     automation::publish(ui, &eye, format!("net_inspector:{}:ratsnest:{}", view.0, row.id));
-                                    if eye.clicked() {
+                                    if !blocked && eye.clicked() {
                                         let change = if visible { RatsnestChange::Hide(row.id) } else { RatsnestChange::Show(row.id) };
                                         action = Some(BoardAction::Ratsnest(change));
                                     }
                                 }
                                 let mut tip =
                                     format!("Highlight net · {} · {}", count(row.pads, "pad", "pads"), count(row.airwires, "airwire", "airwires"));
-                                if accepted && !visible {
+                                if accepted && blocked {
+                                    tip.push_str(" · ratsnest hidden by the net class filter");
+                                } else if accepted && !visible {
                                     tip.push_str(" · ratsnest hidden in this view");
                                 }
                                 let accessible = format!("Net {}", row.name);

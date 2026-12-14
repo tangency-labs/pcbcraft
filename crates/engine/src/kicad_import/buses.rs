@@ -43,9 +43,35 @@ impl Plan {
 /// Whether a name is a bus name: a vector such as `D[0..7]` or a brace group such as
 /// `{SDA SCL}` or `I2C{SDA SCL}`, which KiCad also treats as a bus. This is by syntax alone,
 /// so a vector beyond the native member limit (`D[0..127]`) is still a bus name and refused
-/// rather than imported as a scalar label.
-fn bus_name(name: &str) -> bool {
-    bus::members(name).is_ok() || vector_syntax(name) || (name.ends_with('}') && name.contains('{'))
+/// rather than imported as a scalar label. Formatting and variable braces do not introduce
+/// group buses: `~{RESET}`, `V_{out}` and `${NET}` are scalar text syntax.
+pub(super) fn bus_name(name: &str) -> bool {
+    bus::members(name).is_ok() || vector_syntax(name) || group_syntax(name)
+}
+
+/// Recognize group braces only outside complete text/variable groups. Braces inside an
+/// overbar or script are text, including literal nested braces, rather than a second bus.
+fn group_syntax(name: &str) -> bool {
+    if !name.ends_with('}') {
+        return false;
+    }
+    let mut text_depth = 0;
+    for (index, ch) in name.char_indices() {
+        if text_depth > 0 {
+            match ch {
+                '{' => text_depth += 1,
+                '}' => text_depth -= 1,
+                _ => {}
+            }
+        } else if ch == '{' {
+            if pcbcraft_text::text_brace(name, index) {
+                text_depth = 1;
+            } else {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether a name has the vector form `PREFIX[A..B]` with whole-number bounds, whatever

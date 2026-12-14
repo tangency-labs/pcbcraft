@@ -300,6 +300,7 @@ impl PcbApp {
                         (plan.net_labels.len(), "net label", "net labels"),
                         (plan.no_connects.len(), "no-connect marker", "no-connect markers"),
                         (plan.texts.len(), "text note", "text notes"),
+                        (plan.graphics.len(), "drawing", "drawings"),
                     ]
                     .into_iter()
                     .filter(|(n, _, _)| *n > 0)
@@ -430,6 +431,8 @@ struct MergePlan {
     no_connects: Vec<Value>,
     #[serde(default)]
     texts: Vec<Value>,
+    #[serde(default)]
+    graphics: Vec<Value>,
     removed_ports: Vec<RemovedPortRow>,
     #[serde(default)]
     renamed_nets: Vec<RenamedNetRow>,

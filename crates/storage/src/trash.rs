@@ -80,6 +80,7 @@ mod trash_process_tests {
     fn stalled_trash_process_times_out() {
         let mut command = std::process::Command::new("sh");
         command.args(["-c", "exec sleep 5"]);
+        let _spawning = crate::spawning();
         assert!(super::wait_for_trash(&mut command, std::time::Duration::from_millis(20)).unwrap_err().contains("timed out"));
     }
 }

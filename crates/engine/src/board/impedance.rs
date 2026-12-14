@@ -1,7 +1,17 @@
-//! Project-independent comparison of a proposed trace width against an impedance band.
+//! Project-independent comparison of a proposed trace width against an impedance band, and the
+//! closed-form outer-layer microstrip estimate behind `pcb.estimate_impedance`.
 //!
 //! The selected numerical method owns the estimate, its applicability, and any
-//! uncertainty interval. This module does not assume a method or an error budget.
+//! uncertainty interval. The comparison does not assume a method or an error budget;
+//! [`microstrip`] states its own scope and applies no default error bound.
+
+mod command;
+pub mod microstrip;
+
+pub use command::ESTIMATE_IMPEDANCE;
+pub(crate) use command::{
+    cover_schema, error_bound_schema, section_schema, target_schema, validate_cover, validate_error_bound, validate_section, validate_target,
+};
 
 /// A nonempty closed interval in ohms with finite, strictly positive endpoints.
 /// This type validates interval shape only; it does not establish model accuracy.

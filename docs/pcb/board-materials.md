@@ -41,9 +41,9 @@ and creates a distinct revision; choosing that revision for a dielectric is expl
 Saving a material only stages it in the form. Apply commits the entire board draft
 and Cancel discards it.
 No electrical value, supplier property or manufacturing qualification is inferred.
-Impedance calculations and manufacturing-profile/rule editors remain follow-up work;
-the stackup can already record the [solder mask](#solder-mask-entries) such a
-calculation needs.
+[`pcb.estimate_impedance`](impedance.md) reads the outer dielectric, copper and
+[solder mask](#solder-mask-entries) entries for an outer-layer microstrip estimate.
+Other impedance calculations and manufacturing-profile/rule editors remain follow-up work.
 The standalone [fabrication profile document and codec](../formats/fabrication-profiles.md)
 are available. Attaching, adopting and pinning profiles on a board remain planned. See
 [project settings and fabrication profiles](../design/pcb-representation.md#project-settings-and-fabrication-profiles)
@@ -291,7 +291,9 @@ measurement frequency or conditions in it when they are known.
 
 Mask is usually thinner over a trace than over the laminate beside it. One nominal
 value per side is stored; a calculation that reads it, such as a coated microstrip
-estimate, states which coating height it assumes.
+estimate, states which coating height it assumes. The impedance estimate uses the
+recorded value as the cover over the copper and reports that rule; see
+[Solder mask to cover rule](impedance.md#solder-mask-to-cover-rule).
 
 The Physical stackup page shows **Front solder mask** and **Back solder mask** cards
 below the selected layer's details, each with **Thickness**, **Dk**, **Loss tangent**,
@@ -378,7 +380,9 @@ text and the spacing rule for ink near solder-mask openings. PCB Layout, the 3D
 workspace and Gerber export preserve the full authored artwork. Run Design Rule
 Check to find legend that overlaps or comes within the configured clearance of
 an opening on the same face. The checker uses the resolved opening geometry,
-including mask expansions, explicit aperture overrides and mask artwork.
+including mask expansions, explicit aperture overrides, mask artwork, mechanical
+slot openings and every via face that its [protection](via-protection.md) leaves
+open; such a finding names the via by UUID.
 
 The Profiles page exports named `.pcsetup.json` snapshots as
 `pcbcraft-setup-profile/6`. Stack extensions, solder mask entries, thermal and

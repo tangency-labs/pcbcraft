@@ -1985,3 +1985,42 @@ fn pending_model_alignment_survives_switching_packages() {
     assert!(!part.packages.contains_key("header"));
     assert!(doc.pending.is_empty(), "{:?}", doc.pending);
 }
+
+/// The notice that a part still uses an earlier drawing brings the panel surface behind it, so
+/// it no longer shows the window's black clear colour, and names one part in the singular (#1469).
+#[test]
+fn part_update_notice_sits_on_the_panel_surface() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut app = PcbApp::default();
+    let reference = |revision| Reference { library: "workshop".into(), id: "connector".into(), revision };
+    app.part_updates.push(DependencyUpdate {
+        kind: Kind::Symbol,
+        old: reference(1),
+        new: reference(2),
+        part: reference(1),
+        name: "Connector".into(),
+    });
+    // An area paints nothing itself, like the pane above a published drawing. It is narrower
+    // than the window, so the panel behind the whole test window can't pass for the notice's.
+    let mut h = egui_kittest::Harness::builder().with_context_setup(pcbcraft_chrome::install).with_size(egui::vec2(800.0, 300.0)).build_ui_state(
+        |ui, app: &mut PcbApp| {
+            egui::Area::new(egui::Id::unique("part_update_rows")).order(egui::Order::Foreground).fixed_pos(egui::pos2(100.0, 20.0)).show(
+                ui.ctx(),
+                |ui| {
+                    ui.set_width(500.0);
+                    app.part_update_actions(ui);
+                },
+            );
+        },
+        app,
+    );
+    h.run();
+    let title = h.get_by_label("1 part definition references an earlier drawing").rect();
+    let panel = pcbcraft_chrome::Tokens::get().panel;
+    let behind = h.output().shapes.iter().any(|clipped| match &clipped.shape {
+        egui::Shape::Rect(rect) => rect.fill == panel && rect.rect.width() < 600.0 && rect.rect.contains_rect(title),
+        _ => false,
+    });
+    assert!(behind, "no panel surface behind the notice title at {title:?}");
+    assert!(h.query_by_label("Review Connector · r1 → r2").is_some());
+}

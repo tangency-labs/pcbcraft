@@ -147,18 +147,19 @@ fn a_final_bytes_copper_latch_fit_and_overflow() {
         &[crate::Point { x_nm: 40_000_000, y_nm: 40_000_000 }, crate::Point { x_nm: 41_000_000, y_nm: 40_000_000 }],
     )
     .unwrap();
-    // A turn that leaves the two edges out of parallel latches the gap as lost.
+    // A flip that turns one edge out of parallel latches the gap as lost (a flip turns no partner).
     let edge = pick(&mut s, 0, "pad.edge", Some("1"));
     let other = pick(&mut s, 1, "pad.edge", Some("1"));
     add(&mut s, "gap", edge, other);
     let fp = &s.project().unwrap().board.footprints()[0];
-    let args = json!({"footprint":format!("footprint-{}",fp.id),"x_nm":fp.x_nm,"y_nm":fp.y_nm,"rotation":37});
+    let args = json!({"footprint":format!("footprint-{}",fp.id),"x_nm":fp.x_nm,"y_nm":fp.y_nm,"rotation":37,"side":"back"});
     let start = bytes(&s);
     let path = test_board_path(&start);
     let native_growth = {
         let next = s.project().unwrap().clone();
         let mut intermediate = next;
-        Arc::make_mut(&mut intermediate.board).footprints[0].rotation = 37;
+        let turned = &mut Arc::make_mut(&mut intermediate.board).footprints[0];
+        (turned.rotation, turned.bottom) = (37, true);
         encode_documents(Arc::new(intermediate)).unwrap()[&path].len() - start[&path].len()
     };
     let fit = fill_board(&s, native_growth + 60);
@@ -167,7 +168,8 @@ fn a_final_bytes_copper_latch_fit_and_overflow() {
     s.open_snapshot(overflow);
     let before = bytes(&s);
     let mut raw = s.project().unwrap().clone();
-    Arc::make_mut(&mut raw.board).footprints[0].rotation = 37;
+    let turned = &mut Arc::make_mut(&mut raw.board).footprints[0];
+    (turned.rotation, turned.bottom) = (37, true);
     assert_eq!(encode_documents(Arc::new(raw)).unwrap()[&path].len(), MAX_DOCUMENT_BYTES - 4);
     let observer: Arc<super::tests::Observe> = Arc::default();
     s.observe_edits(Some(observer.clone()));

@@ -1,16 +1,22 @@
 //! Board-local placement dimensions. A reference row only measures; a driving row places its
-//! second pick through its edit command (see `driving`). Nothing is re-solved on any other edit.
+//! second pick through its edit command (see `driving`). A native move or turn keeps driving
+//! rows and edge-to-edge rows by moving the connected parts with it (see `follow`); a canvas drag
+//! moves the whole connected group. Nothing is re-solved on any other edit. The board setting
+//! [`Follow`] chooses how a turn keeps the dimensions.
 
 pub(super) mod advisory;
 mod catalog;
 pub(crate) mod commands;
 mod driving;
+mod follow;
 pub(crate) mod islands;
+mod keep_layout;
 #[cfg(test)]
 pub(crate) mod probes;
 mod transaction;
 mod wire;
 
+pub(crate) use follow::follow;
 pub(crate) use transaction::{
     Base, Disclosure, Prepared, RelationInput, RelationStage, ReviewSlot, certify, choices, reason, verify_final_with_contacts,
 };
@@ -27,6 +33,18 @@ const MAX_WITNESS_NM: i64 = MAX_CENTER_NM + 4 * super::definition::MAX_OFFSET_NM
 /// envelope, `2 * sqrt(2) * MAX_WITNESS_NM`, rounded up. Axis distances and driving values keep
 /// `2 * MAX_WITNESS_NM`.
 const MAX_PERPENDICULAR_NM: i64 = 3 * MAX_WITNESS_NM;
+
+/// How a native turn keeps the board's placement dimensions, a board setting. Saved only when
+/// it keeps the layout, so boards with the default keep their bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Follow {
+    /// Move the fewest parts: edge-to-edge partners turn, driven parts slide along their axes.
+    #[default]
+    LeastMovement,
+    /// Turn the dimension-connected group rigidly with its driving dimensions at quarter turns.
+    KeepLayout,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -235,18 +253,28 @@ impl Reference {
 
 impl Kind {
     /// V1 requires an ordered pair from distinct bodies, with a board origin only as first pick.
-    fn accepts(self, [a, b]: &[Reference; 2]) -> bool {
-        let Some((second, _)) = b.footprint() else { return false };
+    fn accepts(self, refs: &[Reference; 2]) -> bool {
+        self.refusal(refs).is_none()
+    }
+
+    /// Why V1 refuses an ordered pair, in words that say what to pick instead: both picks on
+    /// one body, the board origin as second pick, or features the kind does not take. `None`
+    /// when the pair is accepted.
+    fn refusal(self, [a, b]: &[Reference; 2]) -> Option<&'static str> {
+        let Some((second, _)) = b.footprint() else {
+            return Some("The board origin can only be the first pick. Pick the origin first, then a feature of a part.");
+        };
         if a.footprint().is_some_and(|(first, _)| first == second) {
-            return false;
+            return Some("Both picks are on the same part. Pick a feature of a different part.");
         }
         let edges = u8::from(a.is_edge()) + u8::from(b.is_edge());
-        edges
-            == match self {
-                Self::Gap => 2,
-                Self::PointEdge => 1,
-                _ => 0,
-            }
+        match self {
+            Self::Gap if edges != 2 => Some("An edge-to-edge dimension takes two edges."),
+            Self::PointEdge if edges != 1 => Some("A point-to-edge dimension takes one point and one edge."),
+            Self::Gap | Self::PointEdge => None,
+            _ if edges != 0 => Some("This dimension takes two points: a part origin, pad center or pad corner."),
+            _ => None,
+        }
     }
 }
 
@@ -349,6 +377,10 @@ mod catalog_tests;
 mod driving_tests;
 #[cfg(test)]
 mod eco_tests;
+#[cfg(test)]
+mod follow_tests;
+#[cfg(test)]
+mod keep_layout_tests;
 #[cfg(test)]
 mod locality_tests;
 #[cfg(test)]

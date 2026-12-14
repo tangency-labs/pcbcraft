@@ -314,7 +314,7 @@ above, so symbol-only and footprint-only libraries are normal.
 | --- | --- |
 | Bundled Basic components and Power | Implemented, through the shared native loader |
 | Native folder | Personal sources implemented; the rest under [#92](https://github.com/tangency-labs/pcbcraft/issues/92) |
-| KiCad library (`.kicad_sym`, `.pretty`) | Proposed below |
+| KiCad library (`.kicad_sym`, `.pretty`) | Symbol library reading and per-symbol conversion implemented in the engine ([KiCad symbol libraries](../libraries/kicad-symbol-libraries.md)); the source, browsing and footprints proposed below |
 | Vendor download (zip of KiCad files) | Proposed below |
 | Generator (for example a connector family) | Proposed: produces native records from explicit inputs |
 | Git repository | [#93](https://github.com/tangency-labs/pcbcraft/issues/93) |
@@ -337,6 +337,8 @@ One bad item never hides the rest of its library.
   different content are a conflict, reported and never chosen silently.
 - **KiCad revisions:** KiCad files carry no revision, so the adapter uses a hash
   of each item's normalized content. Any change then reads as a new revision.
+  For symbols this is [implemented](../libraries/kicad-symbol-libraries.md#content-revision),
+  including the content of the symbols an item extends.
 
 **Generators.** A generated item records the generator's identity and version,
 its inputs and a digest of its output. It emits an MPN only where the family

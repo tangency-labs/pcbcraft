@@ -48,6 +48,9 @@ pub(super) struct State {
     where_used: Option<project::WhereUsedPreview>,
     symbol_camera: crate::library_preview::Camera,
     footprint_camera: crate::library_preview::Camera,
+    /// Parts picked with Add to comparison from an item row's context menu; two open the
+    /// Comparison tab beside the items until Close comparison.
+    pub(crate) compare: crate::parts_browser::comparison::Comparison,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) model_preview: crate::model_preview::State,
 }
@@ -248,7 +251,7 @@ impl PcbApp {
     /// Share the project File menu and title while the catalog retains its own canvas input.
     /// Opening Home or a dialog in another window asks that window to take focus.
     pub(super) fn library_workspace_frame(&mut self, ui: &mut egui::Ui, integrated: bool) -> egui::Rect {
-        ui.painter().rect_filled(ui.max_rect(), 0, pcbcraft_chrome::Tokens::get().canvas);
+        ui.painter().rect_filled(ui.max_rect(), 0, pcbcraft_chrome::Tokens::get().backdrop);
         let ctx = ui.ctx().clone();
         let main = self.views.host == self.views.main;
         // Assistant focus only withholds editing keys, so Ctrl+, below stays available.
@@ -266,6 +269,8 @@ impl PcbApp {
         let update = self.update_version_owned();
         let preferences_shortcut = self.keymap.display_or_empty(crate::keymap::FILE_PREFERENCES);
         let assistant_shortcut = self.keymap.display_or_empty(crate::keymap::ASSISTANT_TOGGLE);
+        let draw_views = self.view_controls();
+        let mut strip = None;
         shell::app_bar(
             ui,
             Some(title),
@@ -275,9 +280,12 @@ impl PcbApp {
             |ui| {
                 menu::file(ui, |ui| self.file_menu(ui));
             },
-            |_| {},
+            |ui| strip = draw_views(ui),
             |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref(), &preferences_shortcut, &assistant_shortcut),
         );
+        if let Some(action) = strip {
+            self.strip_action(ui.ctx(), action);
+        }
         if home {
             self.show_home();
             if !main {
@@ -427,7 +435,7 @@ impl PcbApp {
             "Parts Library",
             &["Manage", "View"],
             &mut tab,
-            workspace::Workspaces { entries: &entries, search: search.as_deref(), ..crate::WORKSPACES },
+            workspace::Workspaces { entries: &entries, search: Some(&search), ..crate::WORKSPACES },
             &[],
             |ui, shown| {
                 let rows = if shown == 0 { &tools[..] } else { &layouts[..] };
@@ -543,7 +551,6 @@ impl PcbApp {
         if let Some(state) = self.views.active.library.as_mut() {
             state.tab = tab;
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if response.search {
             self.open_command_search(ui.ctx());
         }
@@ -988,7 +995,7 @@ impl PcbApp {
 
     /// Render a pane from its own navigation state, including inactive mixed editor panes.
     pub(super) fn library_workspace_pane(&mut self, ui: &mut egui::Ui, view: ViewId) {
-        ui.painter().rect_filled(ui.max_rect(), 0, pcbcraft_chrome::Tokens::get().canvas);
+        ui.painter().rect_filled(ui.max_rect(), 0, pcbcraft_chrome::Tokens::get().backdrop);
         let Some(mut state) = self.views.view_mut(view).and_then(|v| v.library.take()) else { return };
         if adoption::panel(ui, self, &mut state.adoption) {
             if let Some(target) = self.views.view_mut(view) {
@@ -1039,6 +1046,8 @@ impl PcbApp {
                 chrome::Region::Items => {
                     if let Some(id) = state.part_document {
                         self.part_document_form(ui, id);
+                    } else if state.compare.tabs(ui, "library:compare:tab") {
+                        state.compare.show(ui, self.session.libraries(), "library:compare", |_| Default::default());
                     } else {
                         self.library_items(ui, &mut state, &loaded);
                     }
@@ -1354,7 +1363,8 @@ impl PcbApp {
             self.library_table(ui, state, &rows, state.kind == 4, &counts);
         }
     }
-    /// Build domain columns while the chrome adapter owns selectable table rendering.
+    /// Build domain columns while the chrome adapter owns selectable table rendering. Part and
+    /// orderable rows have a context menu with Add to comparison.
     fn library_table(
         &self,
         ui: &mut egui::Ui,
@@ -1407,9 +1417,16 @@ impl PcbApp {
         } else {
             &["Name", "Type", "Category", "Packages", "Orderable", "Rev"]
         };
-        chrome::table(ui, headers, &rows, |action| match action {
+        let menus: Vec<_> = items.iter().map(|(item, _)| state.compare.menu(&item.key)).collect();
+        let menus: Vec<&[chrome::RowMenuItem<'_>]> = items
+            .iter()
+            .zip(&menus)
+            .map(|((item, _), menu)| if matches!(item.key.kind, Kind::Part | Kind::ManufacturerPart) { &menu[..] } else { &[] })
+            .collect();
+        chrome::table_with_menus(ui, headers, &rows, &menus, |action| match action {
             chrome::ItemAction::Select(index) => state.selected = Some(items[index].0.key.clone()),
             chrome::ItemAction::Toggle(index) => toggle(&mut state.expanded, items[index].0.key.clone()),
+            chrome::ItemAction::Menu(index, _) => state.compare.add(crate::parts_browser::comparison::record_candidate(items[index].0)),
         });
     }
     /// Preview exact metadata and dependencies, with an opt-in use report for an open project.

@@ -180,6 +180,32 @@ pub(crate) struct Required {
     pub non_plated_drill: bool,
 }
 
+/// A connectivity check whose board side is captured: it owns everything it needs, so a host can
+/// finish it away from the session with [`PreparedCheck::run`].
+#[derive(Debug)]
+pub struct PreparedCheck {
+    expected: Expected,
+    /// The report when the board side already stops the check before comparing copper.
+    stopped: Option<Report>,
+}
+
+impl PreparedCheck {
+    /// Extract the copper connectivity of `package`, the package passed to
+    /// [`BoardView::prepare_fabrication_check`], and compare it with the captured nets. This is
+    /// the costly part: a union of every copper layer's marks, clipped to the profile, and a
+    /// contact search between islands, holes and pads. It cannot be interrupted, reads no
+    /// session state and returns the same report as [`BoardView::check_fabrication_package`].
+    pub fn run(self, package: &Package) -> Report {
+        if let Some(report) = self.stopped {
+            return report;
+        }
+        match extract::extract(package) {
+            Ok(found) => compare(&self.expected, &found),
+            Err(gap) => Report::incomplete(&self.expected, vec![gap], Counts::default()),
+        }
+    }
+}
+
 impl BoardView<'_> {
     /// Check a fabrication ZIP against this board's expected nets. A ZIP the Manufacturing reader
     /// refuses gives an `incomplete` verdict naming the reader's reason. Edits nothing.
@@ -199,22 +225,21 @@ impl BoardView<'_> {
     /// unsupported geometry stop before comparing copper; otherwise opens, shorts and missing
     /// pads decide the verdict. Edits nothing.
     pub fn check_fabrication_package(self, package: &Package) -> Report {
+        self.prepare_fabrication_check(package).run(package)
+    }
+
+    /// The board side of [`Self::check_fabrication_package`]: the expected nets and the files
+    /// the board needs, read from this view so the copper comparison can run without it, for
+    /// example on a worker thread. Reading the accepted netlist is the only work here; when a
+    /// required file is missing or the board has no setup, the prepared check already holds its
+    /// `incomplete` report. Edits nothing.
+    pub fn prepare_fabrication_check(self, package: &Package) -> PreparedCheck {
         let expected = self.expected_connectivity();
-        let required = match self.required_files() {
-            Ok(required) => required,
-            Err(message) => {
-                let gap = Gap { kind: GapKind::OutOfSync, message };
-                return Report::incomplete(&expected, vec![gap], Counts::default());
-            }
+        let stopped = match self.required_files() {
+            Err(message) => Some(vec![Gap { kind: GapKind::OutOfSync, message }]),
+            Ok(required) => Some(missing_files(package, required)).filter(|missing| !missing.is_empty()),
         };
-        let missing = missing_files(package, required);
-        if !missing.is_empty() {
-            return Report::incomplete(&expected, missing, Counts::default());
-        }
-        match extract::extract(package) {
-            Ok(found) => compare(&expected, &found),
-            Err(gap) => Report::incomplete(&expected, vec![gap], Counts::default()),
-        }
+        PreparedCheck { stopped: stopped.map(|gaps| Report::incomplete(&expected, gaps, Counts::default())), expected }
     }
 
     /// The pads each accepted net must join, through the accepted terminal-to-pad mapping, keyed

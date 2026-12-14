@@ -795,7 +795,7 @@ fn picker_rows(ui: &mut Ui, workspaces: Workspaces<'_>, width: f32, height: f32,
     picked
 }
 
-/// Draw one workspace row, as SolidCraft's picker does: an accent bar, the icon tile, the title
+/// Draw one workspace row with an accent bar on the current workspace, the icon tile, the title
 /// with its Current or Planned badge, the description, and the tabs for available workspaces.
 /// Planned rows are dimmed, only respond to hover, and report themselves disabled. Available
 /// rows reserve separate hit targets for in-card split/window icons; those never activate the row.
@@ -820,8 +820,10 @@ fn workspace_row(ui: &mut Ui, entry: &Workspace<'_>, width: f32, native: bool) -
     if available && (response.hovered() || response.has_focus()) {
         painter.rect_stroke(rect.shrink(0.5), t.control_radius, Stroke::new(1.0, accent), egui::StrokeKind::Inside);
     }
-    let bar = Rect::from_min_max(rect.min + vec2(t.space_2, t.space_6 + 1.0), pos2(rect.left() + t.space_6, rect.bottom() - t.space_6 - 1.0));
-    painter.rect_filled(bar, t.radius_sm / 2, accent);
+    if entry.current {
+        let bar = Rect::from_min_max(rect.min + vec2(t.space_2, t.space_6 + 1.0), pos2(rect.left() + t.space_6, rect.bottom() - t.space_6 - 1.0));
+        painter.rect_filled(bar, t.radius_sm / 2, accent);
+    }
     let side = t.space_24 + t.space_16 + t.space_4;
     let tile = Rect::from_center_size(pos2(rect.left() + 40.0, rect.center().y), vec2(side, side));
     painter.rect_filled(tile, t.radius_md, if available { soft } else { t.panel_header });
@@ -856,9 +858,9 @@ fn workspace_row(ui: &mut Ui, entry: &Workspace<'_>, width: f32, native: bool) -
     }
     let mut actions = Vec::new();
     if available {
-        for (index, (placement, icon, label)) in [
-            (Placement::Beside, ToolIcon::SplitView, format!("Open {} beside current view", entry.title)),
-            (Placement::Window, ToolIcon::EditorWindow, format!("Open {} in new window", entry.title)),
+        for (index, (placement, label)) in [
+            (Placement::Beside, format!("Open {} beside current view", entry.title)),
+            (Placement::Window, format!("Open {} in new window", entry.title)),
         ]
         .into_iter()
         .take(action_count)
@@ -873,7 +875,7 @@ fn workspace_row(ui: &mut Ui, entry: &Workspace<'_>, width: f32, native: bool) -
             if action.hovered() || action.has_focus() {
                 painter.rect_filled(target, t.control_radius, t.hover);
             }
-            paint_icon(&painter, icon, target.center(), t.space_16, t, true);
+            paint_placement(&painter, target, placement, t, action.hovered() || action.has_focus());
             egui::Tooltip::for_enabled(&action).gap(t.space_24 + t.space_8).show(|ui| {
                 ui.label(&label);
             });
@@ -881,6 +883,36 @@ fn workspace_row(ui: &mut Ui, entry: &Workspace<'_>, width: f32, native: bool) -
         }
     }
     (response, actions)
+}
+
+/// The shared external-link glyph does not distinguish a new window from a link.
+/// In both picker icons the accent marks where the new view will appear.
+fn paint_placement(p: &egui::Painter, target: Rect, placement: Placement, t: Tokens, hot: bool) {
+    let center = target.center();
+    let ink = if hot { t.text } else { t.text_dim.lerp_to_gamma(t.text, 0.45) };
+    let accent = t.accent.lerp_to_gamma(t.text, if hot { 0.35 } else { 0.16 });
+    let frame = |rect, color| {
+        p.rect_stroke(rect, 2, Stroke::new(1.5, color), egui::StrokeKind::Inside);
+    };
+    match placement {
+        Placement::Beside => {
+            let window = Rect::from_center_size(center, vec2(18., 14.));
+            let (_, right) = window.shrink(1.).split_left_right_at_x(center.x);
+            p.rect_filled(right, 1, t.panel.lerp_to_gamma(accent, if hot { 0.8 } else { 0.6 }));
+            frame(window, ink);
+            p.vline(center.x, window.y_range().shrink(1.), Stroke::new(1.5, ink));
+        }
+        Placement::Window => {
+            let window = Rect::from_center_size(center, vec2(13., 11.));
+            frame(window.translate(vec2(-2.5, -2.5)), ink);
+            let front = window.translate(vec2(2.5, 2.5));
+            p.rect_filled(front.expand(1.), 3, if hot { t.hover } else { t.panel });
+            p.rect_filled(front, 2, t.panel.lerp_to_gamma(accent, if hot { 0.38 } else { 0.22 }));
+            frame(front, accent);
+            p.hline(front.x_range().shrink(1.), front.top() + 3.5, Stroke::new(1., accent));
+        }
+        Placement::Here => {}
+    }
 }
 
 /// Draw one ribbon tab as PCBcraft Next does, a quiet button, with the selected one marked as in
@@ -1400,8 +1432,20 @@ pub fn ribbon_separator(ui: &mut Ui) {
 }
 
 /// Paint a ribbon glyph in a menu row's leading column.
-pub(crate) fn paint_menu_glyph(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: f32) {
-    paint_icon(p, icon, center, size, Tokens::get(), true);
+/// With `danger`, any glyph with a pinned shared master (`ToolIcon::Shared` and the generic
+/// commands `ribbon_icons::shared_master` maps, such as Delete) uses the toolkit's danger finish;
+/// other glyphs draw every line and accent role in that ink. Either way a destructive row's
+/// glyph matches its label.
+pub(crate) fn paint_menu_glyph(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: f32, danger: Option<Color32>) {
+    match (crate::ribbon_icons::shared_master(icon), danger) {
+        (_, None) => paint_icon(p, icon, center, size, Tokens::get(), true),
+        (Some(name), Some(_)) => solidcraft_ui_kit::icons::paint_danger(p, Rect::from_center_size(center, vec2(size, size)), name, 1.0),
+        (None, Some(ink)) => {
+            let t = Tokens::get();
+            let t = Tokens { icon_ink: ink, icon_line: ink, icon_active_1: ink, icon_active_2: ink, icon_active_3: ink, ..t };
+            paint_icon(p, icon, center, size, t, true);
+        }
+    }
 }
 
 /// Paint the sheet path beside the visible Browser, or at the canvas's left inset when the
@@ -1466,6 +1510,10 @@ pub fn left_card(ui: &mut Ui, id: &'static str, title: &str, add: impl FnOnce(&m
 }
 
 /// The docked card both sides share: a title and optional Close button over a scrolling body.
+/// The card sits in a fixed-width, non-resizable side panel (at most 260 points or two fifths of
+/// the available width) whose frame is filled with the workspace backdrop, so the strip around
+/// the card matches the surround outside a schematic sheet rather than the sheet itself.
+/// `bottom_clearance`, capped at two fifths of the height, keeps the card above overlays.
 /// Return whether the button was clicked; persistent cards always return false.
 fn docked_card(ui: &mut Ui, panel: Panel, title: &str, bottom_clearance: f32, closable: bool, add: impl FnOnce(&mut Ui)) -> bool {
     let t = Tokens::get();
@@ -1480,7 +1528,7 @@ fn docked_card(ui: &mut Ui, panel: Panel, title: &str, bottom_clearance: f32, cl
         .exact_size(width)
         .resizable(false)
         .show_separator_line(false)
-        .frame(Frame::new().fill(t.canvas).inner_margin(margin))
+        .frame(Frame::new().fill(t.backdrop).inner_margin(margin))
         .show(ui, |ui| card(ui.ctx(), t.space_8).show(ui, |ui| card_contents(ui, title, f32::INFINITY, closable, add)).inner)
         .inner
 }
@@ -1752,7 +1800,7 @@ fn card(ctx: &egui::Context, inset: f32) -> Frame {
 /// workspaces (`available` false) keep their colours at about a third of their strength, as
 /// PCBcraft Next fades them. Geometry follows the 64-unit artwork: SolidCraft's schematic
 /// sheet and render sphere, and PCBcraft Next's original board and simulation glyphs.
-fn paint_workspace_glyph(p: &egui::Painter, icon: WorkspaceIcon, center: Pos2, size: f32, t: Tokens, available: bool) {
+pub(crate) fn paint_workspace_glyph(p: &egui::Painter, icon: WorkspaceIcon, center: Pos2, size: f32, t: Tokens, available: bool) {
     let fade = |color: Color32| if available { color } else { color.gamma_multiply(0.35) };
     let [ink, face_1, face_2, face_3, active_1, active_2, active_3] =
         [t.icon_ink, t.icon_face_1, t.icon_face_2, t.icon_face_3, t.icon_active_1, t.icon_active_2, t.icon_active_3].map(fade);

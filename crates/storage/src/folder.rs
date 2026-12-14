@@ -1,7 +1,8 @@
 //! Recoverable publication of the independently diffable project documents.
 
 use pcbcraft_engine::persistence::{
-    Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, decode_documents, is_document_path, project_owns_variants,
+    Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_STORED_BYTES, SIMULATION_SETUP_PATH, decode_documents, document_limit,
+    is_document_path, project_owns_simulation_setup, project_owns_variants,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -191,7 +192,7 @@ pub(super) fn load_legacy(root: &Path) -> Result<Documents, String> {
     let file = match fs::symlink_metadata(&lock_path) {
         Ok(metadata) if metadata.is_file() => {
             let file = File::open(&lock_path).map_err(error)?;
-            file.try_lock_shared().map_err(|e| format!("Could not lock conversion source: {e}"))?;
+            crate::try_lock_shared(&file).map_err(|e| format!("Could not lock conversion source: {e}"))?;
             Some(file)
         }
         Ok(_) => return Err("Save lock is not a regular file.".to_owned()),
@@ -218,7 +219,7 @@ fn probe_preview_lock(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {
             let file = File::open(path).map_err(error)?;
-            file.try_lock_shared().map_err(|e| format!("Could not lock preview: {e}"))?;
+            crate::try_lock_shared(&file).map_err(|e| format!("Could not lock preview: {e}"))?;
             file.unlock().map_err(error)?;
             Ok(true)
         }
@@ -397,12 +398,12 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
             claimed
                 .as_ref()
                 .map(|claimed| {
-                    if claimed.size > MAX_DOCUMENT_BYTES {
+                    if claimed.size > document_limit(&change.path) {
                         return Err("Recovery payload exceeds its size limit.".to_owned());
                     }
                     let bytes = recovery.read(&format!("{index}.{suffix}"), claimed.size).map_err(error)?.ok_or("Missing recovery payload")?;
                     total += bytes.len();
-                    if total > MAX_DOCUMENTS_BYTES * 2 || bytes.len() != claimed.size || digest(&bytes) != claimed.sha256 {
+                    if total > MAX_STORED_BYTES * 2 || bytes.len() != claimed.size || digest(&bytes) != claimed.sha256 {
                         return Err("Recovery payload size or digest mismatch.".to_owned());
                     }
                     Ok(bytes)
@@ -439,7 +440,7 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
         // This checkpoint exercises a directory being replaced after resolution. Publication
         // remains bound to the captured parent, and the final consistency check refuses adoption.
         checkpoint(&format!("resolved:{relative}"))?;
-        let current = bound.parent.read(&bound.name, MAX_DOCUMENT_BYTES).map_err(error)?;
+        let current = bound.parent.read(&bound.name, document_limit(&relative)).map_err(error)?;
         if current != before && current != after {
             return Err(format!("{relative} changed during recovery; publication stopped."));
         }
@@ -576,6 +577,11 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
             documents.insert(name.to_owned(), bytes);
         }
     }
+    if documents.get(entry_point).is_some_and(|entry| project_owns_simulation_setup(entry))
+        && let Some(bytes) = existing(&root.join(SIMULATION_SETUP_PATH))?
+    {
+        documents.insert(SIMULATION_SETUP_PATH.into(), bytes);
+    }
     if let Some(entry) = documents.get(entry_point)
         && let Some(path) = pcbcraft_engine::persistence::project_board_path(entry)?
         && path != "board.json"
@@ -601,7 +607,7 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
             Err(e) => return Err(error(e)),
         }
     }
-    if documents.len() > MAX_DOCUMENTS * multiplier || documents.values().map(Vec::len).sum::<usize>() > MAX_DOCUMENTS_BYTES * multiplier {
+    if documents.len() > MAX_DOCUMENTS * multiplier || documents.values().map(Vec::len).sum::<usize>() > MAX_STORED_BYTES * multiplier {
         return Err("Project folder exceeds its document or size limit.".to_owned());
     }
     Ok(documents)
@@ -646,8 +652,9 @@ fn scan(
         if !is_document_path(&relative) || !metadata.is_file() {
             return Err(format!("{relative}: unexpected project file"));
         }
-        documents.insert(relative, read_regular(&path, MAX_DOCUMENT_BYTES)?);
-        if documents.len() > MAX_DOCUMENTS * multiplier || documents.values().map(Vec::len).sum::<usize>() > MAX_DOCUMENTS_BYTES * multiplier {
+        let limit = document_limit(&relative);
+        documents.insert(relative, read_regular(&path, limit)?);
+        if documents.len() > MAX_DOCUMENTS * multiplier || documents.values().map(Vec::len).sum::<usize>() > MAX_STORED_BYTES * multiplier {
             return Err("Project folder exceeds its document or size limit.".to_owned());
         }
     }
@@ -681,7 +688,7 @@ fn lock(root: &Path, allow_read_only: bool) -> Result<FolderLock, String> {
             require_no_journal(root)?;
             return match File::open(&path) {
                 Ok(file) => {
-                    file.try_lock_shared().map_err(|e| format!("Could not lock project folder: {e}"))?;
+                    crate::try_lock_shared(&file).map_err(|e| format!("Could not lock project folder: {e}"))?;
                     Ok(FolderLock { file: Some(file), can_recover: false })
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => Ok(FolderLock { file: None, can_recover: false }),
@@ -690,7 +697,7 @@ fn lock(root: &Path, allow_read_only: bool) -> Result<FolderLock, String> {
         }
         Err(e) => return Err(error(e)),
     };
-    file.try_lock().map_err(|e| format!("Could not lock project folder: {e}"))?;
+    crate::try_lock(&file).map_err(|e| format!("Could not lock project folder: {e}"))?;
     Ok(FolderLock { file: Some(file), can_recover: true })
 }
 
@@ -777,7 +784,7 @@ fn bind_directory(root: &crate::bound::Directory, relative: &str) -> Result<Opti
 /// Read through the same no-follow parent binding used for writes, preserving absence.
 fn bound_existing(root: &crate::bound::Directory, relative: &str) -> Result<Option<Vec<u8>>, String> {
     let Some(bound) = bind_document(root, relative, false)? else { return Ok(None) };
-    bound.parent.read(&bound.name, MAX_DOCUMENT_BYTES).map_err(|error| format!("{relative}: {error}"))
+    bound.parent.read(&bound.name, document_limit(relative)).map_err(|error| format!("{relative}: {error}"))
 }
 
 /// Refuse symlinked or non-directory roots and owned subdirectories.

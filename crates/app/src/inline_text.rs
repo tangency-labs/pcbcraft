@@ -203,6 +203,8 @@ impl PcbApp {
             }
         };
         self.session.apply(command, &params).map_err(|e| e.to_string())?;
+        let lost = self.session.take_net_names_lost().iter().map(pcbcraft_engine::net_labels::name_loss::NetNameLoss::message).collect();
+        self.note_net_names_lost(lost);
         self.views.sync(&self.session);
         self.message = None;
         Ok(())

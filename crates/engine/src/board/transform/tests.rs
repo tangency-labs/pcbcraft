@@ -1497,3 +1497,100 @@ fn stationary_neighbour_pairs_do_not_change_moved_overlap_order() {
     assert_eq!(found.count, involving);
     assert_eq!(json!(found.overlaps), json!(expected[..MAX_REPORTED_COURTYARD_OVERLAPS]));
 }
+
+/// Swapping exchanges position, rotation and side in one undo step, and a second swap puts both
+/// parts back exactly. A dry run edits nothing and swapping parts placed alike adds no step.
+#[test]
+fn swapping_twice_returns_both_parts() {
+    let (mut s, first, second) = two_0402(5_000_000, 3_000_000);
+    s.apply(
+        SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":second,"x_nm":5_000_000,"y_nm":3_000_000,"rotation":90,"side":"back","expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let original = encode_documents(s.snapshot().unwrap()).unwrap();
+    let pose = |s: &Session, id: &str| {
+        let footprint = crate::board::track::tests::view(s).footprints().find(|f| f.id == id).unwrap();
+        (footprint.position, footprint.rotation, footprint.bottom)
+    };
+    let before = (pose(&s, &first), pose(&s, &second));
+    assert_ne!(before.0, before.1);
+    let swap = |s: &Session| json!({"footprints":[first, second],"expected_revision":s.revision()});
+
+    let revision = s.revision();
+    let mut dry = swap(&s);
+    dry["dry_run"] = json!(true);
+    let planned = s.execute(SWAP_FOOTPRINTS, &dry).unwrap();
+    assert_eq!((&planned["dry_run"], &planned["dragged_tracks"]["count"]), (&json!(true), &json!(0)));
+    assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, original.clone()));
+
+    s.apply(SWAP_FOOTPRINTS, &swap(&s)).unwrap();
+    assert_eq!((pose(&s, &second), pose(&s, &first)), before);
+    assert_eq!(s.revision(), revision + 1);
+    s.apply(SWAP_FOOTPRINTS, &swap(&s)).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), original);
+    s.apply("edit.undo", &json!({})).unwrap();
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), original);
+}
+
+/// A track end on a swapped pad follows it to the other place and is reported, as in a move.
+#[test]
+fn a_swap_carries_attached_track_ends() {
+    use crate::board::track::tests::{copper_layers, route, routed_fixture, view};
+    let mut s = routed_fixture();
+    let line = view(&s).ratsnest().unwrap().lines[0].clone();
+    let (pad, owner) = (line.from.position, line.from.footprint.clone());
+    let number = view(&s).footprints().find(|f| f.id == owner).unwrap().pads.into_iter().find(|p| p.center == pad).unwrap().number;
+    let other = view(&s).footprints().find(|f| f.id != owner).unwrap().id.clone();
+    // Far enough away that the moved track leaves its pad steeply, past the pad beside it.
+    let free = Point { x_nm: pad.x_nm, y_nm: pad.y_nm.max(line.to.position.y_nm) + 20_000_000 };
+    let front = copper_layers(&s)[0];
+    route(&mut s, front, &[pad, free]).unwrap();
+    let reply = s.execute(SWAP_FOOTPRINTS, &json!({"footprints":[owner, other],"expected_revision":s.revision()})).unwrap();
+    let center = view(&s).footprints().find(|f| f.id == owner).unwrap().pads.into_iter().find(|p| p.number == number).unwrap().center;
+    assert_ne!(center, pad);
+    assert_eq!(reply["dragged_tracks"]["count"], 1);
+    let track = &reply["dragged_tracks"]["tracks"][0];
+    assert_eq!((&track["start"], &track["end"]), (&json!(center), &json!(free)));
+}
+
+/// A swap needs two different placed parts; every refusal leaves the project alone.
+#[test]
+fn bad_swaps_are_refused_without_an_edit() {
+    let (mut s, first, second) = two_0402(5_000_000, 3_000_000);
+    let (revision, original) = (s.revision(), encode_documents(s.snapshot().unwrap()).unwrap());
+    for (footprints, reason) in [
+        (json!([first]), "exactly two"),
+        (json!([first, second, "footprint-999"]), "exactly two"),
+        (json!([first, "footprint-999"]), "unknown footprint ID"),
+    ] {
+        let error = s.apply(SWAP_FOOTPRINTS, &json!({"footprints":footprints,"expected_revision":revision})).unwrap_err().to_string();
+        assert!(error.contains(reason), "{footprints}: {error}");
+    }
+    assert!(s.apply(SWAP_FOOTPRINTS, &json!({"footprints":[first, first],"expected_revision":revision})).is_err());
+    assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, original));
+}
+
+/// A swap that flips and turns a part out of a gap dimension is refused, and can be reviewed and
+/// accepted. Without the flip the other part of the gap turns along.
+#[test]
+fn a_swap_that_loses_a_gap_can_be_previewed() {
+    use crate::board::relations::{commands, tests as relations};
+    let mut s = relations::fixture(false);
+    let first = s.project().unwrap().board.footprints()[0].clone();
+    let turned = json!({"footprint":format!("footprint-{}", first.id),"x_nm":first.x_nm,"y_nm":first.y_nm,"rotation":90,"side":"back"});
+    relations::run(&mut s, SET_FOOTPRINT_TRANSFORM, turned).unwrap();
+    let (a, b) = (relations::pick(&mut s, 1, "pad.edge", Some("1")), relations::pick(&mut s, 2, "pad.edge", Some("1")));
+    let gap = relations::add(&mut s, "gap", a, b);
+    let parts: Vec<_> = s.project().unwrap().board.footprints()[..2].iter().map(|f| format!("footprint-{}", f.id)).collect();
+    let params = json!({"footprints":parts});
+    let refused = relations::unchanged(&mut s, |s| relations::run(s, SWAP_FOOTPRINTS, params.clone()));
+    assert_eq!(refused.details()["reason"], "would_lose", "{refused}");
+    let intent = json!({"intent":{"command":SWAP_FOOTPRINTS,"params":params}});
+    let preview = relations::run(&mut s, commands::PREVIEW, intent).unwrap()["relation_preview"].clone();
+    let losses: Vec<_> = preview["disclosure"]["losses"].as_array().unwrap().iter().map(|row| row["id"].clone()).collect();
+    assert_eq!(losses, [gap]);
+    relations::run(&mut s, commands::APPLY, json!({"token":preview["token"],"accept_loss":losses,"confirm_remaps":[]})).unwrap();
+    assert_eq!(s.project().unwrap().board.footprints()[1].rotation, 90);
+}

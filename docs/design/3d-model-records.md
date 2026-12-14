@@ -7,8 +7,8 @@ bundles load them from `models/*.json` as their own item kind (`model` in
 part form with an alignment or as no body. Model import reads a STEP file, checks
 every solid, and publishes the record with its asset `models/assets/<sha256>.step`
 (`library.prepare_model_import`, `app.library_import_model`). A project pins
-each loaded record that its parts' packages bind, in Link mode only; no panel,
-embed or project asset uses a model record yet. This page settles the
+each loaded record that its parts' packages bind, and `project.set_model_storage`
+links or embeds them; no panel uses a model record yet. This page settles the
 shared contract for [#86](https://github.com/tangency-labs/pcbcraft/issues/86)
 so that later slices can build on it: the standalone 3D view, STEP export, the
 board solid and `board/1` for the Craft bridge
@@ -257,9 +257,21 @@ assets/<sha256>.step                             # Embed only
 - **Embed** stores the bytes once per hash under `assets/`, and the `.pc`
   manifest's reserved `assets` list names each one with its path, size and
   SHA-256.
-- **Mode.** A project-level default with an override for each model. Switching
-  mode keeps the record identity and the alignment. Caching a linked model never
-  changes the mode or marks the project changed.
+- **Mode.** A project-level default with an override for each model, saved in
+  `project.json` as `model_storage` under `pcbcraft-project/72` and keyed by exact
+  model identity. Link is the default and is never stored, and an override equal
+  to the default is omitted. Switching mode keeps the record identity and the
+  alignment. Caching a linked model never changes the mode or marks the project
+  changed.
+- **Explicit choice.** When redistribution, missing or changed bytes, or the size
+  limits prevent a model left in Embed from being embedded, the mode edit is refused
+  and names each such model with its reason. Keeping one linked is a `link` choice
+  for it in the same edit; with an Embed default that choice is saved. An edit that
+  places a part is not refused for its model, since a model never blocks electrical
+  editing: a new model that cannot be embedded stays Embed without bytes, and the
+  edit warns with the model and the reason in the editor and in the MCP reply.
+- **Asset path.** A project model asset is `assets/<sha256>.step`. Existing
+  project assets without an extension keep their paths.
 - **Integrity.** Bytes whose SHA-256 or size differ from the record are rejected,
   never substituted.
 - **Git.** An unchanged save changes no bytes. Asset files are immutable; they
@@ -267,10 +279,11 @@ assets/<sha256>.step                             # Embed only
 
 ### Packed projects
 
-Today a [`.pc` manifest](../formats/native-project-storage.md#packed-projects-and-manifests)
-must have an empty `assets` list, and any missing file or digest mismatch fails
-the open. The storage slice adds asset support in a new container format,
-`pcbcraft-container/4`, and keeps the two kinds of entry apart:
+A [`.pc` manifest](../formats/native-project-storage.md#packed-projects-and-manifests)
+with a pinned model record or an embedded model asset uses
+`pcbcraft-container/4`; archives without model entries stay
+`pcbcraft-container/3` and keep their bytes on an unchanged save. Container/4
+keeps the two kinds of entry apart:
 
 - **Other documents stay strict.** Every other `parts` entry keeps the current
   rules, and an unlisted file still fails the open.
@@ -295,8 +308,14 @@ the open. The storage slice adds asset support in a new container format,
   Records and bindings always stay, and the save notice names each asset it
   left out.
 
-How embedded assets count against the packed-project size limits is settled by
-the storage slice.
+Embedded model assets count apart from the documents and other assets: at most
+64 MiB each and 256 MiB together, in a packed file of at most 512 MiB. The JSON
+document set keeps its 48 MiB limit and other assets their 24 MiB limit. ZIP
+reads are bounded per entry and in total by the same limits before decompression.
+
+Implemented so far: Embed, the mode, the asset path, the limits and container/4
+dropping a missing or changed listed model record or asset on open. The model
+states and the notices that name each dropped file come with the 3D view.
 
 ## Model states
 
@@ -381,9 +400,10 @@ height stands in for a missing model in a mechanical output.
    When no valid pinned model remains, the next save returns `project.json` to
    `pcbcraft-project/68` (or `pcbcraft-project/69`) and leaves the bad file out;
    while another valid pinned model remains, the next save that re-encodes the
-   documents leaves it out. A `.pc` whose manifest names a missing or changed
-   entry is still refused by the manifest check; recovery from that comes with
-   `pcbcraft-container/4`, with embed, the mode and the manifest assets.
+   documents leaves it out. Embed, the project default and per-model mode
+   (`pcbcraft-project/72`), model assets at `assets/<sha256>.step` and
+   `pcbcraft-container/4` are implemented: a container/4 archive whose manifest
+   names a missing or changed model record or asset opens without it.
 4. Binding authoring end to end: the `pcbcraft-part/7` codec and the package
    model control, so a binding can be set, saved and reopened. Parts without a
    binding keep saving as format 6 (implemented).

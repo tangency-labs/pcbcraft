@@ -112,6 +112,14 @@ fn text<'a>(documents: &'a Documents, used: &mut BTreeSet<String>, kind: &str, r
     used.insert(path);
     Ok(text)
 }
+/// The symbol a stored part record pins, for a record (a variant's substitute) whose symbol no
+/// component supplies. The part is read again, with every check, when its selection is resolved.
+pub(crate) fn part_symbol(documents: &Documents, reference: &Reference) -> Result<Reference, String> {
+    let path = path("parts", reference)?;
+    let bytes = documents.get(&path).ok_or_else(|| format!("Missing pinned dependency {path}."))?;
+    let part = PartDefinition::read_saved(std::str::from_utf8(bytes).map_err(|error| format!("{path}: {error}"))?)?;
+    part.symbol.ok_or_else(|| format!("{path}: the pinned part has no symbol"))
+}
 /// Read a pinned model record. A missing, unreadable or foreign record is not pinned: it never
 /// blocks the open, the binding stays, and the next save that re-encodes leaves the file out.
 fn pinned_model(documents: &Documents, used: &mut BTreeSet<String>, reference: &Reference) -> Option<Arc<ModelRecord>> {

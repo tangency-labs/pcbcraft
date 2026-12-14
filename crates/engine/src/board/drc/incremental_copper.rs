@@ -109,6 +109,7 @@ fn same_sheets(before: &Arc<Vec<crate::sheets::SchematicSheet>>, after: &Arc<Vec
                     page: _,
                     parameters: old_parameters,
                     texts: _,
+                    graphics: _,
                     buses: old_buses,
                     bus_entries: old_bus_entries,
                 } = old;
@@ -128,6 +129,7 @@ fn same_sheets(before: &Arc<Vec<crate::sheets::SchematicSheet>>, after: &Arc<Vec
                     page: _,
                     parameters: new_parameters,
                     texts: _,
+                    graphics: _,
                     buses: new_buses,
                     bus_entries: new_bus_entries,
                 } = new;

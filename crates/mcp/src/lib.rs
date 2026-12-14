@@ -11,7 +11,6 @@ mod backend;
 mod compact;
 mod failure;
 mod guide;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod live;
 mod server;
 pub mod timing;

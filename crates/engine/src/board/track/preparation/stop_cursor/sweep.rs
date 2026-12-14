@@ -64,7 +64,7 @@ async fn check(query: &ClearanceQuery, from: &[replacements::Replacement], to: &
             if !outline.allows_copper(&sweep, rules.edge_clearance_nm) {
                 return Err(collision("Board Outline".to_owned()));
             }
-            if let Some(area) = authority.restricted_area(&sweep, &layers, Restriction::Tracks)? {
+            if let Some(area) = authority.restricted_area(&sweep, &layers, Restriction::Tracks, &source.intended_nets)? {
                 return Err(collision(area));
             }
             for i in query.candidates(&sweep, &layers)? {

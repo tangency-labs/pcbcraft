@@ -188,6 +188,10 @@ fn interleaved_copper_islands_merge_transitively_in_endpoint_order() {
 /// Build an accepted 5-pad cross net (center at (0,0), arms 10 mm N/S/E/W on resistor pad 2)
 /// with default board setup so tracks and copper islands can be routed across it.
 fn five_pad_cross_fixture() -> (Session, uuid::Uuid) {
+    cross_with_bridge(false)
+}
+
+fn cross_with_bridge(bridge: bool) -> (Session, uuid::Uuid) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     session
@@ -203,13 +207,16 @@ fn five_pad_cross_fixture() -> (Session, uuid::Uuid) {
         .find(|layer| layer.purpose == super::super::setup::LayerPurpose::Copper && layer.side == Some(super::super::setup::Side::Front))
         .unwrap()
         .id;
-    let offsets = [
+    let mut offsets = vec![
         (0_i64, 0_i64),           // Center
         (0_i64, 10_000_000_i64),  // North
         (0_i64, -10_000_000_i64), // South
         (-10_000_000_i64, 0_i64), // West
         (10_000_000_i64, 0_i64),  // East
     ];
+    if bridge {
+        offsets.push((0, 5_000_000));
+    }
     for index in 0..offsets.len() {
         session.apply(PLACE_RESISTOR, &json!({"x_nm":index as i64 * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     }
@@ -233,14 +240,8 @@ fn five_pad_cross_fixture() -> (Session, uuid::Uuid) {
                 "expected_revision":session.revision()}),
             )
             .unwrap();
-        if index > 0 {
-            session
-                .apply(
-                    CONNECT_PINS,
-                    &json!({"from":{"symbol":symbols[0].0,"terminal":"1"},
-                    "to":{"symbol":symbol,"terminal":"1"},"expected_revision":session.revision()}),
-                )
-                .unwrap();
+        if (1..5).contains(&index) {
+            session.apply(CONNECT_PINS, &json!({"from":{"symbol":symbols[0].0,"terminal":"1"},"to":{"symbol":symbol,"terminal":"1"},"expected_revision":session.revision()})).unwrap();
         }
     }
     let project = session.project().unwrap();
@@ -396,10 +397,30 @@ fn live_footprint_move_preview_updates_mst_topology() {
     assert!((total_length_nm(&moved) - 32_000_000.0).abs() <= 1_000.0, "expected 32 mm, got {}", total_length_nm(&moved));
 }
 
-/// Live routing preview merges islands when an active draft touches only a filled zone of the
-/// routed net (without touching the target pad directly), and respects layer separation.
 #[test]
-fn live_route_preview_merges_island_through_zone_fill() {
+fn move_keeps_stationary_bridge_out_of_mst_endpoints() {
+    let (mut session, front) = cross_with_bridge(true);
+    for (a, b) in [(0, 4_850_000), (5_150_000, 10_000_000)] {
+        session
+            .apply(
+                super::super::track::ADD_TRACKS,
+                &json!({"layer":front,"width_nm":100_000,"points":[{"x_nm":0,"y_nm":a},{"x_nm":0,"y_nm":b}],"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    let project = session.project().unwrap();
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let full = view.ratsnest().unwrap();
+    assert_eq!(full.lines.len(), 3);
+    let north = view.footprints().find(|fp| fp.position.y_nm == 10_000_000).unwrap();
+    let bridge = view.footprints().find(|fp| fp.position.y_nm == 5_000_000).unwrap();
+    let pos = Point { x_nm: north.position.x_nm, y_nm: 11_000_000 };
+    let lines = view.ratsnest_live_for_moved_footprint(&view.copper().unwrap(), &[full.lines[0].net], &north.id, pos, 0, false).unwrap();
+    assert_eq!(lines.len(), 3);
+    assert!(lines.iter().all(|l| l.from.footprint != bridge.id && l.to.footprint != bridge.id));
+}
+
+fn poured_cross(low: i64) -> (Session, uuid::Uuid, uuid::Uuid, usize) {
     let (mut session, front) = five_pad_cross_fixture();
     let (outline_layer, back) = {
         let project = session.project().unwrap();
@@ -429,10 +450,9 @@ fn live_route_preview_merges_island_through_zone_fill() {
         let pad_id = format!("{}:{}", north_ep.footprint, north_ep.pad.number.as_str());
         (full.lines[0].net, view.net_class_target_for_copper(&pad_id).unwrap().unwrap())
     };
-    // Pour a solid front-copper zone around North (0, 10mm) covering y in [6mm, 14mm].
-    // Center (0, 0) stays outside the zone, so 4 airwires remain after refill.
+    // Include Center only in the drag fixture.
     let zone_points =
-        [[-4_000_000, 6_000_000], [4_000_000, 6_000_000], [4_000_000, 14_000_000], [-4_000_000, 14_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        [[-4_000_000, low], [4_000_000, low], [4_000_000, 14_000_000], [-4_000_000, 14_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
     session
         .apply(
             super::super::zones::ADD_ZONE,
@@ -451,6 +471,30 @@ fn live_route_preview_merges_island_through_zone_fill() {
         .unwrap();
     let refilled = session.execute(super::super::fill::REFILL_ZONES, &json!({})).unwrap();
     assert_eq!(refilled["zone_fill"]["result"]["state"], "ready");
+    (session, front, back, net)
+}
+
+#[test]
+fn move_rechecks_ready_pour_without_repouring() {
+    let (session, _, _, net) = poured_cross(-2_000_000);
+    let project = session.project().unwrap();
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let copper = view.copper().unwrap();
+    let north = view.footprints().find(|fp| fp.position.y_nm == 10_000_000).unwrap();
+    let preview = |y_nm, bottom| {
+        view.ratsnest_live_for_moved_footprint(&copper, &[net], &north.id, Point { x_nm: north.position.x_nm, y_nm }, 0, bottom).unwrap()
+    };
+    assert_eq!(view.ratsnest().unwrap().lines.len(), 3);
+    assert_eq!(preview(10_000_000, false), view.ratsnest().unwrap().lines);
+    assert_eq!(preview(11_000_000, false).len(), 3);
+    assert_eq!(preview(16_000_000, false).len(), 4);
+    assert_eq!(preview(10_000_000, true).len(), 4);
+}
+
+/// A draft touching only a filled zone merges the island on its layer.
+#[test]
+fn live_route_preview_merges_island_through_zone_fill() {
+    let (session, front, back, net) = poured_cross(6_000_000);
 
     let project = session.project().unwrap();
     let view = project.board_view(project.board_target().unwrap()).unwrap();

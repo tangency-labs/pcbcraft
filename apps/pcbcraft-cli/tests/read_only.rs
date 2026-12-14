@@ -146,6 +146,77 @@ fn headless_mcp_render_snapshot_returns_matching_png_without_mutating_archive() 
     Ok(())
 }
 
+/// Headless MCP returns `schematic.render_sheet` as image content in `--read-only` mode, with the
+/// pixels the shared painters give. Bad parameters are refused, and the project file does not
+/// change.
+#[test]
+fn headless_mcp_renders_a_sheet_without_changing_the_project() -> Result<(), Box<dyn std::error::Error>> {
+    use pcbcraft_app::sheet_snapshot::render_sheet;
+    use pcbcraft_engine::{persistence, schematic::Point};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir()?;
+    let mut editor = pcbcraft_engine::Session::default();
+    editor.apply("project.new", &json!({}))?;
+    editor.apply("schematic.place_symbol", &json!({"definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": editor.revision()}))?;
+    let project = editor.snapshot().ok_or("missing project")?;
+    let archive = dir.path().join("sheet.pc");
+    let archive_bytes = persistence::encode_packed(project.clone())?;
+    fs::write(&archive, &archive_bytes)?;
+    let corners = [Point { x_nm: -10_000_000, y_nm: -10_000_000 }, Point { x_nm: 10_000_000, y_nm: 10_000_000 }];
+    let expected = render_sheet(&project, Some(corners), [160, 120], true)?;
+
+    let region = json!({"min": corners[0], "max": corners[1]});
+    let call = |id: u32, name: &str, arguments: serde_json::Value| {
+        format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}}))
+    };
+    let render = |id: u32, params: serde_json::Value| call(id, "execute", json!({"command": "schematic.render_sheet", "params": params}));
+    let mut lines = vec![
+        format!("{}\n", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})),
+        format!("{}\n", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})),
+        call(2, "list_commands", json!({"filter": "render_sheet", "allowed_only": true})),
+        render(3, json!({"region": region, "width": 160, "height": 120, "theme": "dark"})),
+        call(4, "execute", json!({"command": "schematic.render_sheet"})),
+    ];
+    let refused = [
+        json!({"region": {"min": corners[1], "max": corners[0]}}),
+        json!({"region": {"min": corners[0]}}),
+        json!({"theme": "blue"}),
+        json!({"width": 0}),
+        json!({"layers": []}),
+        json!({"sheet": "not a sheet"}),
+    ];
+    lines.extend(refused.iter().zip(5..).map(|(params, id)| render(id, params.clone())));
+    let requests = dir.path().join("sheet.jsonl");
+    fs::write(&requests, lines.concat())?;
+    let reply = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"))
+        .current_dir(dir.path())
+        .args(["mcp", "--read-only", "--project"])
+        .arg(&archive)
+        .stdin(File::open(requests)?)
+        .output()?;
+    assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+    let replies = String::from_utf8(reply.stdout)?.lines().map(serde_json::from_str).collect::<Result<Vec<serde_json::Value>, _>>()?;
+    let [_, listed, rendered, whole, errors @ ..] = &replies[..] else { return Err("missing MCP replies".into()) };
+    let commands = listed["result"]["structuredContent"]["commands"].as_array().ok_or("missing commands list")?;
+    assert!(commands.iter().any(|entry| entry["id"] == "schematic.render_sheet" && entry.get("allowed").is_none()), "{listed}");
+
+    let content = &rendered["result"]["content"][0];
+    assert_eq!((&content["type"], &content["mimeType"]), (&json!("image"), &json!("image/png")), "{rendered}");
+    assert_eq!(content["data"], expected.image.to_png_base64()?);
+    let meta = &rendered["result"]["structuredContent"];
+    assert_eq!((&meta["width"], &meta["theme"], &meta["component_text"]), (&json!(160), &json!("dark"), &json!(true)));
+    assert_eq!(meta["region"], json!({"min": expected.region[0], "max": expected.region[1]}));
+    assert_eq!(whole["result"]["structuredContent"]["width"], 1600, "{whole}");
+
+    assert_eq!(errors.len(), refused.len());
+    for (error, params) in errors.iter().zip(&refused) {
+        assert_eq!(error["result"]["isError"], true, "{params}: {error}");
+    }
+    assert_eq!(fs::read(&archive)?, archive_bytes);
+    Ok(())
+}
+
 /// Snapshot creates a new PNG with exact rendered pixels across views while leaving both native
 /// storage layouts byte-identical.
 #[test]

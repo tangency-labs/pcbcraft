@@ -307,7 +307,7 @@ impl PcbApp {
         let Some(view) = project.board_view(board_target) else {
             return;
         };
-        let Some(drawing) = view.drawings().into_iter().find(|item| item.id == request.drawing && item.text.is_none()) else {
+        let Some(drawing) = view.drawings().into_iter().find(|item| item.id == request.drawing && !item.is_anchored()) else {
             return;
         };
         let eligible: BTreeSet<usize> = eligible_corners(&drawing).into_iter().collect();

@@ -202,7 +202,7 @@ impl PcbApp {
         }
         self.views.active.inspection = next;
         self.views.bind(previous);
-        self.views.inspection_changed(id);
+        self.views.inspection_changed(id, &self.session, self.preferences.selection_follow);
         Ok(())
     }
 

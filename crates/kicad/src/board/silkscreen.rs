@@ -42,13 +42,6 @@ fn text_with_content(node: &Node<'_>, bottom: bool, content_index: usize, allow_
     if content.trim().is_empty() || content.chars().count() > 128 || content.chars().any(char::is_control) {
         return Err("empty, multiline, or over-limit text");
     }
-    let footprint_field = node.head() == Some("fp_text") && matches!(content, "${REFERENCE}" | "${VALUE}");
-    if content.contains("${") && !footprint_field {
-        return Err("text variable expansion is unsupported");
-    }
-    if ["~{", "^{", "_{"].iter().any(|marker| content.contains(marker)) {
-        return Err("overbar, superscript, and subscript markup is unsupported");
-    }
     let layer = unique(node, "layer")?.ok_or("missing text layer")?;
     if layer.args().len() != 1 {
         return Err("knockout text is unsupported");
