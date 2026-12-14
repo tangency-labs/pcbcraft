@@ -716,12 +716,14 @@ fn format_hidden_layers_hint(hidden_layers: &[String]) -> Option<String> {
 impl crate::PcbApp {
     /// Select the objects a report names in the active board view and frame them, or center on
     /// `at` when they have no drawable bounds. Filters, tools in use and hidden layers are
-    /// treated as for a design check finding. A view that shows another board is left alone.
+    /// treated as for a design check finding. A comparison that shows the earlier board returns to
+    /// the current one, which the report describes. A view that shows another board is left alone.
     pub(super) fn focus_reported_items(&mut self, at: Point, board: BoardTarget, items: &[String]) {
         let Some(view) = self.session.project().and_then(|project| project.board_view(board)) else { return };
         if self.views.active.board.target != Some(board) {
             return;
         }
+        self.views.active.board.compare.leave_earlier();
         let mut editable = finding_selection(items, view);
         let bounds = self.views.active.camera.board_finding_bounds(view, items);
         let hidden = finding_hidden_layers(items, view, &self.views.active.board.hidden_layers);
@@ -754,7 +756,8 @@ impl crate::PcbApp {
     /// camera moves. Peer views keep their cameras. A result that is out of date, addresses
     /// another board or was replaced is refused with a status message, leaving the camera and
     /// selection alone. `index` is the finding's global position in the canonical order; a
-    /// position outside the listed page is refused the same way. The project, its revision and
+    /// position outside the listed page is refused the same way. A comparison that shows the
+    /// earlier board returns to the current one. The project, its revision and
     /// history never change.
     pub(super) fn focus_drc_finding(&mut self, at: Point, board: BoardTarget, index: usize) {
         let source = self.views.active.id();
@@ -773,6 +776,7 @@ impl crate::PcbApp {
                 return;
             }
         };
+        self.views.active.board.compare.leave_earlier();
         if !crate::board_clipboard::busy(&self.views.active.board)
             && let Some(view) = self.session.project().and_then(|project| project.board_view(board))
         {
