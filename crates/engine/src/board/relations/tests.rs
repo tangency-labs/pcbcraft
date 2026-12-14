@@ -1872,7 +1872,7 @@ fn a_eco_compat_exact_base_command_contracts() {
     crate::command_api::check_snapshot(&current, "commands", &described, crate::command_api::COMMAND_API_VERSION).unwrap();
     let arms = current["commands"][PREVIEW]["params"]["properties"]["intent"]["oneOf"].as_array().unwrap();
     let mut seen = std::collections::BTreeSet::new();
-    assert_eq!(arms.len(), 17);
+    assert_eq!(arms.len(), 18);
     for arm in arms {
         let id = arm["properties"]["command"]["const"].as_str().unwrap();
         assert!(seen.insert(id));

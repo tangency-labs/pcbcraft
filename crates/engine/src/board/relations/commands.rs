@@ -166,6 +166,8 @@ enum Source {
     Transform,
     #[serde(rename = "pcb.align_footprints")]
     Align,
+    #[serde(rename = "pcb.swap_footprints")]
+    Swap,
     #[serde(rename = "pcb.add_drawing")]
     AddDrawing,
     #[serde(rename = "pcb.set_drawing")]
@@ -182,6 +184,8 @@ enum Source {
     SetPadProperties,
 }
 
+/// The intents in their published order. A new one goes last, as the published alternatives may
+/// only be appended to.
 const SOURCES: &[Source] = &[
     Source::BoardCut,
     Source::BoardDelete,
@@ -200,6 +204,7 @@ const SOURCES: &[Source] = &[
     Source::Assign,
     Source::Part,
     Source::SetPadProperties,
+    Source::Swap,
 ];
 
 impl Source {
@@ -221,6 +226,7 @@ impl Source {
             Self::Move => crate::board::movement::MOVE_ITEMS,
             Self::Transform => crate::SET_FOOTPRINT_TRANSFORM,
             Self::Align => crate::ALIGN_FOOTPRINTS,
+            Self::Swap => crate::SWAP_FOOTPRINTS,
             Self::AddDrawing => crate::ADD_DRAWING,
             Self::SetDrawing => crate::SET_DRAWING,
             Self::DeleteDrawing => crate::DELETE_DRAWING,
