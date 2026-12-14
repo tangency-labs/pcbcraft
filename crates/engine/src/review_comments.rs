@@ -367,13 +367,16 @@ fn is_utc_time(text: &str) -> bool {
 /// Each comment's document, ready to store.
 ///
 /// # Errors
-/// When there are more than [`MAX_COMMENTS`], or together they exceed [`MAX_BYTES`].
+/// When there are more than [`MAX_COMMENTS`], or together they exceed [`MAX_BYTES`]. A resolved
+/// comment counts with the size it has when open, so it can always be opened again.
 pub(crate) fn encoded(comments: &Comments) -> Result<Vec<(Uuid, Vec<u8>)>, String> {
     if comments.len() > MAX_COMMENTS {
         return Err(format!("A project holds at most {MAX_COMMENTS} review comments."));
     }
     let documents = comments.values().map(|comment| Ok((comment.id, comment.encode()?))).collect::<Result<Vec<_>, String>>()?;
-    if documents.iter().map(|(_, bytes)| bytes.len()).sum::<usize>() > MAX_BYTES {
+    // `false` is one byte longer than `true`.
+    let reopening = comments.values().filter(|comment| comment.resolved).count();
+    if documents.iter().map(|(_, bytes)| bytes.len()).sum::<usize>() + reopening > MAX_BYTES {
         return Err("The project's review comments exceed 4 MiB.".into());
     }
     Ok(documents)
@@ -454,6 +457,18 @@ impl Project {
     /// Whether a live net record has this ID.
     fn has_net(&self, id: Uuid) -> bool {
         self.net_registry.records.iter().any(|record| record.id == id && matches!(record.state, crate::nets::State::Active {}))
+    }
+
+    /// Whether the net with this stored identity has a pin, label or sheet pin on `sheet`. A net can
+    /// be on several sheets.
+    pub fn net_is_on_sheet(&self, id: Uuid, sheet: Uuid) -> bool {
+        let Some(sheet) = self.for_sheet(crate::SheetTarget { project: self.id, sheet }) else { return false };
+        let Ok(ids) = self.persistent_net_ids() else { return false };
+        let Some(row) = ids.iter().position(|net| *net == Some(id)) else { return false };
+        let members: Vec<WireEndpoint> = self.borrowed_electrical_connectivity().endpoints(row).collect();
+        let pins = sheet.symbols().iter().flat_map(|symbol| symbol.terminals()).map(WireEndpoint::Terminal);
+        let labels = sheet.net_labels.iter().map(|label| WireEndpoint::NetLabel(label.id));
+        pins.chain(labels).chain(sheet.hierarchy_endpoints().map(|(end, _)| end)).any(|end| members.contains(&end))
     }
 
     /// One comment as commands report it.
@@ -591,6 +606,11 @@ fn new_comment(project: &Project, params: &Value) -> Result<Comment, CommandErro
     let location = project.locate_comment(&anchor);
     if !location.exists || location.place != anchor.place {
         return Err(CommandError::NotFound("the comment's object is not on that sheet or board".into()));
+    }
+    if let (Place::Sheet(sheet), Some(Object::Net(id))) = (anchor.place, &anchor.object)
+        && !project.net_is_on_sheet(*id, sheet)
+    {
+        return Err(CommandError::NotFound("the net is not on that sheet".into()));
     }
     if at.is_none() {
         anchor.at = location.at;

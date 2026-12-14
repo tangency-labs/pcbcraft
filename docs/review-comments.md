@@ -42,7 +42,7 @@ against any account.
 | | `{"track": "<uuid>"}`, or `arc`, `via` or `zone` |
 
 Leave `object` out to comment on a spot. A spot or a net needs `at`, a point in sheet or
-board coordinates. For other objects `at` is optional.
+board coordinates. A net must have a pin or label on the named sheet. For other objects `at` is optional.
 
 `comment.list` gives each comment's `text`, `author`, `created`, `resolved` state, `replies`
 and `object`, and:
@@ -71,7 +71,9 @@ Builds that do not know the format report a newer project instead of dropping th
 In a project that never had comments, a `comments` folder belongs to you: its files are left alone,
 and the first comment is not saved while a file there has a comment's name.
 
-A project holds at most 1000 comments, 100 replies each and 4 MiB together.
+A project holds at most 1000 comments, 100 replies each and 4 MiB together. The limits also apply to
+comments that Git brought together: two branches can merge without a conflict and still have too many
+in total, and the project then does not open. Remove comment files in Git until it is within both limits.
 
 Comments are never part of fabrication, assembly, netlist or PDF output. Copying or pasting
 objects does not copy their comments.
