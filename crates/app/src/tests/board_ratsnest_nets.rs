@@ -18,7 +18,7 @@ pub(crate) fn two_nets<'a>() -> (Harness<'a, PcbApp>, Vec<String>) {
 
 /// [`two_nets`], optionally without the board copper setup, so the pads resolve no copper layers
 /// and have no copper lands while the accepted nets and their airwires remain.
-pub(crate) fn two_nets_with<'a>(copper_setup: bool) -> (Harness<'a, PcbApp>, Vec<String>) {
+fn two_nets_with<'a>(copper_setup: bool) -> (Harness<'a, PcbApp>, Vec<String>) {
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().run("project.new", &json!({"create_board":true}));

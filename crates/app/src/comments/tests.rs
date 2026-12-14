@@ -111,7 +111,7 @@ fn a_new_comment_attaches_to_the_selection_or_the_clicked_spot() {
 /// While a net is highlighted, a clicked spot is a place on that net.
 #[test]
 fn a_new_comment_attaches_to_the_highlighted_net() {
-    let (mut h, _) = crate::tests::board_ratsnest_nets::two_nets_with(true);
+    let (mut h, _) = crate::tests::two_nets_harness();
     let net = h.state().session.project().unwrap().net_identity_names().into_iter().find(|(_, name)| name == "NA").unwrap().0;
     let app = h.state_mut();
     let (view, target) = (app.views.active.id(), app.views.active.board.target.unwrap());
