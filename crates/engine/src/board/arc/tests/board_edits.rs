@@ -119,7 +119,11 @@ fn a_rounded_pair_does_not_block_other_board_edits() {
     route(&mut s, front, &[start, tail]).unwrap();
     let stub = view(&s).tracks().iter().find(|track| track.start == start && track.end == tail).unwrap().id;
 
-    one_step(&mut s, crate::ADD_DRAWING, json!({"board":board,"layer":silk,"points":[at(0, 20_000), at(5_000, 20_000)],"closed":false,"width_nm":150_000}));
+    one_step(
+        &mut s,
+        crate::ADD_DRAWING,
+        json!({"board":board,"layer":silk,"points":[at(0, 20_000), at(5_000, 20_000)],"closed":false,"stroke_nm":150_000}),
+    );
     let nets = s.project().unwrap().inspect_net_registry().unwrap();
     let net = nets["nets"].as_array().unwrap().iter().find(|row| row["name"] == "ACCEPTED").unwrap();
     let target = json!({"kind":"derived","anchor":net["anchor"]});
