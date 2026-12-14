@@ -29,6 +29,8 @@ A pad or via is chosen only if all of this holds on the probed `side`:
   `fabrication` tests the bare board, so parts are ignored.
 - The copper is inside the board outline and at least `edge_clearance_nm` from it.
   This is not checked while the board has no closed outline, so draw one first.
+  If an outline path in a footprint is not closed, every point is refused as
+  `near_edge` until it is repaired.
 - Its center is at least `spacing_nm` from every other test point of the same
   purpose on that side, including points on nets outside the request.
 - Its pad number is used once in the footprint, because a mark names the number.
@@ -40,7 +42,8 @@ lands come first within each kind.
 
 By default every net with two or more pads gets one point. `nets` limits the
 choice to the named nets, and `per_net` asks for more points on each. Points that
-are already marked stay marked, and they count on either side. To use both
+are already marked stay marked. A mark counts, on either side, when the solder
+mask leaves a side it covers open; the mark on a tented via does not. To use both
 sides, run the command for one side and then for the other: the second run only
 fills the nets that the first one left short.
 
@@ -51,7 +54,7 @@ fills the nets that the first one left short.
 | Field | Meaning |
 | --- | --- |
 | `nets`, `per_net` | Nets covered and points wanted on each |
-| `kept` | Marks that were already there and can be probed |
+| `kept` | Marks that were already there and count: the solder mask leaves a side they cover open |
 | `added` | For each new point: the `net`, the `target` as `pcb.set_test_point` takes it, its center `at` and the diameter `land_nm` of its open copper |
 | `short` | Each net that has fewer points than wanted, with how many it `has` and `refused`: how many of its pads and vias failed, by `reason` |
 
