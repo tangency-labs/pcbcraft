@@ -593,6 +593,10 @@ fn label(path: &str) -> String {
         return label(setting.strip_prefix("offset.").unwrap_or(setting));
     }
     let path = path.trim_start_matches('.');
+    // Short, so both limits stay readable beside their fields under Hole tolerance.
+    if let Some(limit) = path.strip_prefix("hole.tolerance.") {
+        return if limit == "plus_nm" { "Plus (mm)" } else { "Minus (mm)" }.into();
+    }
     if let Some(axis) = path.strip_prefix("footprint_reference.offset.") {
         return if axis == "x_nm" { "Reference X offset (mm)" } else { "Reference Y offset (mm)" }.into();
     }
@@ -620,9 +624,6 @@ fn label(path: &str) -> String {
             "radius_nm" => "Radius (mm)".into(),
             "corner_radius_nm" => "Corner (mm)".into(),
             "drill_nm" => "Drill (mm)".into(),
-            "tolerance" => "Tolerance".into(),
-            "plus_nm" => "plus (mm)".into(),
-            "minus_nm" => "minus (mm)".into(),
             "diameter_nm" => "Finished diameter (mm)".into(),
             "reference_prefix" => "Ref prefix".into(),
             "default_value" => "Value".into(),
@@ -1147,7 +1148,7 @@ mod pad_type_tests {
         h.state_mut().numbers.insert(".hole.tolerance.plus_nm".into(), ("0.05".into(), "0.09".into()));
         assert_eq!(finished(&h), Ok(Some(fit(90_000, DEFAULT_TOLERANCE_NM))));
         h.state_mut().numbers.insert(".hole.tolerance.minus_nm".into(), ("0.05".into(), "wide".into()));
-        assert!(finished(&h).unwrap_err().starts_with("Tolerance minus (mm)"));
+        assert!(finished(&h).unwrap_err().starts_with("Minus (mm)"));
         h.get_by_label("Hole tolerance").click();
         h.run();
         assert_eq!(finished(&h), Ok(Some(FinishedHole { tolerance: None, press_fit: true })));
