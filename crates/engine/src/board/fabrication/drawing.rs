@@ -4,7 +4,7 @@
 //! drill files, the stackup from Board Setup and the board's finished thickness. Rows that do not
 //! fit continue on more pages. A value the board does not state reads as [`UNKNOWN`].
 
-use super::{DRILL_DECIMALS, DrillChart, DrillHits, DrillPlating, file_part, mm};
+use super::{DrillChart, DrillHits, DrillPlating, file_part, mm};
 use crate::{
     Command, CommandError, Session,
     board::{
