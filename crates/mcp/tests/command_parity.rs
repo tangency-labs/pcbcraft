@@ -1327,6 +1327,7 @@ fn circular_guide_cases(coverage: &mut Coverage) {
 /// Preview and apply a project-local footprint variant across both dispatchers, canonicalizing
 /// only the fresh `footprint-<simple-uuid>` identity minted independently by each session.
 fn local_footprint_cases(coverage: &mut Coverage) {
+    /// Replace exact string values without changing object keys and return the number of replacements.
     fn replace_id(value: &mut Value, needle: &str, replacement: &str) -> usize {
         match value {
             Value::String(text) if text == needle => {
