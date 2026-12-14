@@ -406,11 +406,13 @@ fn a_footprint_mask_circle_stays_a_circle() {
     s.open_snapshot(Arc::new(project));
     let placed = s.project().unwrap().board.footprints().iter().filter(|footprint| footprint.key().as_ref() == Some(&key)).count();
     let mask = layer(&s, LayerPurpose::Mask);
-    let circles = only(&s, json!({"layers":[mask.id],"holes":false}))
+    let entities = only(&s, json!({"layers":[mask.id],"holes":false}));
+    let circles = entities
         .iter()
         .filter(|entity| entity.kind == "CIRCLE" && (entity.values(40)[0] - 0.15).abs() < 1e-6)
         .count();
-    assert_eq!(circles, placed);
+    let found: Vec<_> = entities.iter().map(|entity| (&entity.kind, entity.values(40))).collect();
+    assert_eq!(circles, placed, "{found:?}");
 }
 
 /// A long project name is shortened, and the layer's name and number stay.
