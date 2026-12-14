@@ -364,7 +364,8 @@ fn unwritten_stackup_requirements_are_reported() {
 /// written as zero with a finding.
 #[test]
 fn holes_and_the_stackup_are_written() {
-    let hole: crate::board::definition::CircularNpth = serde_json::from_value(json!({"center":{"x_nm":0,"y_nm":3_000_000},"diameter_nm":1_500_000})).unwrap();
+    let hole: crate::board::definition::CircularNpth =
+        serde_json::from_value(json!({"center":{"x_nm":0,"y_nm":3_000_000},"diameter_nm":1_500_000})).unwrap();
     let land = || (PadShape::Circle, 2_000_000, 2_000_000, 0, 0);
     let pitch = Point { x_nm: 4_000_000, y_nm: 0 };
     let at = Point { x_nm: 10_000_000, y_nm: 10_000_000 };
