@@ -412,6 +412,9 @@ pub struct PartInstance {
     pub part: Option<crate::part_instances::Selection>,
     /// Sparse authored terminal intent; captured pin types expose later incompatible edits.
     pub no_connects: std::collections::BTreeMap<String, ElectricalType>,
+    /// Ranked alternate manufacturer parts after the first choice in the Manufacturer and MPN
+    /// fields. They add BOM columns only; the symbol, footprint and other outputs never read them.
+    pub alternates: Vec<crate::part_instances::alternates::Alternate>,
 }
 
 impl PartInstance {
@@ -463,6 +466,9 @@ impl PartInstance {
         }
         if !self.no_connects.is_empty() {
             value["no_connects"] = json!(crate::no_connect::write_intents(&self.no_connects));
+        }
+        if !self.alternates.is_empty() {
+            value["alternates"] = json!(self.alternates);
         }
         value
     }

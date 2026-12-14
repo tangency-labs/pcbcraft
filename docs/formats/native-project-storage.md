@@ -1529,6 +1529,31 @@ A successful Apply is therefore not a promise that Save will fit: a refused Save
 reports the encoding error, leaves the authored session dirty and does not publish
 the new document set. Undo the edit or reduce the document before trying Save again.
 
+### Alternate part records
+
+Project/76 stores a component's ranked alternate manufacturer parts as an optional
+`alternates` list on its record in the `components` array:
+
+```json
+"alternates": [{"manufacturer":"Vishay","mpn":"CRCW040210K0FKED","note":"same size"},{"manufacturer":"Panasonic","mpn":"ERJ-2RKF1002X"}]
+```
+
+The list keeps the authored order, the order of preference after the first choice
+in the Manufacturer and MPN fields. It holds 1 to 16 entries. `manufacturer` and
+`mpn` are required and `note` is optional; each is nonblank single-line text of at
+most 2048 characters without surrounding spaces, and no manufacturer and part
+number pair repeats (compared without case). A component without alternates omits
+the field; an empty list, null, an empty note and unknown fields are refused.
+
+Project/76 accepts every project/75 record, class thermal settings and the
+`simulation_setup` field included, each optional, and requires at least one
+component with alternates. The writer uses it only while a component has them, so
+other projects keep their header and bytes, and clearing the last list returns to
+the earlier header. Earlier headers refuse the field, and earlier releases report
+the file as saved by a newer PCBCraft. The diagnostic single-file encoding refuses
+alternates. See [alternate parts](../automation/part-commands.md#alternate-parts)
+for the command.
+
 ### Parameter records
 
 Parameters are named text values that texts show as `@project.Name`,
@@ -2641,6 +2666,6 @@ placements. Each setup is limited to 64 KiB and omitted when all settings and
 probes are at their defaults. Solver samples and transient UI state are discarded
 on reopen. Project format 74 retains the source settings and accepts optional
 model storage settings and assets from format 72. Projects with no sheet setup use the earlier applicable
-format. Project format 75 accepts the same document and sets `"simulation_setup": true` in
+format. Project formats 75 and 76 accept the same document and set `"simulation_setup": true` in
 `project.json` when it exists; otherwise the field is omitted and a `simulation.json` in the
 folder does not belong to the project. Standalone `.pcsim` files remain supported for setup import and export.
