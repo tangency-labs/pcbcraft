@@ -1,4 +1,4 @@
-use super::{Cases, Pair, Session, Value, exact, json, project, seed};
+use super::{Cases, FreshIds, Pair, Session, Value, exact, json, project, seed};
 
 /// Existing synthetic native documents exercise the same validation and resolution as a client.
 fn source() -> Value {
@@ -81,7 +81,15 @@ pub(super) fn run(cases: &mut Cases) {
     let mut request = placement.clone();
     request["expected_revision"] = before["revision"].clone();
     let reply = super::execute(&mut pair, "schematic.place_part", [&request, &request]);
-    let placed = super::check_edit(&mut pair, &before, "schematic.place_part", reply, exact);
+    let placed = super::check_edit(&mut pair, &before, "schematic.place_part", reply, |before, after| {
+        // Placement allocates a fresh field ID for the library's custom Technology field.
+        let fields = after["project"]["components"][0]["metadata"]["fields"].as_object().unwrap();
+        let (id, field) = fields.iter().find(|(_, field)| field["name"] == "Technology").unwrap();
+        assert_eq!(field["value"], "thick-film");
+        let mut ids = FreshIds::new(before);
+        ids.bind(&json!(id));
+        ids.canonical(after)
+    });
     assert_eq!(placed["project"]["components"][0]["part"]["manufacturer"]["mpn"], "TEST-R100M-0603");
     cases.record("schematic.place_part");
 
