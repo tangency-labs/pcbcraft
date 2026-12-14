@@ -30,9 +30,13 @@ impl Regions {
         let [region] = self.regions.as_slice() else { return Ok(whole()) };
         let mut pieces = Vec::new();
         for (index, boundary) in region.loops().enumerate() {
-            pieces.extend(boundary.segs.iter().flat_map(piece_bounds).map(|piece| (index, piece)));
-            if pieces.len() > MAX_PIECES {
-                return Ok(whole());
+            for segment in &boundary.segs {
+                // Counted before any envelope is made, so a huge face costs no memory here.
+                let count = piece_count(segment);
+                if count > MAX_PIECES - pieces.len() {
+                    return Ok(whole());
+                }
+                pieces.extend((0..count).map(|piece| (index, piece_bounds(segment, piece, count))));
             }
         }
         let reach = reach_nm as f64 / NM_PER_MM as f64;
@@ -90,21 +94,28 @@ impl Groups {
     }
 }
 
-/// Envelopes of pieces of a segment, at most [`PIECE_MM`] long each. A free-form curve gets one.
-fn piece_bounds(segment: &Seg2) -> Vec<bounds::Bounds> {
-    let count = |length: f64| (length / PIECE_MM).ceil().clamp(1., MAX_PIECES as f64) as usize;
+/// How many pieces of at most [`PIECE_MM`] a segment is cut into. A free-form curve is one piece.
+fn piece_count(segment: &Seg2) -> usize {
+    let length = match *segment {
+        Seg2::Line { a, b } => (b.x - a.x).hypot(b.y - a.y),
+        Seg2::Arc { radius, sweep, .. } => radius * sweep.abs(),
+        _ => 0.,
+    };
+    (length / PIECE_MM).ceil().max(1.) as usize
+}
+
+/// The envelope of piece `index` of the `count` equal pieces of a segment.
+fn piece_bounds(segment: &Seg2, index: usize, count: usize) -> bounds::Bounds {
     match *segment {
         Seg2::Line { a, b } => {
-            let count = count((b.x - a.x).hypot(b.y - a.y));
             let at = |index: usize| a + (b - a) * (index as f64 / count as f64);
-            (0..count).map(|index| bounds::points(&[at(index), at(index + 1)])).collect()
+            bounds::points(&[at(index), at(index + 1)])
         }
         Seg2::Arc { center, radius, start, sweep } => {
-            let count = count(radius * sweep.abs());
             let span = sweep / count as f64;
-            (0..count).map(|index| bounds::segment(&Seg2::Arc { center, radius, start: start + span * index as f64, sweep: span })).collect()
+            bounds::segment(&Seg2::Arc { center, radius, start: start + span * index as f64, sweep: span })
         }
-        _ => vec![bounds::segment(segment)],
+        _ => bounds::segment(segment),
     }
 }
 
@@ -160,6 +171,16 @@ mod tests {
         assert!((restored.area().unwrap().value_nm2 - plate.area().unwrap().value_nm2).abs() < 1.);
         assert_eq!(plate.separate_holes(50_000).unwrap().1.len(), 4, "a shorter reach separates them all");
         let (same, none) = plate.separate_holes(10_000_000).unwrap();
+        assert!(same == plate && none.is_empty());
+    }
+
+    /// A face with a longer boundary than one split looks at stays in one part.
+    #[test]
+    fn a_face_with_too_many_pieces_is_returned_whole() {
+        const SIDE: i64 = 100_000_000_000;
+        let square = Regions::polygon(&[[0, 0], [SIDE, 0], [SIDE, SIDE], [0, SIDE]]).unwrap();
+        let plate = square.boolean(&Regions::circle([SIDE / 2, SIDE / 2], 1_000_000).unwrap(), Operation::Difference).unwrap();
+        let (same, none) = plate.separate_holes(50_000).unwrap();
         assert!(same == plate && none.is_empty());
     }
 
