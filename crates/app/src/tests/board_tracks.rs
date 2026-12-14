@@ -5689,6 +5689,7 @@ fn modify_menu_tidies_reference_text_in_one_undo_step() {
     enabled(&mut h, MENU);
     input(&mut h, "ui.click", json!({"window":0,"target":{"handle":MENU}}));
     assert_eq!(enabled(&mut h, TIDY), Some(true));
+    assert_eq!(enabled(&mut h, "toolbar:Modify:menu:Swap Parts"), Some(false), "a swap needs two parts");
     input(&mut h, "ui.click", json!({"window":0,"target":{"handle":TIDY}}));
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().session.revision(), revision + 1, "one edit");
@@ -5697,6 +5698,26 @@ fn modify_menu_tidies_reference_text_in_one_undo_step() {
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Modify › Swap Parts exchanges the places of the two selected footprints in one undo step.
+#[test]
+fn modify_menu_swaps_two_parts() {
+    let mut h = routable();
+    let places = |h: &Harness<'_, PcbApp>| -> Vec<_> {
+        let project = h.state().session.project().unwrap();
+        project.boards().next().unwrap().footprints().map(|f| (f.id.clone(), f.position)).collect()
+    };
+    let before = places(&h);
+    h.state_mut().views.active.board.selection = before.iter().take(2).map(|(id, _)| id.clone()).collect();
+    h.run();
+    let revision = h.state().session.revision();
+    click(&mut h, "Modify menu");
+    click(&mut h, "Swap Parts");
+    assert_eq!(h.state().message, None);
+    let after = places(&h);
+    assert_eq!((after[0].1, after[1].1), (before[1].1, before[0].1));
+    assert_eq!(h.state().session.revision(), revision + 1);
 }
 
 /// Select matching… on one 0.6/0.3 mm via finds exactly the vias of that size, and one Properties
