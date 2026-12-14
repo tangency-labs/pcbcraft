@@ -40,9 +40,10 @@ fn a_record_needs_something_to_say_and_a_hole_it_fits() {
         assert!(error.contains(reason), "{error}");
     }
     let mut definition = header();
+    definition.format = FINISHED_HOLE_FORMAT.into();
     let pad = &mut definition.pads[0];
     (pad.copper, pad.drill_nm, pad.finished_hole) = (crate::board::definition::CopperBinding::ComponentSide, None, Some(PRESS_FIT));
-    assert_eq!(saved(&mut definition).unwrap_err(), format!("pad {}: finished_hole needs a pad with a hole", definition.pads[0].number));
+    assert_eq!(definition.validate().unwrap_err(), format!("pad {}: finished_hole needs a pad with a hole", definition.pads[0].number));
 }
 
 #[test]
@@ -78,5 +79,5 @@ fn requirements_need_and_keep_format_25() {
     let bytes = saved(&mut definition).unwrap();
     assert_eq!(*read_saved(&bytes).unwrap(), definition);
     definition.non_plated_holes[0].finished_hole = Some(PRESS_FIT);
-    assert!(saved(&mut definition).unwrap_err().contains("non-plated hole: only a plated hole"));
+    assert!(definition.validate().unwrap_err().contains("non-plated hole: only a plated hole"));
 }
