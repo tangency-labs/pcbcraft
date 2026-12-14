@@ -691,7 +691,8 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    other layer. **V** again at the same point takes the pair back. **Backspace** removes the
    last vertex together with any via pair on it. Keep the centerline straight through the via
    pair; turning right after it is refused with a status message, so click once straight ahead
-   first.
+   first. The line arrives diagonally when its 45° leg comes last: press **/** before **V** to bend
+   first and reach the vias on the straight leg.
 
 The preview draws both tracks in their layers' colours, the via pairs, their clearance halo,
 the centerline and markers on the pads.
