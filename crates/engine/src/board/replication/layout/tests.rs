@@ -353,10 +353,10 @@ fn a_different_via_in_the_way_is_listed() {
     assert_eq!(report["conflicting_vias"]["count"], 0);
 }
 
-/// A via with a chosen net is copied without it where the target's net has no identity to assign,
-/// if copper gives the copy that net. Alone it is refused.
+/// A via with a chosen net is copied with the target's counterpart of that net, also when no copied
+/// track touches it.
 #[test]
-fn a_chosen_via_net_that_cannot_follow_needs_contact() {
+fn a_chosen_via_net_follows_to_the_counterpart_net() {
     let (mut session, ids, mut items) = channels(2);
     let via = items["vias"][0].clone();
     let rows = session.project().unwrap().inspect_net_registry().unwrap()["nets"].as_array().unwrap().clone();
@@ -375,14 +375,18 @@ fn a_chosen_via_net_that_cannot_follow_needs_contact() {
         kept
     };
     assert!(rows.iter().any(|row| assigned(&mut session, &row["anchor"])));
-    let before = session.snapshot().unwrap();
     let request = |items: &Value| json!({"items":items,"targets":[{"parts":pairs(&ids, 1)}],"anchor":ids[0]});
     run(&mut session, COPY_BLOCK_LAYOUT, request(&items)).unwrap();
     assert_eq!(node_groups(&session, &ids, 1), 1);
     session.apply("edit.undo", &json!({})).unwrap();
 
     (items["tracks"], items["vias"]) = (json!([]), json!([via]));
-    let error = run(&mut session, COPY_BLOCK_LAYOUT, request(&items)).unwrap_err().to_string();
-    assert!(error.contains("cannot be assigned"), "{error}");
-    assert!(session.project().unwrap().same_document(&before));
+    let before: BTreeSet<_> = view(&session).vias().iter().map(|via| via.id).collect();
+    run(&mut session, COPY_BLOCK_LAYOUT, request(&items)).unwrap();
+    let view = view(&session);
+    let copy = view.vias().iter().find(|via| !before.contains(&via.id)).unwrap();
+    let source = view.vias().iter().find(|other| json!(other.id) == via).unwrap();
+    assert!(copy.net_assignment.is_some() && copy.net_assignment != source.net_assignment, "{copy:?}");
+    let nets = Nets::new(view, &BoardGeometry::try_with_arcs(view).unwrap());
+    assert_eq!(nets.copper[&copy.id], nets.of(parse_id(&ids[3], "footprint-").unwrap())[0].unwrap());
 }
