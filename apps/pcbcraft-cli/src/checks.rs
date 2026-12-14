@@ -266,7 +266,14 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
     for finding in report.hierarchy_pairing().into_iter().flat_map(|report| &report.findings) {
         add(finding.severity, finding.rule, &finding.name, Some((finding.appearance.sheet, finding.appearance.at)));
     }
+    let ratings = report.voltage_rating();
+    for finding in ratings.into_iter().flat_map(|report| &report.findings) {
+        add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
+    }
     found.sort_by_key(|(severity, _)| *severity != "error");
+    if let Some(unchecked) = ratings.map(|report| report.total_not_checked).filter(|count| *count > 0) {
+        found.push(("note", format!("note: voltage rating not checked for {}", counted(unchecked, "part"))));
+    }
     let errors = report.total_errors();
     Ok(Checked {
         errors,
