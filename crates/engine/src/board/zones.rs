@@ -100,8 +100,6 @@ fn clearance<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i64>, D::
 /// slivers between clearances that nearly touch, which fabrication export refuses.
 pub const DEFAULT_MIN_WIDTH_NM: i64 = 150_000;
 
-/// The settings of a new zone. They are not the values of fields missing from saved or submitted
-/// settings: there an absent minimum width is 0.
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -112,12 +110,18 @@ impl Default for Options {
             connection: Connection::Thermal,
             min_island_area_nm2: 0,
             remove_unconnected_islands: false,
-            min_width_nm: DEFAULT_MIN_WIDTH_NM,
+            min_width_nm: 0,
             min_unconnected_island_area_nm2: 0,
         }
     }
 }
 impl Options {
+    /// The settings of a zone created without any: the defaults with a minimum width of
+    /// [`DEFAULT_MIN_WIDTH_NM`]. An absent minimum width in saved or submitted settings is 0.
+    pub fn new_zone() -> Self {
+        Self { min_width_nm: DEFAULT_MIN_WIDTH_NM, ..Self::default() }
+    }
+
     /// Refuse unbounded/unsupported fill intent before a transaction can publish it. Both island
     /// area limits are bounded by [`MAX_ISLAND_AREA_NM2`], and the unconnected-island area limit
     /// must be zero while `remove_unconnected_islands` removes every unconnected island.
@@ -806,7 +810,7 @@ impl Session {
                         .map(|v| serde_json::from_value(v.clone()))
                         .transpose()
                         .map_err(|e| CommandError::InvalidParams(e.to_string()))?
-                        .unwrap_or_default(),
+                        .unwrap_or_else(Options::new_zone),
                 };
                 created =
                     Some(self.add_zone_to_candidate(

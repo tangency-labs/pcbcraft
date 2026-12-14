@@ -517,7 +517,7 @@ impl Generation {
                 self.review = None;
                 self.notice = None;
                 self.net = None;
-                self.options = Options::default();
+                self.options = Options::new_zone();
                 self.option_input_pending = false;
                 self.reset_option_input = true;
             }
@@ -535,7 +535,7 @@ impl Generation {
             if self.net != net_before && net_before.is_some() {
                 self.review = None;
                 self.notice = None;
-                self.options = Options::default();
+                self.options = Options::new_zone();
                 self.option_input_pending = false;
                 self.reset_option_input = true;
             }

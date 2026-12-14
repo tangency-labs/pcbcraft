@@ -185,7 +185,7 @@ impl Session {
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()
             .map_err(|error| CommandError::InvalidParams(format!("Invalid zone options: {error}")))?
-            .unwrap_or_default();
+            .unwrap_or_else(Options::new_zone);
         let plan = PlaneZonePlan::on_board(view, layer, net, options)?;
         let opening = self.history_root_revision();
         let expected_revision = self.revision();

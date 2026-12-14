@@ -374,7 +374,7 @@ fn named_plane_generation_reviews_nondefault_ordinary_options() {
         priority: 19,
         connection: Connection::Solid,
         min_unconnected_island_area_nm2: 0,
-        min_width_nm: 0,
+        min_width_nm: pcbcraft_engine::board::zones::DEFAULT_MIN_WIDTH_NM,
         remove_unconnected_islands: true,
         clearance_nm: Some(350_001),
         thermal_gap_nm: 508_000,
