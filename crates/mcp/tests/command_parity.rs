@@ -906,7 +906,14 @@ fn placement_cases(coverage: &mut Coverage) {
     let state = seed(&mut s, "pcb.place_assigned_footprint", json!({"component":other,"x_nm":5_000_000,"y_nm":3_000_000}));
     let footprints: Vec<_> = state["project"]["board"]["footprints"].as_array().unwrap().iter().map(|footprint| &footprint["id"]).collect();
     let align = json!({"footprints":footprints,"mode":"top","expected_revision":null});
-    coverage.run(&s, &[("pcb.align_footprints", EditWith(&["dragged_tracks", "courtyard_overlaps"]), align)]);
+    let swap = json!({"footprints":footprints,"expected_revision":null});
+    coverage.run(
+        &s,
+        &[
+            ("pcb.align_footprints", EditWith(&["dragged_tracks", "courtyard_overlaps"]), align),
+            ("pcb.swap_footprints", EditWith(&["dragged_tracks", "courtyard_overlaps"]), swap),
+        ],
+    );
     let circle = json!({"footprints":footprints,"center":{"x_nm":0,"y_nm":0},"radius_nm":20_000_000,"facing":"center","expected_revision":null});
     coverage.run(&s, &[("pcb.arrange_on_circle", EditWith(&["dragged_tracks", "courtyard_overlaps", "placement"]), circle)]);
 

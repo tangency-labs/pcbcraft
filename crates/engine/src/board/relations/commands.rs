@@ -168,6 +168,8 @@ enum Source {
     Align,
     #[serde(rename = "pcb.arrange_on_circle")]
     ArrangeOnCircle,
+    #[serde(rename = "pcb.swap_footprints")]
+    Swap,
     #[serde(rename = "pcb.add_drawing")]
     AddDrawing,
     #[serde(rename = "pcb.set_drawing")]
@@ -205,6 +207,7 @@ const SOURCES: &[Source] = &[
     Source::Part,
     Source::SetPadProperties,
     Source::ArrangeOnCircle,
+    Source::Swap,
 ];
 
 impl Source {
@@ -227,6 +230,7 @@ impl Source {
             Self::Transform => crate::SET_FOOTPRINT_TRANSFORM,
             Self::Align => crate::ALIGN_FOOTPRINTS,
             Self::ArrangeOnCircle => crate::ARRANGE_ON_CIRCLE,
+            Self::Swap => crate::SWAP_FOOTPRINTS,
             Self::AddDrawing => crate::ADD_DRAWING,
             Self::SetDrawing => crate::SET_DRAWING,
             Self::DeleteDrawing => crate::DELETE_DRAWING,

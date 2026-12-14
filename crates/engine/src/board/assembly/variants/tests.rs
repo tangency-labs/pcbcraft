@@ -1179,6 +1179,23 @@ mod substitution {
         assert_eq!((row["Supplier SKU"].as_str(), row["Technology"].as_str()), ("SKU-LITE", "thick-film"), "{row:?}");
     }
 
+    /// Base alternates are approved for the Base part only: a variant row without a choice for
+    /// the part keeps them, a substituted row lists none, and Base still lists them.
+    #[test]
+    fn a_substituted_row_lists_no_base_alternates() {
+        let (mut s, component) = placed_with("resistor", Some("test-resistor-100m"));
+        let alternate = json!({"manufacturer":"Vishay","mpn":"CRCW060310R0FKEA"});
+        apply(&mut s, "part.set_fields", json!({"edits":[{"component":component,"alternates":[alternate]}]}));
+        assert_eq!(rows(&mut s)[0]["Alternate 1 MPN"], "CRCW060310R0FKEA");
+        let alternative = request(&s, "resistor", Some("test-resistor-alt"));
+        substitute(&mut s, &component, alternative).unwrap();
+        let row = &rows(&mut s)[0];
+        assert_eq!(row["MPN"], "OTHER-R100M-0603", "{row:?}");
+        assert!(!row.contains_key("Alternate 1 MPN"), "{row:?}");
+        let base = s.execute(crate::BOM, &json!({})).unwrap();
+        assert!(base["rows"].to_string().contains("CRCW060310R0FKEA"), "{base}");
+    }
+
     /// A substituted row orders the substitute: its manufacturer and MPN replace Base's, even
     /// when Base's MPN text was edited, and a substitute without a manufacturer record lists
     /// none. Base keeps its edited MPN; explicit overrides still win.

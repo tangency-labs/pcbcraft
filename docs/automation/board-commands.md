@@ -372,7 +372,8 @@ field is still refused. Saved records never contain them.
 
 ## Footprint moves and dragged tracks
 
-`pcb.set_footprint_transform`, `pcb.place_near_pad`, `pcb.align_footprints` and
+`pcb.set_footprint_transform`, `pcb.place_near_pad`, `pcb.align_footprints`,
+`pcb.swap_footprints` and
 [`pcb.arrange_on_circle`](../pcb/arrange-on-circle.md#through-mcp) carry the ends of tracks
 that sit on a moved pad on the track's layer; the rest of each track stretches
 (see [align to a reference footprint](../pcb/align-to-reference-footprint.md)).
@@ -425,7 +426,7 @@ added beside the project inspection. With `inspect: false` the result is only
 `pcb.place_near_pad` and `pcb.arrange_on_circle`. Undo restores the tracks with
 the footprints in one step.
 
-For `pcb.set_footprint_transform`, `pcb.align_footprints` and
+For `pcb.set_footprint_transform`, `pcb.align_footprints`, `pcb.swap_footprints` and
 `pcb.arrange_on_circle`, `dry_run: true` plans the move and refuses it exactly as
 the edit would (a stale revision, a locked footprint or a new short), then returns `revision`,
 `"dry_run": true`, `dragged_tracks` and `courtyard_overlaps` without the
