@@ -36,17 +36,31 @@ fn routing_fixture() -> BoardFixture {
 /// Build a synthetic two-footprint board with a closed outline and one or two connected two-pad
 /// nets strictly through shared engine commands.
 fn build_routing_fixture(connect_second_net: bool) -> BoardFixture {
-    fixture_with_pairs(connect_second_net, false)
+    fixture_with_pairs(connect_second_net, false, None)
 }
 
-fn fixture_with_pairs(connect_second_net: bool, extra_pair: bool) -> BoardFixture {
+fn fixture_with_pairs(connect_second_net: bool, extra_pair: bool, cutout_x: Option<i64>) -> BoardFixture {
     let mut session = Session::default();
     session.apply("project.new", &json!({"name":"Proposal fixture","create_board":true})).unwrap();
+    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
     for index in 0..if extra_pair { 4 } else { 2 } {
         session.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     }
     let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
-    let definition = definition::basic_components("resistor-0402").unwrap();
+    let mut definition = definition::basic_components("resistor-0402").unwrap();
+    if let Some(x) = cutout_x {
+        let part = Arc::make_mut(&mut definition);
+        part.library = "routing-tests".into();
+        part.id = "notched-resistor".into();
+        part.source = definition::Source { kind: "original".into(), reference: "Routing test geometry".into(), locator: "Test fixture".into() };
+        part.format = definition::USER_ARTWORK_FORMAT.into();
+        part.outline_cutouts =
+            vec![[(-1, 3), (1, 3), (1, 5), (-1, 5)].map(|(dx, dy)| Point { x_nm: x + dx * 1_000_000, y_nm: dy * 1_000_000 }).to_vec()];
+        part.validate().unwrap();
+        let mut project = session.project().unwrap().clone();
+        Arc::make_mut(&mut project.board).definitions.insert(definition.key(), definition.clone());
+        session.open_snapshot(Arc::new(project));
+    }
     for (index, (_, component)) in symbols.iter().enumerate() {
         session
             .apply(
@@ -107,9 +121,6 @@ fn fixture_with_pairs(connect_second_net: bool, extra_pair: bool) -> BoardFixtur
             )
             .unwrap();
     }
-    session
-        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
-        .unwrap();
     session.apply(INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
 
     let project = session.project().unwrap();
@@ -714,7 +725,7 @@ fn overlay_resolves_tangent_and_longer_chains_without_hints() {
 
 #[test]
 fn first_assigned_via_uses_unplaced_class_for_overlay_search() {
-    let mut fixture = fixture_with_pairs(false, true);
+    let mut fixture = fixture_with_pairs(false, true, None);
     let session = &mut fixture.session;
     let target = session.project().unwrap().board_target().unwrap();
     let view = session.project().unwrap().board_view(target).unwrap();
@@ -752,18 +763,11 @@ fn first_assigned_via_uses_unplaced_class_for_overlay_search() {
 
 #[test]
 fn crossing_footprint_cutout_refuses_publication() {
-    let mut fixture = routing_fixture();
-    let session = &mut fixture.session;
-    let original = session.snapshot().unwrap();
-    let target = original.board_target().unwrap();
     for crossing in [true, false] {
-        let mut project = (*original).clone();
-        for definition in Arc::make_mut(&mut project.board).definitions.values_mut() {
-            let x = if crossing { -10_000_000 } else { -6_000_000 };
-            Arc::make_mut(definition).outline_cutouts =
-                vec![[(-1, 3), (1, 3), (1, 5), (-1, 5)].map(|(dx, dy)| Point { x_nm: x + dx * 1_000_000, y_nm: dy * 1_000_000 }).to_vec()];
-        }
-        session.open_snapshot(Arc::new(project));
+        let x = if crossing { -10_000_000 } else { -6_000_000 };
+        let mut fixture = fixture_with_pairs(false, false, Some(x));
+        let session = &mut fixture.session;
+        let target = session.project().unwrap().board_target().unwrap();
         assert_eq!(session.project().unwrap().board_view(target).unwrap().profile_drawings().is_err(), crossing);
         let query = session.clearance_query(target, 200_000).unwrap();
         let mut proposal = RoutingProposal::new(&query);
