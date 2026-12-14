@@ -8,7 +8,11 @@
 
 use crate::{
     CommandError, Project, Session,
-    board::work::{Progress, Source},
+    board::{
+        route_length::signal_path::PlacedFootprints,
+        view::BoardTarget,
+        work::{Progress, Source},
+    },
     nets::Registry,
     nets::State,
 };
@@ -39,8 +43,8 @@ pub const MAX_NAME_CHARS: usize = 200;
 /// One metre, far above any board dimension.
 pub const MAX_TOLERANCE_NM: i64 = 1_000_000_000;
 
-/// One length to compare. Only whole nets exist today; a stored signal path through series
-/// parts can become another `kind` without changing existing records.
+/// One length to compare: a whole net between its two pads, or a signal path from one pad to
+/// another through two-terminal series parts. Members are ordered by kind, then identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Member {
@@ -50,15 +54,76 @@ pub enum Member {
         /// The net's persistent identity.
         net: Uuid,
     },
+    /// A signal path from the `from` pad to the `to` pad, crossing nets through two-pad series
+    /// parts such as termination resistors. Pads are addressed by placed footprint ID and pad
+    /// number, as `pcb.measure_signal_path` addresses them; reference designators and net
+    /// names are never identities.
+    Path {
+        /// The pad the path starts at, usually the driver's.
+        #[serde(deserialize_with = "named")]
+        from: PadRef,
+        /// The pad the path ends at, usually the receiver's.
+        #[serde(deserialize_with = "named")]
+        to: PadRef,
+    },
 }
 
 impl Member {
-    /// The persistent net this member measures.
-    fn net(self) -> Uuid {
+    /// The persistent net this member measures, or `None` for a signal path.
+    fn net(self) -> Option<Uuid> {
         match self {
-            Self::Net { net } => net,
+            Self::Net { net } => Some(net),
+            Self::Path { .. } => None,
         }
     }
+}
+
+/// A stable pad address within a placed footprint: `{"footprint":"footprint-N","pad":"1"}`.
+/// The footprint ID is the placement's identity, kept through re-annotation and moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "PadText", into = "PadText")]
+pub struct PadRef {
+    footprint: u64,
+    pad: crate::schematic::PinNumber,
+}
+
+impl PadRef {
+    /// The `footprint-N:pad` geometry name the route-length measurements address pads by.
+    pub(crate) fn geometry_name(self) -> String {
+        format!("footprint-{}:{}", self.footprint, self.pad.as_str())
+    }
+}
+
+/// The saved and command spelling of a [`PadRef`]: two strings and nothing else.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PadText {
+    footprint: String,
+    pad: String,
+}
+
+impl TryFrom<PadText> for PadRef {
+    type Error = String;
+
+    /// Accept only the canonical `footprint-N` ID (N nonzero, no leading zeros) and a valid
+    /// pad number.
+    fn try_from(text: PadText) -> Result<Self, String> {
+        let pad = crate::board::Pad::parse(&text.footprint, &text.pad)
+            .ok_or_else(|| format!("`{}` pad `{}` is not a footprint-N ID and pad number", text.footprint, text.pad))?;
+        Ok(Self { footprint: pad.footprint, pad: pad.number })
+    }
+}
+
+impl From<PadRef> for PadText {
+    /// Write the canonical footprint ID and pad number.
+    fn from(pad: PadRef) -> Self {
+        Self { footprint: format!("footprint-{}", pad.footprint), pad: pad.pad.as_str().to_owned() }
+    }
+}
+
+/// Whether any group lists a signal path, which needs its own native board format.
+pub(crate) fn has_path_members(groups: &[MatchingGroup]) -> bool {
+    groups.iter().flat_map(|group| &group.members).any(|member| matches!(member, Member::Path { .. }))
 }
 
 /// How far member lengths may differ.
@@ -123,6 +188,12 @@ pub enum Refusal {
     UnknownNet,
     /// A newly added member is a retired or ambiguous net.
     InactiveNet,
+    /// A path member starts and ends at the same pad.
+    SamePad,
+    /// A path member added by the edit names a pad that is not placed on the board.
+    UnknownPad,
+    /// A path member added by the edit names a pad on no net.
+    PadWithoutNet,
     /// The reference is not one of the members.
     ReferenceNotMember,
     /// A tolerance relative to the reference needs a reference.
@@ -143,6 +214,9 @@ impl Refusal {
             Self::DuplicateMember => "duplicate_member",
             Self::UnknownNet => "unknown_net",
             Self::InactiveNet => "inactive_net",
+            Self::SamePad => "same_pad",
+            Self::UnknownPad => "unknown_pad",
+            Self::PadWithoutNet => "pad_without_net",
             Self::ReferenceNotMember => "reference_not_member",
             Self::ReferenceRequired => "reference_required",
             Self::NonPositiveTolerance => "non_positive_tolerance",
@@ -159,6 +233,9 @@ impl Refusal {
             Self::DuplicateMember => "A matching group lists the same member twice.",
             Self::UnknownNet => "A matching group member is not a persistent net of this board.",
             Self::InactiveNet => "A net added to a matching group must be a current net, not a retired or ambiguous one.",
+            Self::SamePad => "A path member must start and end at different pads.",
+            Self::UnknownPad => "A path member added to a matching group names a pad that is not placed on this board.",
+            Self::PadWithoutNet => "A path member added to a matching group names a pad on no net.",
             Self::ReferenceNotMember => "The matching group's reference must be one of its members.",
             Self::ReferenceRequired => "A tolerance relative to the reference needs a reference member.",
             Self::NonPositiveTolerance => "A matching tolerance must be greater than zero.",
@@ -232,9 +309,10 @@ fn valid_name(name: &str) -> bool {
 }
 
 /// Check one group's own rules against the registry. Retired and ambiguous members stay valid,
-/// as they do in differential pairs; [`check_added_members`] limits new members to current nets.
-/// The members must already be sorted, so duplicates are adjacent. Membership is looked up by
-/// binary search in the registry's canonical UUID order, so Save's validation of the largest
+/// as they do in differential pairs; [`check_added_members`] limits new members to current nets
+/// and placed, chained pads.
+/// The members must already be sorted, so duplicates are adjacent. Net membership is looked up
+/// by binary search in the registry's canonical UUID order, so Save's validation of the largest
 /// supported board stays cheap in one step; historical identities count as registered.
 fn check_group(group: &MatchingGroup, registry: &Registry) -> Result<(), Refusal> {
     if !valid_name(&group.name) {
@@ -249,8 +327,11 @@ fn check_group(group: &MatchingGroup, registry: &Registry) -> Result<(), Refusal
     if group.members.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(Refusal::DuplicateMember);
     }
-    if group.members.iter().any(|member| !registry.has_canonical_record(member.net())) {
+    if group.members.iter().any(|member| member.net().is_some_and(|net| !registry.has_canonical_record(net))) {
         return Err(Refusal::UnknownNet);
+    }
+    if group.members.iter().any(|member| matches!(member, Member::Path { from, to } if from == to)) {
+        return Err(Refusal::SamePad);
     }
     if group.reference.is_some_and(|reference| !group.members.contains(&reference)) {
         return Err(Refusal::ReferenceNotMember);
@@ -265,24 +346,65 @@ fn check_group(group: &MatchingGroup, registry: &Registry) -> Result<(), Refusal
     }
 }
 
-/// Whether a member's net is a current net. Membership is resolved by binary search in the
-/// registry's canonical UUID order, so classifying every member of the largest supported board
-/// costs O(groups x members x log records) comparisons rather than a registry scan per member.
+/// Whether a net is current. Membership is resolved by binary search in the registry's
+/// canonical UUID order, so classifying every member of the largest supported board costs
+/// O(groups x members x log records) comparisons rather than a registry scan per member.
 /// Unknown, retired and ambiguous identities are not current.
-fn is_current(member: Member, registry: &Registry) -> bool {
-    registry.canonical_record(member.net()).is_some_and(|record| matches!(record.state, State::Active {}))
+fn is_current(net: Uuid, registry: &Registry) -> bool {
+    registry.canonical_record(net).is_some_and(|record| matches!(record.state, State::Active {}))
 }
 
-/// A member the edit adds must be a current net; members the group already had may have
-/// retired since, and keep their exact UUID.
-fn check_added_members(group: &MatchingGroup, previous: Option<&MatchingGroup>, registry: &Registry) -> Result<(), Refusal> {
+/// Check the members an edit adds: a net must be current, and a path's pads must be placed on
+/// the board, each on a net, with one choosable chain of two-pad series parts between them, as
+/// `pcb.measure_signal_path` chooses it. Copper is not read, so routing errors are left to the
+/// report. Members the group already had may have retired or lost a pad since, and keep their
+/// stored identity.
+///
+/// A path whose chain is missing or tied is refused as `no_series_chain`, with the selection's
+/// reasons in the message.
+fn check_added_members(group: &MatchingGroup, previous: Option<&MatchingGroup>, project: &Project, target: BoardTarget) -> Result<(), CommandError> {
+    let registry = &project.net_registry;
     let added = group.members.iter().filter(|member| previous.is_none_or(|previous| !previous.members.contains(member)));
+    // Read once, on the first added path, however many paths the edit adds.
+    let mut footprints = None;
     for member in added {
-        if !is_current(*member, registry) {
-            return Err(Refusal::InactiveNet);
+        match *member {
+            Member::Net { net } => {
+                if !is_current(net, registry) {
+                    return Err(Refusal::InactiveNet.into());
+                }
+            }
+            Member::Path { from, to } => {
+                let footprints = match &footprints {
+                    Some(footprints) => footprints,
+                    None => {
+                        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+                        footprints.insert(PlacedFootprints::new(view))
+                    }
+                };
+                check_path(footprints, from, to)?;
+            }
         }
     }
     Ok(())
+}
+
+/// Check one added path member; see [`check_added_members`].
+fn check_path(footprints: &PlacedFootprints<'_>, from: PadRef, to: PadRef) -> Result<(), CommandError> {
+    let (from, to) = (from.geometry_name(), to.geometry_name());
+    for pad in [&from, &to] {
+        if !footprints.has_net(pad).ok_or(Refusal::UnknownPad)? {
+            return Err(Refusal::PadWithoutNet.into());
+        }
+    }
+    let reasons = footprints.chain_refusal(&from, &to)?;
+    if reasons.is_empty() {
+        return Ok(());
+    }
+    Err(CommandError::InvalidValue {
+        reason: "no_series_chain",
+        message: format!("A path member needs one chain of two-pad series parts between its pads: {}", reasons.join("; ")),
+    })
 }
 
 /// Validate a board's saved groups: each group's rules, canonical member order, and unique
@@ -317,7 +439,7 @@ pub(crate) fn validate(project: &Project) -> Result<(), String> {
 /// Report one group as stored, plus the members whose nets are no longer current (retired,
 /// ambiguous or absent from the registry), in stored member order.
 fn inspect(group: &MatchingGroup, registry: &Registry) -> Value {
-    let historical: Vec<Member> = group.members.iter().copied().filter(|member| !is_current(*member, registry)).collect();
+    let historical: Vec<Member> = group.members.iter().copied().filter(|member| member.net().is_some_and(|net| !is_current(net, registry))).collect();
     let mut value = json!(group);
     value["historical_members"] = json!(historical);
     value
@@ -352,7 +474,9 @@ fn parse_group(id: Uuid, params: &Value) -> Result<MatchingGroup, CommandError> 
 
 /// Validate the member list shape for catalog checks; counts and references are the command's.
 pub(crate) fn validate_members_param(value: &Value) -> Result<(), &'static str> {
-    named_list::<_, Member>(value.clone()).map(|_| ()).map_err(|_| "must be a list of member objects such as {\"kind\":\"net\",\"net\":\"<uuid>\"}")
+    named_list::<_, Member>(value.clone()).map(|_| ()).map_err(
+        |_| "must be a list of member objects such as {\"kind\":\"net\",\"net\":\"<uuid>\"} or {\"kind\":\"path\",\"from\":<pad>,\"to\":<pad>}",
+    )
 }
 
 /// Validate an optional reference's shape for catalog checks.
@@ -360,7 +484,9 @@ pub(crate) fn validate_reference_param(value: &Value) -> Result<(), &'static str
     if value.is_null() {
         return Ok(());
     }
-    named::<_, Member>(value.clone()).map(|_| ()).map_err(|_| "must be null or a member object such as {\"kind\":\"net\",\"net\":\"<uuid>\"}")
+    named::<_, Member>(value.clone()).map(|_| ()).map_err(
+        |_| "must be null or a member object such as {\"kind\":\"net\",\"net\":\"<uuid>\"} or {\"kind\":\"path\",\"from\":<pad>,\"to\":<pad>}",
+    )
 }
 
 /// Validate the tolerance's shape for catalog checks; its sign and bound are the command's.
@@ -368,10 +494,20 @@ pub(crate) fn validate_tolerance_param(value: &Value) -> Result<(), &'static str
     named::<_, Tolerance>(value.clone()).map(|_| ()).map_err(|_| "must be {\"kind\":\"absolute\"|\"relative_to_reference\",\"length_nm\":<integer>}")
 }
 
-/// The member object published in command schemas.
+/// The member objects published in command schemas: a net or a pad-to-pad signal path.
+fn member_variants() -> Vec<Value> {
+    let pad = crate::board::track::pad_address_schema();
+    vec![
+        json!({"type":"object","additionalProperties":false,"required":["kind","net"],"properties":{
+            "kind":{"const":"net"},"net":{"type":"string","format":"uuid"}}}),
+        json!({"type":"object","additionalProperties":false,"required":["kind","from","to"],"properties":{
+            "kind":{"const":"path"},"from":pad,"to":pad}}),
+    ]
+}
+
+/// One member object of either kind.
 fn member_schema() -> Value {
-    json!({"type":"object","additionalProperties":false,"required":["kind","net"],"properties":{
-        "kind":{"const":"net"},"net":{"type":"string","format":"uuid"}}})
+    json!({"oneOf": member_variants()})
 }
 
 /// Schema of the `members` parameter.
@@ -381,7 +517,9 @@ pub(crate) fn members_schema() -> Value {
 
 /// Schema of the optional `reference` parameter.
 pub(crate) fn reference_schema() -> Value {
-    json!({"oneOf":[member_schema(),{"type":"null"}]})
+    let mut variants = member_variants();
+    variants.push(json!({"type":"null"}));
+    json!({"oneOf": variants})
 }
 
 /// Schema of the `tolerance` parameter.
@@ -413,14 +551,14 @@ struct Planned {
     report: Value,
 }
 
-/// Validate one create, update or remove against `project` and build the candidate board. This
+/// Validate one create, update or remove against `project` and its addressed board `target`, and build the candidate board. This
 /// is pure: it reads only the captured project and the parameters, and allocates a fresh UUID
 /// for a create. Every refusal of the synchronous command happens here, in its order. A create
 /// checks the group cap, then the parameter shape, group rules and added-member state. An update
 /// first resolves `group` (an unknown one is `not_found`), then checks the parameter shape and
 /// group rules, returns an equal group unchanged, and checks added members. A remove only
 /// resolves `group`. Every changed candidate then passes the saved group-list validation.
-fn plan(project: &Project, command: &str, params: &Value) -> Result<Planned, CommandError> {
+fn plan(project: &Project, target: BoardTarget, command: &str, params: &Value) -> Result<Planned, CommandError> {
     let registry = &project.net_registry;
     let mut groups = (*project.board.matching_groups).clone();
     let changed = match command {
@@ -430,7 +568,7 @@ fn plan(project: &Project, command: &str, params: &Value) -> Result<Planned, Com
             }
             let group = parse_group(crate::fresh_id()?, params)?;
             check_group(&group, registry)?;
-            check_added_members(&group, None, registry)?;
+            check_added_members(&group, None, project, target)?;
             let index = groups.partition_point(|existing| existing.id < group.id);
             groups.insert(index, group.clone());
             group
@@ -443,7 +581,7 @@ fn plan(project: &Project, command: &str, params: &Value) -> Result<Planned, Com
             if group == groups[index] {
                 return Ok(Planned { candidate: None, report: inspect(&group, registry) });
             }
-            check_added_members(&group, Some(&groups[index]), registry)?;
+            check_added_members(&group, Some(&groups[index]), project, target)?;
             groups[index] = group.clone();
             group
         }
@@ -564,7 +702,7 @@ impl MatchingGroupEditJob {
             let pending = self.pending.take().ok_or_else(|| CommandError::Unavailable("The matching group candidate is unavailable.".into()))?;
             return Ok(Some(self.prepared(Some(pending.candidate), pending.report)));
         }
-        let planned = plan(&self.source.snapshot, self.command, &self.params)?;
+        let planned = plan(&self.source.snapshot, self.source.target(), self.command, &self.params)?;
         match planned.candidate {
             None => Ok(Some(self.prepared(None, planned.report))),
             Some(candidate) => {
