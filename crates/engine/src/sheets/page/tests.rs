@@ -207,3 +207,34 @@ fn adopted_paper_clears_a_drawing_stroke() {
     let [min, max] = bounds;
     assert!(b.x_nm < min.x_nm || a.x_nm > max.x_nm || b.y_nm < min.y_nm || a.y_nm > max.y_nm, "the title block overlaps the stroke");
 }
+
+/// Sheet coordinates have no top-left origin: a symbol placed as if (0, 0) were the paper corner can
+/// land off an A3 sheet. The placement is kept and its reply names the paper's corners; a symbol
+/// on the paper has no `off_sheet` entry.
+#[test]
+fn placing_a_symbol_off_the_paper_is_kept_and_reported() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let target = s.project().unwrap().sheets().next().unwrap().target;
+    apply(&mut s, SET_PAGE, json!({"sheet":target.id(),"paper":"a3","orientation":"landscape"}));
+    let corners = s.project().unwrap().page().unwrap().corners();
+    let mm = |value: i64| value * 1_000_000;
+    for place in [crate::PLACE_SYMBOL, crate::PLACE_RESISTOR] {
+        let mut params = json!({"x_nm":mm(300),"y_nm":mm(200),"expected_revision":s.revision()});
+        if place == crate::PLACE_SYMBOL {
+            params["definition"] = json!("resistor");
+        }
+        let reply = s.execute(place, &params).unwrap();
+        assert_eq!(reply["off_sheet"]["x_nm"], mm(300), "{place}");
+        assert_eq!(reply["off_sheet"]["paper"]["top_left_nm"], json!([corners[0].x_nm, corners[0].y_nm]));
+        assert_eq!(reply["off_sheet"]["paper"]["bottom_right_nm"], json!([corners[1].x_nm, corners[1].y_nm]));
+        assert!(reply["off_sheet"]["message"].as_str().unwrap().contains("top-left"));
+    }
+    assert_eq!(s.project().unwrap().symbols().len(), 2, "the off-sheet placements are kept");
+    let params = json!({"definition":"resistor","x_nm":mm(100),"y_nm":mm(50),"expected_revision":s.revision()});
+    let reply = s.execute_without_inspection(crate::PLACE_SYMBOL, &params).unwrap();
+    assert!(reply.get("off_sheet").is_none(), "{reply}");
+    let params = json!({"definition":"resistor","x_nm":mm(300),"y_nm":mm(200),"expected_revision":s.revision()});
+    let reply = s.execute_without_inspection(crate::PLACE_SYMBOL, &params).unwrap();
+    assert!(reply.get("off_sheet").is_some(), "{reply}");
+}

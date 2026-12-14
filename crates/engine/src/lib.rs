@@ -2527,6 +2527,15 @@ const SYMBOL_X: Param =
     Param { required: true, name: "x_nm", summary: "Symbol center X in nanometers, increasing right", kind: ParamKind::Coordinate };
 const SYMBOL_Y: Param =
     Param { required: true, name: "y_nm", summary: "Symbol center Y in nanometers, increasing down", kind: ParamKind::Coordinate };
+/// Placement coordinates for the commands whose reply carries `off_sheet` (see `attach_off_sheet`).
+const PLACE_X: Param = Param {
+    summary: "Symbol center X in nanometers, increasing right. Absolute: (0, 0) is not the paper corner; see page.at_nm in inspect_project",
+    ..SYMBOL_X
+};
+const PLACE_Y: Param = Param {
+    summary: "Symbol center Y in nanometers, increasing down. A placement off the paper succeeds and the reply carries off_sheet",
+    ..SYMBOL_Y
+};
 
 const HIERARCHY_OBJECT: Param =
     Param { required: true, name: "id", summary: "Sheet-symbol or label ID from inspection", kind: ParamKind::HierarchyId };
@@ -3186,7 +3195,7 @@ const CATALOG: &[Command] = &[
         id: PLACE_RESISTOR,
         title: "Place Resistor",
         summary: "Compatibility command for the starter library's 1k resistor. Use schematic.place_symbol for new calls. Undoable.",
-        params: &[SYMBOL_X, SYMBOL_Y, EXPECTED_REVISION, AUTO_HEAL],
+        params: &[PLACE_X, PLACE_Y, EXPECTED_REVISION, AUTO_HEAL],
     },
     Command {
         id: PLACE_SYMBOL,
@@ -3210,8 +3219,8 @@ const CATALOG: &[Command] = &[
             Param { required: false, name: "unit", summary: "Unit ID; defaults to the first native unit", kind: ParamKind::LibrarySource },
             Param { required: false, name: "rotation", summary: "Counterclockwise degrees; defaults to 0", kind: ParamKind::Rotation },
             Param { required: false, name: "value", summary: "Initial editable component Value; defaults to the definition", kind: ParamKind::Text },
-            SYMBOL_X,
-            SYMBOL_Y,
+            PLACE_X,
+            PLACE_Y,
             EXPECTED_REVISION,
             AUTO_HEAL,
         ],
@@ -3245,8 +3254,8 @@ const CATALOG: &[Command] = &[
             Param { required: true, name: "component", summary: "Existing part instance ID from schematic inspection", kind: ParamKind::Text },
             Param { required: true, name: "unit", summary: "Unplaced unit ID from the pinned symbol definition", kind: ParamKind::LibrarySource },
             Param { required: false, name: "rotation", summary: "Counterclockwise degrees; defaults to 0", kind: ParamKind::Rotation },
-            SYMBOL_X,
-            SYMBOL_Y,
+            PLACE_X,
+            PLACE_Y,
             EXPECTED_REVISION,
             AUTO_HEAL,
         ],
@@ -7961,6 +7970,7 @@ impl Session {
         self.net_names_lost.clear();
         let mut reply = self.route_execute(id, params, inspect)?;
         self.attach_net_names_lost(&mut reply);
+        self.attach_off_sheet(id, params, &mut reply);
         Ok(reply)
     }
 
@@ -8464,6 +8474,7 @@ impl Session {
         self.net_names_lost.clear();
         let mut reply = self.route_without_inspection(id, params)?;
         self.attach_net_names_lost(&mut reply);
+        self.attach_off_sheet(id, params, &mut reply);
         Ok(reply)
     }
 
