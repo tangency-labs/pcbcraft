@@ -316,14 +316,17 @@ fn a_footprint_path_leaves_outline_layers_apart() {
     let a = *lines.iter().min_by_key(|at| at.x_nm).unwrap();
     let b = *lines.iter().max_by_key(|at| at.x_nm).unwrap();
     let far = |at: Point| Point { y_nm: at.y_nm + 10_000_000, ..at };
-    for (layer, points) in [(outline.id, vec![b, far(b)]), (second, vec![far(b), far(a), a])] {
+    // The board gives the lines of footprints to the first of its outline layers.
+    let first = view(&s).footprint_outline().next().unwrap().layer;
+    let other = if first == second { outline.id } else { second };
+    for (layer, points) in [(first, vec![b, far(b)]), (other, vec![far(b), far(a), a])] {
         edit(&mut s, ADD_DRAWING, json!({"layer":layer,"closed":false,"points":points}));
     }
     let paths = |layer: Uuid| -> Vec<(usize, Vec<f64>)> {
         only(&s, json!({"layers":[layer],"holes":false})).iter().map(|path| (path.vertices().len(), path.values(70))).collect()
     };
-    assert_eq!(paths(outline.id), vec![(2, vec![0.]); 4], "its own line and those of the three parts");
-    assert_eq!(paths(second), [(3, vec![0.])]);
+    assert_eq!(paths(first), vec![(2, vec![0.]); 4], "its own line and those of the three parts");
+    assert_eq!(paths(other), [(3, vec![0.])]);
 }
 
 /// A QR code is written as its printed squares, not as the dot of its anchor.
