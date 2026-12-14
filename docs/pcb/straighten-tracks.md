@@ -29,13 +29,14 @@ that another net holds in place stays as it is. Vias are not removed.
 | `differential_pair` | Tracks of a net in a differential pair |
 | `length_matched` | Tracks of a net in a matching group, also as part of a signal path |
 | `own_zone` | Tracks that touch a zone of their own net. Other copper can divide the zone, and the track can be what joins the parts |
-| `divides_zone` | Tracks of a route whose shorter path would cut a zone so that pads or vias it joins come apart |
-| `unsupported_route` | Tracks in a loop, or in a route too long to check |
+| `divides_zone` | Tracks of a route whose shorter path would change the zones so that pads or vias they join come apart |
+| `unsupported_route` | Tracks in a loop, or in a route with too many contacts or too long to check |
 
-A shorter path through a zone is checked by filling the zones with the new tracks. If that
-separates pads or vias that were joined, every selected route whose shorter path crosses a zone
+When a route's old or shorter path reaches a zone, the zones are filled with the new tracks as a
+check. If that separates pads or vias that were joined, every selected route that reaches a zone
 stays as it is, and the others are straightened. Select fewer tracks to find the route that
-divides the zone. This takes longer on a board with large zones.
+separates them. A route can do so by leaving a zone, too: a zone that it held back can then grow
+and cut one of lower priority. This takes longer on a board with large zones.
 
 A net with a schematic change that waits for Update PCB keeps the protection of its zones,
 pair and matching group.

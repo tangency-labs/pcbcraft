@@ -556,7 +556,8 @@ impl<'a> PlacedFootprints<'a> {
     /// pads and of every series part on any chain between them, however many there are. Fails as
     /// [`signal_path`] does for equal, unplaced and unconnected pads, and when no chain joins the pads.
     pub(crate) fn chain_nets(&self, from: &str, to: &str) -> Result<BTreeSet<usize>, CommandError> {
-        let Selection { from_net, to_net, parts, .. } = self.select(from, to, None)?;
+        let [from_net, to_net] = self.end_nets(from, to)?;
+        let parts = self.automatic_parts(from, to);
         let between = parts_between(&parts, from_net, to_net);
         if between.is_empty() && from_net != to_net {
             return Err(CommandError::Unavailable("No chain of two-pad series parts joins the pads.".into()));
@@ -564,9 +565,8 @@ impl<'a> PlacedFootprints<'a> {
         Ok(between.into_iter().flat_map(|part| parts[part].pads.iter().map(|pad| pad.1)).chain([from_net, to_net]).collect())
     }
 
-    /// Choose the series chain from `from` to `to`: the parts named in `through`, or else the only
-    /// chain between the pads' nets. See [`signal_path`] for the errors.
-    fn select(&self, from: &str, to: &str, through: Option<&[Value]>) -> Result<Selection, CommandError> {
+    /// The nets of both end pads. Fails for equal, unplaced and unconnected pads.
+    fn end_nets(&self, from: &str, to: &str) -> Result<[usize; 2], CommandError> {
         if from == to {
             return Err(CommandError::InvalidParams("The from and to pads must differ.".into()));
         }
@@ -580,7 +580,28 @@ impl<'a> PlacedFootprints<'a> {
                 .ok_or_else(|| CommandError::NotFound(format!("The {role} pad is not placed on this board.")))?;
             pad.net_membership.ok_or_else(|| CommandError::InvalidParams(format!("The {role} pad is on no net.")))
         };
-        let (from_net, to_net) = (net_of(from, "from")?, net_of(to, "to")?);
+        Ok([net_of(from, "from")?, net_of(to, "to")?])
+    }
+
+    /// Every part that an automatic chain between two pads can use: those that qualify as series
+    /// parts, without the parts that carry the end pads or wait for removal.
+    fn automatic_parts(&self, from: &str, to: &str) -> Vec<SeriesPart> {
+        let ends = [split_pad(from).0, split_pad(to).0];
+        self.footprints
+            .iter()
+            .filter(|placed| !placed.pending_removal && !ends.contains(&placed.id.as_str()))
+            .filter_map(|placed| match classify(placed) {
+                Qualifies::Yes(part) => Some(part),
+                Qualifies::No(_) => None,
+            })
+            .collect()
+    }
+
+    /// Choose the series chain from `from` to `to`: the parts named in `through`, or else the only
+    /// chain between the pads' nets. See [`signal_path`] for the errors.
+    fn select(&self, from: &str, to: &str, through: Option<&[Value]>) -> Result<Selection, CommandError> {
+        let footprints = &self.footprints;
+        let [from_net, to_net] = self.end_nets(from, to)?;
         let name = |net: usize| net_name(self.view, net);
         let ends = [split_pad(from).0, split_pad(to).0];
 
@@ -609,12 +630,7 @@ impl<'a> PlacedFootprints<'a> {
                 }
             }
         } else {
-            parts.extend(footprints.iter().filter(|placed| !placed.pending_removal && !ends.contains(&placed.id.as_str())).filter_map(|placed| {
-                match classify(placed) {
-                    Qualifies::Yes(part) => Some(part),
-                    Qualifies::No(_) => None,
-                }
-            }));
+            parts = self.automatic_parts(from, to);
         }
         let chain = match refusal {
             Some((status, reasons)) => Chain::Refused(status, reasons, Vec::new()),

@@ -384,6 +384,47 @@ fn a_shortcut_divides_no_zone_that_joins_other_copper() {
     assert!(joined(&s));
 }
 
+/// A route that holds back a zone stays when that zone would grow and separate the vias that a zone
+/// of lower priority joins, although the shorter path reaches neither zone.
+#[test]
+fn a_route_that_holds_back_a_zone_stays() {
+    use crate::board::fill::{Connection, Options};
+    let mut s = routed_fixture();
+    crate::board::drc::tests::outline_square(&mut s, -100, -100, 250);
+    let (membership, _, target) = net_pads(&s);
+    let front = copper_layers(&s)[0];
+    let pad = view(&s)
+        .footprints()
+        .find_map(|placed| {
+            let pad = placed.pads.iter().find(|pad| pad.net_membership.is_some_and(|net| net != membership))?;
+            Some(format!("{}:{}", placed.id, pad.number))
+        })
+        .unwrap();
+    let foreign = json!(view(&s).net_class_target_for_copper(&pad).unwrap().unwrap());
+    for at in [p(0, 42), p(0, 62)] {
+        run(&mut s, crate::ADD_VIA, json!({"at":at,"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    }
+    let vias: Vec<Uuid> = view(&s).vias().iter().map(|via| via.id).collect();
+    run(&mut s, crate::ADD_VIA, json!({"at":p(25, 52),"target":foreign,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let options = |priority| Options { priority, connection: Connection::Solid, remove_unconnected_islands: true, ..Options::default() };
+    for (target, priority, [x0, y0, x1, y1]) in [(&target, 0, [-2, 40, 2, 64]), (&foreign, 1, [-4, 50, 30, 54])] {
+        let points = [p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)];
+        run(&mut s, crate::board::zones::ADD_ZONE, json!({"layer":front,"target":target,"points":points,"options":options(priority)}));
+    }
+    let joined = |s: &Session| {
+        let fill = crate::board::fill::compute(view(s)).unwrap();
+        fill.copper.vias[&vias[0]] == fill.copper.vias[&vias[1]]
+    };
+    assert!(!joined(&s), "the zone of higher priority crosses the other");
+    let tracks = route(&mut s, &[p(10, 70), p(10, 44), p(35, 44), p(35, 70)]);
+    assert!(joined(&s), "the route cuts off the part over the other zone, and that part is removed");
+
+    let before = segments(&s);
+    let report = straighten(&mut s, &tracks);
+    assert_eq!((&report["changed"], segments(&s)), (&json!(false), before), "{report}");
+    assert_eq!(report["skipped"][0]["reason"], "divides_zone", "{report}");
+}
+
 /// While a schematic change to a net waits for Update PCB, its zone, its pair and its matching
 /// group still protect the copper the board has for it.
 #[test]

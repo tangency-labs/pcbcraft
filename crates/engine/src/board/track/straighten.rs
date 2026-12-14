@@ -338,14 +338,28 @@ impl Scene<'_> {
                 }))
     }
 
-    /// Whether the new legs of a route change the fill of any zone.
-    fn cuts_a_zone(&self, route: &Route) -> bool {
-        route.legs.iter().zip(route.points.windows(2)).filter(|(leg, _)| leg.new).any(|(leg, ends)| {
-            let nets = &self.query.objects()[leg.source].intended_nets;
+    /// Whether a changed route can change the fill of any zone, with its new legs or with the copper
+    /// that they replace: a zone that the old route held back can grow and cut a lower-priority one.
+    fn changes_a_fill(&self, route: &Route) -> bool {
+        let reaches_any = |source: usize, ends: &[Point]| {
+            let nets = &self.query.objects()[source].intended_nets;
             self.zones.iter().any(|area| {
                 let margin = area.clearance_nm.max(self.query.membership_clearance(nets, &area.nets)) + FILL_RESERVE_NM;
-                self.reaches(area, leg.source, ends, margin)
+                self.reaches(area, source, ends, margin)
             })
+        };
+        let mut kept: BTreeMap<usize, f64> = BTreeMap::new();
+        for (leg, ends) in route.legs.iter().zip(route.points.windows(2)) {
+            if !leg.new {
+                *kept.entry(leg.source).or_default() += length(ends);
+            } else if reaches_any(leg.source, ends) {
+                return true;
+            }
+        }
+        route.chain.members.iter().any(|(source, _)| {
+            let track = &self.chains.tracks[source];
+            let ends = [track.start, track.end];
+            length(&ends) > kept.get(source).copied().unwrap_or(0.) + SAME_LENGTH_NM && reaches_any(*source, &ends)
         })
     }
 
@@ -442,7 +456,7 @@ enum Skip {
     LengthMatched,
     /// The track touches a zone of its own net.
     OwnZone,
-    /// The shorter route would cut a zone so that it no longer joins what it joined before.
+    /// With the shorter route, the zones would no longer join what they joined before.
     DividesZone,
     /// The track is part of a loop or of a route too long to check.
     Unsupported,
@@ -740,8 +754,8 @@ fn zones_still_join(view: BoardView<'_>, next: &Project, before: &mut Option<Arc
 /// improves, build the board with the new tracks. A preview builds it too, so that it is refused
 /// when applying it would be. Nothing is published here.
 ///
-/// When new copper crosses a zone and the filled zones no longer join what they joined, the routes
-/// that cross one are left alone and the rest is planned again.
+/// When new or replaced copper reaches a zone and the filled zones no longer join what they joined,
+/// the routes that reach one are left alone and the rest is planned again.
 ///
 /// # Errors
 /// `InvalidParams` for a selection that names no track, `Unavailable` when protected copper can't be
@@ -817,7 +831,7 @@ pub(super) async fn prepare(
         let mut cutting = BTreeSet::new();
         for &index in changed.values() {
             yield_unit().await;
-            if scene.cuts_a_zone(&routes[index]) {
+            if scene.changes_a_fill(&routes[index]) {
                 cutting.insert(routes[index].unit);
             }
         }

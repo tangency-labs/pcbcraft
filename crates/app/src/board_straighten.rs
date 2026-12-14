@@ -77,8 +77,8 @@ fn skipped_note(reason: &str, count: usize) -> String {
         "differential_pair" => "part of a differential pair",
         "length_matched" => "on a length-matched net",
         "own_zone" => "touching a zone of their own net",
-        "divides_zone" => "a shorter path would divide a zone that joins other pads or vias",
-        "unsupported_route" => "part of a loop or of a route too long to check",
+        "divides_zone" => "a shorter path would separate pads or vias that a zone joins",
+        "unsupported_route" => "part of a loop, or of a route with too many contacts or too long to check",
         other => other,
     };
     format!("{tracks} unchanged: {why}.")
