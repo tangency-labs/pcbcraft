@@ -272,7 +272,7 @@ pub enum State {
     NoSharedNet,
     /// The shortest distance between a pad of the capacitor and a pad of one of the pins on the
     /// same net, from edge to edge. Zero where they touch or overlap.
-    Measured { distance_nm: i64, capacitor: End, pin: End },
+    Measured { distance_nm: i64, capacitor: Box<End>, pin: Box<End> },
 }
 
 /// One tie with its limit and its measurement on a board.
@@ -404,7 +404,7 @@ impl<'a> BoardView<'a> {
                     {
                         let gap = copper.gap(other_copper).max(0.);
                         if best.as_ref().is_none_or(|(least, _)| gap < *least) {
-                            let (capacitor, pin) = (end(&from.view, pin, pad), end(&to.view, other_pin, other));
+                            let (capacitor, pin) = (Box::new(end(&from.view, pin, pad)), Box::new(end(&to.view, other_pin, other)));
                             best = Some((gap, State::Measured { distance_nm: gap.round() as i64, capacitor, pin }));
                         }
                     }
