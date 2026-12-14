@@ -7,6 +7,8 @@ use crate::{
 use serde_json::Value;
 use std::sync::Arc;
 
+pub mod circle;
+
 /// Align or distribute the addressed footprints by their bounds or at a set pitch, in one undo step.
 pub const ALIGN_FOOTPRINTS: &str = "pcb.align_footprints";
 /// Exchange the position, rotation and side of two placed footprints.
@@ -444,8 +446,8 @@ impl PlannedMove {
 
 /// What a footprint move reports beside its revision: the dragged tracks and the courtyard
 /// overlaps that involve a moved footprint, both bounded in the reply, and the command's own
-/// report if it has one: `placement` for `pcb.place_near_pad`, `block_layout` for
-/// `pcb.copy_block_layout`.
+/// report if it has one: `placement` for `pcb.place_near_pad` and `pcb.arrange_on_circle`,
+/// `block_layout` for `pcb.copy_block_layout`.
 pub(crate) struct MoveFeedback {
     pub(crate) dragged: DraggedTracks,
     pub(crate) courtyards: super::drc::CourtyardOverlaps,
