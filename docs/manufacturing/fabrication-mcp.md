@@ -52,7 +52,8 @@ or changes the project or revision; `execute` does not build or return a ZIP.
 Pass optional `configuration` with the [content of an output recipe](../formats/native-project-storage.md#authored-output-recipes)
 to generate the same selection as Output Setup. The configuration addresses a
 physical board, supplies the filename stem, lists the Gerber layer UUIDs,
-chooses whether to include drill files, and may add Gerber X3 assembly layers.
+chooses whether to include drill files, and may add Gerber X3 assembly layers
+or the bare-board test netlist.
 If supplied, the outer `board` must
 match that address. Use `units: "mm"` and omit `assembly_profile` for bare-board
 fabrication. An optional `origin` overrides the board's placement origin for
@@ -79,6 +80,11 @@ it is returned, so one that reader cannot open, such as a package beyond its
 review budget, is refused the same way. Manufacturing lists the layers as
 **Top assembly** and
 **Bottom assembly** and draws them with the bare-board files.
+
+With `test_netlist: true`, the package also carries `<stem>-Netlist.d356`, the
+IPC-D-356A file a fabricator tests bare boards against. It is additive in the
+same way, and refuses the package while the board and schematic differ. See
+[Bare-board test netlist](test-netlist.md).
 
 Pass a saved output recipe UUID as `recipe` instead of `configuration` (the two
 cannot be combined) to select the files and capture the current project without

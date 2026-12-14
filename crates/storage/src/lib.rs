@@ -5,7 +5,7 @@ use pcbcraft_engine::{
     persistence::{ENTRY_POINT, Encoding, decode_documents, decode_packed, read_bytes},
 };
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -112,6 +112,46 @@ fn share_spelling(given: &Path, canonical: &Path, same_folder: &dyn Fn(&Path) ->
 /// Windows' `FILE_ATTRIBUTE_HIDDEN`, which Explorer uses to hide a file.
 #[cfg(windows)]
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+
+/// Held for writing by a test that runs a child process, and for reading by a refused lock
+/// attempt in this crate. A new child holds copies of all open files of the test binary until its
+/// exec closes them, so a lock that another test closed and takes again can still look held.
+#[cfg(test)]
+static SPAWNING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Make a refused lock attempt in this test binary wait while a test runs a child process, then
+/// try again. Hold the guard until the child is reaped: `Command::spawn` can return before the
+/// child has closed its copies. A test that panicked while holding it must not block the others.
+#[cfg(test)]
+pub(crate) fn spawning() -> std::sync::RwLockWriteGuard<'static, ()> {
+    SPAWNING.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Run a lock `attempt`. Under test, a refused attempt waits for a running child process (see
+/// `spawning`) and tries once more, so the wait never delays a lock that is free, such as the
+/// folder gate a recovery discard takes within its deadline.
+fn retry_after_children(attempt: impl Fn() -> Result<(), TryLockError>) -> Result<(), TryLockError> {
+    let result = attempt();
+    #[cfg(test)]
+    if result.is_err() {
+        let _spawning = SPAWNING.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        return attempt();
+    }
+    result
+}
+
+/// Try to lock `file` exclusively without waiting, as [`File::try_lock`]. Under test, a refusal
+/// is checked again after a running child process ends (see `retry_after_children`).
+pub(crate) fn try_lock(file: &File) -> Result<(), TryLockError> {
+    retry_after_children(|| file.try_lock())
+}
+
+/// Try to take a shared lock on `file` without waiting, as [`File::try_lock_shared`]. Under
+/// test, a refusal is checked again after a running child process ends (see
+/// `retry_after_children`).
+pub(crate) fn try_lock_shared(file: &File) -> Result<(), TryLockError> {
+    retry_after_children(|| file.try_lock_shared())
+}
 
 /// Open the sibling save lock at `path` for reading and writing, creating it if it's missing and
 /// never truncating it. It serializes writers of a folder or archive and is kept after they finish.
@@ -493,7 +533,7 @@ mod tests {
         let documents = encode_documents(original.clone()).unwrap();
         save(&root, None, &documents, &mut |_| Ok(())).unwrap();
         let lock = fs::OpenOptions::new().read(true).write(true).open(dir.path().join(".project.pcbcraft-lock")).unwrap();
-        lock.try_lock().unwrap();
+        crate::try_lock(&lock).unwrap();
         assert!(preview(&root).is_err());
         lock.unlock().unwrap();
         let changed = encode_documents(Arc::new(original.renamed("Changed").unwrap())).unwrap();
@@ -527,7 +567,7 @@ mod tests {
         save(&root, None, &documents, &mut |_| Ok(())).unwrap();
         assert!(!hidden(&earlier));
         let held = open_lock_file(&earlier).unwrap();
-        held.try_lock().unwrap();
+        crate::try_lock(&held).unwrap();
         assert!(open(&root).unwrap_err().contains("Could not lock"));
         held.unlock().unwrap();
         assert_eq!(encode_documents(open(&root).unwrap()).unwrap(), documents);

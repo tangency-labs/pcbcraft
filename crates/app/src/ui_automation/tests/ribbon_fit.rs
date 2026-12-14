@@ -8,7 +8,7 @@ const CAPTURE: &[(&str, usize, &[&str])] = &[
     ("Place", 3, &["Symbol", "Ground", "Text"]),
     ("Connect", 4, &["Wire", "No connect", "Bus", "Net label"]),
     ("Clipboard", 2, &["Copy", "Paste", "Cut", "Paste Options…", "Duplicate"]),
-    ("Modify", 4, &["Move", "Rotate", "Mirror X", "Mirror Y", "Delete", "Slice", "Heal", "Clean Up Wires…", "Auto-heal wires"]),
+    ("Modify", 4, &["Move", "Rotate", "Mirror X", "Mirror Y", "Delete", "Slice", "Heal", "Label Pins…", "Clean Up Wires…", "Auto-heal wires"]),
     ("PCB", 1, &["Update PCB"]),
 ];
 
@@ -18,7 +18,7 @@ const LAYOUT: &[(&str, usize, &[&str])] = &[
     ("Route", 3, &["Track", "Via", "Router Settings", "Follow circle", "Radius track", "Pair", "Tune"]),
     ("Board", 5, &["Update PCB", "Setup", "Pour copper", "Remove pours", "Output Setup"]),
     ("Clipboard", 2, &["Copy", "Paste", "Cut", "Paste Options…", "Duplicate"]),
-    ("Modify", 3, &["Move", "Rotate", "Flip", "Delete", "Merge Tracks"]),
+    ("Modify", 3, &["Move", "Rotate", "Flip", "Delete", "Merge Tracks", "Arrange on Circle…"]),
 ];
 
 /// What `ui.handles` lists under a prefix: visible names with their centre's x, and folded

@@ -38,6 +38,9 @@ impl PcbApp {
         let mut color_pick = None;
         let mut net_color_pick = None;
         let mut setup_open = false;
+        let mut preset_action = None;
+        let filters = self.views.active.filters;
+        let preset_layers = ordered_layers(target);
         let (mut show_all, mut isolate) = (false, false);
         let mut pick = None;
         let (browser, collapse) = if self.browser.open {
@@ -128,14 +131,18 @@ impl PcbApp {
                     }
                 });
             },
-            // The dimming mode heads the scrolling list: the compact toolbar holds two rows.
+            // Dimming and view presets head the scrolling list: the compact toolbar holds two rows.
             |ui| {
-                pcbcraft_chrome::controls::named_checkbox(
-                    ui,
-                    &mut dim_inactive,
-                    "Dim inactive layers",
-                    format!("board_layers:{}:dim_inactive", view_id.0),
-                );
+                ui.horizontal(|ui| {
+                    pcbcraft_chrome::controls::named_checkbox(
+                        ui,
+                        &mut dim_inactive,
+                        "Dim inactive layers",
+                        format!("board_layers:{}:dim_inactive", view_id.0),
+                    );
+                    preset_action =
+                        crate::board_view_presets::menu_button(ui, view_id, &self.view_presets, state, filters, &preset_layers, &self.keymap);
+                });
                 layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick)
             },
         );
@@ -168,6 +175,9 @@ impl PcbApp {
                 if let Some(layer) = color_pick {
                     self.begin_layer_color(view_id, layer);
                     self.repaint_editors(ui.ctx());
+                }
+                if let Some(action) = preset_action {
+                    self.view_preset_action(view_id, action);
                 }
                 if setup_open {
                     self.begin_board_setup(view_id);
@@ -266,6 +276,12 @@ impl PcbApp {
                                         }),
                                     ));
                                 }
+                            });
+                            return;
+                        }
+                        if let Some(code) = &drawing.code {
+                            ui.add_enabled_ui(settings_enabled && !state.editing_footprint(), |ui| {
+                                copper_edit = crate::board_code::properties_form(ui, target, &drawing, code, unit, revision);
                             });
                             return;
                         }
@@ -499,6 +515,9 @@ impl PcbApp {
         }
         if net_rules {
             self.begin_net_rules();
+        }
+        if let Some(action) = preset_action {
+            self.view_preset_action(view_id, action);
         }
         if setup_open {
             self.begin_board_setup(view_id);
