@@ -1,8 +1,8 @@
 //! Native library-item documents own validation and history independently of projects.
 pub mod ball_grid;
-pub mod circular_array;
 #[cfg(test)]
 mod basics_tests;
+pub mod circular_array;
 pub mod courtyard;
 mod operations;
 pub mod pin_edit;

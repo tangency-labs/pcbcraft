@@ -104,7 +104,7 @@ fn a_group_with_slots_turns_as_one() {
     let Primitive::Pad { mut pad } = session.snapshot().objects[&1].clone() else { panic!() };
     (pad.number, pad.center) = ("2".into(), p(3_000_000, 0));
     (pad.width_nm, pad.height_nm) = (3_000_000, 3_000_000);
-    pad.shape = footprint::PadShape::Circle;
+    (pad.shape, pad.corner_radius_nm) = (footprint::PadShape::Circle, 0);
     pad.copper = footprint::CopperBinding::AllCopper;
     pad.plated_slot = Some(crate::board::slot::PlatedSlot::new(600_000, 1_200_000, 10_500).unwrap());
     session.execute(session.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
