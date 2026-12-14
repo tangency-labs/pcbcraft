@@ -1262,6 +1262,6 @@ impl Session {
     }
 }
 
-pub(super) mod route;
+pub mod route;
 #[cfg(test)]
 mod tests;

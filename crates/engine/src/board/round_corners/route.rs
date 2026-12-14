@@ -6,6 +6,7 @@ use super::{CLEARANCE_SLACK_NM, Corner, Planned, Radius, check_radius, dot, norm
 use crate::{
     CommandError, Project,
     board::{
+        arc::ArcTrack,
         clearance::{ClearanceQuery, ObjectKind},
         drc::{Outline, edge_gap},
         footprint_rule_area::{CopperKeepouts, Restriction},
@@ -111,6 +112,40 @@ pub(in crate::board) fn round_route(
     board.arcs.sort_by_key(|arc| arc.id);
     crate::board::arc::validate(&next, &next.board.arcs).map_err(CommandError::InvalidParams)?;
     Ok((Some(next), result))
+}
+
+/// A route as it is drawn before the board is asked: each segment as far as it stays straight, or
+/// `None` where arcs use it up, and the arc at each rounded vertex by the index of that vertex.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RoutePreview {
+    pub segments: Vec<Option<Track>>,
+    pub arcs: Vec<(usize, ArcTrack)>,
+}
+
+/// Draw the corners of a path with `radius_nm`, or with the largest radius that its own segments
+/// have room for. Other copper is not looked at: `known` gives the corners that an answer of
+/// `pcb.add_tracks` for the same radius listed in `reduced_corners`, with the radius each got.
+pub fn preview(segments: &[Track], radius_nm: i64, known: &[(Point, i64)]) -> RoutePreview {
+    let corners = corners(segments, &mut Vec::new());
+    let largest = fitting_radii(segments, &corners, radius_nm);
+    let planned: Vec<Planned> = corners
+        .iter()
+        .zip(largest)
+        .filter_map(|(corner, largest)| {
+            let radius = known.iter().find(|(at, _)| *at == corner.at).map_or(largest, |(_, known)| largest.min(*known)) as f64;
+            check_radius(corner, radius).ok()?;
+            let centre = corner.centre(radius);
+            plan_arc(corner, centre, rounded(centre), (radius, 0.), crate::fresh_id().ok()?).ok()
+        })
+        .collect();
+    let Ok((left, dropped)) = shorten(segments, &planned, Radius::Nm(radius_nm), |_| String::new()) else {
+        return RoutePreview { segments: segments.iter().cloned().map(Some).collect(), arcs: Vec::new() };
+    };
+    let mut left = left.into_iter();
+    RoutePreview {
+        segments: (0..segments.len()).map(|index| if dropped.contains_key(&index) { None } else { left.next() }).collect(),
+        arcs: planned.into_iter().map(|plan| (plan.corner.outgoing.0, plan.arc)).collect(),
+    }
 }
 
 /// The corners of a path that can be rounded, with those that cannot added to `sharp`. A straight

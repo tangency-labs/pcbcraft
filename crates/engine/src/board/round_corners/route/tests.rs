@@ -5,8 +5,11 @@ use crate::{
     board::{
         arc::ArcTrack,
         geometry::Contour,
-        round_corners::ROUND_CORNERS,
-        track::tests::{copper_layers, routed_fixture, view},
+        round_corners::{ROUND_CORNERS, route::preview},
+        track::{
+            Track,
+            tests::{copper_layers, routed_fixture, view},
+        },
     },
     persistence::encode_documents,
     schematic::Point,
@@ -169,4 +172,25 @@ fn a_rounded_route_moves_other_tracks_aside() {
     let route = json!({"layer": layer, "points": points, "replacements": replacement, "corner_radius_nm": 3 * MM});
     let reply = run(&mut s, ADD_TRACKS, route).unwrap();
     assert_eq!(arcs(&s, &reply).iter().map(radius).collect::<Vec<_>>(), [3 * MM]);
+}
+
+/// What is drawn before the board answers is the route that the command then adds.
+#[test]
+fn the_preview_draws_the_route_the_command_adds() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let path = [p(-60., -30.), p(-50., -30.), p(-50., -28.), p(-45., -23.), p(-45., -15.)];
+    let segments: Vec<_> =
+        path.windows(2).map(|ends| Track { id: Uuid::nil(), locked: false, layer, width_nm: 250_000, start: ends[0], end: ends[1] }).collect();
+    let reply = run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": 250_000, "points": path, "corner_radius_nm": 3 * MM})).unwrap();
+    let drawn = preview(&segments, 3 * MM, &[]);
+    let shape =
+        |arc: &ArcTrack| (arc.center, [arc.start, arc.end].map(|at| (at.x_nm, at.y_nm)).into_iter().collect::<std::collections::BTreeSet<_>>());
+    assert_eq!(drawn.arcs.iter().map(|(_, arc)| shape(arc)).collect::<Vec<_>>(), arcs(&s, &reply).iter().map(shape).collect::<Vec<_>>());
+    assert_eq!(drawn.arcs.iter().map(|(vertex, _)| *vertex).collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(drawn.segments.iter().flatten().count(), reply["track_ids"].as_array().unwrap().len());
+
+    let known = preview(&segments, 3 * MM, &[(path[1], 0), (path[3], MM)]);
+    assert_eq!(known.arcs.iter().map(|(vertex, arc)| (*vertex, radius(arc))).skip(1).collect::<Vec<_>>(), [(3, MM)]);
+    assert_eq!(known.arcs[0].0, 2, "a corner known to stay sharp has no arc");
 }
