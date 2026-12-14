@@ -92,9 +92,9 @@ custom field named like a fixed column, such as `Manufacturer` (or `Tolerance`,
 
 The grouped BOM has `References`, the same columns from `Value` through the custom
 fields, and `Quantity`. Parts share a row only when all those cells are equal, so
-two parts with the same value but different MPNs, or different alternates, are two rows. `References` lists
-the parts of the row separated by commas. A part whose own reference has a comma
-gets a row of its own.
+parts with the same value get separate rows if their MPNs or alternates differ.
+`References` lists the parts of the row separated by commas. A part whose own reference
+has a comma gets a row of its own.
 
 The placement file has `Reference`, `Value`, `Footprint`, `X (mm)`, `Y (mm)`,
 `Rotation (deg)`, `Side` (`top` or `bottom`) and `Component ID`. Coordinates use the
