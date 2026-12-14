@@ -25,9 +25,12 @@ to route. Each PCB view can hide the airwires of chosen nets while keeping the r
   has accepted connectivity.
 - Right-click a pad, track, via or a drawn airwire and choose **Hide ratsnest for
   NET** or **Show ratsnest for NET**, **Show only ratsnest for NET**, or **Show all
-  ratsnest**. A hidden net's pads and copper still offer **Show ratsnest for NET**.
+  ratsnest**. If a class filter hides the net, the menu explains why instead of
+  offering per-net actions, and the inspector disables that net's eye. Change the
+  class filter or choose **Show all ratsnest** to clear both filters.
 - `view.set_ratsnest_net` with `action` `hide`, `show`, `only` or `all` (and `net`,
-  the persistent net UUID, except for `all`) makes the same change from live MCP.
+  the persistent net UUID, except for `all`) changes the net filter from live MCP.
+  Only `all` also clears the class filter; `show` cannot override a hidden class.
   `hide` and `only` need a net with pads on the view's board; `show` also accepts a
   net the filter still lists after it left the board. Unknown views and nets are
   refused without changing the filter. `inspect_editor` reports the filter as
@@ -107,7 +110,10 @@ The ratsnest is recomputed after every committed edit (placement, routing, unrou
 accepted updates and Undo/Redo), and updated live while routing a track or dragging a
 footprint: an active route draft merges any islands its copper touches and rubber-bands
 the routed net's MST from its moving tip, and a footprint drag recomputes the affected
-nets' MST topology in real time before commit. Airwire counts do not establish
+nets' MST topology in real time before commit. Routing follows the snapped pad's
+net even when pads on opposite sides share a center. During a drag, the preview
+checks contacts against the existing ready fill regions without repouring them.
+Airwire counts do not establish
 fabrication readiness.
 
 Unplaced terminals, missing mappings and unavailable physical pads are reported
