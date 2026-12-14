@@ -581,6 +581,41 @@ fn a_kept_via_without_its_net_is_refused() {
     assert!(error.contains("cannot be assigned"), "{error}");
 }
 
+/// Copies that share a kept via need its contacts as soon as one of them does, in either order.
+#[test]
+fn a_shared_via_keeps_the_stricter_need() {
+    for order in [[true, false], [false, true], [false, false]] {
+        let (id, mut copied) = (Uuid::from_u128(1), Copied::default());
+        for (target, needs_contact) in order.into_iter().enumerate() {
+            copied.keep_via(id, Copy { source: Uuid::from_u128(2), target, net: 0, needs_contact });
+        }
+        let kept = &copied.kept[&id];
+        assert_eq!((kept.needs_contact, kept.target), (order.contains(&true), usize::from(order[1])));
+    }
+}
+
+/// A kept track that already shorts its net to another one is refused, although the copy does not
+/// make that short.
+#[test]
+fn a_kept_track_in_a_short_is_refused() {
+    let (session, ids, _) = channels(1);
+    let mut next = (*session.snapshot().unwrap()).clone();
+    let target = next.board_target().unwrap();
+    let copied = |project: &Project, id: Uuid| {
+        let view = project.board_view(target).unwrap();
+        let nets = Nets::new(view, &BoardGeometry::try_with_arcs(view).unwrap());
+        let mut copied = Copied::default();
+        let net = nets.of(parse_id(&ids[0], "footprint-").unwrap())[0].unwrap();
+        copied.kept.insert(id, Copy { source: id, target: 0, net, needs_contact: false });
+        check_copied_nets(view, &copied).map_err(|error| error.to_string())
+    };
+    let track = next.board.tracks[0].clone();
+    assert_eq!(copied(&next, track.id), Ok(()));
+    let bridge = Track { id: Uuid::from_u128(1), start: pad(&session, &ids[0], "1"), end: pad(&session, &ids[0], "2"), ..track.clone() };
+    Arc::make_mut(&mut next.board).tracks.push(bridge);
+    assert!(copied(&next, track.id).unwrap_err().contains("another net"));
+}
+
 /// Replacing the routing keeps the board-local net of copper that stays. New IDs are random, so
 /// several copies are made.
 #[test]
