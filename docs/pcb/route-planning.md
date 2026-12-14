@@ -683,6 +683,11 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    the same rule): the centerline ends at their midpoint and both tracks fan out to the pads.
    The pads the pair can end on are outlined while you route. On a pad of another net the pointer
    says which net it is, and a click there is refused instead of fixing a vertex.
+   Where both tracks of the pair already end side by side in the open on the active layer, the two
+   ends are marked as well. Near them the route runs straight into them, and a click finishes
+   there, so a pair can be routed from both sides and meet in the middle. A last vertex less than
+   half the pair pitch off their line moves into line. The ends have to lie about as far apart as
+   the new tracks, and on a board with teardrops none are offered.
    **Enter**, **End** or a double-click finishes at the fixed vertices without end pads.
    **Esc** drops the unfinished route without editing; a second **Esc** disarms the tool.
 4. To change layers, press **V** (or **PgUp**/**PgDn** for the front or back copper, as for a

@@ -430,6 +430,81 @@ fn a_pad_of_another_net_explains_why_the_pair_cannot_end_there() {
     assert_eq!(h.state().views.active.board.tracks.pair.off_route(), None);
 }
 
+/// A pair routed from both sides meets in the middle: near the open ends of the first half the
+/// second runs straight into them, though its own grid misses their line, with and without a bend
+/// fixed before and with sharp and rounded corners.
+#[test]
+fn a_pair_routed_from_both_sides_meets_in_the_middle() {
+    let mut h = pair_board(true);
+    let [left, right] = [0, PITCH].map(|x| footprint_at(&h, x));
+    let (middle, line) = (5 * MM, -2_547_300);
+    for radius in [0, 300_000] {
+        let pair = &mut h.state_mut().views.active.board.tracks.pair;
+        pair.select(crate::board_tracks::pair::Size::Radius, radius).unwrap();
+        let [width, gap] = [crate::board_tracks::pair::Size::Width, crate::board_tracks::pair::Size::Gap].map(|size| pair.size(size));
+        let mut half = json!({
+            "pair": h.state().session.project().unwrap().differential_pairs()[0].id,
+            "layer": h.state().views.active.board.active_layer,
+            "centerline": [p(0, 0), p(0, line), p(middle, line)],
+            "width_nm": width, "gap_nm": gap,
+            "start_positive": {"footprint":left,"pad":"2"}, "start_negative": {"footprint":left,"pad":"1"},
+            "expected_revision": h.state().session.revision(),
+        });
+        if radius > 0 {
+            half["corner_radius_nm"] = json!(radius);
+        }
+        h.state_mut().run(ROUTE_PAIR, &half);
+        assert_eq!(h.state().message, None);
+        h.run();
+        let ends = |h: &Harness<'_, PcbApp>| -> Vec<Point> {
+            tracks(h).iter().flat_map(|track| [track.start, track.end]).filter(|end| (end.x_nm - middle).abs() < 10).collect()
+        };
+        assert_eq!(ends(&h).len(), 2);
+        for bend in [Some(p(PITCH, -2_540_000)), None] {
+            let revision = h.state().session.revision();
+            if !h.state().views.active.board.tracks.pair.tool {
+                h.key_press(Key::Num6);
+                h.run();
+            }
+            let start = pad_center(&h, &right, "1");
+            click_board(&mut h, start);
+            if let Some(bend) = bend {
+                click_board(&mut h, bend);
+                // Away from the ends the route is free.
+                hover_until_previewed(&mut h, p(middle + 2 * MM, -2_540_000));
+                let request = h.state().views.active.board.tracks.pair.requested().unwrap();
+                assert_ne!(request["centerline"].as_array().unwrap().last().unwrap()["y_nm"], line);
+            } else {
+                h.key_press_modifiers(Modifiers::COMMAND, Key::Slash);
+                h.run();
+            }
+            hover_until_previewed(&mut h, p(middle + 50_000, line + 40_000));
+            click_board(&mut h, p(middle + 50_000, line + 40_000));
+            for _ in 0..300 {
+                if h.state().session.revision() != revision {
+                    break;
+                }
+                h.step();
+            }
+            assert_eq!(h.state().message, None, "radius {radius}, bend {bend:?}");
+            assert_eq!(h.state().session.revision(), revision + 1, "a click on the ends finishes the route");
+            let met = ends(&h);
+            assert_eq!(met.len(), 4);
+            for end in &met {
+                let near = met.iter().filter(|other| (other.x_nm - end.x_nm).abs() <= 6 && (other.y_nm - end.y_nm).abs() <= 6).count();
+                assert_eq!(near, 2, "each new track ends on an old one: {met:?}");
+            }
+            h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+            h.run();
+            assert_eq!(ends(&h).len(), 2);
+        }
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Slash);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run();
+        assert!(tracks(&h).is_empty());
+    }
+}
+
 /// The pads marked as ends of the route in progress, by footprint and number.
 pub(super) fn marked(h: &Harness<'_, PcbApp>) -> Vec<(String, String)> {
     let ends = h.state().views.active.board.tracks.end_pads().expect("a route is in progress");

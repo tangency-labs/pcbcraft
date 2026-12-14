@@ -52,6 +52,7 @@ mod course;
 pub(crate) use course::EndPads;
 use drag::{ClearanceStop, DragBoundary, DragDrop};
 pub(crate) mod bundle;
+mod open_pairs;
 pub(crate) mod pair;
 mod planning;
 mod preparation;
