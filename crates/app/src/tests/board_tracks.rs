@@ -1191,7 +1191,7 @@ fn right_angle_corners_are_a_choice_while_routing() {
     assert_eq!(h.state().message, None);
     let routed = tracks(&h);
     let has = |a: Point, b: Point| routed.iter().any(|track| [(track.start, track.end), (track.end, track.start)].contains(&(a, b)));
-    assert!(has(start, at(4, 0)) && has(at(4, 0), at(4, 4)), "horizontal first, then vertical twice as one line or two: {routed:?}");
+    assert!(has(start, at(4, 0)) && has(at(4, 0), at(4, 2)) && has(at(4, 2), at(4, 4)), "horizontal first, then vertical first: {routed:?}");
     assert!(has(at(4, 4), at(6, 4)), "{routed:?}");
     assert!(routed.iter().any(|track| (track.start.x_nm - track.end.x_nm).abs() == (track.start.y_nm - track.end.y_nm).abs()), "{routed:?}");
 }
