@@ -74,7 +74,8 @@ pub(in crate::board) fn artwork_with_arcs(
         shapes.push(Contour::polygon(points.into(), 0));
     }
     let Some(radius) = width.filter(|width| *width > 0).map(|width| width as f64 / 2.) else { return };
-    if let [point] = points {
+    // One point, or a tiny arc whose points all round to one place, still prints a dot.
+    if let Some(point) = points.first().filter(|first| points.iter().all(|point| point == *first)) {
         shapes.push(Contour::capsule(*point, *point, radius));
     }
     let count = if closed { points.len() } else { points.len().saturating_sub(1) };

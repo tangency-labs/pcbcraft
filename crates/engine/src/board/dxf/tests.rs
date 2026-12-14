@@ -40,17 +40,20 @@ impl Entity {
         area.abs()
     }
 
+    /// The X, Y and bulge of each vertex in file order. A vertex without a bulge has zero; a
+    /// coordinate that is missing or is no number fails the test.
     fn vertices(&self) -> Vec<[f64; 3]> {
         let mut vertices: Vec<[f64; 3]> = Vec::new();
         for (code, value) in &self.codes {
-            let value: f64 = value.parse().unwrap_or_default();
+            let number = || value.trim().parse::<f64>().unwrap_or_else(|_| panic!("code {code} holds {value:?}"));
             match code {
-                10 => vertices.push([value, 0., 0.]),
-                20 => vertices.last_mut().unwrap()[1] = value,
-                42 => vertices.last_mut().unwrap()[2] = value,
+                10 => vertices.push([number(), f64::NAN, 0.]),
+                20 => vertices.last_mut().unwrap()[1] = number(),
+                42 => vertices.last_mut().unwrap()[2] = number(),
                 _ => {}
             }
         }
+        assert!(vertices.iter().all(|vertex| vertex[1].is_finite()), "a vertex has no Y");
         vertices
     }
 }
@@ -212,10 +215,12 @@ fn units_origin_and_separate_files_follow_the_request() {
     let text = reply["files"][0]["contents"].as_str().unwrap();
     assert!(text.contains("  9\n$INSUNITS\n 70\n1\n  9\n$MEASUREMENT\n 70\n0\n"), "inch header");
     let found = entities(text);
-    let xs: Vec<_> = found[0].vertices().iter().map(|vertex| vertex[0] * 25.4).collect();
-    let ys: Vec<_> = found[0].vertices().iter().map(|vertex| vertex[1] * 25.4).collect();
-    assert!(xs.iter().all(|x| (x - 5.).abs() < 1e-6 || (x - 15.).abs() < 1e-6), "{xs:?}");
-    assert!(ys.iter().all(|y| y.abs() < 1e-6 || (y - 10.).abs() < 1e-6), "{ys:?}");
+    // The board's (-5, -5), (5, -5), (5, 5) and (-5, 5) mm from an origin at (-10, 5) mm, with Y up.
+    let corners = found[0].vertices();
+    assert_eq!(corners.len(), 4);
+    for (vertex, [x, y]) in corners.iter().zip([[5., 10.], [15., 10.], [15., 0.], [5., 0.]]) {
+        assert!((vertex[0] * 25.4 - x).abs() < 1e-6 && (vertex[1] * 25.4 - y).abs() < 1e-6, "{corners:?}");
+    }
     assert_eq!(export(&s, params)["files"], reply["files"], "the same board gives the same text");
 
     edit(&mut s, ADD_VIA, json!({"at":{"x_nm":4_000_000,"y_nm":3_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000}));
@@ -225,6 +230,42 @@ fn units_origin_and_separate_files_follow_the_request() {
     assert_eq!(names.len(), 3, "{names:?}");
     assert!(names.iter().any(|name| name.ends_with("-Holes.dxf")) && names.iter().all(|name| name.ends_with(".dxf")));
     assert!(reply["layers"].as_array().unwrap().iter().all(|layer| names.iter().any(|name| layer["file"] == json!(name))));
+}
+
+/// Teardrops keep only the copper layer they are on from being written.
+#[test]
+fn teardrops_refuse_their_own_copper_layer() {
+    use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record};
+    let mut s = routed_fixture();
+    rounded_outline(&mut s);
+    let copper = copper_layers(&s);
+    let (center, end) = (Point { x_nm: 0, y_nm: 20_000_000 }, Point { x_nm: 600_000, y_nm: 20_000_000 });
+    edit(&mut s, ADD_VIA, json!({"at":center,"via_diameter_nm":500_000,"via_drill_nm":300_000}));
+    edit(&mut s, ADD_TRACKS, json!({"layer":copper[1],"width_nm":100_000,"points":[center,end]}));
+    let via = view(&s).vias().iter().find(|via| via.at == center).unwrap().id;
+    let track = view(&s).tracks().iter().find(|track| track.layer == copper[1]).unwrap().id;
+    let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None };
+    let record = Record { id: Uuid::from_u128(7), via, track, parameters };
+    let board = view(&s).target.board;
+    let params = json!({"board":board,"expected_revision":s.revision(),"edits":{"add":[record],"remove":[]},"dry_run":false});
+    s.execute(EDIT_TEARDROPS, &params).unwrap();
+    assert!(s.execute(EXPORT_DXF, &json!({"layers":[copper[1]]})).is_err());
+    assert!(!only(&s, json!({"layers":[copper[0]],"holes":false})).is_empty());
+}
+
+/// Many strokes on top of each other are one shape, and a stroke too small to have a length is a dot.
+#[test]
+fn coincident_and_tiny_strokes_keep_their_ink() {
+    let mut strokes = Vec::new();
+    let at = |x| Point { x_nm: x, y_nm: 0 };
+    for _ in 0..40 {
+        artwork_with_arcs(&mut strokes, &[at(0), at(1_000_000), at(0)], false, false, Some(200_000), &[]);
+    }
+    artwork_with_arcs(&mut strokes, &[at(5_000_000); 9], false, false, Some(200_000), &[]);
+    let placer = Placer(Frame::BOARD_ZERO);
+    let shapes = merged(placer, strokes.iter().map(|stroke| material(stroke).unwrap()).collect()).unwrap();
+    assert_eq!(shapes.len(), 2);
+    assert!(placer.path(&[at(1); 4], false, &[]).is_none(), "a line without length is left out");
 }
 
 /// Every supported layer exports by default, and a paste layer, an unknown layer and an empty

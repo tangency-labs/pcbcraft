@@ -42,7 +42,8 @@ right and Y up, seen from the top, also for bottom layers.
 | Holes | A circle at the finished diameter, or the closed outline of a slot, on **Holes plated** and **Holes non-plated** |
 
 A whole circle is a `CIRCLE`. Every other path is one `LWPOLYLINE`, so a closed outline stays one
-closed shape. Its curved edges are stored as exact arcs (bulges), not as short straight lines. Paths drawn separately stay separate, also when they meet.
+closed shape. Its curved edges are stored as exact arcs (bulges), not as short straight lines. Outside the
+Board Outline, paths drawn separately stay separate, also when they meet.
 
 Paste and adhesive layers are not offered.
 
@@ -50,4 +51,4 @@ Paste and adhesive layers are not offered.
 
 Nothing is written when no layer is chosen and the holes are left out or the board has none, a layer is not on the board, or the origin
 cannot be resolved. A copper layer is refused while its zones are not poured for the current board
-(use **Pour copper** first; a read-only session pours in memory) or when it has teardrops.
+(use **Pour copper** first; a read-only session pours in memory) or when a track on that layer has teardrops.

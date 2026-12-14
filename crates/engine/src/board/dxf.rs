@@ -177,7 +177,8 @@ impl Placer {
             [first, rest @ .., last] if closed && first == last && !rest.is_empty() => &points[..points.len() - 1],
             points => points,
         };
-        if points.len() < 2 {
+        // A tiny arc's points can all round to one place; nothing is left to draw then.
+        if points.len() < 2 || points.iter().all(|point| *point == points[0]) {
             return None;
         }
         let mut vertices = Vec::with_capacity(points.len());
@@ -247,8 +248,13 @@ fn merged(placer: Placer, parts: Vec<Regions>) -> Result<Vec<Shape>, String> {
         }
         let mut group = vec![first];
         let mut next = 0;
+        // Shapes drawn on top of each other have one box; search it once.
+        let mut searched = BTreeSet::new();
         while let Some(&index) = group.get(next) {
             next += 1;
+            if !searched.insert(parts[index].1.map(f64::to_bits)) {
+                continue;
+            }
             for other in tree.candidates(parts[index].1, 0.) {
                 if !std::mem::replace(&mut seen[other], true) {
                     group.push(other);
@@ -328,7 +334,11 @@ impl Sources<'_> {
 
     /// Pads, tracks, vias, etched footprint copper and the current zone fill of one layer.
     fn copper(&self, layer: Uuid) -> Result<Vec<Shape>, String> {
-        self.view.require_no_teardrops()?;
+        // A teardrop is copper of its track's layer.
+        let on_layer = |id: Uuid| self.view.tracks().iter().find(|track| track.id == id).is_none_or(|track| track.layer == layer);
+        if self.view.teardrops().iter().any(|teardrop| on_layer(teardrop.track)) {
+            self.view.require_no_teardrops()?;
+        }
         let (geometry, _, _) = BoardGeometry::try_with_physical_islands(self.view)?;
         let mut parts = geometry
             .items
