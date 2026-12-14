@@ -1199,6 +1199,7 @@ impl CopperEditJob {
                 | super::super::via_nets::SET_VIA_NET
                 | DELETE_TRACKS
                 | super::pair_route::ROUTE_PAIR
+                | super::bundle_route::ROUTE_BUNDLE
                 | crate::board::radius_route::ROUTE_RADIUS
                 | crate::board::circular_guide::ROUTE_GUIDE
         ) {

@@ -115,6 +115,7 @@ fn pads_are_picked_with_a_box_and_taken_back() {
     click_board(&mut h, p(0, -2_540_000));
     assert!(h.state().message.as_ref().is_some_and(|message| message.contains("at least two pads")), "{:?}", h.state().message);
     click_board(&mut h, pad);
+    assert_eq!(h.state().message, None, "an accepted pick clears the notice");
     click_board(&mut h, p(0, -2_540_000));
     assert_eq!(group(&h).progress(), (2, true));
     for left in [(2, false), (1, false), (0, false)] {

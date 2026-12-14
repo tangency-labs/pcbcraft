@@ -9039,6 +9039,7 @@ impl Session {
                     | board::circular_guide::ROUTE_GUIDE
                     | board::radius_route::ROUTE_RADIUS
                     | ROUTE_PAIR
+                    | ROUTE_BUNDLE
                     | ADD_TRACKS
                     | ADD_VIA
                     | ADD_VIA_ARRAY

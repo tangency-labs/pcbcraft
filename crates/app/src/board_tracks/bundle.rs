@@ -237,6 +237,7 @@ impl BundleTool {
     }
 
     /// Whether pads are picked or a route is in progress.
+    #[cfg(test)]
     pub(crate) fn routing(&self) -> bool {
         self.draft.is_some()
     }
@@ -705,6 +706,7 @@ pub(super) fn interact(
     if let Some(start) = box_start.filter(|start| start.distance(pointer) >= SMALLEST_BOX_PX) {
         let window = Rect::from_two_pos(start, rect.clamp(pointer));
         out.error = pick_box(state, view, source, layer, pads_in(window, camera, rect, view, layer_id)).err();
+        out.advanced = out.error.is_none();
         return out;
     }
     if !rect.contains(pointer) {
@@ -716,6 +718,7 @@ pub(super) fn interact(
             Some(hit) => pick(state, view, source, layer, hit).err(),
             None => Some("Click the pads to route from, or drag a box around them.".into()),
         };
+        out.advanced = out.error.is_none();
         return out;
     };
     let (target, error) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
@@ -726,7 +729,10 @@ pub(super) fn interact(
     match target {
         // A click on a start pad after the route left it adds nothing.
         Target::Pick(_) if left => {}
-        Target::Pick(_) => out.error = pad_at(pointer, camera, rect, view, layer_id).and_then(|hit| pick(state, view, source, layer, hit).err()),
+        Target::Pick(_) => {
+            out.error = pad_at(pointer, camera, rect, view, layer_id).and_then(|hit| pick(state, view, source, layer, hit).err());
+            out.advanced = out.error.is_none();
+        }
         Target::Pads(_) => match commit(state, view.target.board, Some(target)) {
             Ok(command) => out.command = Some(command),
             Err(error) => out.error = Some(error),
@@ -738,6 +744,7 @@ pub(super) fn interact(
                 && let Some((points, steps)) = course(draft, &target, style).filter(|(points, _)| points.len() > 1)
             {
                 (draft.points, draft.steps) = (points, steps);
+                out.advanced = true;
             }
             if response.double_clicked() && left {
                 match commit(state, view.target.board, None) {

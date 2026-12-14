@@ -425,6 +425,8 @@ pub(super) struct Interaction {
     pub(super) command: Option<Command>,
     pub(super) switch_layer: Option<String>,
     pub(super) error: Option<String>,
+    /// The click was accepted into an unfinished route, so an earlier notice no longer applies.
+    pub(super) advanced: bool,
 }
 
 /// Track commands queued by shortcuts for one canvas frame, even when input is disabled.
