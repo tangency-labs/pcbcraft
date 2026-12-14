@@ -43,6 +43,36 @@ impl Planner<'_> {
         bounds
     }
 
+    /// Reserve one track width of onward travel in the disposable overlay only. The
+    /// next pick must not close this channel. Try straight first, then turns up to 90°.
+    #[allow(clippy::too_many_arguments)]
+    async fn reserve_channel(
+        &mut self,
+        view: BoardView<'_>,
+        index: usize,
+        layer: Uuid,
+        endpoint: Point,
+        forward: [i64; 2],
+        width_nm: i64,
+        edge_nm: i64,
+        first_block: &mut Option<Block>,
+    ) -> Result<bool, CommandError> {
+        for direction in std::iter::once(forward).chain(
+            directions(Direction::Auto, endpoint, endpoint).into_iter().filter(|&d| d != forward && d[0] * forward[0] + d[1] * forward[1] >= 0),
+        ) {
+            yield_unit().await;
+            let next = offset(endpoint, unit(direction), width_nm as f64);
+            let Some(channel) = segment(endpoint, next, width_nm, first_block) else { continue };
+            if let Some(block) = self.check(view, None, index, layer, next, None, &channel, edge_nm, false)? {
+                first_block.get_or_insert(block);
+                continue;
+            }
+            self.overlay.add(crate::fresh_id()?, channel, vec![layer], Some(index))?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Plan one pad: refuse it with a reason, or stage its tracks (and optional via) for later
     /// pads to see. Yields one work unit per candidate spot, so a cancelled job stops between
     /// candidates.
@@ -52,6 +82,7 @@ impl Planner<'_> {
         request: &Request,
         footprint: &str,
         number: &str,
+        (tracks, vias): (usize, usize),
     ) -> Result<Result<Escaped, Value>, CommandError> {
         let refuse = |reason: &str, message: String| Ok(Err(json!({"reason":reason,"message":message})));
         let name = format!("{footprint}:{number}");
@@ -78,28 +109,16 @@ impl Planner<'_> {
         let pad_net_id = self.pad_net(index);
         let policy =
             self.overlay.probe(&pad_contour, &pad_layers, Some(ObstacleId::Source(index)))?.probe_rules.filter(|rules| rules.has_dimensions());
-        let sizes = match &policy {
-            Some(policy) => {
-                policy.track_width(request.width_nm).and_then(|width| Ok((width, policy.via_sizes(request.diameter_nm, request.drill_nm)?)))
-            }
-            None => Ok((
-                request.width_nm.unwrap_or(self.values.preferred_track_width_nm),
-                (
-                    request.diameter_nm.unwrap_or(self.values.preferred_via_diameter_nm),
-                    request.drill_nm.unwrap_or(self.values.preferred_via_drill_nm),
-                ),
-            )),
-        };
-        let (width_nm, (diameter_nm, drill_nm)) = match sizes {
-            Ok(sizes) => sizes,
+        if let Err(message) = validate_counts(tracks + 1, vias) {
+            return refuse("capacity", message);
+        }
+        let width_nm = match policy.as_ref().map(|rules| rules.track_width(request.width_nm)).transpose() {
+            Ok(width) => width.or(request.width_nm).unwrap_or(self.values.preferred_track_width_nm),
             Err(error) => return refuse("net_class", error.to_string()),
         };
-        if drill_nm >= diameter_nm {
-            return refuse("via_size", "the via drill must be smaller than its diameter".into());
-        }
         let hard = policy.as_ref().map_or(self.values, |rules| rules.hard_values(self.values));
-        if let Err(message) = hard.validate_sizes(width_nm, diameter_nm, drill_nm) {
-            return refuse("dimensions", message);
+        if !(MIN_WIDTH_NM.max(hard.min_track_width_nm)..=MAX_WIDTH_NM).contains(&width_nm) {
+            return refuse("dimensions", "track width outside the permitted range".into());
         }
         let gap = hard.clearance_nm.max(self.values.clearance_nm);
         let footprint_at = view.footprint(footprint).map_or(center, |placed| placed.position);
@@ -123,10 +142,13 @@ impl Planner<'_> {
                 let distance = array_extent + gap as f64 + width_nm as f64 / 2.;
                 let endpoint = offset(center, unit, distance);
                 yield_unit().await;
-                let stub_contour = Contour::segment(center, endpoint, width_nm)?;
+                let Some(stub_contour) = segment(center, endpoint, width_nm, &mut first_block) else { continue };
                 let block = self.check(view, None, index, pad_layer, endpoint, None, &stub_contour, hard.edge_clearance_nm, true)?;
                 if let Some(block) = block {
                     first_block.get_or_insert(block);
+                    continue;
+                }
+                if !self.reserve_channel(view, index, pad_layer, endpoint, direction, width_nm, hard.edge_clearance_nm, &mut first_block).await? {
                     continue;
                 }
                 let stub = Track { id: crate::fresh_id()?, locked: false, layer: pad_layer, width_nm, start: center, end: endpoint };
@@ -146,6 +168,25 @@ impl Planner<'_> {
         // Phase 2: Dogbone to a through via and exit on another usable signal routing layer.
         let exit_layers: Vec<Uuid> = routing_layers.iter().copied().filter(|&layer| layer != pad_layer).collect();
         if !exit_layers.is_empty() {
+            if let Err(message) = validate_counts(tracks + 2, vias + 1) {
+                return refuse("capacity", message);
+            }
+            let (diameter_nm, drill_nm) = match &policy {
+                Some(rules) => match rules.via_sizes(request.diameter_nm, request.drill_nm) {
+                    Ok(pair) => pair,
+                    Err(error) => return refuse("net_class", error.to_string()),
+                },
+                None => (
+                    request.diameter_nm.unwrap_or(self.values.preferred_via_diameter_nm),
+                    request.drill_nm.unwrap_or(self.values.preferred_via_drill_nm),
+                ),
+            };
+            if drill_nm >= diameter_nm {
+                return refuse("via_size", "the via drill must be smaller than its diameter".into());
+            }
+            if let Err(message) = hard.validate_sizes(width_nm, diameter_nm, drill_nm) {
+                return refuse("dimensions", message);
+            }
             for &direction in &candidate_dirs {
                 let unit = unit(direction);
                 // A bounding box overestimates a round BGA land on a diagonal.
@@ -166,8 +207,8 @@ impl Planner<'_> {
                     let via_at = offset(center, unit, distance);
                     extra += STEP_NM;
                     yield_unit().await;
+                    let Some(stub_contour) = segment(center, via_at, width_nm, &mut first_block) else { continue };
                     let via_contour = Contour::capsule(via_at, via_at, diameter_nm as f64 / 2.);
-                    let stub_contour = Contour::segment(center, via_at, width_nm)?;
                     if let Some(block) =
                         self.check(view, None, index, pad_layer, via_at, Some(&via_contour), &stub_contour, hard.edge_clearance_nm, true)?
                     {
@@ -181,9 +222,24 @@ impl Planner<'_> {
                         for &exit_dir in &candidate_dirs {
                             yield_unit().await;
                             let endpoint = offset(via_at, super::unit(exit_dir), exit_len);
-                            let exit_contour = Contour::segment(via_at, endpoint, width_nm)?;
+                            let Some(exit_contour) = segment(via_at, endpoint, width_nm, &mut first_block) else { continue };
                             match self.check(view, None, index, exit_layer, endpoint, None, &exit_contour, hard.edge_clearance_nm, false)? {
                                 None => {
+                                    if !self
+                                        .reserve_channel(
+                                            view,
+                                            index,
+                                            exit_layer,
+                                            endpoint,
+                                            exit_dir,
+                                            width_nm,
+                                            hard.edge_clearance_nm,
+                                            &mut first_block,
+                                        )
+                                        .await?
+                                    {
+                                        continue;
+                                    }
                                     chosen_exit = Some((exit_layer, endpoint, exit_contour));
                                     break 'layers;
                                 }
@@ -224,6 +280,16 @@ impl Planner<'_> {
     }
 }
 
+/// Width was validated before search. An offset outside the coordinate domain
+/// blocks only this candidate, not other directions or other requested pads.
+fn segment(start: Point, end: Point, width_nm: i64, first_block: &mut Option<Block>) -> Option<Contour> {
+    if !crate::wire::valid_point(&start) || !crate::wire::valid_point(&end) || start == end {
+        first_block.get_or_insert(Block { rule: "coordinate_limit", other: "board coordinates".into(), required_nm: None, actual_nm: None, at: end });
+        return None;
+    }
+    Some(Contour::capsule(start, end, width_nm as f64 / 2.))
+}
+
 /// Project a candidate onto the same grid as plane fan-out.
 fn offset(origin: Point, unit: [f64; 2], distance: f64) -> Point {
     Point { x_nm: grid(origin.x_nm as f64 + unit[0] * distance), y_nm: grid(origin.y_nm as f64 + unit[1] * distance) }
@@ -238,8 +304,8 @@ fn extent_along(bounds: [f64; 4], center: Point, unit: [f64; 2]) -> f64 {
 }
 
 /// Plan every addressed pad against the prepared query, in request order, and build the candidate
-/// board. Earlier accepted escapes are obstacles for later pads. A preview, an all-or-nothing
-/// request with a refused pad, or a request with no accepted pad returns no candidate.
+/// board. Earlier accepted escapes are obstacles for later pads. A preview validates
+/// the same candidate as apply; the shared job discards it before publication.
 pub(super) async fn prepare(
     project: &Project,
     target: BoardTarget,
@@ -255,9 +321,14 @@ pub(super) async fn prepare(
     let request = request(view, params, |_, _| false)?;
     let mut escaped = Vec::new();
     let mut refused = Vec::new();
+    let mut counts = (project.board.tracks.len(), project.board.vias.len());
     for (footprint, number) in &request.pads {
-        match planner.escape(view, &request, footprint, number).await? {
-            Ok(done) => escaped.push(done),
+        match planner.escape(view, &request, footprint, number, counts).await? {
+            Ok(done) => {
+                counts.0 += done.tracks.len();
+                counts.1 += usize::from(done.via.is_some());
+                escaped.push(done);
+            }
             Err(mut refusal) => {
                 let (net, net_id) = planner.net_identity(footprint, number);
                 refusal["pad"] = json!({"footprint":footprint,"pad":number});
@@ -267,7 +338,8 @@ pub(super) async fn prepare(
             }
         }
     }
-    let apply = !request.dry_run && !escaped.is_empty() && !(request.all_or_nothing && !refused.is_empty());
+    let build = !escaped.is_empty() && (!request.all_or_nothing || refused.is_empty());
+    let apply = !request.dry_run && build;
     let rows: Vec<_> = escaped
         .iter()
         .map(|done| {
@@ -304,7 +376,7 @@ pub(super) async fn prepare(
     envelope.insert("revision".into(), json!(query.authority().revision()));
     envelope.insert("escape".into(), report);
     let report = Value::Object(envelope);
-    if !apply {
+    if !build {
         return Ok(Prepared { candidate: None, added: BTreeSet::new(), report });
     }
     let (mut tracks, mut vias) = (project.board.tracks.clone(), project.board.vias.clone());

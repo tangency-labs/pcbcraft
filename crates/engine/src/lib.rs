@@ -6129,7 +6129,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ESCAPE_PADS,
         title: "Escape Signal Pads",
-        summary: "Escape selected surface pads in order to a free channel or another routing layer via a through via. Preview with dry_run, then apply at the reviewed revision in one Undo. Returns an exit_layer and endpoint per escape or a refusal reason per blocked pad.",
+        summary: "Escape selected signal pads in order. Reach a free channel or another routing layer via a through via. Preview with dry_run, then apply at the reviewed revision in one Undo. Returns an exit_layer and endpoint per escape or a refusal reason per blocked pad.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,

@@ -602,12 +602,16 @@ impl Session {
     }
 }
 impl CopperEditJob {
-    /// Whether this replacement, pair-route or radius-route job is a dry run, whose validated candidate is dropped
+    /// Whether this routing job is a dry run whose validated candidate is dropped
     /// before the result so committing it changes no board, revision or history.
     fn is_replacement_dry_run(&self) -> bool {
         matches!(
             self.command,
-            REPLACE_TRACK_PATH | super::pair_route::ROUTE_PAIR | crate::board::radius_route::ROUTE_RADIUS | crate::board::circular_guide::ROUTE_GUIDE
+            ESCAPE_PADS
+                | REPLACE_TRACK_PATH
+                | super::pair_route::ROUTE_PAIR
+                | crate::board::radius_route::ROUTE_RADIUS
+                | crate::board::circular_guide::ROUTE_GUIDE
         ) && self.params["dry_run"].as_bool() == Some(true)
     }
 
@@ -716,9 +720,9 @@ impl CopperEditJob {
     }
 
     /// Prepare the shared clearance query, then plan the fan-out in bounded units (one per
-    /// candidate spot) so the host can cancel between batches. Hand an applied candidate to the
-    /// shared contact and class-rule phases; a preview or an edit with nothing to apply
-    /// finishes here with its report.
+    /// candidate spot) so the host can cancel between batches. Hand candidates, including
+    /// signal escape previews, to the shared contact and class-rule phases. Plane previews
+    /// and edits with nothing to apply finish here with their report.
     fn advance_fanout(&mut self, budget: usize) -> Result<bool, CommandError> {
         if self.fanout.is_none() {
             let query = match self.context.replacement_source.try_lock() {
