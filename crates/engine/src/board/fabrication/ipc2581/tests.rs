@@ -76,6 +76,14 @@ fn check_references(document: &Document<'_>) {
         }
     }
     names(&["BomItem"], "OEMDesignNumberRef");
+    let listed: BTreeMap<_, _> = all(document, "RefDes")
+        .into_iter()
+        .map(|part| (part.attribute("name").unwrap(), part.parent().unwrap().attribute("OEMDesignNumberRef").unwrap()))
+        .collect();
+    for component in all(document, "Component") {
+        let reference = component.attribute("refDes").unwrap();
+        assert_eq!(component.attribute("part"), listed.get(reference).copied(), "{reference}");
+    }
 }
 
 /// Turning each package pin by its component's rotation, mirroring bottom parts and moving it to
@@ -136,6 +144,41 @@ fn the_bom_marks_parts_that_are_not_fitted() {
     }
     assert_eq!(all(&document, "FunctionMode")[0].attribute("mode"), Some("ASSEMBLY"));
     assert_eq!(report["counts"]["components"], 3);
+}
+
+/// Every placement has the ID of the BOM entry that lists its reference: for equal values in
+/// different packages, for MPNs that only differ in a character the format cannot hold, and for a
+/// part left out of the BOM.
+#[test]
+fn placements_and_the_bom_agree_on_part_ids() {
+    use crate::schematic::fields::{Attributes, Field, Metadata};
+    let mut s = round_trip_fixture().unwrap();
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    let mut ids = |parts: [(&str, bool); 3]| {
+        for (index, (mpn, excluded)) in parts.into_iter().enumerate() {
+            let mut metadata = Metadata { attributes: Attributes { exclude_from_bom: excluded, ..Attributes::default() }, ..Metadata::default() };
+            if !mpn.is_empty() {
+                metadata
+                    .fields
+                    .insert("manufacturer_part_number".into(), serde_json::from_value::<Field>(json!({"name":"MPN","value":mpn})).unwrap());
+            }
+            let fields = json!({"symbol":symbols[index],"reference":format!("R{}", index + 1),"value":"10k","metadata":metadata,"expected_revision":s.revision()});
+            s.apply(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
+        }
+        let report = export(&mut s);
+        let document = Document::parse(text(&report)).unwrap();
+        check_references(&document);
+        let components = all(&document, "Component");
+        ["R1", "R2", "R3"].map(|reference| {
+            let component = components.iter().find(|component| component.attribute("refDes") == Some(reference)).unwrap();
+            component.attribute("part").unwrap().to_owned()
+        })
+    };
+    let [first, second, third] = ids([("", false), ("", false), ("", false)]);
+    assert_ne!(first, second, "the packages differ");
+    assert_eq!(second, third);
+    let [first, second, third] = ids([("AB:1", false), ("AB_1", false), ("", true)]);
+    assert!(first != second && second != third && first != third, "{first} {second} {third}");
 }
 
 /// Plated and non-plated holes keep their position and size, and unknown stackup thicknesses are
