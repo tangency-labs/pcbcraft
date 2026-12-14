@@ -131,6 +131,28 @@ fn showing_references_changes_only_the_setting() {
     }
 }
 
+/// Page references and alternate parts are saved together, and turning the references off returns
+/// to the format of alternate parts.
+#[test]
+fn references_are_saved_with_alternate_parts() {
+    let (mut s, _) = project(1);
+    apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let component = s.inspect()["project"]["components"][0]["id"].clone();
+    let alternates = json!([{"manufacturer":"Vishay","mpn":"CRCW040210K0FKED"}]);
+    apply(&mut s, crate::part_instances::SET_FIELDS, json!({"edits":[{"component":component,"alternates":alternates}]}));
+    let saved = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    apply(&mut s, SET, json!({"show":true}));
+
+    let shown = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&shown[persistence::ENTRY_POINT]).unwrap();
+    assert_eq!((&entry["format"], &entry["components"][0]["alternates"]), (&json!("pcbcraft-project/78"), &alternates));
+    let reopened = persistence::decode_documents(&shown).unwrap();
+    assert_eq!(persistence::encode_documents(reopened).unwrap(), shown);
+
+    apply(&mut s, SET, json!({"show":false}));
+    assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+}
+
 /// A file with the setting in an older format, or without it in the new one, is refused.
 #[test]
 fn stored_settings_match_the_project_format() {
