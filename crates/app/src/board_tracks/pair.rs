@@ -816,7 +816,8 @@ fn commit(state: &State, board: Uuid, target: Option<Target>) -> Result<Command,
     let pair = &state.pair;
     let draft = pair.draft.as_ref().ok_or("No pair route to finish.")?;
     let target = target.unwrap_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint())));
-    let params = params(draft, &target, pair.style(state.corners), board, false).ok_or("Fix at least one centerline vertex before finishing the pair.")?;
+    let params =
+        params(draft, &target, pair.style(state.corners), board, false).ok_or("Fix at least one centerline vertex before finishing the pair.")?;
     Ok(Command::new(draft.source, ROUTE_PAIR, params))
 }
 
