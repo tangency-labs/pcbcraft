@@ -663,7 +663,9 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    member's pad instead. A pad on no saved pair, or on a pair awaiting review, is refused with a
    status-bar message.
 2. The centerline starts midway between the two pad centres and follows the pointer in the
-   single-track posture: a straight leg and a 45° leg, swapped with **/**. Click to fix the
+   single-track posture: a straight leg and a 45° leg, swapped with **/**. **Ctrl+/** switches to a
+   horizontal and a vertical leg, with 90° corners, and back, as for single tracks. A leg that would
+   turn back on the route by more than 90° takes the other order. Click to fix the
    vertices up to the pointer; **Backspace** removes the last one. Free points snap to the
    view's grid laid from that midpoint, not from the board origin, so a pair leaves pads whose
    midpoint is off the grid in whole grid steps. A leg whose 45° or straight part would be
@@ -691,7 +693,7 @@ When the command refuses the current centerline, its reason is shown in the stat
 last accepted preview stays dimmed; the pointer is never blocked. A result for an older
 pointer position or revision is not drawn as current, and an edit from another client drops the
 draft. The right-click menu offers **Finish pair**, **Remove last vertex**, **Switch layer**
-(the via pair at the menu's opening point), **Flip pair posture**, **Step sideways** or **Turn towards the
+(the via pair at the menu's opening point), **Flip pair posture**, **90° corners**, **Step sideways** or **Turn towards the
 pointer**, the two corner radius steps and **Cancel**.
 
 **Pair width** and **Pair gap** take the place of the track and via sizes in the ribbon while the

@@ -17,7 +17,7 @@ use pcbcraft_engine::{
     board::{
         arc::{ArcTrack, Direction, geometry::ArcGeometry},
         class_rules::Applied,
-        route::{Mode, NarrowedLeg, ViaMove},
+        route::{Mode, NarrowedLeg, Posture, ViaMove},
         setup::{LayerPurpose, Side},
         track::replacements::Replacement,
         track::{DEFAULT_VIA_DIAMETER_NM, DEFAULT_VIA_DRILL_NM, DEFAULT_WIDTH_NM, MAX_PATH_POINTS, Track, Via},
@@ -295,6 +295,7 @@ pub(super) struct State {
     pub(super) finish_requested: bool,
     pub(super) backspace_requested: bool,
     pub(super) posture_requested: bool,
+    pub(super) corners_requested: bool,
     pub(super) next_section_requested: bool,
     /// Hovering the status-bar Place next section button keeps the preview visible with tail sections dimmed.
     pub(super) next_section_hovered: bool,
@@ -320,6 +321,11 @@ pub(super) struct State {
     committed_move: Option<(i64, i64)>,
     /// Leave each vertex on a 45° diagonal first, then run straight. Toggled with `/`.
     diagonal_first: bool,
+    /// Whether new sections bend at 45° or at 90°. It may change within a route: the sections
+    /// already placed stay as they are.
+    pub(super) corners: Posture,
+    /// The key that switches `corners`, as the routing menu shows it.
+    pub(super) corners_key: String,
     draft: Option<Draft>,
     committed: Option<Committed>,
     /// Route › Pair (6): the differential-pair tool, sharing this view's copper worker.
@@ -362,6 +368,7 @@ impl Default for State {
             finish_requested: false,
             backspace_requested: false,
             posture_requested: false,
+            corners_requested: false,
             next_section_requested: false,
             next_section_hovered: false,
             next_section_menu_hovered: false,
@@ -376,6 +383,8 @@ impl Default for State {
             committed_paths: Vec::new(),
             committed_move: None,
             diagonal_first: false,
+            corners: Posture::default(),
+            corners_key: String::new(),
             draft: None,
             committed: None,
             pair: Default::default(),
@@ -397,6 +406,7 @@ pub(super) struct Interaction {
 pub(super) struct KeyRequests {
     delete: bool,
     posture: bool,
+    corners: bool,
     backspace: bool,
     finish: bool,
     next_section: bool,
@@ -413,6 +423,7 @@ impl State {
         KeyRequests {
             delete: std::mem::take(&mut self.delete_requested),
             posture: std::mem::take(&mut self.posture_requested),
+            corners: std::mem::take(&mut self.corners_requested),
             backspace: std::mem::take(&mut self.backspace_requested),
             finish: std::mem::take(&mut self.finish_requested),
             next_section: std::mem::take(&mut self.next_section_requested),
@@ -422,6 +433,20 @@ impl State {
             select_connected: std::mem::take(&mut self.connected_requested),
             drag_segment: std::mem::take(&mut self.drag_segment_requested),
         }
+    }
+
+    /// How the next planned section bends: at 45° or 90°, and which leg comes first.
+    pub(super) fn bend(&self) -> planning::Bend {
+        planning::Bend { posture: self.corners, flipped: self.diagonal_first }
+    }
+
+    /// Change between 45° and 90° corners for the sections that follow. Returns the new choice.
+    pub(super) fn switch_corners(&mut self) -> Posture {
+        self.corners = match self.corners {
+            Posture::Diagonal => Posture::Orthogonal,
+            Posture::Orthogonal => Posture::Diagonal,
+        };
+        self.corners
     }
 
     /// Change this view's routing policy before fixing vertices. Existing plans and prepared
@@ -1094,24 +1119,29 @@ fn route_target(
 }
 
 /// The KiCad-style two-leg posture from `a` to `b`: one straight run along the major axis and one
-/// 45° diagonal, in either order. Returns the new vertices after `a`, without duplicates.
-fn leg(a: Point, b: Point, diagonal_first: bool) -> Vec<Point> {
+/// 45° diagonal, or one horizontal and one vertical run, in either order. Returns the new vertices
+/// after `a`, without duplicates.
+fn leg(a: Point, b: Point, bend: planning::Bend) -> Vec<Point> {
     let (dx, dy) = (b.x_nm - a.x_nm, b.y_nm - a.y_nm);
     let (adx, ady) = (dx.abs(), dy.abs());
-    if adx == 0 || ady == 0 || adx == ady {
+    if bend.posture.allows(a, b) || a == b {
         return vec![b];
+    }
+    if bend.posture == Posture::Orthogonal {
+        let corner = if bend.flipped { Point { x_nm: a.x_nm, y_nm: b.y_nm } } else { Point { x_nm: b.x_nm, y_nm: a.y_nm } };
+        return vec![corner, b];
     }
     let diagonal = adx.min(ady);
     let diag = (dx.signum() * diagonal, dy.signum() * diagonal);
-    let corner = if diagonal_first { (a.x_nm + diag.0, a.y_nm + diag.1) } else { (b.x_nm - diag.0, b.y_nm - diag.1) };
+    let corner = if bend.flipped { (a.x_nm + diag.0, a.y_nm + diag.1) } else { (b.x_nm - diag.0, b.y_nm - diag.1) };
     vec![Point { x_nm: corner.0, y_nm: corner.1 }, b]
 }
 
 /// Extend fixed vertices with a leg, skipping repeated points.
-fn extended(points: &[Point], to: Point, diagonal_first: bool) -> Vec<Point> {
+fn extended(points: &[Point], to: Point, bend: planning::Bend) -> Vec<Point> {
     let mut path = points.to_vec();
     if let Some(&last) = points.last() {
-        for point in leg(last, to, diagonal_first) {
+        for point in leg(last, to, bend) {
             if path.last() != Some(&point) {
                 path.push(point);
             }
@@ -1252,6 +1282,7 @@ enum RouteAction {
     Back,
     Via,
     Posture,
+    Corners,
     Cancel,
     Highlight,
     Walkaround,
@@ -1287,6 +1318,7 @@ fn route_menu(
     draft: Option<&Draft>,
     via: bool,
     mode: Mode,
+    (corners, corners_key): (Posture, &str),
     merge_same_net: bool,
     next_section_hovered: &mut bool,
 ) -> Option<RouteAction> {
@@ -1315,6 +1347,9 @@ fn route_menu(
     }
     if MenuItem::new("Flip track posture").tool_icon(ToolIcon::Track).shortcut("/").show(ui) {
         return Some(RouteAction::Posture);
+    }
+    if MenuItem::new("90° corners").toggle(corners == Posture::Orthogonal).shortcut(corners_key).show(ui) {
+        return Some(RouteAction::Corners);
     }
     menu::separator(ui);
     let can_change = draft.is_none_or(|draft| draft.points.len() == 1);
@@ -1434,7 +1469,7 @@ pub(super) fn interact(
     }
     // Key requests apply to this frame only. Taking them before the disabled-input return keeps
     // a Delete pressed while another gesture owned input from deleting on a later frame.
-    let KeyRequests { delete, posture, backspace, finish, next_section, via, via_side, move_copper, select_connected, drag_segment } =
+    let KeyRequests { delete, posture, corners, backspace, finish, next_section, via, via_side, move_copper, select_connected, drag_segment } =
         state.take_key_requests();
     if state.preparation.committing() || state.planning.committing() {
         let shift_held = ui.input(|input| {
@@ -1545,6 +1580,7 @@ pub(super) fn interact(
                 state.draft.as_ref(),
                 paired_layer(view, layer, hidden).is_some(),
                 state.mode,
+                (state.corners, &state.corners_key),
                 state.merge_same_net,
                 &mut state.next_section_menu_hovered,
             )
@@ -1601,6 +1637,9 @@ pub(super) fn interact(
         if posture || action == Some(RouteAction::Posture) {
             state.diagonal_first = !state.diagonal_first;
         }
+        if corners || action == Some(RouteAction::Corners) {
+            state.switch_corners();
+        }
         if (backspace || action == Some(RouteAction::Back))
             && let Some(draft) = &mut state.draft
         {
@@ -1636,7 +1675,7 @@ pub(super) fn interact(
                         draft,
                         view.target,
                         at,
-                        state.diagonal_first,
+                        state.bend(),
                         sizes,
                         Some(planning::Action::NextSection { finish_if_single: contact.is_some() }),
                     );
@@ -1645,7 +1684,7 @@ pub(super) fn interact(
                     }
                 }
             } else if let Some(draft) = &state.draft {
-                if state.planning.request_next_section_on_current(draft, sizes, state.diagonal_first, state.last_preview) {
+                if state.planning.request_next_section_on_current(draft, sizes, state.bend(), state.last_preview) {
                     if finish {
                         state.planning.finish_pending_vertex();
                     }
@@ -1682,7 +1721,7 @@ pub(super) fn interact(
                 draft,
                 view.target,
                 at,
-                state.diagonal_first,
+                state.bend(),
                 (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
                 Some(planning::Action::Via(next)),
             );
@@ -1704,7 +1743,7 @@ pub(super) fn interact(
                     draft,
                     view.target,
                     at,
-                    state.diagonal_first,
+                    state.bend(),
                     (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
                     Some(planning::Action::Vertex { finish: true }),
                 );
@@ -1722,7 +1761,7 @@ pub(super) fn interact(
                         &draft,
                         view.target,
                         head,
-                        state.diagonal_first,
+                        state.bend(),
                         (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
                         Some(planning::Action::Vertex { finish: true }),
                     );
@@ -1752,7 +1791,7 @@ pub(super) fn interact(
                         &draft,
                         view.target,
                         at,
-                        state.diagonal_first,
+                        state.bend(),
                         (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
                         Some(planning::Action::NextSection { finish_if_single: contact.is_some() }),
                     );
@@ -1761,7 +1800,7 @@ pub(super) fn interact(
                         &draft,
                         view.target,
                         at,
-                        state.diagonal_first,
+                        state.bend(),
                         (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
                         Some(planning::Action::Vertex { finish: contact.is_some() || response.double_clicked() }),
                     );
@@ -2577,14 +2616,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
             state.preview_target = Some((at, contact.is_some()));
             state.last_preview = Some((at, contact.is_some()));
             if let Some(draft) = &state.draft {
-                state.planning.request(
-                    draft,
-                    view.target,
-                    at,
-                    state.diagonal_first,
-                    (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
-                    None,
-                );
+                state.planning.request(draft, view.target, at, state.bend(), (state.width_nm, state.via_diameter_nm, state.via_drill_nm), None);
             }
         } else if !state.planning.committing() {
             return;
@@ -2993,14 +3025,19 @@ mod tests {
 
     /// Legs are straight when aligned or exactly diagonal, and otherwise turn once at 45°.
     #[test]
-    fn posture_legs_turn_once_at_45_degrees() {
+    fn posture_legs_turn_once() {
+        let [straight, diagonal] = [false, true].map(|flipped| planning::Bend { posture: Posture::Diagonal, flipped });
         let p = |x, y| Point { x_nm: x, y_nm: y };
-        assert_eq!(leg(p(0, 0), p(10, 0), false), vec![p(10, 0)]);
-        assert_eq!(leg(p(0, 0), p(10, 10), false), vec![p(10, 10)]);
-        assert_eq!(leg(p(0, 0), p(10, 4), false), vec![p(6, 0), p(10, 4)]);
-        assert_eq!(leg(p(0, 0), p(10, 4), true), vec![p(4, 4), p(10, 4)]);
-        assert_eq!(leg(p(0, 0), p(-3, -10), false), vec![p(0, -7), p(-3, -10)]);
-        assert_eq!(extended(&[p(0, 0)], p(0, 0), false), vec![p(0, 0)], "a repeated click adds nothing");
+        assert_eq!(leg(p(0, 0), p(10, 0), straight), vec![p(10, 0)]);
+        assert_eq!(leg(p(0, 0), p(10, 10), straight), vec![p(10, 10)]);
+        assert_eq!(leg(p(0, 0), p(10, 4), straight), vec![p(6, 0), p(10, 4)]);
+        assert_eq!(leg(p(0, 0), p(10, 4), diagonal), vec![p(4, 4), p(10, 4)]);
+        assert_eq!(leg(p(0, 0), p(-3, -10), straight), vec![p(0, -7), p(-3, -10)]);
+        assert_eq!(extended(&[p(0, 0)], p(0, 0), straight), vec![p(0, 0)], "a repeated click adds nothing");
+        let [across, down] = [false, true].map(|flipped| planning::Bend { posture: Posture::Orthogonal, flipped });
+        assert_eq!(leg(p(0, 0), p(10, 4), across), vec![p(10, 0), p(10, 4)]);
+        assert_eq!(leg(p(0, 0), p(-10, 10), down), vec![p(0, 10), p(-10, 10)]);
+        assert_eq!(leg(p(0, 0), p(0, 10), across), vec![p(0, 10)]);
     }
 
     /// A refused route start names the width and the copper in the way, so the user does not
