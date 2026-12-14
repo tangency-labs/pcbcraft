@@ -35532,6 +35532,23 @@
       },
       "scope": "window"
     },
+    "file.restore_version": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "commit": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "commit"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "file.save": {
       "params": {
         "additionalProperties": false,
@@ -35562,6 +35579,15 @@
           "path",
           "format"
         ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "file.versions": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
         "type": "object"
       },
       "scope": "window"

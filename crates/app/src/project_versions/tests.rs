@@ -67,7 +67,9 @@ fn run(h: &mut App, command: &str, params: &Value) -> Result<(), String> {
 
 /// Run frames until no worker is left, and return what live clients read.
 fn settle(h: &mut App) -> Value {
+    let ctx = h.ctx.clone();
     for _ in 0..1000 {
+        h.state_mut().native_project_tick(&ctx, std::time::Duration::ZERO);
         h.step();
         let state = h.state().inspect_versions();
         if state["busy"] != true {
@@ -137,7 +139,7 @@ fn a_restore_never_replaces_a_later_edit() {
     assert_eq!(parts(&h), 3);
 
     h.state_mut().session.apply("project.new", &json!({})).unwrap();
-    h.run_steps(2);
+    settle(&mut h);
     assert!(matches!(h.state().dialog, Dialog::None));
     assert!(!h.state().can_show_versions());
     assert!(run(&mut h, "file.versions", &json!({})).unwrap_err().contains("Save the project first"));
