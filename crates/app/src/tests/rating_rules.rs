@@ -1,0 +1,84 @@
+//! Voltage rating rules through the ERC dialog: a category without a rule, a refused percentage, one
+//! undo step, and the check that runs again afterwards.
+use super::*;
+use pcbcraft_engine::{
+    erc::voltage_rating::{CategoryKey, Rule},
+    library::sources,
+    part_instances::PLACE_PART,
+};
+
+const FIELD: &str = "fixture:voltage-rating";
+
+/// The rating fixture's native records: a capacitor fixed at 6.3 V and its category.
+fn documents() -> Value {
+    let source = json!({"title":"Rating test fixture"});
+    let category = json!({"format":"pcbcraft-category/1","library":"rating-test","id":"capacitor","revision":1,"name":"Capacitor","license":"MIT",
+        "fields":{(FIELD):{"name":"Voltage rating","value_type":{"type":"quantity","quantity":"voltage","unit":"V"}}}});
+    let part = json!({"format":"pcbcraft-part/2","library":"rating-test","id":"rated","revision":1,"name":"Rated capacitor","license":"MIT","source":source,
+        "symbol":{"library":"basic-components","id":"capacitor","revision":3},
+        "category":{"definition":{"library":"rating-test","id":"capacitor","revision":1}},
+        "fixed_parameters":{(FIELD):{"type":"quantity","value":"6.3","unit":"V"}},
+        "packages":{"test":{"name":"Test","footprint":{"library":"basic-components","id":"capacitor-0603","revision":4},"mapping":{"1":["1"],"2":["2"]}}}});
+    let library = json!({"format":"pcbcraft-library/1","id":"rating-test","name":"Rating test","license":"MIT"});
+    json!({"library.json":library.to_string(),"categories/capacitor.json":category.to_string(),"parts/rated.json":part.to_string()})
+}
+
+/// A schematic with one rated capacitor, with the ERC dialog open.
+fn open<'a>() -> Harness<'a, PcbApp> {
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let loaded = app.session.execute(sources::LOAD, &json!({"source":"rating-test","documents":documents()})).unwrap();
+    let source = loaded.as_array().unwrap().iter().find(|source| source["source"] == "rating-test").unwrap();
+    assert_eq!(source["problems"], json!([]));
+    let address = json!({"library":"rating-test","definition":"rated","definition_revision":1});
+    let resolved = app.session.execute(sources::RESOLVE_PART, &address).unwrap();
+    let mut place = address;
+    place["definition_digest"] = resolved["digest"].clone();
+    (place["x_nm"], place["y_nm"], place["expected_revision"]) = (json!(0), json!(0), json!(app.session.revision()));
+    app.run(PLACE_PART, &place);
+    assert_eq!(app.message, None);
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run electrical rules check");
+    h
+}
+
+fn rules(h: &Harness<'_, PcbApp>) -> Vec<Rule> {
+    h.state().session.project().unwrap().rating_rules().to_vec()
+}
+
+#[test]
+fn a_rating_rule_is_chosen_from_the_erc_dialog() {
+    let mut h = open();
+    assert!(h.query_by_label_contains("not checked").is_none(), "without a rule no part is compared");
+    let revision = h.state().session.revision();
+    click(&mut h, "Voltage ratings…");
+    h.get_by_label("Capacitor · 1 part");
+    let Dialog::RatingRules(edit) = &mut h.state_mut().dialog else { panic!("the form is open") };
+    edit.choose(0, FIELD, "0");
+    h.run();
+    h.get_by_label_contains("whole percentage from 1 to 100");
+    assert!(h.get_by_label("OK").accesskit_node().is_disabled());
+    let Dialog::RatingRules(edit) = &mut h.state_mut().dialog else { panic!("the form is open") };
+    edit.choose(0, FIELD, "50 %");
+    h.run();
+    click(&mut h, "OK");
+    let category = CategoryKey { library: "rating-test".into(), id: "capacitor".into() };
+    assert_eq!(rules(&h), [Rule { category, field: FIELD.into(), percent: 50 }]);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    // The check ran again: the capacitor's pins are open, so it is listed as not checked.
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
+    h.run();
+    h.get_by_label("Voltage ratings: 0 within limit · 0 over · 1 not checked");
+    h.get_by_label_contains("not checked: fewer than two pins are connected");
+
+    click(&mut h, "Voltage ratings…");
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
+    assert_eq!(h.state().session.revision(), revision + 1, "Cancel changes nothing");
+    h.state_mut().run("edit.undo", &json!({}));
+    assert!(rules(&h).is_empty());
+}

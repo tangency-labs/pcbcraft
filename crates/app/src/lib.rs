@@ -116,6 +116,7 @@ mod project_browser;
 mod project_files;
 mod project_thumbnail;
 mod properties;
+mod rating_rules;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
 #[cfg(not(target_arch = "wasm32"))]
@@ -357,6 +358,8 @@ enum Dialog {
     #[default]
     None,
     NoConnects(Box<no_connect::Inspection>),
+    /// Which category field holds the voltage rating, and how much of it may be used.
+    RatingRules(Box<rating_rules::Edit>),
     #[cfg(not(target_arch = "wasm32"))]
     KiCadImport(kicad_import_ui::Status),
     /// Project-wide component rows with a previewed grouped field edit.
@@ -3552,6 +3555,7 @@ impl PcbApp {
         }
         match std::mem::take(&mut self.dialog) {
             Dialog::NoConnects(inspection) => self.no_connect_dialog(ctx, inspection),
+            Dialog::RatingRules(edit) => self.rating_rules_dialog(ctx, edit),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::KiCadImport(status) => self.kicad_import_dialog(ctx, status),
             Dialog::ComponentTable(table) => self.component_table_dialog(ctx, table),

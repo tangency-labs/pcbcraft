@@ -11,6 +11,11 @@ holds the voltage rating and the percentage of the rating that may be used: 50
 for 50 % derating, 100 for the full rating. Categories without a rule are not
 compared.
 
+Choose **Analyze → ERC**, then **Voltage ratings…**. Each category of the project
+that has a voltage field is listed with a **Rating field** and **Use up to (%)**.
+**Not compared** leaves the category out. **OK** stores all choices as one undo
+step and runs the check again.
+
 `schematic.inspect_rating_rules` returns the `rules` and the `categories` used in
 the project that have a voltage field, with each field's ID and name and the
 number of parts. `schematic.set_rating_rules` replaces the whole list as one undo
