@@ -370,7 +370,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(BOARD_ROUTE_OFFSET, "Board", "Turn or step sideways while routing", &["O"], Scope::Board),
     spec(BOARD_RADIUS_UP, "Board", "Larger corner radius while routing", &["Period"], Scope::Board),
     spec(BOARD_RADIUS_DOWN, "Board", "Smaller corner radius while routing", &["Comma"], Scope::Board),
-    spec(BOARD_ROUTE_CORNERS, "Board", "Switch 45° and 90° corners while routing", &["Ctrl+/"], Scope::Board),
+    spec(BOARD_ROUTE_CORNERS, "Board", "Switch 45° and 90° corners while routing", &["Ctrl+Slash"], Scope::Board),
     spec(BOARD_VIEW_PRESET_ALL, "Board", "View preset: all layers", &[], Scope::Board),
     spec(BOARD_VIEW_PRESET_TOP, "Board", "View preset: top side", &[], Scope::Board),
     spec(BOARD_VIEW_PRESET_BOTTOM, "Board", "View preset: bottom side", &[], Scope::Board),
