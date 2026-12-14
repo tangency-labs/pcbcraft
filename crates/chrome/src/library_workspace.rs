@@ -623,10 +623,11 @@ pub fn cell_value(ui: &mut Ui, text: &str, empty: &str, error: bool, handle: &st
 }
 
 /// A read-only cell's value as plain text, drawn like [`cell_value`] but announced as a label and
-/// not clickable, so assistive technology and live MCP do not offer an action that does nothing.
-/// `handle` is its live MCP target for reading the value.
-pub fn cell_text(ui: &mut Ui, text: &str, empty: &str, handle: &str) {
-    paint_cell(ui, text, empty, false, handle, false);
+/// not as an action, so assistive technology does not offer an edit that cannot be made. `handle`
+/// is its live MCP target. Returns true when the pointer clicked it, which picks its row.
+pub fn cell_text(ui: &mut Ui, text: &str, empty: &str, handle: &str) -> bool {
+    let response = paint_cell(ui, text, empty, false, handle, false);
+    response.contains_pointer() && ui.input(|input| input.pointer.primary_clicked())
 }
 
 /// Paint a cell's text over the full cell, with the button role and a click sense only when

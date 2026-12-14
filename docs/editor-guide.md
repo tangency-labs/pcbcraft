@@ -532,8 +532,8 @@ dropping it back onto those contacts reconnects them, including within the same 
 Ordinary drags of connected segments still anchor pins and shared junctions.
 **Delete Segment** removes just that leg,
 and **Delete Wire** the whole route. Hovering a row previews what it changes. An unconnected wire end shows a small square, a
-point where three or more wires meet shows a dot, and two wires meeting end to end read as one
-line. Agents use `schematic.slice_wire`, `schematic.break_wire` and
+point where three or more wires meet shows a dot sized to the connected wire. Two wires meeting
+end to end read as one line. Agents use `schematic.slice_wire`, `schematic.break_wire` and
 `schematic.delete_wire_segment` with a point on the wire.
 
 To connect two wires where they cross, select both (click one, Shift-click the other),
@@ -670,8 +670,9 @@ and docked cards float as separate rounded cards or join the window edge and
 each other; cards dragged over the canvas stay floating. The Symbol and Footprint editors use the same docking
 controls and panel style for Properties. **Preferences → Appearance → Panel placement**
 chooses where the focused PCB Layout, schematic or 3D workspace anchors its panels
-in a split view. **Window edges** uses the full window, while **Focused pane** keeps
-the panels inside the focused pane.
+in a split view. The default is **Focused pane** so Properties stays
+with its editor. Choose **Window edges** to use the full window. Hover over the
+focused view’s label for its pane controls.
 
 The schematic **Properties** card shows the focused selection's reference,
 value, orientation, X/Y position and footprint. Coordinates accept mm, mil or
@@ -721,8 +722,10 @@ exclusion prevents new placement. With reviewed board updates enabled, excluding
 an existing placement stages its removal for Apply; otherwise remove its footprint before excluding
 its component. **Exclude from bill of materials** leaves the part out of both
 [BOM files](manufacturing/bom-and-placement.md) and **Exclude from pick-and-place files** out of
-the placement file only; the
-simulation flag is retained intent for a future consumer.
+the placement file only. **Exclude from simulation** leaves the part's model out of
+[Simulation](schematic/simulation.md) while its wires still define their nets. Power symbols
+such as GND and VCC still join their nets with this setting enabled, and GND can still set the
+reference net.
 
 **Reset changes** discards the compact draft, and **Cancel** discards the
 expanded draft. Attached wires follow coordinate changes through the same contact
@@ -824,18 +827,15 @@ in the PCB Layout Analyze tab.
 
 ## Project Browser and sheets
 
-The **Browser** floats over the left of the canvas and shows the project as
-**Sheets → Main → Symbols / Nets** and **Boards → Board → Footprints** under the
-project, using the same tree in schematic and PCB workspaces. Ordinary clicks
-never change workspaces: document rows navigate within the current workspace,
-or fold a branch belonging to the other workspace. Disclosure arrows only fold.
-Right-click a document for **Open in Schematic** or **Open in PCB layout**.
-Unfold **Symbols**, **Nets** or **Footprints** to inspect objects. An object click
-selects and centers within its workspace; **Show in…** in its context menu opens
-it explicitly in another workspace. A net row selects one of its wires. With one view open, the document path and count
-sit directly on the canvas beside the Browser, without a tab strip.
-Split views have one closable header above each canvas showing its document path, such as
-**Power controller › Main**. The chevron at the right of the Browser's header folds it.
+The **Browser** follows the focused pane. In Schematic, expand **Sheets → Main**
+to browse symbols and nets. Selecting a net centers one of its wires when available.
+In PCB Layout, expand **Boards → Board** to select a footprint, highlight a net
+connected to a pad or set the active layer. The **Layers** panel also controls visibility.
+
+Use the workspace picker to switch editors or select an open view in the title bar.
+Split schematic headers show the workspace and sheet name, such as **Schematic · Main**.
+Each tree remembers which branches you expanded. The chevron at the right of the
+Browser header folds the panel.
 With a Browser row focused, the Left and Right arrow keys fold and unfold it,
 and editor shortcuts still work for the active pane. Browsing never changes the
 project, and the canvas keeps its full size. **Fit** keeps the drawing clear of
@@ -1015,7 +1015,10 @@ bounds (pads, courtyard and fabrication outlines, not silkscreen): **Align to Le
 **Vertically** keeps the physical outermost parts fixed and makes the gaps between
 them equal to nanometer precision. Overlapping selections are refused if distribution
 would move an outermost part or change the selection's span. Each is one
-undo step. With one footprint selected, Properties edits its **X**, **Y** and
+undo step. With exactly two selected, **Swap Parts** exchanges their positions, rotations
+and sides in one undo step: each part's origin lands where the other's was. Attached track
+ends follow their pads as in a move, so a swap that would join two nets is refused, and so
+is one with a locked part. With one footprint selected, Properties edits its **X**, **Y** and
 **Rotation** exactly (in the display units and whole degrees) and switches its **Side**
 between Top and Bottom; each change is one undo step through the same transform command
 as M, R and F, keeping the other values. **F** (or **Layout → Modify → Flip**) moves the hovered or selected
@@ -1119,7 +1122,9 @@ other layers, so a pad on the far side cannot cover a track you are routing.
 **Dim inactive layers** fades fills, tracks and single-layer pads that are not on the
 active layer. They stay visible and selectable, and vias and through-hole pads, which
 reach the active layer, keep full strength. Each view keeps its own choice; silkscreen,
-mask and other technical layers are not dimmed. Click a layer color swatch to open the
+mask and other technical layers are not dimmed. **View presets** switches to a built-in or
+saved set of layers, overlays, selection filters and active layer in one click; see
+[View presets](pcb/view-presets.md). Click a layer color swatch to open the
 themed color form. Choose a color or enter **#RRGGBB**,
 then **Apply color**; **Cancel** discards the draft, and **Reset to default** removes
 that layer's override. Colors are local settings shared by every view of this
@@ -1243,7 +1248,8 @@ edge, and overlapping footprint courtyards. When Board defaults set the optional
 to each other or to copper of another net. With the optional
 [minimum solder mask sliver](pcb/board-rules.md#solder-mask-sliver) set, it reports
 neighbouring mask openings on one side that leave too narrow a strip of mask between
-them. Courtyards on the same side are
+them. With [parallel run limits](pcb/board-rules.md#parallel-runs), it reports nets that run side
+by side, closer than a gap, for too long. Courtyards on the same side are
 compared by their actual rectangle and closed-polyline shapes after rotation and flip,
 so empty space between separate courtyard elements or inside a concave outline is free.
 Courtyards that only touch at an edge or corner pass; overlap and containment are
@@ -1487,6 +1493,9 @@ including changes carried by a footprint move or alignment. Unlock it first.
 Copy/duplicate/paste retain locks on the new objects; Cut refuses protected
 objects. Undo/redo and native saves preserve lock state.
 
+To change every via of one size or every track of one width, right-click one and choose
+**Select matching…**; see [Select objects that match](pcb/select-matching.md).
+
 Repeated edits can leave a straight run split into several segments, or one
 segment stacked on another. Select the segments and choose **Layout → Modify →
 Merge Tracks**, or use the `pcb.merge_tracks` command through live commands or
@@ -1535,6 +1544,10 @@ one definition share its history while retaining independent navigation and
 selection. Closing a pane retains the definition and any unapplied fields.
 Definition placements currently last for the session, with the last saved project
 arrangement retained while definition panes are open.
+
+On the desktop, the picker also offers **Simulation** for a schematic view: DC, AC and
+transient analyses with current flow, probes and waveforms on the open sheet. See
+[Simulate a schematic](schematic/simulation.md).
 
 In either library canvas, select a polyline or polygon to show its vertices.
 Right-click an edge to add a vertex or right-click a corner to remove one.

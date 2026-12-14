@@ -352,7 +352,7 @@ impl PcbApp {
         if let Some(rules) = &mut edit.rules
             && rules.source() == previous
         {
-            rules.context_after_owned_command(source);
+            rules.context_after_owned_command(source, edit.board.and_then(|target| project.board_view(target)));
         }
         // The class command handler refreshes its own saved draft. If that refresh failed,
         // retain its old source rather than blessing an unrefreshed create/update as current.

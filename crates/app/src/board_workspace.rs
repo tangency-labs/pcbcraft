@@ -34,6 +34,18 @@ impl PcbApp {
         self.run(pcbcraft_engine::ALIGN_FOOTPRINTS, &params);
     }
 
+    /// Exchange the places, rotations and sides of the focused view's two selected footprints
+    /// through the shared `pcb.swap_footprints` command, as one undo step. Refusals appear in the
+    /// status bar.
+    pub(super) fn swap_footprints(&mut self) {
+        let Some(target) = self.views.active.board.target else { return };
+        let params = serde_json::json!({
+            "board": target.board, "footprints": self.views.active.board.selection,
+            "expected_revision": self.session.revision(),
+        });
+        self.run(pcbcraft_engine::SWAP_FOOTPRINTS, &params);
+    }
+
     /// Move the focused view's selected footprints' default reference text clear of pads, other
     /// references and the board edge through the shared `pcb.tidy_footprint_references` command,
     /// as one undo step. References the user moved stay put; refusals appear in the status bar.
@@ -345,7 +357,16 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
-        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).chain([tidy]).collect();
+        let swap = RibbonTool {
+            icon: ToolIcon::Shared("swap"),
+            label: "Swap Parts",
+            description: "Exchange the places, rotations and sides of the two selected footprints",
+            shortcut: "",
+            enabled: enabled && !editing && count == 2,
+            active: false,
+            menu_check: None,
+        };
+        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).chain([swap, tidy]).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
@@ -353,7 +374,8 @@ impl PcbApp {
             Some(3) => self.delete_board_items(),
             Some(4) => self.merge_selected_tracks(),
             Some(index) if (5..5 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 5].1),
-            Some(index) if index == 5 + ALIGNMENTS.len() => self.tidy_reference_text(),
+            Some(index) if index == 5 + ALIGNMENTS.len() => self.swap_footprints(),
+            Some(index) if index == 6 + ALIGNMENTS.len() => self.tidy_reference_text(),
             _ => {}
         }
     }
@@ -609,6 +631,11 @@ impl PcbApp {
                     crate::board_drawing::can_draw(board, self.views.active.board.active_layer.as_deref(), &self.views.active.board.hidden_layers)
                 },
             );
+        let has_silkscreen = self
+            .session
+            .project()
+            .and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)))
+            .is_some_and(crate::board_code::available);
         let outline = [
             RibbonTool {
                 icon: ToolIcon::Line,
@@ -628,8 +655,20 @@ impl PcbApp {
                 active: self.views.active.board.drawing.tool == Some(crate::board_drawing::Tool::Rectangle),
                 menu_check: None,
             },
+            RibbonTool {
+                icon: ToolIcon::Grid,
+                label: "QR code",
+                description: "Place a QR code on silkscreen",
+                shortcut: "",
+                enabled: enabled && has_silkscreen && !editing,
+                active: self.views.active.board.drawing.tool == Some(crate::board_drawing::Tool::Code) || matches!(self.dialog, Dialog::Code(_)),
+                menu_check: None,
+            },
         ];
-        if let Some(index) = workspace::ribbon_group(ui, "Draw", &outline) {
+        let picked = workspace::ribbon_group(ui, "Draw", &outline);
+        if picked == Some(2) {
+            self.begin_code();
+        } else if let Some(index) = picked {
             let tool = if index == 0 { crate::board_drawing::Tool::Lines } else { crate::board_drawing::Tool::Rectangle };
             let layer = self.views.active.board.active_layer.clone();
             self.views.active.board.tracks.cancel();

@@ -278,6 +278,11 @@ impl Page {
         }
     }
 
+    /// The zone of the sheet's frame that holds `at`; none without zones or outside the frame.
+    pub fn zone(self, at: Point) -> Option<template::Zone> {
+        self.template?.zone(self, at)
+    }
+
     /// The JSON shape used by inspection and the sheet file.
     pub(crate) fn record(self) -> Record {
         Record {
