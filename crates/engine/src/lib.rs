@@ -2272,7 +2272,7 @@ pub const PLACE_FOOTPRINT: &str = "pcb.place_footprint";
 pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS};
 pub use board::back_annotation::PREVIEW_REFERENCE_RENAME;
 pub use board::near::PLACE_NEAR_PAD;
-pub use board::transform::{ALIGN_FOOTPRINTS, ALIGN_MODES, AlignMode};
+pub use board::transform::{ALIGN_FOOTPRINTS, ALIGN_MODES, AlignMode, SWAP_FOOTPRINTS};
 pub use board::update::INITIALIZE_BASELINE as INITIALIZE_UPDATE_BASELINE;
 pub use board::update::{APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE};
 pub use library::sources::APPLY_FOOTPRINT_REVISION;
@@ -4986,6 +4986,22 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: SWAP_FOOTPRINTS,
+        title: "Swap Footprints",
+        summary: "Exchange the position, rotation and side of two placed footprints. Track ends follow the moving pads as in an ordinary move; edits that join two nets or move a locked footprint are refused, and courtyard overlaps with neighbours are reported as warnings. One undo step.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param {
+                required: true,
+                name: "footprints",
+                summary: "The two placed footprint IDs from board inspection",
+                kind: ParamKind::FootprintIds,
+            },
+            MOVE_DRY_RUN,
+        ],
+    },
+    Command {
         id: SET_RULES,
         title: "Set Board Rules",
         summary: "Replace board defaults in one undo step; null restores built-in defaults. Preferences must satisfy hard limits.",
@@ -7485,6 +7501,7 @@ impl Session {
             | board::artwork_import::IMPORT_ARTWORK
             | SET_OUTLINE_DIMENSION
             | ALIGN_FOOTPRINTS
+            | SWAP_FOOTPRINTS
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
             | REFILL_ZONES
@@ -8382,6 +8399,7 @@ impl Session {
                 let (planned, placement) = self.placed_near_pad(params)?;
                 (planned, Some(placement))
             }
+            SWAP_FOOTPRINTS => (self.swapped_footprints(params)?, None),
             _ => (self.aligned_footprints(params)?, None),
         };
         let Some(next) = planned.next else {
@@ -8776,6 +8794,7 @@ impl Session {
                 | board::artwork_import::IMPORT_ARTWORK
                 | SET_OUTLINE_DIMENSION
                 | ALIGN_FOOTPRINTS
+                | SWAP_FOOTPRINTS
                 | CHECK_DESIGN
                 | CHECK_ASSEMBLY
                 | REFILL_ZONES
@@ -9308,6 +9327,9 @@ impl Session {
             }
             ALIGN_FOOTPRINTS => {
                 self.align_footprints(params)?;
+            }
+            SWAP_FOOTPRINTS => {
+                self.swap_footprints(params)?;
             }
             CHECK_DESIGN => self.validate_design_check(params)?,
             board::reference_check::CHECK => {
@@ -10676,10 +10698,10 @@ fn returns_created_ids(id: &str) -> bool {
 }
 
 /// Whether `id` with `params` is a footprint move whose result names the tracks it drags:
-/// `pcb.set_footprint_transform`, `pcb.place_near_pad`, and `pcb.align_footprints` except set-pitch distribution,
+/// `pcb.set_footprint_transform`, `pcb.place_near_pad`, `pcb.swap_footprints`, and `pcb.align_footprints` except set-pitch distribution,
 /// which runs through the prepared copper path and answers like other copper edits.
 pub fn reports_dragged_tracks(id: &str, params: &Value) -> bool {
-    matches!(id, SET_FOOTPRINT_TRANSFORM | PLACE_NEAR_PAD)
+    matches!(id, SET_FOOTPRINT_TRANSFORM | PLACE_NEAR_PAD | SWAP_FOOTPRINTS)
         || (id == ALIGN_FOOTPRINTS && !board::track::preparation::can_prepare_copper_edit(id, params))
 }
 

@@ -109,7 +109,7 @@ acceptance evidence.
 
 ## Authoring basics
 
-[![An editable copy of the Resistor 0603 footprint, showing numbered pads, the reference text, and its Properties.](../book/images/footprint-editor.png)](../book/images/footprint-editor.png)
+[![An editable copy of the Resistor 0603 footprint in the Footprint Editor, with its pads and reference text on the canvas, its items in the Browser, and its Properties.](../book/images/footprint-editor.png)](../book/images/footprint-editor.png)
 
 Choose **Symbol Editor** or **Footprint Editor** from the workspace picker.
 The picker remains accessible in compact headers, and each editor's **Library → New**
@@ -126,6 +126,11 @@ launchers; inside an editor it holds document operations.
 The browser tree selects definition metadata or a stable primitive ID.
 Compact and expanded properties share one revision-bound draft, including invalid
 typed lengths; Apply commits once, and Reset discards only those field edits.
+
+A symbol's **Definition** properties group its default fields under their names:
+**Reference**, **Value** and then each optional field. Every group holds that
+field's text settings, such as **Visible**, **Show name** and **Height (mm)**;
+an optional field's group also holds its name and value.
 
 Symbols have integrated pin leads with length, four directions, name/number visibility,
 label sizes and line, inverted, clock or inverted-clock styles. Electrical type is
