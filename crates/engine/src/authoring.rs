@@ -883,11 +883,8 @@ impl Item {
     /// Fork physical data while retaining its license and source; the original receives no writes.
     pub fn from_footprint(definition: &footprint::FootprintDefinition) -> Result<Self, String> {
         let mut item = Self::read_footprint(definition)?;
-        item.forked_footprint = Some(library::parts::Reference {
-            library: definition.library.clone(),
-            id: definition.id.clone(),
-            revision: definition.revision,
-        });
+        item.forked_footprint =
+            Some(library::parts::Reference { library: definition.library.clone(), id: definition.id.clone(), revision: definition.revision });
         item.name = copy_name(&definition.name);
         item.source =
             bounded_text(format!("Fork of {}/{} r{}; {}", definition.library, definition.id, definition.revision, definition.source.reference), 2048);
