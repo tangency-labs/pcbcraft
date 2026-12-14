@@ -292,8 +292,17 @@ fn a_short_shift_sideways_is_rounded() {
         let gap = &reply["route_pair"]["coupled"]["gap_nm"];
         assert!(gap["min"].as_i64() >= Some(200_000) && gap["max"].as_i64() <= Some(200_010), "{step} nm: {gap}");
     }
-    let error = shift(300_000, 500_000).unwrap_err();
-    assert!(error.contains("does not fit") && error.contains("largest radius that fits there"), "{error}");
+    // However short the step, the reason is the radius, and the radius named does fit.
+    for (step, radius) in [(150_000, 500_000), (200_000, 1_000_000), (250_000, 1_000_000), (300_000, 500_000), (400_000, 2_000_000)] {
+        let error = shift(step, radius).unwrap_err();
+        assert!(error.contains("does not fit"), "{step} nm at {radius} nm: {error}");
+        if let Some(largest) =
+            error.split("fits there is about ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|nm| nm.parse::<i64>().ok())
+            && largest > 100_000
+        {
+            shift(step, largest - 1_000).unwrap_or_else(|error| panic!("{step} nm at {largest} nm: {error}"));
+        }
+    }
 }
 
 /// A centerline that starts and ends midway between the pads: each track leaves its pad straight
