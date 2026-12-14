@@ -37,6 +37,7 @@ fn saved(h: &mut Harness<'_, PcbApp>) -> (String, Vec<u8>) {
 fn the_file_menu_exports_all_sheets_or_the_open_one() {
     let mut h = harness();
     h.state_mut().automation.observing = true;
+    h.state_mut().run("project.new", &json!({}));
     h.run();
     click(&mut h, "File");
     click_handle(&mut h, "file:export_schematic_pdf");
