@@ -216,7 +216,8 @@ hover/start is suppressed throughout their magnetic target area. The on-demand E
 [bus name and entry check](../schematic/net-labels.md#bus-wires-and-entries), an
 [unmatched hierarchical label check](../schematic/hierarchical-sheets.md) for labels on sheets
 without a parent placement, and a comparison of [part voltage ratings](../schematic/voltage-ratings.md)
-with declared net voltages. The symmetric default
+with declared net voltages. `schematic.waive_erc_finding` accepts
+[one finding with a reason](../schematic/erc-waivers.md) until its circuit changes. The symmetric default
 [pin-type conflict table](../schematic/erc-pin-conflict-table.md) is engine data only.
 Independent parent sheet-pin mismatch checks, per-net type-conflict and power-driver evaluation,
 boundary direction checks, duplicate child sheet-name checks, project storage, GUI grid editing

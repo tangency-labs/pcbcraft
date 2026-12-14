@@ -31,7 +31,8 @@ pcbcraft-cli check board.pc --drc --fail-on warning --json report.json
 
 ERC findings are errors or warnings; an unconnected pin, for example, is a
 warning. Every DRC finding is an error, including one saying that part of the
-check could not run.
+check could not run. [Waived ERC findings](../schematic/erc-waivers.md) do not
+count; the summary says how many there are.
 
 A project without a board is checked by ERC alone, and the summary says so.
 Asking for `--drc` by itself on such a project fails with status 1.

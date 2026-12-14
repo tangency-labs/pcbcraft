@@ -225,7 +225,9 @@ project data, revision or undo history. A successful run returns `revision`,
 `status` (set to `"current"`) and `erc_report`.
 
 The `erc_report` object contains `project`, the `revision` it ran on,
-`total_findings` and a `rules` array. Each entry has a stable `rule` id,
+`total_findings` and a `rules` array. [Waived findings](../schematic/erc-waivers.md)
+are left out of the rules and the counts; the report lists them in `waived` and
+waivers that no longer apply in `stale_waivers`, both omitted when empty. Each rule has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
 The rules, in this order, are:
 
