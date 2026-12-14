@@ -458,6 +458,7 @@ enum ParamKind {
     BoardRules,
     HoleSpacing,
     SolderMask,
+    ParallelRuns,
     PlacementOrigin,
     TestPointTarget,
     PlacedPadProperties,
@@ -845,6 +846,7 @@ impl ParamKind {
             Self::BoardRules => board::rules::schema(),
             Self::HoleSpacing => board::rules::hole_spacing_schema(),
             Self::SolderMask => board::rules::solder_mask_schema(),
+            Self::ParallelRuns => board::rules::parallel_runs_schema(),
             Self::PlacementOrigin => board::origin::schema(),
             Self::TestPointTarget => board::test_points::target_schema(),
             Self::PlacedPadProperties => {
@@ -1618,6 +1620,8 @@ impl ParamKind {
                 Ok(())
             }
             Self::SolderMask => Err("must be an object with an optional min_mask_sliver_nm length"),
+            Self::ParallelRuns if board::rules::parse_parallel_runs(value).is_ok() => Ok(()),
+            Self::ParallelRuns => Err("must list at most 64 different limits, each with two classes (UUID or null), layers, gap_nm and length_nm"),
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
             Self::PlacementOrigin => Err("must be a board_zero, outline_lower_left or in-range point origin, or null to reset"),
             Self::PlacedPadProperties if board::padstack::valid_properties(value) => Ok(()),
@@ -5035,6 +5039,12 @@ const CATALOG: &[Command] = &[
                 summary: "Optional solder-mask minimum min_mask_sliver_nm; an omitted field is unchecked. Omit the parameter to keep the saved one",
                 kind: ParamKind::SolderMask,
             },
+            Param {
+                name: "parallel_runs",
+                required: false,
+                summary: "Optional limits on how long two nets may run side by side closer than a gap: two net-class UUIDs (null for any net), same or neighboring copper layers, gap_nm and length_nm. Omit the parameter to keep the saved ones; an empty list removes them",
+                kind: ParamKind::ParallelRuns,
+            },
         ],
     },
     Command {
@@ -5561,7 +5571,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: CHECK_DESIGN,
         title: "Check Design Rules",
-        summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing and solder mask slivers, unrouted connections, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
+        summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing, solder mask slivers and parallel run limits, unrouted connections, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
         params: &[
             BOARD,
             Param {
@@ -8712,7 +8722,7 @@ impl Session {
             });
         }
         if check_copper_geometry
-            && id != board::teardrop::EDIT_TEARDROPS
+            && !matches!(id, board::teardrop::EDIT_TEARDROPS | SET_RULES)
             // Unroute cannot regenerate teardrops, and merge can absorb a track referenced by
             // an intent without reporting its loss in preview. Refuse both before planning.
             // The plane-zone commands carry their own restriction: an exact-match confirmation
@@ -10272,20 +10282,32 @@ impl Session {
     }
 
     /// The teardrop guard rejects all other board changes, because it cannot revalidate
-    /// existing teardrop geometry. Reference intent and the dimension follow setting do not
-    /// affect physical copper, so compare the complete candidate with only those fields
-    /// temporarily restored to their old values.
+    /// existing teardrop geometry. Reference intent, the dimension follow setting and
+    /// parallel run limits do not affect physical copper, so compare the complete candidate with
+    /// only those fields temporarily restored to their old values. Saving a first limit also
+    /// writes board defaults; they count as unchanged while they equal the built-in ones.
     /// The comparison runs on a private copy and never disturbs the shared board.
     fn board_changed_beyond_reference_intent(before: &Arc<board::Board>, after: &Arc<board::Board>) -> bool {
         if Arc::ptr_eq(before, after) {
             return false;
         }
-        if before.reference_intent == after.reference_intent && before.dimension_follow == after.dimension_follow {
+        if before.reference_intent == after.reference_intent && before.dimension_follow == after.dimension_follow && before.rules == after.rules {
             return before != after;
         }
         let mut candidate = (**after).clone();
         candidate.reference_intent = before.reference_intent.clone();
         candidate.dimension_follow = before.dimension_follow;
+        let copper = |rules: &Option<board::rules::Settings>| {
+            let rules = rules.as_ref();
+            (
+                rules.map(|rules| rules.values).unwrap_or_default(),
+                rules.and_then(|rules| rules.hole_spacing),
+                rules.and_then(|rules| rules.solder_mask),
+            )
+        };
+        if copper(&before.rules) == copper(&after.rules) {
+            candidate.rules = before.rules.clone();
+        }
         before.as_ref() != &candidate
     }
 
