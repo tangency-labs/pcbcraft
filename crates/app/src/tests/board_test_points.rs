@@ -45,7 +45,7 @@ fn open_form(h: &mut Harness<'_, PcbApp>) {
 
 /// Set a choice field by its label and the option's text.
 fn choose(h: &mut Harness<'_, PcbApp>, field: &str, option: &str) {
-    h.get_by_role_and_label(egui::accesskit::Role::Button, field).click();
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, field).click();
     h.run();
     click(h, option);
     h.run();
