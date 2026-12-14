@@ -787,7 +787,8 @@ a path.
   largest one that fits. The bends of a single track beside its pad get the same radius or the largest
   that fits, and stay sharp where there is no room. Boards with teardrops refuse a radius.
 
-For a row of pads, start the centerline in front of the row and run it away from the pads. A
+For a row of pads, start the centerline in the middle of the row or in front of it and run it away
+from the pads. The tracks join the bundle as soon as their 45° legs have brought them there. A
 centerline that runs along the row has every start at the same place across the route, and is
 usually refused because the tracks would cross neighbouring pads.
 

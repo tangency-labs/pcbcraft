@@ -184,7 +184,8 @@ fn a_corner_radius_rounds_the_whole_bundle() {
     for net in nets {
         assert!(arcs(net).len() > 2, "the bends beside the pads are round as well: {net}");
         let ids: Vec<Uuid> = serde_json::from_value(net["track_ids"].clone()).unwrap();
-        let straight: f64 = view(&f.s).tracks().iter().filter(|track| ids.contains(&track.id)).map(|track| geometry::distance(track.start, track.end)).sum();
+        let straight: f64 =
+            view(&f.s).tracks().iter().filter(|track| ids.contains(&track.id)).map(|track| geometry::distance(track.start, track.end)).sum();
         let round: i64 = arcs(net).iter().map(|arc| arc.length_nm().unwrap()).sum();
         let length = net["length_nm"].as_f64().unwrap();
         assert!((straight + round as f64 - length).abs() < 20., "{straight} + {round} is not {length}");
@@ -214,6 +215,29 @@ fn closely_spaced_starts_spread_at_the_bundle() {
     let reply = route(&mut f.s, params).unwrap();
     let first: Vec<Point> = serde_json::from_value(reply["route_bundle"]["nets"][0]["points"].clone()).unwrap();
     assert_eq!(first[0].y_nm, first[1].y_nm, "the track leaves its pad straight: {first:?}");
+}
+
+/// A centerline may run from between the start pads to between the end pads. The tracks then join
+/// the bundle as soon as their 45° legs allow, at both ends.
+#[test]
+fn a_centerline_may_start_and_end_between_the_pads() {
+    for radius_nm in [None, Some(MM)] {
+        let mut f = fixture(4, 1_200_000, p(30 * MM, 5 * MM));
+        let mut params = request(&f, &[p(5_525_000, 6_800_000), p(29_475_000, 6_800_000)]);
+        params["ends"] = json!(f.ends);
+        if let Some(radius_nm) = radius_nm {
+            params["corner_radius_nm"] = json!(radius_nm);
+        }
+        let reply = route(&mut f.s, params).unwrap();
+        for net in reply["route_bundle"]["nets"].as_array().unwrap() {
+            assert!(net["parallel_nm"].as_i64().unwrap() > 20 * MM, "{net}");
+            assert_eq!(net["arcs"].as_array().unwrap().is_empty(), radius_nm.is_none(), "{net}");
+        }
+        let report = view(&f.s).check_design(Rules::default());
+        for kind in [Kind::Clearance, Kind::Short, Kind::Unconnected] {
+            assert_eq!(report.counts.get(&kind).copied().unwrap_or(0), 0, "{kind:?}");
+        }
+    }
 }
 
 /// A bundle continues from vias and free track ends, in the lane order their places give, not

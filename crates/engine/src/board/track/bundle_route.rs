@@ -23,6 +23,8 @@ use crate::board::{
 pub const ROUTE_BUNDLE: &str = "pcb.route_bundle";
 /// Most nets one command routes together.
 pub const MAX_NETS: usize = 32;
+/// What a fan leaves of straight track before the bundle, so that rounding never turns it back.
+const FAN_REST_NM: f64 = 100.;
 /// How much wider the gaps are when the bends are rounded. Arc centres and ends are whole
 /// nanometres, so two arcs can lie up to about 3 nm nearer each other than planned; without this,
 /// a bundle whose gap equals the clearance could not be rounded.
@@ -247,6 +249,7 @@ pub fn plan(members: &[Member], centerline: &[Point], gap_nm: i64, between: impl
     }
     let pitches: Vec<f64> =
         order.windows(2).map(|pair| gap_nm as f64 + (members[pair[0]].width_nm + members[pair[1]].width_nm) as f64 / 2.).collect();
+    let centerline = &with_room_for_fans(members, &order, &pitches, centerline);
     let runs = geometry::lanes(centerline, &pitches).map_err(|tight| Refusal::Tight {
         segment: tight.segment,
         length_nm: tight.length_nm,
@@ -279,6 +282,40 @@ pub fn plan(members: &[Member], centerline: &[Point], gap_nm: i64, between: impl
         }
     }
     Err(refusal.unwrap_or(Refusal::Count(members.len())))
+}
+
+/// The centerline with its first point, and its last where the members have ends, moved inwards as
+/// far as the 45° legs of the fans need. A line may then start between the pads instead of in front
+/// of them. An end segment too short for that keeps its point, and the fans are refused if they do
+/// not fit.
+fn with_room_for_fans(members: &[Member], order: &[usize], pitches: &[f64], centerline: &[Point]) -> Vec<Point> {
+    let half = pitches.iter().sum::<f64>() / 2.;
+    let lanes: Vec<f64> = std::iter::once(half)
+        .chain(pitches.iter().scan(half, |left, pitch| {
+            *left -= pitch;
+            Some(*left)
+        }))
+        .collect();
+    let mut line = centerline.to_vec();
+    let last = line.len() - 1;
+    // Seen from the end, the lanes lie on the other side of the line.
+    for (from, towards, side) in [(0, 1, 1.), (last, last - 1, -1.)] {
+        let onward = geometry::direction(line[from], line[towards]);
+        let place = |member: &Member| if from == 0 { Some(member.start) } else { member.end };
+        let needed = order
+            .iter()
+            .zip(&lanes)
+            .filter_map(|(member, lane)| {
+                let at = place(&members[*member])?;
+                let ahead = geometry::dot(onward, ((at.x_nm - line[from].x_nm) as f64, (at.y_nm - line[from].y_nm) as f64));
+                Some(ahead + (lateral(line[from], onward, at) as f64 - side * lane).abs())
+            })
+            .fold(0., f64::max);
+        if needed > 0. && needed + FAN_REST_NM < geometry::distance(line[from], line[towards]) {
+            line[from] = geometry::along(line[from], onward, (needed + FAN_REST_NM).ceil() as i64);
+        }
+    }
+    line
 }
 
 /// Join every lane to its member's start and end, taking each 45° leg next to the start or end,
