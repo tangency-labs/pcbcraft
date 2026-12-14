@@ -28,9 +28,9 @@ and is one undo step.
 ```
 
 `board` or `sheet` says where the comment is. Both can be left out when the project has one
-sheet and the comment is on it. `text` is 1 to 4000 characters and may have line
-breaks. `author` is a name of up to 100 characters. It is stored as given and not checked
-against any account.
+sheet and the comment is on it. `text` is 1 to 4000 characters and cannot be blank. Line breaks and
+tabs are kept; other control characters are refused. `author` is a name of 1 to 100 characters on one
+line, without spaces around it or control characters. It is not checked against any account.
 
 `object` names one object:
 
@@ -42,7 +42,8 @@ against any account.
 | | `{"track": "<uuid>"}`, or `arc`, `via` or `zone` |
 
 Leave `object` out to comment on a spot. A spot or a net needs `at`, a point in sheet or
-board coordinates. A net must have a pin or label on the named sheet. For other objects `at` is optional.
+board coordinates. A net must have a pin, label or sheet
+pin on the named sheet, or a pad or a via assignment on the named board. For other objects `at` is optional.
 
 `comment.list` gives each comment's `text`, `author`, `created`, `resolved` state, `replies`
 and `object`, and:
@@ -50,8 +51,8 @@ and `object`, and:
 - `place`: the sheet or board. A symbol that moved to another sheet takes its comments along;
 - `at`: where the object is now. A track is marked at its middle and a zone at its first
   corner;
-- `exists`: false when the object, or its sheet or board, has been deleted. The comment
-  stays, and `at` is then the point where it was written.
+- `exists`: false when the object, or its sheet or board, has been deleted, and when a net has left
+  that sheet or board. The comment stays, and `place` and `at` then say where it was written.
 
 `project.inspect` gives the number of open and resolved comments in `review_comments`.
 
@@ -71,7 +72,10 @@ Builds that do not know the format report a newer project instead of dropping th
 In a project that never had comments, a `comments` folder belongs to you: its files are left alone,
 and the first comment is not saved while a file there has a comment's name.
 
-A project holds at most 1000 comments, 100 replies each and 4 MiB together. The limits also apply to
+A project holds at most 1000 comments, 100 replies each and 4 MiB together. The 4 MiB are measured on
+the comments as PCBCraft writes them, with resolved ones counted as if they were open, not on the
+files as they are on disk. Comments also count towards the size limits of the whole project, and an edit that
+would put the project over those is refused. The limits also apply to
 comments that Git brought together: two branches can merge without a conflict and still have too many
 in total, and the project then does not open. Remove comment files in Git until it is within both limits.
 

@@ -326,6 +326,63 @@ fn a_net_comment_needs_a_sheet_with_that_net() {
     run(&mut session, ADD, request(sheet)).unwrap();
 }
 
+/// A net stays where its members are. Once its parts are on another sheet, a comment on the old
+/// sheet keeps its place and point but no longer counts as on an object.
+#[test]
+fn a_net_comment_stays_behind_when_its_net_leaves_the_sheet() {
+    let mut session = fixture();
+    let project = session.snapshot().unwrap();
+    let sheet = project.sheet_target().sheet;
+    let net = project.net_registry.records.iter().find(|record| matches!(record.state, crate::nets::State::Active {})).unwrap().id;
+    let spot = Point { x_nm: 3_000_000, y_nm: 4_000_000 };
+    let id = add(&mut session, json!({"sheet":sheet,"object":{"net":net},"at":spot}));
+    let stored = session.snapshot().unwrap().review_comments()[&id.parse::<Uuid>().unwrap()].clone();
+    assert!(session.snapshot().unwrap().locate_comment(&stored.anchor).exists);
+    let mut without = session.snapshot().unwrap().as_ref().clone();
+    let drawing = &mut Arc::make_mut(&mut without.sheets)[0];
+    Arc::make_mut(&mut drawing.symbols).clear();
+    let location = without.locate_comment(&stored.anchor);
+    assert_eq!((location.place, location.at, location.exists), (Place::Sheet(sheet), spot, false));
+}
+
+/// A comment on a pin that is gone names the sheet and point where it was written.
+#[test]
+fn a_comment_on_a_deleted_pin_keeps_its_place() {
+    let mut session = fixture();
+    let project = session.snapshot().unwrap();
+    let (sheet, symbol) = (project.sheet_target().sheet, project.symbols()[0].id());
+    let id = add(&mut session, json!({"object":{"pin":{"symbol":symbol,"terminal":"1"}}}));
+    let mut anchor = session.snapshot().unwrap().review_comments()[&id.parse::<Uuid>().unwrap()].anchor.clone();
+    let Some(Object::Pin(pin)) = &mut anchor.object else { panic!("{anchor:?}") };
+    pin.terminal = "99".into();
+    let location = session.snapshot().unwrap().locate_comment(&anchor);
+    assert_eq!((location.place, location.at, location.exists), (Place::Sheet(sheet), anchor.at, false));
+}
+
+/// Dates are those of the calendar, leap years included.
+#[test]
+fn comment_times_are_real_dates() {
+    for time in ["2026-12-14T23:59:59Z", "2024-02-29T00:00:00Z", "2000-02-29T00:00:00Z"] {
+        assert!(is_utc_time(time), "{time}");
+    }
+    for time in [
+        "2026-02-30T12:00:00Z",
+        "2026-02-29T12:00:00Z",
+        "1900-02-29T12:00:00Z",
+        "2026-13-01T12:00:00Z",
+        "2026-00-10T12:00:00Z",
+        "2026-04-31T12:00:00Z",
+        "2026-04-00T12:00:00Z",
+        "2026-04-01T24:00:00Z",
+        "2026-04-01T12:60:00Z",
+        "2026-04-01T12:00:60Z",
+        "2026-04-01T12:00:00",
+        "2026-04-é1T12:00:0Z",
+    ] {
+        assert!(!is_utc_time(time), "{time}");
+    }
+}
+
 /// A resolved comment counts as large as it is when open, so one at the size limit can be reopened.
 #[test]
 fn resolving_a_comment_does_not_make_room() {
@@ -377,6 +434,7 @@ fn bad_requests_change_nothing() {
         (json!({"object":{"symbol":"symbol-999"}}), ErrorCode::NotFound),
         (json!({"object":{"symbol":"symbol-01"}}), ErrorCode::InvalidParams),
         (json!({"board":board,"object":{"track":missing}}), ErrorCode::NotFound),
+        (json!({"board":board,"object":{"net":missing},"at":at}), ErrorCode::NotFound),
         (json!({"board":missing,"at":at}), ErrorCode::NotFound),
         (json!({"at":at,"text":"  "}), ErrorCode::InvalidParams),
         (json!({"at":at,"text":"x".repeat(MAX_TEXT + 1)}), ErrorCode::InvalidParams),

@@ -81,8 +81,9 @@ pub(crate) const ALTERNATES_PROJECT_FORMAT: &str = "pcbcraft-project/76";
 /// Project/76 with every one of its records optional, alternate parts included, plus the required
 /// `page_references` setting. Written only while page references are shown, so other projects keep their header.
 pub const PAGE_REFERENCE_PROJECT_FORMAT: &str = "pcbcraft-project/78";
-/// Project/78 with `page_references` optional as well, plus review comments. Written only while the
-/// project has comments, so earlier readers report a newer file instead of dropping them.
+/// Project/78 with `page_references` optional as well, plus review comments. Written from the first
+/// comment on, also after the last one is deleted, because the project then still owns its
+/// `comments` folder. Earlier readers report a newer file instead of dropping the comments.
 pub(crate) const COMMENT_PROJECT_FORMAT: &str = "pcbcraft-project/79";
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
