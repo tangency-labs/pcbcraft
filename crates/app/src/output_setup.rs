@@ -477,8 +477,9 @@ impl PcbApp {
     /// `pcb.export_assembly_drawing` command, with the chosen notes layer and build, then hand the PDF to
     /// the export slot. A refusal returns the engine's reason; nothing is saved or edited.
     fn generate_assembly_drawing(&mut self, ctx: &Context, draft: &Draft) -> Result<(), String> {
-        let board = self.session.project().and_then(|project| project.board_view(draft.board)).ok_or("The board is no longer available.")?;
-        let variant = draft.build.map(|id| board.project().usable_variant(id)).transpose().map_err(|error| error.to_string())?;
+        let project = self.session.project().ok_or("No project is open.")?;
+        let board = project.board_view(draft.board).ok_or("The board is no longer available.")?;
+        let variant = draft.build.map(|id| project.usable_variant(id)).transpose().map_err(|error| error.to_string())?;
         let drawing = board.assembly_drawing(draft.notes, variant).map_err(|error| error.to_string())?;
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.file_notice = None;
