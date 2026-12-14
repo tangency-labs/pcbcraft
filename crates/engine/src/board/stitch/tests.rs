@@ -248,7 +248,7 @@ fn stitch_groups_coexist_with_zone_holes() {
     run(
         &mut s,
         crate::board::zones::ADD_ZONE,
-        json!({"layer": copper, "points": outer, "holes": [hole], "target": {"kind": "derived", "anchor": nets["nets"][0]["anchor"]}}),
+        json!({"layer": copper, "points": outer, "holes": [hole], "options": crate::board::zones::Options::default(), "target": {"kind": "derived", "anchor": nets["nets"][0]["anchor"]}}),
     )
     .unwrap();
     let with_zone_hole = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -284,7 +284,7 @@ fn add_multi_layer_zone(s: &mut Session) -> Uuid {
     run(
         s,
         crate::board::zones::ADD_ZONE,
-        json!({"layers": copper, "points": outer, "target": {"kind": "derived", "anchor": nets["nets"][0]["anchor"]}}),
+        json!({"layers": copper, "points": outer, "options": crate::board::zones::Options::default(), "target": {"kind": "derived", "anchor": nets["nets"][0]["anchor"]}}),
     )
     .unwrap();
     s.project().unwrap().board.zones.iter().find(|zone| !before.contains(&zone.id)).unwrap().id

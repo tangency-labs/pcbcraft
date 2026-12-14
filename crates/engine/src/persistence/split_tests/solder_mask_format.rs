@@ -201,7 +201,11 @@ fn curved_drawing_keeps_a_multi_layer_zone_in_format_85() {
     copper.sort();
     let anchor = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
     let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":5_000_000},{"x_nm":0,"y_nm":5_000_000}]);
-    apply(&mut s, ADD_ZONE, json!({"layer":copper[0],"points":points,"target":{"kind":"derived","anchor":anchor}}));
+    apply(
+        &mut s,
+        ADD_ZONE,
+        json!({"layer":copper[0],"points":points,"options":crate::board::zones::Options::default(),"target":{"kind":"derived","anchor":anchor}}),
+    );
     let zone = s.project().unwrap().board.zones[0].id;
     apply(&mut s, SET_ZONE, json!({"zone":zone,"layers":copper}));
     assert_eq!(board_format(&documents(&s)), "pcbcraft-board/70");
@@ -271,7 +275,11 @@ fn curved_outline_with_a_multi_layer_minimum_width_zone_round_trips_in_format_85
 
     let anchor = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
     let points = json!([{"x_nm":5_000_000,"y_nm":-2_000_000},{"x_nm":9_000_000,"y_nm":-2_000_000},{"x_nm":9_000_000,"y_nm":2_000_000},{"x_nm":5_000_000,"y_nm":2_000_000}]);
-    apply(&mut s, ADD_ZONE, json!({"layer":copper[0],"points":points,"target":{"kind":"derived","anchor":anchor}}));
+    apply(
+        &mut s,
+        ADD_ZONE,
+        json!({"layer":copper[0],"points":points,"options":crate::board::zones::Options::default(),"target":{"kind":"derived","anchor":anchor}}),
+    );
     let zone = s.project().unwrap().board.zones[0].clone();
     let options = crate::board::zones::Options { min_width_nm: 150_000, ..zone.options.clone() };
     apply(&mut s, SET_ZONE, json!({"zone":zone.id,"layers":copper,"options":options}));
@@ -321,7 +329,11 @@ fn curved_outline_with_a_zone_island_area_limit_round_trips_in_format_85() {
     };
     let anchor = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
     let points = json!([{"x_nm":5_000_000,"y_nm":-2_000_000},{"x_nm":9_000_000,"y_nm":-2_000_000},{"x_nm":9_000_000,"y_nm":2_000_000},{"x_nm":5_000_000,"y_nm":2_000_000}]);
-    apply(&mut s, ADD_ZONE, json!({"layer":copper,"points":points,"target":{"kind":"derived","anchor":anchor}}));
+    apply(
+        &mut s,
+        ADD_ZONE,
+        json!({"layer":copper,"points":points,"options":crate::board::zones::Options::default(),"target":{"kind":"derived","anchor":anchor}}),
+    );
     let zone = s.project().unwrap().board.zones[0].clone();
     let limited = crate::board::zones::Options {
         min_unconnected_island_area_nm2: 2_000_000_000_000,
