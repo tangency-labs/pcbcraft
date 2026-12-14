@@ -611,7 +611,7 @@ fn straightening_leaves_length_matched_paths_alone() {
 #[test]
 fn straightening_leaves_an_ambiguous_path_alone() {
     use crate::board::route_length::signal_path::tests::{chain_fixture, netted_pad, pad_on, resistor, route_u};
-    let links = [((0, "2"), (1, "1")), ((1, "2"), (2, "1")), ((2, "2"), (3, "1")), ((0, "2"), (4, "1")), ((1, "2"), (4, "2")), ((5, "2"), (6, "1"))];
+    let links = [((0, "2"), (1, "1")), ((1, "2"), (2, "1")), ((2, "2"), (3, "1")), ((5, "2"), (6, "1"))];
     let (mut session, footprints) = chain_fixture(&vec![resistor(); 7], &links);
     let pad = |index: usize| netted_pad(&session, &footprints[index]);
     let ends = (pad(0).0, pad(3).0);
@@ -627,8 +627,24 @@ fn straightening_leaves_an_ambiguous_path_alone() {
         session.execute(crate::STRAIGHTEN_TRACKS, &params).unwrap()["straighten_tracks"].clone()
     };
     assert_eq!(straighten(&mut session)["changed"], true);
-    let params = json!({"expected_revision":session.revision(),"name":"TX","members":[path(&ends),path(&other)],
-        "reference":null,"tolerance":{"kind":"absolute","length_nm":1_000_000}});
-    session.execute(CREATE, &params).unwrap();
-    assert_eq!(straighten(&mut session)["skipped"], json!([{"reason":"length_matched","tracks":tracks}]));
+    let create = |session: &mut Session, name: &str| {
+        let params = json!({"expected_revision":session.revision(),"name":name,"members":[path(&ends),path(&other)],
+            "reference":null,"tolerance":{"kind":"absolute","length_nm":1_000_000}});
+        session.execute(CREATE, &params)
+    };
+    create(&mut session, "TX").unwrap();
+    let skipped = json!([{"reason":"length_matched","tracks":tracks}]);
+    assert_eq!(straighten(&mut session)["skipped"], skipped);
+
+    // A part in parallel with the second one gives the pair two possible chains.
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    for (from, to) in [((0, "2"), (4, "1")), ((1, "2"), (4, "2"))] {
+        let params = json!({"from":{"symbol":symbols[from.0],"terminal":from.1},"to":{"symbol":symbols[to.0],"terminal":to.1},
+            "expected_revision":session.revision()});
+        session.apply(CONNECT_PINS, &params).unwrap();
+    }
+    crate::board::drc::short_tests::accept_update(&mut session);
+    let error = create(&mut session, "RX").unwrap_err().to_string();
+    assert!(error.contains("more than one chain"), "{error}");
+    assert_eq!(straighten(&mut session)["skipped"], skipped);
 }

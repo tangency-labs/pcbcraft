@@ -310,7 +310,7 @@ fn the_selection_is_checked() {
         (json!({}), "either tracks or target"),
         (json!({"tracks":tracks,"target":target}), "either tracks or target"),
         (json!({"tracks":[]}), "unique"),
-        (json!({"tracks":[Uuid::from_u128(7)]}), "00000000-0000-0000-0000-000000000007"),
+        (json!({"tracks":[Uuid::from_u128(7)]}), "existing board items"),
         (json!({"tracks":tracks,"dry_run":"yes"}), "dry_run"),
     ] {
         params["expected_revision"] = json!(revision);
