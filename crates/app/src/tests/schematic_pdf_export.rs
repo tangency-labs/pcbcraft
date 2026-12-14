@@ -46,7 +46,7 @@ fn the_file_menu_exports_all_sheets_or_the_open_one() {
     assert!(h.state().fabrication_exports.captured_file.is_none());
 
     let revision = h.state().session.revision();
-    h.state_mut().run(pcbcraft_engine::CREATE_SHEET, &json!({"name":"Inputs","expected_revision":revision}));
+    h.state_mut().run(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Inputs","expected_revision":revision}));
     h.run();
     let expected = command(&mut h, json!({}));
     click(&mut h, "File");
@@ -56,7 +56,7 @@ fn the_file_menu_exports_all_sheets_or_the_open_one() {
     assert_eq!(saved(&mut h), expected);
     assert!(h.query_by_label("Saved schematic PDF").is_some(), "the status bar names the saved file");
 
-    let open = h.state().views.active.snapshot(&h.state().session).unwrap().sheet_target().sheet;
+    let open = h.state().views.active.snapshot(&h.state().session).unwrap().sheet_target().id();
     let expected = command(&mut h, json!({"sheet":open,"style":"color"}));
     h.state_mut().open_schematic_pdf();
     let Dialog::SchematicPdf(edit) = &mut h.state_mut().dialog else { panic!("the form is open") };
