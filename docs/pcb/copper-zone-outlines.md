@@ -158,7 +158,7 @@ leave square openings:
 - **Hatch gap** is the side of one opening.
 - **Hatch angle** turns the grid counterclockwise, from 0 to under 90 degrees.
 
-A solid border one line wide follows the edge of the zone and every clearance in it, and surrounds the
+A solid border one line wide, or up to 3 µm wider, follows the edge of the zone and every clearance in it, and surrounds the
 zone's own pads and vias, so no line ends free. An opening that a border leaves with less than 15% of
 its area is filled. One that the border leaves with an edge too short for a Gerber file is cut up to
 0.04 mm smaller on each side, or filled. Hatching only removes copper from a finished solid fill and never divides an

@@ -5,7 +5,7 @@
 //! openings. Copper of the zone's own pads and vias gets the same solid collar. The copper is
 //! therefore nowhere narrower than a line because of the hatch, and an island stays in one piece.
 
-use super::{clip, region};
+use super::{clip, keep_away, region};
 use crate::board::{fabrication::check_pour_island, geometry::Contour, origin::Frame, zones::Hatch};
 use pcbcraft_geometry::planar::{Operation, Regions};
 use std::sync::atomic::AtomicBool;
@@ -97,7 +97,8 @@ fn writable(opening: &Regions) -> bool {
 /// partly hatched copper is returned.
 pub(super) fn cut(island: &Regions, hatch: Hatch, contacts: &[&Contour], canceled: Option<&AtomicBool>) -> Result<Regions, String> {
     let kernel = |error: pcbcraft_geometry::GeometryError| format!("hatch: {error}");
-    let mut core = island.offset_line_arc(-hatch.line_width_nm).map_err(kernel)?;
+    // The border is a few micrometres wider where the kernel refuses the exact width.
+    let mut core = keep_away(island, -hatch.line_width_nm)?;
     for contact in contacts {
         super::check_cancel(canceled)?;
         let Some(bounds) = core.bounds_nm() else { break };
