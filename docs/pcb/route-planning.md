@@ -601,7 +601,8 @@ route, and the command turns it into two coupled tracks and checks them.
   the last vertex ends both tracks on their vias, ready to continue on that layer, and cannot be
   combined with end pads. Start pads need copper on `layer`, end pads on the last change's
   layer. `via_diameter_nm` and `via_drill_nm` set the via size; omitted, they come from the net
-  class at the start pads (the larger of the two members'), else the board's preferred via.
+  class at the start pads: the larger of the two members' preferences, adjusted where needed to the
+  limits that both share. Without a class it is the board's preferred via.
   The board models through vias only, which span every copper layer; blind, buried and micro
   vias are not offered yet.
 
