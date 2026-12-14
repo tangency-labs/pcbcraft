@@ -234,7 +234,8 @@ async fn remove_redundant_loops_async(
             continue;
         }
 
-        let pour_items = pours.old_items_in_pours_async(&candidate, &lands, &strands, &island_lands, &island_tracks, &island_vias, &added).await;
+        let strands_here: Vec<_> = island_tracks.iter().filter_map(|&ti| strands.get(ti)).collect();
+        let pour_items = pours.old_items_in_pours_async(&candidate, &lands, &island_lands, &strands_here, &island_vias, &added).await;
         let ctx = IslandContext {
             lands: &lands,
             tracks: &strands,
@@ -752,9 +753,8 @@ impl PourScan {
         &mut self,
         project: &Project,
         lands: &[Land],
-        strands: &[Strand<'_>],
         island_lands: &[usize],
-        island_tracks: &[usize],
+        island_tracks: &[&Strand<'_>],
         island_vias: &[usize],
         added: &BTreeSet<Uuid>,
     ) -> BTreeSet<Uuid> {
@@ -763,7 +763,7 @@ impl PourScan {
         if zones.is_empty() {
             return touching;
         }
-        let tracks = island_tracks.iter().filter_map(|&ti| strands.get(ti)).map(|strand| (strand.id(), Some(strand.layer()), strand.contour()));
+        let tracks = island_tracks.iter().map(|strand| (strand.id(), Some(strand.layer()), strand.contour()));
         let vias = island_vias
             .iter()
             .filter_map(|&vi| project.board.vias.get(vi))
