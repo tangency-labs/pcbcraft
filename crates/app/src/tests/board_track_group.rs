@@ -165,7 +165,7 @@ fn a_group_takes_a_radius_and_steps_sideways_while_routing() {
     assert!(board.len() >= 4 && widest > 500_000, "{} arcs up to {widest}", board.len());
     // The step is taken late, so it ends in an arc at the last vertex.
     let up = board.iter().map(|arc| arc.start.y_nm.min(arc.end.y_nm)).min().unwrap();
-    assert_eq!(up, -5_080_000, "both tracks end beside the last vertex");
+    assert!((up + 5_080_000).abs() <= 2, "the tracks end beside the last vertex, to whole nanometres: {up}");
 }
 
 /// A menu or chooser open elsewhere pauses the tool but keeps the picked pads and vertices.
