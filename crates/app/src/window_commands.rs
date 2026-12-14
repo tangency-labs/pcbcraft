@@ -402,6 +402,7 @@ mod live {
                                     "duplicate",
                                     "paste",
                                     "array",
+                                    "circular_array",
                                     "metadata",
                                     "set_simulation_parameters",
                                     "set_user_artwork",
