@@ -124,3 +124,18 @@ fn sheet_paper_and_frame_are_shown_and_edited_in_properties() {
     }
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()), "three picks undo in three steps");
 }
+
+/// Page references are chosen in Properties, shown on the canvas and turned off again there.
+#[test]
+fn page_references_are_chosen_in_properties() {
+    let mut h = fixture();
+    // The group is below the sheet's parameters.
+    h.get_by_role_and_label(Role::ComboBox, "At labels").scroll_to_me();
+    h.run();
+    let revision = h.state().session.revision();
+    choose(&mut h, "At labels", "Up to 3 places");
+    let limit = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().page_reference_settings().map(|settings| settings.limit);
+    assert_eq!((limit(&h), h.state().session.revision()), (Some(3), revision + 1));
+    choose(&mut h, "At labels", "Off");
+    assert_eq!((limit(&h), h.state().session.revision()), (None, revision + 2));
+}

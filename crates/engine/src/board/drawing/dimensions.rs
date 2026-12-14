@@ -275,7 +275,7 @@ fn validate_against_others(before: &[Point], after: &[Point], others: &super::co
 
 /// Whether the straight segment `a`-`b` touches or crosses edge `index` of `drawing`, following the
 /// edge's arc when it has one.
-fn meets_edge(a: Point, b: Point, drawing: &Drawing, index: usize) -> bool {
+pub(in crate::board) fn meets_edge(a: Point, b: Point, drawing: &Drawing, index: usize) -> bool {
     let (start, end) = (drawing.points[index], drawing.points[(index + 1) % drawing.points.len()]);
     match drawing.arcs.iter().find(|arc| arc.edge == index) {
         Some(arc) => segment_meets_arc(a, b, ArcEdge { center: arc.center, start, end, direction: arc.direction }),
@@ -331,7 +331,7 @@ pub(crate) fn plan_outline_dimension(
         .position(|item| item.id == drawing_id)
         .ok_or_else(|| CommandError::NotFound(format!("Unknown board drawing {drawing_id}.")))?;
     let drawing = &data.items[index];
-    if drawing.text.is_some() {
+    if drawing.is_anchored() {
         return Err(CommandError::InvalidParams(format!("Text drawing {drawing_id} has no outline dimensions.")));
     }
     if !drawing.arcs.is_empty() {

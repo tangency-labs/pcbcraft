@@ -256,7 +256,7 @@ fn saved_mask_rule_round_trips_and_unset_keeps_bytes() {
     let start = plain_text.find("pcbcraft-board/").unwrap();
     let end = start + plain_text[start..].find('"').unwrap();
     relabelled.insert(path.clone(), format!("{}pcbcraft-board/88{}", &plain_text[..start], &plain_text[end..]).into_bytes());
-    assert!(decode_documents(&relabelled).unwrap_err().contains("that format requires one"));
+    assert!(decode_documents(&relabelled).unwrap_err().contains("pcbcraft-board/88 requires one"));
     for mask in ["\"solder_mask\":{}", "\"solder_mask\":null", "\"solder_mask\":{\"min_mask_sliver_nm\":-5}"] {
         let mut documents = saved.clone();
         documents.insert(path.clone(), text.replace(authored, mask).into_bytes());
@@ -323,6 +323,41 @@ fn silkscreen_clearance_includes_open_via_faces() {
     }
 }
 
+/// A code is checked square by square like other legend, and its board format also carries the
+/// mask rule, which keeps its own format once the code is gone.
+#[test]
+fn a_code_over_an_open_via_is_found_and_shares_the_mask_rule_format() {
+    let mut s = two_layers();
+    let via = via(&mut s, 10 * MM, 10 * MM);
+    open_vias(&mut s);
+    set_rules(&mut s, json!(Values::default()), Some(json!({"min_mask_sliver_nm":100_000}))).unwrap();
+    let ruled = encode_documents(s.snapshot().unwrap()).unwrap();
+    let layer = view(&s)
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Silkscreen && layer.side == Some(crate::board::setup::Side::Front))
+        .unwrap()
+        .id;
+    let code = json!({"symbology":"qr","content":"A1","module_nm":300_000});
+    s.apply(
+        ADD_DRAWING,
+        &json!({"layer":layer,"points":[{"x_nm":10 * MM,"y_nm":10 * MM}],"closed":false,"code":code,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let id = view(&s).drawings().iter().find(|drawing| drawing.code.is_some()).unwrap().id.to_string();
+    let report = s.check_design(&json!({})).unwrap();
+    let found = findings(&report, "silkscreen_clearance");
+    assert_eq!(found.len(), 1, "{report:#}");
+    assert!(found[0]["items"].as_array().unwrap().iter().all(|item| *item == json!(via) || *item == json!(id)));
+    assert_job_matches(&s, &json!({}));
+
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(String::from_utf8_lossy(&saved[&crate::persistence::test_board_path(&saved)]).contains("pcbcraft-board/91"));
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    s.apply(crate::board::drawing::DELETE_DRAWING, &json!({"drawing":id,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), ruled);
+}
+
 /// A board whose pad overrides were all reset keeps format 60. The mask rule's format records
 /// that, so clearing the rule after a reopen restores the format-60 bytes.
 #[test]
@@ -343,6 +378,26 @@ fn a_mask_rule_keeps_the_pad_override_marker_across_a_reopen() {
     let mut s = Session::default();
     s.open_snapshot(reopened);
     set_rules(&mut s, json!(Values::default()), Some(json!({}))).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), flagged);
+}
+
+/// The same marker survives while a code selects the board format.
+#[test]
+fn a_code_keeps_the_pad_override_marker_across_a_reopen() {
+    let mut s = two_layers();
+    let mut project = (*s.snapshot().unwrap()).clone();
+    std::sync::Arc::make_mut(&mut project.board).pad_override_format = true;
+    s.open_snapshot(std::sync::Arc::new(project));
+    let flagged = encode_documents(s.snapshot().unwrap()).unwrap();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Silkscreen).unwrap().id;
+    let code = json!({"symbology":"qr","content":"A1","module_nm":300_000});
+    let at = json!([{"x_nm":10 * MM,"y_nm":10 * MM}]);
+    s.apply(ADD_DRAWING, &json!({"layer":layer,"points":at,"closed":false,"code":code,"expected_revision":s.revision()})).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut s = Session::default();
+    s.open_snapshot(decode_documents(&saved).unwrap());
+    let id = view(&s).drawings().iter().find(|drawing| drawing.code.is_some()).unwrap().id;
+    s.apply(crate::board::drawing::DELETE_DRAWING, &json!({"drawing":id,"expected_revision":s.revision()})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), flagged);
 }
 
