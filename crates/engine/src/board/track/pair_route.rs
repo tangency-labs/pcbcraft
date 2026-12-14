@@ -134,10 +134,11 @@ fn pad_on_net(
         .find(|footprint| footprint.id == footprint_id)
         .ok_or_else(|| CommandError::NotFound(format!("{key}: unknown footprint {footprint_id}")))?;
     let reference = if footprint.reference.is_empty() { footprint_id.to_owned() } else { footprint.reference.to_string() };
-    let pad = footprint
-        .pads
-        .iter()
-        .find(|pad| pad.number == number)
+    // A footprint can repeat a number, so the land on the route's layer goes first.
+    let named = || footprint.pads.iter().filter(|pad| pad.number == number);
+    let pad = named()
+        .find(|pad| pad.contact_on(layer).is_some())
+        .or_else(|| named().next())
         .ok_or_else(|| CommandError::NotFound(format!("{key}: {reference} has no pad {number}")))?;
     let object = query
         .objects()
@@ -533,14 +534,17 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     }
 
     // Via sizes, and how far each track steps out to its via so that the vias are at least a
-    // via diameter plus the clearance between the nets apart, centre to centre.
+    // via diameter plus the clearance between the nets apart, centre to centre, and their drills at
+    // least the board's hole spacing.
     let pitch_nm = gap_nm + width_nm;
     let (via_diameter_nm, via_drill_nm) = if changes.is_empty() {
         (0, 0)
     } else {
         via_sizes(view, params, (rules.preferred_via_diameter_nm, rules.preferred_via_drill_nm), layer, [members[0].start.0, members[1].start.0])?
     };
-    let spread_nm = if changes.is_empty() { 0 } else { ((via_diameter_nm + between - pitch_nm) as f64 / 2.).ceil().max(0.) as i64 };
+    let drill_pitch_nm = via_drill_nm + source.effective.hole_spacing.hole_to_hole_nm.unwrap_or(0);
+    let via_pitch_nm = (via_diameter_nm + between).max(drill_pitch_nm);
+    let spread_nm = if changes.is_empty() { 0 } else { ((via_pitch_nm - pitch_nm) as f64 / 2.).ceil().max(0.) as i64 };
 
     // The sections between via pairs, each trimmed by `spread` at a via pair so its tracks can
     // step out to the vias and back in at 45°.
@@ -565,7 +569,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             if trims > 0 && length < (trims * spread_nm + 6) as f64 {
                 let at = numbers[if segment == 0 && from_via.is_some() { first } else { end }];
                 return Err(CommandError::InvalidParams(format!(
-                    "the via pair at centerline point {at} needs {spread_nm} nm of straight centerline on each side to step the tracks out to its {} nm via pitch (a {via_diameter_nm} nm via plus the {between} nm clearance), but segment {} is only {} nm; lengthen the segment, use smaller vias or widen the gap",
+                    "the via pair at centerline point {at} needs {spread_nm} nm of straight centerline on each side to step the tracks out to its {} nm via pitch ({via_diameter_nm} nm vias, {between} nm clearance, {drill_pitch_nm} nm between drill centres), but segment {} is only {} nm; lengthen the segment, use smaller vias or widen the gap",
                     pitch_nm + 2 * spread_nm,
                     numbers[vertices[segment]],
                     length.round() as i64
@@ -681,15 +685,17 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         });
     }
     let via_key = |via: usize| format!("the via pair at centerline point {}", numbers[via_pairs[via].at]);
-    let hole_spacing_nm = source.effective.hole_spacing.hole_to_hole_nm.unwrap_or(0);
-    for pair in via_pairs.windows(2) {
-        let apart = (0..2).map(|side| geometry::distance(pair[0].centers[side], pair[1].centers[side])).fold(f64::INFINITY, f64::min);
-        let needed = via_drill_nm + hole_spacing_nm;
-        if apart < needed as f64 {
-            return Err(CommandError::InvalidParams(format!(
-                "the via pairs at centerline points {} and {} are {apart:.0} nm apart, so their {via_drill_nm} nm drills would overlap or come too close; place them at least {needed} nm apart",
-                numbers[pair[0].at], numbers[pair[1].at]
-            )));
+    // A later via pair can come back to any earlier one, so all of them are compared.
+    for (index, first) in via_pairs.iter().enumerate() {
+        for second in &via_pairs[index + 1..] {
+            let between_drills = first.centers.iter().flat_map(|a| second.centers.iter().map(|b| geometry::distance(*a, *b)));
+            let apart = between_drills.fold(f64::INFINITY, f64::min);
+            if apart < drill_pitch_nm as f64 {
+                return Err(CommandError::InvalidParams(format!(
+                    "the via pairs at centerline points {} and {} are {apart:.0} nm apart, so their {via_drill_nm} nm drills would overlap or come too close; place them at least {drill_pitch_nm} nm apart",
+                    numbers[first.at], numbers[second.at]
+                )));
+            }
         }
     }
 

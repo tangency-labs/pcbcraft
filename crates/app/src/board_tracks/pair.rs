@@ -1074,7 +1074,9 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     }
     if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {
         let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
-        state.pair.target = Some(target_at(pointer, camera, rect, view, draft, snap_to_grid).0);
+        // A click on a pair pad whose partner cannot be found is refused, so nothing is previewed there.
+        let (target, refusal) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
+        state.pair.target = Some(target).filter(|_| refusal.is_none());
     }
     let pair = &state.pair;
     let Some(params) = pair.target.as_ref().and_then(|target| params(draft, target, pair.style(), view.target.board, true)) else {

@@ -870,6 +870,40 @@ fn refuses_via_pairs_whose_drills_overlap() {
     attempt(2 * MM).unwrap();
 }
 
+/// A layer change that comes back to an earlier one is checked against it as well, not only against the
+/// one before it.
+#[test]
+fn refuses_drills_that_overlap_farther_along_the_route() {
+    let mut f = fixture();
+    let copper = copper_layers(&f.s);
+    let (front, back) = (copper[0], copper[1]);
+    let mm = |x: i64, y: i64| p(x * 100_000, y * 100_000);
+    let line = [mm(70, 60), mm(120, 60), mm(200, 60), mm(240, 60), mm(240, 140), mm(109, 140), mm(109, 72)];
+    let mut params = with_changes(&f, &line, json!([change(1, back), change(2, front), change(6, back)]), false);
+    params["gap_nm"] = json!(2 * MM);
+    params["dry_run"] = json!(true);
+    let error = route(&mut f.s, params).unwrap_err();
+    assert!(error.contains("points 1 and 6") && error.contains("drills"), "{error}");
+}
+
+/// The two vias of a pair move apart until their drills keep the board's hole spacing.
+#[test]
+fn a_via_pair_keeps_the_hole_spacing() {
+    let mut f = fixture();
+    let back = copper_layers(&f.s)[1];
+    let line = [p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(18 * MM, 6 * MM)];
+    let mut params = with_changes(&f, &line, json!([change(1, back)]), false);
+    params["dry_run"] = json!(true);
+    let pitch = |reply: Value| reply["route_pair"]["vias"][0]["pitch_nm"].as_i64().unwrap();
+    let close = pitch(route(&mut f.s, params.clone()).unwrap());
+    assert!(close < MM, "{close}");
+    let (board, rules) = (view(&f.s).target.board, view(&f.s).effective_rules().values);
+    apply(&mut f.s, crate::board::rules::SET_RULES, json!({"board":board,"rules":rules,"hole_spacing":{"hole_to_hole_nm":MM}}));
+    params["expected_revision"] = json!(f.s.revision());
+    let apart = pitch(route(&mut f.s, params).unwrap());
+    assert!((MM + DEFAULT_VIA_DRILL_NM..=MM + DEFAULT_VIA_DRILL_NM + 2).contains(&apart), "{apart}");
+}
+
 /// Omitted via sizes are ones that both nets' classes allow, though each class prefers another.
 #[test]
 fn omitted_via_sizes_fit_both_net_classes() {
@@ -951,4 +985,29 @@ fn omitted_via_sizes_fit_a_wide_annular_ring() {
         let report = &reply["route_pair"];
         assert_eq!((&report["via_diameter_nm"], &report["via_drill_nm"]), (&json!(expected.0), &json!(expected.1)), "given {given}");
     }
+}
+
+/// Without a minimum ring the shared drill still stays below the shared diameter.
+#[test]
+fn omitted_via_sizes_leave_a_drill_smaller_than_the_via() {
+    let mut f = fixture();
+    let back = copper_layers(&f.s)[1];
+    let pair = f.s.project().unwrap().differential_pairs()[0].clone();
+    let rules = |most: i64, diameter: i64, drill: i64| {
+        json!({"min_annular_ring_nm":0,"min_via_diameter_nm":200_000,"max_via_diameter_nm":most,"preferred_via_diameter_nm":diameter,
+            "min_via_drill_nm":200_000,"max_via_drill_nm":800_000,"preferred_via_drill_nm":drill})
+    };
+    for (name, net, rules) in [("Small", pair.positive, rules(600_000, 550_000, 300_000)), ("Large", pair.negative, rules(900_000, 800_000, 700_000))]
+    {
+        apply(&mut f.s, crate::net_classes::CREATE, json!({"name":name,"rules":rules}));
+        let project = f.s.project().unwrap();
+        let class = project.net_classes().definitions.iter().find(|definition| definition.name == name).unwrap().id;
+        let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net };
+        apply(&mut f.s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
+    }
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(18 * MM, 6 * MM)]);
+    params["layer_changes"] = json!([change(1, back)]);
+    params["dry_run"] = json!(true);
+    let report = route(&mut f.s, params).unwrap()["route_pair"].clone();
+    assert_eq!((&report["via_diameter_nm"], &report["via_drill_nm"]), (&json!(600_000), &json!(599_999)));
 }
