@@ -282,7 +282,7 @@ fn between(a: Point, b: Point, pointer: Pos2, camera: &Camera, rect: Rect) -> bo
 
 impl OpenGroup {
     /// How new tracks of these widths, in the order of the nets and `gap_nm` apart, meet these ends:
-    /// `Some(0)` when they run straight into them, else the length they need to close up or spread to them.
+    /// the length they need to close up or spread to them and to reach uneven ones, zero when they run straight in.
     /// `None` when the ends lie too far apart for that, or when one of them belongs to an arc, which
     /// a track can only run straight into.
     pub(super) fn fan_nm(&self, widths_nm: &[i64], gap_nm: i64) -> Option<i64> {
@@ -299,10 +299,11 @@ impl OpenGroup {
         let extent = (across.last()?.0 - across.first()?.0) as f64 / scale;
         let off = across.iter().zip(&lanes).map(|((beside, _), at)| (*beside as f64 / scale - (at - lane / 2.)).abs()).fold(0., f64::max);
         let uneven = self.ends.iter().map(|end| -place(*end).0).max()? as f64 / scale;
-        if off <= STRAIGHT_NM && uneven <= self.width_nm as f64 {
-            return Some(0);
+        let off = if off <= STRAIGHT_NM { 0. } else { off };
+        if self.joints.is_none() {
+            return (off == 0. && uneven <= self.width_nm as f64).then_some(0);
         }
-        (self.joints.is_some() && extent <= lane * 3.).then(|| (off + uneven).ceil() as i64)
+        (extent <= lane * 3.).then(|| (off + uneven).ceil() as i64)
     }
 
     /// Where the centerline of the new tracks ends, as for [`OpenPair::middle`].

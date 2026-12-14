@@ -267,10 +267,8 @@ fn a_group_routed_from_both_sides_meets_in_the_middle() {
         assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1), "{case}");
         let met = ends(&h);
         assert_eq!(met.len(), 4, "{case}");
-        let within = if gap_nm == gap { 6 } else { 0 };
         for end in &met {
-            let near = met.iter().filter(|other| (other.x_nm - end.x_nm).abs() <= within && (other.y_nm - end.y_nm).abs() <= within);
-            assert_eq!(near.count(), 2, "{case}: each new track ends on an old one: {met:?}");
+            assert_eq!(met.iter().filter(|other| *other == end).count(), 2, "{case}: each new track ends on an old one: {met:?}");
         }
         h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
         h.run();

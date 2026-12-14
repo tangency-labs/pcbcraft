@@ -29,6 +29,12 @@ pub const ROUTE_BUNDLE: &str = "pcb.route_bundle";
 pub const MAX_NETS: usize = 32;
 /// What a fan leaves of straight track before the bundle, so that rounding never turns it back.
 const FAN_REST_NM: f64 = 100.;
+/// A track at most this far beside a start or end is moved onto it, if it begins or ends within
+/// [`LEVEL_NM`] of it. Two bundles that meet are rounded to whole nanometres on their own, and one of them may
+/// have the wider gaps of rounded bends; a 45° leg of those few nanometres would be no help to anyone.
+const BESIDE_NM: i64 = 200;
+/// See [`BESIDE_NM`].
+const LEVEL_NM: f64 = 1_000.;
 /// How much wider the gaps are when the bends are rounded. Arc centres and ends are whole
 /// nanometres, so two arcs can lie up to about 3 nm nearer each other than planned; without this,
 /// a bundle whose gap equals the clearance could not be rounded.
@@ -353,11 +359,20 @@ fn with_room_for_fans(members: &[Member], order: &[usize], pitches: &[f64], cent
 }
 
 /// Join every lane to its member's start and end, taking each 45° leg next to the start or end,
-/// or next to the bundle where `late` is set for the start side or the end side.
+/// or next to the bundle where `late` is set for the start side or the end side. A lane that runs
+/// straight into its start or end (see [`BESIDE_NM`]) is moved onto it instead.
 fn fan_lanes(members: &[Member], order: &[usize], runs: &[Vec<Point>], late: [bool; 2]) -> Result<Vec<Planned>, Refusal> {
     let mut tracks = Vec::with_capacity(members.len());
     for (lane, (&member, run)) in order.iter().zip(runs).enumerate() {
         let last = run.len() - 1;
+        let mut run = run.clone();
+        for (place, end, next) in [(Some(members[member].start), 0, 1), (members[member].end, last, last - 1)] {
+            if let Some(at) = place.filter(|at| {
+                lateral(run[end], geometry::direction(run[end], run[next]), *at).abs() <= BESIDE_NM && geometry::distance(run[end], *at) <= LEVEL_NM
+            }) {
+                run[end] = at;
+            }
+        }
         let fan = |at: Point, from: Point, next: Point, end: bool| {
             geometry::fan_with(at, from, geometry::direction(from, next), late[usize::from(end)]).ok_or(Refusal::Behind { member, end })
         };
@@ -370,7 +385,7 @@ fn fan_lanes(members: &[Member], order: &[usize], runs: &[Vec<Point>], late: [bo
             }
             None => vec![run[last]],
         };
-        tracks.push((member, Planned { lane, fan_in, run: run.clone(), fan_out }));
+        tracks.push((member, Planned { lane, fan_in, run, fan_out }));
     }
     tracks.sort_by_key(|(member, _)| *member);
     Ok(tracks.into_iter().map(|(_, track)| track).collect())

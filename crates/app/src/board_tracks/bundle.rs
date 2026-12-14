@@ -546,9 +546,11 @@ fn params(tool: &BundleTool, target: &Target, corners: Posture, board: Uuid, dry
     if let Target::Pads(pads) = target {
         params["ends"] = pads.iter().map(Pad::address).collect();
     }
-    // Tracks that run straight into the open ones need no join, which would add a step of a few nanometres.
-    if let Target::Open(group, 1..) = target {
-        params["ends"] = json!(group.joints.as_ref()?);
+    // Without joints, as at an arc, the tracks run straight into the open ones.
+    if let Target::Open(group, _) = target
+        && let Some(joints) = &group.joints
+    {
+        params["ends"] = json!(joints);
     }
     if dry_run {
         params["dry_run"] = json!(true);
