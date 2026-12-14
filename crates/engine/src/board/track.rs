@@ -2028,22 +2028,23 @@ impl Session {
 
     /// Run `pcb.add_tracks` through the shared copper-preparation pipeline and return its
     /// loop-removal diff (and revision), plus the created track and via IDs when published.
-    /// On a dry run, nothing changes and undo is untouched.
+    /// On a dry run, nothing changes and undo is untouched; a route with a corner radius still
+    /// lists its `reduced_corners`.
     pub(crate) fn add_tracks_with_report(&mut self, params: &Value) -> Result<Value, CommandError> {
         let mut job = self.prepare_copper_edit(ADD_TRACKS, params)?;
         while !job.step(usize::MAX) {}
-        let mut prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("copper preparation returned no result".into()))?;
+        let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("copper preparation returned no result".into()))?;
         let board = prepared.source().target().board;
         let dry_run = prepared.dry_run();
         let report = prepared.loop_removal().map(|report| report.report(board, dry_run));
-        let created = prepared.take_created();
+        let created = prepared.created_report();
         self.commit_copper_edit(prepared)?;
         let mut result = match report {
             Some(report) => json!({"revision": self.revision(), "loop_removal": report}),
             None => json!({"revision": self.revision()}),
         };
         if let (Some(created), Some(fields)) = (created, result.as_object_mut()) {
-            fields.extend(created.report());
+            fields.extend(created);
         }
         Ok(result)
     }
@@ -2081,11 +2082,18 @@ impl CreatedCopper {
             fields.insert("replacement_track_ids".into(), json!(self.replacement_tracks));
             if let Some(corners) = &self.corners {
                 fields.insert("arc_ids".into(), json!(corners.arcs.iter().map(|(arc, _)| arc).collect::<Vec<_>>()));
-                let reduced = corners.reduced.iter().map(|(at, radius_nm)| json!({"at": at, "radius_nm": radius_nm}));
-                fields.insert("reduced_corners".into(), reduced.collect());
+            }
+            if let Some(reduced) = self.reduced_corners() {
+                fields.insert("reduced_corners".into(), reduced);
             }
         }
         fields
+    }
+
+    /// The `reduced_corners` of the reply, or `None` for a route without a corner radius.
+    fn reduced_corners(&self) -> Option<Value> {
+        let corners = self.corners.as_ref()?;
+        Some(corners.reduced.iter().map(|(at, radius_nm)| json!({"at": at, "radius_nm": radius_nm})).collect())
     }
 }
 

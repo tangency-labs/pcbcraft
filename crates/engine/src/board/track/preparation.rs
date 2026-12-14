@@ -148,9 +148,15 @@ impl PreparedCopperEdit {
     /// Reply fields naming the tracks and vias `pcb.add_tracks` or `pcb.add_via` adds once this
     /// edit is published: `track_ids` in path order, `via_ids` and `replacement_track_ids` for a
     /// route, or `via_id`.
-    /// `None` for other commands and for edits that publish nothing.
+    /// A dry run names no identities, only the `reduced_corners` of a route with a corner radius.
+    /// `None` for other commands and for other edits that publish nothing.
     pub fn created_report(&self) -> Option<serde_json::Map<String, Value>> {
-        self.is_effectful().then(|| self.created.as_ref().map(CreatedCopper::report)).flatten()
+        let created = self.created.as_ref()?;
+        if self.is_effectful() {
+            return Some(created.report());
+        }
+        let reduced = created.reduced_corners().filter(|_| self.dry_run)?;
+        Some(serde_json::Map::from_iter([("reduced_corners".to_owned(), reduced)]))
     }
 
     /// Move the created identities out before publication consumes the edit.
@@ -2048,12 +2054,18 @@ impl CopperEditJob {
 
 /// Loop removal treats every copper item the route did not add as old copper, so it would
 /// remove or report the tracks and vias this same command displaces. Refuse the combination
-/// until loop removal can tell displaced copper apart.
+/// until loop removal can tell displaced copper apart. Its planner does not follow arcs either, so
+/// it would keep the old path beside a route with rounded corners without saying so.
 fn refuse_loop_flags_with_displacements(command: &'static str, params: &Value) -> Result<(), CommandError> {
     let (remove_loops, dry_run) = add_tracks_loop_flags(command, params);
     if (remove_loops || dry_run) && (params.get("replacements").is_some() || params.get("via_moves").is_some()) {
         return Err(CommandError::InvalidParams(
             "remove_loops and dry_run cannot be combined with replacements or via_moves; the displaced copper would be treated as old copper.".into(),
+        ));
+    }
+    if remove_loops && params.get("corner_radius_nm").is_some() {
+        return Err(CommandError::InvalidParams(
+            "remove_loops cannot be combined with corner_radius_nm, because loop removal does not follow arcs. Add the route without a radius, then round its corners with pcb.round_track_corners.".into(),
         ));
     }
     Ok(())

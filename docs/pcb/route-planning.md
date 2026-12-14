@@ -733,7 +733,9 @@ is no room for it, so the radius never refuses a route that is accepted with sha
 The reply has the new arcs in `arc_ids` and, in `reduced_corners`, each corner `at` which the radius
 is smaller than requested, with the `radius_nm` it got, 0 for a sharp one. `track_ids` leaves out a
 segment that the arcs at both its ends use up. `replacements` and `via_moves` work as without a
-radius and are checked against the arcs. A board with teardrops refuses a corner radius, as it does every
+radius and are checked against the arcs. A `dry_run` also lists `reduced_corners`. `remove_loops` is
+refused with a radius, because loop removal does not follow arcs: add the route without one, then
+round it with [`pcb.round_track_corners`](round-corners.md). A board with teardrops refuses a corner radius, as it does every
 arc edit, and the `prefix` of a circular guide takes none.
 
 In the editor the **Corner radius** field of the route tool gives the radius. The preview draws the

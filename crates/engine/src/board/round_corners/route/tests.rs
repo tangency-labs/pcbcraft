@@ -195,3 +195,24 @@ fn the_preview_draws_the_route_the_command_adds() {
     assert_eq!(known.arcs.iter().map(|(vertex, arc)| (*vertex, radius(arc))).skip(1).collect::<Vec<_>>(), [(3, MM)]);
     assert_eq!(known.arcs[0].0, 2, "a corner known to stay sharp has no arc");
 }
+
+/// A dry run lists the corners that get less than the radius and changes nothing. Loop removal,
+/// which cannot follow arcs, is refused and names the two steps that work.
+#[test]
+fn a_dry_run_lists_reduced_corners_and_loop_removal_is_refused() {
+    let path = [p(-60., -30.), p(-50., -30.), p(-50., -28.), p(-40., -28.)];
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let revision = s.revision();
+    let route = |more: Value| {
+        let mut params = json!({"layer": layer, "points": path, "corner_radius_nm": 2 * MM});
+        params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        params
+    };
+    let reply = run(&mut s, ADD_TRACKS, route(json!({"dry_run": true}))).unwrap();
+    assert_eq!(reply["reduced_corners"], json!([{"at": p(-50., -30.), "radius_nm": MM}, {"at": p(-50., -28.), "radius_nm": MM}]));
+    assert!(reply.get("arc_ids").is_none() && reply.get("track_ids").is_none(), "nothing was created: {reply}");
+    let refused = run(&mut s, ADD_TRACKS, route(json!({"remove_loops": true}))).unwrap_err().to_string();
+    assert!(refused.contains("pcb.round_track_corners"), "{refused}");
+    assert_eq!(s.revision(), revision);
+}
