@@ -104,6 +104,18 @@ impl BoardView<'_> {
     }
 }
 
+impl BoardView<'_> {
+    /// Whether each project-wide schematic net has an accepted terminal on this board, in net order.
+    /// Unlike [`Self::net_counterparts`], a pending update makes no difference: a net that has a
+    /// pad here stays here until an update removes it, and a new one is not here before it.
+    pub(crate) fn schematic_nets_present(self) -> Vec<bool> {
+        let current = projected_terminals(self.project, self.project.borrowed_electrical_connectivity());
+        let accepted = self.project.board.baseline.as_ref().map(|baseline| baseline.terminal_net_index());
+        let present = |key: &TerminalKey| accepted.as_ref().is_none_or(|accepted| accepted.contains_key(&(key.component, key.terminal.as_str())));
+        current.iter().map(|terminals| terminals.iter().any(present)).collect()
+    }
+}
+
 /// Use the same package priority as the update preview. Explicit assignments win over
 /// the placed package. Legacy footprints without a map can only have one land per pin.
 fn has_multiple_desired_lands(project: &Project, terminal: &TerminalKey) -> bool {

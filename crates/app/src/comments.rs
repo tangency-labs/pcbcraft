@@ -2,7 +2,7 @@
 //! commands own the comments; this keeps only what one window shows, so nothing here is saved.
 
 use egui::{Rect, Ui};
-use pcbcraft_chrome::{controls, library_sources, properties, shell, units::Unit, workspace};
+use pcbcraft_chrome::{controls, library_sources, menu::MenuItem, properties, shell, units::Unit, workspace};
 use pcbcraft_engine::{
     Project, Session,
     board::{
@@ -138,8 +138,9 @@ impl Default for Comments {
     }
 }
 
-/// The name of an object, or `None` when it no longer exists.
-fn object_name(project: &Project, object: &Object) -> Option<String> {
+/// The name of an object, or `None` when it no longer exists. `net_name` gives the name of a net by its
+/// identity, and is asked only for a net.
+fn object_name(project: &Project, object: &Object, net_name: impl FnOnce(Uuid) -> Option<String>) -> Option<String> {
     let symbol = |id: &str| {
         let placed = project.sheets().find_map(|sheet| project.for_sheet(sheet.target)?.symbols().iter().find(|s| s.id() == id).cloned())?;
         let name = placed.display_reference(&project.reference(&placed));
@@ -154,7 +155,7 @@ fn object_name(project: &Project, object: &Object) -> Option<String> {
         Object::Pin(pin) => format!("{} pin {}", symbol(&pin.symbol)?, pin.terminal),
         Object::Footprint(id) => footprint(id)?,
         Object::Pad(pad) => format!("{} pad {}", footprint(&pad.footprint)?, pad.pad),
-        Object::Net(id) => project.net_identity_names().get(id).map_or_else(|| "Net".into(), |name| format!("Net {name}")),
+        Object::Net(id) => net_name(*id).map_or_else(|| "Net".into(), |name| format!("Net {name}")),
         Object::Track(_) => "Track".into(),
         Object::Arc(_) => "Arc track".into(),
         Object::Via(_) => "Via".into(),
@@ -170,25 +171,29 @@ fn missing_name(object: Option<&Object>) -> &'static str {
         Some(Object::Pin(_)) => "Deleted pin",
         Some(Object::Footprint(_)) => "Deleted footprint",
         Some(Object::Pad(_)) => "Deleted pad",
-        Some(Object::Net(_)) => "Deleted net",
+        Some(Object::Net(_)) => "Net no longer here",
         Some(Object::Track(_) | Object::Arc(_)) => "Deleted track",
         Some(Object::Via(_)) => "Deleted via",
         Some(Object::Zone(_)) => "Deleted zone",
     }
 }
 
-/// Read every comment with its current name and place, oldest first.
+/// Read every comment with its current name and place, oldest first. The nets and their names are
+/// read once for all comments.
 fn read(project: &Project) -> Vec<Row> {
+    let locator = review_comments::Locator::new(project);
+    let net_names = std::cell::OnceCell::new();
+    let net_name = |id| net_names.get_or_init(|| project.net_identity_names()).get(&id).cloned();
     let mut comments: Vec<_> = project.review_comments().values().collect();
     comments.sort_by(|a, b| (&a.created, a.id).cmp(&(&b.created, b.id)));
     comments
         .into_iter()
         .map(|comment| {
-            let location = project.locate_comment(&comment.anchor);
+            let location = locator.locate(&comment.anchor);
             let object = comment.anchor.object.as_ref();
             let subject = match object {
                 _ if !location.exists => missing_name(object).to_owned(),
-                Some(object) => object_name(project, object).unwrap_or_else(|| missing_name(Some(object)).to_owned()),
+                Some(object) => object_name(project, object, net_name).unwrap_or_else(|| missing_name(Some(object)).to_owned()),
                 None => "Spot".into(),
             };
             let drawing = match location.place {
@@ -313,7 +318,7 @@ impl Comments {
                 _ => None,
             };
             if let Some(object) = selected_object(view, board)
-                && let Some(label) = object_name(project, &object)
+                && let Some(label) = object_name(project, &object, |id| project.net_identity_names().remove(&id))
             {
                 return Some(Subject { place, object: Some(object), at: None, label });
             }
@@ -333,7 +338,7 @@ impl Comments {
         }
         let id = project.net_identity_at(end).filter(|id| match place {
             Place::Sheet(sheet) => project.net_is_on_sheet(*id, sheet),
-            Place::Board(_) => true,
+            Place::Board(_) => project.net_is_on_board(*id),
         });
         self.net = Some(FoundNet { source, end, place, id });
         id
@@ -577,10 +582,9 @@ impl PcbApp {
         }
     }
 
-    /// Draw the markers of one pane over its canvas, and note where a new comment was clicked.
-    /// A marker takes a click only while no tool or drag owns the canvas.
+    /// Draw the markers of one pane over its canvas, and note where a new comment was clicked. A
+    /// bubble opens its thread, or a menu of threads when several comments are on its point. It takes a click only while no tool or drag owns the canvas.
     pub(super) fn comment_markers(&mut self, ui: &mut Ui, id: ViewId) {
-        let enabled = self.comments_enabled() && !egui::Popup::is_any_open(ui.ctx());
         let Some(view) = self.views.view(id) else { return };
         let Some((place, canvas)) = view_place(view).zip(view.camera.painted_rect()) else { return };
         let idle = if matches!(place, Place::Board(_)) {
@@ -588,31 +592,56 @@ impl PcbApp {
         } else {
             view.schematic.tool.is_none() && !view.schematic.clipboard.active()
         };
-        let enabled = enabled && idle;
+        let usable = self.comments_enabled() && idle;
+        let enabled = usable && !egui::Popup::is_any_open(ui.ctx());
         let mut on_marker = false;
         if self.comments.markers {
-            let mut slots = std::collections::BTreeMap::<(i64, i64), usize>::new();
+            // Comments on one point share a bubble, so all of them stay within reach there.
+            let mut points = std::collections::BTreeMap::<(i64, i64), Vec<&Row>>::new();
             for row in self.comments.rows.iter().filter(|row| row.place == place) {
-                let selected = self.comments.open && self.comments.selected == Some(row.id);
-                if !self.comments.filter.shows(row.resolved) && !selected {
+                if self.comments.filter.shows(row.resolved) || (self.comments.open && self.comments.selected == Some(row.id)) {
+                    points.entry((row.at.x_nm, row.at.y_nm)).or_default().push(row);
+                }
+            }
+            for rows in points.values() {
+                let Some(first) = rows.first() else { continue };
+                let at = view.camera.screen(first.at, canvas);
+                if !canvas.intersects(pcbcraft_chrome::comment_marker::bounds(at)) {
                     continue;
                 }
-                let slot = slots.entry((row.at.x_nm, row.at.y_nm)).or_default();
-                let at = view.camera.screen(row.at, canvas);
-                let index = std::mem::replace(slot, *slot + 1);
-                if !canvas.intersects(pcbcraft_chrome::comment_marker::bounds(at, index)) {
-                    continue;
-                }
-                let label = format!("{}: {}", row.author, first_line(&row.text));
-                let key = ui.scope_id().with(("comment_marker", id, row.id));
-                let marker = pcbcraft_chrome::comment_marker::Marker { at, slot: index, resolved: row.resolved, selected, label: &label };
-                let response = pcbcraft_chrome::comment_marker::show(ui, key, marker, enabled);
-                if let Some(response) = response {
-                    pcbcraft_chrome::automation::publish(ui, &response, format!("comment_marker:{}:{}", id.0, row.id));
-                    on_marker |= response.contains_pointer();
-                    if response.clicked() {
-                        self.comments.action = Some(Action::Show(row.id));
-                    }
+                let single = rows.len() == 1;
+                let name = |row: &Row| format!("{}: {}", row.author, first_line(&row.text));
+                let label = if single { name(first) } else { format!("{} comments", rows.len()) };
+                let key = ui.scope_id().with(("comment_marker", id, first.id));
+                let menu = key.with("menu");
+                // The open menu of this bubble must not turn the bubble off.
+                let enabled = enabled || (usable && egui::Popup::is_id_open(ui.ctx(), menu));
+                let marker = pcbcraft_chrome::comment_marker::Marker {
+                    at,
+                    count: rows.len(),
+                    resolved: rows.iter().all(|row| row.resolved),
+                    selected: self.comments.open && rows.iter().any(|row| self.comments.selected == Some(row.id)),
+                    label: &label,
+                };
+                let Some(response) = pcbcraft_chrome::comment_marker::show(ui, key, marker, enabled) else { continue };
+                on_marker |= response.contains_pointer();
+                let handle = |row: &Row| format!("comment_marker:{}:{}", id.0, row.id);
+                let chosen = if single {
+                    pcbcraft_chrome::automation::publish(ui, &response, handle(first));
+                    response.clicked().then_some(first.id)
+                } else {
+                    pcbcraft_chrome::automation::publish(ui, &response, format!("comment_markers:{}:{}", id.0, first.id));
+                    pcbcraft_chrome::menu::list_below(&response, menu, canvas.height() / 2., |ui| {
+                        rows.iter().fold(None, |chosen, row| {
+                            let selected = self.comments.open && self.comments.selected == Some(row.id);
+                            let clicked = MenuItem::new(&name(row)).named(&handle(row)).choice(selected).show(ui);
+                            if clicked { Some(row.id) } else { chosen }
+                        })
+                    })
+                    .flatten()
+                };
+                if let Some(id) = chosen {
+                    self.comments.action = Some(Action::Show(id));
                 }
             }
         }

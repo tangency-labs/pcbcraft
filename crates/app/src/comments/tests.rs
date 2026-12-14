@@ -25,7 +25,7 @@ fn only(h: &Harness<'_, PcbApp>) -> Uuid {
 fn bubble(h: &Harness<'_, PcbApp>) -> egui::Pos2 {
     let camera = &h.state().views.active.camera;
     let at = camera.screen(h.state().comments.rows[0].at, camera.painted_rect().unwrap());
-    pcbcraft_chrome::comment_marker::bounds(at, 0).center()
+    pcbcraft_chrome::comment_marker::bounds(at).center()
 }
 
 #[test]
@@ -71,6 +71,30 @@ fn a_marker_opens_its_thread_without_changing_the_selection() {
     let at = bubble(&h);
     same_frame_click(&mut h, at);
     assert!(!h.state().comments.open);
+}
+
+/// Comments on one object share a bubble that stays on its point. Its menu opens any of them.
+#[test]
+fn comments_on_one_point_open_from_a_menu() {
+    let mut h = commented();
+    let anchor = h.state().session.project().unwrap().review_comments()[&only(&h)].anchor.clone();
+    let review_comments::Place::Board(board) = anchor.place else { panic!("{anchor:?}") };
+    for n in 1..20 {
+        let params = json!({"board":board,"object":anchor.object,"text":format!("Check {n}"),"author":"Lin"});
+        assert!(h.state_mut().run_comment(review_comments::ADD, params), "{:?}", h.state().message);
+    }
+    h.state_mut().comments.open = false;
+    h.run();
+    let at = bubble(&h);
+    same_frame_click(&mut h, at);
+    h.run();
+    assert!(!h.state().comments.open, "the bubble opens its menu first");
+    h.get_by_label("Ada: Move this closer");
+    click(&mut h, "Lin: Check 2");
+    h.run();
+    let chosen = h.state().comments.selected.unwrap();
+    assert_eq!(h.state().session.project().unwrap().review_comments()[&chosen].text, "Check 2");
+    assert!(h.state().comments.open && !egui::Popup::is_any_open(&h.ctx));
 }
 
 #[test]

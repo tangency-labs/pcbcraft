@@ -164,6 +164,22 @@ pub fn named_button<R>(ui: &mut Ui, enabled: bool, label: &str, handle: &str, ad
         .map(|shown| shown.inner)
 }
 
+/// Open a menu of [`MenuItem`] rows below `response` when it is clicked, on the same surface as File.
+/// `id` is the popup's, so a caller can ask egui whether the menu is open. Rows beyond `max_height`
+/// scroll. Returns the content's value while the menu shows.
+pub fn list_below<R>(response: &Response, id: egui::Id, max_height: f32, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let t = Tokens::get();
+    egui::Popup::menu(response)
+        .id(id)
+        .frame(frame())
+        .show(|ui| {
+            ui.set_width(t.control_height * 8.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui::ScrollArea::vertical().max_height(max_height).show(ui, add).inner
+        })
+        .map(|shown| shown.inner)
+}
+
 /// Open a pointer context menu with the same surface and rows as the menu bar.
 pub fn context<R>(response: &Response, add: impl FnOnce(&mut Ui) -> R) -> Option<egui::InnerResponse<R>> {
     context_with_click(response, None, add)

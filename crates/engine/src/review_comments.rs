@@ -2,7 +2,10 @@
 //! an object or a spot on a sheet or board. They are authored project data with their own
 //! documents, so writing one changes no sheet or board file and no fabrication output.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -263,7 +266,7 @@ impl Comment {
     fn validate(&self) -> Result<(), String> {
         let written = std::iter::once((self.id, &self.author, &self.created, &self.text))
             .chain(self.replies.iter().map(|reply| (reply.id, &reply.author, &reply.created, &reply.text)));
-        let mut ids = std::collections::BTreeSet::new();
+        let mut ids = BTreeSet::new();
         for (id, author, created, text) in written {
             if id.is_nil() || !ids.insert(id) {
                 return Err("comment and reply IDs must be distinct and not nil".into());
@@ -357,11 +360,22 @@ pub(crate) fn check_author(author: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Whether the text has the shape `YYYY-MM-DDThh:mm:ssZ`. It orders and labels comments only.
+/// Whether the text is a date and time of the calendar in the form `YYYY-MM-DDThh:mm:ssZ`. It
+/// orders and labels comments only.
 fn is_utc_time(text: &str) -> bool {
     let pattern = b"0000-00-00T00:00:00Z";
-    text.len() == pattern.len()
-        && text.bytes().zip(pattern).all(|(byte, &expected)| if expected == b'0' { byte.is_ascii_digit() } else { byte == expected })
+    let shaped = text.len() == pattern.len()
+        && text.bytes().zip(pattern).all(|(byte, &expected)| if expected == b'0' { byte.is_ascii_digit() } else { byte == expected });
+    let number = |range: std::ops::Range<usize>| text.get(range).and_then(|digits| digits.parse::<u32>().ok()).unwrap_or(u32::MAX);
+    let year = number(0..4);
+    let days = match number(5..7) {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => 29,
+        2 => 28,
+        _ => 0,
+    };
+    shaped && (1..=days).contains(&number(8..10)) && number(11..13) < 24 && number(14..16) < 60 && number(17..19) < 60
 }
 
 /// Each comment's document, ready to store.
@@ -387,31 +401,96 @@ pub(crate) fn check_totals(comments: &Comments) -> Result<(), String> {
     encoded(comments).map(drop)
 }
 
+/// Finds what comments point at in one snapshot. It reads the project's nets at most once, and only
+/// when a comment is on a net.
+pub struct Locator<'a> {
+    project: &'a Project,
+    nets: std::cell::OnceCell<NetPlaces>,
+}
+
+/// Where the nets with a stored identity are.
+#[derive(Default)]
+struct NetPlaces {
+    /// Sheet and net, for every net that has a pin, label or sheet pin there.
+    on_sheets: BTreeSet<(Uuid, Uuid)>,
+    on_board: BTreeSet<Uuid>,
+}
+
+impl NetPlaces {
+    /// Read every net once. Empty when the project's net identities cannot be resolved.
+    fn new(project: &Project) -> Self {
+        let Ok(ids) = project.persistent_net_ids() else { return Self::default() };
+        let graph = project.borrowed_electrical_connectivity();
+        let members: BTreeMap<_, _> = ids
+            .iter()
+            .enumerate()
+            .filter_map(|(row, id)| Some((row, (*id)?)))
+            .flat_map(|(row, id)| graph.endpoints(row).map(move |end| (end, id)))
+            .collect();
+        let mut places = Self::default();
+        for sheet in project.sheets().filter_map(|sheet| project.for_sheet(sheet.target)) {
+            let pins = sheet.symbols().iter().flat_map(|symbol| symbol.terminals()).map(WireEndpoint::Terminal);
+            let labels = sheet.net_labels.iter().map(|label| WireEndpoint::NetLabel(label.id));
+            let ends = pins.chain(labels).chain(sheet.hierarchy_endpoints().map(|(end, _)| end));
+            places.on_sheets.extend(ends.filter_map(|end| Some((sheet.sheet_target().sheet, *members.get(&end)?))));
+        }
+        if let Some(board) = project.board_target().and_then(|target| project.board_view(target)) {
+            let present = board.schematic_nets_present();
+            places.on_board = ids.iter().zip(present).filter_map(|(id, present)| id.filter(|_| present)).collect();
+            places.on_board.extend(project.board_intent_memberships().ids.into_keys());
+        }
+        places
+    }
+}
+
+impl<'a> Locator<'a> {
+    /// Prepare to look up comments in `project`. Nothing is read yet.
+    pub fn new(project: &'a Project) -> Self {
+        Self { project, nets: std::cell::OnceCell::new() }
+    }
+
+    /// Where the nets are, read on first use.
+    fn nets(&self) -> &NetPlaces {
+        self.nets.get_or_init(|| NetPlaces::new(self.project))
+    }
+
+    /// Where a comment points now. Objects move and disappear without changing their comments. A
+    /// symbol is found on whichever sheet holds it, since splitting a sheet moves symbols. A net
+    /// has no position of its own, and must be on the sheet or board of the comment. For an object
+    /// that is gone, the place and the point are those where the comment was written.
+    pub fn locate(&self, anchor: &Anchor) -> Location {
+        let project = self.project;
+        let mut place = anchor.place;
+        let (exists, at) = match (anchor.place, &anchor.object) {
+            (Place::Sheet(sheet), Some(Object::Net(id))) => (self.nets().on_sheets.contains(&(sheet, *id)), None),
+            (Place::Sheet(written), object) => {
+                let sheet = object.as_ref().and_then(Object::symbol).and_then(|symbol| project.sheet_with_symbol(symbol)).unwrap_or(written);
+                place = Place::Sheet(sheet);
+                let sheet = project.for_sheet(crate::SheetTarget { project: project.id, sheet });
+                sheet.map_or((false, None), |sheet| sheet.locate_on_sheet(anchor))
+            }
+            (Place::Board(id), object) => match (project.board_target().filter(|target| target.board == id), object) {
+                (None, _) => (false, None),
+                (Some(_), Some(Object::Net(net))) => (self.nets().on_board.contains(net), None),
+                (Some(_), _) => project.locate_on_board(anchor),
+            },
+        };
+        if !exists {
+            place = anchor.place;
+        }
+        Location { place, at: at.unwrap_or(anchor.at), exists }
+    }
+}
+
 impl Project {
     /// The project's review comments by ID.
     pub fn review_comments(&self) -> &Comments {
         &self.review_comments
     }
 
-    /// Where a comment points now. Objects move and disappear without changing their comments. A
-    /// symbol is found on whichever sheet holds it, since splitting a sheet moves symbols.
+    /// Where one comment points now. Use a [`Locator`] for several.
     pub fn locate_comment(&self, anchor: &Anchor) -> Location {
-        let mut place = anchor.place;
-        let (exists, at) = match anchor.place {
-            Place::Sheet(written) => {
-                let sheet = anchor.object.as_ref().and_then(Object::symbol).and_then(|symbol| self.sheet_with_symbol(symbol)).unwrap_or(written);
-                place = Place::Sheet(sheet);
-                match self.for_sheet(crate::SheetTarget { project: self.id, sheet }) {
-                    Some(sheet) => sheet.locate_on_sheet(anchor),
-                    None => (false, None),
-                }
-            }
-            Place::Board(id) => match self.board_target().filter(|target| target.board == id) {
-                Some(_) => self.locate_on_board(anchor),
-                None => (false, None),
-            },
-        };
-        Location { place, at: at.unwrap_or(anchor.at), exists }
+        Locator::new(self).locate(anchor)
     }
 
     /// The sheet a placed symbol is on.
@@ -419,11 +498,10 @@ impl Project {
         self.sheets.iter().find(|sheet| sheet.symbols.iter().any(|placed| placed.ordinal == symbol)).map(|sheet| sheet.sheet_id)
     }
 
-    /// Find the anchor's object on this snapshot's addressed sheet. A net has no position of its own.
+    /// Find the anchor's object on this snapshot's addressed sheet. Nets are the [`Locator`]'s.
     fn locate_on_sheet(&self, anchor: &Anchor) -> (bool, Option<Point>) {
         let at = match &anchor.object {
             None => return (true, None),
-            Some(Object::Net(id)) => return (self.has_net(*id), None),
             Some(Object::Symbol(id)) => {
                 parse_symbol_id(id).and_then(|id| self.symbols().iter().find(|symbol| symbol.ordinal == id)).map(|s| s.position)
             }
@@ -433,13 +511,12 @@ impl Project {
         (at.is_some(), at)
     }
 
-    /// Find the anchor's object on the board.
+    /// Find the anchor's object on the board. Nets are the [`Locator`]'s.
     fn locate_on_board(&self, anchor: &Anchor) -> (bool, Option<Point>) {
         let Some(board) = self.board_target().and_then(|target| self.board_view(target)) else { return (false, None) };
         let middle = |a: Point, b: Point| Point { x_nm: a.x_nm.midpoint(b.x_nm), y_nm: a.y_nm.midpoint(b.y_nm) };
         let at = match &anchor.object {
             None => return (true, None),
-            Some(Object::Net(id)) => return (self.has_net(*id), None),
             Some(Object::Footprint(id)) => board.footprint_position(id),
             Some(Object::Pad(pad)) => Pad::parse(&pad.footprint, &pad.pad).and_then(|pad| self.pad_position(pad)),
             Some(Object::Track(id)) => board.tracks().iter().find(|track| track.id == *id).map(|track| middle(track.start, track.end)),
@@ -452,11 +529,6 @@ impl Project {
             Some(_) => None,
         };
         (at.is_some(), at)
-    }
-
-    /// Whether a live net record has this ID.
-    fn has_net(&self, id: Uuid) -> bool {
-        self.net_registry.records.iter().any(|record| record.id == id && matches!(record.state, crate::nets::State::Active {}))
     }
 
     /// The identity a comment stores for the net that `endpoint` is on. `None` when the endpoint is
@@ -476,18 +548,18 @@ impl Project {
     /// Whether the net with this stored identity has a pin, label or sheet pin on `sheet`. A net can
     /// be on several sheets.
     pub fn net_is_on_sheet(&self, id: Uuid, sheet: Uuid) -> bool {
-        let Some(sheet) = self.for_sheet(crate::SheetTarget { project: self.id, sheet }) else { return false };
-        let Ok(ids) = self.persistent_net_ids() else { return false };
-        let Some(row) = ids.iter().position(|net| *net == Some(id)) else { return false };
-        let members: Vec<WireEndpoint> = self.borrowed_electrical_connectivity().endpoints(row).collect();
-        let pins = sheet.symbols().iter().flat_map(|symbol| symbol.terminals()).map(WireEndpoint::Terminal);
-        let labels = sheet.net_labels.iter().map(|label| WireEndpoint::NetLabel(label.id));
-        pins.chain(labels).chain(sheet.hierarchy_endpoints().map(|(end, _)| end)).any(|end| members.contains(&end))
+        Locator::new(self).nets().on_sheets.contains(&(sheet, id))
+    }
+
+    /// Whether the net with this stored identity is on the board: an accepted pad has it, or a via
+    /// or track is assigned to it.
+    pub fn net_is_on_board(&self, id: Uuid) -> bool {
+        Locator::new(self).nets().on_board.contains(&id)
     }
 
     /// One comment as commands report it.
-    fn inspect_comment(&self, comment: &Comment) -> Value {
-        let location = self.locate_comment(&comment.anchor);
+    fn inspect_comment(&self, comment: &Comment, locator: &Locator<'_>) -> Value {
+        let location = locator.locate(&comment.anchor);
         let mut value = json!({
             "id":comment.id,"author":comment.author,"created":comment.created,"text":comment.text,"resolved":comment.resolved,
             "place":location.place,"at":location.at,"exists":location.exists,"replies":comment.replies,
@@ -543,7 +615,12 @@ impl Session {
         let mut next = project.clone();
         next.review_comments = Arc::new(comments);
         next.owns_comments = true;
-        self.publish_prepared_change(next, 0);
+        let next = Arc::new(next);
+        if id != DELETE {
+            // The whole project must stay within what the native writer can save.
+            crate::persistence::encode_documents(next.clone()).map_err(CommandError::Unavailable)?;
+        }
+        self.publish_prepared_change(Arc::unwrap_or_clone(next), 0);
         Ok(json!({"comment":comment,"revision":self.revision()}))
     }
 
@@ -551,10 +628,11 @@ impl Session {
     fn list_comments(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         let wanted = params["resolved"].as_bool();
+        let locator = Locator::new(project);
         let mut comments: Vec<_> =
             project.review_comments.values().filter(|comment| wanted.is_none_or(|resolved| comment.resolved == resolved)).collect();
         comments.sort_by(|a, b| (&a.created, a.id).cmp(&(&b.created, b.id)));
-        let comments: Vec<_> = comments.into_iter().map(|comment| project.inspect_comment(comment)).collect();
+        let comments: Vec<_> = comments.into_iter().map(|comment| project.inspect_comment(comment, &locator)).collect();
         Ok(json!({"comments":comments,"revision":self.revision()}))
     }
 }
@@ -620,11 +698,6 @@ fn new_comment(project: &Project, params: &Value) -> Result<Comment, CommandErro
     let location = project.locate_comment(&anchor);
     if !location.exists || location.place != anchor.place {
         return Err(CommandError::NotFound("the comment's object is not on that sheet or board".into()));
-    }
-    if let (Place::Sheet(sheet), Some(Object::Net(id))) = (anchor.place, &anchor.object)
-        && !project.net_is_on_sheet(*id, sheet)
-    {
-        return Err(CommandError::NotFound("the net is not on that sheet".into()));
     }
     if at.is_none() {
         anchor.at = location.at;

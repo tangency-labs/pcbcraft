@@ -1,16 +1,18 @@
 //! The speech bubble that marks a review comment on a sheet or board canvas.
 use crate::Tokens;
-use egui::{Color32, CursorIcon, Id, Pos2, Rect, Response, Role, Sense, Shape, Stroke, Ui, WidgetInfo, pos2, vec2};
+use egui::{Align2, Color32, CursorIcon, FontId, Id, Pos2, Rect, Response, Role, Sense, Shape, Stroke, Ui, WidgetInfo, pos2, vec2};
 
 /// Bubble size in points, whatever the canvas zoom.
 const SIZE: egui::Vec2 = vec2(20., 15.);
 /// Height of the tail between the bubble and the marked point.
 const TAIL: f32 = 6.;
 
-/// The bubble's bounds for a marked point. `slot` moves it sideways when several comments share
-/// the point, so each stays visible and can be clicked.
-pub fn bounds(at: Pos2, slot: usize) -> Rect {
-    Rect::from_min_size(pos2(at.x - 4. + slot as f32 * (SIZE.x + 2.), at.y - TAIL - SIZE.y), SIZE)
+/// The highest count a bubble shows; above it, it shows this with a plus sign.
+const MAX_COUNT: usize = 99;
+
+/// The bubble's bounds for a marked point.
+pub fn bounds(at: Pos2) -> Rect {
+    Rect::from_min_size(pos2(at.x - 4., at.y - TAIL - SIZE.y), SIZE)
 }
 
 /// What one marker shows and where.
@@ -18,9 +20,9 @@ pub fn bounds(at: Pos2, slot: usize) -> Rect {
 pub struct Marker<'a> {
     /// The marked point on the screen.
     pub at: Pos2,
-    /// As in [`bounds`].
-    pub slot: usize,
-    /// An open comment is filled; a resolved one is an outline.
+    /// How many comments are at the point. Two or more are shown as a number.
+    pub count: usize,
+    /// An open comment is filled; a resolved one, or a group with none open, is an outline.
     pub resolved: bool,
     /// Adds a ring.
     pub selected: bool,
@@ -31,19 +33,22 @@ pub struct Marker<'a> {
 /// Draw one marker and return its response. Without `enabled`, the marker is only drawn and the
 /// canvas below keeps its input.
 pub fn show(ui: &mut Ui, id: Id, marker: Marker<'_>, enabled: bool) -> Option<Response> {
-    let Marker { at, slot, resolved, selected, label } = marker;
+    let Marker { at, count, resolved, selected, label } = marker;
     let t = Tokens::get();
-    let rect = bounds(at, slot);
+    let rect = bounds(at);
     let (fill, ink) = if resolved { (t.panel, t.text_dim) } else { (t.accent, Color32::WHITE) };
     let edge = Stroke::new(1., if resolved { t.text_dim } else { t.panel });
     let p = ui.painter();
-    if slot == 0 {
-        let tail = vec![pos2(rect.left() + 3., rect.bottom() - 1.), at, pos2(rect.left() + 10., rect.bottom() - 1.)];
-        p.add(Shape::convex_polygon(tail, fill, edge));
-    }
+    let tail = vec![pos2(rect.left() + 3., rect.bottom() - 1.), at, pos2(rect.left() + 10., rect.bottom() - 1.)];
+    p.add(Shape::convex_polygon(tail, fill, edge));
     p.rect(rect, 4., fill, edge, egui::StrokeKind::Inside);
-    for dx in [-5., 0., 5.] {
-        p.circle_filled(rect.center() + vec2(dx, 0.), 1.3, ink);
+    if count > 1 {
+        let text = if count > MAX_COUNT { format!("{MAX_COUNT}+") } else { count.to_string() };
+        p.text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.), ink);
+    } else {
+        for dx in [-5., 0., 5.] {
+            p.circle_filled(rect.center() + vec2(dx, 0.), 1.3, ink);
+        }
     }
     if selected {
         p.rect_stroke(rect.expand(2.5), 6., Stroke::new(1.5, t.accent), egui::StrokeKind::Outside);
@@ -59,11 +64,11 @@ pub fn show(ui: &mut Ui, id: Id, marker: Marker<'_>, enabled: bool) -> Option<Re
 mod tests {
     use super::*;
 
+    /// The bubble sits above its point, so the marked object stays visible.
     #[test]
-    fn comments_on_one_point_do_not_overlap() {
+    fn the_bubble_is_above_its_point() {
         let at = pos2(100., 100.);
-        let (first, second) = (bounds(at, 0), bounds(at, 1));
-        assert!(first.bottom() < at.y && first.x_range().contains(at.x));
-        assert!(!first.intersects(second));
+        let bubble = bounds(at);
+        assert!(bubble.bottom() < at.y && bubble.x_range().contains(at.x));
     }
 }
