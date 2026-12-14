@@ -903,7 +903,8 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     }
     // The barrel length in use of a via at the route's end. Like `pcb.measure_routes`, it runs
     // between the outermost layers where the via has contact: the arriving track, and any pad, via,
-    // track or arc it meets. The checks above refuse copper of any other net there.
+    // track or arc it meets, on the board or earlier in this route. The checks above refuse copper
+    // of any other net there.
     let end_barrels = [0, 1].map(|member: usize| {
         let via = via_pairs.last().filter(|via| via.at == last)?;
         let land = PadContour::capsule(via.centers[member], via.centers[member], via_radius);
@@ -912,7 +913,9 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             .iter()
             .filter(|object| !object.mechanical && object.kind != clearance::ObjectKind::Other && object.contour.touches(&land))
             .collect();
-        let contact = |layer: &&Uuid| **layer == via.from || met.iter().any(|object| object.layers.contains(*layer));
+        let own = [&positive_copper, &negative_copper][member];
+        let joins = |layer: &Uuid| own.iter().any(|(contour, at)| at.as_ref() == Some(layer) && contour.touches(&land));
+        let contact = |layer: &&Uuid| **layer == via.from || joins(layer) || met.iter().any(|object| object.layers.contains(*layer));
         stackup.distance(*stack.iter().find(contact)?, *stack.iter().rfind(contact)?)
     });
     drop(query);
