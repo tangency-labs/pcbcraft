@@ -141,19 +141,27 @@ fn qualified(name: &str, fallback: &str) -> String {
 
 /// Names in use within one kind of object, given out first come, first served.
 #[derive(Default)]
-struct Names(BTreeSet<String>);
+struct Names {
+    used: BTreeSet<String>,
+    /// The suffix to try first when a spelling is wanted again.
+    next: BTreeMap<String, usize>,
+}
 
 impl Names {
     /// The qualified spelling of `wanted`, with `_2`, `_3`, ... when it is taken.
     fn allocate(&mut self, wanted: &str, fallback: &str) -> String {
         let base = qualified(wanted, fallback);
-        let mut name = base.clone();
-        let mut suffix = 2;
-        while !self.0.insert(name.clone()) {
-            name = format!("{base}_{suffix}");
-            suffix += 1;
+        if self.used.insert(base.clone()) {
+            return base;
         }
-        name
+        let suffix = self.next.entry(base.clone()).or_insert(2);
+        loop {
+            let name = format!("{base}_{suffix}");
+            *suffix += 1;
+            if self.used.insert(name.clone()) {
+                return name;
+            }
+        }
     }
 }
 
@@ -596,8 +604,11 @@ impl BoardView<'_> {
 
     /// The board material as one outline with its cut-outs, in output coordinates.
     fn one_piece(self, frame: Frame) -> Result<Area, String> {
-        let (material, _): (Regions, Regions) = self.outline_edges().closed_material()?;
-        let boundaries = material.boundaries().map_err(|error| error.to_string())?;
+        let outline = self.outline_edges();
+        let boundaries = match outline.long_boundaries()? {
+            Some(boundaries) => boundaries,
+            None => outline.closed_material()?.0.boundaries().map_err(|error| error.to_string())?,
+        };
         let [boundary] = boundaries.as_slice() else {
             return Err(format!(
                 "The Board Outline makes {} separate pieces. IPC-2581 describes one board; export one piece at a time.",
@@ -898,13 +909,14 @@ impl<'a> Sheet<'a> {
     }
 
     /// Write the copper and dielectric build. The format has no way to leave a thickness out, so
-    /// an unknown one is written as zero and reported. `group` must differ from every layer name.
+    /// an unknown one is written as zero and reported, and so is the build that contains it. `group` must differ from every layer name.
     fn stackup(&self, xml: &mut Xml, group: &str, dielectrics: &[String], specs: &[Option<String>], findings: &mut Vec<Value>) {
         let Some(setup) = self.view.setup() else { return };
         let stackup = setup.stackup();
         let sum: i64 = stackup.strata.iter().filter_map(Stratum::thickness_nm).sum();
         let unknown = stackup.strata.iter().filter(|stratum| stratum.thickness_nm().is_none()).count();
-        let overall = stackup.finished_thickness_nm.unwrap_or(if unknown == 0 { sum } else { 0 });
+        let build = if unknown == 0 { sum } else { 0 };
+        let overall = stackup.finished_thickness_nm.unwrap_or(build);
         let tolerance = length(stackup.finished_thickness_tolerance_nm.unwrap_or(0));
         // A declared finished thickness covers the coatings; a sum of the strata stops at the metal.
         let measured = if stackup.finished_thickness_nm.is_some() { "MASK" } else { "METAL" };
@@ -919,7 +931,7 @@ impl<'a> Sheet<'a> {
                 ("stackupStatus", "PROPOSED"),
             ],
         );
-        xml.open("StackupGroup", &[("name", group), ("thickness", &length(sum)), ("tolPlus", &length(0)), ("tolMinus", &length(0))]);
+        xml.open("StackupGroup", &[("name", group), ("thickness", &length(build)), ("tolPlus", &length(0)), ("tolMinus", &length(0))]);
         let (mut copper, mut dielectrics) = (self.copper.iter(), dielectrics.iter());
         for (index, stratum) in stackup.strata.iter().enumerate() {
             let layer = match stratum {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::board::fabrication::tests::{footprint_fixture, round_trip_fixture};
+use crate::board::fabrication::tests::{build_footprint_fixture, footprint_fixture, round_trip_fixture};
 use roxmltree::{Document, Node};
 
 /// Run the command and return its report.
@@ -380,6 +380,8 @@ fn holes_and_the_stackup_are_written() {
     assert_eq!(all(&document, "StackupLayer").len(), 7);
     let unknown = report["findings"].as_array().unwrap().iter().find(|finding| finding["kind"] == "unknown_thickness").unwrap();
     assert_eq!(unknown["count"], 7);
+    // Unknown parts leave the whole build unknown, not as thick as the parts that are known.
+    assert_eq!(number(all(&document, "StackupGroup")[0], "thickness"), 0.);
     // Both outer layers and both inner layers have the two plated lands, and each mask opens over them.
     let lands = |tag| {
         let circles = all(&document, tag).into_iter().filter(|shape| shape.children().any(|child| child.attribute("diameter") == Some("2.000000")));
@@ -417,6 +419,9 @@ fn names_are_qualified_and_unique() {
     let mut names = Names::default();
     assert_eq!(["A:B", "A_B", "", "Net"].map(|name| names.allocate(name, "Net")), ["A_B", "A_B_2", "Net", "Net_2"]);
     assert_eq!(escape("<R&\"1\">\u{1}\n"), "&lt;R&amp;&quot;1&quot;&gt;_&#10;");
+    // A suffix that a name already spells out is passed over, and the count goes on after it.
+    let mut names = Names::default();
+    assert_eq!(["P_3", "P", "P", "P", "P", "P_3"].map(|name| names.allocate(name, "Net")), ["P_3", "P", "P_2", "P_4", "P_5", "P_3_2"]);
     // Characters the file cannot hold are replaced before names are told apart, not after.
     let mut names = Names::default();
     assert_eq!(["A\u{fffe}", "A\u{ffff}", "A_"].map(|name| escape(&names.allocate(name, "Net"))), ["A_", "A__2", "A__3"]);
@@ -488,6 +493,36 @@ fn poured_copper_has_cut_outs_and_nets() {
     assert_eq!(vias, 1);
     let profile = all(&document, "Profile")[0];
     assert_eq!(child(profile, "Polygon").children().filter(Node::is_element).count(), 9, "eight corners and the way back");
+}
+
+/// Footprint outline paths can join into a contour of more than 256 vertices. It is written whole,
+/// first as a cut-out of the board and, without the drawn outline, as the board itself.
+#[test]
+fn a_joined_outline_of_more_than_256_vertices_is_written() {
+    use crate::authoring::Action;
+    const STEPS: usize = 260;
+    let ring = |step: usize| {
+        let (sin, cos) = (std::f64::consts::TAU * (step % STEPS) as f64 / STEPS as f64).sin_cos();
+        Point { x_nm: (5e6 * cos) as i64, y_nm: (5e6 * sin) as i64 + 15_000_000 }
+    };
+    let half = |from: usize| (from..=from + STEPS / 2).map(ring).collect::<Vec<_>>();
+    let land = || (crate::board::definition::PadShape::Circle, 1_000_000, 1_000_000, 0, 0);
+    let (at, pitch) = (Point { x_nm: 10_000_000, y_nm: 10_000_000 }, Point { x_nm: 4_000_000, y_nm: 0 });
+    let mut s = build_footprint_fixture(&[land(), land()], (0, false), (Point { x_nm: 0, y_nm: 0 }, pitch), (at, None), None, &[], |editor| {
+        let outline = Action::SetFootprintOutline { outline_cutouts: Vec::new(), outline_segments: Some(vec![half(0), half(STEPS / 2)]) };
+        editor.execute(editor.revision(), outline).unwrap();
+    });
+    let points = |report: &Value, tag| {
+        let document = Document::parse(text(report)).unwrap();
+        let profile = all(&document, "Profile")[0];
+        child(profile, tag).children().filter(Node::is_element).count()
+    };
+    assert_eq!(points(&export(&mut s), "Cutout"), STEPS + 1);
+
+    let drawn = s.project().unwrap().boards().next().unwrap().drawings();
+    let drawn = drawn.iter().find(|drawing| drawing.closed && drawing.points.len() == 4).unwrap().id;
+    s.apply(crate::DELETE_DRAWING, &json!({"drawing":drawn,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(points(&export(&mut s), "Polygon"), STEPS + 1);
 }
 
 /// Two outlines apart from each other are not one board.

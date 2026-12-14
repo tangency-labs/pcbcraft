@@ -120,7 +120,7 @@ pub(super) fn footprint_fixture(
 
 /// Shared footprint-fixture builder supporting explicit pad radii, non-plated holes and
 /// optional authored graphics or pad labels before pinning and placing the library item.
-fn build_footprint_fixture(
+pub(super) fn build_footprint_fixture(
     pads: &[(PadShape, i64, i64, u16, i64)],
     (rotation, bottom): (u16, bool),
     (offset, pitch): (Point, Point),
