@@ -89,6 +89,22 @@ fn a_new_comment_attaches_to_the_selection_or_the_clicked_spot() {
     h.run();
     assert!(h.state().comments.subject.as_ref().is_some_and(|subject| subject.object.is_none() && subject.at == Some(spot)));
 
+    // A click while another card covers the form, or while the form is collapsed, leaves the spot.
+    let ctx = h.ctx.clone();
+    let elsewhere = empty - egui::vec2(60., 0.);
+    h.state_mut().set_panel(&ctx, crate::window_commands::Panel::Nets, true).unwrap();
+    h.run();
+    same_frame_click(&mut h, elsewhere);
+    h.run();
+    h.state_mut().set_panel(&ctx, crate::window_commands::Panel::Comments, true).unwrap();
+    h.state_mut().comments.collapsed = true;
+    h.run();
+    same_frame_click(&mut h, elsewhere);
+    h.run();
+    h.state_mut().comments.collapsed = false;
+    h.run();
+    assert!(h.state().comments.subject.as_ref().is_some_and(|subject| subject.at == Some(spot)));
+
     h.state_mut().views.active.board.selection = [footprint.clone()].into();
     h.run();
     assert!(

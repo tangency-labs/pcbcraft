@@ -307,6 +307,59 @@ fn fabrication_output_ignores_comments() {
     assert_eq!((export(&mut session), files(&session)), before);
 }
 
+/// A comment on a net needs a sheet that the net is on.
+#[test]
+fn a_net_comment_needs_a_sheet_with_that_net() {
+    let mut session = fixture();
+    let project = session.snapshot().unwrap();
+    let net = project.net_registry.records.iter().find(|record| matches!(record.state, crate::nets::State::Active {})).unwrap().id;
+    let sheet = project.sheet_target().sheet;
+    run(&mut session, crate::sheets::CREATE_SHEET, json!({"name":"Empty"})).unwrap();
+    let project = session.snapshot().unwrap();
+    let empty = project.sheets().map(|view| view.target.sheet).find(|id| *id != sheet).unwrap();
+    assert!(project.net_is_on_sheet(net, sheet) && !project.net_is_on_sheet(net, empty));
+    let before = documents(&session);
+    let request = |sheet| json!({"sheet":sheet,"object":{"net":net},"at":{"x_nm":0,"y_nm":0},"text":"Check","author":"Ada"});
+    let error = run(&mut session, ADD, request(empty)).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::NotFound, "{error}");
+    assert_eq!(documents(&session), before);
+    run(&mut session, ADD, request(sheet)).unwrap();
+}
+
+/// A resolved comment counts as large as it is when open, so one at the size limit can be reopened.
+#[test]
+fn resolving_a_comment_does_not_make_room() {
+    let mut session = fixture();
+    let sheet = session.project().unwrap().sheet_target().sheet;
+    let id = add(&mut session, json!({"sheet":sheet,"at":{"x_nm":0,"y_nm":0}}));
+    let template = session.project().unwrap().review_comments()[&id.parse::<Uuid>().unwrap()].as_ref().clone();
+    // Eleven comments with full replies are over the limit; shorten replies until they are exactly at it.
+    let reply = |id: u128| Reply { id: Uuid::from_u128(id), author: "Ada".into(), created: template.created.clone(), text: "x".repeat(MAX_TEXT) };
+    let mut comments: Comments = (1..=11)
+        .map(|n| {
+            let replies = (0..MAX_REPLIES as u128).map(|m| reply(1_000 * n + m)).collect();
+            (Uuid::from_u128(n), Arc::new(Comment { id: Uuid::from_u128(n), replies, ..template.clone() }))
+        })
+        .collect();
+    let size = |comments: &Comments| comments.values().map(|comment| comment.encode().unwrap().len()).sum::<usize>();
+    let mut excess = size(&comments) - MAX_BYTES;
+    for comment in comments.values_mut() {
+        for reply in &mut Arc::make_mut(comment).replies {
+            let cut = excess.min(MAX_TEXT - 1);
+            reply.text.truncate(MAX_TEXT - cut);
+            excess -= cut;
+        }
+    }
+    assert_eq!(size(&comments), MAX_BYTES);
+    check_totals(&comments).unwrap();
+    let first = comments.values_mut().next().unwrap();
+    Arc::make_mut(first).resolved = true;
+    check_totals(&comments).unwrap();
+    let last = comments.values_mut().next_back().unwrap();
+    Arc::make_mut(last).text.push('x');
+    assert!(check_totals(&comments).is_err(), "the resolved comment needs its byte back to reopen");
+}
+
 /// Requests that name nothing, the wrong drawing or too much text are refused and change nothing.
 #[test]
 fn bad_requests_change_nothing() {

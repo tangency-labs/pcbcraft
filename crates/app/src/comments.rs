@@ -4,7 +4,7 @@
 use egui::{Rect, Ui};
 use pcbcraft_chrome::{controls, library_sources, properties, shell, units::Unit, workspace};
 use pcbcraft_engine::{
-    Project, Session,
+    Project, Session, WireEndpoint,
     board::{
         correspondence::Source,
         view::{BoardTarget, BoardView},
@@ -100,7 +100,19 @@ pub(super) struct Comments {
     source: Option<(Uuid, u64, u64)>,
     rows: Vec<Row>,
     subject: Option<Subject>,
+    /// The last highlighted net looked up for a new comment, so frames without an edit reuse it.
+    net: Option<FoundNet>,
     action: Option<Action>,
+}
+
+/// The stored identity of a highlighted net, and what it was looked up for.
+#[derive(Debug)]
+struct FoundNet {
+    source: (Uuid, u64, u64),
+    end: WireEndpoint,
+    place: Place,
+    /// `None` when the net has no stored identity or is not on the sheet shown.
+    id: Option<Uuid>,
 }
 
 impl Default for Comments {
@@ -120,6 +132,7 @@ impl Default for Comments {
             source: None,
             rows: Vec::new(),
             subject: None,
+            net: None,
             action: None,
         }
     }
@@ -291,6 +304,8 @@ impl Comments {
             }
         }
         let spot = self.draft.as_ref().filter(|_| !self.draft_waits).map(|draft| draft.spot);
+        let end = net.and_then(|net| net.schematic.as_ref()?.first().copied());
+        let net_id = spot.flatten().zip(end).and_then(|((place, _), end)| self.net_identity(project, source, end, place));
         self.subject = spot.and_then(|spot| {
             let place = view_place(view)?;
             let board = match view.target()? {
@@ -303,13 +318,25 @@ impl Comments {
                 return Some(Subject { place, object: Some(object), at: None, label });
             }
             let (place, at) = spot.filter(|(drawn, _)| *drawn == place)?;
-            let end = net.and_then(|net| net.schematic.as_ref()?.first().copied());
-            let net = net.zip(end.and_then(|end| project.net_identity_at(end)));
-            Some(match net {
+            Some(match net.zip(net_id) {
                 Some((net, id)) => Subject { place, object: Some(Object::Net(id)), at: Some(at), label: format!("net {}", net.name) },
                 None => Subject { place, object: None, at: Some(at), label: "the clicked spot".into() },
             })
         });
+    }
+
+    /// The identity a comment at `place` stores for the net that `end` is on. It is looked up once for
+    /// each revision, net and place: it reads the whole project's nets, and every frame asks for it.
+    fn net_identity(&mut self, project: &Project, source: (Uuid, u64, u64), end: WireEndpoint, place: Place) -> Option<Uuid> {
+        if let Some(found) = self.net.as_ref().filter(|found| (found.source, found.end, found.place) == (source, end, place)) {
+            return found.id;
+        }
+        let id = project.net_identity_at(end).filter(|id| match place {
+            Place::Sheet(sheet) => project.net_is_on_sheet(*id, sheet),
+            Place::Board(_) => true,
+        });
+        self.net = Some(FoundNet { source, end, place, id });
+        id
     }
 
     /// Draw the card in `area`. `author` is the name kept between comments. Without `enabled`
@@ -589,7 +616,8 @@ impl PcbApp {
                 }
             }
         }
-        let drafting = enabled && !on_marker && !self.comments.draft_waits;
+        // A click while the card is closed or collapsed is not meant for the comment it hides.
+        let drafting = enabled && !on_marker && !self.comments.draft_waits && self.comments.open && !self.comments.collapsed;
         if let Some(draft) = self.comments.draft.as_mut().filter(|_| drafting)
             && ui.input(|input| input.pointer.primary_clicked())
             && let Some(pointer) = ui.input(|input| input.pointer.interact_pos()).filter(|at| canvas.contains(*at))
