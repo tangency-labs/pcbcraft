@@ -45,6 +45,19 @@ fn previewed(h: &mut Harness<'_, PcbApp>, point: Point) -> usize {
     panic!("no preview: {:?}", h.state().views.active.board.tracks.preparation_status());
 }
 
+/// Step until the edit after `revision` is published, giving the copper worker time to prepare it.
+fn published(h: &mut Harness<'_, PcbApp>, revision: u64) {
+    for _ in 0..300 {
+        if h.state().session.revision() != revision {
+            return;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let tracks = &h.state().views.active.board.tracks;
+    panic!("not published: committing {}, {:?}, {:?}", tracks.committing(), tracks.preparation_status(), group(h).progress());
+}
+
 /// A click on a far pad finishes every net on its own pad there, as one edit with the tracks that
 /// `pcb.route_bundle` adds for the same request. One Undo removes them.
 #[test]
@@ -63,12 +76,7 @@ fn a_group_routes_like_the_command_in_one_step() {
     let end = pad_center(&h, &right, "2");
     previewed(&mut h, end);
     click_board(&mut h, end);
-    for _ in 0..300 {
-        if h.state().session.revision() != revision {
-            break;
-        }
-        h.step();
-    }
+    published(&mut h, revision);
     assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
     assert!(group(&h).tool && !group(&h).routing(), "the tool stays armed for the next group");
     let routed = geometry(&tracks(&h));
@@ -141,25 +149,22 @@ fn a_group_takes_a_radius_and_steps_sideways_while_routing() {
     let revision = h.state().session.revision();
     pick_left(&mut h);
     h.state_mut().views.active.board.tracks.bundle.select(Size::Radius, 500_000).unwrap();
-    click_board(&mut h, p(0, -5_080_000));
+    click_board(&mut h, p(0, -2_540_000));
+    assert_eq!(group(&h).progress(), (2, true));
     h.key_press(Key::Period);
     h.run();
     h.key_press(Key::O);
     h.run();
-    click_board(&mut h, p(1_270_000, -10_160_000));
+    // Both points must be on the visible canvas, or the click lands on the ribbon.
+    click_board(&mut h, p(1_270_000, -5_080_000));
     h.key_press(Key::Enter);
-    for _ in 0..300 {
-        if h.state().session.revision() != revision {
-            break;
-        }
-        h.step();
-    }
+    published(&mut h, revision);
     assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
     let board = h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().to_vec();
     let widest = board.iter().map(|arc| (arc.radius_squared_nm2().unwrap() as f64).sqrt() as i64).max().unwrap();
     assert!(board.len() >= 4 && widest > 500_000, "{} arcs up to {widest}", board.len());
     let up = tracks(&h).iter().map(|track| track.start.y_nm.min(track.end.y_nm)).min().unwrap();
-    assert_eq!(up, -10_160_000, "both tracks end beside the last vertex");
+    assert_eq!(up, -5_080_000, "both tracks end beside the last vertex");
 }
 
 /// A menu or chooser open elsewhere pauses the tool but keeps the picked pads and vertices.
