@@ -476,9 +476,49 @@ fn settled(from: Point, to: Point, tolerance_nm: i64) -> Point {
 
 /// The fixed vertices extended in the chosen posture to `to`, settled (see [`settled`]) against
 /// half the pair pitch `(width_nm + gap_nm) / 2`. The fixed vertices themselves are unchanged.
-fn centerline_to(points: &[Point], to: Point, diagonal_first: bool, (width_nm, gap_nm): (i64, i64)) -> Vec<Point> {
-    let to = points.last().map_or(to, |&last| settled(last, to, (width_nm + gap_nm) / 2));
-    extended(points, to, diagonal_first)
+/// With a corner radius, a posture that would bend at the last fixed vertex where the arcs have no
+/// room (see [`bend_fits`]) gives way to the other one, if that runs straight on from there.
+fn centerline_to(points: &[Point], to: Point, diagonal_first: bool, (width_nm, gap_nm, radius_nm): Sizes) -> Vec<Point> {
+    let half_pitch_nm = (width_nm + gap_nm) / 2;
+    let to = points.last().map_or(to, |&last| settled(last, to, half_pitch_nm));
+    let chosen = extended(points, to, diagonal_first);
+    let at = points.len().saturating_sub(1);
+    if radius_nm <= 0 || bend_fits(&chosen, at, (radius_nm + half_pitch_nm) as f64) {
+        return chosen;
+    }
+    let other = extended(points, to, !diagonal_first);
+    if straight_through(&other, at) { other } else { chosen }
+}
+
+/// How much of both its legs an arc of `radius_nm` takes up at the interior point `at` of `line`:
+/// the radius times the tangent of half the turn. Zero where the line runs straight on.
+fn bend_length(line: &[Point], at: usize, radius_nm: f64) -> f64 {
+    let vector = |a: Point, b: Point| ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
+    let (from, to) = (vector(line[at - 1], line[at]), vector(line[at], line[at + 1]));
+    let cross = (from.0 * to.1 - from.1 * to.0).abs();
+    let dot = from.0 * to.0 + from.1 * to.1;
+    (cross.atan2(dot) / 2.).tan() * radius_nm
+}
+
+/// Whether `at` is an interior point of `line` that it runs straight through.
+fn straight_through(line: &[Point], at: usize) -> bool {
+    at > 0 && at + 1 < line.len() && bend_length(line, at, 1.) < 1e-9
+}
+
+/// Whether the straight run that ends at point `at` of `line` is long enough for an arc of
+/// `radius_nm` there besides the arc at the run's other end. True at the line's ends, which have no
+/// bend.
+fn bend_fits(line: &[Point], at: usize, radius_nm: f64) -> bool {
+    if at == 0 || at + 1 >= line.len() {
+        return true;
+    }
+    let mut start = at - 1;
+    while straight_through(line, start) {
+        start -= 1;
+    }
+    let before = if start > 0 { bend_length(line, start, radius_nm) } else { 0. };
+    let length = (distance2(line[start], line[at]) as f64).sqrt();
+    bend_length(line, at, radius_nm) == 0. || before + bend_length(line, at, radius_nm) <= length
 }
 
 /// The squared distance between two board points, exact for any board coordinates.
@@ -579,7 +619,7 @@ fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, dr
 /// when the target is a pad pair. Via sizes are left to the command (net class, else board
 /// preference), as for MCP. A corner radius of zero is left out. `None` while the centerline has a single point.
 fn params(draft: &Draft, target: &Target, diagonal_first: bool, (width_nm, gap_nm, radius_nm): Sizes, board: Uuid, dry_run: bool) -> Option<Value> {
-    let centerline = centerline_to(&draft.points, target.point(), diagonal_first, (width_nm, gap_nm));
+    let centerline = centerline_to(&draft.points, target.point(), diagonal_first, (width_nm, gap_nm, radius_nm));
     if centerline.len() < 2 {
         return None;
     }
@@ -740,7 +780,7 @@ pub(super) fn interact(
             return out;
         };
         let at = pair_grid_target(pointer, camera, rect, draft.start.midpoint(), !ui.input(|input| input.modifiers.ctrl));
-        let (diagonal_first, sizes) = (state.pair.diagonal_first, (state.pair.width_nm, state.pair.gap_nm));
+        let (diagonal_first, sizes) = (state.pair.diagonal_first, state.pair.sizes());
         state.preparation.cancel();
         if let Some(draft) = &mut state.pair.draft {
             draft.points = centerline_to(&draft.points, at, diagonal_first, sizes);
@@ -805,7 +845,7 @@ pub(super) fn interact(
         Target::Free(at) => {
             // A click on a start pad, such as the second click of a double-click there, adds nothing.
             let on_start = pad_at(pointer, camera, rect, view, layer_id).is_some_and(|hit| draft.start.contains(&hit.pad.footprint, &hit.pad.number));
-            let (diagonal_first, sizes) = (state.pair.diagonal_first, (state.pair.width_nm, state.pair.gap_nm));
+            let (diagonal_first, sizes) = (state.pair.diagonal_first, state.pair.sizes());
             if let Some(draft) = state.pair.draft.as_mut().filter(|_| !on_start) {
                 draft.points = centerline_to(&draft.points, at, diagonal_first, sizes);
             }
@@ -889,7 +929,7 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
             }
         }
         let target = pair.target.as_ref().map_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint())), Clone::clone);
-        let guide = centerline_to(&draft.points, target.point(), pair.diagonal_first, (pair.width_nm, pair.gap_nm));
+        let guide = centerline_to(&draft.points, target.point(), pair.diagonal_first, pair.sizes());
         for segment in guide.windows(2) {
             pcbcraft_chrome::board::airwire(painter, camera.screen(segment[0], rect), camera.screen(segment[1], rect));
         }
@@ -953,6 +993,25 @@ mod tests {
         }
     }
 
+    /// A vertex fixed where an arc ends leaves no room for another bend there, so the next leg runs
+    /// straight on and bends later, whichever posture is chosen. With room, or without a radius, the
+    /// chosen posture stays.
+    #[test]
+    fn a_leg_runs_on_from_a_vertex_without_room_for_a_bend() {
+        let sizes = (200_000, 200_000, 500_000);
+        // The arc at (2, 0) takes tan(22.5°) × 0.7 mm ≈ 0.29 mm, of the 0.42 mm up to the fixed vertex.
+        let fixed = [p(0, 0), p(2_000_000, 0), p(2_300_000, 300_000)];
+        let on = centerline_to(&fixed, p(5_300_000, 1_300_000), false, sizes);
+        assert_eq!(on[2..], [p(2_300_000, 300_000), p(3_300_000, 1_300_000), p(5_300_000, 1_300_000)]);
+        let sharp = centerline_to(&fixed, p(5_300_000, 1_300_000), false, (200_000, 200_000, 0));
+        assert_eq!(sharp[3], p(4_300_000, 300_000), "without a radius the bend is at the vertex");
+        let far = [p(0, 0), p(2_000_000, 0), p(3_000_000, 1_000_000)];
+        assert_eq!(centerline_to(&far, p(6_000_000, 2_000_000), false, sizes)[3], p(5_000_000, 1_000_000), "there is room for both bends");
+        // A second vertex on the same straight run counts the whole run.
+        let split = [p(0, 0), p(2_000_000, 0), p(2_900_000, 900_000), p(3_000_000, 1_000_000)];
+        assert_eq!(centerline_to(&split, p(6_000_000, 2_000_000), false, sizes)[4], p(5_000_000, 1_000_000));
+    }
+
     /// GUI regression (#85): the start midpoint 37 µm off a 0.127 mm grid with a vertex clicked
     /// on the board grid above it. The old construction left a 37 µm 45° sliver at that vertex,
     /// so turning 90° to the right reversed the centerline. Settled, it runs straight up, then
@@ -960,7 +1019,7 @@ mod tests {
     #[test]
     fn a_near_miss_vertex_does_not_reverse_the_centerline() {
         let start = p(37_000, 21_000);
-        let sizes = (200_000, 250_000);
+        let sizes = (200_000, 250_000, 0);
         let fixed = centerline_to(&[start], p(0, -2_519_000), false, sizes);
         assert_eq!(fixed, vec![start, p(37_000, -2_519_000)]);
         let line = centerline_to(&fixed, p(5_080_000, -2_519_000), false, sizes);

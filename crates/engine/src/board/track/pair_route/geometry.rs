@@ -196,6 +196,14 @@ pub(crate) fn runs_straight(a: Point, b: Point, c: Point) -> bool {
     dot(direction(a, b), direction(b, c)) > 1. - 1e-9
 }
 
+/// The indices of the points of a checked centerline (see [`check_centerline`]) where it turns, with
+/// its first and last point. A point the line runs straight through is no bend and is left out, so
+/// the whole straight run around it has room for the bends at its ends.
+pub(crate) fn turning_points(points: &[Point]) -> Vec<usize> {
+    let last = points.len().saturating_sub(1);
+    (0..points.len()).filter(|&at| at == 0 || at == last || !runs_straight(points[at - 1], points[at], points[at + 1])).collect()
+}
+
 /// `point` moved along the octilinear unit direction `d` by at least `length_nm`, staying on
 /// the 45° grid: an axis step moves `length_nm`, a diagonal step moves the same whole number of
 /// nanometres on both axes, rounded up. `point` itself for a length of zero or less.

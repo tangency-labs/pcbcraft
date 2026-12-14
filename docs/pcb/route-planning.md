@@ -561,7 +561,8 @@ route, and the command turns it into two coupled tracks and checks them.
   (`width_nm + gap_nm`, centre to centre) to one side. At a bend the track vertex is the mitre
   point of its two offset lines, so both the inner and the outer track stay exactly one pitch
   apart on every segment; a 90° bend made of two 45° corners keeps the gap constant. Offset
-  vertices round to whole nanometres away from the centerline, never closer.
+  vertices round to whole nanometres away from the centerline, never closer. A centerline point
+  that the line runs straight through, without a layer change, changes nothing.
 - **Corner radius.** `corner_radius_nm` rounds the bends of the coupled run. The inner track of a
   bend gets an arc of that centreline radius and the outer track one about the same centre, a
   pitch larger, so the gap stays constant through the bend. Arc centres and ends are whole
@@ -655,6 +656,8 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    view's grid laid from that midpoint, not from the board origin, so a pair leaves pads whose
    midpoint is off the grid in whole grid steps. A leg whose 45° or straight part would be
    shorter than half the pair pitch runs without it; at end pads the fans take up that offset.
+   With a corner radius, a leg that would bend at the last fixed vertex where the arcs have no
+   room runs straight on from it first and bends later.
 3. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
    the same rule): the centerline ends at their midpoint and both tracks fan out to the pads.
    **Enter**, **End** or a double-click finishes at the fixed vertices without end pads.

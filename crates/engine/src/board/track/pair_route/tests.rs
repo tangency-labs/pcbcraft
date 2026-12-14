@@ -305,6 +305,28 @@ fn a_short_shift_sideways_is_rounded() {
     }
 }
 
+/// A centerline point that the line runs straight through is no bend: the arc before it may reach
+/// past it, and the tracks are the same as without it. Clicking once on the way makes such a point.
+#[test]
+fn a_point_on_a_straight_run_leaves_room_for_the_arc_before_it() {
+    let mut f = fixture();
+    let mut path = |middle: &[Point]| {
+        let mut centerline = vec![p(7 * MM, 6 * MM), p(10 * MM, 6 * MM)];
+        centerline.extend_from_slice(middle);
+        centerline.push(p(13 * MM, 9 * MM));
+        let mut params = request(&f, &centerline);
+        params["corner_radius_nm"] = json!(MM);
+        params["dry_run"] = json!(true);
+        let reply = route(&mut f.s, params).unwrap_or_else(|error| panic!("{middle:?}: {error}"));
+        (points(&reply, "positive"), points(&reply, "negative"), reply["route_pair"]["positive"]["length_nm"].clone())
+    };
+    let whole = path(&[]);
+    for step in [50_000, 300_000, 351_000, 352_000, 400_000, 2 * MM] {
+        assert_eq!(path(&[p(10 * MM + step, 6 * MM + step)]), whole, "{step} nm");
+    }
+    assert_eq!(path(&[p(10 * MM + 50_000, 6 * MM + 50_000), p(11 * MM, 7 * MM)]), whole);
+}
+
 /// A centerline that starts and ends midway between the pads: each track leaves its pad straight
 /// until it is off the pad, steps onto its line at 45°, and the pair closes in only after that.
 #[test]

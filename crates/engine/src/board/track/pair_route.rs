@@ -223,9 +223,10 @@ fn measured(candidate: &Project, board: Uuid, target: &Value, member: &Member) -
 /// pair, the end pads or the centerline's free end.
 struct Section {
     layer: Uuid,
-    /// Index of the run's first centerline vertex, for refusals that name a segment.
-    first: usize,
-    /// The run's centerline, trimmed clear of the via pairs at its ends.
+    /// The index in the request's centerline of each point of the run, for refusals that name one.
+    vertices: Vec<usize>,
+    /// The run's ends and turns (see [`geometry::turning_points`]), trimmed clear of the via pairs
+    /// at its ends.
     centerline: Vec<Point>,
     /// The via pair the run starts from; `None` at the start pads.
     from_via: Option<usize>,
@@ -510,7 +511,8 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             break; // A change at the last point ends the route on its via pair.
         }
         let (end, to_via) = starts.get(index + 1).map_or((last, None), |&(at, via)| (at, via));
-        let original = &centerline[first..=end];
+        let vertices: Vec<usize> = geometry::turning_points(&centerline[first..=end]).into_iter().map(|at| first + at).collect();
+        let original: Vec<Point> = vertices.iter().map(|&at| centerline[at]).collect();
         let segments = original.len() - 1;
         for segment in if segments == 1 { vec![0] } else { vec![0, segments - 1] } {
             let trims = i64::from(segment == 0 && from_via.is_some()) + i64::from(segment == segments - 1 && to_via.is_some());
@@ -520,19 +522,19 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 return Err(CommandError::InvalidParams(format!(
                     "the via pair at centerline point {at} needs {spread_nm} nm of straight centerline on each side to step the tracks out to its {} nm via pitch (a {via_diameter_nm} nm via plus the {between} nm clearance), but segment {} is only {} nm; lengthen the segment, use smaller vias or widen the gap",
                     pitch_nm + 2 * spread_nm,
-                    first + segment,
+                    vertices[segment],
                     length.round() as i64
                 )));
             }
         }
-        let mut trimmed = original.to_vec();
+        let mut trimmed = original;
         if from_via.is_some() {
             trimmed[0] = geometry::along(trimmed[0], geometry::direction(trimmed[0], trimmed[1]), spread_nm);
         }
         if to_via.is_some() {
             trimmed[segments] = geometry::along(trimmed[segments], geometry::direction(trimmed[segments], trimmed[segments - 1]), spread_nm);
         }
-        sections.push(Section { layer: section_layer, first, centerline: trimmed, from_via, to_via });
+        sections.push(Section { layer: section_layer, vertices, centerline: trimmed, from_via, to_via });
     }
 
     // Offset both sides of every section; a bend too tight on either side refuses the pair.
@@ -540,10 +542,9 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let offset = |section: &Section, side: Side| match geometry::offset(&section.centerline, side, half_pitch) {
         Offset::Track(points) => Ok(points),
         Offset::TooTight { segment, length_nm, needed_nm } => {
-            let segment = section.first + segment;
+            let (segment, next) = (section.vertices[segment], section.vertices[segment + 1]);
             Err(CommandError::InvalidParams(format!(
-                "the bend at centerline segment {segment} (points {segment} and {}) is too tight for a {pitch_nm} nm pitch: the segment is {length_nm} nm and needs at least {needed_nm} nm; lengthen it or reduce width_nm or gap_nm",
-                segment + 1,
+                "the bend at centerline segment {segment} (points {segment} and {next}) is too tight for a {pitch_nm} nm pitch: the segment is {length_nm} nm and needs at least {needed_nm} nm; lengthen it or reduce width_nm or gap_nm"
             )))
         }
     };
