@@ -2333,19 +2333,10 @@ impl PcbApp {
                         }));
                     }
                     if self.views.active.board.tracks.pair.tool {
-                        ui.label(dim(if self.views.active.board.tracks.pair.routing() {
-                            "Route pair · Click to fix a vertex · Click an end pad of the pair to finish there · / flip · O offset · . , radius · V via pair · Backspace undo · Enter or End finish · Esc cancel"
-                        } else {
-                            "Route pair · Click a pad of a saved differential pair · Esc cancel"
-                        }));
+                        ui.label(dim(self.views.active.board.tracks.pair.prompt(&self.keymap)));
                     }
                     if self.views.active.board.tracks.bundle.tool {
-                        ui.label(dim(match self.views.active.board.tracks.bundle.progress() {
-                            (0, _) => "Track group · Click the pads to route from, or drag a box around them · Esc cancel",
-                            (1, _) => "Track group · Pick more pads · Click a picked pad to take it out · Esc cancel",
-                            (_, false) => "Track group · Pick more pads, or click beside them to start the tracks · / flip · . , radius · Backspace undo · Esc cancel",
-                            (_, true) => "Track group · Click to fix a vertex · Click an end pad to finish there · / flip · O offset · . , radius · Backspace undo · Enter or End finish · Esc cancel",
-                        }));
+                        ui.label(dim(self.views.active.board.tracks.bundle.prompt(&self.keymap)));
                     }
                     if let Some(status) = self.views.active.board.tracks.preparation_status() {
                         ui.label(dim(status));

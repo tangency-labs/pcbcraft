@@ -12,7 +12,7 @@
 //!
 //! **End pads.** A click on another pad of one of the nets finishes there. Every other net ends on its
 //! pad nearest to the clicked one: pads of the same footprint first, then any footprint.
-use super::course::{Hit, Pad, Sizes, Style, corner_arc, course_to, distance2, grid_from, pad_at, with_arcs};
+use super::course::{Hit, Pad, Sizes, Style, corner_arc, course_to, distance2, grid_from, pad_at, same_route, with_arcs};
 use super::planning::Bend;
 use super::radius_step::{CornerRadius, Note};
 use super::*;
@@ -116,12 +116,14 @@ struct Shown {
 impl Shown {
     /// Read a `route_bundle` dry-run report answering `params`; `None` when it lacks a field.
     fn from_report(params: Value, report: &Value) -> Option<Self> {
+        let layer = params["layer"].as_str()?;
         let track = |net: &Value| {
             let arcs = net["arcs"].as_array()?.iter().map(corner_arc).collect::<Option<Vec<_>>>()?;
             let points = serde_json::from_value::<Vec<Point>>(net["points"].clone()).ok()?;
-            Some((with_arcs(&points, &arcs), net["width_nm"].as_i64()?))
+            Some((with_arcs(&points, layer, &arcs), net["width_nm"].as_i64()?))
         };
-        Some(Self { params, tracks: report["nets"].as_array()?.iter().map(track).collect::<Option<_>>()? })
+        let tracks = report["nets"].as_array()?.iter().map(track).collect::<Option<_>>()?;
+        Some(Self { params, tracks })
     }
 }
 
@@ -246,6 +248,32 @@ impl BundleTool {
     /// How many nets are picked, and whether the route already left their pads.
     pub(crate) fn progress(&self) -> (usize, bool) {
         self.draft.as_ref().map_or((0, false), |draft| (draft.members.len(), !draft.points.is_empty()))
+    }
+
+    /// What the status bar says while the tool is armed: its next clicks and keys, with the shortcuts
+    /// that can be changed as they are set. An action without a shortcut is left out.
+    pub(crate) fn prompt(&self, keymap: &crate::keymap::Keymap) -> String {
+        let key = |id, action: &str| match keymap.display_or_empty(id) {
+            keys if keys.is_empty() => String::new(),
+            keys => format!(" · {keys} {action}"),
+        };
+        let keys = || {
+            [
+                key(crate::keymap::BOARD_ROUTE_OFFSET, "offset"),
+                key(crate::keymap::BOARD_RADIUS_DOWN, "smaller radius"),
+                key(crate::keymap::BOARD_RADIUS_UP, "larger radius"),
+            ]
+            .concat()
+        };
+        let next = match self.progress() {
+            (0, _) => "Click the pads to route from, or drag a box around them".to_owned(),
+            (1, _) => "Pick more pads · Click a picked pad to take it out".to_owned(),
+            (_, false) => format!("Pick more pads, or click beside them to start the tracks · / flip{} · Backspace undo", keys()),
+            (_, true) => {
+                format!("Click to fix a vertex · Click an end pad to finish there · / flip{} · Backspace undo · Enter or End finish", keys())
+            }
+        };
+        format!("Track group · {next} · Esc cancel")
     }
 
     /// Forget explicit width and gap choices, after a board or rule change.
@@ -817,7 +845,11 @@ pub(super) fn paint(
     if let Some(draft) = &tool.draft {
         // Over a pad to pick there is no route to show.
         if let Some(shown) = tool.shown.as_ref().filter(|_| tool.requested.is_some()) {
-            let current = Some(&shown.params) == tool.requested.as_ref() && state.preparation.refusal().is_none();
+            // While finished tracks are being published, only they are current.
+            let current = match state.preparation.committing_params() {
+                Some(finished) => same_route(&shown.params, finished),
+                None => Some(&shown.params) == tool.requested.as_ref() && state.preparation.refusal().is_none(),
+            };
             let dimmed = pcbcraft_chrome::board::deferred_preview_painter(painter);
             let p = if current { painter } else { &dimmed };
             let clearance = width_px(camera, rect, draft.members.iter().map(|member| member.clearance_nm).max().unwrap_or_default());

@@ -31,7 +31,7 @@ pub(crate) fn schema() -> Value {
 pub(crate) fn validate(value: &Value) -> Result<(), &'static str> {
     serde_json::from_value::<Vec<SidewaysStep>>(value.clone())
         .ok()
-        .filter(|steps| steps.windows(2).all(|pair| pair[0].at < pair[1].at) && steps.last().is_none_or(|step| step.at + 1 < super::MAX_PATH_POINTS))
+        .filter(|steps| steps.windows(2).all(|pair| pair[0].at < pair[1].at) && steps.last().is_none_or(|step| step.at < super::MAX_PATH_POINTS - 1))
         .map(drop)
         .ok_or("must list steps in increasing order, each with the index of its first centerline point and an optional early flag")
 }
@@ -39,7 +39,8 @@ pub(crate) fn validate(value: &Value) -> Result<(), &'static str> {
 /// A centerline with the bends of its steps filled in.
 pub(in crate::board::track) struct Expanded {
     pub points: Vec<Point>,
-    /// The index in the request of each point. A bend of a step has the index of the step's first point.
+    /// The index in the request of each point. A bend of a step has the index of the step's first point,
+    /// unless it falls on the step's second point, which keeps its own.
     pub numbers: Vec<usize>,
 }
 
@@ -50,7 +51,7 @@ pub(in crate::board::track) struct Expanded {
 pub fn run_direction(points: &[Point], steps: &[SidewaysStep], segment: usize) -> Option<Vector> {
     let stepped = |segment: usize| steps.iter().any(|step| step.at == segment);
     let direction = |segment: usize| Some(geometry::direction(*points.get(segment)?, *points.get(segment + 1)?)).filter(|d| *d != (0., 0.));
-    if segment + 1 >= points.len() {
+    if segment >= points.len().saturating_sub(1) {
         return None;
     }
     if let Some(straight) = (0..=segment).rev().find(|segment| !stepped(*segment)) {
@@ -66,12 +67,14 @@ pub fn run_direction(points: &[Point], steps: &[SidewaysStep], segment: usize) -
 /// are checked with [`geometry::check_segments`] first.
 pub(in crate::board::track) fn expand(points: &[Point], steps: &[SidewaysStep], radius_nm: f64) -> Result<Expanded, String> {
     let mut out = Expanded { points: Vec::with_capacity(points.len() + 2 * steps.len()), numbers: Vec::new() };
-    if let Some(step) = steps.iter().find(|step| step.at + 1 >= points.len()) {
+    if let Some(step) = steps.iter().find(|step| step.at >= points.len().saturating_sub(1)) {
         return Err(format!("the sideways step at centerline point {} has no point after it", step.at));
     }
-    // A bend can fall on a point of the request when the corners are sharp.
-    let push = |out: &mut Expanded, point: Point, number: usize| {
-        if out.points.last() != Some(&point) {
+    // A bend can fall on a point of the request when the corners are sharp. The point keeps the
+    // number of the request's point then, so a layer change there still finds it.
+    let push = |out: &mut Expanded, point: Point, number: usize| match out.numbers.last_mut().filter(|_| out.points.last() == Some(&point)) {
+        Some(last) => *last = number,
+        None => {
             out.points.push(point);
             out.numbers.push(number);
         }

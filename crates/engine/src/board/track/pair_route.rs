@@ -339,21 +339,19 @@ fn through_span(stack: &[Uuid], view: BoardView<'_>, number: usize, from: Uuid, 
 /// The pad and drill diameters of the pair's vias. Both explicit `via_diameter_nm` and
 /// `via_drill_nm` are used as given, like any authored via size that DRC checks. When either is
 /// omitted, the net-class via sizes at each start pad on `layer` complete it, checking a given
-/// one against the class limits (the larger of the two members' sizes when both have class
-/// dimensions); without class dimensions, omitted sizes are the board's `preferred` sizes.
+/// one against the class limits; when both members have class dimensions, the size is one that both
+/// classes allow. Without class dimensions, omitted sizes are the board's `preferred` sizes.
 fn via_sizes(view: BoardView<'_>, params: &Value, preferred: (i64, i64), layer: Uuid, starts: [Point; 2]) -> Result<(i64, i64), CommandError> {
     let explicit = |name: &str| params.get(name).map(|_| param::<i64>(params, name)).transpose();
     let (diameter, drill) = (explicit("via_diameter_nm")?, explicit("via_drill_nm")?);
     if let (Some(diameter), Some(drill)) = (diameter, drill) {
         return Ok((diameter, drill));
     }
-    let mut sizes: Option<(i64, i64)> = None;
+    let mut policies = Vec::with_capacity(starts.len());
     for at in starts {
-        if let Some(policy) = view.route_rules_at(at, Some(layer))?.filter(|policy| policy.has_dimensions()) {
-            let (class_diameter, class_drill) = policy.via_sizes(diameter, drill)?;
-            sizes = Some(sizes.map_or((class_diameter, class_drill), |(d, r)| (d.max(class_diameter), r.max(class_drill))));
-        }
+        policies.extend(view.route_rules_at(at, Some(layer))?.filter(|policy| policy.has_dimensions()));
     }
+    let sizes = crate::board::class_rules::Applied::shared_via_sizes(&policies, diameter, drill)?;
     Ok(sizes.unwrap_or((diameter.unwrap_or(preferred.0), drill.unwrap_or(preferred.1))))
 }
 
@@ -427,7 +425,9 @@ fn shared_bends<'a>(planned: &[Planned], run: impl Fn(usize, usize) -> &'a Vec<P
 /// is too tight for the pitch; a layer change is misplaced, goes to a layer no via spans (see
 /// [`through_span`]), sits where the centerline turns, or has too little straight centerline
 /// either side for its via pitch; a change at the last point is combined with end pads; a fan
-/// would turn back; the corner radius is below half the track width or a bend has no room for it, or the board has teardrops, which arcs do not support yet;
+/// would turn back; the corner radius is below half the track width, also on a route without bends, or a bend has no
+/// room for it, or the board has teardrops, which arcs do not support yet; the drills of two via
+/// pairs in a row overlap or are closer than the board's hole spacing;
 /// the two members' tracks and vias come within their clearance of each other;
 /// or any track or via would come within clearance of other copper or the board edge (the net
 /// class's edge clearance when one applies, as DRC resolves it), the obstacle named.
@@ -469,6 +469,9 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     }
     if gap_nm <= 0 {
         return Err(CommandError::InvalidParams("gap_nm must be above zero; the two tracks may not touch".into()));
+    }
+    if let Some(radius_nm) = corner_radius_nm {
+        round_corners::check_radius(width_nm, radius_nm as f64, None)?;
     }
     geometry::check_segments(&asked, |segment| steps.iter().any(|step| step.at == segment)).map_err(CommandError::InvalidParams)?;
     // From here on the centerline has the bends of its sideways steps; `numbers` gives the point of
@@ -688,6 +691,17 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         });
     }
     let via_key = |via: usize| format!("the via pair at centerline point {}", numbers[via_pairs[via].at]);
+    let hole_spacing_nm = source.effective.hole_spacing.hole_to_hole_nm.unwrap_or(0);
+    for pair in via_pairs.windows(2) {
+        let apart = (0..2).map(|side| geometry::distance(pair[0].centers[side], pair[1].centers[side])).fold(f64::INFINITY, f64::min);
+        let needed = via_drill_nm + hole_spacing_nm;
+        if apart < needed as f64 {
+            return Err(CommandError::InvalidParams(format!(
+                "the via pairs at centerline points {} and {} are {apart:.0} nm apart, so their {via_drill_nm} nm drills would overlap or come too close; place them at least {needed} nm apart",
+                numbers[pair[0].at], numbers[pair[1].at]
+            )));
+        }
+    }
 
     // Full tracks: fan-in from a pad or via, coupled run, fan-out to a via or pad. `steps_aside` are
     // the bends each track makes by itself there, as `(member, section, corner, radius, end)`,
@@ -933,7 +947,8 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     for (a, b) in rounded.arcs[0].iter().zip(&rounded.arcs[1]).take(rounded.shared) {
         coupled_gaps.push(curve(a)?.gap(&curve(b)?));
     }
-    let barrel_nm = via_pairs.iter().try_fold(0_i64, |total, via| via.barrel_nm.map(|barrel| total + barrel));
+    // The barrel of a via pair that the route ends on joins no copper on its other layer yet.
+    let barrel_nm = via_pairs.iter().filter(|via| via.at < last).try_fold(0_i64, |total, via| via.barrel_nm.map(|barrel| total + barrel));
     let board = source.target.board;
     let report_member = |index: usize, target: &Value| {
         let member = &members[index];
