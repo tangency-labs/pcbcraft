@@ -81,10 +81,10 @@ fn preference_defaults_off_persists_in_storage_and_is_searchable_in_appearance()
     // Leave Appearance first so search genuinely finds the Appearance row across pages.
     click(&mut h, "Navigation");
     let search_for = |h: &mut Harness<'_, PcbApp>, query: &str| {
-        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search settings").click();
+        h.get_by_label("Search preferences").click();
         h.run();
         h.key_press_modifiers(Modifiers::COMMAND, Key::A);
-        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search settings").type_text(query);
+        h.get_by_label("Search preferences").type_text(query);
         h.run();
         h.run();
     };
