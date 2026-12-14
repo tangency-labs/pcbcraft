@@ -13,8 +13,8 @@ pub(super) struct OpenPair {
     /// The direction in which the tracks go on from there, as steps of -1, 0 or 1 on each axis.
     onward: (i64, i64),
     /// The distance between the tracks, centre to centre, and the width of the narrower one.
-    pitch_nm: f64,
-    width_nm: f64,
+    pitch_nm: i64,
+    width_nm: i64,
 }
 
 /// How a route is to come to open ends.
@@ -75,9 +75,15 @@ pub(super) fn open_pairs(view: BoardView<'_>, pair: &BoardPair) -> Vec<OpenPair>
             }
             let (ahead, beside) = along_and_beside(a.at, b.at, a.onward);
             let scale = if a.onward.0 != 0 && a.onward.1 != 0 { std::f64::consts::SQRT_2 } else { 1. };
-            let width = a.width_nm.min(b.width_nm) as f64;
-            if ahead.abs() as f64 / scale <= width {
-                found.push(OpenPair { layer: a.layer, ends: [a.at, b.at], onward: a.onward, pitch_nm: beside.abs() as f64 / scale, width_nm: width });
+            let width_nm = a.width_nm.min(b.width_nm);
+            if ahead.abs() as f64 / scale <= width_nm as f64 {
+                found.push(OpenPair {
+                    layer: a.layer,
+                    ends: [a.at, b.at],
+                    onward: a.onward,
+                    pitch_nm: (beside.abs() as f64 / scale).round() as i64,
+                    width_nm,
+                });
             }
         }
     }
@@ -146,7 +152,7 @@ impl OpenPair {
     /// Whether tracks `pitch_nm` apart, centre to centre, run straight into these: each has to land
     /// on the old one.
     pub(super) fn fits(&self, pitch_nm: i64) -> bool {
-        (self.pitch_nm - pitch_nm as f64).abs() <= self.width_nm / 2.
+        (self.pitch_nm - pitch_nm).abs() <= self.width_nm / 2
     }
 
     /// The point midway between the two ends, level with the one that is farther back, so both new
@@ -298,8 +304,8 @@ mod tests {
             layer: Uuid::nil(),
             ends: [p(9_850_000, 5_000_000), p(10_150_000, 5_000_000)],
             onward: (0, 1),
-            pitch_nm: 300_000.,
-            width_nm: 200_000.,
+            pitch_nm: 300_000,
+            width_nm: 200_000,
         }
     }
 
