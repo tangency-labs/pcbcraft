@@ -1371,7 +1371,7 @@ pub(super) fn interact(
     state.sync_snap_source(source);
     if state.pair.tool {
         let keys = state.take_key_requests();
-        return pair::interact(ui, response, camera, view, state, active, hidden, source, enabled, keys);
+        return pair::interact(ui, response, camera, view, state, active, hidden, source, (enabled, popup_suspended), keys);
     }
     match state.auto_circle(ui, response, camera, radius::Input { view, active, hidden, source, enabled, popup_suspended }) {
         Ok(true) => {
@@ -2742,9 +2742,11 @@ fn paint_draft_groups(
 /// Hovering the status-bar Place next section button keeps the draft preview visible with tail
 /// sections dimmed while leaving the pointer outside the canvas unhidden.
 /// Paint the clearance envelope behind the draft copper at the same width used by DRC.
-/// The draft retains its layer color while preparation is pending; readiness is status, not
-/// a different copper material that flashes on every pointer change. Validation uses the
-/// current reached path and its endpoint via, independently of the retained display preview.
+/// A single track's draft retains its layer color while preparation is pending; readiness is
+/// status, not a different copper material that flashes on every pointer change. Validation uses
+/// the current reached path and its endpoint via, independently of the retained display preview.
+/// The pair tool shows the tracks of its last validated request instead, dimmed while a newer one
+/// is pending or was refused (see [`pair::paint`]).
 pub(super) fn paint_draft(
     painter: &egui::Painter,
     response: &Response,

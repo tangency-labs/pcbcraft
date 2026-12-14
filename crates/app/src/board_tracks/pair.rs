@@ -551,14 +551,18 @@ fn pad_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, layer
 }
 
 /// The partner of `pad`: the pad on board net `membership` with copper on `layer` nearest to
-/// it, among the same footprint's pads when it has any, otherwise among all pads. Refused when
-/// there is none, or when the two nearest are equally near.
-fn partner(view: BoardView<'_>, layer: Uuid, pad: &Pad, membership: usize) -> Result<Pad, String> {
+/// it, among the same footprint's pads when it has any, otherwise among all pads. The pads of
+/// `start`, where the route already begins, are passed over. Refused when there is none, or when
+/// the two nearest are equally near.
+fn partner(view: BoardView<'_>, layer: Uuid, pad: &Pad, membership: usize, start: Option<&Ends>) -> Result<Pad, String> {
     let (mut same, mut other) = (Vec::new(), Vec::new());
     for footprint in view.footprints() {
         let id = footprint.id.clone();
         for candidate in footprint.pads {
             let Some(center) = candidate.contact_on(layer).filter(|_| candidate.net_membership == Some(membership)) else { continue };
+            if start.is_some_and(|start| start.contains(&id, &candidate.number)) {
+                continue;
+            }
             let found = (distance2(pad.center, center), Pad { footprint: id.clone(), number: candidate.number, center });
             if id == pad.footprint { same.push(found) } else { other.push(found) }
         }
@@ -592,7 +596,7 @@ fn start_ends(view: BoardView<'_>, layer: Uuid, hit: Hit) -> Result<(BoardPair, 
         let name = view.net_membership_name(membership).unwrap_or_else(|| "This pad's net".into());
         format!("{name} is not in a saved differential pair. Save the pair under Rules › Differential pairs, or start on a pad of a saved pair.")
     })?;
-    let other = partner(view, layer, &hit.pad, pair.partner(role))?;
+    let other = partner(view, layer, &hit.pad, pair.partner(role), None)?;
     Ok((pair, ends(role, hit.pad, other)))
 }
 
@@ -608,7 +612,7 @@ fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, dr
         return (free, None);
     }
     let Some(role) = hit.membership.and_then(|membership| draft.pair.role(membership)) else { return (free, None) };
-    match partner(view, layer, &hit.pad, draft.pair.partner(role)) {
+    match partner(view, layer, &hit.pad, draft.pair.partner(role), Some(&draft.start)) {
         Ok(other) => (Target::Pads(ends(role, hit.pad, other)), None),
         Err(error) => (free, Some(error)),
     }
@@ -697,7 +701,8 @@ fn pair_menu(ui: &mut Ui, routing: bool, switch: bool) -> Option<PairAction> {
 /// menu's Switch layer, or PgUp/PgDn (`via_side`) fixes the pointer's centerline point and puts
 /// a via pair there to the other (or the chosen side's) visible copper layer, reported through
 /// `switch_layer` so the view follows. A changed revision or view, an active layer other than
-/// the route's current one, or disabled input drops the draft without editing; a pending commit
+/// the route's current one, or disabled input drops the draft without editing. An open menu or
+/// chooser elsewhere (`popup_suspended`) only pauses input and keeps the draft. A pending commit
 /// owns input until it is published or refused. Refusals come back in `error` for the status
 /// bar.
 #[allow(clippy::too_many_arguments)]
@@ -710,7 +715,7 @@ pub(super) fn interact(
     active: Option<&str>,
     hidden: &BTreeSet<String>,
     source: Option<ViewInput>,
-    enabled: bool,
+    (enabled, popup_suspended): (bool, bool),
     keys: KeyRequests,
 ) -> Interaction {
     let mut out = Interaction { consumed: true, ..Interaction::default() };
@@ -725,10 +730,10 @@ pub(super) fn interact(
         egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(response));
     }
     if let Some(draft) = &state.pair.draft
-        && (!enabled || Some(draft.source) != source || draft.current_layer() != layer)
+        && (!(enabled || popup_suspended) || Some(draft.source) != source || draft.current_layer() != layer)
         && !state.preparation.committing()
     {
-        if enabled && draft.current_layer() != layer {
+        if (enabled || popup_suspended) && draft.current_layer() != layer {
             out.error =
                 Some("The active layer changed, so the pair route was dropped. Press V while routing to change layers through a via pair.".into());
         }
@@ -944,7 +949,9 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
             && let Some(pointer) = pointer
         {
             painter.ctx().set_cursor_icon(egui::CursorIcon::None);
-            pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(target.point(), rect), end.is_some());
+            // A click fixes the settled point that the guide ends on, not the pointer's grid point.
+            let aim = if end.is_some() { target.point() } else { guide.last().copied().unwrap_or(target.point()) };
+            pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(aim, rect), end.is_some());
         }
     } else if anchor.is_none()
         && let Some(pointer) = pointer

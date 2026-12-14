@@ -704,3 +704,27 @@ fn a_change_at_the_last_point_ends_on_the_via_pair() {
     }
     assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
 }
+
+/// On a pad shaped like a U the straight way out ends past the second arm, and a 45° step that
+/// would cross an arm again is not taken.
+#[test]
+fn the_way_out_of_a_notched_pad_clears_every_arm() {
+    let um = |x: i64, y: i64| p(x * 1_000, y * 1_000);
+    // Arms at 0..0.5 mm and 1.5..2 mm, joined below y = 1.5 mm.
+    let outline = [um(0, 0), um(500, 0), um(500, 1_500), um(1_500, 1_500), um(1_500, 0), um(2_000, 0), um(2_000, 2_000), um(0, 2_000)];
+    let land = PadContour::polygon(outline.into(), 0);
+    let (at, half) = (um(250, 500), 100_000.);
+    let across = reach(&land, at, (1., 0.), half);
+    assert!((across - 1_850_000.).abs() <= 2., "past the far arm: {across}");
+    let up = reach(&land, at, (0., -1.), half);
+    assert!((up - 600_000.).abs() <= 2., "straight off the near arm: {up}");
+
+    // Up and then 45° to the right over the far arm's corner, or well clear of it to the left.
+    let onto = |x: i64| way_out(Some(&land), (at, up), um(x, -3_000), (0., -1.), half);
+    assert!(onto(-500).is_some());
+    let solid = PadContour::polygon([um(0, 0), um(500, 0), um(500, 2_000), um(0, 2_000)].into(), 0);
+    assert!(way_out(Some(&solid), (at, up), um(1_500, -3_000), (0., -1.), half).is_some());
+    let tall = [um(0, 0), um(500, 0), um(500, 1_500), um(1_500, 1_500), um(1_500, -3_000), um(2_000, -3_000), um(2_000, 2_000), um(0, 2_000)];
+    let tall = PadContour::polygon(tall.into(), 0);
+    assert_eq!(way_out(Some(&tall), (at, up), um(2_500, -3_500), (0., -1.), half), None);
+}
