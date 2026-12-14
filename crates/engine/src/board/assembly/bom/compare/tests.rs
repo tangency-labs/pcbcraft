@@ -1,5 +1,5 @@
 use super::super::tests::{LITE, Schematic, schematic};
-use super::{COMPARE_BOM, MAX_TEXT_BYTES, Part, Side, TOO_LARGE, compare, guard, read, unguard};
+use super::{COMPARE_BOM, Column, Grid, MAX_TEXT_BYTES, Part, Side, TOO_LARGE, compare, file_contents, guard, read, unguard};
 use crate::{
     CommandError, EXPORT_BOM, PLACE_RESISTOR, Session,
     board::assembly::{
@@ -32,9 +32,15 @@ fn own(entries: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
     entries.iter().map(|(kind, before, after)| ((*kind).into(), (*before).into(), (*after).into())).collect()
 }
 
+/// A file's side for a project without custom fields or substituted parts.
+fn side_of(grid: Grid) -> Result<Side, String> {
+    let contents = file_contents(&grid, &Default::default(), false)?;
+    Side::new(grid, contents)
+}
+
 /// Two per-part CSV texts compared without a project.
 fn texts(before: &str, after: &str) -> Vec<(String, String, String)> {
-    let side = |text| Side::new(read(text).unwrap(), None).unwrap();
+    let side = |text| side_of(read(text).unwrap()).unwrap();
     brief(&json!({"changes": compare(side(before), side(after)).unwrap().reply().1}))
 }
 
@@ -120,7 +126,7 @@ fn renumbered_designators_are_told_apart() {
     // Two swapped designators on equal parts changed nothing else.
     let swapped = format!("{head}R2,10k,component-1,1\nR1,10k,component-2,1\nC1,1u,component-3,1\n");
     assert_eq!(texts(&before, &swapped), own(&[("renumbered", "R1,R2", "R1,R2")]));
-    let side = |text: &str| Side::new(read(text).unwrap(), None).unwrap();
+    let side = |text: &str| side_of(read(text).unwrap()).unwrap();
     let comparison = compare(side(&before), side(&swapped)).unwrap();
     assert_eq!(comparison.reply().1[0]["renamed"], json!([{"before":"R1","after":"R2"},{"before":"R2","after":"R1"}]));
     assert_eq!(comparison.table().1[0][3], "R1 -> R2; R2 -> R1");
@@ -151,7 +157,7 @@ fn moved_parts_pair_with_the_line_most_of_them_joined() {
 fn a_file_saved_again_by_a_spreadsheet_still_reads() {
     let before = "\u{feff}References;Value;MPN;Quantity\r\n\"R1,R2\";'=1+1;\"a\"\"b;c\";2\r\n";
     let after = "Reference,value,MPN,Rating,Quantity\nR1,'=1+1,\"a\"\"b;c\",,1\nR2,'=1+1,\"a\"\"b;c\",1%,1\n";
-    let side = |text| Side::new(read(text).unwrap(), None).unwrap();
+    let side = |text| side_of(read(text).unwrap()).unwrap();
     let comparison = compare(side(before), side(after)).unwrap();
     assert_eq!(brief(&json!({"changes": comparison.reply().1})), own(&[("quantity", "R1,R2", "R1"), ("added", "", "R2")]));
     assert_eq!(comparison.columns, ["value", "MPN", "Rating"]);
@@ -256,6 +262,65 @@ fn fields_with_plain_and_marked_names_are_all_compared() {
     }
 }
 
+/// A generated column that comes or goes changes the header of a custom field of the same name, not
+/// the field. Edits to the generated column and to the field are both still reported, under names
+/// that tell them apart.
+#[test]
+fn a_custom_field_keeps_its_identity_beside_generated_columns() {
+    let Schematic { mut s, parts: [_, _, r3] } = schematic();
+    let symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    let note = |value: &str| json!({"8d1e3a2c-0000-4000-8000-000000000021":{"name":"Alternate 1 Note","value":value}});
+    crate::board::assembly::tests::metadata(&mut s, &symbols[0], note("mine"), &[]);
+    let set = |s: &mut Session, alternates: Value| apply(s, "part.set_fields", json!({"edits":[{"component":r3,"alternates":alternates}]}));
+    let plain = saved(&mut s, "csv", false);
+    set(&mut s, json!([{"manufacturer":"Vishay","mpn":"CRCW04024K70FKED","note":"theirs"}]));
+    for grouped in [false, true] {
+        let ranked = saved(&mut s, "csv", grouped);
+        assert!(ranked.contains("Alternate 1 Note (custom field)"), "{ranked}");
+        assert_eq!(brief(&changes(&mut s, json!({"before_bom":ranked}))), own(&[]));
+        let reply = changes(&mut s, json!({"before_bom":plain}));
+        assert_eq!(brief(&reply), own(&[("changed", "R3", "R3")]));
+        assert_eq!(reply["changes"][0]["fields"][2], json!({"column":"Alternate 1 Note","before":"","after":"theirs"}));
+
+        set(&mut s, json!([]));
+        let reply = changes(&mut s, json!({"before_bom":ranked}));
+        assert_eq!(brief(&reply), own(&[("changed", "R3", "R3")]));
+        assert_eq!(reply["changes"][0]["fields"][2], json!({"column":"Alternate 1 Note","before":"theirs","after":""}));
+        crate::board::assembly::tests::metadata(&mut s, &symbols[0], note("edited"), &[]);
+        let reply = changes(&mut s, json!({"before_bom":ranked}));
+        assert!(
+            reply["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|change| change["fields"] == json!([{"column":"Alternate 1 Note (custom field)","before":"mine","after":"edited"}])),
+            "{reply:#}"
+        );
+        crate::board::assembly::tests::metadata(&mut s, &symbols[0], note("mine"), &[]);
+        set(&mut s, json!([{"manufacturer":"Vishay","mpn":"CRCW04024K70FKED","note":"theirs"}]));
+    }
+}
+
+/// The same for the tolerance column, which stands directly before the custom fields, also when
+/// the project has a field with the marked name.
+#[test]
+fn a_tolerance_field_is_told_from_the_tolerance_column() {
+    let file = |header: &str| read(&format!("Reference,Value,Datasheet,Description,{header},DNP,Component ID,Quantity\n")).unwrap();
+    let columns = |header: &str, fields: &[&str]| -> Vec<(String, bool)> {
+        let grid = file(header);
+        let contents = file_contents(&grid, &fields.iter().copied().collect(), false).unwrap();
+        Side::new(grid, contents).unwrap().columns[3..].iter().map(|column| (column.name.clone(), column.custom)).collect()
+    };
+    let (generated, field, marked) = (("Tolerance".to_owned(), false), ("Tolerance".to_owned(), true), ("Tolerance (custom field)".to_owned(), true));
+    assert_eq!(columns("Tolerance", &[]), [generated.clone()]);
+    assert_eq!(columns("Tolerance", &["tolerance"]), [field.clone()]);
+    assert_eq!(columns("Tolerance,Tolerance (custom field)", &["tolerance"]), [generated.clone(), field.clone()]);
+    let both = ["tolerance", "tolerance (custom field)"];
+    assert_eq!(columns("Tolerance,Tolerance (custom field)", &both), [field.clone(), marked.clone()]);
+    assert_eq!(columns("Tolerance,Tolerance (custom field)", &both[1..]), [generated.clone(), marked.clone()]);
+    assert_eq!(columns("Tolerance,Tolerance (custom field),Tolerance (custom field) (custom field)", &both), [generated, field, marked]);
+}
+
 /// A grouped file keeps a designator with a comma apart, so the file can be compared again.
 #[test]
 fn a_grouped_file_with_a_comma_in_a_designator_reads_back() {
@@ -271,7 +336,7 @@ fn a_grouped_file_with_a_comma_in_a_designator_reads_back() {
 #[test]
 fn a_designator_with_a_comma_is_one_part() {
     let before = "References,Value,Quantity\n\"R1,A\",1k,1\n\"R2,R3\",2k,02\n\"R4,A\",1k,01\n";
-    let side = Side::new(read(before).unwrap(), None).unwrap();
+    let side = side_of(read(before).unwrap()).unwrap();
     assert_eq!(side.parts.iter().map(|part| part.reference.as_str()).collect::<Vec<_>>(), ["R1,A", "R2", "R3", "R4,A"]);
 }
 
@@ -292,19 +357,19 @@ fn a_file_that_expands_too_far_is_refused() {
     let wide = format!("Reference,Value,Quantity{}\n{}", (0..200_000).map(|index| format!(",c{index}")).collect::<String>(), "R1,1k,1\n".repeat(100));
     for text in [row, wide] {
         assert!(text.len() < MAX_TEXT_BYTES);
-        assert_eq!(Side::new(read(&text).unwrap(), None).unwrap_err(), TOO_LARGE);
+        assert_eq!(side_of(read(&text).unwrap()).unwrap_err(), TOO_LARGE);
     }
     // Parts that are not fitted need no cells, however many there are.
     let columns = (0..12_000).map(|index| format!(",c{index}")).collect::<String>();
     let left_out = format!("Reference,Value,DNP,Quantity{columns}\n{}", "R1,1k,DNP,1\n".repeat(1_000));
-    assert!(Side::new(read(&left_out).unwrap(), None).unwrap().parts.is_empty());
+    assert!(side_of(read(&left_out).unwrap()).unwrap().parts.is_empty());
     let many = (1..=20_000).map(|index| format!("R{index}")).collect::<Vec<_>>().join(",");
-    assert_eq!(Side::new(read(&format!("References,Value,Quantity\n\"{many}\",1k,20000\n")).unwrap(), None).unwrap().parts.len(), 20_000);
+    assert_eq!(side_of(read(&format!("References,Value,Quantity\n\"{many}\",1k,20000\n")).unwrap()).unwrap().parts.len(), 20_000);
     let side = |header: &str, rows: usize| Side {
-        columns: vec![header.into()],
+        columns: vec![Column { name: header.into(), custom: false }],
         parts: vec![Part { reference: "R1".into(), component: String::new(), cells: vec![String::new()] }; rows],
     };
-    let wide = Side { columns: (0..200_000).map(|index| format!("c{index}")).collect(), parts: Vec::new() };
+    let wide = Side { columns: (0..200_000).map(|index| Column { name: format!("c{index}"), custom: true }).collect(), parts: Vec::new() };
     assert_eq!(compare(wide, side("Value", 1_000)).unwrap_err(), TOO_LARGE);
 }
 
