@@ -752,7 +752,7 @@ pub(super) fn round_pair(
             continue;
         };
         let r = bend.radius_nm as f64;
-        check_radius(&corner, r)?;
+        check_radius(corner.width_nm, r, Some(corner.at))?;
         let centre = corner.centre(r);
         let plan = plan_arc(&corner, centre, rounded(centre), (r, 0.), crate::fresh_id()?)?;
         result.own_saved_nm.push(plan.replaced_nm - plan.arc.length_nm().unwrap_or_default() as f64);
