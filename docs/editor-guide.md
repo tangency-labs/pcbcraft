@@ -562,7 +562,8 @@ headless MCP and through the live desktop connection.
 
 Right-click a junction dot, or a wire leg that ends at a junction where two or more wire
 ends meet, for **Detach Branch…** (if both ends of the leg qualify, the nearer junction is
-used). Hovering the row highlights the leg and marks the end that will come free. The
+used). If an overlapping wire opens a different menu at the dot, right-click an exposed
+leg of the junction instead. Hovering the row highlights the leg and marks the end that will come free. The
 dialog lists every branch at that junction by direction and far end, such as “Down to R1
 pin 1”, with the wire you clicked chosen; the canvas highlights the chosen branch and
 marks its end that will come free. Choosing a branch previews what stays connected at the
@@ -570,12 +571,13 @@ junction and what the branch separates; if the branch still reaches the junction
 another route, the dialog says so. Long pin and label lists show the first five names and a
 count of the rest. **Detach** gives only that wire end its own free end at the same point:
 nothing moves, the wire keeps its far-end connection and the junction keeps its other
-branches. It is one undoable edit. Up and Down choose a branch, Enter detaches (unless
-Cancel has focus) and Esc cancels. If the project changes while the dialog is open, Detach
+branches. It is one undoable edit. Up and Down choose a branch. After checking the new
+preview, press Enter to detach (unless Cancel or Close has focus) or Esc to cancel. If the project changes while the dialog is open, Detach
 is disabled until you reopen it. Agents use the read-only
 `schematic.inspect_junction` with `junction` (and optionally `wire`) for the same branch
 list and preview, then `schematic.detach_junction_branch` with `junction`, `wire` and
-`expected_revision`.
+`expected_revision` set to the inspection's `revision_exact` string. In multi-sheet
+projects, pass the junction's sheet ID as `sheet` to both commands.
 
 Selecting a segment also shows square handles on its wire’s corners and free ends. Drag a handle
 to reshape it in place: a straight segment slides across its direction, a corner drags the

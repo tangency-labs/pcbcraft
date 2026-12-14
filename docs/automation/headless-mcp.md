@@ -667,7 +667,11 @@ sheet's `wires`, part-pin `terminals`, `interfaces` (net labels, hierarchical
 labels and sheet pins), junction and free-end IDs in `junctions`, and short
 `names` of the pins and labels reached.
 The edit takes `junction`, `wire` and `expected_revision`, needs two or more wire
-ends at the junction, moves nothing and is one undo step.
+ends at the junction, moves nothing and is one undo step. In multi-sheet projects,
+pass the junction's `sheet` ID to both commands. Use the inspection's `revision_exact`
+decimal string as `expected_revision` to avoid rounding in JSON clients. Both commands
+also accept the exact integer `revision`; the check is optional on inspection.
+If a save changes resolved electrical names, inspect again before detaching.
 `schematic.place_symbol` also accepts an optional `rotation` of 0, 90, 180 or 270
 counterclockwise degrees, defaulting to 0.
 
