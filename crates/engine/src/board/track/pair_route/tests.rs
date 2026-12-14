@@ -755,6 +755,21 @@ fn the_last_barrel_counts_where_its_via_lands_on_the_route_itself() {
     assert_eq!((&report["positive"]["barrel_nm"], &report["negative"]["barrel_nm"]), (&json!(1_550_000), &json!(3_100_000)));
 }
 
+/// The same holds for a via that only meets an earlier via of the route: both barrels count.
+#[test]
+fn the_last_barrel_counts_where_its_via_overlaps_an_earlier_one() {
+    let mut f = fixture();
+    let board = view(&f.s).target.board;
+    crate::board::power::tests::command::drop_command::known_thickness(&mut f.s, board);
+    let (front, back) = (copper_layers(&f.s)[0], copper_layers(&f.s)[1]);
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(12_500_000, 6 * MM)]);
+    params["layer_changes"] = json!([change(1, back), change(2, front)]);
+    params["dry_run"] = json!(true);
+    let reply = route(&mut f.s, params).unwrap();
+    let report = &reply["route_pair"];
+    assert_eq!((&report["positive"]["barrel_nm"], &report["negative"]["barrel_nm"]), (&json!(3_100_000), &json!(3_100_000)));
+}
+
 /// A through via at the route's end that meets copper of its net on an inner layer only counts the
 /// barrel down to that layer.
 #[test]
