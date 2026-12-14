@@ -136,17 +136,35 @@ impl Overlay<'_> {
     /// Add one independent UUID-addressed obstacle, optionally inheriting source intent.
     /// Duplicate IDs, invalid layers/sources and excess work leave the overlay unchanged.
     pub fn add(&mut self, id: Uuid, contour: Contour, layers: Vec<Uuid>, intended_from: Option<usize>) -> Result<(), CommandError> {
+        self.add_with_assignment(id, contour, layers, intended_from, None)
+    }
+
+    /// An explicitly assigned via carries intent even without a source copper object.
+    pub(in crate::board) fn add_with_assignment(
+        &mut self,
+        id: Uuid,
+        contour: Contour,
+        layers: Vec<Uuid>,
+        intended_from: Option<usize>,
+        assignment: Option<usize>,
+    ) -> Result<(), CommandError> {
         self.query.validate_layers(&layers)?;
         if self.added.contains_key(&id) {
             return Err(CommandError::InvalidParams("duplicate overlay object identity".into()));
         }
-        let (nets, island) = match intended_from {
+        let (mut nets, island) = match intended_from {
             Some(source) => {
                 let object = self.source(source)?;
                 (object.intended_nets.clone(), object.island)
             }
             None => (Vec::new(), usize::MAX),
         };
+        if let Some(net) = assignment {
+            if !nets.is_empty() && nets != [net] {
+                return Err(CommandError::InvalidParams("Via assignment conflicts with the proposed source net.".into()));
+            }
+            nets = vec![net];
+        }
         self.room(false)?;
         self.advance()?;
         let at = contour.arc_geometry().map_or(contour.core[0], |arc| arc.midpoint());

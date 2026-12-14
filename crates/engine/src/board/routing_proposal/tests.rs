@@ -407,7 +407,9 @@ fn assert_refused(session: &mut Session, proposal: &RoutingProposal) {
     let revision = session.revision();
     let snapshot = session.snapshot().unwrap();
     let bytes = encode_documents(snapshot.clone()).unwrap();
+    let history = (session.undo.len(), session.redo.len());
     assert!(matches!(session.apply_routing_proposal(proposal), Err(CommandError::InvalidParams(_))));
+    assert_eq!(history, (session.undo.len(), session.redo.len()));
     assert_eq!(session.revision(), revision);
     assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
     assert_eq!(bytes, encode_documents(session.snapshot().unwrap()).unwrap());
@@ -524,4 +526,143 @@ fn preview_preserves_the_live_fill_slot_and_board_caches() {
     assert_eq!(after, generation);
     assert!(Arc::ptr_eq(&fill, &retained));
     assert!(proposal.is_current(&session));
+}
+
+#[test]
+fn assigned_via_carries_intent_with_or_without_a_source() {
+    let mut fixture = build_routing_fixture(true);
+    let project = fixture.session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let initial = fixture.session.clearance_query(target, 200_000).unwrap();
+    let pad = &initial.objects()[RoutingProposal::source_index_at(&initial, fixture.front, fixture.pad_a).unwrap()];
+    let net = project.board_view(target).unwrap().net_class_target_for_copper(&pad.name).unwrap().unwrap();
+    let (promoted, address) = project.with_via_target(&json!(net)).unwrap();
+    fixture.session.change(promoted).unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let a = RoutingProposal::source_index_at(&query, fixture.front, fixture.pad_a).unwrap();
+    let b = RoutingProposal::source_index_at(&query, fixture.front, fixture.pad_a_other).unwrap();
+    let mut via = build_five_track_proposal(&fixture, &query).vias().next().unwrap().clone();
+    via.net_assignment = Some(address);
+    via.at = fixture.pad_a_other;
+    let mut short = RoutingProposal::new(&query);
+    short.add_via(via.clone(), None, None).unwrap();
+    assert!(short.check_overlay(&query).unwrap().findings.iter().any(|f| f.decision.conflicting_nets));
+    assert!(fixture.session.apply_routing_proposal(&short).is_err());
+    via.at = fixture.pad_a;
+    let mut contradictory = RoutingProposal::new(&query);
+    contradictory.add_via(via.clone(), Some(b), None).unwrap();
+    assert!(contradictory.check_overlay(&query).is_err());
+    assert_refused(&mut fixture.session, &contradictory);
+    for source in [None, Some(a)] {
+        let mut matching = RoutingProposal::new(&query);
+        matching.add_via(via.clone(), source, None).unwrap();
+        assert!(matching.check_overlay(&query).unwrap().is_clean());
+        matching.candidate_project().unwrap();
+    }
+}
+
+fn segment(layer: Uuid, start: Point, end: Point) -> Track {
+    Track { id: fresh_id().unwrap(), locked: false, layer, width_nm: DEFAULT_WIDTH_NM, start, end }
+}
+
+#[test]
+fn refuse_indirect_adoption_of_an_unassigned_pad_through_a_stub() {
+    let mut fixture = routing_fixture();
+    let tip = Point { x_nm: fixture.pad_a_other.x_nm, y_nm: -4_000_000 };
+    let session = &mut fixture.session;
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({"board":fixture.board,"layer":fixture.front,"width_nm":DEFAULT_WIDTH_NM,
+        "points":[fixture.pad_a_other,tip],"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let target = session.project().unwrap().board_target().unwrap();
+    let query = session.clearance_query(target, 200_000).unwrap();
+    let bend = Point { x_nm: fixture.pad_a.x_nm, y_nm: tip.y_nm };
+    let mut proposal = RoutingProposal::new(&query);
+    proposal.add_track(segment(fixture.front, fixture.pad_a, bend), None, None).unwrap();
+    proposal.add_track(segment(fixture.front, bend, tip), None, None).unwrap();
+    assert!(matches!(proposal.candidate_project(), Err(CommandError::InvalidParams(message)) if message.contains("unassigned pad")));
+    assert_refused(session, &proposal);
+}
+
+#[test]
+fn source_intent_is_checked_on_final_track_and_via_islands_before_apply() {
+    let mut fixture = build_routing_fixture(true);
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let a = RoutingProposal::source_index_at(&query, fixture.front, fixture.pad_a).unwrap();
+    let b = RoutingProposal::source_index_at(&query, fixture.front, fixture.pad_a_other).unwrap();
+    let tip = Point { x_nm: fixture.pad_a_other.x_nm, y_nm: -4_000_000 };
+    let stub = segment(fixture.front, fixture.pad_a_other, tip);
+    let mut via = build_five_track_proposal(&fixture, &query).vias().next().unwrap().clone();
+    via.at = tip;
+    for (track_source, via_source) in [(a, b), (b, a), (b, b)] {
+        let mut proposal = RoutingProposal::new(&query);
+        proposal.add_track(stub.clone(), Some(track_source), None).unwrap();
+        proposal.add_via(via.clone(), Some(via_source), None).unwrap();
+        if track_source == b && via_source == b {
+            fixture.session.apply_routing_proposal(&proposal).unwrap();
+        } else {
+            assert_refused(&mut fixture.session, &proposal);
+        }
+    }
+}
+
+#[test]
+fn open_outline_disables_edge_checks_and_prevents_publication() {
+    use crate::board::{drawing::SET_DRAWING, track::tests::view};
+    let mut fixture = routing_fixture();
+    let session = &mut fixture.session;
+    let drawing = view(session).drawings().into_iter().find(|d| d.closed).unwrap();
+    let target = session.project().unwrap().board_target().unwrap();
+    for closed in [false, true] {
+        session
+            .apply(SET_DRAWING, &json!({"drawing":drawing.id,"points":drawing.points,"closed":closed,"expected_revision":session.revision()}))
+            .unwrap();
+        let query = session.clearance_query(target, 200_000).unwrap();
+        let mut proposal = RoutingProposal::new(&query);
+        let start = Point { x_nm: 5_000_000, y_nm: -8_000_000 };
+        let end = Point { x_nm: start.x_nm, y_nm: if closed { -9_000_000 } else { -11_000_000 } };
+        proposal.add_track(segment(fixture.front, start, end), None, None).unwrap();
+        if closed {
+            session.apply_routing_proposal(&proposal).unwrap();
+        } else {
+            let report = proposal.check_drc().unwrap();
+            assert!(report.baseline.counts.contains_key(&Kind::NoOutline));
+            assert!(report.candidate.counts.contains_key(&Kind::NoOutline));
+            let before = session.snapshot().unwrap();
+            let bytes = encode_documents(before.clone()).unwrap();
+            let revision = session.revision();
+            assert!(matches!(session.apply_routing_proposal(&proposal), Err(CommandError::Unavailable(_))));
+            assert_eq!(session.revision(), revision);
+            assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            assert_eq!(bytes, encode_documents(session.snapshot().unwrap()).unwrap());
+        }
+    }
+}
+
+#[test]
+fn removing_pours_after_apply_survives_undo_and_redo() {
+    use crate::board::{fill, track::tests::view, zones::Connection};
+    let mut session = fill::tests::fixture(Connection::Solid, 0);
+    let board = view(&session);
+    board.fill_for_check().unwrap();
+    assert!(board.completed_zone_fill().is_some());
+    let query = session.clearance_query(board.target, 200_000).unwrap();
+    let mut proposal = RoutingProposal::new(&query);
+    let start = Point { x_nm: -3_000_000, y_nm: -3_000_000 };
+    let end = Point { x_nm: -2_000_000, y_nm: -3_000_000 };
+    proposal.add_track(segment(query.copper_layers()[0], start, end), None, None).unwrap();
+    session.apply_routing_proposal(&proposal).unwrap();
+    assert!(view(&session).completed_zone_fill().is_none());
+    session.execute(fill::UNFILL_ZONES, &json!({})).unwrap();
+    for command in ["edit.undo", "edit.redo"] {
+        session.apply(command, &json!({})).unwrap();
+        assert!(!view(&session).zone_fill_enabled());
+        assert!(view(&session).completed_zone_fill().is_none());
+    }
+    session.execute(fill::REFILL_ZONES, &json!({})).unwrap();
+    assert!(view(&session).completed_zone_fill().is_some());
 }
