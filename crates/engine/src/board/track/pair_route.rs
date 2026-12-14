@@ -167,7 +167,8 @@ fn reach(land: &PadContour, at: Point, d: geometry::Vector, half_width_nm: f64) 
     let bounds = land.bounds();
     let extent = (bounds[2] - bounds[0]).hypot(bounds[3] - bounds[1]) + half_width_nm + 2.;
     // Come back from beyond the pad: the end cannot touch it within its distance to it. The
-    // smallest step bounds the walk along an edge that the track only just clears.
+    // smallest step bounds the walk along an edge that the track only just clears; it is shorter than
+    // the track's end is wide, so no arm is passed over.
     let (mut inside, mut past) = (extent, extent);
     while inside > 0. {
         let clear = gap(inside);
@@ -175,7 +176,7 @@ fn reach(land: &PadContour, at: Point, d: geometry::Vector, half_width_nm: f64) 
             break;
         }
         past = inside;
-        inside = (inside - clear.max(extent / 1_000.)).max(0.);
+        inside = (inside - clear.max((extent / 1_000.).min(half_width_nm).max(1.))).max(0.);
     }
     while past - inside > 1. {
         let middle = (inside + past) / 2.;
