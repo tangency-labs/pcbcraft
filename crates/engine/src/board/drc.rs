@@ -776,7 +776,7 @@ impl BoardView<'_> {
 
     /// Sync and incremental checks retain identical request provenance and object policy.
     /// Every finding is computed and counted; only `page` of the canonical order is listed.
-    fn check_design_resolved(self, effective: super::rules::Effective, page: Page) -> Report {
+    pub(super) fn check_design_resolved(self, effective: super::rules::Effective, page: Page) -> Report {
         let rules = effective.values;
         let mut found = Findings::new(page.clone());
         let geometry = match self

@@ -375,7 +375,7 @@ fn stale_proposal_is_refused_after_board_edit() {
 /// Overlay checking flags clearance violations against unrelated copper without editing the board.
 #[test]
 fn overlay_check_reports_clearance_violation_against_other_net_pad() {
-    let fixture = routing_fixture();
+    let mut fixture = routing_fixture();
     let target = fixture.session.project().unwrap().board_target().unwrap();
     let query = fixture.session.clearance_query(target, 200_000).unwrap();
     let source_idx = RoutingProposal::source_index_at(&query, fixture.front, fixture.pad_a);
@@ -400,4 +400,110 @@ fn overlay_check_reports_clearance_violation_against_other_net_pad() {
     let report = proposal.check_overlay(&query).unwrap();
     assert!(!report.is_clean(), "expected clearance violation when crossing unrelated pad");
     assert!(report.findings.iter().any(|finding| finding.decision.clearance_violation));
+    assert_refused(&mut fixture.session, &proposal);
+}
+
+fn assert_refused(session: &mut Session, proposal: &RoutingProposal) {
+    let revision = session.revision();
+    let snapshot = session.snapshot().unwrap();
+    let bytes = encode_documents(snapshot.clone()).unwrap();
+    assert!(matches!(session.apply_routing_proposal(proposal), Err(CommandError::InvalidParams(_))));
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(bytes, encode_documents(session.snapshot().unwrap()).unwrap());
+}
+
+#[test]
+fn apply_rechecks_rules_and_copper_without_requiring_preview() {
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let weak = fixture.session.clearance_query(target, 0).unwrap();
+    let proposal = build_five_track_proposal(&fixture, &weak);
+    assert_refused(&mut fixture.session, &proposal);
+
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let mut narrow = build_five_track_proposal(&fixture, &query);
+    narrow.tracks[0].track.width_nm = 100_000;
+    assert_refused(&mut fixture.session, &narrow);
+    let mut thin_ring = build_five_track_proposal(&fixture, &query);
+    thin_ring.vias[0].via.diameter_nm = 400_000;
+    assert_refused(&mut fixture.session, &thin_ring);
+
+    // A parallel stub just beyond the pad edge violates clearance without touching copper.
+    let pad = &query.objects()[RoutingProposal::source_index_at(&query, fixture.front, fixture.pad_a_other).unwrap()];
+    let x_nm = pad.contour.bounds()[2] as i64 + DEFAULT_WIDTH_NM / 2 + 50_000;
+    let start = Point { x_nm, y_nm: 0 };
+    let end = Point { x_nm, y_nm: 1_000_000 };
+    let mut close = RoutingProposal::new(&query);
+    close
+        .add_track(Track { id: fresh_id().unwrap(), locked: false, layer: fixture.front, width_nm: DEFAULT_WIDTH_NM, start, end }, None, None)
+        .unwrap();
+    assert!(close.check_drc().unwrap().new_violations.iter().any(|v| v.kind == Kind::Clearance));
+    assert_refused(&mut fixture.session, &close);
+}
+
+#[test]
+fn apply_checks_dimensions_on_the_connected_net_not_the_hint() {
+    let mut fixture = routing_fixture();
+    let session = &mut fixture.session;
+    let target = session.project().unwrap().board_target().unwrap();
+    let view = session.project().unwrap().board_view(target).unwrap();
+    let line = &view.ratsnest().unwrap().lines[0];
+    let pad = format!("{}:{}", line.from.footprint, line.from.pad.number);
+    let net = view.net_class_target_for_copper(&pad).unwrap().unwrap();
+    session
+        .apply(
+            crate::net_classes::CREATE,
+            &json!({"name":"Wide","rules":{"min_track_width_nm":400_000,"preferred_track_width_nm":500_000},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let class = session.project().unwrap().net_classes().definitions[0].id;
+    session.apply(crate::nets::SET_CLASSES, &json!({"target":net,"classes":[class],"expected_revision":session.revision()})).unwrap();
+    let query = session.clearance_query(target, 200_000).unwrap();
+    let mut proposal = build_five_track_proposal(&fixture, &query);
+    proposal.tracks[0].net_hint = None;
+    assert!(proposal.check_drc().unwrap().new_violations.iter().any(|v| v.kind == Kind::TrackWidth));
+    assert_refused(&mut fixture.session, &proposal);
+}
+
+#[test]
+fn preview_keeps_hole_spacing_and_mask_overrides_on_both_snapshots() {
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let overrides = json!({"hole_to_hole_nm":14_000_000,"min_mask_sliver_nm":1_000_000});
+    let query = fixture.session.clearance_query_with_rules(target, &overrides).unwrap();
+    let proposal = build_five_track_proposal(&fixture, &query);
+    let report = proposal.check_drc().unwrap();
+    for page in [&report.baseline, &report.candidate] {
+        assert_eq!(page.hole_spacing.hole_to_hole_nm, Some(14_000_000));
+        assert_eq!(page.solder_mask.min_mask_sliver_nm, Some(1_000_000));
+        assert_eq!(page.sources, query.authority().rules().sources);
+    }
+    assert!(report.new_violations.iter().any(|v| v.kind == Kind::HoleToHole));
+    assert_refused(&mut fixture.session, &proposal);
+}
+
+#[test]
+fn preview_preserves_the_live_fill_slot_and_board_caches() {
+    use crate::board::{fill, track::tests::view, zones::Connection};
+    let session = fill::tests::fixture(Connection::Solid, 0);
+    let board = view(&session);
+    board.fill_for_check().unwrap();
+    let (generation, fill) = board.completed_zone_fill().unwrap();
+    let query = session.clearance_query(board.target, 200_000).unwrap();
+    let mut proposal = RoutingProposal::new(&query);
+    let start = Point { x_nm: -3_000_000, y_nm: -3_000_000 };
+    let end = Point { x_nm: -2_000_000, y_nm: -3_000_000 };
+    let track = Track { id: fresh_id().unwrap(), locked: false, layer: query.copper_layers()[0], width_nm: DEFAULT_WIDTH_NM, start, end };
+    proposal.add_track(track, None, None).unwrap();
+    let live = session.project().unwrap();
+    let candidate = proposal.candidate_project().unwrap();
+    assert!(!Arc::ptr_eq(&live.board_fill, &candidate.board_fill));
+    assert!(!Arc::ptr_eq(&live.board_graphics, &candidate.board_graphics));
+    assert!(!Arc::ptr_eq(&live.via_contacts, &candidate.via_contacts));
+    proposal.check_drc().unwrap();
+    let (after, retained) = board.completed_zone_fill().unwrap();
+    assert_eq!(after, generation);
+    assert!(Arc::ptr_eq(&fill, &retained));
+    assert!(proposal.is_current(&session));
 }
