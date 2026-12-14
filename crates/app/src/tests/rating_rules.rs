@@ -11,7 +11,7 @@ const FIELD: &str = "fixture:voltage-rating";
 
 /// The rating fixture's native records: a capacitor fixed at 6.3 V and its category.
 fn documents() -> Value {
-    let source = json!({"title":"Rating test fixture"});
+    let source = json!({"kind":"fixture","reference":"Rating test fixture","locator":"none"});
     let category = json!({"format":"pcbcraft-category/1","library":"rating-test","id":"capacitor","revision":1,"name":"Capacitor","license":"MIT",
         "fields":{(FIELD):{"name":"Voltage rating","value_type":{"type":"quantity","quantity":"voltage","unit":"V"}}}});
     let part = json!({"format":"pcbcraft-part/2","library":"rating-test","id":"rated","revision":1,"name":"Rated capacitor","license":"MIT","source":source,
