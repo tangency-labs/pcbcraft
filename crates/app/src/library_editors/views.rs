@@ -22,6 +22,7 @@ pub(super) struct Presentation {
     drawing_fill: pcbcraft_engine::library_graphics::Fill,
     array_requested: bool,
     courtyard_requested: bool,
+    land_pattern_requested: bool,
     details_requested: bool,
     show_courtyard: bool,
     selected_vertex: Option<usize>,
@@ -44,6 +45,7 @@ impl Presentation {
             drawing_fill: doc.drawing_fill,
             array_requested: false,
             courtyard_requested: false,
+            land_pattern_requested: false,
             details_requested: false,
             show_courtyard: doc.show_courtyard,
             selected_vertex: None,
@@ -69,6 +71,7 @@ impl Presentation {
             drawing_fill: self.drawing_fill,
             array_requested: false,
             courtyard_requested: false,
+            land_pattern_requested: false,
             details_requested: false,
             show_courtyard: self.show_courtyard,
             selected_vertex: None,
@@ -90,6 +93,7 @@ impl Presentation {
         std::mem::swap(&mut self.drawing_fill, &mut doc.drawing_fill);
         std::mem::swap(&mut self.array_requested, &mut doc.array_requested);
         std::mem::swap(&mut self.courtyard_requested, &mut doc.courtyard_requested);
+        std::mem::swap(&mut self.land_pattern_requested, &mut doc.land_pattern_requested);
         std::mem::swap(&mut self.details_requested, &mut doc.details_requested);
         std::mem::swap(&mut self.show_courtyard, &mut doc.show_courtyard);
         std::mem::swap(&mut self.selected_vertex, &mut doc.selected_vertex);
@@ -139,7 +143,14 @@ impl PcbApp {
             return;
         }
         let id = requested.or_else(|| self.library_editors.documents.keys().find(|id| self.library_editors.document_unsaved(**id)).copied());
-        let Some(id) = id else { return };
+        let Some(id) = id else {
+            // An uncertain 3D model import has no document to show; verify it instead.
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.library_editors.publisher.unconfirmed() == Some(0) {
+                self.message = self.verify_model_import(ctx).err();
+            }
+            return;
+        };
         let pending =
             self.library_editors.documents.get(&id).and_then(|doc| {
                 if doc.pending() { doc.bound_view } else { doc.presentations.iter().find(|(_, v)| v.pending()).map(|(view, _)| *view) }
@@ -187,6 +198,9 @@ impl PcbApp {
     }
     /// Native titles and pane headers resolve the actual document instead of its parked project target.
     pub(crate) fn view_title(&self, view: ViewId) -> String {
+        if self.views.view(view).is_some_and(crate::editor_view::EditorView::is_simulation) {
+            return "Simulation".into();
+        }
         if self.views.view(view).is_some_and(|view| view.render.is_some()) {
             return "3D render".into();
         }
@@ -397,8 +411,10 @@ impl PcbApp {
         let Some(panel) = self.views.view_mut(view).map(|view| &mut view.panels[crate::workspace_panels::PROPERTIES]) else { return };
         let grid = self.preferences.definition_grid();
         let revision = doc.session.revision();
-        let expanded =
-            ui.push_id(("library_document", view, id), |ui| doc.show(ui, self.preferences.navigation, grid, active, properties_modal, panel)).inner;
+        let keymap = &self.keymap;
+        let expanded = ui
+            .push_id(("library_document", view, id), |ui| doc.show(ui, self.preferences.navigation, grid, active, properties_modal, panel, keymap))
+            .inner;
         // The bar the canvas measured this frame moves this pane's presentation of the drawing.
         let bar = doc.navigation_bar.take();
         if let Some(bar) = &bar
@@ -412,10 +428,13 @@ impl PcbApp {
         let edited = doc.session.revision() != revision;
         let array = std::mem::take(&mut doc.array_requested).then(|| editing::ArrayDraft::new(id, view, doc));
         let courtyard_dialog = std::mem::take(&mut doc.courtyard_requested).then(|| courtyard::CourtyardDraft::new(id, view, doc));
+        let land_pattern_dialog = std::mem::take(&mut doc.land_pattern_requested).then(|| land_pattern::Draft::new(id, doc));
         if let Some(array) = array {
             self.dialog = Dialog::LibraryArray(Box::new(array));
         } else if let Some(draft) = courtyard_dialog {
             self.dialog = Dialog::LibraryCourtyard(Box::new(draft));
+        } else if let Some(draft) = land_pattern_dialog {
+            self.dialog = Dialog::LibraryLandPattern(Box::new(draft));
         }
         if edited {
             self.message = None;

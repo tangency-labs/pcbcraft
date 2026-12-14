@@ -68,6 +68,7 @@ impl PcbApp {
                 let progress = job.progress();
                 let response = ticket.progress(progress);
                 self.remote_check.ticketed = Some(TicketedCheck { ticket, owner, source: job.source().clone(), progress, result: None });
+                let job = super::RemoteCheckJob::Design(Box::new(job));
                 self.remote_check.queue.submit(crate::board_drc::jobs::Request { id: 0, job });
                 ctx.request_repaint();
                 return Ok(response);
@@ -131,7 +132,10 @@ impl PcbApp {
             check.result = Some(
                 done.report
                     .map_err(|message| snapshot_worker_failure(done.schedule_failure, message))
-                    .and_then(|report| report.map(|report| jobs::completed(&done.source, report)).ok_or_else(jobs::cancelled)),
+                    .and_then(|report| match report {
+                        Some(super::RemoteCheckReport::Design(report)) => Ok(jobs::completed(&done.source, *report)),
+                        _ => Err(jobs::cancelled()),
+                    }),
             );
         }
         ctx.request_repaint_after(if queue.busy() { Duration::from_millis(8) } else { check.ticket.remaining() });
@@ -185,6 +189,8 @@ mod tests {
                 reply,
                 generation: app.live_control.as_ref().unwrap().current(),
                 authority: Arc::new(RequestAuthority::default()),
+                timing: None,
+                warnings: Vec::new(),
             };
             (request, receive)
         };

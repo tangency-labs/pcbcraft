@@ -1229,3 +1229,144 @@ fn a_net_locality_board_local_track_net_is_an_affected_short() {
         }
     }
 }
+
+/// The lands and logical groups an arc-board `pcb.add_tracks` job forwards to relation
+/// finalization: the budgeted mixed walk in lands, tracks, vias, arcs order, joined by direct
+/// pad contacts, exactly as `preparation::arc_contacts` builds them.
+fn arc_job_contacts(project: &crate::Project) -> (Vec<crate::board::track::Land>, Vec<Vec<usize>>) {
+    use crate::board::{arc::geometry::ArcGeometry, pad_groups::DirectPadTies, track};
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let lands = track::lands(view);
+    let arcs: Vec<_> = view.arc_tracks().iter().map(ArcGeometry::from_track).collect::<Result<_, _>>().unwrap();
+    let items = track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+    let mut builder = track::IslandBuilder::with_arc_geometries(items, &arcs);
+    while !builder.step(usize::MAX) {}
+    let (copper, members) = builder.finish_with_arcs(items);
+    let groups = track::with_logical_pad_contacts(&lands, &copper, members, &DirectPadTies::capture(view));
+    (lands, groups)
+}
+
+/// On an arc board with a placed-footprint relation, the budgeted `pcb.add_tracks` job forwards
+/// its arc-aware lands and groups, so relation finalization runs no second, unbudgeted island
+/// walk. The forwarded groups give the same relation result as the rebuild, accepted and
+/// refused, and groups that omit the arc nodes are ignored in favour of the rebuild.
+#[test]
+fn an_arc_board_route_reuses_its_budgeted_contacts_for_relation_islands() {
+    use super::islands::{Contacts, check_with};
+    use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
+    use std::collections::BTreeSet;
+
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let board = view(&s).target.board;
+    let fp0 = pick(&mut s, 0, "fp.origin", None);
+    add(&mut s, "horizontal", origin(), fp0);
+    let at = |x_nm, y_nm| Point { x_nm, y_nm };
+    let distant = ArcTrack {
+        id: uuid::Uuid::from_u128(0xa400),
+        layer,
+        width_nm: 200_000,
+        center: at(2_000_000, 45_000_000),
+        start: at(2_000_000, 44_000_000),
+        end: at(2_000_000, 46_000_000),
+        direction: Direction::Clockwise,
+    };
+    run(&mut s, SET_ARCS, json!({"board":board,"arcs":[distant]})).unwrap();
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+
+    // The job's own budgeted walk is the only island build: finalization rebuilds nothing.
+    let params = json!({"board":board,"layer":layer,"width_nm":200_000,
+        "points":[at(20_000_000, 20_000_000), at(20_500_000, 20_000_000)],"expected_revision":revision});
+    let preparation = s.copper_preparation(view(&s).target).unwrap();
+    let mut job = s.prepare_interactive_route_with(&preparation, &params).unwrap();
+    let (prepared, ops) = trace_final_pads(|| {
+        while !job.step(64) {}
+        job.take_result().unwrap().unwrap()
+    });
+    assert!(ops.contains(&Op::VerifyReferences), "relations are finalized in the job: {ops:?}");
+    assert!(!ops.iter().any(|op| matches!(op, Op::FinalPadWork { .. })), "no second island walk: {ops:?}");
+    s.commit_copper_edit(prepared).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+    assert_eq!(view(&s).arc_tracks(), [distant]);
+    let after = s.snapshot().unwrap();
+
+    let p = s.project().unwrap();
+    let bodies = BTreeSet::from([format!("footprint-{}", p.board.footprints()[0].id)]);
+    // A surviving arc bridging the relation footprint's pad to another net's pad shorts its island.
+    let fps: Vec<_> = view(&s).footprints().collect();
+    let pad_a = fps[0].pads.iter().find(|pad| pad.net_membership.is_some()).unwrap();
+    let pad_b =
+        fps.iter().flat_map(|f| f.pads.iter()).find(|pad| pad.net_membership.is_some() && pad.net_membership != pad_a.net_membership).unwrap();
+    let (pa, pb) = (pad_a.center, pad_b.center);
+    let bridge = ArcTrack {
+        id: uuid::Uuid::from_u128(0xa401),
+        layer,
+        width_nm: 250_000,
+        center: at((pa.x_nm + pb.x_nm) / 2, (pa.y_nm + pb.y_nm) / 2),
+        start: pa,
+        end: pb,
+        direction: Direction::Clockwise,
+    };
+    let mut bridged = (*after).clone();
+    Arc::make_mut(&mut bridged.board).arcs.push(bridge);
+
+    for (previous, candidate, refused) in [(&*before, &*after, false), (&*after, &bridged, true)] {
+        let (rebuilt, ops) = trace_final_pads(|| check_with(previous, candidate, &bodies, None));
+        assert!(ops.iter().any(|op| matches!(op, Op::FinalPadWork { .. })), "{ops:?}");
+        assert_eq!(rebuilt.is_err(), refused, "{rebuilt:?}");
+        if let Err(error) = &rebuilt {
+            assert_eq!(error.details()["reason"], "affected_short", "{error:?}");
+        }
+
+        let (lands, groups) = arc_job_contacts(candidate);
+        let (reused, ops) = trace_final_pads(|| check_with(previous, candidate, &bodies, Some(Contacts { lands: &lands, groups: &groups })));
+        assert!(!ops.iter().any(|op| matches!(op, Op::FinalPadWork { .. })), "{ops:?}");
+        assert_eq!(reused, rebuilt);
+
+        // Straight-only groups leave out the arc nodes, so they are not reused.
+        let view = candidate.board_view(candidate.board_target().unwrap()).unwrap();
+        let ties = crate::board::pad_groups::DirectPadTies::capture(view);
+        let straight = crate::board::track::IslandBuilder::complete(&lands, view.tracks(), view.vias(), Some(&ties)).finish_members();
+        let (ignored, ops) = trace_final_pads(|| check_with(previous, candidate, &bodies, Some(Contacts { lands: &lands, groups: &straight })));
+        assert!(ops.iter().any(|op| matches!(op, Op::FinalPadWork { .. })), "{ops:?}");
+        assert_eq!(ignored, rebuilt);
+    }
+}
+
+/// A rename that would separate touching live pads must fail in both edit and Save As paths.
+#[test]
+fn project_rename_refuses_a_new_short_in_a_relation_island() {
+    let mut s = bridged_split(Bridge::Pads);
+    s.apply("project.rename", &json!({"name":"Before"})).unwrap();
+    let reported = shorts(&s, 0);
+    let pads: Vec<_> = reported[0].items.iter().filter_map(|item| item.split_once(':')).collect();
+    assert_eq!(pads.len(), 2);
+    for ((id, pad_number), name) in pads.iter().zip(["${PROJECTNAME}", "Before"]) {
+        let p = s.project().unwrap();
+        let (component, terminal) = p.board.component_pin_for(crate::board::Pad::parse(id, pad_number).unwrap()).unwrap();
+        let pin = p
+            .all_symbols()
+            .find(|symbol| symbol.component == component)
+            .unwrap()
+            .terminals()
+            .into_iter()
+            .find(|pin| pin.number() == terminal)
+            .unwrap();
+        let at = p.terminal_position(pin).unwrap();
+        run(&mut s, crate::net_labels::ADD, json!({"name":name,"style":"global","x_nm":at.x_nm,"y_nm":at.y_nm})).unwrap();
+    }
+    // Remove the accepted snapshot in the test fixture to exercise the live-pad fallback.
+    let mut live = (*s.snapshot().unwrap()).clone();
+    Arc::make_mut(&mut live.board).baseline = None;
+    s.open_snapshot(Arc::new(live));
+    let index = view(&s).footprints().position(|footprint| footprint.id == pads[0].0).unwrap();
+    let reference = pick(&mut s, index, "fp.origin", None);
+    add(&mut s, "aligned", origin(), reference);
+    let before = s.snapshot().unwrap();
+    let error = s.apply("project.rename", &json!({"name":"After"})).unwrap_err();
+    assert_eq!(error.details()["reason"], "affected_short", "{error:?}");
+    let error = before.renamed("After").unwrap_err();
+    assert_eq!(error.details()["reason"], "affected_short", "{error:?}");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}

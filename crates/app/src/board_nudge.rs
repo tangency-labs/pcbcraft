@@ -51,6 +51,8 @@ pub(super) fn arrow_delta(key: Key, keys: Modifiers, grid_nm: i64, mirrored: boo
 impl PcbApp {
     /// While an idle board canvas owns input, apply each press immediately. Read exact raw-event
     /// modifiers, so Ctrl aliases and press/release pairs in the same frame have one owner.
+    /// Copper keeps its contacts on linear boards; on a board with circular arcs the selection,
+    /// arcs included, moves rigidly because contact preservation covers straight copper only.
     pub(super) fn board_nudge(&mut self, ui: &Ui, id: ViewId, enabled: bool) {
         if id != self.views.active.id() {
             return;
@@ -80,6 +82,9 @@ impl PcbApp {
         let (Some(project), Some(target)) = (self.session.project(), view.board.target) else { return };
         let Some(source) = view.input(&self.session) else { return };
         let items = crate::board_clipboard::selection(&view.board, project);
+        let board = project.board_view(target);
+        let linear = board.is_none_or(|board| board.arc_tracks().is_empty());
+        let copper = crate::board_clipboard::copper(&items);
         let selection = if !items.is_empty() {
             Selection::Items(items)
         } else if let Some(reference) = &view.board.reference.selected {
@@ -122,12 +127,19 @@ impl PcbApp {
             } else {
                 state = State::default();
             }
+            // One frame can hold several presses, so check the board each one starts from.
+            let board = self.session.project().and_then(|project| project.board_view(target));
+            if board.is_some_and(|board| crate::board_tracks::detaches_via_track(board, &copper, Some(delta))) {
+                self.message = Some(crate::board_canvas::ARC_VIA_NOTICE.into());
+                break;
+            }
             let revision = source.revision;
             let (command, params) = match &selection {
+                // Contact-preserving nudges reshape linear copper only; arc boards nudge rigidly.
                 Selection::Items(items) => (
                     MOVE_ITEMS,
                     json!({"board":target.board, "items":items,
-                    "dx_nm":delta.x_nm, "dy_nm":delta.y_nm, "preserve_contacts":true, "expected_revision":revision}),
+                    "dx_nm":delta.x_nm, "dy_nm":delta.y_nm, "preserve_contacts":linear, "expected_revision":revision}),
                 ),
                 Selection::Reference(id) => {
                     let Some(footprint) = self.session.project().and_then(|p| p.board_view(target)).and_then(|board| board.footprint(id)) else {

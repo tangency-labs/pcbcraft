@@ -112,8 +112,11 @@ impl Search {
         let Some(view) = authority.view() else { return false };
         let baseline = authority.rules().values;
         let rules = authority.class_rules().map_or(baseline, |rules| rules.limits_for(&id, baseline));
-        query.candidates(&sweep, &layers).is_ok_and(|ids| ids.into_iter().all(|i| query.objects()[i].name == id))
-            && matches!(authority.restricted_area(&sweep, &layers, Restriction::Tracks), Ok(None))
+        let Ok(candidates) = query.candidates(&sweep, &layers) else { return false };
+        // The track itself is the only candidate allowed, and its nets are the ones an area may let through.
+        let nets = candidates.first().map_or(&[][..], |&i| query.objects()[i].intended_nets.as_slice());
+        candidates.iter().all(|&i| query.objects()[i].name == id)
+            && matches!(authority.restricted_area(&sweep, &layers, Restriction::Tracks, nets), Ok(None))
             && view.outline_edges().allows_copper(&sweep, rules.edge_clearance_nm)
     }
 
@@ -280,7 +283,9 @@ impl Search {
         );
         let spec = crate::command(RESHAPE_TRACKS).ok_or_else(|| CommandError::Unknown(RESHAPE_TRACKS.into()))?;
         crate::check_params(spec, &params)?;
-        self.current = Some(Session::copper_job(job.policy(), &job.context, RESHAPE_TRACKS, Arc::new(params)));
+        let mut current = Session::copper_job(job.policy(), &job.context, RESHAPE_TRACKS, Arc::new(params));
+        current.inspect_vias = job.inspect_vias;
+        self.current = Some(current);
         Ok(false)
     }
 }

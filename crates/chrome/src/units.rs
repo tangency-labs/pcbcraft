@@ -6,7 +6,8 @@
 
 use egui::Ui;
 
-pub use pcbcraft_units::{LengthError, MAX_LENGTH_NM, NM_PER_MIL, NM_PER_MM, Unit, edit_label, parse_length};
+pub use pcbcraft_units::quantity::{format_fixed_u64, parse_fixed_u64};
+pub use pcbcraft_units::{LengthError, MAX_LENGTH_NM, MathError, NM_PER_MIL, NM_PER_MM, Unit, edit_label, parse_length};
 
 /// Describe a length as it would be typed, in `unit` with at most four decimals and no trailing
 /// zeros: `1_270_000` reads "50 mil" or "1.27 mm". Values that don't convert exactly are rounded

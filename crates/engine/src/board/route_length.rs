@@ -1,7 +1,7 @@
 //! Read-only routed-length measurement for one addressed net.
 //!
 //! The measurement reuses the voltage-drop copper topology
-//! ([`super::power::voltage_drop::graph::topology`]) without zones, so contacts,
+//! ([`super::power::voltage_drop::graph::topology`]) without joining zones, so contacts,
 //! track splits at junctions, arcs and via barrels resolve exactly as they do for
 //! the drop analysis. It reports the net's routed length per copper layer with
 //! via barrels per layer pair, and optionally the routed path between two pads of
@@ -9,11 +9,14 @@
 //! through a pour, parallel routes, unplaceable contacts — are explicit statuses
 //! with reasons, never guesses.
 
-use super::power::{
-    pad_name, resolve_net_membership,
-    voltage_drop::graph::{self, EdgeKind, Topology},
+use super::{
+    power::{
+        pad_name, resolve_net_membership, resolve_net_membership_using,
+        voltage_drop::graph::{self, EdgeKind, Topology, ZoneCopper},
+    },
+    view::{BoardView, NetCounterparts},
 };
-use crate::{CommandError, Session, nets::ClassTarget};
+use crate::{CommandError, Project, Session, nets::ClassTarget};
 use serde_json::{Value, json};
 use std::{
     cmp::{Ordering, Reverse},
@@ -44,7 +47,7 @@ fn conventions() -> Value {
         "arcs": "arc tracks count their swept centerline length",
         "junctions": "tracks split where another track meets them, so a T-junction counts each side once",
         "via_barrels": "reported separately per contacted layer pair from the stackup distance; null when a stratum between the layers has no thickness; with_vias_nm adds them",
-        "zones": "zone copper is not routed length; a path whose copper touches a filled same-net zone is ambiguous",
+        "zones": "zone copper is not routed length; a path whose copper touches a same-net zone is ambiguous, judged by the zone's current fill or, while no fill is current, by its outline on the zone's layers",
         "stubs": "branches that leave the path at an interior junction; branches at the end pads are other connections and are not listed"
     })
 }
@@ -181,9 +184,12 @@ type PathEdge = (usize, usize, usize);
 /// via barrels weighted by their stackup distance (zero when unknown). It is
 /// `measured` only when it is the only route: any copper outside the path that
 /// joins two of its junctions makes it `ambiguous`, as does any path or stub
-/// copper a filled same-net zone touches. Pads with no copper route are
-/// `not_connected`, unless a filled zone touches the copper on both sides, which
-/// is `ambiguous` because a pour may join them.
+/// copper a same-net zone touches. Pads with no copper route are
+/// `not_connected`, unless a zone touches the copper on both sides, which is
+/// `ambiguous` because a pour may join them. Zone contact comes from
+/// [`Topology::zone_touched`]: the current fill, or zone outlines while no fill is
+/// current. Outlines err towards `ambiguous`, so a refill can make such a path
+/// `measured`.
 /// Model refusals from the topology are `unsupported`. Pads off the net are a
 /// `NotFound` error.
 fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, String)]) -> Result<Value, CommandError> {
@@ -234,7 +240,7 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
     }
     if distance[sink].is_infinite() {
         // A zone pour can still join the pads, but only when the copper on both sides
-        // reaches a filled zone; one side alone in a pour leaves the other unconnected.
+        // reaches a same-net zone; one side alone in a pour leaves the other unconnected.
         let names_of = |start: usize| {
             let mut seen = vec![false; node_count];
             let mut stack = vec![start];
@@ -255,7 +261,8 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
             return Ok(unmeasured(
                 "ambiguous",
                 vec![
-                    "the copper at both pads touches a filled zone, so they may be connected only through a pour, which has no routed length".into(),
+                    "the copper at both pads touches a same-net zone, so they may be connected only through a pour, which has no routed length"
+                        .into(),
                 ],
             ));
         }
@@ -364,7 +371,7 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
     let path_pads = path_nodes.iter().flat_map(|(_, node)| pad_names.get(node).into_iter().flatten().map(|name| (*name).to_owned()));
     let zone_check: Vec<String> = path_objects.iter().map(Uuid::to_string).chain(path_pads).chain(stub_objects).collect();
     if touches_zone(&zone_check) {
-        return Ok(unmeasured("ambiguous", vec!["the path or copper branching from it touches a filled zone, which has no routed length".into()]));
+        return Ok(unmeasured("ambiguous", vec!["the path or copper branching from it touches a same-net zone, which has no routed length".into()]));
     }
 
     // Measured: per-layer lengths and the vias crossed, in walking order.
@@ -439,6 +446,177 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
     }))
 }
 
+/// The board's layers with their names, in stackup order from the top; layers outside the
+/// stackup keep board order after it.
+fn stackup_layers(view: BoardView<'_>, topology: &Topology) -> Vec<(Uuid, String)> {
+    let mut layers: Vec<(Uuid, String)> = view.layers().into_iter().map(|layer| (layer.id, layer.name)).collect();
+    layers.sort_by_key(|(id, _)| topology.stackup.copper_position(*id).unwrap_or(usize::MAX));
+    layers
+}
+
+/// The routed length of one matching-group member: a persistent net between its only two pads,
+/// or a signal path through series parts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MemberLength {
+    /// The net's board name, when it has one; `None` for a signal path.
+    pub name: Option<String>,
+    /// `measured`, or why not: `not_connected`, `ambiguous`, `unsupported` or `unavailable`.
+    pub status: &'static str,
+    /// Why the length is missing, or facts that did not stop the measurement.
+    pub reasons: Vec<String>,
+    /// The two end pads as `{footprint, pad}` addresses; empty unless the net has exactly two.
+    pub pads: Vec<Value>,
+    /// Routed track and arc length between the pads; `None` unless measured.
+    pub length_nm: Option<i64>,
+    /// `length_nm` plus the crossed via barrels; `None` when a barrel distance is unknown.
+    pub with_vias_nm: Option<i64>,
+    /// Stubs leaving the measured path at interior junctions, over every segment.
+    pub stubs: usize,
+    /// Footprint IDs of the series parts a signal path crosses, in walking order; empty for a net.
+    pub series_parts: Vec<String>,
+}
+
+impl MemberLength {
+    /// A net that could not be measured, with its status and reasons.
+    fn missing(name: Option<String>, status: &'static str, reasons: Vec<String>, pads: Vec<Value>) -> Self {
+        Self { name, status, reasons, pads, length_nm: None, with_vias_nm: None, stubs: 0, series_parts: Vec::new() }
+    }
+}
+
+/// Measure one persistent net of the board between its two pads, exactly as
+/// `pcb.measure_routes` measures `path`.
+///
+/// Never fails: every refusal is a status with a reason. A net that is unknown, retired,
+/// ambiguous, pending a board update or without board counterpart is `unavailable`. A net
+/// with other than two pads is `unsupported`, because a whole-net total of a branched net is
+/// not a length to match. The path statuses `not_connected`, `ambiguous` and `unsupported`
+/// pass through with their reasons. Production callers measure through
+/// [`measure_two_pad_net_in`] so the board copper is prepared once per request.
+#[cfg(test)]
+pub(crate) fn measure_two_pad_net(project: &Project, view: BoardView<'_>, net: Uuid) -> MemberLength {
+    let copper = graph::BoardCopper::prepare(view);
+    measure_two_pad_net_in(project, view, copper.as_ref(), &view.net_counterparts(), net)
+}
+
+/// Measure one member with the snapshot's shared copper geometry and net correspondence.
+/// A preparation error reports each resolvable net as `unsupported` with that reason.
+pub(crate) fn measure_two_pad_net_in(
+    project: &Project,
+    view: BoardView<'_>,
+    copper: Result<&graph::BoardCopper<'_>, &CommandError>,
+    counterparts: &NetCounterparts,
+    net: Uuid,
+) -> MemberLength {
+    let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net };
+    let (membership, persistent) = match resolve_net_membership_using(project, &target, |index| counterparts.schematic_to_board(index)) {
+        Ok(resolved) => resolved,
+        Err(error) => return MemberLength::missing(None, "unavailable", vec![error.to_string()], Vec::new()),
+    };
+    let name = view.net_membership_name(membership);
+    let mut topology = match copper
+        .map_err(CommandError::to_string)
+        .and_then(|copper| graph::topology_in(copper, membership, persistent, ZoneCopper::TouchedFillOrOutline).map_err(|error| error.to_string()))
+    {
+        Ok(topology) => topology,
+        Err(error) => return MemberLength::missing(name, "unsupported", vec![error], Vec::new()),
+    };
+    let pads = topology.pad_names();
+    let [from, to] = pads.as_slice() else {
+        let reason = format!("the net has {} pads; a net member is measured between exactly two pads", pads.len());
+        return MemberLength::missing(name, "unsupported", vec![reason], Vec::new());
+    };
+    let (from, to) = (from.clone(), to.clone());
+    let ends = vec![pad_value(&from), pad_value(&to)];
+    let layers = stackup_layers(view, &topology);
+    let path = match path_report(&mut topology, &from, &to, &layers) {
+        Ok(path) => path,
+        Err(error) => return MemberLength::missing(name, "unsupported", vec![error.to_string()], ends),
+    };
+    let reasons = strings(&path["reasons"]);
+    let status = match path["status"].as_str() {
+        Some("measured") => "measured",
+        Some("not_connected") => "not_connected",
+        Some("ambiguous") => "ambiguous",
+        _ => "unsupported",
+    };
+    if status != "measured" {
+        return MemberLength::missing(name, status, reasons, ends);
+    }
+    MemberLength {
+        name,
+        status,
+        reasons,
+        pads: ends,
+        length_nm: path["length_nm"].as_i64(),
+        with_vias_nm: path["with_vias_nm"].as_i64(),
+        stubs: path["stub_total"].as_u64().unwrap_or(0) as usize,
+        series_parts: Vec::new(),
+    }
+}
+
+/// The string list in one report field.
+fn strings(value: &Value) -> Vec<String> {
+    value.as_array().into_iter().flatten().filter_map(|item| item.as_str().map(str::to_owned)).collect()
+}
+
+/// Measure one signal path between two `footprint:pad` geometry names, exactly as
+/// `pcb.measure_signal_path` measures it without `through`: each net crossed between its pads,
+/// plus the pad-centre span of each two-pad series part on the only chain between the end nets.
+///
+/// `copper` and `counterparts` are the snapshot's shared board inputs, as for
+/// [`measure_two_pad_net_in`].
+///
+/// Never fails: an unplaced pad, a pad on no net, equal pads or a copper preparation error is
+/// `unavailable` with the refusal as its reason, and the report's `not_connected`, `ambiguous`
+/// and `unsupported` statuses pass through with their reasons.
+pub(crate) fn measure_path_member(
+    project: &Project,
+    view: BoardView<'_>,
+    copper: Result<&graph::BoardCopper<'_>, &CommandError>,
+    counterparts: &NetCounterparts,
+    from: &str,
+    to: &str,
+) -> MemberLength {
+    let ends = vec![pad_value(from), pad_value(to)];
+    let report = match signal_path::signal_path(project, view, copper, counterparts, from, to, None) {
+        Ok(report) => report,
+        Err(error) => return MemberLength::missing(None, "unavailable", vec![error.to_string()], ends),
+    };
+    let status = match report["status"].as_str() {
+        Some("measured") => "measured",
+        Some("not_connected") => "not_connected",
+        Some("ambiguous") => "ambiguous",
+        _ => "unsupported",
+    };
+    let series_parts: Vec<String> =
+        report["series_parts"].as_array().into_iter().flatten().filter_map(|part| part["footprint"].as_str().map(str::to_owned)).collect();
+    let stubs = report["segments"].as_array().into_iter().flatten().filter_map(|segment| segment["stub_total"].as_u64()).sum::<u64>() as usize;
+    MemberLength {
+        name: None,
+        status,
+        reasons: strings(&report["reasons"]),
+        pads: ends,
+        length_nm: report["length_nm"].as_i64(),
+        with_vias_nm: report["with_vias_nm"].as_i64(),
+        stubs,
+        series_parts,
+    }
+}
+
+/// How many pieces of the addressed net's routed copper the track or arc `object` forms, by
+/// the same zone-free topology the measurement uses: `0` when it is not part of the net, `1`
+/// when other copper joins it only at its ends, and more when a pad, via or track meets it
+/// partway along, so that a path can walk only part of it. A net over the copper cap has no
+/// edges and is refused, since membership cannot be decided.
+pub(crate) fn net_pieces(project: &Project, view: BoardView<'_>, target: &ClassTarget, object: Uuid) -> Result<usize, CommandError> {
+    let (membership, persistent) = resolve_net_membership(project, view, target)?;
+    let topology = graph::topology(view, membership, persistent, ZoneCopper::Ignore)?;
+    if topology.capped {
+        return Err(CommandError::Unavailable(topology.refusals().join("; ")));
+    }
+    Ok(topology.edges.iter().filter(|edge| edge.object == object).count())
+}
+
 /// A geometry pad name `footprint:pad` as a `{footprint, pad}` address.
 fn pad_value(name: &str) -> Value {
     let (footprint, pad) = name.split_once(':').unwrap_or((name, ""));
@@ -455,44 +633,48 @@ impl Session {
     /// `to` is refused. The result remains available when MCP suppresses
     /// ordinary project inspection.
     pub(crate) fn measure_routes_query(&self, params: &Value) -> Result<Value, CommandError> {
-        let project = self.open_project()?;
-        let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-        let target = ClassTarget::parse(params.get("target").ok_or_else(|| CommandError::InvalidParams("A scoped net target is required.".into()))?)?;
-        let ends = match (params.get("from"), params.get("to")) {
-            (None, None) => None,
-            (Some(_), Some(_)) => Some((pad_name(params, "from")?, pad_name(params, "to")?)),
-            _ => return Err(CommandError::InvalidParams("Give both a from pad and a to pad, or neither.".into())),
-        };
-        let (membership, persistent) = resolve_net_membership(project, view, &target)?;
-        let name = view.net_membership_name(membership);
-        let mut topology = graph::topology(view, membership, persistent, false)?;
-        // Layer rows follow the stackup from the top; layers outside it keep board order after.
-        let mut layers: Vec<(Uuid, String)> = view.layers().into_iter().map(|layer| (layer.id, layer.name)).collect();
-        layers.sort_by_key(|(id, _)| topology.stackup.copper_position(*id).unwrap_or(usize::MAX));
-        let net = net_report(&topology, &layers);
-        let path = match &ends {
-            Some((from, to)) => {
-                let mut path = path_report(&mut topology, from, to, &layers)?;
-                path["from"] = params["from"].clone();
-                path["to"] = params["to"].clone();
-                path
-            }
-            None => Value::Null,
-        };
-        Ok(json!({
-            "revision": self.revision(),
-            "route_length": {
-                "version": REPORT_VERSION,
-                "board": board,
-                "net": {"target": params["target"], "name": name},
-                "totals": net,
-                "path": path,
-                "conventions": conventions()
-            }
-        }))
+        Ok(json!({"revision": self.revision(), "route_length": measure_routes(self.open_project()?, params)?}))
     }
 }
+
+/// The `route_length` report of [`Session::measure_routes_query`] for one project snapshot,
+/// so a background job can measure the snapshot it captured; errors are the same.
+pub(crate) fn measure_routes(project: &Project, params: &Value) -> Result<Value, CommandError> {
+    let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+    let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+    let target = ClassTarget::parse(params.get("target").ok_or_else(|| CommandError::InvalidParams("A scoped net target is required.".into()))?)?;
+    let ends = match (params.get("from"), params.get("to")) {
+        (None, None) => None,
+        (Some(_), Some(_)) => Some((pad_name(params, "from")?, pad_name(params, "to")?)),
+        _ => return Err(CommandError::InvalidParams("Give both a from pad and a to pad, or neither.".into())),
+    };
+    let (membership, persistent) = resolve_net_membership(project, view, &target)?;
+    let name = view.net_membership_name(membership);
+    let mut topology = graph::topology(view, membership, persistent, ZoneCopper::TouchedFillOrOutline)?;
+    let layers = stackup_layers(view, &topology);
+    let net = net_report(&topology, &layers);
+    let path = match &ends {
+        Some((from, to)) => {
+            let mut path = path_report(&mut topology, from, to, &layers)?;
+            path["from"] = params["from"].clone();
+            path["to"] = params["to"].clone();
+            path
+        }
+        None => Value::Null,
+    };
+    Ok(json!({
+        "version": REPORT_VERSION,
+        "board": board,
+        "net": {"target": params["target"], "name": name},
+        "totals": net,
+        "path": path,
+        "conventions": conventions()
+    }))
+}
+
+pub(crate) mod signal_path;
+
+pub use signal_path::MEASURE_SIGNAL_PATH;
 
 #[cfg(test)]
 mod tests;

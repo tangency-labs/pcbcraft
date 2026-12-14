@@ -10,7 +10,7 @@ use egui::{Color32, Painter, Pos2, Rect, RichText, Stroke, Ui, pos2};
 
 use crate::{
     MenuItem, Tokens, menu, theme,
-    units::{self, LengthError, Unit},
+    units::{self, LengthError, MathError, Unit},
 };
 
 pub use crate::units::NM_PER_MIL;
@@ -48,27 +48,33 @@ pub enum SpacingError {
     NotANumber,
     /// The text after the number, which is not `mil`, `mm` or `in`.
     Unit(String),
+    /// The arithmetic has no length as its result.
+    Math(MathError),
     /// Zero, negative, or outside [`SPACING_RANGE_NM`].
     OutOfRange,
 }
 
 impl From<LengthError> for SpacingError {
+    /// Keep each reason, with its unit text or arithmetic error, so spacing fields can word it.
     fn from(error: LengthError) -> Self {
         match error {
             LengthError::Empty => Self::Empty,
             LengthError::NotANumber => Self::NotANumber,
             LengthError::Unit(unit) => Self::Unit(unit),
+            LengthError::Math(error) => Self::Math(error),
             LengthError::OutOfRange => Self::OutOfRange,
         }
     }
 }
 
 impl fmt::Display for SpacingError {
+    /// Word size and range problems for a grid spacing; arithmetic problems keep the shared text.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => write!(f, "Enter a spacing, such as 20 mil or 0.5 mm"),
             Self::NotANumber => write!(f, "Enter a number, such as 20 mil or 0.5 mm"),
             Self::Unit(unit) => write!(f, "Unknown unit \"{unit}\". Use mil, mm or in"),
+            Self::Math(error) => error.fmt(f),
             Self::OutOfRange => {
                 write!(f, "Use {} to {}", units::label(*SPACING_RANGE_NM.start(), Unit::Mm), units::label(*SPACING_RANGE_NM.end(), Unit::Mil))
             }

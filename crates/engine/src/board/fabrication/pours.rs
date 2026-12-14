@@ -31,7 +31,11 @@
 
 use super::{ApertureFunction, DELETE_APERTURE_FUNCTION, Gerber, object_attributes::RoutedNets};
 use crate::{
-    board::{fill::ProblemKind, origin::Frame, view::BoardView},
+    board::{
+        fill::{CapturedZoneFill, Fill, ProblemKind},
+        origin::Frame,
+        view::BoardView,
+    },
     schematic::Point,
 };
 use pcbcraft_geometry::planar::{Boundary, Edge, Operation, Regions};
@@ -39,6 +43,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2},
     fmt::Write as _,
+    sync::Arc,
 };
 use uuid::Uuid;
 
@@ -159,6 +164,12 @@ impl PourRefusal {
     }
 }
 
+/// Advice to follow a pour refusal, with a leading space: names the zone setting that removes
+/// narrow strips and sharp corners while the zone does not use it, and is empty once it does.
+pub(crate) fn min_width_advice(min_width_nm: i64) -> &'static str {
+    if min_width_nm == 0 { " Setting Minimum width in the zone's Properties can remove narrow strips and sharp corners like this." } else { "" }
+}
+
 /// The board point nearest an analytic board point, saturating at the coordinate range.
 fn board_point([x, y]: [f64; 2]) -> Point {
     Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }
@@ -207,37 +218,51 @@ pub(super) struct Pours {
     pub(super) stats: Stats,
 }
 
-impl Pours {
-    /// Convert the board's current fill. A board without zones has no pours. Refuses, without
-    /// writing anything, when pours were removed, when the fill for the current board is still
-    /// pending or failed, or when a zone produced no fill because its net is unavailable: a
-    /// stale or missing pour is never exported as if it were current. A zone whose fill cannot be
-    /// written safely is refused with the description `name` gives from its net and layer, the
-    /// zone's UUID, the board location (mm) of the offending feature and the rule that failed.
-    pub(super) fn new(view: BoardView<'_>, frame: Frame, name: impl Fn(Uuid, Uuid) -> String) -> Result<Self, String> {
-        if view.zones().is_empty() {
-            return Ok(Self::default());
-        }
-        if !view.zone_fill_enabled() {
+/// The finished fill that fabrication files are written from, live or frozen in a captured run;
+/// `None` for a board without zones.
+///
+/// # Errors
+///
+/// Refuses removed, pending and failed pours, and a fill that leaves out a zone because its net
+/// is unavailable.
+pub(super) fn ready_fill(view: BoardView<'_>, zone_fill: CapturedZoneFill) -> Result<Option<Arc<Fill>>, String> {
+    if view.zones().is_empty() {
+        return Ok(None);
+    }
+    let filled = match zone_fill {
+        CapturedZoneFill::Disabled => {
             return Err("Copper pours are removed. Use Pour copper to fill the zones before generating fabrication outputs.".into());
         }
-        let fill = match view.filled_zones() {
-            Some(Ok(fill)) if fill.board == view.target => fill,
-            Some(Err(message)) => {
-                return Err(format!(
-                    "Copper zones could not be poured: {message} Use Pour copper to try again. No fabrication files were generated."
-                ));
-            }
-            _ => {
-                return Err(
-                    "Copper zones are not poured for the current board yet. Use Pour copper and let it finish before generating fabrication outputs."
-                        .into(),
-                );
-            }
-        };
-        if let Some(problem) = fill.problems.iter().find(|problem| matches!(problem.kind, ProblemKind::NetUnavailable | ProblemKind::Unavailable)) {
-            return Err(format!("A copper zone has no fill: {} No fabrication files were generated.", problem.message));
+        CapturedZoneFill::Enabled(filled) => filled,
+    };
+    let fill = match filled {
+        Some(Ok(fill)) if fill.board == view.target => fill,
+        Some(Err(message)) => {
+            return Err(format!("Copper zones could not be poured: {message} Use Pour copper to try again. No fabrication files were generated."));
         }
+        _ => {
+            return Err(
+                "Copper zones are not poured for the current board yet. Use Pour copper and let it finish before generating fabrication outputs."
+                    .into(),
+            );
+        }
+    };
+    if let Some(problem) = fill.problems.iter().find(|problem| matches!(problem.kind, ProblemKind::NetUnavailable | ProblemKind::Unavailable)) {
+        return Err(format!("A copper zone has no fill: {} No fabrication files were generated.", problem.message));
+    }
+    Ok(Some(fill))
+}
+
+impl Pours {
+    /// Convert the board's copper zone fill (live or frozen in a captured run). A board without
+    /// zones has no pours. Refuses, without writing anything, when pours were removed, when the
+    /// fill for the board is still pending or failed, or when a zone produced no fill because its
+    /// net is unavailable: a stale or missing pour is never exported as if it were current. A zone
+    /// whose fill cannot be written safely is refused with the description `name` gives from its
+    /// net and layer, the zone's UUID, the board location (mm) of the offending feature and the
+    /// rule that failed, followed by [`min_width_advice`].
+    pub(super) fn new(view: BoardView<'_>, zone_fill: CapturedZoneFill, frame: Frame, name: impl Fn(Uuid, Uuid) -> String) -> Result<Self, String> {
+        let Some(fill) = ready_fill(view, zone_fill)? else { return Ok(Self::default()) };
         let cut_outs = cut_outs(view)?;
         let mut pours = Self::default();
         for zone in &fill.zones {
@@ -264,7 +289,11 @@ impl Pours {
                         }));
                     }
                 }
-                let contours = island_contours(&island.region, frame, &mut pours.stats).map_err(refuse)?;
+                let contours = island_contours(&island.region, frame, &mut pours.stats).map_err(|mut refusal| {
+                    let authored = view.zones().iter().find(|authored| authored.id == zone.id);
+                    refusal.reason += authored.map_or("", |authored| min_width_advice(authored.options.min_width_nm));
+                    refuse(refusal)
+                })?;
                 pours.layers.entry(zone.layer).or_default().push(Pour { net: zone.net, contours });
             }
         }

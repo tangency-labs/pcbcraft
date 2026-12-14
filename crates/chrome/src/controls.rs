@@ -43,7 +43,7 @@ pub fn collapsing<R>(
     open: Option<bool>,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
-    collapsing_control(ui, id, title, default_open, open, None, add)
+    collapsing_control(ui, id, title, default_open, open, None, true, add)
 }
 
 /// Give a shared disclosure a stable caller-owned name.
@@ -56,9 +56,24 @@ pub fn named_collapsing<R>(
     handle: String,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
-    collapsing_control(ui, id, title, default_open, open, Some(handle), add)
+    collapsing_control(ui, id, title, default_open, open, Some(handle), true, add)
 }
 
+/// A named disclosure whose fields stay aligned with the surrounding form.
+pub fn named_collapsing_unindented<R>(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    title: &str,
+    default_open: bool,
+    open: Option<bool>,
+    handle: String,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    collapsing_control(ui, id, title, default_open, open, Some(handle), false, add)
+}
+
+/// Use the persisted open state unless overridden, with an optionally indented body.
+#[allow(clippy::too_many_arguments)]
 fn collapsing_control<R>(
     ui: &mut Ui,
     id: impl egui::AsIdSalt,
@@ -66,6 +81,7 @@ fn collapsing_control<R>(
     default_open: bool,
     open: Option<bool>,
     handle: Option<String>,
+    indent: bool,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
     let id = ui.make_persistent_id(id);
@@ -118,7 +134,11 @@ fn collapsing_control<R>(
     if response.clicked() || disclosure.clicked() {
         state.toggle(ui);
     }
-    state.show_body_indented(&response, ui, add).map(|body| body.inner)
+    if indent {
+        state.show_body_indented(&response, ui, add).map(|body| body.inner)
+    } else {
+        state.show_body_unindented(ui, add).map(|body| body.inner)
+    }
 }
 
 /// Render a panel disclosure button using shared toolkit chrome, keeping `accessible_label` in
@@ -296,7 +316,7 @@ pub(crate) fn paint_command_search_closed(ui: &Ui, rect: egui::Rect, shortcut: &
     let ink = if hovered { t.form_primary } else { t.control_border };
     painter.rect(rect, kit::CommandSearch::field_radius(0.0, false), t.input_fill(), t.control_border_stroke(ink), egui::StrokeKind::Inside);
     let icon = vec2(t.space_16, t.space_16);
-    if rect.width() + 0.5 < kit::CommandSearch::closed_width(ui.ctx(), Some(shortcut)) {
+    if rect.width() + 0.5 < kit::CommandSearch::closed_width(ui.ctx(), (!shortcut.is_empty()).then_some(shortcut)) {
         kit::icons::paint_icon(painter, Rect::from_center_size(rect.center(), icon), "zoom", 1.0);
         return;
     }
@@ -304,11 +324,13 @@ pub(crate) fn paint_command_search_closed(ui: &Ui, rect: egui::Rect, shortcut: &
     kit::icons::paint_icon(painter, Rect::from_min_size(pos2(left, rect.center().y - icon.y / 2.0), icon), "zoom", 1.0);
     let hint = painter.layout_no_wrap(solidcraft_ui_text::tr_label("Search commands").to_owned(), FontId::proportional(t.font_button), t.form_dim);
     painter.galley(pos2(left + icon.x + t.space_4, rect.center().y - hint.size().y / 2.0), hint, t.form_dim);
-    let cap = painter.layout_no_wrap(shortcut.to_owned(), FontId::monospace(t.font_small), t.form_dim);
-    let size = cap.size() + vec2(t.space_4, t.space_4);
-    let key = Rect::from_min_size(pos2(rect.right() - t.space_4 - size.x, rect.center().y - size.y / 2.0), size);
-    t.container_rect(painter, key, t.radius_xl.saturating_sub(t.space_6 as u8), t.dialog_footer, t.dialog_rule);
-    painter.galley(key.min + vec2(t.space_2, t.space_2), cap, t.form_dim);
+    if !shortcut.is_empty() {
+        let cap = painter.layout_no_wrap(shortcut.to_owned(), FontId::monospace(t.font_small), t.form_dim);
+        let size = cap.size() + vec2(t.space_4, t.space_4);
+        let key = Rect::from_min_size(pos2(rect.right() - t.space_4 - size.x, rect.center().y - size.y / 2.0), size);
+        t.container_rect(painter, key, t.radius_xl.saturating_sub(t.space_6 as u8), t.dialog_footer, t.dialog_rule);
+        painter.galley(key.min + vec2(t.space_2, t.space_2), cap, t.form_dim);
+    }
 }
 
 /// Open command search, expanded in place from the ribbon's Search commands control: the focused
@@ -373,6 +395,8 @@ pub fn glyph_target(ui: &mut Ui, id: egui::Id, bounds: egui::Rect, label: &str, 
 /// Draw a host-identified icon target whose single tooltip is `hover_text`. The toolkit renders the
 /// tooltip from the chrome label, so callers that would otherwise stack a second `on_hover_text`
 /// pass their full text here. The accessible and automation names always stay the plain `label`.
+/// On an app bar whose theme gives it its own inks ([`crate::shell::app_bar_ink`]) the target
+/// is drawn by [`app_bar_glyph_target`] instead, so hover and selection read on the bar.
 pub fn glyph_target_with_hover(
     ui: &mut Ui,
     id: egui::Id,
@@ -382,6 +406,9 @@ pub fn glyph_target_with_hover(
     enabled: bool,
     selected: bool,
 ) -> Response {
+    if let Some(ink) = crate::shell::app_bar_ink(ui) {
+        return app_bar_glyph_target(ui, id, bounds, label, hover_text, enabled, selected, ink);
+    }
     let response = kit::panel_host_control(
         ui,
         id,
@@ -402,6 +429,48 @@ pub fn glyph_target_with_hover(
     response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, enabled, label));
     crate::automation::publish_enabled(ui, &response, format!("button:{label}"), enabled);
     response
+}
+
+/// The app bar form of [`glyph_target_with_hover`], for a theme whose bar has its own inks: the
+/// same hit target, names and single tooltip, with SolidCraft's translucent app bar fills (the
+/// strong one while `selected`, the button one while hovered) and a focus ring in the bar's ink.
+/// A disabled target, or one in a disabled `Ui`, senses hover only and never reports a click.
+#[allow(clippy::too_many_arguments)]
+pub fn app_bar_glyph_target(
+    ui: &mut Ui,
+    id: egui::Id,
+    bounds: egui::Rect,
+    label: &str,
+    hover_text: &str,
+    enabled: bool,
+    selected: bool,
+    ink: crate::theme::AppBarInk,
+) -> Response {
+    use kit::BackingTooltipExt as _;
+    let t = crate::Tokens::get();
+    let active = enabled && ui.is_enabled();
+    let response = ui.interact(bounds, id, if active { egui::Sense::click() } else { egui::Sense::hover() });
+    let fill = if selected {
+        Some(ink.hover_strong)
+    } else if active && response.hovered() {
+        Some(ink.hover_button)
+    } else {
+        None
+    };
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(bounds));
+    let paint_bounds = bounds.shrink(t.space_2.min(bounds.width() / 2.0).min(bounds.height() / 2.0));
+    if let Some(fill) = fill {
+        painter.rect_filled(paint_bounds, t.control_radius, fill);
+    }
+    if response.has_focus() {
+        painter.rect_stroke(paint_bounds, t.radius_sm, egui::Stroke::new(1.5, ink.text), egui::StrokeKind::Inside);
+    }
+    if active && response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, enabled, label));
+    crate::automation::publish_enabled(ui, &response, format!("button:{label}"), enabled);
+    response.backing_on_hover_text(hover_text)
 }
 
 /// A host-identified choice menu rendered by the shared dropdown. The app supplies typed rows

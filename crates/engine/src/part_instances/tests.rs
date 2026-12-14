@@ -8,12 +8,18 @@ use crate::{
 };
 use serde_json::json;
 
+mod alternates;
 mod capacity;
 mod fields;
+mod library_fields;
 mod metadata;
+mod model_storage;
+mod models;
 mod retained;
 mod supply_range;
 mod table;
+mod tolerance;
+mod units;
 mod voltage_rating;
 
 /// Inventory mirrors native Save's complete pinned closure and remains authoritative offline.
@@ -44,7 +50,6 @@ fn project_inventory_matches_native_dependency_closure_and_deduplicates_uses() {
                     sources::Kind::Part => "parts",
                     sources::Kind::Category => "categories",
                     sources::Kind::ManufacturerPart => "manufacturer-parts",
-                    // Projects do not pin model records yet, so no entry maps here.
                     sources::Kind::Model => "models",
                 };
                 format!("library/{kind}/{}/{}.r{}.json", key.library, key.id, key.revision)
