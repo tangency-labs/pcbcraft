@@ -106,7 +106,7 @@ pub struct RoutingProposal {
     copper_layers: Vec<Uuid>,
     source_nets: Vec<Vec<usize>>,
     assignment_nets: Option<BTreeMap<Uuid, usize>>,
-    unassigned_pads: BTreeSet<String>,
+    unassigned_pads: BTreeMap<String, usize>,
     existing_tracks: usize,
     existing_vias: usize,
     tracks: Vec<ProposedTrack>,
@@ -137,7 +137,7 @@ impl RoutingProposal {
                 .objects()
                 .iter()
                 .filter(|item| item.kind == ObjectKind::Pad && item.intended_nets.is_empty())
-                .map(|item| item.name.clone())
+                .map(|item| (item.name.clone(), item.island))
                 .collect(),
             existing_tracks,
             existing_vias,
@@ -275,12 +275,20 @@ impl RoutingProposal {
             let contour = via_contour(&entry.via);
             overlay.add_with_assignment(entry.via.id, contour, self.copper_layers.clone(), entry.intended_from, entry.assignment)?;
         }
+        if self.vias.iter().any(|entry| entry.assignment.is_some()) {
+            overlay.include_assignments(self.vias())?;
+        }
         Ok(overlay)
     }
 
     /// Project every proposed track and via into the shared [`Overlay`] and check clearance.
     pub fn check_overlay(&self, query: &ClearanceQuery) -> Result<ProposalOverlayReport, CommandError> {
-        let overlay = self.populate_overlay(query)?;
+        let mut overlay = self.populate_overlay(query)?;
+        if !self.is_empty() {
+            let (candidate, _) = self.additions(&self.baseline()?)?;
+            let view = candidate.board_view(self.authority.target()).ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
+            overlay.include_contacts(&BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?);
+        }
         let mut results = Vec::with_capacity(self.len());
         let mut findings = Vec::new();
         for entry in &self.tracks {
@@ -308,11 +316,18 @@ impl RoutingProposal {
 
     /// Build a detached candidate with schema, keepout and net-join checks, before full DRC.
     pub fn candidate_project(&self) -> Result<Project, CommandError> {
-        let baseline = self.authority.snapshot().routing_snapshot();
-        self.build_candidate(&baseline)
+        self.build_candidate(&self.baseline()?)
     }
 
-    fn build_candidate(&self, baseline: &Project) -> Result<Project, CommandError> {
+    fn baseline(&self) -> Result<Project, CommandError> {
+        let detached = self.authority.snapshot().routing_snapshot();
+        if !self.authority.fill_is_current() {
+            return Err(CommandError::Unavailable("Pour policy changed since routing capture.".into()));
+        }
+        Ok(detached)
+    }
+
+    fn additions(&self, baseline: &Project) -> Result<(Project, BTreeSet<Uuid>), CommandError> {
         let mut candidate = baseline.routing_snapshot();
         let mut added_ids = BTreeSet::new();
         {
@@ -321,12 +336,21 @@ impl RoutingProposal {
                 added_ids.insert(entry.track.id);
                 board.tracks.push(entry.track.clone());
             }
+            let mut centers: BTreeSet<_> = board.vias.iter().map(|via| (via.at.x_nm, via.at.y_nm)).collect();
             for entry in &self.vias {
+                if !centers.insert((entry.via.at.x_nm, entry.via.at.y_nm)) {
+                    return Err(CommandError::InvalidParams("Proposed via center is already occupied.".into()));
+                }
                 added_ids.insert(entry.via.id);
                 board.vias.push(entry.via.clone());
             }
             track::validate(baseline, &mut board.tracks, &mut board.vias).map_err(CommandError::InvalidParams)?;
         }
+        Ok((candidate, added_ids))
+    }
+
+    fn build_candidate(&self, baseline: &Project) -> Result<Project, CommandError> {
+        let (candidate, added_ids) = self.additions(baseline)?;
         if !added_ids.is_empty() {
             let view = candidate
                 .board_view(self.authority.target())
@@ -348,9 +372,17 @@ impl RoutingProposal {
     /// by footprint/pad key and copper UUID, not by an island ordinal or display label.
     fn validate_memberships(&self, geometry: &BoardGeometry) -> Result<(), CommandError> {
         let mut routes = BTreeMap::new();
+        let mut origins = BTreeMap::new();
         for item in &geometry.items {
-            if item.kind == ObjectKind::Pad && self.unassigned_pads.contains(&item.name) && !item.intended_nets.is_empty() {
-                return Err(CommandError::InvalidParams(format!("Routing proposal assigns a net to unassigned pad {}.", item.name)));
+            if item.kind == ObjectKind::Pad
+                && let Some(&origin) = self.unassigned_pads.get(&item.name)
+            {
+                if !item.intended_nets.is_empty() {
+                    return Err(CommandError::InvalidParams(format!("Routing proposal assigns a net to unassigned pad {}.", item.name)));
+                }
+                if origins.insert(item.island, origin).is_some_and(|previous| previous != origin) {
+                    return Err(CommandError::InvalidParams("Routing proposal joins separate unassigned pad islands.".into()));
+                }
             }
             if matches!(item.kind, ObjectKind::Track | ObjectKind::Via) {
                 routes.insert(item.name.as_str(), item.intended_nets.as_slice());
@@ -380,7 +412,7 @@ impl RoutingProposal {
     }
 
     fn checked_candidate(&self) -> Result<(Project, ProposalDrcReport), CommandError> {
-        let source = self.authority.snapshot().routing_snapshot();
+        let source = self.baseline()?;
         let project = self.build_candidate(&source)?;
         let check = |snapshot: &Project| {
             let view = snapshot.board_view(self.authority.target()).ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
@@ -469,6 +501,7 @@ impl Session {
         if proposal.is_empty() {
             return Ok(self.revision());
         }
+        source.complete_view()?.profile_drawings().map_err(CommandError::InvalidParams)?;
         proposal.refuse_unassigned_contacts(&source)?;
         // Full DRC resolves classes on the final islands, including via dimensions, mechanical
         // openings and class clearances. Never publish a partial or unsupported comparison.

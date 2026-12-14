@@ -56,6 +56,8 @@ fn rule_key(id: ObstacleId) -> String {
 /// The source index remains immutable and the overlay has bounded capacity.
 pub struct Overlay<'a> {
     query: &'a ClearanceQuery,
+    assignment_policy: Option<Box<ClearanceQuery>>,
+    radius_nm: i64,
     changed: BTreeMap<usize, Option<Object>>,
     added: BTreeMap<Uuid, Object>,
     added_from: BTreeMap<Uuid, Option<usize>>,
@@ -74,6 +76,8 @@ impl ClearanceQuery {
     fn overlay_with_limit(&self, limit: usize) -> Overlay<'_> {
         Overlay {
             query: self,
+            assignment_policy: None,
+            radius_nm: self.authority.clearance_nm,
             changed: BTreeMap::new(),
             added: BTreeMap::new(),
             added_from: BTreeMap::new(),
@@ -187,6 +191,33 @@ impl Overlay<'_> {
         Ok(())
     }
 
+    /// The first via on an unplaced net can introduce a policy absent from all source obstacles.
+    pub(in crate::board) fn include_assignments<'a>(&mut self, vias: impl Iterator<Item = &'a super::Via>) -> Result<(), CommandError> {
+        let view = self.query.complete_view()?;
+        let mut policy = self.query.chain_source();
+        let assigned = view.vias().iter().chain(vias).filter_map(|via| via.net_assignment);
+        policy.net_rules = super::super::class_rules::NetRules::with_via_assignments(view, policy.authority.rules.clone(), assigned)?;
+        if let Some(rules) = &policy.net_rules {
+            self.radius_nm = self.radius_nm.max(rules.max_clearance());
+        }
+        self.assignment_policy = Some(Box::new(policy));
+        Ok(())
+    }
+
+    /// For a completed proposal only, include intent reached through the entire contact island.
+    pub(in crate::board) fn include_contacts(&mut self, geometry: &super::BoardGeometry) {
+        for item in &geometry.items {
+            if matches!(item.kind, ObjectKind::Track | ObjectKind::Via)
+                && let Ok(id) = Uuid::parse_str(&item.name)
+                && let Some(added) = self.added.get_mut(&id)
+            {
+                added.intended_nets.extend_from_slice(&item.intended_nets);
+                added.intended_nets.sort_unstable();
+                added.intended_nets.dedup();
+            }
+        }
+    }
+
     /// Delete a previously added obstacle, releasing its overlay slot without editing the model.
     pub fn remove_added(&mut self, id: Uuid) -> Result<(), CommandError> {
         if !self.added.contains_key(&id) {
@@ -212,11 +243,15 @@ impl Overlay<'_> {
     /// Merge indexed base hits with changed/added envelopes in deterministic identity order.
     /// Small overlays are scanned; no base copy, tree update or serialization is performed.
     pub fn candidates(&self, contour: &Contour, layers: &[Uuid]) -> Result<Vec<ObstacleId>, CommandError> {
-        let mut ids: Vec<_> =
-            self.query.candidates(contour, layers)?.into_iter().filter(|i| !self.changed.contains_key(i)).map(ObstacleId::Source).collect();
-        let near = |item: &Object| {
-            share_layers(layers, &item.layers) && near_bounds(contour.bounds(), item.contour.bounds(), self.query.authority.clearance_nm as f64)
-        };
+        let radius = self.radius_nm;
+        let mut ids: Vec<_> = self
+            .query
+            .candidates_within(contour, layers, radius as f64)?
+            .into_iter()
+            .filter(|i| !self.changed.contains_key(i))
+            .map(ObstacleId::Source)
+            .collect();
+        let near = |item: &Object| share_layers(layers, &item.layers) && near_bounds(contour.bounds(), item.contour.bounds(), radius as f64);
         ids.extend(self.changed.iter().filter_map(|(i, item)| item.as_ref().filter(|item| near(item)).map(|_| ObstacleId::Source(*i))));
         ids.extend(self.added.iter().filter_map(|(id, item)| near(item).then_some(ObstacleId::Added(*id))));
         ids.sort_unstable();
@@ -275,18 +310,18 @@ impl Overlay<'_> {
             incoming_pad,
             gaps.iter().filter(|(_, _, gap)| *gap <= 0.).map(|(id, item, _)| (*item, trusted(*id, item))),
         );
-        let rules = self
-            .query
+        let policy_query = self.assignment_policy.as_deref().unwrap_or(self.query);
+        let rules = policy_query
             .net_rules
             .as_ref()
             .map(|rules| rules.capture_named(&self.query.authority.snapshot, gaps.iter().map(|(id, item, _)| (rule_key(*id), *item))))
             .transpose()?
             .unwrap_or_default();
-        let probe_rules = self.query.probe_policy(&connected)?;
+        let probe_rules = policy_query.probe_policy(&connected)?;
         let decisions = gaps
             .into_iter()
             .map(|(id, item, gap)| {
-                let required = self.query.obstacle_clearance(&connected, item);
+                let required = policy_query.obstacle_clearance(&connected, item);
                 let gap = contour.clearance_gap(&item.contour, gap, required as f64);
                 let mut d = decision(None, 0, gap, &connected, self.query.probe_contact_nets(item), false, required);
                 policy.apply_probe(&mut d, item, bridge_net, incoming_pad.map(|(pad, _)| pad), unchanged(id));
