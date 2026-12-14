@@ -641,6 +641,15 @@ pub fn call_editor_with_package_commit_timed(
     call_editor_with_commit_limit_timed(editor, request, MAX_REPLY_BYTES, timing, authorize)
 }
 
+/// Answer one live request by its method: the command catalog, project and editor inspection, or
+/// one command. `engine.execute` refuses headless-only commands and those the editor has
+/// disabled, then runs the rest through the editor session, the window or the UI queue.
+/// `authorize` runs just before an edit that needs the host's consent is committed.
+///
+/// `reply_limit` is the largest reply in bytes for commands that check it before they commit;
+/// beyond it they fail and leave the project as it was. The netlist, Specctra and IPC-2581
+/// exports and the netlist comparison fail with their own message when their file is too large for
+/// a live reply. An unknown method is an invalid request.
 fn call_editor_with_commit_limit(
     editor: &mut dyn Editor,
     request: &Value,
