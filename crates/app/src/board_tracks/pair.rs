@@ -870,20 +870,10 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
             let p = if current { painter } else { &dimmed };
             let width = width_px(camera, rect, shown.width_nm);
             let clearance = width_px(camera, rect, draft.clearance_nm);
-            for (_, track) in &shown.sections {
-                for segment in track.windows(2) {
-                    pcbcraft_chrome::board::routing_clearance(
-                        p,
-                        [camera.screen(segment[0], rect), camera.screen(segment[1], rect)],
-                        width,
-                        clearance,
-                    );
-                }
-            }
-            for (layer, track) in &shown.sections {
-                let color = layer_color(view, appearance, layer);
-                for segment in track.windows(2) {
-                    pcbcraft_chrome::board::track(p, [camera.screen(segment[0], rect), camera.screen(segment[1], rect)], width, color, false, true);
+            for clearance in [Some(clearance), None] {
+                for (layer, track) in &shown.sections {
+                    let path = track.iter().map(|point| camera.screen(*point, rect)).collect();
+                    pcbcraft_chrome::board::routing_path(p, path, width, clearance, layer_color(view, appearance, layer));
                 }
             }
             for at in &shown.vias {
