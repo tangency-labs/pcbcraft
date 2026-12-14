@@ -1014,7 +1014,8 @@ bounds (pads, courtyard and fabrication outlines, not silkscreen): **Align to Le
 (the middle of the selection). With three or more, **Distribute Horizontally** or
 **Vertically** keeps the physical outermost parts fixed and makes the gaps between
 them equal to nanometer precision. Overlapping selections are refused if distribution
-would move an outermost part or change the selection's span. Each is one
+would move an outermost part or change the selection's span. **Arrange on Circle…** puts
+them at even angles around a point ([details](pcb/arrange-on-circle.md)). Each is one
 undo step. With exactly two selected, **Swap Parts** exchanges their positions, rotations
 and sides in one undo step: each part's origin lands where the other's was. Attached track
 ends follow their pads as in a move, so a swap that would join two nets is refused, and so

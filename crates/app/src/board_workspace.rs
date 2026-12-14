@@ -348,6 +348,15 @@ impl PcbApp {
                 menu_check: None,
             })
             .collect();
+        let circle = RibbonTool {
+            icon: ToolIcon::Align,
+            label: "Arrange on Circle…",
+            description: "Place selected footprints at even angles around a point",
+            shortcut: "",
+            enabled: enabled && !editing && crate::arrange_circle::can_arrange(count),
+            active: matches!(self.dialog, Dialog::ArrangeCircle(_)),
+            menu_check: None,
+        };
         let tidy = RibbonTool {
             icon: ToolIcon::Text,
             label: "Tidy Reference Text",
@@ -366,7 +375,7 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
-        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).chain([swap, tidy]).collect();
+        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).chain([circle, swap, tidy]).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
@@ -374,8 +383,9 @@ impl PcbApp {
             Some(3) => self.delete_board_items(),
             Some(4) => self.merge_selected_tracks(),
             Some(index) if (5..5 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 5].1),
-            Some(index) if index == 5 + ALIGNMENTS.len() => self.swap_footprints(),
-            Some(index) if index == 6 + ALIGNMENTS.len() => self.tidy_reference_text(),
+            Some(index) if index == 5 + ALIGNMENTS.len() => self.begin_arrange_circle(),
+            Some(index) if index == 6 + ALIGNMENTS.len() => self.swap_footprints(),
+            Some(index) if index == 7 + ALIGNMENTS.len() => self.tidy_reference_text(),
             _ => {}
         }
     }
