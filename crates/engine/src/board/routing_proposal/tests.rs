@@ -718,7 +718,7 @@ fn first_assigned_via_uses_unplaced_class_for_overlay_search() {
     let session = &mut fixture.session;
     let target = session.project().unwrap().board_target().unwrap();
     let view = session.project().unwrap().board_view(target).unwrap();
-    let ids: Vec<_> = view.footprints().skip(2).map(|fp| format!("footprint-{}", fp.id)).collect();
+    let ids: Vec<_> = view.footprints().skip(2).map(|fp| fp.id).collect();
     let initial = session.clearance_query(target, 200_000).unwrap();
     let pos = Point { x_nm: fixture.pad_a.x_nm, y_nm: -5_000_000 };
     let pad = &initial.objects()[RoutingProposal::source_index_at(&initial, fixture.front, pos).unwrap()];

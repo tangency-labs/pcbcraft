@@ -195,7 +195,7 @@ impl Overlay<'_> {
     pub(in crate::board) fn include_assignments<'a>(&mut self, vias: impl Iterator<Item = &'a super::Via>) -> Result<(), CommandError> {
         let view = self.query.complete_view()?;
         let mut policy = self.query.chain_source();
-        let assigned = view.vias().iter().chain(vias).filter_map(|via| via.net_assignment);
+        let assigned = view.vias().iter().filter_map(|via| via.net_assignment).chain(vias.filter_map(|via| via.net_assignment));
         policy.net_rules = super::super::class_rules::NetRules::with_via_assignments(view, policy.authority.rules.clone(), assigned)?;
         if let Some(rules) = &policy.net_rules {
             self.radius_nm = self.radius_nm.max(rules.max_clearance());
