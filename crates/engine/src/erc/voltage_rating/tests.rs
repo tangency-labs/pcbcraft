@@ -139,6 +139,10 @@ fn a_capacitor_is_compared_with_the_usable_share_of_its_rating() {
     assert_eq!(finding.nets, ["VCC", "GND"]);
     assert_eq!(finding.message, format!("{}: 5 V between VCC and GND, over 50 % of its 6.3 V rating (3.15 V)", finding.reference));
     assert_eq!(finding.appearances.len(), 1);
+    declare(&mut session, "VCC", "12", "dc", Some("GND"));
+    let error = &report(&session).findings[0];
+    assert_eq!((error.severity, &error.message), ("error", &format!("{}: 12 V between VCC and GND, over its 6.3 V rating", error.reference)));
+    declare(&mut session, "VCC", "5", "dc", Some("GND"));
 
     apply(&mut session, SET, rules(100)).unwrap();
     let within = report(&session);
@@ -162,6 +166,19 @@ fn a_capacitor_is_compared_with_the_usable_share_of_its_rating() {
     session.execute(erc::RUN, &json!({})).unwrap();
     let (run, _) = session.erc_report().unwrap();
     assert_eq!((run.total_findings, run.voltage_rating().unwrap().total_findings), (1, 1));
+}
+
+/// A finding names the nets in the order of the part's pins, whichever net was drawn first.
+#[test]
+fn nets_follow_the_pin_order() {
+    let mut session = session();
+    place(&mut session, "rated", 0, ["VCC", "GND"]);
+    place(&mut session, "rated", 25_400_000, ["HV", "GND"]);
+    apply(&mut session, SET, rules(100)).unwrap();
+    declare(&mut session, "VCC", "5", "dc", Some("GND"));
+    declare(&mut session, "HV", "12", "dc", Some("GND"));
+    let findings = report(&session).findings;
+    assert_eq!(findings.iter().map(|finding| &finding.nets).collect::<Vec<_>>(), [&["HV".to_owned(), "GND".to_owned()]]);
 }
 
 /// Missing, separate and circular declarations leave the part unchecked.

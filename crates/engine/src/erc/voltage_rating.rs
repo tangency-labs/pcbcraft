@@ -277,6 +277,8 @@ pub fn check(project: &Project, revision: u64) -> Report {
     let mut chains: BTreeMap<usize, Chain> = BTreeMap::new();
     for (part, selection, rule) in parts {
         let mut connected: BTreeMap<usize, Option<Uuid>> = BTreeMap::new();
+        // Nets in the order of the part's pins, which is how a finding names them.
+        let mut order = Vec::new();
         let mut pins = 0;
         for pin in part.definition.pins() {
             let Some(net) = project.component_terminals(part.ordinal, &pin.number).find_map(|terminal| graph.net_index_for(terminal)) else {
@@ -284,13 +286,16 @@ pub fn check(project: &Project, revision: u64) -> Report {
             };
             pins += 1;
             let persistent = persistent.get(&(part.ordinal, pin.number.clone())).copied();
+            if !order.contains(&net) {
+                order.push(net);
+            }
             let known = connected.entry(net).or_default();
             *known = known.or(persistent);
         }
         for (&net, &persistent) in &connected {
             chains.entry(net).or_insert_with(|| Chain::follow(project, persistent.map_or(Node::Undeclared(net), Node::Net)));
         }
-        let nets: Vec<(usize, &Chain)> = connected.keys().filter_map(|net| Some((*net, chains.get(net)?))).collect();
+        let nets: Vec<(usize, &Chain)> = order.iter().filter_map(|net| Some((*net, chains.get(net)?))).collect();
         let result = if !has_voltage_field(selection, &rule.field) {
             Err((Reason::FieldMissing, Vec::new()))
         } else {
@@ -333,13 +338,17 @@ pub fn check(project: &Project, revision: u64) -> Report {
     report
 }
 
-/// Describe a part over its limit.
+/// Describe a part over its limit. Above the full rating the message names the rating, not the
+/// usable share of it.
 fn finding(project: &Project, part: &PartInstance, rule: &Rule, comparison: &Comparison, error: bool, nets: [String; 2]) -> Finding {
     let volts = |quanta: i128| display_quantity(&decimal(quanta), "V");
     let (reference, percent) = (part.reference(), rule.percent);
     let rating = volts(comparison.rating);
-    let limit =
-        if percent == 100 { format!("its {rating} rating") } else { format!("{percent} % of its {rating} rating ({})", volts(comparison.limit)) };
+    let limit = if error || percent == 100 {
+        format!("its {rating} rating")
+    } else {
+        format!("{percent} % of its {rating} rating ({})", volts(comparison.limit))
+    };
     let message = format!("{reference}: {} between {} and {}, over {limit}", volts(comparison.applied), nets[0], nets[1]);
     Finding {
         key: format!("{VOLTAGE_RATING_EXCEEDED}/{}", part.id()),

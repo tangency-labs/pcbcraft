@@ -439,7 +439,10 @@ impl PcbApp {
         let current_report = ran.as_ref().filter(|_| current).map(|(report, _)| report);
         let no_connect = current_report.and_then(|report| report.no_connect());
         let pairing = current_report.and_then(|report| report.hierarchy_pairing());
-        let ratings = current_report.and_then(|report| report.voltage_rating());
+        // Without a part to compare, the dialog does not claim that ratings were checked.
+        let ratings = current_report
+            .and_then(|report| report.voltage_rating())
+            .filter(|report| report.total_within_limit + report.total_findings + report.total_not_checked > 0);
         let snapshot = self.session.snapshot();
         let rows: &[Row] = match current_report {
             Some(ran_report) => {
@@ -476,12 +479,18 @@ impl PcbApp {
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
             match (&ran, current_report) {
                 (Some((ran, _)), Some(_)) => {
-                    let rule_titles = ran.rules.iter().map(|rule| rule.title).collect::<Vec<_>>().join(" · ");
+                    let rule_titles = ran
+                        .rules
+                        .iter()
+                        .filter(|rule| ratings.is_some() || rule.result.voltage_rating().is_none())
+                        .map(|rule| rule.title)
+                        .collect::<Vec<_>>()
+                        .join(" · ");
                     ui.label(shell::dim(format!("Revision {} · {rule_titles}", ran.revision)));
                     let total_markers = no_connect.map_or(0, |report| report.total_markers);
                     ui.label(format!("No-connect markers: {total_markers} · Findings: {}", ran.total_findings));
                     let not_checked = ratings.map_or(0, |report| report.total_not_checked);
-                    if let Some(ratings) = ratings.filter(|report| report.total_within_limit + report.total_findings + report.total_not_checked > 0) {
+                    if let Some(ratings) = ratings {
                         let (within, over) = (ratings.total_within_limit, ratings.total_findings);
                         ui.label(format!("Voltage ratings: {within} within limit · {over} over · {not_checked} not checked"));
                     }
