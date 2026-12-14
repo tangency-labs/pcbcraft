@@ -75,8 +75,8 @@ pub struct Options {
     /// Remove filled islands that touch no pad, via or track of the zone's net.
     #[serde(default)]
     pub remove_unconnected_islands: bool,
-    /// Minimum copper width of the fill in nanometres; 0 (the default, omitted when saved)
-    /// keeps every feature. When set, the fill drops necks, slivers and spikes narrower than
+    /// Minimum copper width of the fill in nanometres; 0 (also when absent, and omitted when
+    /// saved) keeps every feature. When set, the fill drops necks, slivers and spikes narrower than
     /// this width, and islands with no part at least this wide.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub min_width_nm: i64,
@@ -96,6 +96,12 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 fn clearance<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i64>, D::Error> {
     i64::deserialize(de).map(Some)
 }
+/// Minimum width of a new zone's fill: the built-in minimum track width. Without one, a fill keeps
+/// slivers between clearances that nearly touch, which fabrication export refuses.
+pub const DEFAULT_MIN_WIDTH_NM: i64 = 150_000;
+
+/// The settings of a new zone. They are not the values of fields missing from saved or submitted
+/// settings: there an absent minimum width is 0.
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -106,7 +112,7 @@ impl Default for Options {
             connection: Connection::Thermal,
             min_island_area_nm2: 0,
             remove_unconnected_islands: false,
-            min_width_nm: 0,
+            min_width_nm: DEFAULT_MIN_WIDTH_NM,
             min_unconnected_island_area_nm2: 0,
         }
     }

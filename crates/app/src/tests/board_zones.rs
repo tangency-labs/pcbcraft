@@ -878,7 +878,7 @@ fn zone_unconnected_island_area_limit_clears_when_every_unconnected_island_is_re
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), limited);
 }
 
-/// The minimum width checkbox enables the option at 0.1 mm and its length field edits it. A
+/// The minimum width checkbox enables the option at 0.15 mm and its length field edits it. A
 /// width above the spoke width shows the spoke warning beside the field, and Undo restores the
 /// exact bytes, which never carry the option while it is off.
 #[test]
@@ -898,7 +898,7 @@ fn zone_minimum_width_enables_edits_and_undoes() {
     h.get_by_role_and_label(Role::CheckBox, "Minimum width").click();
     h.run();
     assert_eq!(h.state().session.revision(), revision + 1);
-    assert_eq!(width(&h), 100_000);
+    assert_eq!(width(&h), 150_000);
     h.get_by_role_and_label(Role::TextInput, "Minimum width").scroll_to_me();
     h.run();
     h.get_by_role_and_label(Role::TextInput, "Minimum width").click();

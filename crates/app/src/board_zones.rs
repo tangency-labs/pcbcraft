@@ -8,7 +8,7 @@ use crate::{
 use pcbcraft_chrome::{automation, controls, properties, shell};
 use pcbcraft_engine::board::{
     view::BoardView,
-    zones::{Connection, Options, Zone},
+    zones::{Connection, DEFAULT_MIN_WIDTH_NM, Options, Zone},
 };
 use serde_json::{Value, json};
 
@@ -321,7 +321,7 @@ pub(super) fn discard_options_input(ui: &egui::Ui, handle: &str) {
     }
 }
 
-/// The optional fill minimum width: a checkbox enables it with a 0.1 mm starting value, and
+/// The optional fill minimum width: a checkbox enables it with the value of new zones, and
 /// the length field then edits it within the shared dimension bounds. Clearing the checkbox
 /// stores 0, which turns the option off and discards any draft text. Returns whether the
 /// length field holds text that is not yet committed.
@@ -338,7 +338,7 @@ fn minimum_width(ui: &mut egui::Ui, handle: &str, width_nm: &mut i64, unit: pcbc
         *width_nm = 0;
         return false;
     }
-    let current = if *width_nm == 0 { 100_000 } else { *width_nm };
+    let current = if *width_nm == 0 { DEFAULT_MIN_WIDTH_NM } else { *width_nm };
     ui.label("Minimum width");
     let (next, waiting) = zone_length(ui, ("Minimum width", &key), current, unit, source);
     *width_nm = next.unwrap_or(current);

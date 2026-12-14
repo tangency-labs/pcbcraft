@@ -118,7 +118,7 @@ A pad that one spoke reaches still joins the zone, and DRC reports it as
 gets no copper from the zone, and its airwire stays. Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
 
-**Minimum width** in zone Properties (`min_width_nm`, 0 by default) removes
+**Minimum width** in zone Properties (`min_width_nm`, 0.15 mm in a new zone) removes
 every part of the fill narrower than that width. Each island is shrunk by half
 the width, grown back by the same distance and clipped to the island, so copper
 never moves toward an obstacle. Necks, slivers and spikes narrower than the
@@ -145,7 +145,7 @@ other spokes rather than that it will: on an island trimmed with a smaller
 radius (above), a spoke up to 6 µm narrower than the width can remain.
 A zone on several copper layers applies its minimum width to each layer's fill
 separately, so a neck on any of its layers is removed there.
-The default of 0 leaves existing fills unchanged.
+A value of 0, also in zones saved without the setting, keeps every part of the fill.
 
 ### Island removal
 
@@ -327,7 +327,8 @@ Options contain `priority`, optional `clearance_nm`, `thermal_gap_nm`,
 `min_unconnected_island_area_nm2` together with
 `remove_unconnected_islands: true`. Omitted options on creation use priority 0,
 inherited clearance, 0.3 mm gap/spoke width, thermal connections, zero minimum
-area, no unconnected island removal and no minimum width.
+area, no unconnected island removal and a 0.15 mm minimum width. An options object without
+`min_width_nm` means 0.
 An omitted `clearance_nm` within a replacement options object restores inherited
 clearance. Explicit stored null is not an alternate encoding.
 
