@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::{
     Command, CommandError, Param, ParamKind, Project, Session, WireEndpoint,
     board::{Pad, arc::geometry::ArcGeometry},
+    nets::NetAddress,
     schematic::Point,
     schematic::{Terminal, parse_symbol_id},
 };
@@ -437,7 +438,9 @@ impl NetPlaces {
         if let Some(board) = project.board_target().and_then(|target| project.board_view(target)) {
             let present = board.schematic_nets_present();
             places.on_board = ids.iter().zip(present).filter_map(|(id, present)| id.filter(|_| present)).collect();
-            places.on_board.extend(project.board_intent_memberships().ids.into_keys());
+            let vias = project.board.vias.iter().filter_map(|via| via.net_assignment);
+            let zones = project.board.zones.iter().map(|zone| NetAddress { project: project.id, scope: project.net_scope(), net: zone.net });
+            places.on_board.extend(vias.chain(zones).filter(|address| project.via_net_state(*address) == "active").map(|address| address.net));
         }
         places
     }
@@ -552,7 +555,7 @@ impl Project {
     }
 
     /// Whether the net with this stored identity is on the board: an accepted pad has it, or a via
-    /// or track is assigned to it.
+    /// or zone is assigned to it.
     pub fn net_is_on_board(&self, id: Uuid) -> bool {
         Locator::new(self).nets().on_board.contains(&id)
     }
