@@ -1410,9 +1410,9 @@ mod tests {
         for (relative, bytes) in docs {
             let file = path.join(relative);
             if let Some(parent) = file.parent() {
-                fs::create_dir_all(parent).unwrap();
+                std::fs::create_dir_all(parent).unwrap();
             }
-            fs::write(file, bytes).unwrap();
+            std::fs::write(file, bytes).unwrap();
         }
 
         let ro = load_project(&path, SessionScope::ReadOnly).unwrap();
