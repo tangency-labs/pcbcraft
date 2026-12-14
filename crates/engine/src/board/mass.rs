@@ -175,6 +175,8 @@ impl BoardView<'_> {
                 let area = layer_copper(self, layer, "estimating the mass").and_then(joined).and_then(|pieces| {
                     pieces.iter().map(|piece| piece.area().map(|area| area.value_nm2).map_err(|error| error.to_string())).sum::<Result<f64, _>>()
                 });
+                // Likewise for a layer without copper.
+                let area = area.map(|area| area + 0.);
                 let mass = area.clone().and_then(|area| match thickness_nm {
                     Some(thickness) => Ok(Some(sheet_mg(area, thickness, COPPER_DENSITY_KG_M3))),
                     None => Err(format!("Set the copper thickness of {name} in Board Setup.")),
@@ -226,7 +228,8 @@ impl BoardView<'_> {
         }
         parts.sort_by(|a, b| crate::authoring::natural_cmp(&a.reference, &b.reference));
         let bare_board = self.bare_board(laminate_density_kg_m3);
-        let parts_mass_mg = parts.iter().filter_map(|part| part.mass_mg.value).sum();
+        // An empty sum of floats is -0, which would print with its sign.
+        let parts_mass_mg = parts.iter().filter_map(|part| part.mass_mg.value).sum::<f64>() + 0.;
         let missing: Vec<_> = parts.iter().filter(|part| part.mass_mg.value.is_none()).map(|part| part.reference.clone()).collect();
         let total_mass_mg = bare_board.mass_mg.value.map(|board| board + parts_mass_mg);
         Ok(Mass { complete: total_mass_mg.is_some() && missing.is_empty(), bare_board, parts, parts_mass_mg, missing, total_mass_mg })
