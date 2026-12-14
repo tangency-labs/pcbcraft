@@ -114,7 +114,8 @@
   clearance to resolved pad contours, width, annular ring, optional hole-to-hole and
   hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), an optional
   minimum [solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) between same-side mask
-  openings, unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
+  openings, optional limits on [parallel runs](../pcb/board-rules.md#parallel-runs) of two nets,
+  unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
   per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
   nets, from the accepted ratsnest, read-only, so
@@ -190,6 +191,7 @@
   `pcb.align_footprints` align or distribute footprints, with
   [exact origin pitch](../pcb/set-pitch-distribution.md) and
   [fixed-reference alignment](../pcb/align-to-reference-footprint.md) available through MCP.
+  **Swap Parts** and `pcb.swap_footprints` exchange the position, rotation and side of two.
 - `pcb.place_near_pad` places a footprint next to a named pad of another footprint, with a
   courtyard gap and orientation, and refuses a spot that is blocked or off the board
   ([placing next to a pad](../automation/board-commands.md#placing-a-footprint-next-to-a-pad)).
@@ -335,11 +337,11 @@
 
 ## Implementation notes
 
-The engine can [compare board objects by UUID](../pcb/board-object-diff.md) across two
-revisions of the same board. The Rust API returns a bounded JSON-serializable
-report for authored tracks, vias, drawings and zone outlines; boards with
-circular arc tracks or via teardrops are refused. There is no file
-comparison command, connectivity or rule analysis, or visual overlay yet.
+A headless session can [compare the board with an earlier copy of the project](../pcb/board-object-diff.md).
+`file.compare_board` lists added, removed and changed tracks, arcs, vias, teardrops,
+drawings, zone outlines and placements, and names other board data that differs.
+There is no view of the differences on the board yet
+([#1457](https://github.com/tangency-labs/pcbcraft/issues/1457)).
 
 The physical stack also exposes [derived and named layer groups](../pcb/board-materials.md#layer-groups).
 Physical stackup stages copper roles and named memberships; `pcb.inspect_layer_groups`

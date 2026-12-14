@@ -24,6 +24,8 @@
   record per pad, via and unplated hole with its net, position, size, side and mask state. It is
   refused while the board and schematic differ. See
   [Bare-board test netlist](../manufacturing/test-netlist.md).
+- **Fabrication profile check** through [`pcb.check_capability`](../manufacturing/fabrication-profile-check.md):
+  a board against one fabricator's limits, without using or changing the board's rules.
 - **Assembly drawings** from **Output Setup** and through [`pcb.export_assembly_drawing`](../manufacturing/assembly-drawings.md):
   one vector PDF with a page per side with parts, showing the board outline, that side's fabrication
   outlines, reference designators as searchable text and notes from one chosen User layer. The bottom
@@ -42,6 +44,12 @@
 - **BOM table** from **Analyze → Reports → BOM** in both design workspaces, with or without a
   board: per part or grouped, for Base or a variant, sortable, and saved as CSV, TSV, XLSX or
   HTML; agents read the same rows with `project.bom` and the files with `project.export_bom`.
+  Ranked [alternate parts](../automation/part-commands.md#alternate-parts) of a component get
+  their own columns after its MPN.
+  **Compare** lists what changed since another build or a BOM file saved earlier, with
+  quantities, changed parts and renumbered designators apart (`project.compare_bom`).
+  **Problems** lists missing and conflicting part numbers, wrong footprints and empty required
+  fields, and goes to the part (`project.check_bom`).
   See [BOM and placement files](../manufacturing/bom-and-placement.md).
 - **BOM and placement ZIP** from the BOM table's **Export assembly ZIP**
   and [`pcb.export_assembly`](../manufacturing/bom-and-placement.md): a per-part BOM, a grouped

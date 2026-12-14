@@ -134,13 +134,14 @@ maximums downward. The report includes per-property `sources`. Kinds are `short`
 `hole_to_copper` (only when the optional [drill-spacing rules](../pcb/board-rules.md#drill-spacing)
 are set), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
-`zone_fabrication`, `silkscreen_clearance` and `mask_sliver` (only when the optional
-[minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set). A
+`zone_fabrication`, `silkscreen_clearance`, `mask_sliver` (only when the optional
+[minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set) and `parallel_run`
+(only with a [parallel run limit](../pcb/board-rules.md#parallel-runs)). A
 `silkscreen_unavailable` or `mask_sliver_unavailable` finding indicates that an opening could
 not be resolved or measured. An `unconnected_unavailable` finding indicates that unrouted
 connections were not checked; its message gives the reason, such as a board with footprints
 but no [accepted connectivity](../pcb/board-ratsnest.md) yet (a board imported from KiCad,
-say). `short` and `unconnected` findings also carry `nets`: each
+say). `short`, `unconnected` and `parallel_run` findings also carry `nets`: each
 entry has a snapshot-local `net` index (not a saved ID), a display `name` and the involved
 component `terminals`. An unrouted connection lists its one net and both endpoint terminals,
 and its message names the net, such as "Unrouted connection on net GND". When the net has no
@@ -184,6 +185,11 @@ across sheets (`global_label`, `power_symbol`, `hierarchical_label`, `sheet_pin`
 `shared_terminal`). An optional `sheet` keeps
 the nets that reach that sheet; an unknown sheet is `not_found`. Results are kept
 with `inspect: false`. See [hierarchical sheets](../schematic/hierarchical-sheets.md).
+
+`project.page_references` lists, for each global label, hierarchical label and
+sheet pin, the pages and frame zones where its signal appears on other sheets.
+`project.set_page_references` shows or hides them beside the labels. See
+[page references](../schematic/page-references.md).
 
 `pcb.export_netlist` takes `board` and `dry_run` and returns the same shape for
 one board: `<project name>-<board name>-netlist.json`, format `pcbcraft-netlist/2` with `basis: accepted`, the
@@ -581,10 +587,25 @@ Both commands use the installed `git` to read the local repository. They create 
 no branch or index, and use no network. Git that is not installed, a project outside a
 repository and a commit without the project return `unavailable`.
 
+#### Compare with an earlier copy
+
+To see what changed on the board since an earlier version, compare it with
+another saved copy of the project:
+
+```json
+{"command":"file.compare_board","params":{"path":"/absolute/path/earlier-copy"}}
+```
+
+The copy is only read. The session's unsaved edits are part of the comparison,
+which lists added, removed and changed objects with their old and new values
+([what is compared](../pcb/board-object-diff.md)). `limit` takes 0 to 256 changes, 256 by
+default, and `counts` is complete either way. A copy that cannot be opened returns
+`unavailable`; a project without this board returns `invalid_params`.
+
 Every other `file.` command still returns `needs_live_editor`. `list_commands`,
-`describe_command` and `describe_commands` list `file.save`, `file.save_as`, `file.versions`
-and `file.restore_version` with the session's scope; a `--read-only` session refuses them with
-`out_of_scope`.
+`describe_command` and `describe_commands` list `file.save`, `file.save_as`, `file.versions`,
+`file.restore_version` and `file.compare_board` with the session's scope; a `--read-only`
+session refuses them with `out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:
 
@@ -706,13 +727,17 @@ such as a pin leaving the sheet or wire healing failing, do not depend on the fl
 change the arrangement instead. See
 [align and distribute symbols](../schematic/align-distribute.md#through-mcp).
 
+`schematic.label_pins` labels many pins of one symbol in one step; see
+[label pins](../schematic/label-pins.md).
+
 `schematic.place_fields` moves overlapping reference and value text to a clear spot; see
 [place symbol fields](../schematic/place-fields.md).
 
 Library authoring actions now include atomic `replace_many`, `resize_rectangle`
 (resize one rectangle; attached symbol pins follow unless `shape_only`), `edit_pins` (symbol
 pins of any unit changed, added and deleted in one step, numbers unchanged), group `transform`,
-`duplicate`, typed-primitives `paste` and rectangular `array`, alongside the
+`duplicate`, typed-primitives `paste`, rectangular `array` and `circular_array` of
+footprint pads, alongside the
 existing insert/replace/delete/history operations. They all require the current
 library document revision. Array row/column vectors and transform pivot/offset
 use integer-nanometre `Point` objects; copies allocate unused terminal/pad
@@ -814,3 +839,48 @@ and connected MCP sessions do not expose the store. See the
 [storage and failure rules][recovery].
 
 [recovery]: ../formats/native-project-storage.md#opening-abandoned-work
+
+## Pictures
+
+`schematic.render_sheet` returns a PNG of one schematic sheet as MCP image
+content, drawn by the editor's own painters: the same symbols, text, wires, labels
+and frame, without a grid or selection. It works in `--read-only` mode and never
+changes the project. All parameters are optional:
+
+| Parameter | Meaning |
+| --- | --- |
+| `sheet` | Sheet UUID. Required when the project has several sheets. |
+| `region` | `{"min": {"x_nm", "y_nm"}, "max": {"x_nm", "y_nm"}}` in sheet coordinates, y downward, at most 1000 mm from the origin. The whole sheet by default. |
+| `theme` | `light` (default) or `dark`. |
+| `width`, `height` | 1 to 4096 pixels, 1600 × 1131 by default. |
+
+The result also gives the `region` the image covers. It is larger than the
+requested one when the proportions differ. To convert a pixel to sheet
+coordinates, scale it between the corners of that `region`.
+
+Like the editor, the picture leaves out references, values and other component
+text at small scales. `component_text` is then `false`: request a region or a
+larger image to read them. The default size shows this text on an A4 sheet.
+
+`pcb.render_layout` does the same for the 2D PCB layout: copper, zone fills,
+silkscreen, drawings, net names, airwires and dimensions. It takes `region`,
+`theme`, `width` and `height` as above, with the whole board and 1600 × 1200 pixels
+by default, and:
+
+| Parameter | Meaning |
+| --- | --- |
+| `board` | Board UUID. Required when the project has several boards. |
+| `layers` | UUIDs of the layers to show. By default all except fabrication and courtyard, as in a new board view. |
+| `side` | `top` (default) or `bottom`. From the bottom, x runs from right to left. |
+
+The shown copper layer nearest to the viewer is drawn in front; the result names
+it as `active_layer` and lists the shown `layers`. Zones are filled for the
+picture when the session has no current fill, and `copper_pours` says whether the
+fills are shown: `none` (no zones), `filled`, `hidden` (no shown layer has a filled
+zone), `removed` or `unavailable` (the fill failed, or a zone's net no longer
+exists). `region` always holds board coordinates, so for the bottom side the left
+edge of the image is `region.max.x_nm`.
+
+Personal settings, such as a custom paper colour or layer colours, are not used.
+For a board picture in 3D see [`pcb.render_snapshot`](../pcb/board-3d-view.md), and for the
+live editor window [`ui.screenshot`](ui-automation.md).

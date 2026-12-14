@@ -13,10 +13,11 @@ user and developer guides locally.
 | Task | Reading path |
 | --- | --- |
 | Try the application | [Quickstart](quickstart.md) → [Dual LED editing example](../examples/flasher.md) → [Editor guide](editor-guide.md) |
+| Simulate a circuit | [Simulate a schematic](schematic/simulation.md) · [Simulation library](../libraries/simulation/README.md) |
 | Edit a PCB | [PCB layout workflow](pcb-layout-workflow.md) and [Editor guide](editor-guide.md), with current limits in [Capabilities](capabilities.md) |
 | Check a board or write outputs in CI | [Checks and outputs from the command line](automation/command-line-checks.md) |
 | Connect an AI agent | [Assistant and MCP](mcp.md) · [Headless MCP](automation/headless-mcp.md) · [UI automation](automation/ui-automation.md) |
-| Review or export manufacturing files | [Fabrication drill files](manufacturing/drill-files.md) · [Bare-board test netlist](manufacturing/test-netlist.md) · [Generate files or review a ZIP through MCP](manufacturing/fabrication-mcp.md) · [Check a package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic) · [Assembly drawings](manufacturing/assembly-drawings.md) |
+| Review or export manufacturing files | [Fabrication drill files](manufacturing/drill-files.md) · [Bare-board test netlist](manufacturing/test-netlist.md) · [Generate files or review a ZIP through MCP](manufacturing/fabrication-mcp.md) · [Check a package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic) · [Assembly drawings](manufacturing/assembly-drawings.md) · [Check against a fabrication profile](manufacturing/fabrication-profile-check.md) |
 | Contribute code or documentation | [Contributing](../CONTRIBUTING.md), [agent instructions](../AGENTS.md) and [Vision](../VISION.md) |
 | Change project data or library formats | [Native project storage](formats/native-project-storage.md), then the applicable [format reference](#reference-and-formats) |
 | Measure a changed interaction or engine path | [Performance testing](testing/performance-testing.md), [coverage](testing/performance-coverage.md) and the applicable saved workload |
@@ -43,14 +44,17 @@ before treating an older plan as implemented behavior.
 | Tools, shortcuts, views and project files | [Editor guide](editor-guide.md) · [Schematic keyboard shortcuts](schematic/keyboard-shortcuts.md) · [Board keyboard shortcuts](pcb/board-keyboard-shortcuts.md) · [Library editor keyboard shortcuts](libraries/library-editor-keyboard-shortcuts.md) |
 | Net names, labels and power symbols | [Named nets and power symbols](schematic/net-labels.md) |
 | Sheet hierarchy and interfaces | [Hierarchical sheets](schematic/hierarchical-sheets.md) |
+| Show the other pages of a signal beside its labels | [Page references](schematic/page-references.md) |
 | Review reference designators | [Schematic annotation preview](schematic/annotation.md) |
 | Selection exchange and reuse | [Copy and paste](schematic/clipboard.md) |
 | Intentional unused connections | [No-connect markers](schematic/no-connect-markers.md) · [ERC pin-type conflict table](schematic/erc-pin-conflict-table.md) |
 | Redraw selected wires around obstacles | [Wire cleanup](schematic/wire-cleanup.md) |
 | Line up or space out symbols with their wiring | [Align and distribute symbols](schematic/align-distribute.md) |
+| Add a wire and a label to many pins of a part | [Label pins](schematic/label-pins.md) |
 | Move reference and value text clear of parts and wires | [Place symbol fields](schematic/place-fields.md) |
 | Free text on sheets | [Text notes](schematic/sheet-text.md), [document text expressions](schematic/text-expressions.md) |
 | Lines and rectangles on sheets | [Sheet drawings](schematic/sheet-graphics.md) |
+| DC, AC and transient analysis on the schematic | [Simulate a schematic](schematic/simulation.md) |
 | Schematic-to-board review and airwires | [Single-board updates](pcb/single-board-update.md) · [Accepted board connections](pcb/board-ratsnest.md) |
 | Inspect individual pins and pads | [Per-view inspection selection](schematic/pin-pad-selection.md) |
 | Explicit via nets | [Placement, Properties and storage](pcb/via-net-assignments.md) · [Track current capacity](pcb/track-capacity.md) · [DC voltage drop](pcb/voltage-drop.md) |
@@ -97,13 +101,13 @@ supported versions and deferred work before extending a format or consumer.
 | Schematic document output | [Schematic PDF writer](manufacturing/schematic-pdf.md) |
 | Object identities | [Identity inventory](formats/object-identity.md) |
 | Object queries | [Syntax, diagnostics, and read-only board copper evaluation](design/object-queries.md), without UI |
-| Board revision comparison | [Read-only object diff by UUID](pcb/board-object-diff.md) in the engine |
+| Board revision comparison | [Compare two versions of a board](pcb/board-object-diff.md) over headless MCP |
 | Pin/pad correspondence | [Complete counterparts and unavailable states](formats/pin-pad-correspondence.md) |
 | Dimensional net classes | [Catalog and resolver](formats/net-classes.md) · [Assignments and topology reconciliation](formats/net-class-assignments.md) · [Routing and checking consumers](formats/net-class-consumers.md) · [Authored electrical intent](formats/electrical-intent.md) |
 | Part groups | [Catalog, membership and storage](formats/part-groups.md) |
 | Library records | [Symbol schema](libraries/symbol-schema.md) · [Footprint and placement schema](libraries/footprint-schema.md) · [Parts, categories and manufacturer records](libraries/part-schema.md), with [format-5 descriptive metadata](libraries/part-schema.md#descriptive-metadata-and-search) · [Machine-readable schemas](schemas/) |
 | Typed quantities | [Quantities and units](formats/quantity-units.md) |
-| Fabrication process profiles | [Portable fabrication profile document](formats/fabrication-profiles.md) |
+| Fabrication process profiles | [Portable fabrication profile document](formats/fabrication-profiles.md) · [Check a board against one](manufacturing/fabrication-profile-check.md) |
 | Cross-sheet clipboard | [Hierarchical clipboard contract](formats/hierarchical-clipboard-contract.md) |
 | Shared geometry | [Snapshot copper queries](pcb/copper-clearance-query.md) · [Exact circular copper records](pcb/circular-copper-records.md) · [Straight via teardrop records](pcb/teardrop-records.md) · [Walkaround route planning](pcb/route-planning.md) · [Circular guide and radius routing](pcb/radius-routing.md) |
 | Planar regions, solid bodies and STEP | [Geometry kernel and STEP library](design/geometry-kernel.md) · [3D model records, bindings and frames](design/3d-model-records.md) (proposed) · [Model record schema](schemas/model-v1.schema.json) |

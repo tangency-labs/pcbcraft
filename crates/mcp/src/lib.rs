@@ -17,8 +17,8 @@ pub mod timing;
 mod tools;
 
 pub use backend::{
-    Backend, Catalog, Headless, ProjectVersions, RESTORE_VERSION, SAVE, SAVE_AS, Save, SaveAs, SavedProject, VERSIONS, WINDOW_NAMESPACES,
-    is_window_command,
+    Backend, COMPARE_BOARD, Catalog, Headless, ProjectVersions, RESTORE_VERSION, ReadCopy, SAVE, SAVE_AS, Save, SaveAs, SavedProject, VERSIONS,
+    WINDOW_NAMESPACES, is_window_command,
 };
 pub use compact::{COMPACT_LIST_BUDGET, compact_list_commands};
 pub use failure::Failure;

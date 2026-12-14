@@ -10,7 +10,7 @@ use std::{
 
 use pcbcraft_engine::{
     CommandError, Project, Session, SessionScope,
-    board::Pad,
+    board::{Pad, diff},
     catalog,
     command_api::{self, CAPABILITIES, COMMAND_API_VERSION, DEPRECATIONS, Deprecation, catalog_revision},
     command_rank::usage_rank,
@@ -254,7 +254,11 @@ pub const RESTORE_VERSION: &str = pcbcraft_engine::version_restore::RESTORE_VERS
 const MAX_VERSIONS: u64 = 1000;
 const DEFAULT_VERSIONS: u64 = 50;
 
-/// The longest `file.save_as` path accepted, in characters, as the live editor's path schema.
+/// The `file.` command that compares the session's board with another saved copy of the project
+/// when the host supplies [`ReadCopy`].
+pub const COMPARE_BOARD: &str = "file.compare_board";
+
+/// The longest `file.save_as` and `file.compare_board` path accepted, in characters, as the live editor's path schema.
 const MAX_PATH_CHARS: usize = 4096;
 
 /// A host's way to write a validated snapshot as a new project at an unused absolute
@@ -303,6 +307,16 @@ fn save_as_descriptor() -> Value {
     })
 }
 
+/// Read the required `path`: absolute and at most [`MAX_PATH_CHARS`] long, else `invalid_params`.
+fn absolute_path(fields: &serde_json::Map<String, Value>) -> Result<PathBuf, Failure> {
+    fields
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty() && path.chars().count() <= MAX_PATH_CHARS && Path::new(path).is_absolute())
+        .map(PathBuf::from)
+        .ok_or_else(|| Failure::new(ErrorCode::InvalidParams, format!("`path` must be an absolute path of at most {MAX_PATH_CHARS} characters")))
+}
+
 /// Read `file.save_as` parameters: an absolute `path` of at most 4096 characters and a `format`
 /// of `folder` or `archive`. An archive name without `.pc`, in any case, gains it. Missing,
 /// unknown or ill-typed parameters are refused with `invalid_params` before anything is written.
@@ -317,17 +331,12 @@ fn save_as_target(params: &Value) -> Result<(PathBuf, Encoding), Failure> {
     if let Some(key) = fields.keys().find(|key| !matches!(key.as_str(), "path" | "format")) {
         return Err(invalid(format!("`{SAVE_AS}` has no parameter `{key}`")));
     }
-    let path = fields
-        .get("path")
-        .and_then(Value::as_str)
-        .filter(|path| !path.is_empty() && path.chars().count() <= MAX_PATH_CHARS && Path::new(path).is_absolute())
-        .ok_or_else(|| invalid(format!("`path` must be an absolute path of at most {MAX_PATH_CHARS} characters")))?;
+    let mut path = absolute_path(fields)?;
     let encoding = match fields.get("format").and_then(Value::as_str) {
         Some("folder") => Encoding::Json,
         Some("archive") => Encoding::Zip,
         _ => return Err(invalid("`format` must be \"folder\" or \"archive\"".to_owned())),
     };
-    let mut path = PathBuf::from(path);
     if encoding == Encoding::Zip && !path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pc")) {
         let mut name = path.file_name().ok_or_else(|| invalid("`path` has no file name".to_owned()))?.to_os_string();
         name.push(".pc");
@@ -541,6 +550,89 @@ fn restore_version(session: &mut Session, versions: &ProjectVersions, params: &V
     Ok(json!({"commit": commit, "changed": changed, "revision": revision}))
 }
 
+/// A host's way to read another saved project without locking, recovering or writing it.
+/// Errors are coded tool failures.
+pub struct ReadCopy(Box<CopyReader>);
+
+/// The reader behind [`ReadCopy`]: an absolute path in, a validated snapshot or a coded failure out.
+type CopyReader = dyn Fn(&Path) -> Result<std::sync::Arc<Project>, Failure> + Send;
+
+impl ReadCopy {
+    /// Wrap the host's reader. Nothing is read until an edit-scope session runs `file.compare_board`.
+    pub fn new(read: impl Fn(&Path) -> Result<std::sync::Arc<Project>, Failure> + Send + 'static) -> Self {
+        Self(Box::new(read))
+    }
+}
+
+impl std::fmt::Debug for ReadCopy {
+    /// The reader is opaque; say only that one is installed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadCopy(..)")
+    }
+}
+
+/// `file.compare_board` as a headless session describes it.
+fn compare_board_descriptor() -> Value {
+    json!({
+        "id": COMPARE_BOARD,
+        "title": "Compare Board",
+        "summary": "Compare the session's board, as it is now, with the same board in another saved copy of the project. `path` is the earlier copy, a project folder or .pc archive, which is only read. Reports added, removed and changed tracks, arcs, vias, teardrops, drawings, zone outlines and placements with their old and new values, matched by ID, and names other board data that differs in `also_changed`. `counts` is complete even when `truncated` says that rows were left out. Changes nothing. Edit-scope sessions only; read-only sessions refuse it, because it opens another project from disk.",
+        "params": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_PATH_CHARS,
+                    "description": "Absolute path of the earlier project folder or archive",
+                },
+                "board": {"type": "string", "format": "uuid", "description": "The board to compare; may be left out while a project has one board"},
+                "limit": {"type": "integer", "minimum": 0, "maximum": diff::MAX_REPORTED_CHANGES, "description": "Most changes to list, all 256 by default; 0 gives counts only"},
+            },
+            "required": ["path"],
+            "additionalProperties": false,
+        },
+    })
+}
+
+/// Compare `session`'s board with the copy at `path`. Scope, parameters and the open project are
+/// checked before the host reads anything, so a read-only session never reaches another project.
+/// Neither the session nor the copy changes.
+fn compare_board(session: &Session, read: &ReadCopy, params: &Value) -> Result<Value, Failure> {
+    if session.scope() != SessionScope::Edit {
+        return Err(Failure::from(CommandError::OutOfScope { command: COMPARE_BOARD }));
+    }
+    let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+    let fields = params.as_object().ok_or_else(|| invalid(format!("`{COMPARE_BOARD}` params must be an object")))?;
+    if let Some(key) = fields.keys().find(|key| !matches!(key.as_str(), "path" | "board" | "limit")) {
+        return Err(invalid(format!("`{COMPARE_BOARD}` has no parameter `{key}`")));
+    }
+    let path = absolute_path(fields)?;
+    let board = match fields.get("board") {
+        None => None,
+        Some(board) => Some(board.as_str().ok_or_else(|| invalid("`board` must be a board ID".to_owned()))?),
+    };
+    let limit = match fields.get("limit") {
+        None => diff::MAX_REPORTED_CHANGES,
+        Some(limit) => limit
+            .as_u64()
+            .and_then(|limit| usize::try_from(limit).ok())
+            .filter(|limit| *limit <= diff::MAX_REPORTED_CHANGES)
+            .ok_or_else(|| invalid(format!("`limit` must be a whole number from 0 to {}", diff::MAX_REPORTED_CHANGES)))?,
+    };
+    let after = session.snapshot().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "No project is open."))?;
+    let target = after.resolve_board(board).map_err(Failure::from)?;
+    let before = (read.0)(&path)?;
+    let report = diff::compare(&before, &after, target, limit).map_err(|error| match error {
+        diff::BoardDiffError::MissingBeforeBoard => {
+            invalid("The project at `path` does not have this board. Choose an earlier copy of the open project.".to_owned())
+        }
+        error => Failure::new(ErrorCode::Unavailable, error.to_string()),
+    })?;
+    let report = serde_json::to_value(report).map_err(|error| Failure::new(ErrorCode::Unavailable, error.to_string()))?;
+    Ok(json!({"path": path.display().to_string(), "revision": session.revision(), "comparison": report}))
+}
+
 /// A session of its own, with no window.
 #[derive(Debug)]
 pub struct Headless {
@@ -550,6 +642,7 @@ pub struct Headless {
     save_as: Option<SaveAs>,
     save: Option<Save>,
     versions: Option<ProjectVersions>,
+    read_copy: Option<ReadCopy>,
     timing_enabled: bool,
     last_timing: Option<PhaseDetails>,
 }
@@ -563,6 +656,7 @@ impl Default for Headless {
             save_as: None,
             save: None,
             versions: None,
+            read_copy: None,
             timing_enabled: false,
             last_timing: None,
         }
@@ -613,6 +707,13 @@ impl Headless {
         self
     }
 
+    /// Offer `file.compare_board` through the host's project reader. Discovery then lists it; an
+    /// edit-scope session runs it and a read-only one refuses it with `out_of_scope`. Without this, `file.compare_board` is refused like every other window command.
+    pub fn with_read_copy(mut self, read: ReadCopy) -> Self {
+        self.read_copy = Some(read);
+        self
+    }
+
     /// Run one of the `file.` commands the host offered, else `None` so ordinary dispatch
     /// refuses it like any other window command. A stated command API `version` is checked
     /// first, as for every other command, so a call pinned to another version reads and writes
@@ -638,6 +739,10 @@ impl Headless {
                 let versions = self.versions.as_ref()?;
                 Some(pinned(RESTORE_VERSION).and_then(|()| restore_version(&mut self.session, versions, params)))
             }
+            COMPARE_BOARD => {
+                let read = self.read_copy.as_ref()?;
+                Some(pinned(COMPARE_BOARD).and_then(|()| compare_board(&self.session, read, params)))
+            }
             _ => None,
         }
     }
@@ -648,6 +753,7 @@ impl Headless {
         commands.extend(self.save.is_some().then(save_descriptor));
         commands.extend(self.save_as.is_some().then(save_as_descriptor));
         commands.extend(self.versions.is_some().then(version_descriptors).into_iter().flatten());
+        commands.extend(self.read_copy.is_some().then(compare_board_descriptor));
         commands
     }
 
@@ -734,14 +840,16 @@ impl Backend for Headless {
     }
 
     /// Describe this headless process, the scope it actually enforces and which file commands
-    /// its host offers: `file.save`, `file.save_as`, `file.versions` and `file.restore_version`.
+    /// its host offers: `file.save`, `file.save_as`,
+    /// `file.versions`, `file.restore_version` and `file.compare_board`.
     fn describe(&self) -> String {
         let save = if self.save.is_some() { "; file.save writes back to the project this session opened, in edit scope" } else { "" };
         let save_as = if self.save_as.is_some() { "; file.save_as writes a new project copy in edit scope" } else { "" };
         let versions =
             if self.versions.is_some() { "; file.versions and file.restore_version read the project's Git history in edit scope" } else { "" };
+        let compare = if self.read_copy.is_some() { "; file.compare_board compares the board with another saved copy in edit scope" } else { "" };
         format!(
-            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}{versions}",
+            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}{versions}{compare}",
             self.session.scope().as_str()
         )
     }
@@ -829,6 +937,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::nets::FIND_CLASS_CANDIDATES
                 | pcbcraft_engine::nets::intent::INSPECT
                 | pcbcraft_engine::nets::SHEET_OVERVIEW
+                | pcbcraft_engine::page_references::LIST
                 | pcbcraft_engine::nets::INSPECT_APPEARANCE
                 | pcbcraft_engine::board::class_rules::ROUTE_RULES
                 | pcbcraft_engine::board::replication::MATCH_BLOCK_TARGETS
@@ -864,11 +973,13 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::part_instances::SET_FIELDS
                 | pcbcraft_engine::JOIN_WIRES
                 | pcbcraft_engine::schematic::place_fields::PLACE_FIELDS
+                | pcbcraft_engine::schematic::label_pins::LABEL_PINS
                 | pcbcraft_engine::wire::route::ROUTE_WIRE
                 | pcbcraft_engine::no_connect::CHECK
                 | pcbcraft_engine::pin_functions::SET
                 | pcbcraft_engine::CHECK_DESIGN
                 | pcbcraft_engine::CHECK_ASSEMBLY
+                | pcbcraft_engine::board::drc::capability::CHECK_CAPABILITY
                 | pcbcraft_engine::REFILL_ZONES
                 | pcbcraft_engine::UNFILL_ZONES
                 | pcbcraft_engine::board::fill::INSPECT_FILL
