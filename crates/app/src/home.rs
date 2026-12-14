@@ -16,6 +16,9 @@ enum Action {
     Open,
     #[cfg(not(target_arch = "wasm32"))]
     ImportKiCad,
+    /// Start a new project from a saved one.
+    #[cfg(not(target_arch = "wasm32"))]
+    NewFromTemplate,
     /// Import SVG or DXF artwork onto the open board.
     ImportArtwork,
     Save,
@@ -80,9 +83,12 @@ impl PcbApp {
             rows.push(("home:save_as", "Save As…", key(keymap::FILE_SAVE_AS), can_save, Some(Action::SaveAs)));
         }
         #[cfg(not(target_arch = "wasm32"))]
-        rows.insert(3, ("home:import_kicad", "Import…", String::new(), file_ready, Some(Action::ImportKiCad)));
+        {
+            rows.insert(2, ("home:new_from_template", "New from Template…", String::new(), file_ready, Some(Action::NewFromTemplate)));
+            rows.insert(4, ("home:import_kicad", "Import…", String::new(), file_ready, Some(Action::ImportKiCad)));
+        }
         let can_import_artwork = self.can_import_artwork();
-        let artwork_row = if IN_BROWSER { 3 } else { 4 };
+        let artwork_row = if IN_BROWSER { 3 } else { 5 };
         rows.insert(artwork_row, ("home:import_artwork", "Import Artwork…", String::new(), can_import_artwork, Some(Action::ImportArtwork)));
         let first_save = artwork_row + 1;
         #[cfg(not(target_arch = "wasm32"))]
@@ -106,7 +112,7 @@ impl PcbApp {
                 pcbcraft_chrome::automation::publish_enabled(ui, &row, id, enabled);
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if matches!(picked, Some(Action::ImportKiCad | Action::Recovery)) {
+            if matches!(picked, Some(Action::ImportKiCad | Action::NewFromTemplate | Action::Recovery)) {
                 pcbcraft_chrome::automation::publish_enabled(ui, &row, id, enabled);
             }
             if row.clicked() {
@@ -242,6 +248,8 @@ impl PcbApp {
             Action::Open => self.open_project_file(ctx),
             #[cfg(not(target_arch = "wasm32"))]
             Action::ImportKiCad => self.request_kicad_import(ctx),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::NewFromTemplate => self.new_from_template(ctx),
             Action::ImportArtwork => self.open_artwork_import(),
             Action::Save => {
                 self.home = false;

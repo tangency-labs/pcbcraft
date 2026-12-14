@@ -30,7 +30,7 @@ pub struct BoardTarget {
 /// Derive the legacy board identity from a fixed domain and saved project UUID. This compatibility
 /// address survives no-op saves without silently migrating files; a future explicit board list
 /// must preserve it when migrating. It is not a rule for generating identities of additional boards.
-fn legacy_board_id(project: Uuid) -> Uuid {
+pub(crate) fn legacy_board_id(project: Uuid) -> Uuid {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(b"pcbcraft:legacy-board:1\0");

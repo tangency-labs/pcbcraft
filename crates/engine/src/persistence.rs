@@ -44,8 +44,10 @@ pub use packed::{
 };
 pub use power_migration::migrate_power_markers;
 mod retention;
+mod template;
 pub(crate) use power_migration::reject_duplicate_json_keys;
 pub use retention::retain_unchanged_documents;
+pub use template::start_from_template;
 
 /// Prepare an opened native project for current bundled addresses without touching source bytes.
 /// Raw codecs remain byte-preserving for journal validation and other migrations. Hosts retain
