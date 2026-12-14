@@ -90,10 +90,15 @@ fn comments_on_one_point_open_from_a_menu() {
     h.run();
     assert!(!h.state().comments.open, "the bubble opens its menu first");
     h.get_by_label("Ada: Move this closer");
-    click(&mut h, "Lin: Check 2");
+    // Comments from one second are listed in the order of their random IDs, and a long menu scrolls:
+    // take the second row, which always shows.
+    let (second, name) = {
+        let row = &h.state().comments.rows[1];
+        (row.id, format!("{}: {}", row.author, row.text))
+    };
+    click(&mut h, &name);
     h.run();
-    let chosen = h.state().comments.selected.unwrap();
-    assert_eq!(h.state().session.project().unwrap().review_comments()[&chosen].text, "Check 2");
+    assert_eq!(h.state().comments.selected, Some(second));
     assert!(h.state().comments.open && !egui::Popup::is_any_open(&h.ctx));
 }
 
