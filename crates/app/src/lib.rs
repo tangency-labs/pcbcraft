@@ -17,8 +17,10 @@ mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
 mod autosave;
 mod board_appearance;
+mod board_artwork_import;
 mod board_canvas;
 mod board_clipboard;
+mod board_code;
 mod board_dimension;
 mod board_dimensions;
 mod board_drawing;
@@ -37,9 +39,11 @@ mod board_reference;
 #[cfg(not(target_arch = "wasm32"))]
 mod board_reference_check;
 mod board_rules;
+mod board_select_matching;
 mod board_setup;
 mod board_tracks;
 mod board_update;
+mod board_view_presets;
 mod board_voltage_drop;
 mod board_workspace;
 mod board_zones;
@@ -92,8 +96,11 @@ mod net_highlight;
 mod net_inspector;
 mod net_labels;
 mod no_connect;
+#[cfg(not(target_arch = "wasm32"))]
+mod offscreen;
 mod output_setup;
 mod pad_properties;
+mod page_references;
 mod pair_editor;
 mod part_documents;
 mod parts_browser;
@@ -117,6 +124,10 @@ mod requirement_input;
 mod ribbon;
 mod rule_diagram;
 mod schematic_canvas;
+#[cfg(not(target_arch = "wasm32"))]
+pub use board_canvas::snapshot as layout_snapshot;
+#[cfg(not(target_arch = "wasm32"))]
+pub use schematic_canvas::snapshot as sheet_snapshot;
 mod selection_filters;
 mod sheet_editing;
 mod sheet_graphics;
@@ -395,8 +406,15 @@ enum Dialog {
     ViaZoneNet(Box<board_net_choice::ZoneChoice>),
     /// Custom tool dimensions and optional reusable presets, independent of board setup.
     RoutingSize(board_presets::Edit),
+    ViewPreset(board_view_presets::Edit),
     /// Board outline corner chamfer preview and commit dialog.
     OutlineCorners(Box<board_outline_corners::Edit>),
+    /// Choice of the properties other board objects must share to be selected.
+    SelectMatching(Box<board_select_matching::Edit>),
+    /// Settings of a new QR code, before the click that places it.
+    Code(Box<board_code::Edit>),
+    /// SVG or DXF artwork import onto a board layer, previewed by the engine before commit.
+    ArtworkImport(Box<board_artwork_import::Edit>),
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
@@ -518,6 +536,7 @@ pub struct PcbApp {
     board_appearance: board_appearance::Appearance,
     board_profile_files: board_setup::profile_io::Files,
     routing_presets: board_presets::Presets,
+    view_presets: board_view_presets::Presets,
     outline_corner_memory: board_outline_corners::Memory,
     /// The one fabrication export that may be saving at a time.
     fabrication_exports: board_outputs::Exports,
@@ -528,8 +547,13 @@ pub struct PcbApp {
     /// The ribbon's stable saved slot, mapped to the active workspace's visual tab order.
     ribbon_tab: usize,
     dialog: Dialog,
+    /// What Cancel would restore while Preferences was open last frame: another dialog that took
+    /// its place meanwhile cancels its draft instead of leaving it applied.
+    preferences_cancel: Option<(Preferences, Preferences)>,
     /// The BOM table's last choices, restored when it opens again in this session.
     bom_table: assembly_export::Table,
+    /// A BOM file being chosen for the table's comparison.
+    bom_file: Option<assembly_export::FileJob>,
     #[cfg(not(target_arch = "wasm32"))]
     updater: desktop_update::Updater,
     /// Whether the Home page replaces the ribbon and canvas. The project stays open behind it.
@@ -741,6 +765,9 @@ impl PcbApp {
                 cc.storage.and_then(|storage| storage.get_string(board_appearance::STORAGE_KEY)),
             ),
             routing_presets: board_presets::Presets::from_storage(cc.storage.and_then(|storage| storage.get_string(board_presets::STORAGE_KEY))),
+            view_presets: board_view_presets::Presets::from_storage(
+                cc.storage.and_then(|storage| storage.get_string(board_view_presets::STORAGE_KEY)),
+            ),
             outline_corner_memory: board_outline_corners::Memory::from_storage(
                 cc.storage.and_then(|storage| storage.get_string(board_outline_corners::STORAGE_KEY)),
             ),
@@ -1178,6 +1205,10 @@ impl PcbApp {
         if MenuItem::new("Import…").named("file:import").enabled(file_ready).show(ui) {
             self.request_kicad_import(ui.ctx());
         }
+        let can_import_artwork = self.can_import_artwork();
+        if MenuItem::new("Import Artwork…").named("file:import_artwork").enabled(can_import_artwork).show(ui) {
+            self.open_artwork_import();
+        }
 
         menu::separator(ui);
         let can_save = self.can_save_project();
@@ -1227,7 +1258,7 @@ impl PcbApp {
             self.open_preferences();
         }
         if MenuItem::new("Keyboard Shortcuts…").named("file:keyboard_shortcuts").icon(MenuIcon::Keyboard).show(ui) {
-            self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences.clone()));
+            self.open_preferences_with(preferences::PreferencesWindow::at_shortcuts);
         }
         // The browser keeps its own Ctrl+K, so this row and the ribbon control open command search there.
         let search_shortcut = self.command_search_shortcut();
@@ -1437,14 +1468,28 @@ impl PcbApp {
 
     /// Open Preferences on its first page, remembering the current settings for Cancel.
     fn open_preferences(&mut self) {
-        self.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(self.preferences.clone()));
+        self.open_preferences_with(preferences::PreferencesWindow::new);
+    }
+
+    /// Open Preferences as `open` does, or, when it is already open, show that page in the open
+    /// window so its draft and what Cancel restores survive. A window another dialog displaced
+    /// this frame is cancelled first, so the new one does not start from its draft.
+    pub(crate) fn open_preferences_with(&mut self, open: fn(Preferences) -> preferences::PreferencesWindow) {
+        if let Dialog::Preferences(window) = &mut self.dialog {
+            window.turn_to(open(self.preferences.clone()));
+            return;
+        }
+        if let Some((kept, seen)) = self.preferences_cancel.take() {
+            preferences::cancel_replaced(kept, &seen, &mut self.preferences);
+        }
+        self.dialog = Dialog::Preferences(open(self.preferences.clone()));
     }
 
     /// Run a Help row: a dialog, Preferences on its Shortcuts page, or the local report draft.
     fn help_action(&mut self, pick: Help) {
         match pick {
             Help::About => self.dialog = Dialog::About,
-            Help::Shortcuts => self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences.clone())),
+            Help::Shortcuts => self.open_preferences_with(preferences::PreferencesWindow::at_shortcuts),
             Help::Report => self.open_report(),
             #[cfg(not(target_arch = "wasm32"))]
             Help::CheckUpdates => {
@@ -1465,12 +1510,14 @@ impl PcbApp {
         self.dialog = Dialog::Report(Box::new(draft));
     }
 
-    /// The editor window that owns the open reporter or command search: the one that opened it.
+    /// The editor window that owns the open reporter, artwork import or command search: the one
+    /// that opened it. Other windows' app bars stay disabled meanwhile, so they can't replace it.
     /// Command search falls back to the main window once its originating editor is closed.
     fn window_dialog_host(&self) -> Option<editor_layout::HostId> {
         match &self.dialog {
             Dialog::Report(draft) => Some(draft.host),
             Dialog::LibrarySimulationModel(draft) => self.views.owner(draft.view),
+            Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
         }
@@ -1486,6 +1533,9 @@ impl PcbApp {
             .or_else(|| match &self.dialog {
                 Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
                 Dialog::OutlineCorners(edit) => self.views.owner(edit.source.view()),
+                Dialog::SelectMatching(edit) => self.views.owner(edit.source.view()),
+                Dialog::Code(edit) => self.views.owner(edit.source.view()),
+                Dialog::ViewPreset(edit) => self.views.owner(edit.view),
                 _ => None,
             })
             .or_else(|| self.copper_pour_host())
@@ -1542,6 +1592,8 @@ impl PcbApp {
         let update = self.update_version_owned();
         let preferences_shortcut = self.keymap.display_or_empty(keymap::FILE_PREFERENCES);
         let assistant_shortcut = self.keymap.display_or_empty(keymap::ASSISTANT_TOGGLE);
+        let draw_views = self.view_controls();
+        let mut strip = None;
         shell::app_bar(
             ui,
             title,
@@ -1568,9 +1620,12 @@ impl PcbApp {
                     }
                 }
             },
-            |_| {},
+            |ui| strip = draw_views(ui),
             |ui, width| picked = utilities(ui, width, assistant, update.as_deref(), &preferences_shortcut, &assistant_shortcut),
         );
+        if let Some(action) = strip {
+            self.strip_action(ui.ctx(), action);
+        }
         self.apply_utilities(ui.ctx(), picked);
         if home {
             self.show_home();
@@ -1637,10 +1692,10 @@ impl PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn open_assistant_settings(&mut self, request: assistant::SettingsRequest) {
         self.dismiss_library_pin_remap();
-        self.dialog = match request {
-            assistant::SettingsRequest::Settings => Dialog::Preferences(preferences::PreferencesWindow::at_ai(self.preferences.clone())),
-            assistant::SettingsRequest::Add(form) => Dialog::Agent { form, return_to: None },
-        };
+        match request {
+            assistant::SettingsRequest::Settings => self.open_preferences_with(preferences::PreferencesWindow::at_ai),
+            assistant::SettingsRequest::Add(form) => self.dialog = Dialog::Agent { form, return_to: None },
+        }
     }
 
     /// Route the Assistant toggle and report whether its chat owns the canvas keys. Exact
@@ -1940,7 +1995,7 @@ impl PcbApp {
         }
         match workspace::ribbon_group(ui, "Editors", &editors) {
             Some(0) => self.split_editors(ui.ctx(), !self.views.is_split()),
-            Some(1) => self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_views(self.preferences.clone())),
+            Some(1) => self.open_preferences_with(preferences::PreferencesWindow::at_views),
             Some(2) => self.toggle_editor_window(ui.ctx()),
             Some(3) => self.open_editor_window(ui.ctx()),
             _ => {}
@@ -1994,6 +2049,12 @@ impl PcbApp {
         };
         let valid = match &action {
             Action::CloseProject | Action::ManageSheet { .. } | Action::SetPage { .. } | Action::SetTemplate { .. } | Action::UpdatePcb => false,
+            Action::HighlightNet { board, membership } => {
+                project.board_view(*board).is_some_and(|view| view.net_membership_name(*membership).is_some())
+            }
+            Action::ActivateLayer { board, id } => {
+                project.board_view(*board).is_some_and(|view| view.layers().iter().any(|layer| layer.id.to_string() == *id))
+            }
             Action::OpenDocument(_) => true,
             Action::Inspection { source, .. } => match source {
                 pcbcraft_engine::board::correspondence::Source::Terminal(target) => {
@@ -2037,6 +2098,17 @@ impl PcbApp {
                         self.frame_browser_pick(ctx);
                     }
                 }
+            }
+            Action::HighlightNet { membership, .. } => {
+                self.message = self
+                    .views
+                    .set_net_probe(view, &self.session, Some(net_highlight::Source::Board(membership)), self.preferences.selection_follow)
+                    .err();
+                self.repaint_editors(ctx);
+            }
+            Action::ActivateLayer { id, .. } => {
+                self.views.active.board.set_layer(&id, true, None);
+                self.repaint_editors(ctx);
             }
             Action::Inspection { source, modifiers } => self.pick_browser_inspection(source, modifiers),
             Action::Footprint { id, at, zoom, .. } => {
@@ -2133,6 +2205,7 @@ impl PcbApp {
                         let tool = match self.views.active.board.drawing.tool {
                             Some(board_drawing::Tool::Lines) => "Line · ",
                             Some(board_drawing::Tool::Rectangle) => "Rectangle · ",
+                            Some(board_drawing::Tool::Code) => "QR code · ",
                             None => "",
                         };
                         format!("{tool}{name}{}", if hidden { " (hidden)" } else { "" })
@@ -2235,6 +2308,9 @@ impl PcbApp {
                             ui.label(added);
                         }
                         ui.label(dim(self.views.active.board.dimension.status()));
+                    }
+                    if self.views.active.board.drawing.tool == Some(board_drawing::Tool::Code) {
+                        ui.label(dim("Click to place · R to rotate · Esc to cancel"));
                     }
                     if self.views.active.board.tracks.tool {
                         ui.label(dim(if self.views.active.board.tracks.routing() {
@@ -3219,6 +3295,7 @@ impl PcbApp {
             if self.keymap.consume(ctx, keymap::BOARD_MEASURE) {
                 self.start_measure();
             }
+            self.view_preset_shortcuts(ctx, self.views.active.id());
             self.views.active.board.tracks.connected_requested = self.keymap.consume(ctx, keymap::BOARD_SELECT_CONNECTED);
             self.views.active.board.tracks.drag_segment_requested = self.keymap.consume(ctx, keymap::BOARD_DRAG_TRACK);
             if self.views.active.board.tracks.tool {
@@ -3451,6 +3528,17 @@ impl PcbApp {
 
     /// Draw the open dialog and retain it until the person finishes or dismisses it.
     fn dialogs(&mut self, ctx: &egui::Context) {
+        let preferences_open = match &self.dialog {
+            Dialog::Preferences(_) => true,
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::Agent { return_to, .. } => return_to.is_some(),
+            _ => false,
+        };
+        if let Some((kept, seen)) = self.preferences_cancel.take()
+            && !preferences_open
+        {
+            preferences::cancel_replaced(kept, &seen, &mut self.preferences);
+        }
         match std::mem::take(&mut self.dialog) {
             Dialog::NoConnects(inspection) => self.no_connect_dialog(ctx, inspection),
             #[cfg(not(target_arch = "wasm32"))]
@@ -3531,7 +3619,11 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
+            Dialog::ViewPreset(edit) => self.view_preset_dialog(ctx, edit),
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
+            Dialog::SelectMatching(edit) => self.select_matching_dialog(ctx, edit),
+            Dialog::Code(edit) => self.code_dialog(ctx, edit),
+            Dialog::ArtworkImport(edit) => self.artwork_import_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
@@ -3618,7 +3710,10 @@ impl PcbApp {
                     self.start_canvas_scheme_file(ctx, window.session(), request);
                 }
                 match outcome {
-                    preferences::Outcome::Open => self.dialog = Dialog::Preferences(window),
+                    preferences::Outcome::Open => {
+                        self.preferences_cancel = Some(window.rollback());
+                        self.dialog = Dialog::Preferences(window);
+                    }
                     preferences::Outcome::Closed => {
                         if window.return_to_catalog {
                             self.parts.open = true;
@@ -3627,6 +3722,7 @@ impl PcbApp {
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     preferences::Outcome::AddAgent(form) => {
+                        self.preferences_cancel = Some(window.rollback());
                         self.dialog = Dialog::Agent { form, return_to: Some(window) };
                         ctx.request_repaint();
                     }
@@ -3634,6 +3730,7 @@ impl PcbApp {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::Agent { mut form, return_to } => {
+                self.preferences_cancel = return_to.as_ref().map(|window| window.rollback());
                 if self.assistant.agent_dialog(ctx, &mut form) {
                     if let Some(window) = return_to {
                         self.dialog = Dialog::Preferences(window);
@@ -3735,6 +3832,7 @@ impl PcbApp {
                         // Cancel in the open window keeps the file and undoes only later edits.
                         if let Ok(id) = &imported {
                             window.keep_scheme_for_cancel(&self.preferences, id);
+                            self.preferences_cancel = Some(window.rollback());
                         }
                         imported
                     }
@@ -4025,6 +4123,7 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_model_previews(&ctx);
         let before = self.frame_state();
+        self.end_library_pin_highlight();
         self.sync_style(&ctx);
         // The window showing open command search draws it in place of its ribbon control.
         pcbcraft_chrome::controls::set_command_search_window(
@@ -4345,6 +4444,7 @@ impl eframe::App for PcbApp {
             || self.library_preferences != previous_libraries
             || self.board_appearance.dirty
             || self.routing_presets.dirty
+            || self.view_presets.dirty
             || self.outline_corner_memory.dirty;
         #[cfg(not(target_arch = "wasm32"))]
         let changed = self.assistant.take_settings_changed() || changed;
@@ -4376,6 +4476,10 @@ impl eframe::App for PcbApp {
         if let Some(text) = self.routing_presets.storage_text() {
             storage.set_string(board_presets::STORAGE_KEY, text);
             self.routing_presets.dirty = false;
+        }
+        if let Some(text) = self.view_presets.storage_text() {
+            storage.set_string(board_view_presets::STORAGE_KEY, text);
+            self.view_presets.dirty = false;
         }
         if let Some(text) = self.outline_corner_memory.storage_text() {
             storage.set_string(board_outline_corners::STORAGE_KEY, text);

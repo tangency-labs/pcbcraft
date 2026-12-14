@@ -46,6 +46,7 @@ def validate(definitions: list[Path], placements: list[Path], placement_version:
             "footprint-v21.schema.json",
             "footprint-v22.schema.json",
             "footprint-v23.schema.json",
+            "footprint-v24.schema.json",
             f"footprint-placement-v{placement_version}.schema.json",
             "library-common-v1.schema.json",
         )
@@ -73,7 +74,7 @@ def validate(definitions: list[Path], placements: list[Path], placement_version:
             if validator is legacy and isinstance(value, dict) and isinstance(value.get("format"), str):
                 validator = by_format.get(value["format"], legacy)
             validator.validate(value)
-            if isinstance(value, dict) and value.get("format") in ("pcbcraft-footprint/14", "pcbcraft-footprint/15", "pcbcraft-footprint/21", "pcbcraft-footprint/22", "pcbcraft-footprint/23"):
+            if isinstance(value, dict) and value.get("format") in ("pcbcraft-footprint/14", "pcbcraft-footprint/15", "pcbcraft-footprint/21", "pcbcraft-footprint/22", "pcbcraft-footprint/23", "pcbcraft-footprint/24"):
                 validate_candidate(value)
         except (OSError, ValueError, ValidationError) as error:
             raise ValueError(f"{path}: {error}") from error
@@ -93,7 +94,7 @@ def unique_ids(document: dict, field: str) -> dict:
 
 
 def validate_candidate(document: dict) -> None:
-    """Check cross-references and dimensional relationships in a format-14, format-15, format-21, format-22 or format-23 definition."""
+    """Check cross-references and dimensional relationships in a format-14, format-15, format-21, format-22, format-23 or format-24 definition."""
     layers = unique_ids(document, "user_layers")
     fields = unique_ids(document, "fields")
     assets = unique_ids(document, "assets")
@@ -108,6 +109,9 @@ def validate_candidate(document: dict) -> None:
     pin_one = document.get("orientation", {}).get("pin_1")
     if pin_one is not None and pin_one not in numbers:
         raise ValueError("orientation pin_1 does not name a pad")
+    for area in document.get("rule_areas", []):
+        if set(area.get("allow_pad_nets", [])) - numbers:
+            raise ValueError(f"rule area {area['id']!r} allows the net of a pad the footprint does not have")
     for label, groups in (("net ties", ties), ("jumper groups", jumpers)):
         used = set()
         for group in groups.values():

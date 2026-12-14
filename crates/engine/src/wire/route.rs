@@ -220,7 +220,7 @@ impl Project {
                 .ok_or_else(|| CommandError::InvalidParams(format!("`{name}` must reference an existing symbol terminal")))
         };
         let terminals = [endpoint("from")?, endpoint("to")?];
-        let attachments = self.wire_attachment_policy();
+        let attachments = crate::phase_timing::timed("attachment_policy", || self.wire_attachment_policy());
         for terminal in terminals {
             if let Some(at) = self.terminal_position(terminal) {
                 attachments.check(at)?;
@@ -230,7 +230,10 @@ impl Project {
             return Err(CommandError::InvalidParams("a wire needs two distinct terminals".to_owned()));
         }
         let ends = terminals.map(WireEndpoint::Terminal);
-        if self.wires.iter().any(|wire| wire.endpoints == ends || wire.endpoints == [ends[1], ends[0]]) {
+        let joined = crate::phase_timing::timed("duplicate_scan", || {
+            self.wires.iter().any(|wire| wire.endpoints == ends || wire.endpoints == [ends[1], ends[0]])
+        });
+        if joined {
             return Err(CommandError::InvalidParams("these terminals are already joined by a wire".to_owned()));
         }
         if self.wires.len() >= MAX_WIRES {

@@ -306,7 +306,7 @@ impl Session {
         let Some((project, mut transaction)) = self.sheet_transaction(id, params)? else {
             return Ok(self.revision);
         };
-        self.change_with_relocated_anchors(project, transaction.relocated_net_anchors)?;
+        crate::phase_timing::timed("adopt", || self.change_with_relocated_anchors(project, transaction.relocated_net_anchors))?;
         self.wire_lineage = transaction.wire_lineage.take();
         Ok(self.revision)
     }
@@ -317,10 +317,12 @@ impl Session {
     /// nothing. The session itself is not changed. Refuses invalid parameters, an unknown
     /// sheet, a refused edit and a candidate over the symbol or wire limit.
     fn sheet_transaction(&self, id: &str, params: &Value) -> Result<Option<(Project, Self)>, CommandError> {
-        let command = command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
-        check_params(command, params)?;
-        let mut transaction = self.sheet_projection(id, params)?;
-        transaction.apply_inner(id, params)?;
+        let mut transaction = crate::phase_timing::timed("sheet_projection", || {
+            let command = command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
+            check_params(command, params)?;
+            self.sheet_projection(id, params)
+        })?;
+        crate::phase_timing::timed("transaction", || transaction.apply_inner(id, params))?;
         if transaction.revision == self.revision {
             return Ok(None);
         }
