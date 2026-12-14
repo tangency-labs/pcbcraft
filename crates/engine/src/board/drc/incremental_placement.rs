@@ -297,7 +297,7 @@ impl Silk {
         for footprint in view.footprints() {
             capture.footprint(view, &footprint);
         }
-        capture.resolve(view)
+        capture.resolve(view, view.silkscreen().pad_clearance_nm)
     }
 
     fn full(view: BoardView<'_>) -> Self {
