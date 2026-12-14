@@ -109,7 +109,7 @@ fn matching_channels_take_the_layout_of_the_first() {
     assert_eq!(again["block_layout"]["changed"], false, "{again:#}");
     assert!(Arc::ptr_eq(&copied, &session.snapshot().unwrap()));
     session.apply("edit.undo", &json!({})).unwrap();
-    assert!(session.project().unwrap().same_document(&before));
+    assert_eq!(session.snapshot().unwrap().board, before.board);
 }
 
 /// A part left out of the pairs stays where it is and is listed. Copper of the node it leaves is
@@ -435,4 +435,40 @@ fn a_kept_via_without_its_net_is_refused() {
     copied.unassigned.insert(alone, Copy { source, target: 0, net: 0, needs_contact: true });
     let error = check_copied_nets(view, &copied).unwrap_err().to_string();
     assert!(error.contains("cannot be assigned"), "{error}");
+}
+
+/// Replacing the routing keeps the board-local net of copper that stays. New IDs are random, so
+/// several copies are made.
+#[test]
+fn replaced_routing_keeps_the_local_nets_of_other_copper() {
+    use crate::board::local_nets::{LocalNets, Row};
+    let (mut session, ids, items) = channels(2);
+    let layer = copper_layers(&session)[0];
+    let node = pad(&session, &ids[3], "1");
+    for points in [[p(70 * MM, 70 * MM), p(75 * MM, 70 * MM)], [node, p(node.x_nm, node.y_nm - 2 * MM)]] {
+        run(&mut session, crate::ADD_TRACKS, json!({"layer":layer,"points":points,"width_nm":200_000})).unwrap();
+    }
+    let apart = view(&session).tracks().iter().find(|track| track.start.y_nm == 70 * MM).unwrap().id;
+    let rows = vec![Row::Net { id: 1, name: "LOCAL".into() }, Row::Copper { object: apart, net: 1 }];
+    let mut with_local = session.project().unwrap().clone();
+    let nets = LocalNets::from_rows(rows.clone(), &with_local.board).unwrap();
+    Arc::make_mut(&mut with_local.board).local_nets = Arc::new(nets);
+    session.open_snapshot(Arc::new(with_local));
+    for _ in 0..8 {
+        let params = json!({"items":items,"targets":[{"parts":pairs(&ids, 1)}],"anchor":ids[0],"replace_routing":true});
+        let report = run(&mut session, COPY_BLOCK_LAYOUT, params).unwrap()["block_layout"].clone();
+        assert_eq!((&report["removed"]["count"], &report["added"]["tracks"]), (&json!(1), &json!(5)), "{report:#}");
+        assert_eq!(session.project().unwrap().board.local_nets.rows(), rows);
+        session.apply("edit.undo", &json!({})).unwrap();
+    }
+}
+
+/// A via that is itself new goes by its source and target, so that a dry run names it too.
+#[test]
+fn new_copper_is_named_after_its_source_and_target() {
+    let [source, id, other] = [1, 2, 3].map(Uuid::from_u128);
+    let mut copied = Copied::default();
+    copied.added.insert(id, Copy { source, target: 1, net: 0, needs_contact: false });
+    assert_eq!(copied.name(&id), Some(format!("{source}@2")));
+    assert_eq!(copied.name(&other), None);
 }
