@@ -329,7 +329,7 @@ fn a_point_on_a_straight_run_leaves_room_for_the_arc_before_it() {
 
 /// A step sideways keeps its direction: two opposite arcs, each with the full radius, meet where the
 /// step is small, and a larger one has a straight 45° part between them. The gap is constant, the
-/// path can be measured and the route goes on in the direction it came.
+/// whole length is counted and the route goes on in the direction it came.
 #[test]
 fn a_sideways_step_keeps_the_direction_and_the_radius() {
     let mut f = fixture();
@@ -349,7 +349,7 @@ fn a_sideways_step_keeps_the_direction_and_the_radius() {
             assert!(gap["min"].as_i64() >= Some(200_000) && gap["max"].as_i64() <= Some(200_010), "{sideways}: {gap}");
             let board = &f.s.project().unwrap().board;
             for member in ["positive", "negative"] {
-                assert_eq!(report[member]["routed"]["path"]["status"], "measured", "{sideways}: {reply}");
+                assert_eq!(report[member]["routed"]["net_length_nm"], report[member]["length_nm"], "{sideways}: {reply}");
                 let ids = report[member]["arc_ids"].as_array().unwrap();
                 let arcs: Vec<_> = ids.iter().map(|id| board.arcs.iter().find(|arc| json!(arc.id) == *id).unwrap()).collect();
                 assert_eq!(arcs.len(), 2, "{sideways}");
