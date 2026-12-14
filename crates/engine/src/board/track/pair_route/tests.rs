@@ -211,6 +211,103 @@ fn a_bend_of_two_forty_five_degree_corners_keeps_the_gap() {
     assert!(report["positive"]["coupled_nm"].as_i64() > report["negative"]["coupled_nm"].as_i64(), "the outer track is longer");
 }
 
+/// With a corner radius both tracks of each bend turn about one centre, the inner one at that
+/// radius, so the gap stays constant; the lengths count the arcs. A second pair route, on a board
+/// that now has arcs, works too, and the whole route is one undo step.
+#[test]
+fn a_corner_radius_bends_both_tracks_about_one_centre() {
+    let mut f = fixture();
+    let before = f.s.snapshot().unwrap();
+    let centerline = [p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(14 * MM, 8 * MM), p(14 * MM, 12 * MM)];
+    let sharp = route(&mut f.s, {
+        let mut params = request(&f, &centerline);
+        params["dry_run"] = json!(true);
+        params
+    })
+    .unwrap();
+    let mut params = request(&f, &centerline);
+    params["corner_radius_nm"] = json!(MM);
+    let revision = f.s.revision();
+    let reply = route(&mut f.s, params).unwrap();
+    assert_eq!(f.s.revision(), revision + 1);
+    let report = &reply["route_pair"];
+    let gap = &report["coupled"]["gap_nm"];
+    assert!(gap["min"].as_i64() >= Some(199_998) && gap["max"].as_i64() <= Some(200_002), "{reply}");
+
+    let arcs = f.s.project().unwrap().board.arcs.clone();
+    assert_eq!(arcs.len(), 4);
+    let arc = |member: &str, bend: usize| {
+        let id = &report[member]["arc_ids"][bend];
+        arcs.iter().find(|arc| json!(arc.id) == *id).unwrap()
+    };
+    // The route turns right, towards the negative track, which is the inner one.
+    for bend in 0..2 {
+        let (outer, inner) = (arc("positive", bend), arc("negative", bend));
+        assert_eq!(outer.center, inner.center);
+        let radius = |arc: &crate::board::arc::ArcTrack| (arc.radius_squared_nm2().unwrap() as f64).sqrt();
+        assert!((radius(inner) - 1e6).abs() < 2., "{inner:?}");
+        assert!((radius(outer) - 1.4e6).abs() < 3., "{outer:?}");
+    }
+    for member in ["positive", "negative"] {
+        let row = &report[member];
+        assert_eq!(points(&reply, member), points(&sharp, member), "the path keeps its corners");
+        let tracks: f64 =
+            f.s.project()
+                .unwrap()
+                .board
+                .tracks
+                .iter()
+                .filter(|track| row["track_ids"].as_array().unwrap().contains(&json!(track.id)))
+                .map(|track| geometry::distance(track.start, track.end))
+                .sum();
+        let curved: i64 = (0..2).map(|bend| arc(member, bend).length_nm().unwrap()).sum();
+        let length = row["length_nm"].as_i64().unwrap();
+        assert!((tracks + curved as f64 - length as f64).abs() < 4., "{member}: {tracks} + {curved} is not {length}");
+        assert!(length < sharp["route_pair"][member]["length_nm"].as_i64().unwrap());
+        assert_eq!(row["arcs"].as_array().unwrap().len(), 2);
+    }
+    assert_eq!(decode_documents(&encode_documents(f.s.snapshot().unwrap()).unwrap()).unwrap().board.arcs, arcs, "the arcs are saved");
+
+    // Extend the pair from its own pads again: the board now holds arcs.
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(9 * MM, 6 * MM)]);
+    params["dry_run"] = json!(true);
+    route(&mut f.s, params).unwrap();
+    f.s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(f.s.snapshot().unwrap().board, before.board);
+}
+
+/// A radius the bends have no room for, or one below half the track width, is refused, and so is
+/// an arc that would cut the corner into other copper. Nothing changes.
+#[test]
+fn a_corner_radius_that_does_not_fit_is_refused() {
+    let mut f = fixture();
+    let before = f.s.snapshot().unwrap();
+    let centerline = [p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(14 * MM, 8 * MM), p(14 * MM, 12 * MM)];
+    let mut refused = |radius: i64| {
+        let mut params = request(&f, &centerline);
+        params["corner_radius_nm"] = json!(radius);
+        route(&mut f.s, params).unwrap_err()
+    };
+    let error = refused(20 * MM);
+    assert!(error.contains("does not fit") && error.contains("largest radius that fits there"), "{error}");
+    let error = refused(99_999);
+    assert!(error.contains("less than half the 200000 nm track width"), "{error}");
+    assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+
+    // The spare part stands inside the bend: clear of the sharp corner, but not of a wide arc.
+    let spare = f.spare.clone();
+    apply(&mut f.s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":spare,"x_nm":17_000_000,"y_nm":8_500_000,"rotation":0}));
+    let bend = [p(7 * MM, 6 * MM), p(19 * MM, 6 * MM), p(19 * MM, 16 * MM)];
+    let params = request(&f, &bend);
+    let mut sharp = params.clone();
+    sharp["dry_run"] = json!(true);
+    route(&mut f.s, sharp).unwrap();
+    let mut wide = params;
+    wide["corner_radius_nm"] = json!(8 * MM);
+    let error = route(&mut f.s, wide).unwrap_err();
+    assert!(error.contains("clearance"), "{error}");
+}
+
 /// A gap below the clearance between the pair's nets is refused before any geometry.
 #[test]
 fn refuses_a_gap_below_the_clearance_between_the_nets() {

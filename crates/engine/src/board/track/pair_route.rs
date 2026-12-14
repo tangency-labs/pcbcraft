@@ -4,13 +4,14 @@
 //! width and the edge-to-edge gap. [`geometry`] offsets the centerline into the two coupled
 //! tracks at a constant pitch and fans each track in from its pad, and out to an optional end
 //! pad. At each `layer_changes` vertex both tracks step out at 45° to a through via pair,
-//! symmetric about the centerline, and continue on the new layer. This module checks the pads
+//! symmetric about the centerline, and continue on the new layer. With `corner_radius_nm` the
+//! bends of the coupled runs become concentric arcs, planned by [`round_corners`]. This module checks the pads
 //! against the pair's nets, checks both members' tracks and vias against each other at the
 //! clearance between the pair's nets and against all other copper and the board edge with the
 //! clearance rules DRC uses, and builds the candidate the copper job then validates and
 //! publishes like any `pcb.add_tracks` route.
 use super::*;
-use crate::board::{clearance, clearance::ClearanceQuery, route_length, work::Source};
+use crate::board::{arc::geometry::ArcGeometry, clearance, clearance::ClearanceQuery, round_corners, route_length, work::Source};
 use crate::nets::{ClassTarget, PairState};
 use geometry::{Offset, Side};
 
@@ -298,11 +299,36 @@ fn via_sizes(view: BoardView<'_>, params: &Value, preferred: (i64, i64), layer: 
 struct Planned {
     /// `(layer, polyline)` per section, in path order; consecutive polylines share a via centre.
     sections: Vec<(Uuid, Vec<Point>)>,
-    /// The whole path, through the via centres.
+    /// The whole path, through the via centres. Rounded corners are still sharp here.
     points: Vec<Point>,
     coupled_nm: f64,
     fan_in_nm: f64,
     fan_out_nm: f64,
+}
+
+/// The bends both members make together: for each interior vertex of the coupled runs, the segment
+/// that arrives there in either member's path, counted over all its sections. `run` gives a
+/// member's coupled run in a section.
+fn shared_bends<'a>(planned: &[Planned], run: impl Fn(usize, usize) -> &'a Vec<Point>) -> Vec<[usize; 2]> {
+    let mut bends = Vec::new();
+    let mut before = [0; 2];
+    let sections = planned.first().map_or(0, |plan| plan.sections.len());
+    for section in 0..sections {
+        for vertex in 1..run(section, 0).len().saturating_sub(1) {
+            let arriving = |member: usize| {
+                let corner = run(section, member)[vertex];
+                let index = planned[member].sections[section].1.iter().position(|point| *point == corner)?;
+                Some(before[member] + index.checked_sub(1)?)
+            };
+            if let (Some(a), Some(b)) = (arriving(0), arriving(1)) {
+                bends.push([a, b]);
+            }
+        }
+        for (before, plan) in before.iter_mut().zip(planned) {
+            *before += plan.sections[section].1.len() - 1;
+        }
+    }
+    bends
 }
 
 /// Plan the pair route against the copper job's captured snapshot and build its candidate:
@@ -316,6 +342,9 @@ struct Planned {
 /// at least a via diameter plus the clearance between the nets apart, centre to centre, and the
 /// next run starts `spread` beyond the vertex with the tracks stepping back in at 45°.
 ///
+/// With `corner_radius_nm`, every bend of the coupled runs becomes an arc on both tracks about one
+/// centre, with that radius on the inner track. Corners where a track fans in or out stay sharp.
+///
 /// Refused, with the board unchanged, when: the pair is unknown or awaiting review; the layer
 /// is not a copper layer; `width_nm` is below the board minimum; `gap_nm` is zero or below the
 /// clearance between the pair's nets; only one end pad is given; a pad is missing, has no
@@ -324,7 +353,8 @@ struct Planned {
 /// is too tight for the pitch; a layer change is misplaced, goes to a layer no via spans (see
 /// [`through_span`]), sits where the centerline turns, or has too little straight centerline
 /// either side for its via pitch; a change at the last point is combined with end pads; a fan
-/// would turn back; the two members' tracks and vias come within their clearance of each other;
+/// would turn back; the corner radius is below half the track width or a bend has no room for it, or the board has teardrops, which arcs do not support yet;
+/// the two members' tracks and vias come within their clearance of each other;
 /// or any track or via would come within clearance of other copper or the board edge (the net
 /// class's edge clearance when one applies, as DRC resolves it), the obstacle named.
 pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit, CommandError> {
@@ -337,6 +367,10 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let centerline: Vec<Point> = param(params, "centerline")?;
     let changes: Vec<LayerChange> = if params.get("layer_changes").is_some() { param(params, "layer_changes")? } else { Vec::new() };
     let dry_run = params["dry_run"].as_bool() == Some(true);
+    let corner_radius_nm = params.get("corner_radius_nm").and_then(Value::as_i64);
+    if corner_radius_nm.is_some() && !project.board.teardrops.is_empty() {
+        return Err(CommandError::Unavailable(crate::board::teardrop::UNSUPPORTED.into()));
+    }
     if params.get("end_positive").is_some() != params.get("end_negative").is_some() {
         return Err(CommandError::InvalidParams("give both end_positive and end_negative, or neither".into()));
     }
@@ -561,19 +595,41 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         planned.push(plan);
     }
 
-    // Each member's copper: track capsules on their section's layer, and vias on every copper
-    // layer (`None`).
+    // Each member's segments in path order, with the shared bends rounded when asked for.
+    let mut sharp: [Vec<Track>; 2] = Default::default();
+    for (plan, tracks) in planned.iter().zip(&mut sharp) {
+        for (section_layer, points) in &plan.sections {
+            for pair in points.windows(2) {
+                tracks.push(Track { id: crate::fresh_id()?, locked: false, layer: *section_layer, width_nm, start: pair[0], end: pair[1] });
+            }
+        }
+    }
+    let rounded = match corner_radius_nm {
+        Some(corner_radius_nm) => {
+            let bends = shared_bends(&planned, |section, member| run(section, sides[member]));
+            round_corners::round_pair(sharp, &bends, corner_radius_nm, |member, track| {
+                let (from, to) = (track.start, track.end);
+                format!("the {} track from ({}, {}) to ({}, {})", members[member].role, from.x_nm, from.y_nm, to.x_nm, to.y_nm)
+            })?
+        }
+        None => round_corners::RoundedPair { tracks: sharp, ..Default::default() },
+    };
+
+    // Each member's copper: tracks and arcs on their layer, and vias on every copper layer
+    // (`None`).
     let radius = width_nm as f64 / 2.;
     let via_radius = via_diameter_nm as f64 / 2.;
-    let copper = |index: usize| -> Vec<(PadContour, Option<Uuid>)> {
-        let tracks = planned[index]
-            .sections
-            .iter()
-            .flat_map(|(layer, points)| points.windows(2).map(move |pair| (PadContour::capsule(pair[0], pair[1], radius), Some(*layer))));
-        let vias = via_pairs.iter().map(|via| (PadContour::capsule(via.centers[index], via.centers[index], via_radius), None));
-        tracks.chain(vias).collect()
+    let curve = |arc: &crate::board::arc::ArcTrack| ArcGeometry::from_track(arc).map(PadContour::from_arc).map_err(CommandError::InvalidParams);
+    let copper = |index: usize| -> Result<Vec<(PadContour, Option<Uuid>)>, CommandError> {
+        let mut copper: Vec<_> =
+            rounded.tracks[index].iter().map(|track| (PadContour::capsule(track.start, track.end, radius), Some(track.layer))).collect();
+        for arc in &rounded.arcs[index] {
+            copper.push((curve(arc)?, Some(arc.layer)));
+        }
+        copper.extend(via_pairs.iter().map(|via| (PadContour::capsule(via.centers[index], via.centers[index], via_radius), None)));
+        Ok(copper)
     };
-    let (positive_copper, negative_copper) = (copper(0), copper(1));
+    let (positive_copper, negative_copper) = (copper(0)?, copper(1)?);
 
     // The two members against each other, at the clearance between the pair's nets.
     for (a, a_layer) in &positive_copper {
@@ -624,24 +680,19 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     }
     drop(query);
 
-    // The candidate: both members' tracks in path order, positive first, then the vias.
+    // The candidate: both members' tracks in path order, positive first, then the arcs and vias.
     let mut board_tracks = project.board.tracks.clone();
+    let mut board_arcs = project.board.arcs.clone();
     let mut vias = project.board.vias.clone();
-    let new_tracks: usize = planned.iter().flat_map(|plan| &plan.sections).map(|(_, points)| points.len() - 1).sum();
+    let new_tracks: usize = rounded.tracks.iter().map(Vec::len).sum();
     validate_counts(board_tracks.len() + new_tracks, vias.len() + 2 * via_pairs.len()).map_err(CommandError::InvalidParams)?;
-    let mut added = BTreeSet::new();
-    let mut ids: [Vec<Uuid>; 2] = Default::default();
+    let ids = [0, 1].map(|member: usize| rounded.tracks[member].iter().map(|track| track.id).collect::<Vec<_>>());
+    let arc_ids = [0, 1].map(|member: usize| rounded.arcs[member].iter().map(|arc| arc.id).collect::<Vec<_>>());
+    let mut added: BTreeSet<Uuid> = ids.iter().chain(&arc_ids).flatten().copied().collect();
     let mut via_ids: [Vec<Uuid>; 2] = Default::default();
-    for (plan, ids) in planned.iter().zip(&mut ids) {
-        for (section_layer, points) in &plan.sections {
-            for pair in points.windows(2) {
-                let id = crate::fresh_id()?;
-                added.insert(id);
-                ids.push(id);
-                board_tracks.push(Track { id, locked: false, layer: *section_layer, width_nm, start: pair[0], end: pair[1] });
-            }
-        }
-    }
+    board_tracks.extend(rounded.tracks.iter().flatten().cloned());
+    board_arcs.extend(rounded.arcs.iter().flatten().cloned());
+    board_arcs.sort_by_key(|arc| arc.id);
     for (index, ids) in via_ids.iter_mut().enumerate() {
         for via in &via_pairs {
             let id = crate::fresh_id()?;
@@ -665,9 +716,12 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let board_mut = std::sync::Arc::make_mut(&mut next.board);
     board_mut.tracks = board_tracks;
     board_mut.vias = vias;
+    board_mut.arcs = board_arcs;
+    crate::board::arc::validate(&next, &next.board.arcs).map_err(CommandError::InvalidParams)?;
 
-    // Coupled gap, measured edge to edge between matching coupled segments of every section.
-    let coupled_gaps: Vec<f64> = (0..runs.len())
+    // Coupled gap, measured edge to edge between matching coupled segments of every section, and
+    // between the two arcs of every rounded bend.
+    let mut coupled_gaps: Vec<f64> = (0..runs.len())
         .flat_map(|index| {
             run(index, sides[0])
                 .windows(2)
@@ -676,12 +730,16 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 .collect::<Vec<_>>()
         })
         .collect();
+    for (a, b) in rounded.arcs[0].iter().zip(&rounded.arcs[1]) {
+        coupled_gaps.push(curve(a)?.gap(&curve(b)?));
+    }
     let barrel_nm = via_pairs.iter().try_fold(0_i64, |total, via| via.barrel_nm.map(|barrel| total + barrel));
     let board = source.target.board;
     let report_member = |index: usize, target: &Value| {
         let member = &members[index];
         let plan = &planned[index];
-        let length_nm = geometry::path_length(&plan.points).round() as i64;
+        let saved_nm = rounded.saved_nm[index];
+        let length_nm = (geometry::path_length(&plan.points) - saved_nm).round() as i64;
         json!({
             "net": member.net,
             "name": member.name,
@@ -689,15 +747,19 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             "end": member.end.as_ref().map(|(_, address)| address.clone()),
             "points": plan.points,
             "sections": plan.sections.iter().map(|(layer, points)| json!({"layer": layer, "points": points})).collect::<Vec<_>>(),
+            "arcs": rounded.arcs[index].iter().zip(&rounded.corners[index]).map(|(arc, corner)| json!({
+                "corner": corner, "layer": arc.layer, "center": arc.center, "start": arc.start, "end": arc.end, "direction": arc.direction,
+            })).collect::<Vec<_>>(),
             "length_nm": length_nm,
             "barrel_nm": barrel_nm,
             "with_vias_nm": barrel_nm.map(|barrels| length_nm + barrels),
-            "coupled_nm": plan.coupled_nm.round() as i64,
+            "coupled_nm": (plan.coupled_nm - saved_nm).round() as i64,
             "fan_in_nm": {
                 "start": plan.fan_in_nm.round() as i64,
                 "end": member.end.as_ref().map(|_| plan.fan_out_nm.round() as i64),
             },
             "track_ids": if dry_run { Vec::new() } else { ids[index].clone() },
+            "arc_ids": if dry_run { Vec::new() } else { arc_ids[index].clone() },
             "via_ids": if dry_run { Vec::new() } else { via_ids[index].clone() },
             "routed": measured(&next, board, target, member),
         })
@@ -734,6 +796,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         "width_nm": width_nm,
         "gap_nm": gap_nm,
         "pitch_nm": pitch_nm,
+        "corner_radius_nm": corner_radius_nm,
         "clearance_nm": between,
         "positive_side": positive_side.name(),
         "coupled": {
@@ -766,9 +829,9 @@ impl Session {
     /// Route both tracks of a saved differential pair along one centerline; see [`candidate`]
     /// for the inputs and refusals. Every refusal leaves board, revision and history unchanged;
     /// `dry_run` plans and validates the same way and publishes nothing. The reply carries
-    /// `revision` and `route_pair` with both tracks' points and per-layer sections, coupled and
-    /// fan-in lengths, lengths with via barrels, the via pairs, each net's routed length as
-    /// `pcb.measure_routes` measures it on the routed board, and the new track and via IDs
+    /// `revision` and `route_pair` with both tracks' points and per-layer sections, the arcs of
+    /// rounded corners, coupled and fan-in lengths, lengths with via barrels, the via pairs, each net's routed length as
+    /// `pcb.measure_routes` measures it on the routed board, and the new track, arc and via IDs
     /// (empty on a dry run).
     ///
     /// Planning and validation run as one copper job, the job the live editor runs on its

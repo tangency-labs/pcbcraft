@@ -4097,7 +4097,7 @@ fn named_route_pair_tool_and_its_size_fields() {
     let prefix = format!("routing_size:{view}:pair_");
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
     let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
-    for field in ["width", "gap"] {
+    for field in ["width", "gap", "radius"] {
         assert!(names.contains(&format!("{prefix}{field}").as_str()), "{handles}");
     }
     replace_named_text(&mut h, &format!("{prefix}gap"), "0.3 mm");

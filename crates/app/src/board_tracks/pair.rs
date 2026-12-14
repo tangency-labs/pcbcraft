@@ -22,12 +22,17 @@
 //! active layer follows. The command places and checks the vias, so the canvas and MCP agree.
 //! Backspace removes the last vertex together with any via pair on it.
 //!
+//! **Corner radius.** The ribbon's radius is the command's `corner_radius_nm`: the inner track of
+//! each centerline bend gets that radius and the outer one an arc about the same centre. Zero
+//! keeps sharp corners.
+//!
 //! **Grid.** Free centerline points snap to the view's grid laid from the start midpoint, not
 //! from the board origin, so a pair leaves pads whose midpoint is off the grid in whole grid
 //! steps. A leg whose 45° or straight part would be shorter than half the pair pitch runs
 //! without it: such a sliver cannot carry two offset tracks, and at the end pads their fans
 //! take up the small offset instead.
 use super::*;
+use pcbcraft_engine::board::round_corners::MAX_RADIUS_NM;
 use pcbcraft_engine::board::track::{BoardPair, MAX_WIDTH_NM, MIN_WIDTH_NM, PairRole, ROUTE_PAIR, pair_for_membership};
 use serde_json::Value;
 
@@ -151,7 +156,8 @@ struct Shown {
     positive: Vec<Point>,
     #[cfg_attr(not(test), allow(dead_code))]
     negative: Vec<Point>,
-    /// Both members' `(layer, polyline)` sections, for painting each on its layer's colour.
+    /// Both members' `(layer, polyline)` sections, for painting each on its layer's colour. Arcs
+    /// are sampled into short lines.
     sections: Vec<(String, Vec<Point>)>,
     /// Via centres of every via pair, both members.
     vias: Vec<Point>,
@@ -166,8 +172,9 @@ impl Shown {
         let points = |value: &Value| serde_json::from_value::<Vec<Point>>(value.clone()).ok();
         let mut sections = Vec::new();
         for member in ["positive", "negative"] {
+            let arcs = report[member]["arcs"].as_array()?.iter().map(corner_arc).collect::<Option<Vec<_>>>()?;
             for section in report[member]["sections"].as_array()? {
-                sections.push((section["layer"].as_str()?.to_owned(), points(&section["points"])?));
+                sections.push((section["layer"].as_str()?.to_owned(), with_arcs(&points(&section["points"])?, &arcs)));
             }
         }
         let mut vias = Vec::new();
@@ -189,12 +196,49 @@ impl Shown {
     }
 }
 
+/// A rounded corner in a `route_pair` report: the sharp corner and its arc.
+fn corner_arc(value: &Value) -> Option<(Point, ArcGeometry)> {
+    let point = |key: &str| serde_json::from_value::<Point>(value[key].clone()).ok();
+    let direction = match value["direction"].as_str()? {
+        "clockwise" => Direction::Clockwise,
+        "counterclockwise" => Direction::Counterclockwise,
+        _ => return None,
+    };
+    Some((point("corner")?, ArcGeometry::from_stroke(point("center")?, point("start")?, point("end")?, direction, MIN_WIDTH_NM).ok()?))
+}
+
+/// `points` with each corner in `arcs` replaced by short lines along its arc.
+fn with_arcs(points: &[Point], arcs: &[(Point, ArcGeometry)]) -> Vec<Point> {
+    const STEP: f64 = std::f64::consts::PI / 36.;
+    let mut path = Vec::with_capacity(points.len());
+    for point in points {
+        let Some((_, arc)) = arcs.iter().find(|(corner, _)| corner == point) else {
+            path.push(*point);
+            continue;
+        };
+        let turn = if arc.direction() == Direction::Clockwise { arc.sweep() } else { -arc.sweep() };
+        let pieces = (arc.sweep() / STEP).ceil().max(1.) as usize;
+        path.push(arc.start_point());
+        path.extend((1..pieces).map(|piece| {
+            let (x, y) = arc.point_at_angle(arc.start_angle() + turn * piece as f64 / pieces as f64);
+            Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }
+        }));
+        path.push(arc.end_point());
+    }
+    path
+}
+
 /// Which pair dimension a ribbon field edits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Size {
     Width,
     Gap,
+    /// The inner track's corner radius; zero keeps sharp corners.
+    Radius,
 }
+
+/// The centerline width, gap and corner radius of a request.
+type Sizes = (i64, i64, i64);
 
 /// The Route Differential Pair tool of one board view, never saved in files.
 #[derive(Debug, Default)]
@@ -215,9 +259,12 @@ pub(crate) struct PairTool {
     gap_nm: i64,
     width_override: Option<i64>,
     gap_override: Option<i64>,
+    /// Corner radius of the inner track; zero keeps sharp corners. It follows no rule, so a board
+    /// or rule change keeps it.
+    radius_nm: i64,
     /// Ribbon field text and whether the field is being edited, per [`Size`].
-    pub(crate) text: [String; 2],
-    pub(crate) editing: [bool; 2],
+    pub(crate) text: [String; 3],
+    pub(crate) editing: [bool; 3],
 }
 
 impl PairTool {
@@ -227,7 +274,7 @@ impl PairTool {
     pub(super) fn start(&mut self) {
         self.cancel();
         self.tool = true;
-        self.editing = [false; 2];
+        self.editing = [false; 3];
     }
 
     /// Drop the tool, its draft and preview. Size choices remain.
@@ -283,32 +330,45 @@ impl PairTool {
         self.gap_nm = self.gap_override.unwrap_or(gap_nm);
     }
 
-    /// The width or gap the next request uses.
+    /// The width, gap or corner radius the next request uses.
     pub(crate) fn size(&self, size: Size) -> i64 {
         match size {
             Size::Width => self.width_nm,
             Size::Gap => self.gap_nm,
+            Size::Radius => self.radius_nm,
         }
     }
 
-    /// The explicit width or gap choice, if one was made.
+    /// The dimensions the next request uses.
+    fn sizes(&self) -> Sizes {
+        (self.width_nm, self.gap_nm, self.radius_nm)
+    }
+
+    /// The explicit width, gap or radius choice, if one was made.
     #[cfg(test)]
     pub(crate) fn chosen(&self, size: Size) -> Option<i64> {
         match size {
             Size::Width => self.width_override,
             Size::Gap => self.gap_override,
+            Size::Radius => Some(self.radius_nm).filter(|radius| *radius > 0),
         }
     }
 
-    /// Choose a width or gap explicitly. It applies to the current draft at once and to later
+    /// Choose a width, gap or corner radius explicitly. It applies to the current draft at once and to later
     /// pickups until the board or its rules change. Refused, unchanged, outside the width
-    /// limits or for a gap that is not above zero.
+    /// limits, for a gap that is not above zero, or for a radius below zero or above the command's
+    /// limit.
     pub(crate) fn select(&mut self, size: Size, value: i64) -> Result<(), String> {
         match size {
             Size::Width if !(MIN_WIDTH_NM..=MAX_WIDTH_NM).contains(&value) => {
                 Err(format!("Pair width must be between {MIN_WIDTH_NM} nm and {MAX_WIDTH_NM} nm."))
             }
             Size::Gap if value <= 0 => Err("Pair gap must be above zero.".into()),
+            Size::Radius if !(0..=MAX_RADIUS_NM).contains(&value) => Err(format!("Corner radius must be between 0 and {MAX_RADIUS_NM} nm.")),
+            Size::Radius => {
+                self.radius_nm = value;
+                Ok(())
+            }
             Size::Width => {
                 self.width_nm = value;
                 self.width_override = Some(value);
@@ -517,8 +577,8 @@ fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, dr
 /// The `pcb.route_pair` parameters for the fixed centerline extended to `target` in the chosen
 /// posture (see [`centerline_to`]), with the draft's via pairs as `layer_changes` and end pads
 /// when the target is a pad pair. Via sizes are left to the command (net class, else board
-/// preference), as for MCP. `None` while the centerline has a single point.
-fn params(draft: &Draft, target: &Target, diagonal_first: bool, (width_nm, gap_nm): (i64, i64), board: Uuid, dry_run: bool) -> Option<Value> {
+/// preference), as for MCP. A corner radius of zero is left out. `None` while the centerline has a single point.
+fn params(draft: &Draft, target: &Target, diagonal_first: bool, (width_nm, gap_nm, radius_nm): Sizes, board: Uuid, dry_run: bool) -> Option<Value> {
     let centerline = centerline_to(&draft.points, target.point(), diagonal_first, (width_nm, gap_nm));
     if centerline.len() < 2 {
         return None;
@@ -529,6 +589,9 @@ fn params(draft: &Draft, target: &Target, diagonal_first: bool, (width_nm, gap_n
         "start_positive": draft.start.positive.address(), "start_negative": draft.start.negative.address(),
         "expected_revision": draft.source.revision,
     });
+    if radius_nm > 0 {
+        params["corner_radius_nm"] = json!(radius_nm);
+    }
     if !draft.changes.is_empty() {
         params["layer_changes"] = json!(draft.changes.iter().map(|(at, layer)| json!({"at": at, "layer": layer})).collect::<Vec<_>>());
     }
@@ -548,7 +611,7 @@ fn commit(state: &State, board: Uuid, target: Option<Target>) -> Result<Command,
     let pair = &state.pair;
     let draft = pair.draft.as_ref().ok_or("No pair route to finish.")?;
     let target = target.unwrap_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint())));
-    let params = params(draft, &target, pair.diagonal_first, (pair.width_nm, pair.gap_nm), board, false)
+    let params = params(draft, &target, pair.diagonal_first, pair.sizes(), board, false)
         .ok_or("Fix at least one centerline vertex before finishing the pair.")?;
     Ok(Command::new(draft.source, ROUTE_PAIR, params))
 }
@@ -773,8 +836,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
         state.pair.target = Some(target_at(pointer, camera, rect, view, draft, snap_to_grid).0);
     }
     let pair = &state.pair;
-    let Some(params) =
-        pair.target.as_ref().and_then(|target| params(draft, target, pair.diagonal_first, (pair.width_nm, pair.gap_nm), view.target.board, true))
+    let Some(params) = pair.target.as_ref().and_then(|target| params(draft, target, pair.diagonal_first, pair.sizes(), view.target.board, true))
     else {
         state.preparation.cancel();
         state.pair.requested = None;
@@ -870,6 +932,21 @@ mod tests {
     /// A point in whole nanometres.
     fn p(x_nm: i64, y_nm: i64) -> Point {
         Point { x_nm, y_nm }
+    }
+
+    /// A rounded corner is drawn along its arc, from where the arc leaves one line to where it
+    /// meets the other.
+    #[test]
+    fn a_rounded_corner_is_drawn_as_its_arc() {
+        let arc = json!({"corner":p(10_000, 0),"center":p(6_000, 4_000),"start":p(6_000, 0),"end":p(10_000, 4_000),"direction":"clockwise"});
+        let path = with_arcs(&[p(0, 0), p(10_000, 0), p(10_000, 10_000)], &[corner_arc(&arc).unwrap()]);
+        assert_eq!((path[0], path[1]), (p(0, 0), p(6_000, 0)));
+        assert_eq!(path[path.len() - 2..], [p(10_000, 4_000), p(10_000, 10_000)]);
+        for point in &path[1..path.len() - 1] {
+            let radius = ((point.x_nm - 6_000) as f64).hypot((point.y_nm - 4_000) as f64);
+            assert!((radius - 4_000.).abs() < 1., "{point:?}");
+            assert!(point.x_nm >= 6_000 && point.y_nm <= 4_000, "{point:?} is on the far side");
+        }
     }
 
     /// A leg whose 45° or straight part is under the tolerance loses that part; a whole leg,

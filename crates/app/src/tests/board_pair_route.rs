@@ -266,6 +266,41 @@ fn pair_commit_equals_the_mcp_route_pair_result() {
     assert_eq!(geometry(&tracks(&h)), gui, "the canvas and MCP add the same tracks");
 }
 
+/// With a corner radius in the ribbon, the request carries it and both tracks of each bend are
+/// added as arcs about one centre, in one undo step.
+#[test]
+fn a_corner_radius_rounds_the_routed_pair() {
+    let mut h = pair_board(true);
+    let revision = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    start_pair(&mut h);
+    let size = crate::board_tracks::pair::Size::Radius;
+    let pair = &mut h.state_mut().views.active.board.tracks.pair;
+    assert!(pair.select(size, -1).is_err());
+    pair.select(size, 500_000).unwrap();
+    for (x, y) in VERTICES {
+        click_board(&mut h, p(x, y));
+    }
+    let right = footprint_at(&h, PITCH);
+    let end = pad_center(&h, &right, "1");
+    hover_until_previewed(&mut h, end);
+    assert_eq!(h.state().views.active.board.tracks.pair.requested().unwrap()["corner_radius_nm"], 500_000);
+    click_board(&mut h, end);
+    for _ in 0..300 {
+        if h.state().session.revision() != revision {
+            break;
+        }
+        h.step();
+    }
+    assert_eq!(h.state().message, None);
+    let arcs = h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().to_vec();
+    let centers: std::collections::BTreeSet<_> = arcs.iter().map(|arc| (arc.center.x_nm, arc.center.y_nm)).collect();
+    assert_eq!((arcs.len(), centers.len()), (4, 2));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// A pad whose net is in no saved pair explains why in the status bar, starts nothing and
 /// leaves the tool armed and the board unchanged.
 #[test]

@@ -314,11 +314,11 @@ impl PcbApp {
 }
 
 impl PcbApp {
-    /// Route › Pair's width and gap fields, shown while the pair tool is armed. Each field shows
+    /// Route › Pair's width, gap and corner radius fields, shown while the pair tool is armed. Each field shows
     /// the value the next preview uses, from the pair's net-class rules at pickup; text entered
     /// and confirmed with Enter or by leaving the changed field becomes an explicit choice for this view,
-    /// and a refused value is reported in the status bar with the field restored. Both are live
-    /// targets, `routing_size:{view}:pair_width` and `routing_size:{view}:pair_gap`.
+    /// and a refused value is reported in the status bar with the field restored. All are live
+    /// targets: `routing_size:{view}:pair_width`, `pair_gap` and `pair_radius`.
     pub(super) fn pair_size_controls(&mut self, ui: &mut egui::Ui, compact: bool) {
         use crate::board_tracks::pair::Size as PairSize;
         let unit = self.preferences.units;
@@ -328,6 +328,7 @@ impl PcbApp {
         let fields = [
             (PairSize::Width, "Pair width", "Differential pair track width", "pair_width"),
             (PairSize::Gap, "Pair gap", "Differential pair gap", "pair_gap"),
+            (PairSize::Radius, "Corner radius", "Differential pair corner radius", "pair_radius"),
         ];
         for (index, (size, title, name, key)) in fields.into_iter().enumerate() {
             let pair = &mut tracks.pair;

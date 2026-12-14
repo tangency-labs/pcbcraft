@@ -153,7 +153,7 @@
   clearance. No canvas tool or differential-pair tuning yet. See [Length tuning](../pcb/length-tuning.md).
 - `pcb.route_pair` routes both tracks of a saved differential pair along a 45° centerline at a
   constant gap, with fan-in from the start pads and optional fan-out to end pads, in one undo
-  step, changing layers through symmetric through-via pairs at `layer_changes` vertices with
+  step, with bends as arcs about one centre when a corner radius is given, changing layers through symmetric through-via pairs at `layer_changes` vertices with
   lengths and skew that count the via barrels. Pads off the pair's nets, a gap below the nets'
   clearance, too-tight bends, via pairs without room for their pitch and copper within clearance
   are refused. **Route › Pair** (6) drives it from the canvas: start on a pair pad, click

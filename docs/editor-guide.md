@@ -1443,7 +1443,8 @@ probe returns when the route draft ends.
 To route both tracks of a saved differential pair together, choose **Layout → Route → Pair**
 or press **6**. Click a pad of the pair, click centerline vertices, and click a pad of the pair
 at the far end to finish there, or press **Enter**, **End** or double-click to finish at the last
-vertex. **Pair width** and **Pair gap** sit in the ribbon while the tool is armed. The preview is
+vertex. **Pair width**, **Pair gap** and **Corner radius** sit in the ribbon while the tool is
+armed; a radius above 0 bends both tracks in arcs about one centre. The preview is
 the command's dry run, and a refusal is explained in the status bar; see
 [Interactive pair routing](pcb/route-planning.md#interactive-pair-routing).
 

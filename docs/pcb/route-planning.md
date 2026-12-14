@@ -562,6 +562,11 @@ route, and the command turns it into two coupled tracks and checks them.
   point of its two offset lines, so both the inner and the outer track stay exactly one pitch
   apart on every segment; a 90° bend made of two 45° corners keeps the gap constant. Offset
   vertices round to whole nanometres away from the centerline, never closer.
+- **Corner radius.** `corner_radius_nm` rounds the bends of the coupled run. The inner track of a
+  bend gets an arc of that centreline radius and the outer track one about the same centre, a
+  pitch larger, so the gap stays constant through the bend. Fan-in, fan-out and via corners stay
+  sharp. Without it every corner is sharp; to round tracks that are already routed, use
+  [Round Corners](round-corners.md).
 - **Sides.** The positive track takes the side that keeps both fans shortest;
   `positive_side` reports it, looking along the centerline from its first point on screen.
 - **Fan-in and fan-out.** Each track joins its start pad centre in at most two segments, a 45°
@@ -592,6 +597,8 @@ The command refuses, with the board, revision and history unchanged:
   rules and net classes;
 - a centerline segment off the 45° grid, a turn sharper than 90°, a centerline that crosses
   itself, or a bend too tight for the pitch (the segment and the centerline length it needs);
+- a corner radius below half the track width or too large for a bend (the largest that fits is
+  named), and any corner radius on a board with teardrops;
 - a misplaced layer change, a change to a layer no via spans (not a copper layer of the board,
   or the layer the route is already on), a change where the centerline turns, a change at the
   last vertex together with end pads, and a via pair without enough straight centerline either
@@ -605,12 +612,14 @@ The command refuses, with the board, revision and history unchanged:
 The tracks and vias are then validated together with the same copper job as `pcb.add_tracks`:
 contacts, shorts, net-class track widths and footprint rule areas. The reply's `route_pair`
 report gives each member's `points` (the whole path through the via centres), its `sections`
-(`layer` and `points` per run), total `length_nm`, `barrel_nm` (the via barrels between the
+(`layer` and `points` per run), the `arcs` of rounded corners (the sharp `corner`, `center`, `start`, `end`, `direction` and
+`layer`), total `length_nm`, `barrel_nm` (the via barrels between the
 layers each via joins, from the stackup, `null` where a stratum has no thickness),
-`with_vias_nm`, `coupled_nm`, `fan_in_nm` at the start and end, the new `track_ids` and
-`via_ids` (empty on a dry run) and `routed`: the net's routed length with and without barrels
+`with_vias_nm`, `coupled_nm`, `fan_in_nm` at the start and end, the new `track_ids`, `arc_ids`
+and `via_ids` (empty on a dry run) and `routed`: the net's routed length with and without barrels
 and, with end pads, the pad-to-pad path as [`pcb.measure_routes`](route-length.md) measures it
-on the routed board. `length_nm` follows the drawn points; the measured path leaves out track
+on the routed board. `points` and `sections` keep the sharp corners; `length_nm` and `coupled_nm`
+follow the arcs; the measured path leaves out track
 copper inside a pad or via land, so through a via pair it is shorter by the steps out to the
 vias. `vias` lists each via pair: its vertex `at`, `from_layer` and `to_layer`,
 its `span` (`kind: "through"` and the first and last copper layer), `pitch_nm`, `barrel_nm`
@@ -665,12 +674,13 @@ draft. The right-click menu offers **Finish pair**, **Remove last vertex**, **Sw
 **Pair width** and **Pair gap** appear in the ribbon while the tool is armed. At each start they
 take the wider class track width and the larger class clearance of the two start pads, otherwise
 the board's preferred track width and clearance; a typed value is kept for this view until the
-board or its rules change. There is no pair width or gap rule yet (#302).
+board or its rules change. There is no pair width or gap rule yet (#302). **Corner radius** next
+to them is the command's `corner_radius_nm`; 0 keeps sharp corners. The preview draws the arcs.
 
 Changing the active layer any other way drops an unfinished pair route with a message. Via
 sizes come from the command's defaults (net class at the start pads, else the board's preferred
-via); there is no pair via-size field yet. The tool and both fields are live MCP targets: `toolbar:Route:menu:Pair`, `routing_size:{view}:pair_width`,
-`routing_size:{view}:pair_gap` and the `canvas_menu:{view}:route_pair:…` rows.
+via); there is no pair via-size field yet. The tool and its fields are live MCP targets: `toolbar:Route:menu:Pair`, `routing_size:{view}:pair_width`,
+`routing_size:{view}:pair_gap`, `routing_size:{view}:pair_radius` and the `canvas_menu:{view}:route_pair:…` rows.
 `inspect_editor` reports the armed routing tool of each PCB view as `board.route_tool`:
 `track`, `via`, `pair`, `follow_circle`, `radius` or null.
 

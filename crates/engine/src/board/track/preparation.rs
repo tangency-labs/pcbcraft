@@ -1160,7 +1160,7 @@ impl CopperEditJob {
 
     /// Validate a route candidate on a board with circular copper arcs, in place of the
     /// straight-only incremental contact phases. Supported ordinary track/via edits and
-    /// radius/guide routes share this path, including compound displacements. Unsupported
+    /// pair, radius and guide routes share this path, including compound displacements. Unsupported
     /// commands fail with the shared arc refusal before contact building.
     ///
     /// Each call projects at most 32 footprints or advances the mixed pad, track, via and arc
@@ -1187,6 +1187,7 @@ impl CopperEditJob {
                 | SET_VIA_SIZE
                 | super::super::via_nets::SET_VIA_NET
                 | DELETE_TRACKS
+                | super::pair_route::ROUTE_PAIR
                 | crate::board::radius_route::ROUTE_RADIUS
                 | crate::board::circular_guide::ROUTE_GUIDE
         ) {
