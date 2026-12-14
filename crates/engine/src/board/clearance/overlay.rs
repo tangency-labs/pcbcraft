@@ -208,27 +208,13 @@ impl Overlay<'_> {
     }
 
     /// For a completed proposal only, include intent reached through the entire contact island.
-    pub(in crate::board) fn include_contacts(&mut self, view: BoardView<'_>) -> Result<BoardGeometry, CommandError> {
-        let mut result = Ok(());
-        let (geometry, _, _) = BoardGeometry::project_with_contacts(
-            view,
-            || lands(view),
-            |geometry, components| {
-                result = self.resolve_routes(geometry, components);
-            },
-        )
-        .map_err(CommandError::InvalidParams)?;
-        result?;
-        Ok(geometry)
-    }
-
-    fn resolve_routes(&mut self, geometry: &BoardGeometry, components: &[Vec<usize>]) -> Result<(), CommandError> {
+    pub(in crate::board) fn include_contacts(&mut self, geometry: &BoardGeometry) -> Result<(), CommandError> {
         let route_id = |item: &Object| match item.kind {
             ObjectKind::Track | ObjectKind::Via => Uuid::parse_str(&item.name).ok(),
             _ => None,
         };
         let sources: BTreeMap<_, _> = self.query.objects().iter().enumerate().filter_map(|(i, item)| route_id(item).map(|id| (id, i))).collect();
-        for nodes in components {
+        for nodes in &geometry.members {
             let routes = nodes.iter().filter_map(|&i| route_id(&geometry.items[i]).map(|id| (id, &geometry.items[i])));
             let mut declared = BTreeSet::new();
             for (id, _) in routes.clone() {

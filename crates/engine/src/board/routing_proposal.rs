@@ -287,8 +287,9 @@ impl RoutingProposal {
         if !self.is_empty() {
             let (candidate, _) = self.additions(&self.baseline()?)?;
             let view = candidate.board_view(self.authority.target()).ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
-            let geometry = overlay.include_contacts(view)?;
+            let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
             self.require_zone_targets(&geometry)?;
+            overlay.include_contacts(&geometry)?;
         }
         let mut results = Vec::with_capacity(self.len());
         let mut findings = Vec::new();
