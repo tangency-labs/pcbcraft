@@ -2,11 +2,15 @@
 //! `project.bom` rows from the schematic, so no board is needed: per part or grouped, for Base
 //! or one assembly variant, sortable like the component fields table. Compared with another
 //! build or a BOM file saved earlier it lists the engine's `project.compare_bom` changes
-//! instead. It saves the shown table
+//! instead. **Problems** lists the engine's `project.check_bom` findings, and choosing one goes
+//! to its parts. It saves the shown table
 //! as a CSV, TSV, XLSX or HTML file, and, when a board exists, the BOM and placement ZIP, whose
 //! placement file can apply one of the board's adopted assembly profiles. Every file is captured
 //! from one engine snapshot and saved through the board output export slot.
-use crate::{Dialog, PcbApp, board_outputs, editor_view::Workspace};
+use crate::{
+    Dialog, PcbApp, Selection, board_outputs,
+    editor_view::{DocumentTarget, Workspace},
+};
 use pcbcraft_chrome::{
     controls,
     library_workspace::{self as tables, ColumnSort, TableEntry},
@@ -14,14 +18,18 @@ use pcbcraft_chrome::{
     workspace::{RibbonTool, ToolIcon},
 };
 use pcbcraft_engine::{
-    BOM, Project,
+    BOM, CHECK_BOM, Project,
+    board::assembly::bom::check::{Level, Rule},
     board::assembly::bom::compare::MAX_TEXT_BYTES,
     board::{assembly::archive_name, view::BoardTarget},
 };
 use serde_json::{Value, json};
-use std::sync::{
-    Arc,
-    mpsc::{Receiver, TryRecvError},
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        mpsc::{Receiver, TryRecvError},
+    },
 };
 #[cfg(not(target_arch = "wasm32"))]
 use std::{io::Read as _, sync::mpsc};
@@ -37,6 +45,10 @@ const FORMATS: [(&str, &str); 4] = [("csv", "CSV"), ("tsv", "TSV"), ("xlsx", "Ex
 const COMPARE_NONE: &str = "none";
 const COMPARE_BASE: &str = "base";
 const COMPARE_FILE: &str = "file";
+/// The "Rows" key that lists the BOM's problems instead of its rows.
+const PROBLEMS: &str = "problems";
+/// The heading of the problem list's message column.
+const PROBLEM_HEADER: &str = "Problem";
 
 /// The open project: its ID, and the revision it was opened at, which differs when the same file
 /// is opened again. A new project changes only the ID.
@@ -78,6 +90,8 @@ impl FileJob {
 type Picked = Result<Option<(String, String)>, String>;
 
 /// What the open table shows: headers, rows and the line that sums them up, or why not.
+/// In the list of problems each row has one cell more than the headers: the component IDs of its
+/// parts, separated by commas, which stay with the row when it is sorted.
 type Shown = Result<(Vec<String>, Vec<Vec<String>>, String), String>;
 
 /// The last comparison with everything it was made from, so an idle dialog doesn't repeat it.
@@ -99,8 +113,12 @@ pub(super) struct Table {
     build: String,
     /// Generic placement rows (empty) or the ID of an assembly profile the board adopts.
     profile: String,
-    /// `parts` or `grouped`.
+    /// `parts`, `grouped` or [`PROBLEMS`].
     rows: String,
+    /// The level of each of the BOM check's rules, in their order.
+    levels: [String; Rule::ALL.len()],
+    /// Names of the fields every part must fill, separated by commas.
+    required: String,
     /// [`COMPARE_NONE`], [`COMPARE_BASE`], a variant ID or [`COMPARE_FILE`].
     compare: String,
     earlier: Option<Earlier>,
@@ -119,6 +137,8 @@ impl Default for Table {
             build: String::new(),
             profile: String::new(),
             rows: "parts".into(),
+            levels: Rule::ALL.map(|rule| rule.default_level().id().to_owned()),
+            required: String::new(),
             compare: COMPARE_NONE.into(),
             earlier: None,
             choice_error: None,
@@ -133,6 +153,45 @@ impl Default for Table {
 impl Table {
     fn comparing(&self) -> bool {
         self.compare != COMPARE_NONE
+    }
+
+    /// Whether the table lists the BOM's problems. A comparison takes precedence.
+    fn checking(&self) -> bool {
+        !self.comparing() && self.rows == PROBLEMS
+    }
+
+    /// The engine parameters of the BOM check for the chosen build.
+    fn check_params(&self) -> Value {
+        let mut names: Vec<String> = Vec::new();
+        for name in split_names(&self.required) {
+            if !names.iter().any(|known| known.to_lowercase() == name.to_lowercase()) {
+                names.push(name);
+            }
+        }
+        let severity: serde_json::Map<_, _> = Rule::ALL.iter().zip(&self.levels).map(|(rule, level)| (rule.id().to_owned(), json!(level))).collect();
+        json!({"variant": (!self.build.is_empty()).then_some(&self.build), "required_fields": names, "severity": severity})
+    }
+
+    /// The problems in the BOM of the chosen build, most serious first.
+    fn problems(&self, session: &mut pcbcraft_engine::Session) -> Shown {
+        let report = session.execute(CHECK_BOM, &self.check_params()).map_err(|error| error.to_string())?;
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let listed = |value: &Value| value.as_array().into_iter().flatten().map(text).collect::<Vec<_>>().join(",");
+        let rows: Vec<_> = report["findings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|finding| {
+                let severity = if finding["severity"] == "error" { "Error" } else { "Warning" };
+                vec![severity.to_owned(), text(&finding["message"]), listed(&finding["references"]), listed(&finding["components"])]
+            })
+            .collect();
+        let mut summary = problem_count(rows.len());
+        if let Some(unknown @ 1..) = report["unknown"][Rule::PackageMismatch.id()].as_u64() {
+            let parts = if unknown == 1 { "part has" } else { "parts have" };
+            summary += &format!(" · {unknown} {parts} no footprint on the board to compare");
+        }
+        Ok((["Severity", PROBLEM_HEADER, "References"].map(str::to_owned).to_vec(), rows, summary))
     }
 
     /// The engine parameters of the shown table: the build, null for Base, with the row mode, or
@@ -150,6 +209,9 @@ impl Table {
     /// The table's rows: the BOM, or its changes since the chosen build or file. A comparison is
     /// kept until the project or a choice changes, because a saved file is read again for each.
     fn shown(&mut self, session: &mut pcbcraft_engine::Session) -> Shown {
+        if self.checking() {
+            return self.problems(session);
+        }
         if !self.comparing() {
             let params = self.params().unwrap_or_default();
             let reply = session.execute(BOM, &params).map_err(|error| error.to_string())?;
@@ -267,6 +329,9 @@ impl PcbApp {
             Ok((headers, rows, summary)) => (headers.clone(), rows.clone(), Ok(summary.clone())),
             Err(error) => (Vec::new(), Vec::new(), Err(error.clone())),
         };
+        // The BOM itself says when it has problems, so they are seen before it is exported.
+        let listing = summary.is_ok() && !table.comparing() && !table.checking();
+        let problems = if listing { self.session.check_bom(&table.check_params()).map(|report| report.findings.len()) } else { Ok(0) };
         if table.sorted != headers {
             table.sort = ColumnSort::default();
             table.sorted.clone_from(&headers);
@@ -275,54 +340,112 @@ impl PcbApp {
         let entries: Vec<TableEntry> = rows
             .iter()
             .enumerate()
-            .map(|(index, cells)| TableEntry { key: index.to_string(), cells: cells.clone(), selected: false, branch: None, nested: false })
+            .map(|(index, cells)| TableEntry {
+                key: index.to_string(),
+                cells: cells.iter().take(headers.len()).cloned().collect(),
+                selected: false,
+                branch: None,
+                nested: false,
+            })
             .collect();
         let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
         let build_options: Vec<(&str, String)> = builds.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
         let profile_options: Vec<(&str, String)> = profiles.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
-        let row_options = [("parts", "Per part".to_owned()), ("grouped", "Grouped".to_owned())];
+        let row_options = [("parts", "Per part".to_owned()), ("grouped", "Grouped".to_owned()), (PROBLEMS, "Problems".to_owned())];
+        let level_options = Level::ALL.map(|level| {
+            let name = match level {
+                Level::Error => "Error",
+                Level::Warning => "Warning",
+                Level::Off => "Off",
+            };
+            (level.id(), name.to_owned())
+        });
         let compare_refs: Vec<(&str, String)> = compare_options.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
         let format_options: Vec<(&str, String)> = FORMATS.iter().map(|(key, label)| (*key, (*label).to_owned())).collect();
         let (idle, board) = (self.bom_save_idle(), self.bom_board().is_some());
         let (mut export, mut assembly, mut close, mut choose) = (false, false, false, false);
         let choosing = self.bom_file.is_some();
+        let mut chosen = None;
         let closing = shell::dialog_width(ctx, "bom", "Bill of materials", 1040., |ui| {
-            properties::named_choice(ui, "Build", "bom_build", &mut table.build, &build_options, crate::dialog_target!("bom", "build"));
-            properties::named_choice(ui, "Compare", "bom_compare", &mut table.compare, &compare_refs, crate::dialog_target!("bom", "compare"));
-            if table.compare == COMPARE_FILE {
+            properties::label_column(ui, ui.available_width() / 3., |ui| {
+                properties::named_choice(ui, "Build", "bom_build", &mut table.build, &build_options, crate::dialog_target!("bom", "build"));
+                properties::named_choice(ui, "Compare", "bom_compare", &mut table.compare, &compare_refs, crate::dialog_target!("bom", "compare"));
+                if table.compare == COMPARE_FILE {
+                    ui.horizontal(|ui| {
+                        choose = controls::named_button(ui, !choosing, "Choose file", crate::dialog_target!("bom", "compare_file")).clicked();
+                        ui.label(table.earlier.as_ref().map_or("No file chosen", |earlier| &earlier.name));
+                    });
+                    if let Some((_, error)) = &table.choice_error {
+                        ui.label(shell::error(error));
+                    }
+                }
+                if !table.comparing() {
+                    properties::named_choice(ui, "Rows", "bom_rows", &mut table.rows, &row_options, crate::dialog_target!("bom", "rows"));
+                }
+                if table.checking() {
+                    for (rule, level) in Rule::ALL.into_iter().zip(&mut table.levels) {
+                        let (label, handle) = match rule {
+                            Rule::MissingNumber => ("No part number", crate::dialog_target!("bom", "missing_number")),
+                            Rule::NumberConflict => ("Conflicting data", crate::dialog_target!("bom", "number_conflict")),
+                            Rule::PackageMismatch => ("Wrong footprint", crate::dialog_target!("bom", "package_mismatch")),
+                            Rule::RequiredField => ("Empty field", crate::dialog_target!("bom", "required_field")),
+                        };
+                        properties::named_choice(ui, label, ("bom_level", rule.id()), level, &level_options, handle);
+                    }
+                    properties::named_text(ui, "Required fields", &mut table.required, crate::dialog_target!("bom", "required"));
+                }
+                match &summary {
+                    Ok(summary) => {
+                        ui.horizontal(|ui| {
+                            ui.label(summary);
+                            match &problems {
+                                Ok(0) => {}
+                                Ok(count) => {
+                                    ui.label(shell::dim(problem_count(*count)));
+                                }
+                                Err(error) => {
+                                    ui.label(shell::error(error.to_string()));
+                                }
+                            }
+                        });
+                    }
+                    Err(error) if table.compare == COMPARE_FILE && table.earlier.is_none() => {
+                        ui.label(shell::dim(error));
+                    }
+                    Err(error) => {
+                        ui.label(shell::error(error));
+                    }
+                }
+                let (empty, height) = match (table.comparing(), table.checking()) {
+                    (true, _) => ("No differences", 360.),
+                    (false, true) => ("No problems", 240.),
+                    (false, false) => ("No parts", 360.),
+                };
+                let checking = table.checking();
+                // A problem is a sentence; the other cells of the list are short.
+                let columns: Vec<_> =
+                    header_refs.iter().map(|header| (*header, if checking && *header == PROBLEM_HEADER { 6. } else { 1. })).collect();
+                chosen =
+                    tables::weighted_sortable_table(ui, "bom_table", &columns, &mut table.sort, &entries, empty, height).filter(|_| table.checking());
+                properties::named_choice(ui, "Format", "bom_format", &mut table.format, &format_options, crate::dialog_target!("bom", "format"));
+                if board {
+                    properties::named_choice(
+                        ui,
+                        "Profile",
+                        "bom_profile",
+                        &mut table.profile,
+                        &profile_options,
+                        crate::dialog_target!("bom", "profile"),
+                    );
+                }
                 ui.horizontal(|ui| {
-                    choose = controls::named_button(ui, !choosing, "Choose file", crate::dialog_target!("bom", "compare_file")).clicked();
-                    ui.label(table.earlier.as_ref().map_or("No file chosen", |earlier| &earlier.name));
+                    export =
+                        controls::named_button(ui, idle && shown.is_ok() && !table.checking(), "Export file", crate::dialog_target!("bom", "export"))
+                            .clicked();
+                    assembly = controls::named_button(ui, idle && board, "Export assembly ZIP", crate::dialog_target!("bom", "assembly")).clicked();
                 });
-                if let Some((_, error)) = &table.choice_error {
-                    ui.label(shell::error(error));
-                }
-            }
-            if !table.comparing() {
-                properties::named_choice(ui, "Rows", "bom_rows", &mut table.rows, &row_options, crate::dialog_target!("bom", "rows"));
-            }
-            match &summary {
-                Ok(summary) => {
-                    ui.label(summary);
-                }
-                Err(error) if table.compare == COMPARE_FILE && table.earlier.is_none() => {
-                    ui.label(shell::dim(error));
-                }
-                Err(error) => {
-                    ui.label(shell::error(error));
-                }
-            }
-            let empty = if table.comparing() { "No differences" } else { "No parts" };
-            tables::sortable_table(ui, "bom_table", &header_refs, &mut table.sort, &entries, empty, 360.);
-            properties::named_choice(ui, "Format", "bom_format", &mut table.format, &format_options, crate::dialog_target!("bom", "format"));
-            if board {
-                properties::named_choice(ui, "Profile", "bom_profile", &mut table.profile, &profile_options, crate::dialog_target!("bom", "profile"));
-            }
-            ui.horizontal(|ui| {
-                export = controls::named_button(ui, idle && shown.is_ok(), "Export file", crate::dialog_target!("bom", "export")).clicked();
-                assembly = controls::named_button(ui, idle && board, "Export assembly ZIP", crate::dialog_target!("bom", "assembly")).clicked();
+                close = controls::named_button(ui, true, "Close", crate::dialog_target!("bom", "close")).clicked();
             });
-            close = controls::named_button(ui, true, "Close", crate::dialog_target!("bom", "close")).clicked();
         });
         if choose {
             table.choice_error = self.start_bom_file_choice(ctx).err().map(|error| (opened(&self.session), error));
@@ -333,11 +456,42 @@ impl PcbApp {
         if assembly {
             self.message = self.start_bom_export(ctx, &table.build, &table.profile).err();
         }
-        if close || closing {
+        let parts = chosen.and_then(|row| rows.get(row)?.get(headers.len()));
+        if let Some(parts) = parts
+            && self.show_components(ctx, &project, parts)
+        {
+            self.bom_table = *table;
+        } else if close || closing {
             self.bom_table = *table;
         } else {
             self.dialog = Dialog::Bom(table);
         }
+    }
+
+    /// Select the parts with these comma-separated component IDs in the schematic, on the first sheet
+    /// that has one of them, and bring the first into view. Returns false when no sheet can be shown.
+    fn show_components(&mut self, ctx: &egui::Context, project: &Project, components: &str) -> bool {
+        let wanted: BTreeSet<&str> = components.split(',').collect();
+        let found = project.sheets().find_map(|sheet| {
+            let shown = project.for_sheet(sheet.target)?;
+            let symbols: Vec<_> = shown.symbols().iter().filter(|symbol| wanted.contains(symbol.component_id().as_str())).collect();
+            let at = symbols.first()?.position;
+            Some((sheet.target, symbols.iter().map(|symbol| symbol.id()).collect::<Vec<_>>(), at))
+        });
+        let Some((sheet, symbols, at)) = found else { return false };
+        let Some(id) = self.views.open_document(self.views.active.id(), DocumentTarget::Sheet(sheet), &self.session) else { return false };
+        let Some(view) = self.views.view_mut(id) else { return false };
+        // Delete and drags act on the selected wire segment first, so it goes with the old selection.
+        view.schematic.selected_leg = None;
+        view.schematic.whole_wire_drag = false;
+        view.schematic.filter_hint = None;
+        view.schematic.selection = Selection::default();
+        view.schematic.selection.symbols.extend(symbols);
+        view.camera.request_center(at);
+        if let Some(host) = self.views.owner(id) {
+            ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
+        }
+        true
     }
 
     /// Ask for a BOM file saved earlier and read it without holding up the editor. The browser has
@@ -416,6 +570,33 @@ impl PcbApp {
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.file_notice = None;
         self.fabrication_exports.start(ctx, source, name, archive, directory)
+    }
+}
+
+/// The comma-separated names in `text` without blank ones. A name in double quotes may contain
+/// commas, and two double quotes in it are one.
+fn split_names(text: &str) -> Vec<String> {
+    let mut names = vec![String::new()];
+    let mut quoted = false;
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        let name = names.last_mut().filter(|_| character != ',' || quoted);
+        match (name, character) {
+            (None, _) => names.push(String::new()),
+            (Some(name), '"') if quoted && characters.next_if_eq(&'"').is_some() => name.push('"'),
+            (Some(name), '"') if quoted || name.trim().is_empty() => quoted = !quoted,
+            (Some(name), _) => name.push(character),
+        }
+    }
+    names.iter().map(|name| name.trim().to_owned()).filter(|name| !name.is_empty()).collect()
+}
+
+/// The number of problems in words.
+fn problem_count(count: usize) -> String {
+    match count {
+        0 => "No problems".to_owned(),
+        1 => "1 problem".to_owned(),
+        count => format!("{count} problems"),
     }
 }
 

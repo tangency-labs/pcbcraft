@@ -431,7 +431,7 @@ impl CheckJob {
             }
             9 => {
                 if let Some(silk) = self.silk.take() {
-                    self.silk_check = Some(silk.finish(view, &mut self.found));
+                    self.silk_check = Some(silk.finish(view, view.silkscreen().pad_clearance_nm, &mut self.found));
                     return false;
                 }
                 if let Some(silk) = &mut self.silk_check
