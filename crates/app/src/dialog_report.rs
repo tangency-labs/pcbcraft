@@ -214,6 +214,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Versions(_) => ("versions", Some("Version History"), fixed(crate::project_versions::CLOSE)),
         Dialog::OutlineCorners(edit) => ("outline_corners", Some("Chamfer Outline Corners"), owned(edit.dismiss_target())),
+        Dialog::ArrangeCircle(edit) => ("arrange_circle", Some("Arrange on Circle"), owned(edit.dismiss_target())),
         Dialog::SelectMatching(edit) => ("select_matching", Some("Select Matching"), owned(edit.dismiss_target())),
         Dialog::ArtworkImport(edit) => ("artwork_import", Some("Import Artwork"), owned(edit.dismiss_target())),
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
@@ -409,6 +410,7 @@ mod tests {
             | Dialog::SelectMatching(_)
             | Dialog::Code(_)
             | Dialog::ArtworkImport(_)
+            | Dialog::ArrangeCircle(_)
             | Dialog::OutputSetup(_)
             | Dialog::BoardProperties(_)
             | Dialog::EditFields(_)

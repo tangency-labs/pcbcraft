@@ -987,7 +987,8 @@ The PCB ribbon separates **Layout**, **Draw**, **Analyze**, **Manufacture**,
 **Libraries** and **View**. Layout contains footprint placement, Route, clipboard,
 Modify and board setup/synchronization. Alignment and distribution are available
 in the Modify menu. Draw contains Line and Rectangle, which use the active layer.
-Analyze contains checks, measurement, cross-probing and the BOM report; Manufacture contains
+Analyze contains checks, measurement, cross-probing, the BOM report and
+[Compare](pcb/board-object-diff.md), which shows changes since an earlier copy; Manufacture contains
 fabrication outputs; Libraries contains library editors and sources; View contains
 panels, navigation, Flip view and window layout.
 
@@ -1014,7 +1015,8 @@ bounds (pads, courtyard and fabrication outlines, not silkscreen): **Align to Le
 (the middle of the selection). With three or more, **Distribute Horizontally** or
 **Vertically** keeps the physical outermost parts fixed and makes the gaps between
 them equal to nanometer precision. Overlapping selections are refused if distribution
-would move an outermost part or change the selection's span. Each is one
+would move an outermost part or change the selection's span. **Arrange on Circle…** puts
+them at even angles around a point ([details](pcb/arrange-on-circle.md)). Each is one
 undo step. With exactly two selected, **Swap Parts** exchanges their positions, rotations
 and sides in one undo step: each part's origin lands where the other's was. Attached track
 ends follow their pads as in a move, so a swap that would join two nets is refused, and so

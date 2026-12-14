@@ -740,6 +740,20 @@ mod live {
             params: &[VIEW],
         },
         WindowCommand {
+            id: "app.compare_board",
+            title: "Compare Board",
+            summary: "Compare the board in the addressed PCB Layout pane with an earlier copy of the project, which is only read. Opens the Compare boards card; inspect_editor reports the changes as `board.compare` once `busy` is false.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "path",
+                    summary: "Absolute path of the earlier project folder, entry file or archive",
+                    required: true,
+                    kind: Kind::Path,
+                },
+            ],
+        },
+        WindowCommand {
             id: "app.open_fabrication_package",
             title: "Open Fabrication Package",
             summary: "Start reading a PCBcraft fabrication ZIP in the addressed Manufacturing pane. Inspect the pane for the verified package or a read error.",
@@ -2308,6 +2322,7 @@ mod live {
                     board.insert("dim_inactive_layers".into(), json!(view.board.dim_inactive_layers()));
                     board.insert("dimensions_visible".into(), json!(view.board.dimensions_visible()));
                     board.insert("relations_visible".into(), json!(view.board.relations_visible()));
+                    board.insert("compare".into(), view.board.compare.inspect());
                 }
                 entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
                 entry["selected_bus"] = json!(view.schematic.selected_bus.map(crate::bus::Item::object_id));
@@ -2439,6 +2454,12 @@ mod live {
         pub(crate) fn run_window_command(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), String> {
             let command = CATALOG.iter().find(|command| command.id == id).ok_or_else(|| format!("unknown command `{id}`"))?;
             command.check(params)?;
+            if id == "app.compare_board" {
+                let view = ViewId(params["view"].as_u64().ok_or("Choose a PCB Layout pane.")?);
+                self.view_window(view)?;
+                let path = std::path::PathBuf::from(params["path"].as_str().ok_or("Choose a project path.")?);
+                return self.compare_board(ctx, view, Some(path));
+            }
             if id == "app.open_fabrication_package" || id == "app.set_fabrication_layer" {
                 let id_view = ViewId(params["view"].as_u64().ok_or("Choose a Manufacturing pane.")?);
                 self.view_window(id_view)?;

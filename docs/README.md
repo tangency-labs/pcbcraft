@@ -73,6 +73,7 @@ before treating an older plan as implemented behavior.
 | Switch between saved layer views of a board | [View presets](pcb/view-presets.md) |
 | Space footprints or protect placed copper | [Set-pitch distribution](pcb/set-pitch-distribution.md) · [PCB locks](pcb/locks.md) |
 | Align footprints to one that stays fixed | [Align to a reference footprint](pcb/align-to-reference-footprint.md) |
+| Place footprints around a circle | [Arrange footprints on a circle](pcb/arrange-on-circle.md) |
 | Place a footprint by a dimension's value | [Placement dimensions](pcb/placement-dimensions.md) |
 | Find copies of a placed block | [Match repeated blocks](pcb/match-repeated-blocks.md) |
 | Move reference text off neighbouring pads | [Tidy reference text](pcb/tidy-reference-text.md) |
@@ -101,7 +102,7 @@ supported versions and deferred work before extending a format or consumer.
 | Schematic document output | [Schematic PDF writer](manufacturing/schematic-pdf.md) |
 | Object identities | [Identity inventory](formats/object-identity.md) |
 | Object queries | [Syntax, diagnostics, and read-only board copper evaluation](design/object-queries.md), without UI |
-| Board revision comparison | [Compare two versions of a board](pcb/board-object-diff.md) over headless MCP |
+| Board revision comparison | [Compare two versions of a board](pcb/board-object-diff.md) in PCB Layout or over headless MCP |
 | Pin/pad correspondence | [Complete counterparts and unavailable states](formats/pin-pad-correspondence.md) |
 | Dimensional net classes | [Catalog and resolver](formats/net-classes.md) · [Assignments and topology reconciliation](formats/net-class-assignments.md) · [Routing and checking consumers](formats/net-class-consumers.md) · [Authored electrical intent](formats/electrical-intent.md) |
 | Part groups | [Catalog, membership and storage](formats/part-groups.md) |
