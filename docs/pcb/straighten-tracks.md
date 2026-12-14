@@ -37,7 +37,8 @@ matters. Lock its tracks, or put it in a matching group, before straightening.
 ## Review first
 
 The dialog lists each net that changes, with its length, corners and segments before and
-after, and the canvas shows the new routes in the accent colour. Nothing changes until you press
-**Straighten**, which is one undo step. A corner is a point where two segments meet at an angle;
-a branch is not one. If the project changes while the dialog is
+after. These count the connected runs of tracks that hold a selected track. Other tracks of the
+net, separate from those runs, are left out. The canvas shows the new routes in the accent
+colour. Nothing changes until you press **Straighten**, which is one undo step. A corner is a
+point where two segments meet at an angle; a branch is not one. If the project changes while the dialog is
 open, only **Cancel** is left. Agents get the same report with `dry_run: true`.

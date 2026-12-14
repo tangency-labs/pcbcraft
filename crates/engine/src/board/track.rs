@@ -454,7 +454,8 @@ pub(crate) struct Land {
     pub(super) plated_slot: Option<super::slot::ResolvedPlatedSlot>,
     /// Physical layer group within one electrical pad.
     pub(super) group: usize,
-    pub(super) asymmetric_drill: Option<(Point, i64)>,
+    /// Centre and diameter of the plated round hole through this land.
+    pub(super) round_drill: Option<(Point, i64)>,
     pub(super) center: Point,
     shape: PadShape,
     analytic: Option<super::view::AnalyticLand>,
@@ -470,9 +471,9 @@ impl Land {
         Ok(())
     }
 
-    /// Minimum ring at a centered round drill on this land's layer group.
+    /// Smallest ring of copper around the plated round hole on this land's layer group.
     pub(super) fn circular_ring_nm(&self) -> Option<f64> {
-        self.asymmetric_drill.map(|(center, drill)| self.contour().boundary_margin_nm(center) - drill as f64 / 2.)
+        self.round_drill.map(|(center, drill)| self.contour().boundary_margin_nm(center) - drill as f64 / 2.)
     }
 
     /// Derive the outer copper contour, which also bounds a pad's contained plated hole.
@@ -757,7 +758,7 @@ pub(super) fn lands_from_footprints<'a>(footprints: impl Iterator<Item = super::
 pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<Item = Land> + use<> {
     let base = pad.default_copper_land();
     let entries = pad.stack.map_or_else(Vec::new, |stack| stack.copper);
-    let drill = if entries.is_empty() { None } else { pad.drill_nm.map(|diameter| (pad.center, diameter)) };
+    let drill = pad.drill_nm.map(|diameter| (pad.center, diameter));
     let mut layers = match pad.copper_layers {
         Some(CopperLayers::Resolved { layers, .. }) => layers,
         _ => Vec::new(),
@@ -770,7 +771,7 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
     let membership = pad.net_membership;
     let center = pad.center;
     let plated_slot = pad.plated_slot;
-    let make = move |key, net, role_membership, group, land: super::view::PadLand, layers, asymmetric_drill| Land {
+    let make = move |key, net, role_membership, group, land: super::view::PadLand, layers, round_drill| Land {
         key,
         corners: land.corners,
         layers,
@@ -778,7 +779,7 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
         role_membership,
         plated_slot,
         group,
-        asymmetric_drill,
+        round_drill,
         center: land.center,
         shape: land.shape,
         analytic: land.analytic,
