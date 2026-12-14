@@ -1007,6 +1007,25 @@ fn a_barrel_between_sections_counts_down_to_the_layer_it_meets() {
     assert_eq!(report["vias"][0]["barrel_nm"], json!(planned), "the layer change itself is as long as before");
 }
 
+/// Two vias of one member whose lands overlap are joined on every layer, so both count the whole board.
+#[test]
+fn barrels_between_sections_count_where_their_vias_overlap() {
+    let mut f = fixture_on(4);
+    let board = view(&f.s).target.board;
+    crate::board::power::tests::command::drop_command::known_thickness(&mut f.s, board);
+    let stack = copper_stack(view(&f.s));
+    let mut barrel = |second_x_nm: i64| {
+        let mut params = request(&f, &[p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(second_x_nm, 6 * MM), p(20 * MM, 6 * MM)]);
+        params["layer_changes"] = json!([change(1, stack[1]), change(2, stack[2])]);
+        params["dry_run"] = json!(true);
+        let reply = route(&mut f.s, params).unwrap();
+        ["positive", "negative"].map(|member| reply["route_pair"][member]["barrel_nm"].as_i64().unwrap())
+    };
+    // Each of the three dielectrics is 1.55 mm thick, with inner copper of 35 µm between them.
+    assert_eq!(barrel(16 * MM), [2 * 1_550_000; 2]);
+    assert_eq!(barrel(12_500_000), [2 * (3 * 1_550_000 + 2 * 35_000); 2]);
+}
+
 /// On a pad shaped like a U the straight way out ends past the second arm, and a 45° step that
 /// would cross an arm again is not taken.
 #[test]
