@@ -1596,12 +1596,10 @@ mod substitution {
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
     }
 
-    /// A saved variant substitute whose unselected package footprint carries a packaged asset
-    /// reference opens when its payload is present, and is refused on open when the payload is
-    /// missing or its path does not match its SHA-256 digest.
-    #[test]
-    fn a_saved_substitute_footprint_with_a_missing_or_mismatched_packaged_asset_is_refused() {
-        use crate::board::footprint_assets::{Asset, MediaType, Storage};
+    const UNSELECTED: &str = "library/footprints/parts-demo/resistor-0603-altpkg.r1.json";
+
+    /// Only the Lite substitute pins the extra footprint, through its unselected package.
+    fn saved_two_package_substitute() -> Documents {
         let mut docs = documents();
         let mut extra_fp: Value = serde_json::from_str(FOOTPRINT).unwrap();
         extra_fp["id"] = json!("resistor-0603-altpkg");
@@ -1631,8 +1629,84 @@ mod substitution {
         substitute(&mut s, &component, sub).unwrap();
 
         let saved = encode_documents(s.snapshot().unwrap()).unwrap();
-        let unselected = "library/footprints/parts-demo/resistor-0603-altpkg.r1.json";
-        assert!(saved.contains_key(unselected), "{:?}", saved.keys().collect::<Vec<_>>());
+        assert!(saved.contains_key(UNSELECTED), "{:?}", saved.keys().collect::<Vec<_>>());
+        saved
+    }
+
+    /// Preview and insertion must reuse an equivalent substitute-only pin without exporting
+    /// its local model path or accepting a different portable definition at that revision.
+    #[test]
+    fn block_reuses_an_unselected_substitute_footprint() {
+        use crate::{
+            board::assignment::Assignment,
+            clipboard::blocks::{CAPTURE, INSERT},
+        };
+        use std::{collections::BTreeMap, sync::Arc};
+
+        let mut saved = saved_two_package_substitute();
+        let mut local = crate::board::definition::read_saved(&saved[UNSELECTED]).unwrap();
+        let definition = Arc::make_mut(&mut local);
+        definition.format = crate::board::definition::USER_ARTWORK_FORMAT.into();
+        definition.imported_body_models.push(serde_json::from_value(json!({"source_path":"/private/local.step"})).unwrap());
+        saved.insert(UNSELECTED.into(), crate::board::definition::write_saved(&local).unwrap());
+        let mut target = Session::default();
+        target.open_snapshot(decode_documents(&saved).unwrap());
+        let before = target.snapshot().unwrap();
+        assert!(!before.schematic_packages.definitions.contains_key(&local.key()));
+        assert!(!before.board.definitions.contains_key(&local.key()));
+
+        let capture = |footprint: Arc<crate::board::definition::FootprintDefinition>| {
+            let mut source = Session::default();
+            source.apply("project.new", &json!({"create_board":false})).unwrap();
+            apply(&mut source, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+            let symbol = &source.project().unwrap().symbols()[0];
+            let id = symbol.id();
+            let assignment = Assignment {
+                component: symbol.component,
+                library: footprint.library.clone(),
+                definition: footprint.id.clone(),
+                definition_revision: footprint.revision,
+                mapping: BTreeMap::from([("1".into(), vec!["1".into()].into()), ("2".into(), vec!["2".into()].into())]),
+                unconnected_pads: Vec::new(),
+            };
+            source.assign_native_footprint(assignment, footprint).unwrap();
+            let params = json!({"name":"Portable","items":{"symbols":[id],"wires":[]},"expected_revision":source.revision()});
+            let block = source.execute(CAPTURE, &params).unwrap();
+            let text = block["block"].as_str().unwrap();
+            assert!(!text.contains("source_path") && !text.contains("/private/"));
+            text.to_owned()
+        };
+        let mut different = local.clone();
+        Arc::make_mut(&mut different).name = "Different footprint".into();
+        let conflict = capture(different);
+        let text = capture(local.clone());
+        for dry_run in [true, false] {
+            let mut args = json!({"text":conflict,"x_nm":25400000,"y_nm":0,"expected_revision":target.revision(),"dry_run":dry_run});
+            let error = target.execute(INSERT, &args).unwrap_err();
+            assert!(matches!(&error, CommandError::InvalidParams(reason) if reason.contains("footprint conflicts")), "{error:?}");
+            assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+            args["text"] = json!(text);
+            let result = target.execute(INSERT, &args).unwrap();
+            if dry_run {
+                assert!(result["block_preview"].is_object());
+                assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+            }
+        }
+        let after = encode_documents(target.snapshot().unwrap()).unwrap();
+        assert_eq!(after[UNSELECTED], saved[UNSELECTED]);
+        let reopened = decode_documents(&after).unwrap();
+        assert_eq!(reopened.schematic_packages.definitions[&local.key()], local);
+        assert_eq!(reopened.assembly_variants(), before.assembly_variants());
+    }
+
+    /// A saved variant substitute whose unselected package footprint carries a packaged asset
+    /// reference opens when its payload is present, and is refused on open when the payload is
+    /// missing or its path does not match its SHA-256 digest.
+    #[test]
+    fn a_saved_substitute_footprint_with_a_missing_or_mismatched_packaged_asset_is_refused() {
+        use crate::board::footprint_assets::{Asset, MediaType, Storage};
+        let saved = saved_two_package_substitute();
+        let unselected = UNSELECTED;
         let mut payloads = crate::persistence::assets::Payloads::new();
         let (asset_path, digest) = crate::persistence::assets::store(&mut payloads, b"substitute-footprint-png".to_vec()).unwrap();
 

@@ -168,7 +168,10 @@ fn block_footprints_mut(project: &mut Project) -> impl Iterator<Item = &mut Arc<
 /// Reuse local provenance only when removing it reproduces the decoded footprint exactly.
 /// A different portable definition under the same pinned key is still a conflict.
 fn reuse_pinned_footprints(fragment: &mut Fragment, destination: &Project) -> Result<(), CommandError> {
-    let variants = destination.components.values().filter_map(|part| part.part.as_ref()).flat_map(|part| part.resolved.footprints.values());
+    // Native storage pins every package, even unselected alternatives of a substitute.
+    let parts = destination.components.values().filter_map(|part| part.part.as_ref());
+    let substitutes = destination.assembly_variants.iter().flat_map(|variant| variant.substitutions.values());
+    let variants = parts.chain(substitutes).flat_map(|part| part.resolved.footprints.values());
     let pinned: BTreeMap<_, _> = destination
         .schematic_packages
         .definitions
