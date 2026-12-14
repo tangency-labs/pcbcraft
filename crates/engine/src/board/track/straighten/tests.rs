@@ -388,7 +388,7 @@ fn a_shortcut_divides_no_zone_that_joins_other_copper() {
 /// of lower priority joins, although the shorter path reaches neither zone.
 #[test]
 fn a_route_that_holds_back_a_zone_stays() {
-    use crate::board::fill::{Connection, Options};
+    use crate::board::zones::{Connection, Options};
     let mut s = routed_fixture();
     crate::board::drc::tests::outline_square(&mut s, -100, -100, 250);
     let (membership, _, target) = net_pads(&s);
