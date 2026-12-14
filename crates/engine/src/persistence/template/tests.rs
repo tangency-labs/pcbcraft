@@ -55,7 +55,8 @@ fn references_to_the_templates_project_follow_the_copy() {
     assert!(names(&template, template.id()));
     let copy = start_from_template(&template, "Copy", &Parameters::new()).unwrap();
     assert!(!names(&copy, template.id()));
-    let moved = |address: NetAddress| NetAddress { project: copy.id(), ..address };
+    // Without a board the scope of a net is the project itself.
+    let moved = |address: NetAddress| NetAddress { project: copy.id(), scope: copy.net_scope(), ..address };
     let mut opened = Session::default();
     opened.open_snapshot(Arc::clone(&copy));
     let read = opened.execute(crate::nets::intent::INSPECT, &json!({"version":1,"target":{"kind":"net","address":moved(addresses[0])}})).unwrap();
