@@ -59,10 +59,21 @@ impl CornerRadius {
     }
 }
 
-/// Paint `label` beside the pointer, clear of the crosshair.
+/// Paint `label` beside the pointer, clear of the crosshair and inside the canvas.
 pub(super) fn label_at(painter: &Painter, pointer: Pos2, label: &str) {
     let size = pcbcraft_chrome::board::dimension_label_size(painter, label);
-    pcbcraft_chrome::board::dimension_label(painter, pointer + egui::vec2(16. + size.x / 2., 16. + size.y / 2.), label);
+    pcbcraft_chrome::board::dimension_label(painter, label_centre(pointer, size, painter.clip_rect()), label);
+}
+
+/// The centre of a label of `size` below and to the right of `pointer`, or on the other side where
+/// `canvas` ends before it does.
+fn label_centre(pointer: Pos2, size: egui::Vec2, canvas: egui::Rect) -> Pos2 {
+    let beside = |at: f32, size: f32, (first, last): (f32, f32)| {
+        let offset = 16. + size / 2.;
+        let centre = if at + offset + size / 2. > last { at - offset } else { at + offset };
+        centre.min(last - size / 2.).max(first + size / 2.)
+    };
+    egui::pos2(beside(pointer.x, size.x, (canvas.left(), canvas.right())), beside(pointer.y, size.y, (canvas.top(), canvas.bottom())))
 }
 
 /// What a key or the wheel just changed, shown beside the pointer for a moment, and when it goes.
@@ -180,6 +191,17 @@ mod tests {
         assert_eq!(stepped(0, 1, 254_000, Unit::Mil), 6 * NM_PER_MIL);
         assert_eq!(stepped(20 * NM_PER_MIL, 2, 254_000, Unit::Mil), 30 * NM_PER_MIL);
         assert_eq!(stepped(MAX_RADIUS_NM, 5, 250_000, Unit::Mm), MAX_RADIUS_NM);
+    }
+
+    /// A label moves to the other side of the pointer at the right and bottom edges, and one too wide
+    /// for either side starts at the left edge.
+    #[test]
+    fn pointer_labels_stay_inside_the_canvas() {
+        let canvas = egui::Rect::from_min_size(egui::pos2(100., 100.), vec2(400., 300.));
+        let size = vec2(80., 20.);
+        assert_eq!(label_centre(egui::pos2(200., 200.), size, canvas), egui::pos2(256., 226.));
+        assert_eq!(label_centre(egui::pos2(480., 390.), size, canvas), egui::pos2(424., 364.));
+        assert_eq!(label_centre(egui::pos2(300., 200.), vec2(380., 20.), canvas).x, 290.);
     }
 
     /// Only Alt and the wheel change the radius; a touchpad's small motions add up to a step.

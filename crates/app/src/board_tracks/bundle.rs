@@ -46,6 +46,8 @@ struct Draft {
     points: Vec<Point>,
     /// Segments between fixed vertices that step sideways, by the index of their first vertex.
     steps: Vec<SidewaysStep>,
+    /// The pads it can end on, once found.
+    ends: Option<EndPads>,
 }
 
 impl Draft {
@@ -221,12 +223,20 @@ impl BundleTool {
         }
     }
 
+    /// Find the pads where every track of the route in progress finds its end, if not yet done.
+    /// Nothing is looked for while pads are still picked.
+    pub(super) fn find_end_pads(&mut self, view: BoardView<'_>) {
+        let Some(draft) = self.draft.as_mut().filter(|draft| !draft.points.is_empty() && draft.ends.is_none()) else { return };
+        let Ok(layer) = Uuid::parse_str(&draft.layer) else { return };
+        draft.ends = Some(EndPads::new(view, layer, |hit| {
+            hit.membership.and_then(|membership| draft.member(membership)).is_some_and(|index| draft.members[index].pad != hit.pad)
+                && end_pads(view, layer, draft, &hit).is_ok()
+        }));
+    }
+
     /// The pads the route in progress can end on; `None` while pads are still picked.
-    pub(super) fn end_pads(&self) -> Option<EndPads> {
-        self.draft.as_ref().filter(|draft| !draft.points.is_empty()).map(|draft| EndPads {
-            nets: draft.members.iter().map(|member| member.membership).collect(),
-            starts: draft.members.iter().map(|member| member.pad.clone()).collect(),
-        })
+    pub(super) fn end_pads(&self) -> Option<&EndPads> {
+        self.draft.as_ref().filter(|draft| !draft.points.is_empty())?.ends.as_ref()
     }
 
     /// Why the pad under the pointer cannot end the route, if it cannot.
@@ -591,6 +601,7 @@ fn pick_box(state: &mut State, view: BoardView<'_>, source: ViewInput, layer: &s
         members: Vec::new(),
         points: Vec::new(),
         steps: Vec::new(),
+        ends: None,
     });
     let mut refusal = if hits.is_empty() { Some("The box holds no pad with a net on this layer.".to_owned()) } else { None };
     for hit in hits.into_iter().filter(|hit| !several(hit)) {

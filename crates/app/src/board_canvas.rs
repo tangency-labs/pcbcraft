@@ -925,7 +925,7 @@ pub(super) fn show(
     };
     let inspected_pads = crate::inspection_selection::pad_numbers(project.target, inspection.iter().chain(overlays.counterparts));
     let mut pad_outlines = Vec::new();
-    let end_pads = state.tracks.end_pads();
+    state.tracks.find_end_pads(project);
     let inks = PadInk {
         copper: color,
         net_colors,
@@ -934,7 +934,7 @@ pub(super) fn show(
         focus,
         drag_ends: drag_ends.as_ref(),
         collisions: state.tracks.routing_collisions(),
-        end_pads: end_pads.as_ref(),
+        end_pads: state.tracks.end_pads(),
         net_names: !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY),
     };
     if active_copper.is_some() {
@@ -2186,10 +2186,8 @@ impl PadInk<'_> {
             }
         }
         if let Some(end_pads) = self.end_pads {
-            let mut physical_pads = footprint.pads.iter();
             for pad in pads.iter().filter(|pad| pad.copper.is_some()) {
-                let membership = physical_pads.find(|physical| physical.number == pad.number).and_then(|physical| physical.net_membership);
-                if end_pads.contains(&footprint.id, &pad.number, membership) {
+                if end_pads.contains(&footprint.id, &pad.number) {
                     let accent = pcbcraft_chrome::canvas_scheme::active().selection;
                     pad_outlines.push(board::pad_outline(pad, egui::Stroke::new(2., accent)));
                 }

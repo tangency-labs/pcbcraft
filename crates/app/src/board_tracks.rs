@@ -541,8 +541,15 @@ impl State {
         (self.mode, self.merge_same_net)
     }
 
-    /// The pads the pair or group route in progress can end on.
-    pub(super) fn end_pads(&self) -> Option<EndPads> {
+    /// Find the pads that the pair or group route in progress can end on, once for each layer it
+    /// is on.
+    pub(super) fn find_end_pads(&mut self, view: BoardView<'_>) {
+        self.pair.find_end_pads(view);
+        self.bundle.find_end_pads(view);
+    }
+
+    /// The pads found by [`Self::find_end_pads`].
+    pub(super) fn end_pads(&self) -> Option<&EndPads> {
         self.pair.end_pads().or_else(|| self.bundle.end_pads())
     }
 

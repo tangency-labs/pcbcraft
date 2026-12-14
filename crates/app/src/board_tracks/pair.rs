@@ -89,6 +89,8 @@ struct Draft {
     clearance_nm: i64,
     /// Where tracks of the pair already on the board end in the open, for this route to meet.
     open: Vec<OpenPair>,
+    /// The pads it can end on, once found.
+    end_pads: Option<EndPads>,
 }
 
 impl Draft {
@@ -353,12 +355,25 @@ impl PairTool {
         )
     }
 
+    /// Find the pads with a partner that the route in progress can end on, if not yet done for
+    /// the layer it is on.
+    pub(super) fn find_end_pads(&mut self, view: BoardView<'_>) {
+        let Some(draft) = &mut self.draft else { return };
+        let Ok(layer) = Uuid::parse_str(draft.current_layer()) else { return };
+        if draft.end_pads.as_ref().is_none_or(|ends| ends.layer != layer) {
+            draft.end_pads = Some(EndPads::new(view, layer, |hit| {
+                !draft.start.contains(&hit.pad.footprint, &hit.pad.number)
+                    && hit
+                        .membership
+                        .and_then(|membership| draft.pair.role(membership))
+                        .is_some_and(|role| partner(view, layer, &hit.pad, draft.pair.partner(role), Some(&draft.start)).is_ok())
+            }));
+        }
+    }
+
     /// The pads the route in progress can end on.
-    pub(super) fn end_pads(&self) -> Option<EndPads> {
-        self.draft.as_ref().map(|draft| EndPads {
-            nets: vec![draft.pair.positive, draft.pair.negative],
-            starts: vec![draft.start.positive.clone(), draft.start.negative.clone()],
-        })
+    pub(super) fn end_pads(&self) -> Option<&EndPads> {
+        self.draft.as_ref()?.end_pads.as_ref()
     }
 
     /// Why the pad under the pointer cannot end the route, if it cannot.
@@ -846,8 +861,18 @@ pub(super) fn interact(
                 let points = vec![start.midpoint()];
                 state.pair.drop_draft();
                 let open = open_pairs(view, &pair, state.pair.width_nm + state.pair.gap_nm);
-                state.pair.draft =
-                    Some(Draft { source, layer: layer.to_owned(), changes: Vec::new(), pair, start, points, steps: Vec::new(), clearance_nm, open });
+                state.pair.draft = Some(Draft {
+                    source,
+                    layer: layer.to_owned(),
+                    changes: Vec::new(),
+                    pair,
+                    start,
+                    points,
+                    steps: Vec::new(),
+                    clearance_nm,
+                    open,
+                    end_pads: None,
+                });
                 out.advanced = true;
             }
             Err(error) => out.error = Some(error),
@@ -869,7 +894,9 @@ pub(super) fn interact(
             let on_start = pad_at(pointer, camera, rect, view, layer_id).is_some_and(|hit| draft.start.contains(&hit.pad.footprint, &hit.pad.number));
             let style = state.pair.style(state.corners);
             if let Some(draft) = state.pair.draft.as_mut().filter(|_| !on_start) {
-                (draft.points, draft.steps) = draft.course_to(at, style, true);
+                let course = draft.course_to(at, style, true);
+                out.advanced = course.0 != draft.points;
+                (draft.points, draft.steps) = course;
             }
             // A double-click right after the start, with nothing fixed yet, finishes nothing.
             if response.double_clicked() && state.pair.draft.as_ref().is_some_and(|draft| draft.points.len() > 1) {

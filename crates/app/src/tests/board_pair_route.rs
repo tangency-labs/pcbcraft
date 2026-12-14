@@ -428,6 +428,20 @@ fn a_pad_of_another_net_explains_why_the_pair_cannot_end_there() {
     h.hover_at(pos);
     h.run();
     assert_eq!(h.state().views.active.board.tracks.pair.off_route(), None);
+    click_canvas_at(&mut h, pos);
+    h.run();
+    assert_eq!(h.state().message, None, "the next vertex takes the message away");
+
+    // On the other layer these pads have no copper to end on.
+    h.hover_at(pos);
+    h.run();
+    h.key_press(Key::V);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert_eq!(marked(&h), []);
+    h.key_press(Key::Backspace);
+    h.run();
+    assert_eq!(marked(&h).len(), 2);
 }
 
 /// A pair routed from both sides meets in the middle: near the open ends of the first half the
@@ -512,10 +526,9 @@ pub(super) fn marked(h: &Harness<'_, PcbApp>) -> Vec<(String, String)> {
     let board = project.board_view(project.board_target().unwrap()).unwrap();
     let pads = board.footprints().flat_map(|footprint| {
         let id = footprint.id.clone();
-        footprint.pads.into_iter().map(move |pad| (id.clone(), pad.number, pad.net_membership))
+        footprint.pads.into_iter().map(move |pad| (id.clone(), pad.number))
     });
-    let mut marked: Vec<_> =
-        pads.filter(|(footprint, number, net)| ends.contains(footprint, number, *net)).map(|(footprint, number, _)| (footprint, number)).collect();
+    let mut marked: Vec<_> = pads.filter(|(footprint, number)| ends.contains(footprint, number)).collect();
     marked.sort();
     marked
 }
