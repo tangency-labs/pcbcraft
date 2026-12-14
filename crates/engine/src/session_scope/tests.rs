@@ -193,7 +193,8 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | crate::INSPECT_VARIANTS
             | crate::buses::INSPECT
             | crate::schematic::sheet_inspect::INSPECT_SHEET
-            | crate::BOM => json!({}),
+            | crate::BOM
+            | crate::COMPARE_BOM => json!({}),
             crate::EXPORT_BOM => json!({"format":"xlsx","grouped":true}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
             clipboard_text::OUTLINE => json!({"text":"0,0\n10,0\n10,10","units":"mm","closed":true,"expected_revision":revision}),
@@ -236,6 +237,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             CANCEL_UPDATE | CANCEL_BOARD_SETUP_PREVIEW => continue, // Tested with their corresponding preview.
+            board::matching_objects::FIND_MATCHING => {
+                // A read: this fixture has no copper or placed footprint to compare with, so both
+                // hosts give the same lookup failure. The successful runs are in the module's tests.
+                let params = json!({"board":board,"object":"footprint-999","properties":["side"]});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::back_annotation::PREVIEW_REFERENCE_RENAME => {
                 // A read: this fixture has no placed footprint, so both hosts must give the same
                 // lookup failure, never a scope refusal. The successful read-only preview is in
@@ -261,6 +273,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             board::circular_guide::INSPECT_GUIDES => json!({"board":board}),
+            crate::page_references::LIST => json!({}),
             board::class_rules::ROUTE_RULES => json!({"at":{"x_nm":0,"y_nm":0},"layer":layer}),
             board::region::INSPECT_REGION => {
                 json!({"bounds":{"min":{"x_nm":-100_000_000,"y_nm":-100_000_000},"max":{"x_nm":100_000_000,"y_nm":100_000_000}},"layer":layer})

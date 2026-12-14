@@ -789,7 +789,7 @@ fn a_reopened_preferences_dropdown_takes_the_new_pick() {
     let option = h.query_all_by_label("Other views follow primary").last().unwrap().rect().center();
     same_frame_click(&mut h, option);
     assert_eq!(h.state().preferences.selection_follow, SelectionFollow::SecondaryFollowsPrimary);
-    let search = h.get_by_label("Search settings").rect().center();
+    let search = h.get_by_label("Search preferences").rect().center();
     same_frame_click(&mut h, search);
     let at = dropdown(&h);
     same_frame_click(&mut h, at);

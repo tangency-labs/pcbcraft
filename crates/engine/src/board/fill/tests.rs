@@ -2080,6 +2080,55 @@ fn minimum_width_drops_an_island_that_vanishes() {
     assert_eq!(gone.bounds_nm, [3_000_000., 0., 6_000_000., 50_000.]);
 }
 
+/// A pour with more edges than one kernel operation holds still gets its minimum width: the
+/// 50 µm strip between each pair of holes goes, and nothing else changes (#855).
+#[test]
+fn minimum_width_handles_more_edges_than_one_operation_holds() {
+    // 1200 holes of 8 edges: one kernel operation takes 1024 loops and 8192 edges.
+    const PITCH: i64 = 1_000_000;
+    let [columns, rows] = [40, 30];
+    let pair = |index: i64| {
+        let (x, y) = ((index % columns + 1) * PITCH, (index / columns + 1) * PITCH);
+        square(x, y, 300_000).boolean(&square(x + 350_000, y, 300_000), Operation::Union).unwrap()
+    };
+    let pairs: Vec<_> = (0..columns * rows).map(pair).collect();
+    let sheet = rectangle(0, 0, (columns + 2) * PITCH, (rows + 2) * PITCH);
+    let material = sheet.subtract_independent_enclosed(&pairs).unwrap().unwrap();
+    let (islands, removed) = open_to_width(&material, 100_000, None).unwrap();
+    assert!(removed.is_empty());
+    let [island] = islands.as_slice() else { panic!("{} islands", islands.len()) };
+    let lost = (material.area().unwrap().value_nm2 - island.area().unwrap().value_nm2) / pairs.len() as f64;
+    // A disc still reaches a little way into both ends of a strip.
+    assert!(lost > 50_000. * 280_000. && lost < 50_000. * 300_000. + 1e7, "{lost}");
+    assert_eq!(island.contains([PITCH + 325_000, PITCH + 150_000]).unwrap(), Some(false));
+    assert_eq!(island.contains([PITCH + 325_000, PITCH + 400_000]).unwrap(), Some(true));
+}
+
+/// Opening an island in parts gives what opening it whole gives, with copper caught between
+/// holes kept as an island of its own.
+#[test]
+fn minimum_width_gives_the_same_in_parts_as_whole() {
+    let cuts = [
+        // A ring of four walls around a 1 mm island, with 40 µm of copper at each corner.
+        rectangle(2_000_000, 2_000_000, 1_400_000, 200_000),
+        rectangle(2_000_000, 3_240_000, 1_400_000, 200_000),
+        rectangle(2_000_000, 2_240_000, 200_000, 960_000),
+        rectangle(3_200_000, 2_240_000, 200_000, 960_000),
+        // One hole near the edge and one far from everything.
+        Regions::circle([5_000_000, 350_000], 600_000).unwrap(),
+        Regions::circle([6_000_000, 5_000_000], 600_000).unwrap(),
+    ];
+    let material = cuts.iter().fold(square(0, 0, 8_000_000), |sheet, cut| clip(&sheet, cut, Operation::Difference).unwrap());
+    let radius = 49_999;
+    let Ok(whole) = open_island(&material, radius, None) else { panic!("the whole island opens") };
+    let parts = open_in_parts(&material, radius, None).unwrap().expect("the island has separate parts");
+    assert_eq!((whole.region_count(), parts.region_count()), (2, 2));
+    for operation in [(&whole, &parts), (&parts, &whole)] {
+        let rest = clip(operation.0, operation.1, Operation::Difference).unwrap();
+        assert!(rest.area().unwrap().value_nm2 < 100., "{:?}", rest.area());
+    }
+}
+
 /// A width of 0 returns the islands exactly as filled, so the default changes no fill.
 #[test]
 fn minimum_width_of_zero_changes_nothing() {

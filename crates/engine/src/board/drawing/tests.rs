@@ -935,3 +935,33 @@ fn a_code_that_grows_past_the_coordinate_limit_keeps_its_original_ink_and_gerber
     assert_eq!(view.drawing_code_ink(&drawing), drawing.code_ink());
     assert_eq!(top_silkscreen(view), original);
 }
+
+/// A code decides the board format whether it is saved before or after a drawing with arcs.
+#[test]
+fn a_code_beside_an_arc_saves_in_either_order() {
+    let mut s = session(true, false);
+    let layer = edge(&s);
+    let p = |x_nm, y_nm| json!({"x_nm":x_nm,"y_nm":y_nm});
+    s.apply(
+        ADD_DRAWING,
+        &json!({"layer":layer,"points":[p(5_000_000, 0),p(0, 5_000_000)],"arcs":[{"edge":0,"center":p(0, 0),"direction":"clockwise"}],
+            "closed":false,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    add_code(&mut s, "A1");
+    let mut first = BTreeSet::new();
+    for _ in 0..2 {
+        let mut project = (*s.snapshot().unwrap()).clone();
+        let items = &mut std::sync::Arc::make_mut(&mut project.board).drawings.as_mut().unwrap().items;
+        let [one, two] = &mut items[..] else { panic!("two drawings") };
+        std::mem::swap(&mut one.id, &mut two.id);
+        items.sort_by_key(|drawing| drawing.id);
+        first.insert(items[0].code.is_some());
+        s.open_snapshot(std::sync::Arc::new(project));
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        let board: Value = serde_json::from_slice(&saved[&crate::persistence::test_board_path(&saved)]).unwrap();
+        assert_eq!(board["format"], "pcbcraft-board/91");
+        assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    }
+    assert_eq!(first.len(), 2, "both orders were saved");
+}

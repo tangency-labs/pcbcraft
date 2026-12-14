@@ -1872,7 +1872,7 @@ fn a_eco_compat_exact_base_command_contracts() {
     crate::command_api::check_snapshot(&current, "commands", &described, crate::command_api::COMMAND_API_VERSION).unwrap();
     let arms = current["commands"][PREVIEW]["params"]["properties"]["intent"]["oneOf"].as_array().unwrap();
     let mut seen = std::collections::BTreeSet::new();
-    assert_eq!(arms.len(), 17);
+    assert_eq!(arms.len(), 18);
     for arm in arms {
         let id = arm["properties"]["command"]["const"].as_str().unwrap();
         assert!(seen.insert(id));
@@ -2052,6 +2052,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::part_instances::SET_FIELDS => {
                 let row = props["edits"]["items"]["properties"].as_object_mut().unwrap();
                 assert_eq!(row.remove("tolerance"), Some(json!({"type": "string", "maxLength": 2048})));
+                // Optional ranked alternate parts (#1377).
+                assert_eq!(row.remove("alternates"), Some(crate::part_instances::alternates::schema()));
             }
             // Optional copper layer list of a zone on several layers (#1062). Creation takes
             // exactly one of `layer` or `layers`, so `layer` is no longer required there; editing
