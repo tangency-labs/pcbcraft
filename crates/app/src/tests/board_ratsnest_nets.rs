@@ -1000,7 +1000,15 @@ fn route_from_coincident_bottom_pad_updates_only_the_snapped_net() {
         assert!(h.state().message.is_none(), "{:?}", h.state().message);
     }
     h.run();
+    click(&mut h, "Expand Board layers");
     click(&mut h, "Set active layer Bottom");
+    // Only the back net is visible: recomputing the front net would leave its airwire on screen.
+    let front = ratsnest_nets(&mut h).into_iter().find(|row| row.1 == "NA").unwrap().0;
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_ratsnest_net", &json!({"view":view,"action":"hide","net":front})).unwrap();
+    h.run();
+    assert_eq!(airwires(&h).len(), 1);
     let fps = footprints(&h);
     let pad = |i: usize| fps[i].pads.iter().find(|p| p.number == "2").unwrap();
     assert_eq!(pad(0).center, pad(2).center);
@@ -1019,7 +1027,7 @@ fn route_from_coincident_bottom_pad_updates_only_the_snapped_net() {
     );
     h.hover_at(end);
     h.run_steps(60);
-    assert_eq!(airwires(&h).len(), 1);
+    assert!(airwires(&h).is_empty());
 }
 
 /// Board branches use the same active layer and net highlight as the PCB panels.
