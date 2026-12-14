@@ -140,7 +140,8 @@ impl Applied {
         let largest = |property| values(property).map(|values| values.into_iter().max().unwrap_or_default());
         let smallest = |property| values(property).map(|values| values.into_iter().min().unwrap_or_default());
         let (diameters, drills) = ((largest(MinViaDiameterNm)?, smallest(MaxViaDiameterNm)?), (largest(MinViaDrillNm)?, smallest(MaxViaDrillNm)?));
-        let ring = 2 * largest(MinAnnularRingNm)?;
+        // Without a ring the drill must still be smaller than the via.
+        let ring = (2 * largest(MinAnnularRingNm)?).max(1);
         let unshared = |what: &str, (least, most): (i64, i64)| {
             CommandError::InvalidParams(format!(
                 "the net classes of these nets share no via {what}: one needs at least {least} nm and another allows at most {most} nm"
