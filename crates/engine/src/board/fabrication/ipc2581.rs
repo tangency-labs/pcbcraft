@@ -527,7 +527,7 @@ impl BoardView<'_> {
         };
         let step = file_part(self.name());
         let lines = bom_lines(&rows);
-        let numbers = PartNumbers::new(&lines);
+        let numbers = PartNumbers::new(lines);
         let has_bom = !rows.is_empty() || !sheet.components.is_empty();
         let bom_name = format!("{stem}-BOM");
 
@@ -555,7 +555,7 @@ impl BoardView<'_> {
         for _ in 0..3 {
             xml.close();
         }
-        let bom_lines = if has_bom { sheet.bom(&mut xml, &bom_name, &step, &stem, &lines, &numbers, &mut findings) } else { 0 };
+        let bom_lines = if has_bom { sheet.bom(&mut xml, &bom_name, &step, &stem, &numbers, &mut findings) } else { 0 };
         xml.open("Ecad", &[("name", &qualified(&project.name, "Board"))]);
         xml.open("CadHeader", &[("units", "MILLIMETER")]);
         let specs = sheet.specs(&mut xml, &dielectrics);
@@ -613,35 +613,36 @@ fn bom_lines(rows: &[BomRow]) -> Vec<Vec<&BomRow>> {
 }
 
 /// The ID of every part in the file, shared by the bill of materials and the placements.
-struct PartNumbers {
-    /// One ID for each line of the bill of materials, in line order.
-    lines: Vec<String>,
+struct PartNumbers<'a> {
+    /// The lines of the bill of materials, each with its ID.
+    lines: Vec<(String, Vec<&'a BomRow>)>,
     /// The ID of the entry that lists the placed parts outside the bill of materials.
     excluded: String,
     /// The line of each schematic part in the bill of materials, by its ordinal.
     line_of: BTreeMap<u64, usize>,
 }
 
-impl PartNumbers {
+impl<'a> PartNumbers<'a> {
     /// Name each line by its MPN, or by its value and footprint without one. A name the format
     /// cannot hold is changed, and a taken one gets a suffix.
-    fn new(lines: &[Vec<&BomRow>]) -> Self {
+    fn new(lines: Vec<Vec<&'a BomRow>>) -> Self {
         let mut names = Names::default();
         let mut line_of = BTreeMap::new();
         let mut numbers = Vec::with_capacity(lines.len());
-        for (index, line) in lines.iter().enumerate() {
+        for (index, line) in lines.into_iter().enumerate() {
             let cell =
                 |header: &str| line.first().and_then(|row| row.cells.iter().find(|(name, _)| name == header)).map_or("", |(_, value)| value.as_str());
             let wanted = if cell("MPN").is_empty() { format!("{} {}", cell("Value"), cell("Footprint")) } else { cell("MPN").to_owned() };
-            numbers.push(names.allocate(wanted.trim(), "Part"));
             line_of.extend(line.iter().map(|row| (row.ordinal, index)));
+            let number = names.allocate(wanted.trim(), "Part");
+            numbers.push((number, line));
         }
         Self { lines: numbers, excluded: names.allocate("Not in the bill of materials", "Part"), line_of }
     }
 
     /// The ID of the bill of materials entry that lists the part with this ordinal.
     fn of(&self, ordinal: u64) -> &str {
-        self.line_of.get(&ordinal).and_then(|&line| self.lines.get(line)).unwrap_or(&self.excluded)
+        self.line_of.get(&ordinal).and_then(|&line| self.lines.get(line)).map_or(&self.excluded, |(number, _)| number)
     }
 }
 
@@ -708,16 +709,7 @@ impl<'a> Sheet<'a> {
 
     /// Write the bill of materials: one line per group, then the placed parts it excludes, which
     /// the format still needs listed. Returns the number of lines.
-    fn bom(
-        &self,
-        xml: &mut Xml,
-        name: &str,
-        step: &str,
-        assembly: &str,
-        lines: &[Vec<&BomRow>],
-        numbers: &PartNumbers,
-        findings: &mut Vec<Value>,
-    ) -> usize {
+    fn bom(&self, xml: &mut Xml, name: &str, step: &str, assembly: &str, numbers: &PartNumbers<'_>, findings: &mut Vec<Value>) -> usize {
         let placed: BTreeMap<_, _> = self.components.iter().map(|component| (component.placement.component, component)).collect();
         // Parts of the BOM without a placement still need a reference of their own.
         let mut names = Names(self.references.values().cloned().collect());
@@ -727,7 +719,7 @@ impl<'a> Sheet<'a> {
         xml.close();
         let mut listed = BTreeSet::new();
         let mut unplaced = 0;
-        for (line, number) in lines.iter().zip(&numbers.lines) {
+        for (number, line) in &numbers.lines {
             let Some(first) = line.first() else { continue };
             let cell = |header: &str| first.cells.iter().find(|(name, _)| name == header).map_or("", |(_, value)| value.as_str());
             let quantity = line.iter().filter(|row| row.fitted).count().to_string();
@@ -775,7 +767,7 @@ impl<'a> Sheet<'a> {
             count,
             format!("{count} placed parts are excluded from the bill of materials and are listed with quantity 0."),
         );
-        lines.len() + usize::from(count > 0)
+        numbers.lines.len() + usize::from(count > 0)
     }
 
     /// The BOM entry of one placed part.
@@ -961,7 +953,7 @@ impl<'a> Sheet<'a> {
     }
 
     /// Write the placed parts. Each has the ID of the bill of materials entry that lists it.
-    fn components(&self, xml: &mut Xml, numbers: &PartNumbers) {
+    fn components(&self, xml: &mut Xml, numbers: &PartNumbers<'_>) {
         for component in &self.components {
             let (placement, package) = (component.placement, &self.packages[component.package]);
             let mount = if package.definition.pads.is_empty() {
