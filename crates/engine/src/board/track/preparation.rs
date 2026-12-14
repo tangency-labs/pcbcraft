@@ -714,7 +714,8 @@ impl CopperEditJob {
                 Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Track obstacle preparation failed.".into())),
             };
             let Some(query) = query else { return Ok(false) };
-            self.merge = Some(merge::Planner::straighten(source.snapshot.clone(), source.target(), query, self.params.clone()));
+            self.merge =
+                Some(merge::Planner::straighten(source.snapshot.clone(), source.target(), query, self.params.clone(), self.canceled.clone()));
             return Ok(false);
         }
         let planner = self.merge.get_or_insert_with(|| {

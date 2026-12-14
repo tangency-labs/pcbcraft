@@ -7,7 +7,8 @@
 //! fewer corners, and clear of everything else. It repeats over all selected routes until none
 //! can improve, so running the command again changes nothing.
 //!
-//! Other nets and parts never move. Locked tracks, differential pairs and length-matched nets
+//! Other nets and parts never move. When new copper crosses a zone, the zones are filled with it
+//! and a route that would separate pads or vias the copper joined before stays as it is. Locked tracks, differential pairs and length-matched nets
 //! are left alone and reported.
 use super::{
     chains::{Chain, Chains},
@@ -17,6 +18,7 @@ use super::{
 use crate::board::{
     clearance::{ClearanceQuery, ObjectKind, index::Tree},
     drc::Outline,
+    fill::Fill,
     footprint_rule_area::Restriction,
     route::elbow,
     route_length::signal_path::PlacedFootprints,
@@ -24,6 +26,10 @@ use crate::board::{
     work::yield_unit,
 };
 use crate::nets::ClassTarget;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// Remove needless corners and detours of selected tracks or of one net, in one undo step.
 pub const STRAIGHTEN_TRACKS: &str = "pcb.straighten_tracks";
@@ -39,6 +45,9 @@ const SAME_LENGTH_NM: f64 = 2.;
 /// Rounds over all selected routes. Each round only shortens routes or drops corners, and a
 /// later round is only needed where one route made room for another.
 const MAX_ROUNDS: usize = 16;
+/// Added to a zone's clearance when asking whether a path changes its fill; more than the fill
+/// itself adds. A larger value only fills zones that did not change.
+const FILL_RESERVE_NM: i64 = 1_000;
 
 /// One segment of a route's current shape.
 #[derive(Clone, Copy, Debug)]
@@ -160,14 +169,25 @@ fn joins_openly(route: &Route, leg: [Point; 2], other: [Point; 2]) -> bool {
     })
 }
 
+/// A copper zone that its net's state lets fill.
+struct Area {
+    /// Its position in [`BoardView::zones`].
+    zone: usize,
+    /// The accepted nets its copper belongs to; none when no accepted net is left of its net.
+    nets: Vec<usize>,
+    /// The outline and the holes, as lines without width.
+    edges: Vec<PadContour>,
+    /// The clearance the zone keeps to other copper.
+    clearance_nm: i64,
+}
+
 /// The routes' surroundings: the board as saved, with the changed routes in their new shape.
 struct Scene<'a> {
     query: &'a ClearanceQuery,
     chains: &'a Chains,
     outline: Outline,
     rules: crate::board::rules::Values,
-    /// Outline edges of each copper zone, with its layers and net.
-    zones: Vec<(Vec<Uuid>, usize, Vec<PadContour>)>,
+    zones: Vec<Area>,
     view: BoardView<'a>,
     placed: Placed,
 }
@@ -286,10 +306,12 @@ impl Scene<'_> {
                 continue;
             }
             let same = !nets.is_empty() && nets == theirs;
-            let met = same && self.chains.contact(unit, other);
+            // As for stationary copper: a contact from before may stay, also without a net.
+            let met = nets == theirs && self.chains.contact(unit, other);
             for pair in routes[at].points.windows(2).filter(|pair| !apart(around, bounds(pair), wide)) {
                 let gap = contour.gap(&PadContour::capsule(pair[0], pair[1], record.width_nm as f64 / 2.));
-                if if same { gap <= 0. && !(met && joins_openly(route, leg, [pair[0], pair[1]])) } else { gap <= 0. || gap < clearance } {
+                let close = gap <= 0. || (!same && gap < clearance);
+                if close && !(gap <= 0. && met && joins_openly(route, leg, [pair[0], pair[1]])) {
                     return Ok(false);
                 }
             }
@@ -300,18 +322,31 @@ impl Scene<'_> {
     /// Whether this copper touches the outline or the area of a zone of its own net. Copper of
     /// other nets can divide such a zone, and then this route can be what joins the parts.
     fn reaches_own_zone(&self, source: usize, points: &[Point]) -> bool {
-        let track = &self.chains.tracks[&source];
         let nets = &self.query.objects()[source].intended_nets;
-        let zones = self.view.zones();
-        self.zones.iter().enumerate().filter(|(_, (layers, net, _))| layers.contains(&track.layer) && nets.contains(net)).any(
-            |(index, (_, _, edges))| {
-                points.iter().any(|&at| zones[index].contains(at))
-                    || points.windows(2).any(|leg| {
-                        let contour = PadContour::capsule(leg[0], leg[1], track.width_nm as f64 / 2.);
-                        edges.iter().any(|edge| contour.gap(edge) <= 0.)
-                    })
-            },
-        )
+        self.zones.iter().filter(|area| area.nets.iter().any(|net| nets.contains(net))).any(|area| self.reaches(area, source, points, 0))
+    }
+
+    /// Whether a path in the layer and width of `source` comes within `margin_nm` of a zone's area.
+    fn reaches(&self, area: &Area, source: usize, points: &[Point], margin_nm: i64) -> bool {
+        let track = &self.chains.tracks[&source];
+        let zone = &self.view.zones()[area.zone];
+        zone.layers.contains(&track.layer)
+            && (points.iter().any(|&at| zone.contains(at))
+                || points.windows(2).any(|leg| {
+                    let contour = PadContour::capsule(leg[0], leg[1], track.width_nm as f64 / 2. + margin_nm as f64);
+                    area.edges.iter().any(|edge| contour.gap(edge) <= 0.)
+                }))
+    }
+
+    /// Whether the new legs of a route change the fill of any zone.
+    fn cuts_a_zone(&self, route: &Route) -> bool {
+        route.legs.iter().zip(route.points.windows(2)).filter(|(leg, _)| leg.new).any(|(leg, ends)| {
+            let nets = &self.query.objects()[leg.source].intended_nets;
+            self.zones.iter().any(|area| {
+                let margin = area.clearance_nm.max(self.query.membership_clearance(nets, &area.nets)) + FILL_RESERVE_NM;
+                self.reaches(area, leg.source, ends, margin)
+            })
+        })
     }
 
     /// Try to replace the points `from..=to` of one route with a shorter or plainer path.
@@ -335,9 +370,13 @@ impl Scene<'_> {
             let mut points = route.points[..from].to_vec();
             points.extend_from_slice(&path);
             points.extend_from_slice(&route.points[to + 1..]);
-            // No turn sharper than 90° that the route did not have.
-            let sharp = |points: &[Point]| points.windows(3).filter(|p| dot(p[0], p[1], p[1], p[2]) < 0.).count();
-            if sharp(&points) > sharp(&route.points) || self.reaches_own_zone(source, &path) {
+            // No turn sharper than 90° where the new path meets the rest, unless it was there
+            // already. The new path itself turns by 45° at most.
+            let sharp =
+                |points: &[Point], at: usize| at > 0 && at + 1 < points.len() && dot(points[at - 1], points[at], points[at], points[at + 1]) < 0.;
+            let end = from + path.len() - 1;
+            let sharper = (sharp(&points, from) && !sharp(&route.points, from)) || (sharp(&points, end) && !sharp(&route.points, to));
+            if sharper || self.reaches_own_zone(source, &path) {
                 continue;
             }
             let mut clear = true;
@@ -368,6 +407,8 @@ async fn straighten(scene: &Scene<'_>, routes: &mut [Route], changed: &mut BTree
         }
         let mut found = None;
         for to in (from + 2..=reach).rev() {
+            // Most pairs are refused before any check that yields, so a long route stays cancellable.
+            yield_unit().await;
             if let Some(path) = scene.improve(routes, changed, index, (from, to)).await? {
                 found = Some((to, path));
                 break;
@@ -401,6 +442,8 @@ enum Skip {
     LengthMatched,
     /// The track touches a zone of its own net.
     OwnZone,
+    /// The shorter route would cut a zone so that it no longer joins what it joined before.
+    DividesZone,
     /// The track is part of a loop or of a route too long to check.
     Unsupported,
 }
@@ -413,8 +456,41 @@ impl Skip {
             Self::DifferentialPair => "differential_pair",
             Self::LengthMatched => "length_matched",
             Self::OwnZone => "own_zone",
+            Self::DividesZone => "divides_zone",
             Self::Unsupported => "unsupported_route",
         }
+    }
+}
+
+/// The accepted board nets that hold copper of each persistent net.
+struct Accepted(BTreeMap<Uuid, BTreeSet<usize>>);
+
+impl Accepted {
+    /// Match nets by the pins they share, so a net stays known while a schematic change to it waits
+    /// for Update PCB. A net can then have several accepted nets, or none.
+    fn new(project: &Project) -> Result<Self, CommandError> {
+        let mut nets: BTreeMap<Uuid, BTreeSet<usize>> = BTreeMap::new();
+        if let Some(baseline) = &project.board.baseline {
+            let current = project.persistent_terminal_nets()?;
+            for ((component, pin), index) in baseline.terminal_net_index() {
+                if let Some(&net) = current.get(&(component, pin.to_owned())) {
+                    nets.entry(net).or_default().insert(index);
+                }
+            }
+        }
+        for (net, index) in project.board_intent_memberships().ids {
+            nets.entry(net).or_default().insert(index);
+        }
+        Ok(Self(nets))
+    }
+
+    /// Every accepted net index of `net`; empty when it has no copper on the board.
+    fn of(&self, project: &Project, view: BoardView<'_>, net: Uuid) -> Vec<usize> {
+        let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net };
+        let resolved = crate::board::power::resolve_net_membership(project, view, &target).ok().map(|(membership, _)| membership);
+        let mut nets = self.0.get(&net).cloned().unwrap_or_default();
+        nets.extend(resolved);
+        nets.into_iter().collect()
     }
 }
 
@@ -433,14 +509,11 @@ impl Reserved {
     /// `Unavailable` naming the group when a signal path in it can no longer be followed, because an
     /// end pad is gone or no series parts join the pads. Its copper is then unknown, so nothing on
     /// the board can be straightened safely.
-    fn new(project: &Project, view: BoardView<'_>, query: &ClearanceQuery) -> Result<Self, CommandError> {
+    fn new(project: &Project, view: BoardView<'_>, query: &ClearanceQuery, accepted: &Accepted) -> Result<Self, CommandError> {
         use crate::board::matching_groups::Member;
-        let membership = |net: Uuid| {
-            let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net };
-            crate::board::power::resolve_net_membership(project, view, &target).ok().map(|(membership, _)| membership)
-        };
+        let membership = |net: Uuid| accepted.of(project, view, net);
         let mut reserved = Self::default();
-        reserved.pairs.extend(project.differential_pairs().iter().flat_map(|pair| [pair.positive, pair.negative]).filter_map(membership));
+        reserved.pairs.extend(project.differential_pairs().iter().flat_map(|pair| [pair.positive, pair.negative]).flat_map(membership));
         // Each distinct member once, with the name of the first group that holds it.
         let mut members: BTreeMap<Member, &str> = BTreeMap::new();
         for group in &project.board.matching_groups {
@@ -569,28 +642,142 @@ fn records(chains: &Chains, route: &Route) -> Result<Records, CommandError> {
     Ok(result)
 }
 
+/// The records a plan changes, and the net totals before and after it.
+struct Edit {
+    nets: BTreeMap<Option<String>, (Totals, Totals)>,
+    removed: BTreeSet<Uuid>,
+    kept: BTreeMap<Uuid, Track>,
+    /// New tracks, each with the original whose net it inherits.
+    fresh: Vec<(Track, Uuid)>,
+}
+
+impl Edit {
+    /// Compare the planned routes with the tracks they come from.
+    async fn new(view: BoardView<'_>, query: &ClearanceQuery, chains: &Chains, routes: &[Route]) -> Result<Self, CommandError> {
+        let mut edit = Self { nets: BTreeMap::new(), removed: BTreeSet::new(), kept: BTreeMap::new(), fresh: Vec::new() };
+        for route in routes {
+            yield_unit().await;
+            let members = &chains.units[&route.unit].members;
+            let stored = || members.iter().map(|member| chains.tracks[&member.0].clone());
+            let (before, after) = edit.nets.entry(query.objects()[route.unit].net.clone()).or_default();
+            before.0.extend(stored());
+            if !route.changed {
+                after.0.extend(stored());
+                continue;
+            }
+            let records = records(chains, route)?;
+            after.0.extend(records.kept.iter().chain(records.fresh.iter().map(|(track, _)| track)).cloned());
+            edit.removed.extend(members.iter().map(|member| chains.tracks[&member.0].id));
+            for track in records.kept {
+                edit.removed.remove(&track.id);
+                if view.tracks().binary_search_by_key(&track.id, |track| track.id).is_ok_and(|index| view.tracks()[index] != track) {
+                    edit.kept.insert(track.id, track);
+                }
+            }
+            edit.fresh.extend(records.fresh);
+        }
+        Ok(edit)
+    }
+
+    /// The project with this edit, checked as a saved board is.
+    async fn applied(&self, project: &Project) -> Result<Project, CommandError> {
+        let mut tracks = Vec::with_capacity(project.board.tracks.len());
+        for track in &project.board.tracks {
+            yield_unit().await;
+            if !self.removed.contains(&track.id) {
+                tracks.push(self.kept.get(&track.id).unwrap_or(track).clone());
+            }
+        }
+        let origins: BTreeMap<Uuid, Uuid> = self.fresh.iter().map(|(track, original)| (track.id, *original)).collect();
+        tracks.extend(self.fresh.iter().map(|(track, _)| track.clone()));
+        let mut vias = project.board.vias.clone();
+        validate(project, &mut tracks, &mut vias).map_err(CommandError::InvalidParams)?;
+        let mut next = project.clone();
+        let board = Arc::make_mut(&mut next.board);
+        board.tracks = tracks;
+        board.vias = vias;
+        if let Some(nets) = board.local_nets.with_track_fragments(&origins) {
+            board.local_nets = Arc::new(nets);
+        }
+        protect_locked(project, &next)?;
+        Ok(next)
+    }
+}
+
+/// Whether all pads and vias that `before` joins are still joined in `after`.
+fn still_joined(before: &Copper, after: &Copper) -> bool {
+    let mut islands = BTreeMap::new();
+    let mut keeps = |island: usize, now: Option<&usize>| now.is_some_and(|now| islands.entry(island).or_insert(*now) == now);
+    before.pads.iter().all(|(pad, &island)| keeps(island, after.pads.get(pad)))
+        && before.vias.iter().all(|(via, &island)| keeps(island, after.vias.get(via)))
+}
+
+/// Whether the zones, filled around the copper of `next`, join everything they join now. A board
+/// whose zones cannot be filled shows nothing, so it counts as a loss. `before` keeps the current
+/// fill for the next call.
+///
+/// # Errors
+/// `Unavailable` when the job is canceled, which the fill samples while it runs.
+fn zones_still_join(view: BoardView<'_>, next: &Project, before: &mut Option<Arc<Fill>>, canceled: &AtomicBool) -> Result<bool, CommandError> {
+    let fill = |view: BoardView<'_>| crate::board::fill::compute_cancellable(view, Some(canceled), &mut |_| {});
+    if before.is_none() {
+        *before = match view.filled_zones() {
+            Some(Ok(current)) => Some(current),
+            _ => fill(view).ok(),
+        };
+    }
+    let after = match (&before, next.board_view(view.target)) {
+        (Some(_), Some(next)) => fill(next).ok(),
+        _ => None,
+    };
+    if canceled.load(Ordering::Acquire) {
+        return Err(CommandError::Unavailable("Straightening was canceled.".into()));
+    }
+    Ok(before.as_ref().zip(after.as_ref()).is_some_and(|(before, after)| still_joined(&before.copper, &after.copper)))
+}
+
 /// Plan the straightening of the addressed tracks on one board snapshot and, unless nothing
 /// improves, build the board with the new tracks. A preview builds it too, so that it is refused
 /// when applying it would be. Nothing is published here.
-pub(super) async fn prepare(project: &Project, target: BoardTarget, query: &ClearanceQuery, params: &Value) -> Result<PreparedMerge, CommandError> {
+///
+/// When new copper crosses a zone and the filled zones no longer join what they joined, the routes
+/// that cross one are left alone and the rest is planned again.
+///
+/// # Errors
+/// `InvalidParams` for a selection that names no track, `Unavailable` when protected copper can't be
+/// resolved or the job is canceled, and `CapExceeded` when the report is too large.
+pub(super) async fn prepare(
+    project: &Project,
+    target: BoardTarget,
+    query: &ClearanceQuery,
+    params: &Value,
+    canceled: &AtomicBool,
+) -> Result<PreparedMerge, CommandError> {
     let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let chains = super::chains::capture(query).await?;
+    let rules = query.authority().rules().values;
+    let accepted = Accepted::new(project)?;
     let mut zones = Vec::new();
-    for zone in view.zones() {
+    for (index, zone) in view.zones().iter().enumerate() {
         yield_unit().await;
-        let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: zone.net };
-        // A zone whose net is gone connects nothing.
-        let net = crate::board::power::resolve_net_membership(project, view, &target).map_or(usize::MAX, |(net, _)| net);
+        // A zone whose net is gone is not filled, so it connects nothing.
+        if project.zone_net_state(zone.net) != "active" {
+            continue;
+        }
         let rings = std::iter::once(&zone.points).chain(&zone.holes);
         let edges = rings.flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1))).map(|(a, b)| PadContour::capsule(*a, *b, 0.));
-        zones.push((zone.layers.clone(), net, edges.collect()));
+        zones.push(Area {
+            zone: index,
+            nets: accepted.of(project, view, zone.net),
+            edges: edges.collect(),
+            clearance_nm: zone.options.clearance_nm.unwrap_or_default().max(rules.clearance_nm),
+        });
     }
-    let rules = query.authority().rules().values;
     let mut scene = Scene { query, chains: &chains, outline: view.outline_edges(), rules, zones, view, placed: Placed::default() };
 
     let mut skipped: BTreeMap<Skip, Vec<Uuid>> = BTreeMap::new();
     let mut selected = BTreeSet::new();
-    let reserved = Reserved::new(project, view, query)?;
+    let reserved = Reserved::new(project, view, query, &accepted)?;
     for index in addressed(project, view, query, &chains, params)? {
         yield_unit().await;
         let track = &chains.tracks[&index];
@@ -605,53 +792,49 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, query: &Clea
             }
         }
     }
-    let units: BTreeSet<usize> = selected.iter().map(|&index| chains.owner[index]).collect();
-    let mut routes: Vec<Route> = units.into_iter().filter_map(|unit| Route::new(&chains, unit, &selected)).collect();
 
-    scene.placed = Placed::new(&routes, &chains, query);
-
-    let net_of = |route: &Route| query.objects()[route.unit].net.clone();
-    let stored = |route: &Route| chains.units[&route.unit].members.iter().map(|member| chains.tracks[&member.0].clone());
-    let mut nets: BTreeMap<Option<String>, (Totals, Totals)> = BTreeMap::new();
-    for route in &routes {
-        nets.entry(net_of(route)).or_default().0.0.extend(stored(route));
-    }
-    let mut changed = BTreeMap::new();
-    for _ in 0..MAX_ROUNDS {
-        let mut any = false;
-        for index in 0..routes.len() {
-            any |= straighten(&scene, &mut routes, &mut changed, index).await?;
-        }
-        if !any {
-            break;
-        }
-    }
-
-    let dry_run = params["dry_run"].as_bool() == Some(true);
-    let (mut removed, mut kept, mut fresh) = (BTreeSet::new(), BTreeMap::new(), Vec::new());
-    for route in &routes {
-        yield_unit().await;
-        let members = &chains.units[&route.unit].members;
-        if !route.changed {
-            nets.entry(net_of(route)).or_default().1.0.extend(stored(route));
-            continue;
-        }
-        let records = records(&chains, route)?;
-        nets.entry(net_of(route)).or_default().1.0.extend(records.kept.iter().chain(records.fresh.iter().map(|(track, _)| track)).cloned());
-        removed.extend(members.iter().map(|member| chains.tracks[&member.0].id));
-        for track in records.kept {
-            removed.remove(&track.id);
-            if view.tracks().binary_search_by_key(&track.id, |track| track.id).is_ok_and(|index| view.tracks()[index] != track) {
-                kept.insert(track.id, track);
+    let mut before = None;
+    // Every pass leaves out at least one more route than the last.
+    let (edit, candidate) = loop {
+        let units: BTreeSet<usize> = selected.iter().map(|&index| chains.owner[index]).collect();
+        let mut routes: Vec<Route> = units.into_iter().filter_map(|unit| Route::new(&chains, unit, &selected)).collect();
+        scene.placed = Placed::new(&routes, &chains, query);
+        let mut changed = BTreeMap::new();
+        for _ in 0..MAX_ROUNDS {
+            let mut any = false;
+            for index in 0..routes.len() {
+                any |= straighten(&scene, &mut routes, &mut changed, index).await?;
+            }
+            if !any {
+                break;
             }
         }
-        fresh.extend(records.fresh);
-    }
+        let edit = Edit::new(view, query, &chains, &routes).await?;
+        if changed.is_empty() {
+            break (edit, None);
+        }
+        let next = edit.applied(project).await?;
+        let mut cutting = BTreeSet::new();
+        for &index in changed.values() {
+            yield_unit().await;
+            if scene.cuts_a_zone(&routes[index]) {
+                cutting.insert(routes[index].unit);
+            }
+        }
+        if cutting.is_empty() || zones_still_join(view, &next, &mut before, canceled)? {
+            break (edit, Some(next));
+        }
+        let (held, left): (BTreeSet<usize>, _) = selected.into_iter().partition(|&index| cutting.contains(&chains.owner[index]));
+        skipped.entry(Skip::DividesZone).or_default().extend(held.iter().map(|index| chains.tracks[index].id));
+        selected = left;
+    };
+
+    let dry_run = params["dry_run"].as_bool() == Some(true);
     let rows: Vec<Value> =
-        nets.iter().map(|(name, (before, after))| json!({"name": name, "before": before.value(), "after": after.value()})).collect();
+        edit.nets.iter().map(|(name, (before, after))| json!({"name": name, "before": before.value(), "after": after.value()})).collect();
     let skipped: Vec<Value> = skipped.iter().map(|(skip, tracks)| json!({"reason": skip.reason(), "tracks": tracks})).collect();
-    let mut after: Vec<Value> = kept.values().map(Track::inspect).collect();
-    after.extend(fresh.iter().map(|(track, _)| {
+    let mut after: Vec<Value> = edit.kept.values().map(Track::inspect).collect();
+    after.extend(edit.fresh.iter().map(|(track, _)| {
         let mut record = track.inspect();
         if dry_run && let Some(fields) = record.as_object_mut() {
             // The ID is only chosen when the edit is applied.
@@ -659,14 +842,15 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, query: &Clea
         }
         record
     }));
+    let fresh: Vec<Uuid> = edit.fresh.iter().map(|(track, _)| track.id).collect();
     let report = json!({
         "board": target.board,
         "dry_run": dry_run,
-        "changed": !changed.is_empty(),
+        "changed": candidate.is_some(),
         "nets": rows,
-        "removed": removed,
-        "reshaped": kept.keys().collect::<Vec<_>>(),
-        "added": if dry_run { Vec::new() } else { fresh.iter().map(|(track, _)| track.id).collect::<Vec<_>>() },
+        "removed": edit.removed,
+        "reshaped": edit.kept.keys().collect::<Vec<_>>(),
+        "added": if dry_run { &[][..] } else { &fresh[..] },
         "after": after,
         "skipped": skipped,
     });
@@ -676,33 +860,8 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, query: &Clea
     let mut envelope = serde_json::Map::with_capacity(2);
     envelope.insert("revision".into(), json!(query.authority().revision()));
     envelope.insert("straighten_tracks".into(), report);
-    let report = Value::Object(envelope);
-    if changed.is_empty() {
-        return Ok(PreparedMerge { candidate: None, added: BTreeSet::new(), report });
-    }
-
-    let mut added: BTreeSet<Uuid> = kept.keys().copied().collect();
-    let mut tracks = Vec::with_capacity(project.board.tracks.len());
-    for track in &project.board.tracks {
-        yield_unit().await;
-        if !removed.contains(&track.id) {
-            tracks.push(kept.remove(&track.id).unwrap_or_else(|| track.clone()));
-        }
-    }
-    let origins: BTreeMap<Uuid, Uuid> = fresh.iter().map(|(track, original)| (track.id, *original)).collect();
-    added.extend(origins.keys().copied());
-    tracks.extend(fresh.into_iter().map(|(track, _)| track));
-    let mut vias = project.board.vias.clone();
-    validate(project, &mut tracks, &mut vias).map_err(CommandError::InvalidParams)?;
-    let mut next = project.clone();
-    let board = std::sync::Arc::make_mut(&mut next.board);
-    board.tracks = tracks;
-    board.vias = vias;
-    if let Some(nets) = board.local_nets.with_track_fragments(&origins) {
-        board.local_nets = std::sync::Arc::new(nets);
-    }
-    protect_locked(project, &next)?;
-    Ok(PreparedMerge { candidate: Some(next), added, report })
+    let added = if candidate.is_some() { edit.kept.keys().copied().chain(fresh).collect() } else { BTreeSet::new() };
+    Ok(PreparedMerge { candidate, added, report: Value::Object(envelope) })
 }
 
 impl Session {

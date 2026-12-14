@@ -319,3 +319,93 @@ fn the_selection_is_checked() {
     }
     assert_eq!(s.revision(), revision);
 }
+
+/// Route a path like [`route`], in another width.
+fn route_wide(s: &mut Session, points: &[Point]) -> Vec<Uuid> {
+    let tracks = route(s, points);
+    run(s, SET_TRACK_WIDTH, json!({"tracks":tracks,"width_nm":2 * DEFAULT_WIDTH_NM}));
+    tracks
+}
+
+/// Two routes without a net that meet at their ends both get straight in one run, in either
+/// order: the contact they had may stay when the other route has changed as well.
+#[test]
+fn routes_without_a_net_keep_their_join() {
+    let mut s = routed_fixture();
+    let mut tracks = route(&mut s, &[p(-10, 50), p(-10, 60), p(0, 60)]);
+    tracks.extend(route_wide(&mut s, &[p(0, 60), p(10, 60), p(10, 70)]));
+    let report = straighten(&mut s, &tracks);
+    assert_eq!(report["nets"][0]["after"]["segments"], 2, "{report}");
+    assert_eq!(segments(&s), [[(-10 * MM, 50 * MM), (0, 60 * MM)], [(0, 60 * MM), (10 * MM, 70 * MM)]].into());
+}
+
+/// A shortcut may not trade one sharp turn for another at a corner it starts from.
+#[test]
+fn a_shortcut_makes_no_sharp_turn_where_it_meets_the_route() {
+    let mut s = routed_fixture();
+    let tracks = route(&mut s, &[p(0, 40), p(10, 40), p(10, 50), p(5, 45)]);
+    let before = segments(&s);
+    let report = straighten(&mut s, &tracks[1..]);
+    assert_eq!((&report["changed"], segments(&s)), (&json!(false), before), "{report}");
+}
+
+/// A track of another net around the end of a zone stays there when a shortcut through the zone
+/// would separate the vias it joins. With a second connection the shortcut is made.
+#[test]
+fn a_shortcut_divides_no_zone_that_joins_other_copper() {
+    let mut s = routed_fixture();
+    let (_, _, target) = net_pads(&s);
+    let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    for x in [0, 20] {
+        run(&mut s, crate::ADD_VIA, json!({"at":p(x, 40),"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    }
+    let vias: Vec<Uuid> = view(&s).vias().iter().map(|via| via.id).collect();
+    run(&mut s, crate::SET_VIA_NET, json!({"vias":vias,"target":target}));
+    let outline = [p(-2, 38), p(22, 38), p(22, 42), p(-2, 42)];
+    run(&mut s, crate::board::zones::ADD_ZONE, json!({"layer":front,"target":target,"points":outline}));
+    let tracks = route(&mut s, &[p(10, 34), p(26, 34), p(26, 46), p(10, 46)]);
+    let before = segments(&s);
+    let joined = |s: &Session| {
+        let fill = crate::board::fill::compute(view(s)).unwrap();
+        fill.copper.vias[&vias[0]] == fill.copper.vias[&vias[1]]
+    };
+    assert!(joined(&s));
+
+    let report = straighten(&mut s, &tracks);
+    assert_eq!((&report["changed"], segments(&s)), (&json!(false), before), "{report}");
+    assert_eq!(report["skipped"][0]["reason"], "divides_zone", "{report}");
+    assert_eq!(report["skipped"][0]["tracks"].as_array().unwrap().len(), tracks.len(), "{report}");
+
+    run(&mut s, ADD_TRACKS, json!({"layer":back,"width_nm":DEFAULT_WIDTH_NM,"points":[p(0, 40), p(20, 40)]}));
+    let report = straighten(&mut s, &tracks);
+    assert_eq!((&report["changed"], &report["skipped"]), (&json!(true), &json!([])), "{report}");
+    assert!(segments(&s).contains(&[(10 * MM, 34 * MM), (10 * MM, 46 * MM)]));
+    assert!(joined(&s));
+}
+
+/// While a schematic change to a net waits for Update PCB, its zone, its pair and its matching
+/// group still protect the copper the board has for it.
+#[test]
+fn a_net_waiting_for_update_stays_protected() {
+    let mut s = routed_fixture();
+    let (membership, pads, target) = net_pads(&s);
+    let (a, b) = (pads[0].2, pads[1].2);
+    let y_nm = a.y_nm.max(b.y_nm) + 8 * MM;
+    let at = |x_nm, y_nm| Point { x_nm, y_nm };
+    let tracks = route(&mut s, &[a, at(a.x_nm, y_nm), at(b.x_nm, y_nm), b]);
+    let (left, right) = (a.x_nm.min(b.x_nm) - MM, a.x_nm.max(b.x_nm) + MM);
+    let outline = [at(left, y_nm - MM / 2), at(right, y_nm - MM / 2), at(right, y_nm + MM), at(left, y_nm + MM)];
+    let layer = copper_layers(&s)[0];
+    run(&mut s, crate::board::zones::ADD_ZONE, json!({"layer":layer,"target":target,"points":outline}));
+    let wire = s.project().unwrap().wires()[0].id();
+    run(&mut s, crate::DELETE_WIRE, json!({"wire":wire}));
+    assert_eq!(view(&s).net_counterparts().board_to_schematic(membership), crate::board::view::NetCounterpart::PendingUpdate);
+
+    let before = segments(&s);
+    let report = straighten(&mut s, &tracks);
+    assert_eq!((&report["changed"], segments(&s)), (&json!(false), before), "{report}");
+    assert_eq!(report["skipped"][0]["reason"], "own_zone", "{report}");
+    let net: Uuid = serde_json::from_value(target["net"].clone()).unwrap();
+    let project = s.project().unwrap();
+    assert_eq!(Accepted::new(project).unwrap().of(project, view(&s), net), [membership]);
+}

@@ -13,7 +13,7 @@ use crate::board::{clearance, geometry::continues_straight, view::BoardTarget, w
 use std::{
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     task::{Context, Poll, Waker},
 };
 
@@ -47,9 +47,16 @@ impl Planner {
     }
 
     /// Plan [`super::STRAIGHTEN_TRACKS`] over the prepared board query with the same budget,
-    /// cancellation and result.
-    pub(super) fn straighten(snapshot: Arc<Project>, target: BoardTarget, query: Arc<clearance::ClearanceQuery>, params: Arc<Value>) -> Self {
-        Self { work: Box::pin(async move { super::straighten::prepare(&snapshot, target, &query, &params).await }), completed: 0 }
+    /// cancellation and result. `canceled` is the job's flag, which a zone fill samples while it
+    /// keeps one planning unit busy.
+    pub(super) fn straighten(
+        snapshot: Arc<Project>,
+        target: BoardTarget,
+        query: Arc<clearance::ClearanceQuery>,
+        params: Arc<Value>,
+        canceled: Arc<AtomicBool>,
+    ) -> Self {
+        Self { work: Box::pin(async move { super::straighten::prepare(&snapshot, target, &query, &params, &canceled).await }), completed: 0 }
     }
 
     /// Consume at most `budget` units, retaining planning state between polls.

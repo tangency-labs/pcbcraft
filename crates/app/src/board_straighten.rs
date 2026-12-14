@@ -18,6 +18,7 @@ use pcbcraft_engine::{
     schematic::{GRID_NM, Point},
 };
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// Maximum height of the per-net table before scrolling.
 const NET_LIST_HEIGHT: f32 = 220.0;
@@ -38,8 +39,8 @@ struct Review {
     edit: PreparedCopperEdit,
     rows: Vec<Row>,
     notes: Vec<String>,
-    /// The new route pieces and their widths.
-    route: Vec<([Point; 2], i64)>,
+    /// The new route pieces with their widths and the IDs of their layers.
+    route: Vec<([Point; 2], i64, String)>,
 }
 
 impl Review {
@@ -61,7 +62,7 @@ impl Review {
         let route = list("after")
             .filter_map(|track| {
                 let point = |end: &str| serde_json::from_value::<Point>(track[end].clone()).ok();
-                Some(([point("start")?, point("end")?], track["width_nm"].as_i64()?))
+                Some(([point("start")?, point("end")?], track["width_nm"].as_i64()?, track["layer"].as_str()?.to_owned()))
             })
             .collect();
         Self { rows, notes, route, edit }
@@ -76,6 +77,7 @@ fn skipped_note(reason: &str, count: usize) -> String {
         "differential_pair" => "part of a differential pair",
         "length_matched" => "on a length-matched net",
         "own_zone" => "touching a zone of their own net",
+        "divides_zone" => "a shorter path would divide a zone that joins other pads or vias",
         "unsupported_route" => "part of a loop or of a route too long to check",
         other => other,
     };
@@ -114,11 +116,16 @@ impl Edit {
         matches!(&self.review, Some(Ok(review)) if review.edit.is_effectful())
     }
 
-    /// Paint the new routes over the board in their real width.
-    pub(super) fn paint_canvas(&self, painter: &egui::Painter, rect: Rect, camera: &crate::canvas_camera::Camera) {
-        let Some(Ok(review)) = &self.review else { return };
+    /// The new route pieces on layers the pane shows.
+    pub(super) fn visible<'a>(&'a self, hidden_layers: &'a BTreeSet<String>) -> impl Iterator<Item = ([Point; 2], i64)> + 'a {
+        let pieces = self.review.iter().flatten().flat_map(|review| &review.route);
+        pieces.filter(|(.., layer)| !hidden_layers.contains(layer)).map(|&(ends, width_nm, _)| (ends, width_nm))
+    }
+
+    /// Paint the new routes on visible layers over the board in their real width.
+    pub(super) fn paint_canvas(&self, painter: &egui::Painter, rect: Rect, camera: &crate::canvas_camera::Camera, hidden_layers: &BTreeSet<String>) {
         let color = pcbcraft_chrome::Tokens::get().accent;
-        for &(ends, width_nm) in &review.route {
+        for (ends, width_nm) in self.visible(hidden_layers) {
             let ends = ends.map(|point| camera.screen(point, rect));
             let width = (width_nm as f32 * camera.unit_step() / GRID_NM as f32).max(2.);
             painter.line_segment(ends, Stroke::new(width, color));

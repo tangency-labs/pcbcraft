@@ -5855,6 +5855,9 @@ fn modify_menu_reviews_and_straightens_a_selected_detour() {
         assert!(h.query_by_label("8.6721 mm → 7.62 mm").is_some(), "the length of the net before and after");
         assert!(h.query_by_label("3 → 0").is_some(), "its corners before and after");
         assert!(h.query_by_label("4 → 1").is_some(), "its segments before and after");
+        let Dialog::StraightenTracks(edit) = &h.state().dialog else { panic!("the review is open") };
+        assert_eq!(edit.visible(&BTreeSet::new()).count(), 1, "the new route shows on the canvas");
+        assert_eq!(edit.visible(&BTreeSet::from([top.clone()])).count(), 0, "but not on a hidden layer");
         assert_eq!(h.state().session.revision(), revision, "reviewing changes nothing");
         click(&mut h, button);
         assert!(matches!(h.state().dialog, Dialog::None));

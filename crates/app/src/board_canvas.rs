@@ -1098,7 +1098,7 @@ pub(super) fn show(
         paint_reference_location(&p, camera, rect, project, location);
     }
     if let Some(review) = overlays.straighten {
-        review.paint_canvas(&p, rect, camera);
+        review.paint_canvas(&p, rect, camera, &state.hidden_layers);
     }
     if let Some((window, crossing, hits, released)) = marquee
         && let Some(drag) = &state.box_drag
