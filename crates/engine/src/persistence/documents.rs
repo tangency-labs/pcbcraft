@@ -78,8 +78,8 @@ pub(crate) const CLASS_THERMAL_PROJECT_FORMAT: &str = "pcbcraft-project/75";
 /// ranked alternate parts on components, which it requires. Written only while a component has
 /// alternates, so earlier readers report a newer file and other projects keep their header.
 pub(crate) const ALTERNATES_PROJECT_FORMAT: &str = "pcbcraft-project/76";
-/// Project/75 with every one of its records optional, plus the required `page_references`
-/// setting. Written only while page references are shown, so other projects keep their header.
+/// Project/76 with every one of its records optional, alternate parts included, plus the required
+/// `page_references` setting. Written only while page references are shown, so other projects keep their header.
 pub const PAGE_REFERENCE_PROJECT_FORMAT: &str = "pcbcraft-project/78";
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
