@@ -1089,9 +1089,12 @@ impl CopperEditJob {
             // The inspection was taken with the old path still on the board.
             self.via_inspection = None;
         }
-        if needs_revalidation && let Some(lands) = &self.lands {
-            // Rebuild copper contacts and run teardrop regeneration, net-tie validation or
-            // relation island checks against the post-loop-removal board before finalizing.
+        if (needs_revalidation || reinspect)
+            && let Some(lands) = &self.lands
+        {
+            // Rebuild copper contacts and run teardrop regeneration, net-tie validation,
+            // relation island checks or via inspection against the post-loop-removal board
+            // before finalizing.
             self.relation_groups = None;
             self.builder = Some(IslandBuilder::new(lands, &candidate.board.tracks, &candidate.board.vias));
             self.via_next = 0;
@@ -1104,10 +1107,6 @@ impl CopperEditJob {
         }
         if report.changed() {
             self.relation_groups = None;
-        }
-        if reinspect {
-            let view = candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-            self.via_inspection = Some(view.inspect_routed());
         }
         self.candidate = Some(candidate);
         self.loop_removal = Some(report);
