@@ -5,6 +5,8 @@ mod overlaps;
 pub(crate) use overlaps::Cache as OverlapCache;
 mod selection;
 mod sheet;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod snapshot;
 mod tool_menu;
 pub(crate) use tool_menu::Action as ToolAction;
 mod thumbnail;
