@@ -1,7 +1,8 @@
 //! Board-local placement dimensions. A reference row only measures; a driving row places its
 //! second pick through its edit command (see `driving`). A native move or turn keeps driving
-//! rows and edge-to-edge rows by moving the connected parts with it (see `follow`). Nothing is
-//! re-solved on any other edit.
+//! rows and edge-to-edge rows by moving the connected parts with it (see `follow`); a canvas drag
+//! moves the whole connected group. Nothing is re-solved on any other edit. The board setting
+//! [`Follow`] chooses how a turn keeps the dimensions.
 
 pub(super) mod advisory;
 mod catalog;
@@ -9,6 +10,7 @@ pub(crate) mod commands;
 mod driving;
 mod follow;
 pub(crate) mod islands;
+mod keep_layout;
 #[cfg(test)]
 pub(crate) mod probes;
 mod transaction;
@@ -31,6 +33,18 @@ const MAX_WITNESS_NM: i64 = MAX_CENTER_NM + 4 * super::definition::MAX_OFFSET_NM
 /// envelope, `2 * sqrt(2) * MAX_WITNESS_NM`, rounded up. Axis distances and driving values keep
 /// `2 * MAX_WITNESS_NM`.
 const MAX_PERPENDICULAR_NM: i64 = 3 * MAX_WITNESS_NM;
+
+/// How a native turn keeps the board's placement dimensions, a board setting. Saved only when
+/// it keeps the layout, so boards with the default keep their bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Follow {
+    /// Move the fewest parts: edge-to-edge partners turn, driven parts slide along their axes.
+    #[default]
+    LeastMovement,
+    /// Turn the dimension-connected group rigidly with its driving dimensions at quarter turns.
+    KeepLayout,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -365,6 +379,8 @@ mod driving_tests;
 mod eco_tests;
 #[cfg(test)]
 mod follow_tests;
+#[cfg(test)]
+mod keep_layout_tests;
 #[cfg(test)]
 mod locality_tests;
 #[cfg(test)]

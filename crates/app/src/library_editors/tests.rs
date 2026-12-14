@@ -74,7 +74,7 @@ fn symbol_editor_edits_semiconductor_parameters_as_one_revision() {
     let doc = &h.state().library_editors.documents[&id];
     assert_eq!(doc.session.revision(), revision + 1);
     let updated = doc.session.snapshot();
-    assert_eq!(updated.native().unwrap()["simulation"]["parameters"], json!({"BF":"150","IS":"10f"}));
+    assert_eq!(updated.native().unwrap()["simulation"]["parameters"], json!({"BF":"150","CJC":"4p","CJE":"8p","IS":"10f"}));
     assert_eq!(updated.native().unwrap()["simulation"]["terminals"], json!(["C", "B", "E"]));
     assert_eq!(definition.simulation.as_ref().unwrap().parameters["BF"], "100");
     assert!(h.state().session.project().is_none());
@@ -412,6 +412,9 @@ fn definition_browsers_use_shared_tree_rows_and_selection_safe_folding() {
         for (workspace, primitive) in [("Symbol Editor", "Pin 1 · 1"), ("Footprint Editor", "Pad 1 · 1")] {
             choose_workspace(&mut h, workspace);
             let id = h.state().library_editors.active.unwrap();
+            if workspace == "Symbol Editor" {
+                crate::tests::click(&mut h, "Expand Browser");
+            }
             let before = h.state().library_editors.documents[&id].session.snapshot();
             let root = h.get_by_role_and_label(egui::accesskit::Role::Button, "Definition").rect();
             let row = h.get_by_label(primitive).rect();
@@ -974,7 +977,8 @@ fn library_workspaces_share_the_picker_with_schematic_and_pcb() {
                 assert_eq!(h.state().library_editors.active_kind(), Some(kind));
                 assert!(crate::tests::ribbon_enabled(&mut h, tool, "Draw", tool));
                 h.get_by_label("Library canvas");
-                h.get_by_label("Collapse Browser");
+                // Only the Symbol Editor starts with its Browser collapsed.
+                h.get_by_label(if kind == Kind::Symbol { "Expand Browser" } else { "Collapse Browser" });
                 h.get_by_label("Collapse Properties");
                 h.get_by_label("More properties…").scroll_to_me();
                 h.run();
@@ -1149,6 +1153,50 @@ fn the_inactive_definition_pane_bar_keeps_focus() {
     crate::tests::same_frame_click(&mut h, at);
     assert_eq!(h.state().views.active.id(), active);
     assert!((zoom(&h) - (before * 1.25).round()).abs() <= 1.0, "{before} -> {}", zoom(&h));
+}
+
+/// Release a tab and press Undo in the same frame. Only the newly focused definition
+/// should consume the shortcut, even when both histories have an edit to undo.
+#[test]
+fn definition_history_follows_same_frame_tab_focus() {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600., 850.));
+    let app = h.state_mut();
+    app.new_library_item(Kind::Footprint);
+    let first = app.library_editors.active.unwrap();
+    let second = app.library_editors.open(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    app.place_library_document(&Context::default(), second, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+    for id in [first, second] {
+        app.library_editors.edit(id, 0, Action::Delete { objects: vec![3] }).unwrap();
+    }
+    h.run();
+    assert_eq!(h.state().library_editors.active, Some(second));
+    let chip = h.state().view_chips().into_iter().find(|chip| !chip.active).unwrap();
+    let pos = h.get_by_label(&format!("Focus {}", chip.title)).rect().center();
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.event(egui::Event::PointerMoved(pos));
+    h.run();
+    // The harness event queue normally advances one frame per event.
+    let undo = |pressed| egui::Event::Key {
+        key: egui::Key::Z,
+        physical_key: Some(egui::Key::Z),
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    };
+    h.input_mut().events.extend([button(true), button(false), undo(true), undo(false)]);
+    h.run();
+    let editors = &h.state().library_editors;
+    assert_eq!(
+        editors.active,
+        Some(first),
+        "tab at {pos:?}, blocked {}, active view {:?}, revisions {:?}",
+        h.state().navigation_blocked(),
+        h.state().views.active.id(),
+        [first, second].map(|id| editors.documents[&id].session.revision())
+    );
+    assert!(editors.documents[&first].session.can_redo());
+    assert_eq!(editors.documents[&second].session.revision(), 1);
 }
 
 /// Two views share one definition/history while selection, camera, panels and fields stay
@@ -1525,6 +1573,7 @@ fn authoring_basics_ribbon_arrays_and_pin_properties() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     let id = h.state().library_editors.active.unwrap();
+    crate::tests::click(&mut h, "Expand Browser");
     crate::tests::click(&mut h, "Pin 1 · 1");
     assert!(h.query_by_label("Length (mm)").is_some());
     crate::tests::click(&mut h, "More properties…");
@@ -1680,6 +1729,9 @@ fn normalized_clipboard_events_drive_library_copy_and_paste() {
             "{kind:?} events away from the canvas must not arm paste"
         );
         let label = if kind == Kind::Symbol { "Pin 1 · 1" } else { "Pad 1 · 1" };
+        if kind == Kind::Symbol {
+            crate::tests::click(&mut h, "Expand Browser");
+        }
         crate::tests::click(&mut h, label);
         let row = h.get_by_label(label).rect().center();
         h.hover_at(row);
@@ -1802,6 +1854,7 @@ fn normalized_clipboard_events_drive_library_copy_and_paste() {
     let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     let id = h.state().library_editors.active.unwrap();
+    crate::tests::click(&mut h, "Expand Browser");
     crate::tests::click(&mut h, "Pin 1 · 1");
     h.get_by_label("Length (mm)").click();
     h.run();

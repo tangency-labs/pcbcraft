@@ -268,7 +268,8 @@ fn owners(project: &Project) -> BTreeMap<u64, Owner<'_>> {
     owners
 }
 
-/// A package key excludes placement and reference but includes pinned part, package, fields and groups.
+/// A package key excludes placement and reference but includes pinned part, ranked alternates, package,
+/// fields and groups.
 /// Symbol digests are computed once per shared definition, not once per placement.
 fn match_key(project: &Project, id: u64, digests: &mut BTreeMap<*const crate::SymbolDefinition, String>) -> Result<Vec<u8>, CommandError> {
     let part = &project.components[&id];
@@ -285,6 +286,7 @@ fn match_key(project: &Project, id: u64, digests: &mut BTreeMap<*const crate::Sy
         &part.value,
         &part.metadata,
         part.part.as_ref().map(crate::part_instances::Selection::record),
+        &part.alternates,
         assignment,
         project.part_group_memberships().groups_of(id),
     ))
