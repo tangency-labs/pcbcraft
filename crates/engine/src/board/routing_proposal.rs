@@ -287,7 +287,9 @@ impl RoutingProposal {
         if !self.is_empty() {
             let (candidate, _) = self.additions(&self.baseline()?)?;
             let view = candidate.board_view(self.authority.target()).ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
-            overlay.include_contacts(&BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?);
+            let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
+            self.require_zone_targets(&geometry)?;
+            overlay.include_contacts(&geometry)?;
         }
         let mut results = Vec::with_capacity(self.len());
         let mut findings = Vec::new();
@@ -360,12 +362,35 @@ impl RoutingProposal {
                 return Err(join.refuse(|a, b| format!("Routing proposal would connect nets {a} and {b}."), &Default::default()));
             }
             let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
+            self.require_zone_targets(&geometry)?;
             self.validate_memberships(&geometry)?;
             if track::has_placed_net_ties(&candidate) {
                 track::validate_tie_contacts(baseline, self.authority.target(), &geometry, &added_ids, &BTreeSet::new())?;
             }
         }
         Ok(candidate)
+    }
+
+    /// Never silently add a retained zone assignment to reviewed copper. Like standalone
+    /// placement, resolve contacted copper first, across the complete proposed route. If
+    /// placement would need zone inheritance or a choice, require a new explicit proposal.
+    fn require_zone_targets(&self, geometry: &BoardGeometry) -> Result<(), CommandError> {
+        let zones = &self.authority.snapshot().board.zones;
+        if zones.is_empty() || self.vias.is_empty() {
+            return Ok(());
+        }
+        let contacted: BTreeSet<_> = geometry
+            .items
+            .iter()
+            .filter(|item| item.kind == ObjectKind::Via && item.intended_nets.len() == 1)
+            .map(|item| item.name.as_str())
+            .collect();
+        for via in self.vias() {
+            if via.net_assignment.is_none() && !contacted.contains(via.id.to_string().as_str()) && zones.iter().any(|zone| zone.contains(via.at)) {
+                return Err(CommandError::InvalidParams(format!("Choose an explicit net for standalone via {} inside a zone.", via.id)));
+            }
+        }
+        Ok(())
     }
 
     /// Additions cannot renumber the captured board intent. Compare complete island membership

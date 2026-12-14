@@ -593,6 +593,113 @@ fn segment(layer: Uuid, start: Point, end: Point) -> Track {
 }
 
 #[test]
+fn overlay_resolves_existing_floating_segment_without_changing_source() {
+    let mut f = build_routing_fixture(true);
+    let target = f.session.project().unwrap().board_target().unwrap();
+    let initial = f.session.clearance_query(target, 200_000).unwrap();
+    let middle = build_five_track_proposal(&f, &initial).tracks().nth(2).unwrap().clone();
+    f.session
+        .apply(
+            ADD_TRACKS,
+            &json!({"board":f.board,"layer":f.back,"width_nm":middle.width_nm,
+        "points":[middle.start,middle.end],"expected_revision":f.session.revision()}),
+        )
+        .unwrap();
+    let original = f.session.project().unwrap().board.tracks.clone();
+    let query = f.session.clearance_query(target, 200_000).unwrap();
+    let old = query.objects().iter().find(|item| item.name == original[0].id.to_string()).unwrap();
+    assert!(old.intended_nets.is_empty());
+    let mut proposal = build_five_track_proposal(&f, &query);
+    proposal.tracks.remove(2);
+    let source = proposal.tracks[0].intended_from;
+    proposal.tracks[0].intended_from = RoutingProposal::source_index_at(&query, f.front, f.pad_a_other);
+    assert!(proposal.check_overlay(&query).unwrap().findings.iter().any(|f| f.decision.conflicting_nets));
+    assert_refused(&mut f.session, &proposal);
+    proposal.tracks[0].intended_from = source;
+    assert!(proposal.check_overlay(&query).unwrap().is_clean());
+    assert!(old.intended_nets.is_empty());
+    assert!(proposal.check_drc().unwrap().introduces_no_new_findings());
+    f.session.apply_routing_proposal(&proposal).unwrap();
+    assert_eq!(f.session.project().unwrap().board.tracks.len(), 5);
+    f.session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(f.session.project().unwrap().board.tracks, original);
+    assert!(f.session.project().unwrap().board.vias.is_empty());
+}
+
+#[test]
+fn declared_sources_propagate_across_tangent_chain_but_cannot_create_physical_intent() {
+    let f = build_routing_fixture(true);
+    let target = f.session.project().unwrap().board_target().unwrap();
+    let query = f.session.clearance_query(target, 0).unwrap();
+    let a = RoutingProposal::source_index_at(&query, f.front, f.pad_a).unwrap();
+    let b = RoutingProposal::source_index_at(&query, f.front, f.pad_a_other).unwrap();
+    for last in [a, b] {
+        let mut proposal = RoutingProposal::new(&query);
+        for (i, source) in [Some(a), None, None, Some(last)].into_iter().enumerate() {
+            let start = Point { x_nm: i as i64 * 1_250_000, y_nm: 6_000_000 };
+            let mut track = segment(f.front, start, Point { x_nm: start.x_nm + 1_000_000, ..start });
+            track.width_nm = 250_000;
+            proposal.add_track(track, source, Some(format!("ignored-{i}"))).unwrap();
+        }
+        let report = proposal.check_overlay(&query).unwrap();
+        assert_eq!(report.is_clean(), last == a);
+        assert_eq!(report.findings.iter().any(|f| f.decision.conflicting_nets), last == b);
+        assert!(proposal.candidate_project().is_err());
+    }
+}
+
+#[test]
+fn standalone_zone_vias_require_reviewed_targets_and_obey_class_dimensions() {
+    use crate::board::zones::ADD_ZONE;
+    let mut f = build_routing_fixture(true);
+    let target = f.session.project().unwrap().board_target().unwrap();
+    let initial = f.session.clearance_query(target, 200_000).unwrap();
+    let mut via = build_five_track_proposal(&f, &initial).vias().next().unwrap().clone();
+    let at = via.at;
+    let points = [(-1, -1), (1, -1), (1, 1), (-1, 1)].map(|(x, y)| Point { x_nm: at.x_nm + x * 1_000_000, y_nm: at.y_nm + y * 1_000_000 });
+    for (layer, pad) in [(f.front, f.pad_a), (f.back, f.pad_a_other)] {
+        let session = &mut f.session;
+        let name = &initial.objects()[RoutingProposal::source_index_at(&initial, f.front, pad).unwrap()].name;
+        let net = session.project().unwrap().board_view(target).unwrap().net_class_target_for_copper(name).unwrap().unwrap();
+        session.apply(ADD_ZONE, &json!({"layer":layer,"target":net,"points":points,"expected_revision":session.revision()})).unwrap();
+        let active = session.project().unwrap().board_view(target).unwrap().net_class_target_for_copper(name).unwrap().unwrap();
+        if layer == f.front {
+            session.apply(crate::net_classes::CREATE, &json!({"name":"Large via","rules":{"min_via_diameter_nm":900_000,"preferred_via_diameter_nm":1_000_000},"expected_revision":session.revision()})).unwrap();
+            let class = session.project().unwrap().net_classes().definitions[0].id;
+            session.apply(crate::nets::SET_CLASSES, &json!({"target":active,"classes":[class],"expected_revision":session.revision()})).unwrap();
+        }
+        let query = session.clearance_query(target, 200_000).unwrap();
+        let mut proposal = RoutingProposal::new(&query);
+        proposal.add_via(via.clone(), None, None).unwrap();
+        assert!(matches!(proposal.check_overlay(&query),Err(CommandError::InvalidParams(message)) if message.contains("explicit net")));
+        assert!(proposal.check_drc().is_err());
+        assert_refused(session, &proposal);
+        if layer == f.front {
+            let (_, address) = session.project().unwrap().with_via_target(&json!(active)).unwrap();
+            let mut explicit = RoutingProposal::new(&query);
+            explicit.add_via(Via { net_assignment: Some(address), ..via.clone() }, None, None).unwrap();
+            explicit.check_overlay(&query).unwrap();
+            assert!(explicit.check_drc().unwrap().new_violations.iter().any(|v| v.kind == Kind::ViaDiameter));
+            assert_refused(session, &explicit);
+        }
+    }
+    let query = f.session.clearance_query(target, 200_000).unwrap();
+    let mut contacted = RoutingProposal::new(&query);
+    contacted.add_via(via.clone(), None, None).unwrap();
+    contacted.add_track(segment(f.front, f.pad_a, at), None, None).unwrap();
+    contacted.check_overlay(&query).unwrap();
+    assert!(contacted.candidate_project().unwrap().board.vias[0].net_assignment.is_none());
+    assert!(contacted.check_drc().unwrap().new_violations.iter().any(|v| v.kind == Kind::ViaDiameter));
+    assert_refused(&mut f.session, &contacted);
+    via.at.y_nm += 4_000_000;
+    let mut outside = RoutingProposal::new(&query);
+    outside.add_via(via, None, None).unwrap();
+    assert!(outside.check_overlay(&query).unwrap().is_clean());
+    assert!(outside.candidate_project().unwrap().board.vias[0].net_assignment.is_none());
+    f.session.apply_routing_proposal(&outside).unwrap();
+}
+
+#[test]
 fn refuse_indirect_adoption_of_an_unassigned_pad_through_a_stub() {
     let mut fixture = routing_fixture();
     let tip = Point { x_nm: fixture.pad_a_other.x_nm, y_nm: -4_000_000 };

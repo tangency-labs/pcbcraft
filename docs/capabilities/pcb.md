@@ -119,8 +119,10 @@
 - Reviewable routing proposals (board::routing_proposal::RoutingProposal) project added tracks
   and through vias onto the shared disposable clearance overlay, compare candidate DRC findings
   against the captured snapshot without editing, and commit all added copper in a single undo
-  step. The overlay report follows contacts across the proposed routes and checks class spacing
-  even for the first assigned via on an unplaced net. Recapture after removing or refilling pours
+  step. The overlay report follows declared and contacted nets through both new and existing
+  routes and checks class spacing even for the first assigned via on an unplaced net. A via
+  inside an authored zone on any layer needs an explicit net unless the completed route already
+  gives it one. A source hint alone cannot supply that connection. Recapture after removing or refilling pours
   before previewing a candidate. Apply checks the final copper against source net intent (not
   display labels). It rejects new net connections to unassigned pads and bridges between separate
   unassigned pad islands, including through existing stubs. It requires current authority, matching
