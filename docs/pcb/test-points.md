@@ -28,9 +28,10 @@ A pad or via is chosen only if all of this holds on the probed `side`:
   are never used, unless the part is a single pad, such as a test pad.
   `fabrication` tests the bare board, so parts are ignored.
 - The copper is inside the board outline and at least `edge_clearance_nm` from it.
-  Draw a closed outline first. Without any outline this is not checked. With one
-  that is not valid, such as a footprint's cutout on a board without an outline,
-  otherwise eligible pads and vias are refused as `near_edge`.
+  This is not checked while the board has no closed outline, so draw one first.
+  The exception is a footprint with outline paths or a cutout that make no valid
+  outline with the board's: then otherwise eligible pads and vias are refused as
+  `near_edge`.
 - Its center is at least `spacing_nm` from every other test point of the same
   purpose on that side, including points on nets outside the request.
 - Its pad number is used once in the footprint, because a mark names the number.
