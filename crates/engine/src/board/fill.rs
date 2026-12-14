@@ -179,13 +179,18 @@ fn region(contour: &Contour, margin: i64) -> Result<Regions, String> {
 
 /// Offset a board or pour outline that new copper is cut back from, with lines and arcs where
 /// possible: the cut becomes part of the pour's own outline, and a free-form curve in it would
-/// stop a later minimum-width pass or export. Keeps the free-form outline when there is no
-/// line and arc form, so that the pour itself still fills.
+/// stop a later minimum-width pass or export. Where the kernel refuses the exact distance, the
+/// cut is up to [`OPENING_RETRIES`] steps of [`OPENING_RETRY_STEP_NM`] farther away, never
+/// nearer. Keeps the free-form outline when there is no line and arc form at all, so that the
+/// pour itself still fills.
 ///
 /// # Errors
 /// Returns the kernel's message when it cannot offset the outline at all.
 fn keep_away(outline: &Regions, distance_nm: i64) -> Result<Regions, String> {
-    outline.offset_line_arc(distance_nm).or_else(|_| outline.offset(distance_nm)).map_err(|error| error.to_string())
+    let farther = |step: i64| distance_nm + distance_nm.signum() * step * OPENING_RETRY_STEP_NM;
+    (0..=OPENING_RETRIES)
+        .find_map(|step| outline.offset_line_arc(farther(step)).ok())
+        .map_or_else(|| outline.offset(distance_nm).map_err(|error| error.to_string()), Ok)
 }
 
 /// Test the actual copper boundary, including a circular track's authored end cap.

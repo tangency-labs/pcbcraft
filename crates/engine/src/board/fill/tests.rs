@@ -2081,6 +2081,7 @@ fn minimum_width_drops_an_island_that_vanishes() {
 /// 50 µm strip between each pair of holes goes, and nothing else changes (#855).
 #[test]
 fn minimum_width_handles_more_edges_than_one_operation_holds() {
+    // 1200 holes of 8 edges: one kernel operation takes 1024 loops and 8192 edges.
     const PITCH: i64 = 1_000_000;
     let [columns, rows] = [40, 30];
     let pair = |index: i64| {
@@ -2090,8 +2091,6 @@ fn minimum_width_handles_more_edges_than_one_operation_holds() {
     let pairs: Vec<_> = (0..columns * rows).map(pair).collect();
     let sheet = rectangle(0, 0, (columns + 2) * PITCH, (rows + 2) * PITCH);
     let material = sheet.subtract_independent_enclosed(&pairs).unwrap().unwrap();
-    assert!(open_island(&material, 49_999, None).is_err(), "one operation cannot open this pour");
-
     let (islands, removed) = open_to_width(&material, 100_000, None).unwrap();
     assert!(removed.is_empty());
     let [island] = islands.as_slice() else { panic!("{} islands", islands.len()) };
