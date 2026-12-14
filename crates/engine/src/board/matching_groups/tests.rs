@@ -1235,8 +1235,7 @@ fn pair_matching_saves_under_its_own_board_format() {
     // A parallel run limit is kept with a pair member, and is what remains when the pair is removed.
     let limit = json!([{"classes":[null,null],"layers":"same","gap_nm":300_000,"length_nm":20_000_000}]);
     let board = session.project().unwrap().board_target().unwrap().board;
-    let rules =
-        json!({"board":board,"rules":crate::board::rules::Values::default(),"parallel_runs":limit,"expected_revision":session.revision()});
+    let rules = json!({"board":board,"rules":crate::board::rules::Values::default(),"parallel_runs":limit,"expected_revision":session.revision()});
     session.execute(crate::board::rules::SET_RULES, &rules).unwrap();
     let limited = save(&session);
     let mut both = args.clone();
