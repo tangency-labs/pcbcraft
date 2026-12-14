@@ -710,6 +710,8 @@ fn a_change_at_the_last_point_ends_on_the_via_pair() {
 #[test]
 fn the_last_barrel_counts_where_its_via_lands_on_copper() {
     let mut f = fixture();
+    let board = view(&f.s).target.board;
+    crate::board::power::tests::command::drop_command::known_thickness(&mut f.s, board);
     let back = copper_layers(&f.s)[1];
     let mut params = request(&f, &[p(7 * MM, 6 * MM), p(15 * MM, 6 * MM)]);
     params["layer_changes"] = json!([change(1, back)]);
