@@ -930,6 +930,8 @@ fn placement_cases(coverage: &mut Coverage) {
             ("pcb.swap_footprints", EditWith(&["dragged_tracks", "courtyard_overlaps"]), swap),
         ],
     );
+    let circle = json!({"footprints":footprints,"center":{"x_nm":0,"y_nm":0},"radius_nm":20_000_000,"facing":"center","expected_revision":null});
+    coverage.run(&s, &[("pcb.arrange_on_circle", EditWith(&["dragged_tracks", "courtyard_overlaps", "placement"]), circle)]);
 
     // Two footprints stacked at one point put each reference over the other's pads and
     // reference, so tidying them moves at least one reference.

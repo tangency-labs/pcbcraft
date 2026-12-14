@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 mod annotation_review;
 mod app_workspace;
+mod arrange_circle;
 mod arrangements;
 mod assembly_export;
 mod assembly_variants;
@@ -21,6 +22,8 @@ mod board_artwork_import;
 mod board_canvas;
 mod board_clipboard;
 mod board_code;
+#[cfg(not(target_arch = "wasm32"))]
+mod board_compare;
 mod board_dimension;
 mod board_dimensions;
 mod board_drawing;
@@ -257,7 +260,7 @@ fn display_version() -> String {
 fn utilities(
     ui: &mut Ui,
     width: f32,
-    assistant: Option<(bool, bool)>,
+    assistant: Option<(bool, pcbcraft_chrome::assistant::Status)>,
     update: Option<&str>,
     preferences_shortcut: &str,
     assistant_shortcut: &str,
@@ -292,8 +295,8 @@ fn utilities(
     let _ = update;
     picked.preferences = menu::quick_action(ui, MenuIcon::Settings, "Preferences", preferences_shortcut, true).clicked();
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some((open, ready)) = assistant {
-        picked.assistant = pcbcraft_chrome::assistant::toolbar(ui, open, ready, assistant_shortcut);
+    if let Some((open, status)) = assistant {
+        picked.assistant = pcbcraft_chrome::assistant::toolbar(ui, open, status, assistant_shortcut);
     }
     #[cfg(target_arch = "wasm32")]
     let _ = (assistant, assistant_shortcut);
@@ -418,6 +421,8 @@ enum Dialog {
     Code(Box<board_code::Edit>),
     /// SVG or DXF artwork import onto a board layer, previewed by the engine before commit.
     ArtworkImport(Box<board_artwork_import::Edit>),
+    /// Places around a circle for the selected footprints, before they are applied.
+    ArrangeCircle(Box<arrange_circle::Edit>),
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
@@ -1510,7 +1515,7 @@ impl PcbApp {
         self.dialog = Dialog::Report(Box::new(draft));
     }
 
-    /// The editor window that owns the open reporter, artwork import or command search: the one
+    /// The editor window that owns the open reporter, form or command search: the one
     /// that opened it. Other windows' app bars stay disabled meanwhile, so they can't replace it.
     /// Command search falls back to the main window once its originating editor is closed.
     fn window_dialog_host(&self) -> Option<editor_layout::HostId> {
@@ -1518,6 +1523,7 @@ impl PcbApp {
             Dialog::Report(draft) => Some(draft.host),
             Dialog::LibrarySimulationModel(draft) => self.views.owner(draft.view),
             Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
+            Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
         }
@@ -1643,11 +1649,11 @@ impl PcbApp {
 
     /// The Assistant's app-bar state where this host supports it and the toolbar preference
     /// shows it: whether its view is open in the workspace, and whether an agent is answering.
-    fn assistant_toolbar(&self) -> Option<(bool, bool)> {
+    fn assistant_toolbar(&self) -> Option<(bool, pcbcraft_chrome::assistant::Status)> {
         #[cfg(not(target_arch = "wasm32"))]
         if self.assistant.toolbar_visible() {
-            let (open, ready) = self.assistant.toolbar_state();
-            return Some((open && !self.home, ready));
+            let (open, status) = self.assistant.toolbar_state();
+            return Some((open && !self.home, status));
         }
         None
     }
@@ -3263,10 +3269,13 @@ impl PcbApp {
             // A Delete/Backspace chord bound to an action that runs here (Shift+Delete, say) stays for
             // that action's own dispatch below.
             let board_actions = keymap::active_in(keymap::Scope::Board);
-            if ctx.input_mut(|i| {
+            let delete = ctx.input_mut(|i| {
                 self.keymap.consume_unbound_key(i, Key::Delete, &board_actions)
                     || (backspace_deletes && self.keymap.consume_unbound_key(i, Key::Backspace, &board_actions))
-            }) {
+            });
+            // The earlier board's canvas never takes a deletion request, so one made there would
+            // delete from the current board once the comparison closes.
+            if delete && !board_clipboard::shows_earlier(&self.views.active.board) {
                 if !board_clipboard::busy(&self.views.active.board) {
                     self.delete_board_items();
                 } else if !self.views.active.board.tracks.selected.is_empty() {
@@ -3324,6 +3333,10 @@ impl PcbApp {
             } else {
                 0
             };
+            if board_clipboard::shows_earlier(&self.views.active.board) {
+                let board = &mut self.views.active.board;
+                (board.move_requested, board.flip_requested, board.rotate_requested) = (false, false, 0);
+            }
             if self.keymap.consume(ctx, keymap::VIEW_GRID_COARSER) {
                 self.cycle_grid(false);
             } else if self.keymap.consume(ctx, keymap::VIEW_GRID_FINER) {
@@ -3625,6 +3638,7 @@ impl PcbApp {
             Dialog::SelectMatching(edit) => self.select_matching_dialog(ctx, edit),
             Dialog::Code(edit) => self.code_dialog(ctx, edit),
             Dialog::ArtworkImport(edit) => self.artwork_import_dialog(ctx, edit),
+            Dialog::ArrangeCircle(edit) => self.arrange_circle_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
@@ -4096,6 +4110,7 @@ impl PcbApp {
         self.poll_library_sources(ctx);
         self.poll_model_previews(ctx);
         self.poll_zone_fills(ctx);
+        self.poll_board_comparisons(ctx);
         self.poll_live_control_unpainted(ctx);
         self.assistant.poll_chat_events(ctx);
         self.update_tick(ctx);
@@ -4180,6 +4195,8 @@ impl PcbApp {
         self.finish_view_actions(&ctx);
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_board_comparisons(&ctx);
         for view in self.views.all_mut() {
             // Canvas input runs after the card; use its final selection before publication.
             #[cfg(not(target_arch = "wasm32"))]
