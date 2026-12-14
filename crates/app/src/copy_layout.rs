@@ -122,10 +122,12 @@ fn blocks(reply: &Value) -> Vec<Block> {
 /// What a dry run's reply says about the copy: what changes, and what needs a look afterwards.
 fn summary(reply: &Value) -> Vec<String> {
     let layout = &reply["block_layout"];
-    if layout["changed"] != true {
-        return vec!["These blocks already have this layout.".into()];
-    }
     let count = |value: &Value| value.as_u64().unwrap_or_default();
+    let conflicts = count(&layout["conflicting_vias"]["count"]);
+    let conflict = format!("Vias kept where the copy has another size or protection: {conflicts}");
+    if layout["changed"] != true {
+        return vec![if conflicts > 0 { conflict } else { "These blocks already have this layout.".into() }];
+    }
     let added = &layout["added"];
     let copper = count(&added["tracks"]) + count(&added["arcs"]) + count(&added["vias"]);
     let mut lines = vec![format!(
@@ -143,6 +145,7 @@ fn summary(reply: &Value) -> Vec<String> {
     note(&layout["skipped_copper"]["count"], &|n| {
         format!("Leaves out {} on nets the blocks do not match.", counted(n, "track or via", "tracks and vias"))
     });
+    note(&layout["conflicting_vias"]["count"], &|_| conflict.clone());
     note(&layout["detached_copper"]["count"], &|n| format!("Old tracks that no longer reach a pad: {n}"));
     note(&layout["clearance"]["count"], &|n| format!("Clearance errors: {n}"));
     note(&reply["courtyard_overlaps"]["count"], &|n| format!("Overlapping courtyards: {n}"));
@@ -335,5 +338,10 @@ mod tests {
             "courtyard_overlaps":{"count":0}});
         assert_eq!(summary(&reply), ["Moves 1 part and adds 3 tracks and vias.", "Clearance errors: 2"]);
         assert_eq!(summary(&json!({"block_layout":{"changed":false}})), ["These blocks already have this layout."]);
+        for (changed, lines) in [(false, 1), (true, 2)] {
+            let lines_shown = summary(&json!({"block_layout":{"changed":changed,"conflicting_vias":{"count":2}}}));
+            assert_eq!(lines_shown.len(), lines);
+            assert_eq!(lines_shown[lines - 1], "Vias kept where the copy has another size or protection: 2");
+        }
     }
 }
