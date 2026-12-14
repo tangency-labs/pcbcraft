@@ -1149,7 +1149,7 @@ so saving a project does not advance the format of an existing pinned footprint.
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
 | `library/models/<library>/<model>.r<revision>.json` | `pcbcraft-model/1` (accepted only with `project.json` format `pcbcraft-project/70`–`/76`, `/78` or `/79`) | One pinned 3D model record bound by a pinned part's package; never its geometry bytes |
 | `assets/<sha256>.step` | Exact STEP bytes (accepted with model storage in `project.json` format `pcbcraft-project/72`–`/76`, `/78` or `/79`) | The geometry of an embedded model record; see [3D model storage](#3d-model-storage) |
-| `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
+| `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68`–`/76`, `/78` or `/79` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
 
 A sheet-list entry contains `id`, `name` and `file`. The file and the document's
 UUID must agree. Version 6 supports 1–64 ordered sheets with non-nil,
@@ -1192,14 +1192,14 @@ named-contact legs and adopted occurrence identities rather than discarding them
 
 Split saves write the optional `library/lifecycle.json` document only when the
 project stores at least one adopted lifecycle assessment. It is an optional
-record under the current `pcbcraft-project/68` header and adds no format number,
+record under the project's current header and adds no format number,
 so adopting an assessment does not change `project.json` and ordinary edits keep
 desktop byte reuse. Removing the last adopted assessment (for example by undoing
 the first adoption) omits `library/lifecycle.json` and restores the exact prior
 documents.
 
-A lifecycle document is accepted only with `pcbcraft-project/68`; every earlier
-project header refuses it, and an empty document (no assessment or policy) is
+A lifecycle document is accepted with `pcbcraft-project/68`–`/76`, `/78` and `/79`;
+every earlier project header refuses it, and an empty document (no assessment or policy) is
 refused. Older builds do not know the document and refuse it as an unexpected
 project document rather than discarding it. Alternate pin functions, designator
 locks and the other optional project records combine with it under their

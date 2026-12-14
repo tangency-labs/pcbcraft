@@ -364,19 +364,24 @@ fn is_utc_time(text: &str) -> bool {
         && text.bytes().zip(pattern).all(|(byte, &expected)| if expected == b'0' { byte.is_ascii_digit() } else { byte == expected })
 }
 
-/// Check the number and encoded size of a project's comments.
-pub(crate) fn check_totals(comments: &Comments) -> Result<(), String> {
+/// Each comment's document, ready to store.
+///
+/// # Errors
+/// When there are more than [`MAX_COMMENTS`], or together they exceed [`MAX_BYTES`].
+pub(crate) fn encoded(comments: &Comments) -> Result<Vec<(Uuid, Vec<u8>)>, String> {
     if comments.len() > MAX_COMMENTS {
         return Err(format!("A project holds at most {MAX_COMMENTS} review comments."));
     }
-    let mut bytes = 0;
-    for comment in comments.values() {
-        bytes += comment.encode()?.len();
-    }
-    if bytes > MAX_BYTES {
+    let documents = comments.values().map(|comment| Ok((comment.id, comment.encode()?))).collect::<Result<Vec<_>, String>>()?;
+    if documents.iter().map(|(_, bytes)| bytes.len()).sum::<usize>() > MAX_BYTES {
         return Err("The project's review comments exceed 4 MiB.".into());
     }
-    Ok(())
+    Ok(documents)
+}
+
+/// Check the number and encoded size of a project's comments, as [`encoded`] does.
+pub(crate) fn check_totals(comments: &Comments) -> Result<(), String> {
+    encoded(comments).map(drop)
 }
 
 impl Project {

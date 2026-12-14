@@ -3754,9 +3754,8 @@ impl DocumentsEncoder {
                         page_references: p.page_reference_settings.is_some(),
                         comments: p.owns_comments,
                     });
-                    crate::review_comments::check_totals(p.review_comments())?;
-                    for comment in p.review_comments().values() {
-                        self.documents.insert(comment_path(comment.id), comment.encode()?);
+                    for (id, bytes) in crate::review_comments::encoded(p.review_comments())? {
+                        self.documents.insert(comment_path(id), bytes);
                     }
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
