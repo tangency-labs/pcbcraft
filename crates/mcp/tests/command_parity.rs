@@ -551,6 +551,7 @@ fn schematic_cases(coverage: &mut Coverage) {
                 Read,
                 json!({"bounds":{"min":{"x_nm":-5_080_000,"y_nm":-5_080_000},"max":{"x_nm":5_080_000,"y_nm":12_700_000}},"limit":3}),
             ),
+            ("schematic.label_pins", Payload("pin_labels"), json!({"symbol":a,"style":"local","dry_run":true,"expected_revision":null})),
             ("schematic.mirror_symbol", EditWith(&["net_changes"]), json!({"symbol":a,"axis":"horizontal","expected_revision":null})),
             ("schematic.move_items", EditWith(&["net_changes"]), json!({"items":symbols,"dx_nm":0,"dy_nm":5_080_000,"expected_revision":null})),
             ("schematic.move_symbol", EditReport("net_changes"), json!({"symbol":a,"x_nm":0,"y_nm":5_080_000,"expected_revision":null})),
@@ -971,6 +972,7 @@ fn assembly_cases(coverage: &mut Coverage) {
             ("project.set_model_storage", Revision, json!({"default":"embed","expected_revision":null})),
             ("project.bom", Payload("rows"), json!({"variant":variant})),
             ("project.export_bom", Payload("file"), json!({"variant":variant,"format":"csv"})),
+            ("project.compare_bom", Payload("changes"), json!({"variant":variant})),
         ],
     );
 }

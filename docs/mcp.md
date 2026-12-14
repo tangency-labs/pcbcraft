@@ -233,6 +233,10 @@ landings and connectivity changes; a move that joins, splits or renames a net ne
 clear spot around its symbol, for the given `symbols` or the whole sheet, and lists text it
 cannot clear. `dry_run: true` previews it. See [place symbol fields](schematic/place-fields.md).
 
+`schematic.label_pins` adds a short wire and a local, global or hierarchical label to the pins of
+one symbol, named from the pins or a given list, and lists the pins it leaves alone and names
+that join nets. `dry_run: true` previews it. See [label pins](schematic/label-pins.md).
+
 `schematic.route_wire` joins two pins with a new wire routed on the grid around symbol
 bodies, labels, other pins and wires, and reports every crossing and whether two named nets
 join; `dry_run` previews it. See
