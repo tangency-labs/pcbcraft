@@ -262,6 +262,10 @@ pub enum Kind {
     /// The optional solder mask sliver rule could not resolve or measure an opening, so the
     /// check is incomplete.
     MaskSliverUnavailable,
+    /// Two nets run side by side, closer than a saved limit's gap, for longer than it allows.
+    ParallelRun,
+    /// A saved parallel run limit names a net class that no longer exists, so it was not checked.
+    ParallelRunUnavailable,
     RuleArea,
 }
 
@@ -290,8 +294,8 @@ pub struct Violation {
     pub message: String,
     pub at: Point,
     pub items: Vec<String>,
-    /// Conflicting memberships for short findings, or the one membership of an unconnected
-    /// finding when it resolves; absent from other kinds. Copper item references above and
+    /// Conflicting memberships for short findings, the one membership of an unconnected finding
+    /// when it resolves, or the two nets of a parallel run; absent from other kinds. Copper item references above and
     /// logical terminals here belong to the checked board snapshot.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nets: Vec<ShortNet>,
@@ -308,6 +312,9 @@ pub struct Report {
     /// Solder-mask minimums used by this check; omitted when none is set.
     #[serde(skip_serializing_if = "super::rules::SolderMask::is_empty")]
     pub solder_mask: super::rules::SolderMask,
+    /// Saved limits on how long nets may run side by side; omitted when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parallel_runs: Vec<super::rules::ParallelRun>,
     /// Per-property built-in, saved board-rule or request-local provenance.
     pub sources: BTreeMap<String, super::rules::Source>,
     /// Snapshot-local copper addresses refer to deduplicated class/origin/conflict reports.
@@ -410,6 +417,7 @@ impl Findings {
             rules: effective.values,
             hole_spacing: effective.hole_spacing,
             solder_mask: effective.solder_mask,
+            parallel_runs: effective.parallel_runs,
             sources: effective.sources,
             class_rules,
             violations: listed.into_iter().map(|(_, violation)| violation).collect(),
@@ -733,7 +741,7 @@ impl BoardView<'_> {
 
     /// Check this board against `rules`, counting every finding and listing the first
     /// [`MAX_LISTED`] in canonical order (kind, position, items).
-    /// The board's saved hole-spacing and solder-mask rules, if any, still apply.
+    /// The board's saved hole-spacing, solder-mask and parallel-run rules, if any, still apply.
     pub fn check_design(self, rules: Rules) -> Report {
         let mut effective = self.effective_rules();
         let supplied = json!(rules);
@@ -811,12 +819,14 @@ impl BoardView<'_> {
         for footprint in self.footprints() {
             silk.footprint(self, &footprint);
         }
-        let mut silk = silk.finish(self, &mut found);
+        let mut silk = silk.finish(self, self.silkscreen().pad_clearance_nm, &mut found);
         while !silk.step(4096, &mut found) {}
         let mut slivers = mask::SliverCheck::new(silk.into_openings(), &effective.solder_mask);
         while !slivers.step(4096, &mut found) {}
         let mut drills = holes::HoleCheck::new(self, &geometry, holes, &effective.hole_spacing);
         while !drills.step(&geometry, 4096, &mut found) {}
+        let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
+        while !parallel.step(self, &geometry, 4096, &mut found) {}
 
         found.finish(self, effective, class_rules)
     }
@@ -1779,10 +1789,13 @@ mod hole_tests;
 
 #[cfg(test)]
 mod mask_tests;
+#[cfg(test)]
+mod parallel_tests;
 
 mod courtyard;
 mod holes;
 mod mask;
+mod parallel;
 pub(crate) mod placement;
 mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
@@ -1802,6 +1815,8 @@ pub(super) use move_outline::{RELEASED as MOVE_OUTLINE_RELEASED, STEPS as MOVE_O
 
 mod job;
 pub use job::{CheckJob, CheckProgress, CheckSource, CompletedCheck};
+
+pub mod capability;
 
 pub mod dirty;
 pub use dirty::{ChangeKind, DirtyRegion, EditDelta, ObjectChange, RegionFootprint};
