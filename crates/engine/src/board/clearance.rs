@@ -1015,13 +1015,23 @@ impl BoardGeometry {
 
     /// Keep the checked land projection and prepared arc contours together with their physical islands.
     fn physical_islands_from_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
+        Self::project_with_contacts(view, load_lands, |_, _| {})
+    }
+
+    /// Let a completed proposal inspect the same merged components as intrinsic net projection.
+    fn project_with_contacts(
+        view: BoardView<'_>,
+        load_lands: impl FnOnce() -> Vec<Land>,
+        inspect: impl FnOnce(&Self, &[Vec<usize>]),
+    ) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
         let lands = Self::load_validated_lands(view, load_lands)?;
         let items = super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
         let arcs = items.arcs.iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
         let (copper, members) =
             if arcs.is_empty() { islands(items.lands, items.tracks, items.vias) } else { super::track::islands_with_arc_geoms(items, &arcs) };
         let merged = with_logical_pad_contacts(&lands, &copper, members.clone(), &DirectPadTies::capture(view));
-        let geometry = Self::project_contact_refs(view, lands, &copper, &members, merged, arcs);
+        let geometry = Self::project_contact_refs(view, lands, &copper, &members, &merged, arcs);
+        inspect(&geometry, &merged);
         Ok((geometry, copper, members))
     }
 
@@ -1096,7 +1106,7 @@ impl BoardGeometry {
         merged: Vec<Vec<usize>>,
         arcs: Vec<ArcGeometry>,
     ) -> Self {
-        Self::project_contact_refs(view, lands, &copper, &members, merged, arcs)
+        Self::project_contact_refs(view, lands, &copper, &members, &merged, arcs)
     }
 
     /// Project source contacts without transferring the routed roots needed by zone fill.
@@ -1105,7 +1115,7 @@ impl BoardGeometry {
         lands: Vec<Land>,
         copper: &Copper,
         members: &[Vec<usize>],
-        merged: Vec<Vec<usize>>,
+        merged: &[Vec<usize>],
         arcs: Vec<ArcGeometry>,
     ) -> Self {
         let project = view.project();

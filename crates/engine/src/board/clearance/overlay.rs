@@ -59,6 +59,8 @@ pub struct Overlay<'a> {
     assignment_policy: Option<Box<ClearanceQuery>>,
     radius_nm: i64,
     changed: BTreeMap<usize, Option<Object>>,
+    // Membership-only overrides retain indexed geometry and do not consume edit slots.
+    resolved: BTreeMap<usize, Object>,
     added: BTreeMap<Uuid, Object>,
     added_from: BTreeMap<Uuid, Option<usize>>,
     identity: Arc<()>,
@@ -79,6 +81,7 @@ impl ClearanceQuery {
             assignment_policy: None,
             radius_nm: self.authority.clearance_nm,
             changed: BTreeMap::new(),
+            resolved: BTreeMap::new(),
             added: BTreeMap::new(),
             added_from: BTreeMap::new(),
             identity: Arc::new(()),
@@ -205,17 +208,57 @@ impl Overlay<'_> {
     }
 
     /// For a completed proposal only, include intent reached through the entire contact island.
-    pub(in crate::board) fn include_contacts(&mut self, geometry: &super::BoardGeometry) {
-        for item in &geometry.items {
-            if matches!(item.kind, ObjectKind::Track | ObjectKind::Via)
-                && let Ok(id) = Uuid::parse_str(&item.name)
-                && let Some(added) = self.added.get_mut(&id)
-            {
-                added.intended_nets.extend_from_slice(&item.intended_nets);
-                added.intended_nets.sort_unstable();
-                added.intended_nets.dedup();
+    pub(in crate::board) fn include_contacts(&mut self, view: BoardView<'_>) -> Result<BoardGeometry, CommandError> {
+        let mut result = Ok(());
+        let (geometry, _, _) = BoardGeometry::project_with_contacts(
+            view,
+            || lands(view),
+            |geometry, components| {
+                result = self.resolve_routes(geometry, components);
+            },
+        )
+        .map_err(CommandError::InvalidParams)?;
+        result?;
+        Ok(geometry)
+    }
+
+    fn resolve_routes(&mut self, geometry: &BoardGeometry, components: &[Vec<usize>]) -> Result<(), CommandError> {
+        let route_id = |item: &Object| match item.kind {
+            ObjectKind::Track | ObjectKind::Via => Uuid::parse_str(&item.name).ok(),
+            _ => None,
+        };
+        let sources: BTreeMap<_, _> = self.query.objects().iter().enumerate().filter_map(|(i, item)| route_id(item).map(|id| (id, i))).collect();
+        for nodes in components {
+            let routes = nodes.iter().filter_map(|&i| route_id(&geometry.items[i]).map(|id| (id, &geometry.items[i])));
+            let mut declared = BTreeSet::new();
+            for (id, _) in routes.clone() {
+                if let Some(added) = self.added.get(&id) {
+                    declared.extend(added.intended_nets.iter().copied());
+                    // Two nets suffice for a pairwise conflict report. Reject larger conflicts
+                    // instead of multiplying an arbitrary declaration set across the board.
+                    if declared.len() > 2 {
+                        return Err(CommandError::InvalidParams("Multiple conflicting route intents on one island.".into()));
+                    }
+                }
+            }
+            for (id, item) in routes {
+                let mut nets = item.intended_nets.clone();
+                nets.extend(&declared);
+                nets.sort_unstable();
+                nets.dedup();
+                if let Some(added) = self.added.get_mut(&id) {
+                    added.intended_nets = nets;
+                } else if let Some(&index) = sources.get(&id) {
+                    let original = &self.query.objects()[index];
+                    if original.intended_nets != nets {
+                        let mut resolved = original.clone();
+                        resolved.intended_nets = nets;
+                        self.resolved.insert(index, resolved);
+                    }
+                }
             }
         }
+        Ok(())
     }
 
     /// Delete a previously added obstacle, releasing its overlay slot without editing the model.
@@ -234,7 +277,7 @@ impl Overlay<'_> {
         match id {
             ObstacleId::Source(i) => match self.changed.get(&i) {
                 Some(item) => item.as_ref(),
-                None => self.query.objects().get(i),
+                None => self.resolved.get(&i).or_else(|| self.query.objects().get(i)),
             },
             ObstacleId::Added(id) => self.added.get(&id),
         }
