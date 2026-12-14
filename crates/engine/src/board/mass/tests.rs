@@ -116,10 +116,13 @@ fn what_is_not_known_gives_its_reason() {
     assert!(reason.starts_with("Set the copper thickness of"), "{reason}");
     assert_eq!(mass["bare_board"]["copper"][0]["area_nm2"]["value"], 0.);
 
+    let mut s = routed_fixture();
+    outline_square(&mut s, -5, -5, 40);
     thickness(&mut s, Some(35_000), Some(1_500_000), None);
     let front = copper_layers(&s)[0];
+    let net = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
     let corners = [(5, 5), (15, 5), (15, 15), (5, 15)].map(|(x, y)| json!({"x_nm":x * MM,"y_nm":y * MM}));
-    apply(&mut s, ADD_ZONE, json!({"layer":front,"points":corners}));
+    apply(&mut s, ADD_ZONE, json!({"layer":front,"points":corners,"target":{"kind":"derived","anchor":net}}));
     let mass = report(&mut s, json!({}));
     let reason = mass["bare_board"]["copper"][0]["mass_mg"]["unavailable"].as_str().unwrap();
     assert!(reason.contains("Use Pour copper") && reason.ends_with("before estimating the mass."), "{reason}");
