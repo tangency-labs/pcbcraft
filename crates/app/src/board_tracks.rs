@@ -1704,6 +1704,7 @@ pub(super) fn interact(
             let candidate = route_target(pointer, camera, rect, view, &layer, snap_to_grid, false);
             let (at, contact) = state.snap_target(candidate, pointer, camera, rect, &layer);
             state.preview_target = Some((at, contact.is_some()));
+            let bend = state.bend();
             let Some(draft) = &mut state.draft else { return out };
             if let Some(policy) = &draft.via_rules {
                 match policy.via_sizes(state.via_diameter_override, state.via_drill_override) {
@@ -1721,7 +1722,7 @@ pub(super) fn interact(
                 draft,
                 view.target,
                 at,
-                state.bend(),
+                bend,
                 (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
                 Some(planning::Action::Via(next)),
             );
