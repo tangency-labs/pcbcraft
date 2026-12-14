@@ -640,7 +640,7 @@ impl Session {
         let project = self.open_project()?;
         let tables = |variant: &Value| Tables::new(project, project.selected_variant(&json!({"variant": variant}))?);
         let side = |tables: &Tables<'_>| {
-            let side = Side::new(tables.grid(false), tables.contents());
+            let side = Side::new(tables.grid(false)?, tables.contents());
             side.map_err(|reason| CommandError::Unavailable(format!("Could not compare this BOM. {reason}")))
         };
         let later = tables(&params["variant"])?;

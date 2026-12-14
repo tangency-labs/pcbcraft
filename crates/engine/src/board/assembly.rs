@@ -363,7 +363,8 @@ impl<'a> Tables<'a> {
     /// The per-part BOM, or the grouped BOM when `grouped`, refusing ambiguous references in the
     /// selected rows.
     pub(crate) fn grid(&self, grouped: bool) -> Result<Grid, CommandError> {
-        let selected = self.parts.iter().map(Cow::as_ref).filter(|part| !part.metadata.attributes.exclude_from_bom && (!grouped || self.fitted(part)));
+        let selected =
+            self.parts.iter().map(Cow::as_ref).filter(|part| !part.metadata.attributes.exclude_from_bom && (!grouped || self.fitted(part)));
         self.refuse_duplicate_references(selected)?;
         Ok(self.grid_unchecked(grouped))
     }
