@@ -88,6 +88,8 @@ pub(super) struct Comments {
     filter: Filter,
     markers: bool,
     selected: Option<Uuid>,
+    /// Scroll the chosen thread into view once, after it was chosen.
+    reveal: bool,
     draft: Option<Draft>,
     reply: String,
     /// The project opening and revision `rows` was read from.
@@ -107,6 +109,7 @@ impl Default for Comments {
             filter: Filter::default(),
             markers: true,
             selected: None,
+            reveal: false,
             draft: None,
             reply: String::new(),
             source: None,
@@ -369,10 +372,14 @@ impl Comments {
             }));
         }
         if let Some(row) = self.selected.and_then(|id| self.rows.iter().find(|row| row.id == id)) {
+            let top = ui.cursor().top();
             properties::section(ui, &row.subject);
             written(ui, &row.author, &row.created, &row.text);
             for reply in &row.replies {
                 written(ui, &reply.author, &reply.created, &reply.text);
+            }
+            if std::mem::take(&mut self.reveal) {
+                ui.scroll_to_rect(Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top()), None);
             }
             let handle = |name: &str| format!("comments:{}:{name}", view.0);
             ui.add_enabled_ui(enabled, |ui| {
@@ -507,6 +514,7 @@ impl PcbApp {
             self.comments.reply.clear();
         }
         self.comments.selected = Some(id);
+        self.comments.reveal = true;
         self.comments.open = true;
         self.net_inspector.open = false;
         if view_place(&self.views.active) == Some(place) {
