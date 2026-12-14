@@ -38,7 +38,8 @@
 //! without it: such a sliver cannot carry two offset tracks, and at the end pads their fans
 //! take up the small offset instead.
 use super::course::{
-    EndPads, Hit, Pad, Refusal, Sizes, Style, corner_arc, course_from_via, course_to, distance2, grid_from, pad_at, same_route, with_arcs,
+    Candidates, EndPads, Hit, NoEnd, Pad, Refusal, Sizes, Style, corner_arc, course_from_via, course_to, distance2, grid_from, pad_at, same_route,
+    with_arcs,
 };
 use super::planning::Bend;
 use super::radius_step::{CornerRadius, Note, label_at};
@@ -330,13 +331,9 @@ impl PairTool {
         let Some(draft) = &mut self.draft else { return };
         let Ok(layer) = Uuid::parse_str(draft.current_layer()) else { return };
         if draft.end_pads.as_ref().is_none_or(|ends| ends.layer != layer) {
-            draft.end_pads = Some(EndPads::new(view, layer, |hit| {
-                !draft.start.contains(&hit.pad.footprint, &hit.pad.number)
-                    && hit
-                        .membership
-                        .and_then(|membership| draft.pair.role(membership))
-                        .is_some_and(|role| partner(view, layer, &hit.pad, draft.pair.partner(role), Some(&draft.start)).is_ok())
-            }));
+            let pads = partners(view, layer, &draft.pair, Some(&draft.start));
+            let has_partner = |net, pad: &Pad| draft.pair.role(net).is_some_and(|role| pads.nearest(draft.pair.partner(role), pad).is_ok());
+            draft.end_pads = Some(EndPads::new(layer, &pads, has_partner));
         }
     }
 
@@ -495,34 +492,22 @@ impl PairTool {
     }
 }
 
-/// The partner of `pad`: the pad on board net `membership` with copper on `layer` nearest to
-/// it, among the same footprint's pads when it has any, otherwise among all pads. The pads of
-/// `start`, where the route already begins, are passed over. Refused when there is none, or when
-/// the two nearest are equally near.
-fn partner(view: BoardView<'_>, layer: Uuid, pad: &Pad, membership: usize, start: Option<&Ends>) -> Result<Pad, String> {
-    let (mut same, mut other) = (Vec::new(), Vec::new());
-    for footprint in view.footprints() {
-        let id = footprint.id.clone();
-        for candidate in footprint.pads {
-            let Some(center) = candidate.contact_on(layer).filter(|_| candidate.net_membership == Some(membership)) else { continue };
-            if start.is_some_and(|start| start.contains(&id, &candidate.number)) {
-                continue;
-            }
-            let found = (distance2(pad.center, center), Pad { footprint: id.clone(), number: candidate.number, center });
-            if id == pad.footprint { same.push(found) } else { other.push(found) }
-        }
-    }
-    let mut pool = if same.is_empty() { other } else { same };
-    pool.sort_by_key(|(distance, _)| *distance);
-    let name = view.net_membership_name(membership).unwrap_or_else(|| "the partner net".into());
-    match pool.as_slice() {
-        [] => Err(format!("No pad of {name} has copper on the active layer to pair with this pad.")),
-        [(first, a), (second, b), ..] if first == second => Err(format!(
-            "Pads {} and {} of {name} are equally near this pad, so its partner is ambiguous; start from the {name} pad instead.",
-            a.number, b.number
-        )),
-        [(_, nearest), ..] => Ok(nearest.clone()),
-    }
+/// The pads of `pair` with copper on `layer`, without those of `start`, where the route already begins.
+fn partners(view: BoardView<'_>, layer: Uuid, pair: &BoardPair, start: Option<&Ends>) -> Candidates {
+    Candidates::new(view, layer, |net, pad| pair.role(net).is_some() && !start.is_some_and(|start| start.contains(&pad.footprint, &pad.number)))
+}
+
+/// The partner of `pad` among `pads`: the nearest pad on board net `membership`, of the same footprint if it
+/// has any. Refused when there is none, or when the two nearest are equally near.
+fn partner(view: BoardView<'_>, pads: &Candidates, pad: &Pad, membership: usize) -> Result<Pad, String> {
+    let name = || view.net_membership_name(membership).unwrap_or_else(|| "the partner net".into());
+    pads.nearest(membership, pad).cloned().map_err(|missing| match missing {
+        NoEnd::None => format!("No pad of {} has copper on the active layer to pair with this pad.", name()),
+        NoEnd::Tie(a, b) => format!(
+            "Pads {a} and {b} of {name} are equally near this pad, so its partner is ambiguous; start from the {name} pad instead.",
+            name = name()
+        ),
+    })
 }
 
 /// Place `hit` and `other` by their roles in the pair.
@@ -541,7 +526,7 @@ fn start_ends(view: BoardView<'_>, layer: Uuid, hit: Hit) -> Result<(BoardPair, 
         let name = view.net_membership_name(membership).unwrap_or_else(|| "This pad's net".into());
         format!("{name} is not in a saved differential pair. Save the pair under Rules › Differential pairs, or start on a pad of a saved pair.")
     })?;
-    let other = partner(view, layer, &hit.pad, pair.partner(role), None)?;
+    let other = partner(view, &partners(view, layer, &pair, None), &hit.pad, pair.partner(role))?;
     Ok((pair, ends(role, hit.pad, other)))
 }
 
@@ -559,7 +544,7 @@ fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, dr
     let Some(role) = hit.membership.and_then(|membership| draft.pair.role(membership)) else {
         return (free, hit.off_route(view, "pair").map(Refusal::OffRoute));
     };
-    match partner(view, layer, &hit.pad, draft.pair.partner(role), Some(&draft.start)) {
+    match partner(view, &partners(view, layer, &draft.pair, Some(&draft.start)), &hit.pad, draft.pair.partner(role)) {
         Ok(other) => (Target::Pads(ends(role, hit.pad, other)), None),
         Err(error) => (free, Some(Refusal::NoEnds(error))),
     }
