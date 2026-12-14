@@ -84,7 +84,8 @@ pub(in crate::board::track) fn expand(points: &[Point], steps: &[SidewaysStep], 
         let Some(step) = steps.iter().find(|step| step.at == at) else { continue };
         let (to, d) = (points[at + 1], run_direction(points, steps, at).ok_or("a sideways step needs two different points")?);
         let (_, beside) = geometry::ahead_and_beside(point, to, d);
-        if beside < 1. {
+        // Between whole nanometres the least shift, beside a diagonal, is 0.7 nm.
+        if beside < if radius_nm > 0. { 1. } else { 0.5 } {
             continue;
         }
         let [first, second] = geometry::sideways_step(point, to, d, radius_nm, step.early).map_err(|(needed, ahead)| {

@@ -191,7 +191,12 @@ fn a_sideways_step_is_as_short_as_its_arcs_allow() {
         assert_eq!(sideways_step(p(0, 0), far, right, radius, true).unwrap()[0], a);
     }
     assert_eq!(sideways_step(p(0, 0), p(300, 100), right, 0., true), Ok([p(0, 0), p(100, 100)]), "without a radius it is a 45° leg");
+    // That leg stays at exactly 45°: nothing less far ahead than it is long will do.
+    assert_eq!(sideways_step(p(0, 0), p(100, 100), right, 0., false), Ok([p(0, 0), p(100, 100)]));
+    assert_eq!(sideways_step(p(0, 0), p(99, 100), right, 0., true), Err((100, 99)));
     let diagonal = direction(p(0, 0), p(1, 1));
+    assert_eq!(sideways_step(p(0, 0), p(300, 301), diagonal, 0., true), Ok([p(0, 0), p(0, 1)]), "a shift of a nanometre is a leg too");
+    assert_eq!(sideways_step(p(0, 0), p(300, 100), diagonal, 0., false), Ok([p(100, 100), p(300, 100)]));
     let [a, b] = sideways_step(p(0, 0), p(3_000_000, 2_800_000), diagonal, 700_000., true).unwrap();
     assert!(a.x_nm == a.y_nm && 3_000_000 - b.x_nm == 2_800_000 - b.y_nm, "{a:?} {b:?}");
 }

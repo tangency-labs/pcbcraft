@@ -901,12 +901,12 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             }
         }
     }
-    // The barrel length in use of a via at the route's end. Like `pcb.measure_routes`, it runs
-    // between the outermost layers where the via has contact: the arriving track, and any pad, via,
-    // track or arc it meets, on the board or earlier in this route. The checks above refuse copper
-    // of any other net there.
-    let end_barrels = [0, 1].map(|member: usize| {
-        let via = via_pairs.last().filter(|via| via.at == last)?;
+    // The barrel length in use of each via. Like `pcb.measure_routes`, it runs between the outermost
+    // layers where the via has contact: the route's tracks, and any pad, via, track or arc it meets
+    // on the board; at the route's end also those earlier in this route. The checks above refuse
+    // copper of any other net there.
+    let used_barrel = |member: usize, via: &ViaPair| {
+        let ends = via.at == last;
         let land = PadContour::capsule(via.centers[member], via.centers[member], via_radius);
         let met: Vec<_> = query
             .objects()
@@ -917,9 +917,11 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         // The last item is this via itself. Earlier vias of the route (no layer) reach every layer.
         let own = own.split_last().map_or(&[][..], |(_, earlier)| earlier);
         let joins = |layer: &Uuid| own.iter().any(|(contour, at)| at.is_none_or(|at| at == *layer) && contour.touches(&land));
-        let contact = |layer: &&Uuid| **layer == via.from || joins(layer) || met.iter().any(|object| object.layers.contains(*layer));
+        let on_route = |layer: &Uuid| *layer == via.from || if ends { joins(layer) } else { *layer == via.to };
+        let contact = |layer: &&Uuid| on_route(layer) || met.iter().any(|object| object.layers.contains(*layer));
         stackup.distance(*stack.iter().find(contact)?, *stack.iter().rfind(contact)?)
-    });
+    };
+    let barrels_nm = [0, 1].map(|member| via_pairs.iter().try_fold(0_i64, |total, via| Some(total + used_barrel(member, via)?)));
     drop(query);
 
     // The candidate: both members' tracks in path order, positive first, then the arcs and vias.
@@ -975,11 +977,6 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     for (a, b) in rounded.arcs[0].iter().zip(&rounded.arcs[1]).take(rounded.shared) {
         coupled_gaps.push(curve(a)?.gap(&curve(b)?));
     }
-    // Via barrels in use: between the layers the route changes, and at its end as far as the via has
-    // contact.
-    let barrel_nm = |member: usize| {
-        via_pairs.iter().try_fold(0_i64, |total, via| Some(total + if via.at == last { end_barrels[member] } else { via.barrel_nm }?))
-    };
     let board = source.target.board;
     let report_member = |index: usize, target: &Value| {
         let member = &members[index];
@@ -987,7 +984,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         let saved_nm = rounded.saved_nm[index];
         let [start_saved_nm, end_saved_nm, own_saved_nm] = own_saved_nm(index);
         let length_nm = (geometry::path_length(&plan.points) - saved_nm).round() as i64;
-        let barrel_nm = barrel_nm(index);
+        let barrel_nm = barrels_nm[index];
         json!({
             "net": member.net,
             "name": member.name,
@@ -1014,8 +1011,9 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     };
     let positive = report_member(0, &positive_target);
     let negative = report_member(1, &negative_target);
-    // Skew counts via barrels as pcb.measure_routes does, when the stackup gives their length.
-    let total = |member: &Value| member["with_vias_nm"].as_i64().or_else(|| member["length_nm"].as_i64()).unwrap_or_default();
+    // Skew counts via barrels as pcb.measure_routes does, when the stackup gives them for both members.
+    let basis = if barrels_nm.iter().all(Option::is_some) { "with_vias_nm" } else { "length_nm" };
+    let total = |member: &Value| member[basis].as_i64().unwrap_or_default();
     let skew = total(&positive) - total(&negative);
     let via_rows: Vec<Value> = via_pairs
         .iter()
