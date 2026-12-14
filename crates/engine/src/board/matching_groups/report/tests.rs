@@ -6,7 +6,7 @@ use crate::{
     ADD_TRACKS, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, Session,
     board::{
         assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
-        matching_groups::{CREATE, MatchingGroup, Member, Tolerance},
+        matching_groups::{CREATE, MatchingGroup, Member, REMOVE, Tolerance},
         power::resolve_net_membership,
         route_length::MemberLength,
         track::tests::{copper_layers, view},

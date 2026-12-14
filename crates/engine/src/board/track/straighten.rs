@@ -516,7 +516,7 @@ impl Reserved {
         reserved.pairs.extend(project.differential_pairs().iter().flat_map(|pair| [pair.positive, pair.negative]).flat_map(membership));
         // Each distinct member once, with the name of the first group that holds it.
         let mut members: BTreeMap<Member, &str> = BTreeMap::new();
-        for group in &project.board.matching_groups {
+        for group in project.board.matching_groups.iter() {
             for member in &group.members {
                 members.entry(*member).or_insert(&group.name);
             }
