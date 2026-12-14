@@ -4151,6 +4151,8 @@ impl PcbApp {
         self.sync_library_bindings();
         match self.fabrication_exports.poll() {
             Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::Saved(_)) }) => {
+                // A later save replaces the previous review status, not unrelated errors.
+                self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
                 self.file_notice = Some(format!("Saved {}", kind.label()));
             }
             #[cfg(any(test, target_arch = "wasm32"))]

@@ -76,7 +76,7 @@ fn completion_releases_the_export_slot_on_every_outcome() {
         exports.complete_captured(result).unwrap();
         let completed = exports.poll().unwrap();
         assert_eq!(completed.kind, Kind::Fabrication);
-        assert_eq!(exports.take_auto_open(&session, false), None);
+        assert!(exports.take_auto_open(&session, false).is_none());
         assert_eq!(matches!(&completed.result, Ok(Outcome::Saved(_))), saved);
         assert_eq!(matches!(&completed.result, Ok(Outcome::Cancelled)), cancelled);
         assert_eq!(matches!(&completed.result, Ok(Outcome::DownloadRequested)), requested);
@@ -113,7 +113,7 @@ fn assembly_exports_share_the_slot_without_becoming_the_latest_fabrication() {
     exports.complete_captured(Ok(Outcome::Saved("board-assembly.zip".into()))).unwrap();
     let completed = exports.poll().unwrap();
     assert!(matches!(completed, Completed { kind: Kind::Assembly, result: Ok(Outcome::Saved(_)) }));
-    assert_eq!(exports.take_auto_open(&session, false), None);
+    assert!(exports.take_auto_open(&session, false).is_none());
     assert_eq!(exports.latest(&session), None);
     exports.start(&ctx, source, "board-assembly.zip".into(), capture("").unwrap(), None, false).unwrap();
     drop(exports.completion.take());
@@ -125,15 +125,15 @@ fn assembly_exports_share_the_slot_without_becoming_the_latest_fabrication() {
     exports.complete_captured(Ok(Outcome::Saved("board.zip".into()))).unwrap();
     let completed = exports.poll().unwrap();
     assert!(completed.result.is_ok());
-    assert_eq!(exports.take_auto_open(&session, true), None);
+    assert!(exports.take_auto_open(&session, true).is_none());
     for (path, latest) in [("board-assembly.zip", Some(Path::new("board.zip"))), ("board.zip", None)] {
         exports.start(&ctx, source, path.into(), capture("").unwrap(), None, false).unwrap();
         exports.complete_captured(Ok(Outcome::Saved(path.into()))).unwrap();
         assert!(exports.poll().unwrap().result.is_ok());
         assert_eq!(exports.latest(&session), latest, "{path}");
-        assert_eq!(exports.take_auto_open(&session, true), None);
+        assert!(exports.take_auto_open(&session, true).is_none());
     }
-    assert_eq!(exports.take_auto_open(&session, false), None, "overwriting the ZIP also drops the request");
+    assert!(exports.take_auto_open(&session, false).is_none(), "overwriting the ZIP also drops the request");
 }
 
 /// Only the latest saved fabrication can open, even when a newer run opted out.
@@ -150,10 +150,10 @@ fn a_new_fabrication_save_supersedes_the_deferred_open() {
             exports.start(&ctx, source, name.into(), capture("").unwrap(), None, open).unwrap();
             exports.complete_captured(Ok(Outcome::Saved(name.into()))).unwrap();
             exports.poll().unwrap().result.unwrap();
-            assert_eq!(exports.take_auto_open(&session, true), None);
+            assert!(exports.take_auto_open(&session, true).is_none());
         }
-        assert_eq!(exports.take_auto_open(&session, false), enabled.then(|| "second.zip".into()));
-        assert_eq!(exports.take_auto_open(&session, false), None);
+        assert_eq!(exports.take_auto_open(&session, false).map(|(path, _)| path), enabled.then(|| "second.zip".into()));
+        assert!(exports.take_auto_open(&session, false).is_none());
         assert_eq!(exports.latest(&session), Some(Path::new("second.zip")));
     }
 }
@@ -169,7 +169,7 @@ fn bom_files_share_the_slot_and_name_their_media_type() {
     assert_eq!(exports.captured_file, Some(("Sensor-BOM.csv".to_owned(), b"a,b\r\n".to_vec())));
     exports.complete_captured(Ok(Outcome::Saved("Sensor-BOM.csv".into()))).unwrap();
     assert!(matches!(exports.poll(), Some(Completed { kind: Kind::Bom, result: Ok(Outcome::Saved(_)) })));
-    assert_eq!(exports.take_auto_open(&Session::default(), false), None);
+    assert!(exports.take_auto_open(&Session::default(), false).is_none());
     assert!(!exports.busy());
     assert_eq!(exports.latest(&Session::default()), None);
     for (name, media) in [

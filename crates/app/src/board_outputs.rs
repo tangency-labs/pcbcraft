@@ -115,6 +115,8 @@ struct SavedFabrication {
     source: Source,
     path: PathBuf,
     open_in_viewer: bool,
+    /// Only this save owns the token, even when the next save reuses its path.
+    binding: std::sync::Arc<()>,
 }
 
 /// The single export slot and the most recent successful desktop destination.
@@ -152,7 +154,9 @@ impl Exports {
         };
         if let Ok(Outcome::Saved(path)) = &result {
             match (kind, source) {
-                (Kind::Fabrication, Some(source)) => self.latest = Some(SavedFabrication { source, path: path.clone(), open_in_viewer }),
+                (Kind::Fabrication, Some(source)) => {
+                    self.latest = Some(SavedFabrication { source, path: path.clone(), open_in_viewer, binding: Default::default() });
+                }
                 // A BOM file saved over the recorded fabrication ZIP replaced it.
                 (_, _) if self.latest.as_ref().is_some_and(|latest| latest.path == *path) => self.latest = None,
                 _ => {}
@@ -171,7 +175,7 @@ impl Exports {
 
     /// Wait out temporary blockers, but discard stale intent even while blocked. Consume
     /// before trying the reader so a real failure never retries or clears Last export.
-    pub(super) fn take_auto_open(&mut self, session: &Session, blocked: bool) -> Option<PathBuf> {
+    pub(super) fn take_auto_open(&mut self, session: &Session, blocked: bool) -> Option<(PathBuf, std::sync::Weak<()>)> {
         let saved = self.latest.as_mut().filter(|saved| saved.open_in_viewer)?;
         if !saved.source.current(session) {
             saved.open_in_viewer = false;
@@ -181,7 +185,7 @@ impl Exports {
             return None;
         }
         saved.open_in_viewer = false;
-        Some(saved.path.clone())
+        Some((saved.path.clone(), std::sync::Arc::downgrade(&saved.binding)))
     }
 
     /// Start desktop publication or request a browser download from the capture. Refuses while

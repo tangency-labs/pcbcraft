@@ -999,6 +999,111 @@ fn replacing_the_project_while_preferences_is_open_discards_the_saved_request() 
 }
 
 #[test]
+fn modal_catalog_keeps_search_focus_until_it_becomes_compact() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    let path = dir.path().join("catalog.zip");
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, "Generate ZIP");
+    std::fs::write(&path, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Schematic");
+    h.key_press(egui::Key::A);
+    h.run_steps(4);
+    let schematic = h.state().views.active.id();
+    let focus = h.ctx.memory(|memory| memory.focused()).expect("catalog search has focus");
+    assert!(h.state().parts.is_modal());
+    assert!(matches!(h.state().dialog, Dialog::None));
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
+    h.run();
+    assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(focus));
+    assert_eq!(h.state().views.active.id(), schematic);
+    assert!(!h.state().views.is_split());
+    let ctx = h.ctx.clone();
+    h.state_mut().parts.set_compact(&ctx, true);
+    h.run();
+    let view = h.state().views.active.id();
+    assert_ne!(view, schematic);
+    assert_eq!(wait_for_pane(&mut h, view, |state| state["reading"] == false)["package"]["filename"], "catalog.zip");
+    h.state_mut().activate_editor(&ctx, schematic);
+    h.run();
+    assert_eq!(h.state().views.active.id(), schematic);
+}
+
+/// Queue another save of the captured board with automatic review disabled.
+fn queue_off_save(h: &mut Harness<'_, PcbApp>) {
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let source = crate::board_outputs::Source {
+        board: app.session.project().unwrap().board_target().unwrap(),
+        opening: app.session.history_root_revision(),
+        kind: crate::board_outputs::Kind::Fabrication,
+    };
+    let (name, archive) = app.fabrication_exports.captured.clone().unwrap();
+    app.fabrication_exports.start(&ctx, source, name, archive, None, false).unwrap();
+}
+
+#[test]
+fn pending_save_defers_review_until_replacement_or_cancellation() {
+    use crate::board_outputs::Outcome;
+    for cancel in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = PreferencesStorage::default();
+        let mut h = board_with_storage(&storage);
+        let board = h.state().views.active.id();
+        let path = dir.path().join("pending.zip");
+        save_during_preferences(&mut h, &path);
+        h.state_mut().dialog = Dialog::None;
+        queue_off_save(&mut h);
+        h.run();
+        assert!(h.state().fabrication_exports.busy());
+        assert_eq!(h.state().views.active.id(), board);
+        assert!(!h.state().views.is_split());
+        let outcome = if cancel { Outcome::Cancelled } else { Outcome::Saved(path) };
+        h.state_mut().fabrication_exports.complete_captured(Ok(outcome)).unwrap();
+        h.run();
+        if cancel {
+            let view = h.state().views.active.id();
+            assert_eq!(wait_for_pane(&mut h, view, |state| state["reading"] == false)["package"]["filename"], "pending.zip");
+        } else {
+            assert_eq!(h.state().views.active.id(), board);
+            assert!(!h.state().views.is_split());
+            assert!(h.query_by_label("Saved fabrication ZIP").is_some());
+        }
+    }
+}
+
+#[test]
+fn superseded_read_failure_stays_in_its_pane_after_a_same_path_off_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    let path = dir.path().join("same.zip");
+    save_during_preferences(&mut h, &path);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().dialog = Dialog::None;
+    // Start the reader but do not poll it until the next save is ready to deliver.
+    h.state_mut().open_saved_fabrication_when_ready(&ctx);
+    let view = h.state().views.active.id();
+    assert_eq!(inspect_pane(h.state(), view)["reading"], true);
+    queue_off_save(&mut h);
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path.clone()))).unwrap();
+    h.run();
+    let state = wait_for_pane(&mut h, view, |state| state["reading"] == false);
+    assert_eq!(state["error"], "Choose a regular fabrication ZIP file.");
+    assert!(h.get_by_label("Saved fabrication ZIP").rect().top() > 900. - 48.);
+    queue_off_save(&mut h);
+    h.state_mut().message = Some("Unrelated error".into());
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
+    h.run();
+    assert!(h.query_by_label("Unrelated error").is_some());
+}
+
+#[test]
 fn automatic_open_failure_shows_both_results_in_the_status_bar() {
     let dir = tempfile::tempdir().unwrap();
     let storage = PreferencesStorage::default();
@@ -1015,8 +1120,10 @@ fn automatic_open_failure_shows_both_results_in_the_status_bar() {
     assert_eq!(state["reading"], false);
     let status = h.get_by_label("Saved fabrication ZIP. Manufacturing could not open it: Choose a regular fabrication ZIP file.").rect();
     assert!(status.top() > 900. - 48., "expected the combined message in the bottom status bar: {status:?}");
-    h.state_mut().message = None;
+    queue_off_save(&mut h);
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
     h.run();
+    assert!(h.get_by_label("Saved fabrication ZIP").rect().top() > 900. - 48.);
     assert_eq!(inspect_pane(h.state(), view)["reading"], false);
     assert_eq!(h.state().message, None);
 }

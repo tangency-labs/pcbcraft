@@ -12,7 +12,7 @@ type Completion = Result<Option<Arc<Opened>>, String>;
 struct Job {
     owner: crate::ViewId,
     binding: Weak<()>,
-    after_export: bool,
+    save: Weak<()>,
     result: Receiver<Completion>,
 }
 
@@ -45,7 +45,7 @@ impl Files {
         directory: Option<std::path::PathBuf>,
     ) -> Result<(), String> {
         let started = self.start(ctx, path, directory)?;
-        self.adopt(started, owner, binding, false);
+        self.adopt(started, owner, binding, Weak::new());
         Ok(())
     }
 
@@ -83,9 +83,9 @@ impl Files {
         Ok(Started(result))
     }
 
-    /// Bind a worker to its pane, remembering whether errors should also report a successful save.
-    pub(super) fn adopt(&mut self, started: Started, owner: crate::ViewId, binding: &Arc<()>, after_export: bool) {
-        self.0 = Some(Job { owner, binding: Arc::downgrade(binding), after_export, result: started.0 });
+    /// Bind a worker to its pane. Only automatic reads have a link to a saved destination.
+    pub(super) fn adopt(&mut self, started: Started, owner: crate::ViewId, binding: &Arc<()>, save: Weak<()>) {
+        self.0 = Some(Job { owner, binding: Arc::downgrade(binding), save, result: started.0 });
     }
 
     /// Deliver at most one result. A switched, closed or replaced pane cannot adopt it.
@@ -97,7 +97,8 @@ impl Files {
             Err(TryRecvError::Disconnected) => Err("Opening the fabrication package stopped before it completed.".into()),
         };
         let job = self.0.take()?;
-        Some((job.owner, job.binding.upgrade()?, job.after_export, completion))
+        // A replaced save can still report a pane error, but no longer owns the global status.
+        Some((job.owner, job.binding.upgrade()?, job.save.upgrade().is_some(), completion))
     }
 }
 

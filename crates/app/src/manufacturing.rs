@@ -15,9 +15,7 @@ use pcbcraft_engine::schematic::Point;
 use std::sync::Arc;
 
 /// Errors take precedence over notices in the status bar, so report both outcomes together.
-fn export_open_error(error: &str) -> String {
-    format!("Saved fabrication ZIP. Manufacturing could not open it: {error}")
-}
+pub(super) const EXPORT_OPEN_ERROR: &str = "Saved fabrication ZIP. Manufacturing could not open it: ";
 
 #[derive(Debug)]
 struct Opened {
@@ -183,18 +181,21 @@ impl PcbApp {
         Ok(())
     }
 
-    /// Leave focus alone during a dialog, project operation or another package read.
+    /// Leave focus alone during a dialog, modal catalog, project operation, save or package read.
     /// Only the current export can start, once, on the first unblocked frame.
     pub(super) fn open_saved_fabrication_when_ready(&mut self, ctx: &egui::Context) {
         let blocked = self.home
             || self.files.busy()
             || self.project_action_pending()
             || !matches!(self.dialog, Dialog::None)
-            || self.manufacturing_files.busy();
-        if let Some(path) = self.fabrication_exports.take_auto_open(&self.session, blocked)
-            && let Err(error) = self.open_exported_fabrication_package(ctx, path)
+            || self.fabrication_exports.busy()
+            || self.manufacturing_files.busy()
+            // Review may focus another viewport, not just the host being rendered.
+            || self.views.hosts.keys().any(|&host| self.host_catalog_is_modal(host));
+        if let Some((path, save)) = self.fabrication_exports.take_auto_open(&self.session, blocked)
+            && let Err(error) = self.open_exported_fabrication_package(ctx, path, save)
         {
-            self.message = Some(export_open_error(&error));
+            self.message = Some(format!("{EXPORT_OPEN_ERROR}{error}"));
         }
     }
 
@@ -203,7 +204,7 @@ impl PcbApp {
     /// the active view. Preconditions are checked and the review worker is started before the
     /// layout or focus changes, so a refusal or a worker that cannot start leaves the workspace
     /// unchanged. Once the pane exists, the started worker is bound to it.
-    fn open_exported_fabrication_package(&mut self, ctx: &egui::Context, path: std::path::PathBuf) -> Result<(), String> {
+    fn open_exported_fabrication_package(&mut self, ctx: &egui::Context, path: std::path::PathBuf, save: std::sync::Weak<()>) -> Result<(), String> {
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         let started = self.manufacturing_files.start(ctx, Some(path), directory)?;
         let existing = if self.views.active.manufacturing.is_some() {
@@ -234,7 +235,7 @@ impl PcbApp {
             self.views.active.id()
         };
         let state = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()).ok_or("Manufacturing pane is unavailable.")?;
-        self.manufacturing_files.adopt(started, id, &state.binding, true);
+        self.manufacturing_files.adopt(started, id, &state.binding, save);
         state.failure = None;
         Ok(())
     }
@@ -294,7 +295,7 @@ impl PcbApp {
             Ok(None) => {}
             Err(error) => {
                 if after_export {
-                    self.message = Some(export_open_error(&error));
+                    self.message = Some(format!("{EXPORT_OPEN_ERROR}{error}"));
                 }
                 state.failure = Some(error);
             }
