@@ -56,7 +56,7 @@ pub(in crate::board) fn round_lanes(
         for (plans, corner) in planned.iter_mut().zip(&corners) {
             let further_out = norm(vector(corner.at, inner.at)) * (corner.deflection() / 2.).cos();
             let radius = radius_nm as f64 + further_out;
-            check_radius(corner, radius)?;
+            check_radius(corner.width_nm, radius, Some(corner.at))?;
             let centre = corner.centre(radius);
             plans.push(plan_arc(corner, centre, rounded(centre), (radius, further_out), crate::fresh_id()?)?);
         }
@@ -119,7 +119,7 @@ fn own_bends(lane: &Lane, shared: &[Planned], radius_nm: i64) -> Result<Vec<Plan
         let part = |segment: usize| room[segment] / sharing[segment];
         let fits = part(corner.incoming.0).min(part(corner.outgoing.0)) / (corner.deflection() / 2.).tan();
         let radius = (radius_nm as f64).min(fits.floor());
-        if check_radius(&corner, radius).is_err() {
+        if check_radius(corner.width_nm, radius, Some(corner.at)).is_err() {
             continue;
         }
         let centre = corner.centre(radius);
