@@ -684,6 +684,10 @@ take the wider class track width and the larger class clearance of the two start
 the board's preferred track width and clearance; a typed value is kept for this view until the
 board or its rules change. There is no pair width or gap rule yet (#302). **Corner radius** next
 to them is the command's `corner_radius_nm`; 0 keeps sharp corners. The preview draws the arcs.
+While routing, **.** and **,** make the radius larger and smaller, and so does the wheel with
+**Alt** held; the plain wheel still zooms. The steps are round numbers in the display unit, finer
+for small radii. One step below half the track width gives sharp corners, and a step up from there
+a radius again. The radius applies to every corner of the route, also those already fixed.
 
 Changing the active layer any other way drops an unfinished pair route with a message. Via
 sizes come from the command's defaults (net class at the start pads, else the board's preferred

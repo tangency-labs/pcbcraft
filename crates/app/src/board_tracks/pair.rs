@@ -24,7 +24,8 @@
 //!
 //! **Corner radius.** The ribbon's radius is the command's `corner_radius_nm`: the inner track of
 //! each centerline bend gets that radius and the outer one an arc about the same centre. Zero
-//! keeps sharp corners.
+//! keeps sharp corners. Two keys and the wheel with Alt held step it while the preview is live (see
+//! [`radius_step`]); like a typed value, it applies to every corner of the draft.
 //!
 //! **Grid.** Free centerline points snap to the view's grid laid from the start midpoint, not
 //! from the board origin, so a pair leaves pads whose midpoint is off the grid in whole grid
@@ -35,6 +36,9 @@ use super::*;
 use pcbcraft_engine::board::round_corners::MAX_RADIUS_NM;
 use pcbcraft_engine::board::track::{BoardPair, MAX_WIDTH_NM, MIN_WIDTH_NM, PairRole, ROUTE_PAIR, pair_for_membership};
 use serde_json::Value;
+
+/// How long a stepped corner radius stays at the pointer, in seconds.
+const RADIUS_NOTE_S: f64 = 1.2;
 
 /// One pad the pair runs from or to: its `{footprint, pad}` address and centre.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,6 +266,14 @@ pub(crate) struct PairTool {
     /// Corner radius of the inner track; zero keeps sharp corners. It follows no rule, so a board
     /// or rule change keeps it.
     radius_nm: i64,
+    /// Steps of the corner radius queued by the shortcuts or the menu, up as positive.
+    pub(crate) radius_steps: i32,
+    /// The part of a step that a touchpad has scrolled so far with Alt held.
+    radius_scroll: f32,
+    /// The new radius shown at the pointer after a step, and the time it goes away.
+    radius_note: Option<(String, f64)>,
+    /// The keys of the two radius steps, larger then smaller, as the menu shows them.
+    radius_keys: [String; 2],
     /// Ribbon field text and whether the field is being edited, per [`Size`].
     pub(crate) text: [String; 3],
     pub(crate) editing: [bool; 3],
@@ -289,6 +301,35 @@ impl PairTool {
         self.target = None;
         self.requested = None;
         self.shown = None;
+        self.radius_steps = 0;
+        self.radius_scroll = 0.;
+        self.radius_note = None;
+    }
+
+    /// Apply this frame's corner radius steps: those queued by the shortcuts and the menu, and the
+    /// wheel turned over the canvas with Alt held, which is taken from the input so it does not zoom
+    /// too. The steps are round numbers in `unit` (see [`radius_step::stepped`]). The ribbon field
+    /// follows, also while it is being edited, and the new value shows at the pointer for a moment.
+    /// Without an armed tool or with input disabled, queued steps are dropped.
+    pub(crate) fn step_radius(&mut self, response: &Response, enabled: bool, unit: units::Unit, keymap: &crate::keymap::Keymap) {
+        let queued = std::mem::take(&mut self.radius_steps);
+        if !self.tool || !enabled {
+            return;
+        }
+        self.radius_keys = [crate::keymap::BOARD_RADIUS_UP, crate::keymap::BOARD_RADIUS_DOWN].map(|id| keymap.display_or_empty(id));
+        let wheel = if response.contains_pointer() {
+            response.ctx.input_mut(|input| radius_step::take_wheel(&mut input.events, &mut self.radius_scroll))
+        } else {
+            0
+        };
+        let steps = queued.saturating_add(wheel);
+        if steps == 0 {
+            return;
+        }
+        self.radius_nm = radius_step::stepped(self.radius_nm, steps, self.width_nm, unit);
+        self.text[2] = units::edit_label(self.radius_nm, unit);
+        let label = if self.radius_nm == 0 { "Sharp corners".into() } else { format!("Radius {}", units::label(self.radius_nm, unit)) };
+        self.radius_note = Some((label, response.ctx.input(|input| input.time) + RADIUS_NOTE_S));
     }
 
     /// Escape drops an unfinished pair route first, then disarms the tool. Returns false when
@@ -663,13 +704,15 @@ enum PairAction {
     Back,
     SwitchLayer,
     Posture,
+    /// Step the corner radius: up as positive.
+    Radius(i32),
     Cancel,
 }
 
 /// Present the pair tool's commands in the shared canvas menu. Escape cancels the same step as
 /// the canvas shortcut. Switch layer is enabled while routing when another visible copper layer
-/// exists (`switch`).
-fn pair_menu(ui: &mut Ui, routing: bool, switch: bool) -> Option<PairAction> {
+/// exists (`switch`). `radius_keys` are the shortcuts of the larger and the smaller corner radius.
+fn pair_menu(ui: &mut Ui, routing: bool, switch: bool, radius_keys: &[String; 2]) -> Option<PairAction> {
     if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         ui.close();
         return Some(PairAction::Cancel);
@@ -685,6 +728,12 @@ fn pair_menu(ui: &mut Ui, routing: bool, switch: bool) -> Option<PairAction> {
     }
     if MenuItem::new("Flip pair posture").tool_icon(ToolIcon::Pair).shortcut("/").show(ui) {
         return Some(PairAction::Posture);
+    }
+    menu::separator(ui);
+    for (label, shortcut, steps) in [("Larger corner radius", &radius_keys[0], 1), ("Smaller corner radius", &radius_keys[1], -1)] {
+        if MenuItem::new(label).shortcut(shortcut).show(ui) {
+            return Some(PairAction::Radius(steps));
+        }
     }
     menu::separator(ui);
     MenuItem::new("Cancel").icon(MenuIcon::Close).shortcut("Esc").show(ui).then_some(PairAction::Cancel)
@@ -746,8 +795,10 @@ pub(super) fn interact(
     let anchor = menu_anchor(response);
     let routing = state.pair.draft.is_some();
     let switch = state.pair.draft.as_ref().is_some_and(|draft| paired_layer(view, draft.current_layer(), hidden).is_some());
-    let action = menu::named_context(response, format!("canvas_menu:{}:route_pair", source.view().0), |ui| pair_menu(ui, routing, switch))
-        .and_then(|menu| menu.inner);
+    let action = menu::named_context(response, format!("canvas_menu:{}:route_pair", source.view().0), |ui| {
+        pair_menu(ui, routing, switch, &state.pair.radius_keys)
+    })
+    .and_then(|menu| menu.inner);
     if action == Some(PairAction::Cancel) {
         state.escape();
         return out;
@@ -757,6 +808,11 @@ pub(super) fn interact(
     }
     if keys.posture || action == Some(PairAction::Posture) {
         state.pair.diagonal_first = !state.pair.diagonal_first;
+    }
+    if let Some(PairAction::Radius(steps)) = action {
+        state.pair.radius_steps += steps;
+        ui.ctx().request_repaint();
+        return out;
     }
     if (keys.backspace || action == Some(PairAction::Back))
         && let Some(draft) = &mut state.pair.draft
@@ -897,7 +953,8 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
 /// Paint the draft: both tracks of the latest validated preview with their clearance halo, each
 /// section in its layer's colour, and its via pairs (all dimmed while a newer request is pending
 /// or was refused), the centerline guide, markers on the start and end pads, and the routing
-/// crosshair at the target. Before a route starts, only the crosshair follows the pointer.
+/// crosshair at the target. Before a route starts, only the crosshair follows the pointer. A corner
+/// radius that was just stepped shows beside the pointer for a moment.
 pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camera, view: BoardView<'_>, state: &State, appearance: &Appearance) {
     let rect = response.rect;
     let anchor = menu_anchor(response);
@@ -952,6 +1009,14 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         let snap_to_grid = !painter.ctx().input(|input| input.modifiers.ctrl);
         painter.ctx().set_cursor_icon(egui::CursorIcon::None);
         pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(grid_target(pointer, camera, rect, snap_to_grid), rect), false);
+    }
+    if let (Some(pointer), Some((label, until))) = (pointer, &pair.radius_note) {
+        let left = until - painter.ctx().input(|input| input.time);
+        if left > 0. {
+            let size = pcbcraft_chrome::board::dimension_label_size(painter, label);
+            pcbcraft_chrome::board::dimension_label(painter, pointer + egui::vec2(16. + size.x / 2., 16. + size.y / 2.), label);
+            painter.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
+        }
     }
 }
 

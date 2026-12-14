@@ -3326,7 +3326,10 @@ impl PcbApp {
                 tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
             } else if self.views.active.board.tracks.pair.tool {
                 // The pair tool finishes with Enter or End, as KiCad's does, and V places a via pair.
+                let larger = self.keymap.consume(ctx, keymap::BOARD_RADIUS_UP);
+                let smaller = self.keymap.consume(ctx, keymap::BOARD_RADIUS_DOWN);
                 let tracks = &mut self.views.active.board.tracks;
+                tracks.pair.radius_steps += i32::from(larger) - i32::from(smaller);
                 tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter) || i.consume_key(route_keys, Key::End));
                 tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
                 tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
