@@ -170,7 +170,7 @@ fn mismatched_requests_are_refused() {
     let pair = |source: usize, target: usize| json!({"source":ids[source],"target":ids[target]});
     let one = |parts: Value| json!({"items":items,"targets":[{"parts":parts}]});
     let mut far = one(pairs(&ids, 1));
-    far["targets"][0]["at"] = json!(p(crate::MAX_CENTER_NM, 0));
+    far["targets"][0]["at"] = json!(p(0, crate::MAX_CENTER_NM));
     let mut zones = one(pairs(&ids, 1));
     zones["items"]["zones"] = json!([Uuid::from_u128(1)]);
     let mut foreign_anchor = one(pairs(&ids, 1));
@@ -220,7 +220,7 @@ fn tight_copies_report_their_findings() {
     assert_eq!(far["block_layout"]["clearance"]["count"], 0);
     session.apply("edit.undo", &json!({})).unwrap();
     let start = pad(&session, &ids[0], "2");
-    let edge = start.x_nm + 30 * MM + 600_000;
+    let edge = start.x_nm + 30 * MM + 450_000;
     let beside = json!({"layer":copper_layers(&session)[0],"points":[p(edge, 19 * MM), p(edge, 21 * MM)],"width_nm":200_000});
     run(&mut session, crate::ADD_TRACKS, beside).unwrap();
     let params = json!({"items":items,"targets":[{"parts":pairs(&ids, 1),"at":p(30 * MM, 20 * MM)}],"anchor":ids[0]});
