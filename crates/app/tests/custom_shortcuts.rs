@@ -300,7 +300,8 @@ fn custom_shortcuts_escape_cancel_defaults_page_switch_and_global_search_lifecyc
     assert!(h.query_by_label("Press a key...").is_none());
 
     // Record J, verify Restore page defaults enables, Cancel reverts unsaved edit.
-    assert!(h.get_by_label("Restore page defaults").accesskit_node().is_disabled());
+    click(&mut h, "Restore page defaults");
+    assert!(h.state().keymap().custom.is_empty());
     click_target(&mut h, "keymap:capture:schematic.draw_wire")?;
     record_and_settle(&mut h, Modifiers::NONE, Key::J);
     assert!(!h.get_by_label("Restore page defaults").accesskit_node().is_disabled());
@@ -527,11 +528,12 @@ fn custom_shortcuts_timer_settle_updates_row_and_footer_without_extra_input() ->
     open_shortcuts_on_schematic(&mut h);
     set_filter(&mut h, "schematic.draw_wire")?;
 
-    // Clean initial state: Apply and Restore page defaults are both disabled.
+    // The shared window always offers page defaults. On a clean page this must leave Apply disabled.
+    click_target(&mut h, "preferences:defaults")?;
+    assert!(h.state().keymap().custom.is_empty());
     assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
     assert!(!require_target(&h, "preferences:apply")?.enabled);
-    assert!(h.get_by_label("Restore page defaults").accesskit_node().is_disabled());
-    assert!(!require_target(&h, "preferences:defaults")?.enabled);
+    assert!(require_target(&h, "preferences:defaults")?.enabled);
 
     // Record J and stop on the exact timer-triggered commit frame.
     click_target(&mut h, "keymap:capture:schematic.draw_wire")?;
@@ -545,7 +547,7 @@ fn custom_shortcuts_timer_settle_updates_row_and_footer_without_extra_input() ->
     assert!(find_target(&h, "keymap:reset:schematic.draw_wire").is_some(), "Reset icon should render on commit frame");
     assert_eq!(repaint_delay(&h), Duration::ZERO, "commit frame must request immediate repaint for footer");
 
-    // Honoring that single requested repaint enables Apply and Restore page defaults without extra input.
+    // Honoring that single requested repaint enables Apply without extra input.
     h.step();
     assert!(!h.get_by_label("Apply").accesskit_node().is_disabled());
     assert!(require_target(&h, "preferences:apply")?.enabled);
@@ -567,14 +569,13 @@ fn custom_shortcuts_timer_settle_updates_row_and_footer_without_extra_input() ->
     h.step();
     assert!(!h.get_by_label("Apply").accesskit_node().is_disabled());
     assert!(require_target(&h, "preferences:apply")?.enabled);
-    assert!(h.get_by_label("Restore page defaults").accesskit_node().is_disabled());
-    assert!(!require_target(&h, "preferences:defaults")?.enabled);
+    assert!(require_target(&h, "preferences:defaults")?.enabled);
     h.get_by_label("W");
     assert!(h.query_by_label("Changed by you").is_none());
     assert!(find_target(&h, "keymap:reset:schematic.draw_wire").is_none());
 
     // Rebinding back to kept_keymap ("J") via timer settle updates the row on the commit frame
-    // and requests an immediate repaint that disables Apply and re-enables Restore page defaults.
+    // and requests an immediate repaint that disables Apply.
     click_target(&mut h, "keymap:capture:schematic.draw_wire")?;
     settle_to_commit_frame(&mut h, Key::J, |h| h.state().keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref() == Some("J"));
     h.get_by_label("J");

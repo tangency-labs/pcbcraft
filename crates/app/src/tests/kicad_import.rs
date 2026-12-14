@@ -65,7 +65,7 @@ fn import_and_library_dialogs_restore_applied_shortcuts() -> Result<(), String> 
                     assert!(matches!(h.state().dialog, Dialog::KiCadImport(Status::Imported(_))));
                 }
                 action => {
-                    app.run_window_command(&ctx, "app.library_source", &json!({"action": action}))?;
+                    app.run_window_command(&ctx, "app.library_source", &json!({"view": app.views.active.id().0, "action": action}))?;
                     assert!(matches!((action, &app.dialog), ("new", Dialog::NewLibrary(_)) | ("add", Dialog::AddLibrary(None))));
                 }
             }

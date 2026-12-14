@@ -66,6 +66,13 @@ pub fn is_searching(ui: &Ui) -> bool {
 /// The shared Preferences search, for pages with custom table rows.
 pub use search::{query as search_query, shows_all as page_matched};
 
+/// Keep the matching table rows’ controls visible even when their button labels do not match.
+pub fn custom_rows(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) {
+    search::push_passthrough(ui);
+    draw(ui);
+    search::pop_passthrough(ui);
+}
+
 pub fn is_probing(ui: &Ui) -> bool {
     !ui.is_visible()
 }
@@ -93,6 +100,9 @@ pub fn outline_custom_row(ui: &mut Ui, id: &str, rect: Rect) {
         search::remember_matched(ui, id, Some(&search::query(ui)), rect);
     } else {
         search::follow(ui, id, rect);
+        if is_revealing(ui, id) {
+            ui.ctx().request_repaint();
+        }
     }
 }
 

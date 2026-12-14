@@ -1306,86 +1306,88 @@ impl Keymap {
 
         let query_key = if searching { global_query.trim().to_lowercase() } else { local_query };
         let mut action: Option<(String, &'static str)> = None;
-        shortcuts::scope(ui, |ui| {
-            let t = Tokens::get();
-            if !searching {
-                let filter = ui
-                    .allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), t.control_height),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| shortcuts::search_field(ui, egui::Id::unique("pcbcraft_keymap_filter"), &mut self.filter, "Filter commands or keys"),
-                    )
-                    .inner;
-                automation::publish(ui, &filter, "keymap:filter");
-                if filter.clicked() || (filter.gained_focus() && self.capturing.is_some()) {
-                    action = Some((String::new(), "cancel"));
+        settings::custom_rows(ui, |ui| {
+            shortcuts::scope(ui, |ui| {
+                let t = Tokens::get();
+                if !searching {
+                    let filter = ui
+                        .allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), t.control_height),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| shortcuts::search_field(ui, egui::Id::unique("pcbcraft_keymap_filter"), &mut self.filter, "Filter commands or keys"),
+                        )
+                        .inner;
+                    automation::publish(ui, &filter, "keymap:filter");
+                    if filter.clicked() || (filter.gained_focus() && self.capturing.is_some()) {
+                        action = Some((String::new(), "cancel"));
+                    }
                 }
-            }
-            if let Some(chosen) = self.outcome(ui) {
-                action = Some((String::new(), chosen));
-            }
-            if self.capturing.is_some() {
-                let hint = ctx.input(|input| self.recorder.hint(input));
-                shortcuts::text(ui, hint, shortcuts::Text::Hint("shortcut_capture_state"));
-            }
+                if let Some(chosen) = self.outcome(ui) {
+                    action = Some((String::new(), chosen));
+                }
+                if self.capturing.is_some() {
+                    let hint = ctx.input(|input| self.recorder.hint(input));
+                    shortcuts::text(ui, hint, shortcuts::Text::Hint("shortcut_capture_state"));
+                }
 
-            let bindings_width = groups
-                .iter()
-                .flat_map(|(_, rows)| rows)
-                .map(|(spec, keys)| {
-                    let slots = self.shortcut_slots(spec, keys);
-                    self.shortcut_width(ui, spec, &slots)
-                        + if spec.editable && !keys.is_empty() && keys.len() < MAX_KEYS { (t.control_height + t.space_8) * 2.0 } else { 0.0 }
-                })
-                .fold(0.0_f32, f32::max);
-            let name_width = groups
-                .iter()
-                .flat_map(|(_, rows)| rows)
-                .map(|(spec, _)| {
-                    let base = shortcuts::ContentWidth::label(ui, spec.label) + t.space_16;
-                    if self.custom.contains_key(spec.id) {
-                        base.max(shortcuts::ContentWidth::label(ui, "Changed by you") + t.space_16 + t.space_8)
-                    } else {
-                        base
-                    }
-                })
-                .fold(t.form_label_width, f32::max);
+                let bindings_width = groups
+                    .iter()
+                    .flat_map(|(_, rows)| rows)
+                    .map(|(spec, keys)| {
+                        let slots = self.shortcut_slots(spec, keys);
+                        self.shortcut_width(ui, spec, &slots)
+                            + if spec.editable && !keys.is_empty() && keys.len() < MAX_KEYS { (t.control_height + t.space_8) * 2.0 } else { 0.0 }
+                    })
+                    .fold(0.0_f32, f32::max);
+                let name_width = groups
+                    .iter()
+                    .flat_map(|(_, rows)| rows)
+                    .map(|(spec, _)| {
+                        let base = shortcuts::ContentWidth::label(ui, spec.label) + t.space_16;
+                        if self.custom.contains_key(spec.id) {
+                            base.max(shortcuts::ContentWidth::label(ui, "Changed by you") + t.space_16 + t.space_8)
+                        } else {
+                            base
+                        }
+                    })
+                    .fold(t.form_label_width, f32::max);
 
-            let columns = [
-                shortcuts::Column::new("Command", 1.0).flex().min_content_width(name_width).frozen(),
-                shortcuts::Column::new("Shortcuts", 1.5).flex().min_content_width(bindings_width),
-                shortcuts::Column::new("", 0.0).icon_only().min_content_width(t.control_height * 2.0 + t.space_4),
-            ];
-            let mut row_rects = Vec::new();
-            shortcuts::table_custom(ui, "shortcuts", &columns, "No matching shortcuts", |ui, table| {
-                table.headers(ui, |_, _| false);
-                for (section, rows) in &groups {
-                    let state = egui::Id::unique("pcbcraft_keymap_group").with(*section);
-                    let (previous_query, mut open) = ui.data(|data| data.get_temp::<(String, bool)>(state)).unwrap_or((query_key.clone(), true));
-                    if previous_query != query_key
-                        || searching
-                        || rows.iter().any(|(spec, _)| self.capturing.as_deref() == Some(spec.id) || settings::is_revealing(ui, spec.id))
-                    {
-                        open = true;
-                    }
-                    table.group(ui, section, section, rows.len(), &mut open);
-                    ui.data_mut(|data| data.insert_temp(state, (query_key.clone(), open)));
-                    if open {
-                        for (spec, keys) in rows {
-                            let row_capturing = self.capturing.as_deref() == Some(spec.id);
-                            let response = table.row(ui, spec.id, row_capturing, |row| {
-                                if let Some(chosen) = self.shortcut_row(row, spec, keys) {
-                                    action = Some(chosen);
-                                }
-                            });
-                            row_rects.push((spec.id, response.rect));
+                let columns = [
+                    shortcuts::Column::new("Command", 1.0).flex().min_content_width(name_width).frozen(),
+                    shortcuts::Column::new("Shortcuts", 1.5).flex().min_content_width(bindings_width),
+                    shortcuts::Column::new("", 0.0).icon_only().min_content_width(t.control_height * 2.0 + t.space_4),
+                ];
+                let mut row_rects = Vec::new();
+                shortcuts::table_custom(ui, "shortcuts", &columns, "No matching shortcuts", |ui, table| {
+                    table.headers(ui, |_, _| false);
+                    for (section, rows) in &groups {
+                        let state = egui::Id::unique("pcbcraft_keymap_group").with(*section);
+                        let (previous_query, mut open) = ui.data(|data| data.get_temp::<(String, bool)>(state)).unwrap_or((query_key.clone(), true));
+                        if previous_query != query_key
+                            || searching
+                            || rows.iter().any(|(spec, _)| self.capturing.as_deref() == Some(spec.id) || settings::is_revealing(ui, spec.id))
+                        {
+                            open = true;
+                        }
+                        table.group(ui, section, section, rows.len(), &mut open);
+                        ui.data_mut(|data| data.insert_temp(state, (query_key.clone(), open)));
+                        if open {
+                            for (spec, keys) in rows {
+                                let row_capturing = self.capturing.as_deref() == Some(spec.id);
+                                let response = table.row(ui, spec.id, row_capturing, |row| {
+                                    if let Some(chosen) = self.shortcut_row(row, spec, keys) {
+                                        action = Some(chosen);
+                                    }
+                                });
+                                row_rects.push((spec.id, response.rect));
+                            }
                         }
                     }
+                });
+                for (id, rect) in row_rects {
+                    settings::outline_custom_row(ui, id, rect);
                 }
-            });
-            for (id, rect) in row_rects {
-                settings::outline_custom_row(ui, id, rect);
-            }
+            })
         });
 
         if action.is_some() {
