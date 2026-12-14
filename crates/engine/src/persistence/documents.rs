@@ -433,8 +433,7 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
             || (matches!(
                 header.format.as_str(),
                 CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT
-            )
-                && header.simulation_setup == Some(true))
+            ) && header.simulation_setup == Some(true))
     })
 }
 
@@ -1091,10 +1090,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let variable_format = open_format || alternates_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
     let setup_format = match (project.format.as_str(), project.simulation_setup) {
         (SIMULATION_SETUP_PROJECT_FORMAT, None)
-        | (
-            CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT,
-            Some(true),
-        ) => true,
+        | (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT, Some(true)) => true,
         (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT, Some(false)) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
         }
