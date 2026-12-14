@@ -19,7 +19,7 @@ Every part on the sheet needs a simulation model, or must be excluded from simul
 - **Resistors and capacitors** from Basic components are modelled from their **Value**, such as
   `470`, `47k` or `22n`: **Resistor**, **Resistor (rectangle)** and **Capacitor**.
   **Capacitor (polarized)** has no model yet.
-- **Power symbols** only join their nets.
+- **Power symbols** join their nets even when **Exclude from simulation** is enabled.
 - **Anything else**, such as a connector, makes the run stop with a message like
   `J1 needs a simulation model.` Select the part and set **Exclude from simulation** in
   Properties. Its model is left out, while its wires still define their nets.
@@ -66,11 +66,14 @@ solves the circuit.
 | **AC response** | **Spacing** (Decade, Octave or Linear), **Start (Hz)**, **Stop (Hz)** and points per decade, per octave or in total |
 | **Transient** | **Start (ms)**, **Stop (ms)**, **Output step (µs)** and **Max step (µs)** |
 
-**Use schematic directives** takes the analysis from a directive written in a text note on the
-sheet instead. **SPICE directive** shows the line for the current settings, read-only. To change the settings
-from a directive, copy the line into the field below it, edit it there and choose **Apply
-directive**. Applying a directive also clears **Use schematic directives**, so later edits to the
-sheet's note no longer drive the analysis.
+To run a directive written in a text note on the sheet, choose the matching analysis under
+**Type** before enabling **Use schematic directives**. A fresh setup defaults to **Transient**
+and looks for `.tran`. For an `.ac` note, choose **AC response**.
+
+**SPICE directive** shows the resolved directive as a read-only line. To apply a directive to
+the setup directly, paste or type it into the field below and choose **Apply directive**. This
+clears **Use schematic directives**, so later edits to the sheet's note no longer drive the
+analysis.
 
 ## Read the results
 
@@ -97,9 +100,9 @@ net labels wherever the current in a drawn branch can be worked out from the sol
 
 | Probe | How to place it |
 | --- | --- |
-| **Voltage** | Pick a pin or wire, then click where its readout goes |
-| **Differential** | Pick the positive pin or wire, then the negative one, then place the readout |
-| **Current** | Pick a pin, a part or a wire, then place the readout |
+| **Voltage** | Select **Voltage** in the probe controls, pick a pin or wire, then place the readout |
+| **Differential** | Select **Differential**, pick the positive pin or wire followed by the negative one, then place the readout |
+| **Current** | Select **Current**, pick a pin, part or wire, then place the readout |
 | Expression | Type `V(net)`, `V(positive, negative)`, `I(reference)` or `I(reference, pin)`, choose **Add expression**, then place the readout |
 
 Readouts show the value at the chosen instant or sample. **Clear probes** removes them all. For

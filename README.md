@@ -134,11 +134,12 @@ On the dual LED board, the Track tool routes the open COL_B connection on the bo
   <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/pcb-route-track-still.webp" /><img src="docs/media/readme/pcb-route-track.webp" width="100%" alt="Routing a bottom-layer track with the Track tool from connector J2 to the via beside transistor Q2 on the dual LED board." /></picture>
 </p>
 
-### Simulate the circuit
+### Simulate a multivibrator
 
-A transient run of a two-transistor multivibrator plays back on its schematic at 1× speed. Current
-markers stream along each branch at a speed set by its current, the probe readouts update, and the
-cursor sweeps the collector waveform as Q1 and Q2 take turns.
+This demo uses a separate two-transistor multivibrator built with modeled transistors and a
+simulation voltage source. During transient playback at 1×, current markers flow along the
+branches, the probe readouts update, and the cursor sweeps the collector waveform as Q1 and Q2
+take turns.
 
 <p align="center">
   <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/simulation-transient-still.webp" /><img src="docs/media/readme/simulation-transient.webp" width="100%" alt="The Simulation workspace playing back a 6 ms transient result of an astable multivibrator beside its settings panel: current markers flow along the wires, fastest through the conducting collector branch, two collector voltage readouts change, and a cursor sweeps the square-wave collector voltage in the Waveforms pane." /></picture>

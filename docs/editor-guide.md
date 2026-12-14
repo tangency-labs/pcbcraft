@@ -723,7 +723,9 @@ an existing placement stages its removal for Apply; otherwise remove its footpri
 its component. **Exclude from bill of materials** leaves the part out of both
 [BOM files](manufacturing/bom-and-placement.md) and **Exclude from pick-and-place files** out of
 the placement file only. **Exclude from simulation** leaves the part's model out of
-[Simulation](schematic/simulation.md) while its wires still define their nets.
+[Simulation](schematic/simulation.md) while its wires still define their nets. Power symbols
+such as GND and VCC still join their nets with this setting enabled, and GND can still set the
+reference net.
 
 **Reset changes** discards the compact draft, and **Cancel** discards the
 expanded draft. Attached wires follow coordinate changes through the same contact
