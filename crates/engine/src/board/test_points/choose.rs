@@ -401,10 +401,7 @@ impl Request {
                     let corners = [(x, y), (x2, y), (x2, y2), (x, y2)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
                     contours.push(Contour::quadrilateral(corners));
                 }
-                let bounds = contours
-                    .iter()
-                    .map(Contour::bounds)
-                    .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])?;
+                let bounds = contours.iter().map(Contour::bounds).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])?;
                 Some(Part { footprint: footprint.id, bounds, contours })
             })
             .collect()
@@ -507,9 +504,7 @@ fn report(survey: &Survey, picks: &[Pick], names: &BTreeMap<usize, String>, requ
             short.push(json!({"net":name,"has":has,"refused":refused}));
         }
         added.extend(
-            chosen
-                .into_iter()
-                .map(|candidate| json!({"net":name,"target":address(candidate.target),"at":candidate.at,"land_nm":candidate.land_nm})),
+            chosen.into_iter().map(|candidate| json!({"net":name,"target":address(candidate.target),"at":candidate.at,"land_nm":candidate.land_nm})),
         );
     }
     json!({"nets":names.len(),"per_net":request.per_net,"kept":kept,"added":added,"short":short})

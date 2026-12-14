@@ -5898,7 +5898,12 @@ const CATALOG: &[Command] = &[
                 summary: "Distance from the copper to the board edge; default 0",
                 kind: ParamKind::RuleLength,
             },
-            Param { name: "per_net", required: false, summary: "Test points wanted on each net, 1 to 100; default 1", kind: ParamKind::TestPointCount },
+            Param {
+                name: "per_net",
+                required: false,
+                summary: "Test points wanted on each net, 1 to 100; default 1",
+                kind: ParamKind::TestPointCount,
+            },
             Param {
                 name: "nets",
                 required: false,

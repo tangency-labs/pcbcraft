@@ -137,7 +137,9 @@ fn the_spacing_holds_between_every_pair_and_to_existing_marks() {
     let (at, name) = shared_pad(&session);
     let pad = view(&session)
         .footprints()
-        .find_map(|footprint| footprint.pads.iter().find(|pad| pad.center == at).map(|pad| json!({"kind":"pad","footprint":footprint.id,"pad":pad.number})))
+        .find_map(|footprint| {
+            footprint.pads.iter().find(|pad| pad.center == at).map(|pad| json!({"kind":"pad","footprint":footprint.id,"pad":pad.number}))
+        })
         .unwrap();
     let board = view(&session).target.board;
     session
@@ -153,8 +155,11 @@ fn the_spacing_holds_between_every_pair_and_to_existing_marks() {
     let short = report["short"].as_array().unwrap();
     assert!(short.iter().any(|net| net["refused"].as_array().unwrap().iter().any(|why| why["reason"] == "near_test_point")), "{report:#}");
 
-    let far = choose(&mut session, "fabrication", "top", json!({"spacing_nm":100_000_000,"nets":[name],"per_net":2}));
-    assert_eq!((&far["kept"], &far["added"]), (&json!(1), &json!([])), "{far:#}");
+    // A request no other point can satisfy keeps what is there.
+    let kept =
+        report["kept"].as_u64().unwrap() + report["added"].as_array().unwrap().iter().filter(|point| point["net"] == json!(name)).count() as u64;
+    let far = choose(&mut session, "fabrication", "top", json!({"spacing_nm":100_000_000,"nets":[name],"per_net":100}));
+    assert_eq!((&far["kept"], &far["added"]), (&json!(kept), &json!([])), "{far:#}");
 }
 
 /// A net whose only candidate is taken moves the blocking pick to another pad of its own net.
