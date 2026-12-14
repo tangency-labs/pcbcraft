@@ -330,8 +330,16 @@ fn simultaneous_choice_and_enter_only_changes_the_preview() {
     open(&mut h);
     let revision = h.state().session.revision();
     let before = chosen(&h);
-    h.key_press(if edit(&h).selected == 0 { egui::Key::ArrowDown } else { egui::Key::ArrowUp });
-    h.key_press(egui::Key::Enter);
+    let arrow = if edit(&h).selected == 0 { egui::Key::ArrowDown } else { egui::Key::ArrowUp };
+    // Queue both presses in one RawInput; separate harness key presses can span frames.
+    h.input_mut().events.extend([arrow, egui::Key::Enter].map(|key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }));
+    h.step();
     h.run();
     assert_eq!(h.state().session.revision(), revision);
     assert_ne!(chosen(&h), before);
