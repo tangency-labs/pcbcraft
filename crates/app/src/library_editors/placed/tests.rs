@@ -75,8 +75,16 @@ fn symbol_opens_beside_the_schematic_and_switches_when_open() {
     assert_eq!(doc.session.published().unwrap().revision, pinned);
     assert_eq!(doc.session.snapshot().library, "workshop");
     assert_eq!(doc.publish_source.as_deref(), Some("workshop-source"));
-    assert_eq!(app.library_editors.notice(), Some(PUBLISH_HINT));
+    assert_eq!(app.library_editors.notice(), Some(publish_hint(sources::Kind::Symbol)));
     assert!(Arc::ptr_eq(&app.session.snapshot().unwrap(), &project), "the project does not change");
+    // The document remembers the part it came from, for the editor line, Publish and live clients.
+    let reference = project.reference(project.symbol(&connector).unwrap());
+    assert!(!reference.is_empty());
+    let (origin, source) = app.library_editors.origin(id).unwrap();
+    assert_eq!((origin.reference.as_str(), origin.key.revision, source), (reference.as_str(), pinned, Some("workshop-source")));
+    let opened =
+        app.library_editors.inspect()["documents"].as_array().unwrap().iter().find(|doc| doc["document"] == id).unwrap()["opened_from"].clone();
+    assert_eq!(opened, json!({"reference":reference,"library":"workshop","id":origin.key.id,"revision":pinned}));
 
     app.library_editors.edit(id, 0, Action::Delete { objects: vec![3] }).unwrap();
     let edited = app.library_editors.documents[&id].session.snapshot();
@@ -482,4 +490,43 @@ fn a_value_typed_with_the_click_keeps_footprint_properties_open() {
     assert!(h.state().library_editors.documents.is_empty());
     h.run();
     assert!(h.query_by_label("Apply or cancel the pending change first.").is_some());
+}
+
+/// The editor line names the destination and that the placed part stays as it is; the Publish
+/// sentence adds who can use the revision and which one the part keeps. A symbol also warns that
+/// Updates takes only text changes. A document under another identity is no longer this item's.
+#[test]
+fn origin_texts_name_the_destination_and_the_kept_revision() {
+    let key = |kind| Key { library: "workshop".into(), kind, id: "connector".into(), revision: 4 };
+    let symbol = Origin { reference: "J1".into(), key: key(sources::Kind::Symbol) };
+    assert_eq!(symbol.editor_line("Workshop"), "Library symbol · Publish writes to Workshop, not to J1 in this project");
+    let effect = symbol.publish_effect("Workshop");
+    assert!(effect.starts_with("Projects that load Workshop can use the new revision. J1 in this project keeps revision 4 until"), "{effect}");
+    assert!(effect.contains("only name and default-value changes"), "{effect}");
+    let footprint = Origin { reference: String::new(), key: key(sources::Kind::Footprint) };
+    assert_eq!(footprint.editor_line("Workshop"), "Library footprint · Publish writes to Workshop, not to the placed part in this project");
+    assert!(!footprint.publish_effect("Workshop").contains("default-value"));
+    assert!(symbol.edits("workshop", "connector"));
+    assert!(!symbol.edits("workshop", "connector-copy") && !symbol.edits("user", "connector"));
+}
+
+/// Opened from a placed symbol, the editor shows where Publish writes above the canvas, and the
+/// Publish dialog says who can use the new revision (#1437 review).
+#[test]
+fn library_item_opened_from_a_placed_part_names_its_destination() {
+    let (mut app, _temp, connector, _) = fixture();
+    let schematic = app.views.active.id();
+    app.select(Selection::one_symbol(connector.clone()));
+    run(&mut app, schematic, "symbol").unwrap();
+    let id = app.library_editors.active.unwrap();
+    let project = app.session.snapshot().unwrap();
+    let reference = project.reference(project.symbol(&connector).unwrap());
+    let line = format!("Library symbol · Publish writes to Workshop, not to {reference} in this project");
+
+    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    assert!(h.query_by_label(&line).is_some(), "the editor names the destination");
+    h.state_mut().begin_library_publish(id).unwrap();
+    h.run();
+    assert!(h.query_by_label_contains("Projects that load Workshop can use the new revision.").is_some(), "Publish names who sees it");
 }

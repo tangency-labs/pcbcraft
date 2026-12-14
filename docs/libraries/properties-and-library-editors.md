@@ -309,8 +309,15 @@ If the item is already open, its document is shown with its edits kept. One edit
 serves every part: the next item replaces the one shown there, and an unchanged document
 then closes. If the one shown has unpublished changes, the app asks first: **Keep open**
 leaves it under **Documents**, **Discard changes** closes it, and **Cancel** stays on it.
-Opening and publishing leave the project unchanged: placed parts take the new revision
-only after you review **Libraries → Updates**. The action needs one selected part whose exact pinned
+Opening and publishing leave the project unchanged. A highlighted strip above the editor
+canvas names the destination library and the part, for example *Library symbol · Publish writes to
+Workshop, not to J1 in this project*. The Publish dialog adds that projects loading that
+library can use the new revision while the part keeps the revision it pins. Placed
+footprints take a new revision after you review **Libraries → Updates**; placed symbols take
+only a new name or default value that way, so a redrawn symbol does not reach them yet.
+Both cues disappear once the document is published as a copy under a new identity, and
+live clients read them from `opened_from` (reference, library, item ID and pinned revision)
+in the document's `inspect_editor` entry. The action needs one selected part whose exact pinned
 revision is in a loaded writable library. Otherwise it is disabled, and its hover text gives
 the reason: a read-only library, a library that is not loaded, a conflicting revision, a
 library revision whose content differs from the project's, or an item that exists only in the project. For read-only and project-only items, use **Edit copy**.

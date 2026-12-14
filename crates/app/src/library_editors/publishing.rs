@@ -370,6 +370,7 @@ impl PcbApp {
         let needs_confirmation = !copy && latest > 0 && base.is_none_or(|base| latest > base);
         let changed = doc.is_some_and(|doc| doc.session.publication_dirty());
         let verifying = self.library_editors.publisher.unconfirmed() == Some(draft.document);
+        let origin = self.library_editors.origin(draft.document);
         let title = format!("Publish {}", item.as_ref().map(|item| item.name.as_str()).unwrap_or("library item"));
         let scope = format!("library_publish:{}", draft.document);
         let mut create = false;
@@ -424,6 +425,13 @@ impl PcbApp {
                             ctx.request_repaint();
                         }
                     }
+                }
+                // A part opened from a placed part names who sees the revision and what the part keeps.
+                if !copy
+                    && let Some((origin, _)) = origin
+                    && let Some((_, name)) = destinations.iter().find(|(id, _)| *id == draft.source)
+                {
+                    ui.add(egui::Label::new(origin.publish_effect(name)).wrap());
                 }
                 if needs_confirmation {
                     properties::section(ui, "Newer revision available");

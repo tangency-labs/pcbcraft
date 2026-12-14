@@ -61,6 +61,8 @@ type ReferencePaths = std::sync::Arc<[Vec<pcbcraft_engine::schematic::Point>]>;
 struct Document {
     session: Session,
     publish_source: Option<String>,
+    /// The placed part this document was opened from, if any (#1310).
+    origin: Option<placed::Origin>,
     /// The library reference preview is derived once per authoring revision: the unclipped
     /// strokes and whether the default pad clearance trims them (#613).
     reference_preview: Option<(u64, ReferencePaths, bool)>,
@@ -220,6 +222,20 @@ impl Editors {
             doc.publish_source = source;
         }
     }
+    /// Record that document `id` was opened from the placed part `origin`, replacing an earlier one.
+    pub(crate) fn set_origin(&mut self, id: u64, origin: placed::Origin) {
+        if let Some(doc) = self.documents.get_mut(&id) {
+            doc.origin = Some(origin);
+        }
+    }
+    /// The placed part document `id` was opened from, with the source it publishes to. `None`
+    /// once the document edits another item, as after publishing a copy under a new identity.
+    pub(crate) fn origin(&self, id: u64) -> Option<(&placed::Origin, Option<&str>)> {
+        let doc = self.documents.get(&id)?;
+        let origin = doc.origin.as_ref()?;
+        let item = doc.session.snapshot();
+        origin.edits(&item.library, &item.id).then_some((origin, doc.publish_source.as_deref()))
+    }
     /// Shared service notices remain visible when creation finishes in the Parts Library workspace.
     pub(crate) fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
@@ -346,7 +362,7 @@ impl Editors {
                         "unit_count": staged.plan.units.len(),
                     })
                 });
-                let mut entry = json!({"document":id,"publish_source":doc.publish_source,"state":doc.session.inspect(),"staged_pin_table":staged_pin_table,"selected":doc.selected,"selection":doc.selection,"pending_fields":doc.pending(),"view":{"ribbon_tab":(["draw","library","view"][doc.ribbon_tab]),"browser":!doc.collapsed[0],"properties":!doc.collapsed[1],"zoom_percent":(doc.camera.zoom()*100.0).round(),"center":doc.camera.center(),"grid_spacing_nm":doc.camera.snap_nm()}});
+                let mut entry = json!({"document":id,"publish_source":doc.publish_source,"opened_from":self.origin(*id).map(|(origin, _)| json!({"reference":origin.reference,"library":origin.key.library,"id":origin.key.id,"revision":origin.key.revision})),"state":doc.session.inspect(),"staged_pin_table":staged_pin_table,"selected":doc.selected,"selection":doc.selection,"pending_fields":doc.pending(),"view":{"ribbon_tab":(["draw","library","view"][doc.ribbon_tab]),"browser":!doc.collapsed[0],"properties":!doc.collapsed[1],"zoom_percent":(doc.camera.zoom()*100.0).round(),"center":doc.camera.center(),"grid_spacing_nm":doc.camera.snap_nm()}});
                 if let Some(change) = &doc.last_change
                     && let Some(object) = entry.as_object_mut()
                 {
@@ -387,6 +403,7 @@ impl Editors {
                 assembly_label_preview: None,
                 session: Session::new(item, saved)?,
                 publish_source: None,
+                origin: None,
                 bound_view: None,
                 presentations: BTreeMap::new(),
                 selected: None,

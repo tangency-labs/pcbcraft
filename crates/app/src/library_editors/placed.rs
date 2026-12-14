@@ -7,8 +7,55 @@ use crate::native_sources::Registration;
 use pcbcraft_chrome::workspace::Placement;
 use pcbcraft_engine::library::sources::{self, Catalog, Key};
 
-/// Follows the notice that the library item opened, and the Properties actions that open it.
-pub(crate) const PUBLISH_HINT: &str = "Publishing adds a library revision; placed parts change only after you review Libraries → Updates.";
+/// What publishing does to placed parts of `kind`. It follows the notice that the library item
+/// opened, and is the hover text of the Properties actions that open it. Updates can replace a
+/// placed footprint with a reviewed pad map, but takes only a new name or default value into a
+/// placed symbol, so a redrawn symbol never reaches one.
+pub(crate) fn publish_hint(kind: sources::Kind) -> &'static str {
+    if kind == sources::Kind::Symbol {
+        "Publishing adds a library revision. Placed symbols keep theirs: Libraries → Updates can apply only name and default-value changes to them."
+    } else {
+        "Publishing adds a library revision. Placed footprints keep theirs until you review Libraries → Updates."
+    }
+}
+
+/// The placed part a library document was opened from: its reference, such as `R1`, and the
+/// exact library revision it pins. The editor and Publish name the destination library and this
+/// part while the document still edits that item; a copy under a new identity no longer matches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Origin {
+    pub(crate) reference: String,
+    pub(crate) key: Key,
+}
+
+impl Origin {
+    /// Whether a document showing `library`/`id` still edits the item this part pins.
+    pub(crate) fn edits(&self, library: &str, id: &str) -> bool {
+        self.key.library == library && self.key.id == id
+    }
+
+    /// The line above the editor canvas that says this is the shared library item, where Publish
+    /// writes, and that the placed part it came from does not change. `library` is the
+    /// destination's display name. The pinned revision is left to the Publish dialog.
+    pub(crate) fn editor_line(&self, library: &str) -> String {
+        let noun = if self.key.kind == sources::Kind::Symbol { "symbol" } else { "footprint" };
+        let part = if self.reference.is_empty() { "the placed part".to_owned() } else { self.reference.clone() };
+        format!("Library {noun} · Publish writes to {library}, not to {part} in this project")
+    }
+
+    /// The Publish dialog's sentence on who sees the new revision, for `library`'s display name.
+    pub(crate) fn publish_effect(&self, library: &str) -> String {
+        let reference = if self.reference.is_empty() { "The part you opened this from" } else { &self.reference };
+        let mut text = format!(
+            "Projects that load {library} can use the new revision. {reference} in this project keeps revision {} until you review Libraries → Updates.",
+            self.key.revision
+        );
+        if self.key.kind == sources::Kind::Symbol {
+            text.push_str(" Updates can apply only name and default-value changes to placed symbols.");
+        }
+        text
+    }
+}
 
 /// The placed object whose library item should open, by its project ID.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,9 +177,13 @@ pub(crate) fn menu_row(ui: &mut Ui, kind: Kind, refusal: Option<&str>) -> bool {
 /// The Properties button for the same action, published as `{scope}:edit_library`. Its hover
 /// text is the refusal, or what publishing does to placed parts.
 pub(crate) fn properties_button(ui: &mut Ui, kind: Kind, scope: &str, refusal: Option<&str>) -> bool {
-    let label = if kind == Kind::Symbol { "Edit library symbol…" } else { "Edit library footprint…" };
+    let (label, source_kind) = if kind == Kind::Symbol {
+        ("Edit library symbol…", sources::Kind::Symbol)
+    } else {
+        ("Edit library footprint…", sources::Kind::Footprint)
+    };
     pcbcraft_chrome::controls::named_button(ui, refusal.is_none(), label, format!("{scope}:edit_library"))
-        .on_hover_text(PUBLISH_HINT)
+        .on_hover_text(publish_hint(source_kind))
         .on_disabled_hover_text(refusal.unwrap_or_default())
         .clicked()
 }
@@ -177,6 +228,24 @@ impl PcbApp {
                 let board = target.board.target.or_else(|| project.board_target()).and_then(|board| project.board_view(board));
                 self.library_access().footprint(board.ok_or("Open a physical board first.")?, id)
             }
+        }
+    }
+
+    /// The reference of `placed` in the project shown by `view`, such as `R1`, or empty text when
+    /// the part has none or is no longer there.
+    fn placed_reference(&self, view: ViewId, placed: &Placed) -> String {
+        let Some(target) = self.views.view(view) else { return String::new() };
+        let Some(project) = target.snapshot(&self.session) else { return String::new() };
+        match placed {
+            Placed::Symbol(id) => project.symbol(id).map(|symbol| project.reference(symbol)).unwrap_or_default(),
+            Placed::Footprint(id) => target
+                .board
+                .target
+                .or_else(|| project.board_target())
+                .and_then(|board| project.board_view(board))
+                .and_then(|board| board.footprint(id))
+                .map(|footprint| footprint.reference.into_owned())
+                .unwrap_or_default(),
         }
     }
 
@@ -277,10 +346,13 @@ impl PcbApp {
             let _ = self.library_editors.close(document, true);
         }
         let kept = result?;
+        let reference = self.placed_reference(view, placed);
+        let kind = key.kind;
+        self.library_editors.set_origin(document, Origin { reference, key: key.clone() });
         self.library_editors.notice = Some(match (kept, open) {
             (Some(name), _) => format!("{name} keeps its unpublished changes and stays open under Documents."),
             (None, Some(_)) => self.open_definition_notice(document, key.revision)?,
-            (None, None) => PUBLISH_HINT.into(),
+            (None, None) => publish_hint(kind).into(),
         });
         self.library_editors.notice_written = true;
         Ok(())
