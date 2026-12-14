@@ -132,13 +132,15 @@ impl CircleDraft {
         properties::named_text(ui, "Radius (mm)", &mut self.radius, crate::dialog_target!("library_array", "radius"));
         properties::named_text(ui, "Copies", &mut self.count, crate::dialog_target!("library_array", "count"));
         properties::named_text(ui, "Start angle (°)", &mut self.start, crate::dialog_target!("library_array", "start"));
-        pcbcraft_chrome::menu::named_choice(
-            ui,
-            "Direction",
-            &mut self.direction,
-            &[(Turn::Counterclockwise, "counterclockwise", "Counterclockwise"), (Turn::Clockwise, "clockwise", "Clockwise")],
-            crate::dialog_target!("library_array", "direction"),
-        );
+        properties::field(ui, "Direction", |ui| {
+            pcbcraft_chrome::menu::named_choice(
+                ui,
+                "Direction",
+                &mut self.direction,
+                &[(Turn::Counterclockwise, "counterclockwise", "Counterclockwise"), (Turn::Clockwise, "clockwise", "Clockwise")],
+                crate::dialog_target!("library_array", "direction"),
+            )
+        });
         pcbcraft_chrome::controls::named_checkbox(
             ui,
             &mut self.rotate,
@@ -239,29 +241,33 @@ impl PcbApp {
             })
         });
         let dismissed = shell::dialog(ctx, "library_array", "Create Array", |ui| {
-            if draft.footprint {
-                pcbcraft_chrome::menu::named_choice(
-                    ui,
-                    "Arrangement",
-                    &mut draft.arrangement,
-                    &[(Arrangement::Grid, "grid", "Rows and columns"), (Arrangement::Circle, "circle", "Circle")],
-                    crate::dialog_target!("library_array", "arrangement"),
-                );
-            }
-            if draft.arrangement == Arrangement::Circle {
-                draft.circle.show(ui);
-            } else {
-                properties::text(ui, "Columns", &mut draft.columns);
-                properties::text(ui, "Rows", &mut draft.rows);
-                properties::text(ui, "Column pitch (mm)", &mut draft.column_pitch);
-                properties::text(ui, "Row pitch (mm)", &mut draft.row_pitch);
+            properties::label_column(ui, ui.available_width() / 2., |ui| {
                 if draft.footprint {
-                    pcbcraft_chrome::controls::checkbox(ui, &mut draft.ball_grid, "Ball-grid pad names (A1, A2, …)");
-                    if draft.ball_grid {
-                        pcbcraft_chrome::controls::checkbox(ui, &mut draft.skip_jedec, "Skip JEDEC letters (I, O, Q, S, X, Z)");
+                    properties::field(ui, "Arrangement", |ui| {
+                        pcbcraft_chrome::menu::named_choice(
+                            ui,
+                            "Arrangement",
+                            &mut draft.arrangement,
+                            &[(Arrangement::Grid, "grid", "Rows and columns"), (Arrangement::Circle, "circle", "Circle")],
+                            crate::dialog_target!("library_array", "arrangement"),
+                        )
+                    });
+                }
+                if draft.arrangement == Arrangement::Circle {
+                    draft.circle.show(ui);
+                } else {
+                    properties::text(ui, "Columns", &mut draft.columns);
+                    properties::text(ui, "Rows", &mut draft.rows);
+                    properties::text(ui, "Column pitch (mm)", &mut draft.column_pitch);
+                    properties::text(ui, "Row pitch (mm)", &mut draft.row_pitch);
+                    if draft.footprint {
+                        pcbcraft_chrome::controls::checkbox(ui, &mut draft.ball_grid, "Ball-grid pad names (A1, A2, …)");
+                        if draft.ball_grid {
+                            pcbcraft_chrome::controls::checkbox(ui, &mut draft.skip_jedec, "Skip JEDEC letters (I, O, Q, S, X, Z)");
+                        }
                     }
                 }
-            }
+            });
             if let Some(summary) = &preview_summary {
                 ui.label(egui::RichText::new(summary).small());
             }
