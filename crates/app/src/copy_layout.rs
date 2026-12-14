@@ -18,15 +18,25 @@ const NAMED: usize = 8;
 /// Height of the list of copies before it scrolls.
 const LIST_HEIGHT: f32 = 260.0;
 
+/// A pair that the engine suggests from the schematic drawing, as connectivity does not tell.
+#[derive(Debug)]
+struct Suggestion {
+    chosen: bool,
+    pair: Value,
+    /// What the checkbox says.
+    label: String,
+}
+
 /// One copy of the block that the engine found.
 #[derive(Debug)]
 struct Block {
     chosen: bool,
-    /// The part pairs as [`COPY_BLOCK_LAYOUT`] takes them.
-    parts: Value,
+    /// The decided part pairs as [`COPY_BLOCK_LAYOUT`] takes them.
+    parts: Vec<Value>,
+    suggestions: Vec<Suggestion>,
     /// References of the copy's parts, in the order of the pairs.
     names: String,
-    /// References of the block's parts without a counterpart in this copy; empty if all have one.
+    /// References of the block's parts without a decided or suggested counterpart in this copy.
     left: String,
 }
 
@@ -58,7 +68,11 @@ impl Edit {
 
     /// The command parameters for the chosen copies, without revision; `None` when none is chosen.
     fn request(&self) -> Option<Value> {
-        let targets: Vec<Value> = self.blocks.iter().filter(|block| block.chosen).map(|block| json!({"parts":block.parts})).collect();
+        let target = |block: &Block| {
+            let suggested = block.suggestions.iter().filter(|suggestion| suggestion.chosen).map(|suggestion| &suggestion.pair);
+            json!({"parts":block.parts.iter().chain(suggested).collect::<Vec<_>>()})
+        };
+        let targets: Vec<Value> = self.blocks.iter().filter(|block| block.chosen).map(target).collect();
         (!targets.is_empty()).then(|| json!({"board":self.board.board,"items":self.items,"targets":targets,"replace_routing":self.replace_routing}))
     }
 }
@@ -75,7 +89,14 @@ fn counted(count: u64, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
-/// The copies in a [`MATCH_BLOCK_TARGETS`] reply, all chosen.
+/// The suggested counterpart in an `undecided` row of a [`MATCH_BLOCK_TARGETS`] reply, if any.
+fn suggestion(row: &Value) -> Option<Suggestion> {
+    let pair = json!({"source":row["source"],"target":row.get("suggested")?});
+    let label = format!("{} takes the place of {}", row["suggested_reference"].as_str()?, row["reference"].as_str()?);
+    Some(Suggestion { chosen: true, pair, label })
+}
+
+/// The copies in a [`MATCH_BLOCK_TARGETS`] reply, with their suggested pairs, all chosen.
 fn blocks(reply: &Value) -> Vec<Block> {
     let rows = |value: &Value| value.as_array().cloned().unwrap_or_default();
     rows(&reply["block"]["targets"])
@@ -85,8 +106,9 @@ fn blocks(reply: &Value) -> Vec<Block> {
             Block {
                 chosen: true,
                 parts: parts.iter().map(|pair| json!({"source":pair["source"],"target":pair["target"]})).collect(),
+                suggestions: undecided.iter().filter_map(suggestion).collect(),
                 names: names(parts.iter().filter_map(|pair| pair["target_reference"].as_str())),
-                left: names(undecided.iter().filter_map(|part| part["reference"].as_str())),
+                left: names(undecided.iter().filter(|part| part["suggested"].is_null()).filter_map(|part| part["reference"].as_str())),
             }
         })
         .collect()
@@ -239,9 +261,20 @@ fn choices(ui: &mut Ui, edit: &mut Edit, scope: &str) {
     egui::ScrollArea::vertical().id_salt("copy_layout_blocks").max_height(LIST_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
         for (index, block) in edit.blocks.iter_mut().enumerate() {
             controls::named_checkbox(ui, &mut block.chosen, &block.names, format!("{scope}:block:{index}"));
-            if !block.left.is_empty() {
-                ui.indent(("copy_layout_left", index), |ui| ui.weak(format!("No match for {}", block.left)));
+            if block.suggestions.is_empty() && block.left.is_empty() {
+                continue;
             }
+            ui.indent(("copy_layout_extra", index), |ui| {
+                ui.add_enabled_ui(block.chosen, |ui| {
+                    for (row, suggestion) in block.suggestions.iter_mut().enumerate() {
+                        let handle = format!("{scope}:block:{index}:suggested:{row}");
+                        controls::named_checkbox(ui, &mut suggestion.chosen, &suggestion.label, handle);
+                    }
+                });
+                if !block.left.is_empty() {
+                    ui.weak(format!("No match for {}", block.left));
+                }
+            });
         }
     });
     if edit.partial {
@@ -260,6 +293,33 @@ mod tests {
     fn references_are_named_up_to_a_limit() {
         assert_eq!(names(["R1", "", "C3"]), "R1, ?, C3");
         assert_eq!(names(["R1"; 10]), format!("{} and 2 more", ["R1"; NAMED].join(", ")));
+    }
+
+    /// A suggested pair is part of the request until it is unchecked; a part without one is named.
+    #[test]
+    fn suggested_pairs_can_be_left_out() {
+        let pair = |source: &str, target: &str| json!({"source":source,"target":target});
+        let reply = json!({"block":{"targets":[{"parts":[{"source":"a","target":"b","source_reference":"U1","target_reference":"U2"}],
+            "undecided":[{"source":"c","reference":"C1","suggested":"d","suggested_reference":"C2"},{"source":"e","reference":"C3"}]}]}});
+        let mut found = blocks(&reply);
+        assert_eq!((found[0].names.as_str(), found[0].left.as_str()), ("U2", "C3"));
+        assert_eq!(found[0].suggestions[0].label, "C2 takes the place of C1");
+        let target = uuid::Uuid::from_u128(1);
+        let mut edit = Edit {
+            view: ViewId(1),
+            board: BoardTarget { project: target, board: target },
+            items: BoardSelection::default(),
+            partial: false,
+            blocks: std::mem::take(&mut found),
+            replace_routing: false,
+            key: None,
+            result: Err(String::new()),
+        };
+        assert_eq!(edit.request().unwrap()["targets"], json!([{"parts":[pair("a", "b"), pair("c", "d")]}]));
+        edit.blocks[0].suggestions[0].chosen = false;
+        assert_eq!(edit.request().unwrap()["targets"], json!([{"parts":[pair("a", "b")]}]));
+        edit.blocks[0].chosen = false;
+        assert!(edit.request().is_none());
     }
 
     /// The result names only what happens.

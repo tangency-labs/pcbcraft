@@ -296,15 +296,15 @@ impl Session {
         }
 
         let mut next = project.clone();
-        let removed = if params["replace_routing"].as_bool() == Some(true) { remove_own_routing(&mut next, &nets, &targets)? } else { BTreeSet::new() };
+        let removed =
+            if params["replace_routing"].as_bool() == Some(true) { remove_own_routing(&mut next, &nets, &targets)? } else { BTreeSet::new() };
         let moved = place_parts(&mut next, &targets)?;
         super::super::transform::require_unlocked_placements(project, moved.iter().map(|&id| project.board.placement(id)))?;
         let targeted: BTreeSet<u64> = targets.iter().flat_map(|target| &target.pairs).map(|&(_, to)| to).chain(source).collect();
         let followers = super::super::relations::follow(project, &mut next, &targeted)?;
         let moved: BTreeSet<String> = moved.into_iter().chain(followers).map(|id| format!("footprint-{id}")).collect();
         let copied = copy_copper(project, &mut next, &items, &nets, &targets)?;
-        let detached: BTreeSet<Uuid> =
-            super::super::track::carried_ends(view, &moved).into_keys().filter(|track| !removed.contains(track)).collect();
+        let detached: BTreeSet<Uuid> = super::super::track::carried_ends(view, &moved).into_keys().filter(|track| !removed.contains(track)).collect();
 
         let changed = !moved.is_empty() || !copied.added.is_empty() || !removed.is_empty();
         if changed {
@@ -364,7 +364,8 @@ fn place_parts(next: &mut Project, targets: &[Target]) -> Result<Vec<u64>, Comma
         for &(from, to) in &target.pairs {
             let source = next.board.placement(from).ok_or_else(|| CommandError::NotFound("unknown footprint ID".into()))?.clone();
             let at = target.place(Point { x_nm: source.x_nm, y_nm: source.y_nm })?;
-            let index = next.board.footprints.binary_search_by_key(&to, |f| f.id).map_err(|_| CommandError::NotFound("unknown footprint ID".into()))?;
+            let index =
+                next.board.footprints.binary_search_by_key(&to, |f| f.id).map_err(|_| CommandError::NotFound("unknown footprint ID".into()))?;
             let current = &next.board.footprints[index];
             let mut placed = current.clone();
             (placed.x_nm, placed.y_nm) = (at.x_nm, at.y_nm);
