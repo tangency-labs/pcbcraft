@@ -19,6 +19,7 @@
 //! being paired by footprint order. Separate sub-blocks joined only by shared nets should be
 //! matched in separate calls.
 pub(crate) mod layout;
+pub use layout::MAX_TARGETS;
 mod suggest;
 #[cfg(test)]
 mod tests;

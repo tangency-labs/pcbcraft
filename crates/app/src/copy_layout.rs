@@ -7,7 +7,11 @@ use egui::Ui;
 use pcbcraft_chrome::{automation, controls, shell};
 use pcbcraft_engine::{
     COPY_BLOCK_LAYOUT,
-    board::{clipboard::BoardSelection, replication::MATCH_BLOCK_TARGETS, view::BoardTarget},
+    board::{
+        clipboard::BoardSelection,
+        replication::{MATCH_BLOCK_TARGETS, MAX_TARGETS},
+        view::BoardTarget,
+    },
 };
 use serde_json::{Value, json};
 
@@ -101,15 +105,17 @@ fn suggestion(row: &Value) -> Option<Suggestion> {
     Some(Suggestion { chosen: true, pair, label })
 }
 
-/// The copies in a [`MATCH_BLOCK_TARGETS`] reply, with their suggested pairs, all chosen.
+/// The copies in a [`MATCH_BLOCK_TARGETS`] reply, with their suggested pairs. As many as one copy
+/// takes are chosen.
 fn blocks(reply: &Value) -> Vec<Block> {
     let rows = |value: &Value| value.as_array().cloned().unwrap_or_default();
     rows(&reply["block"]["targets"])
         .iter()
-        .map(|target| {
+        .enumerate()
+        .map(|(index, target)| {
             let (parts, undecided) = (rows(&target["parts"]), rows(&target["undecided"]));
             Block {
-                chosen: true,
+                chosen: index < MAX_TARGETS,
                 parts: parts.iter().map(|pair| json!({"source":pair["source"],"target":pair["target"]})).collect(),
                 suggestions: undecided.iter().filter_map(suggestion).collect(),
                 names: names(parts.iter().filter_map(|pair| pair["target_reference"].as_str())),
@@ -119,22 +125,21 @@ fn blocks(reply: &Value) -> Vec<Block> {
         .collect()
 }
 
-/// What a dry run's reply says about the copy: what changes, and what needs a look afterwards.
+/// What a dry run's reply says about the copy: what changes, what is left out, and what needs a
+/// look afterwards. Blocks that already match are called done only when nothing was left out.
 fn summary(reply: &Value) -> Vec<String> {
     let layout = &reply["block_layout"];
     let count = |value: &Value| value.as_u64().unwrap_or_default();
-    let conflicts = count(&layout["conflicting_vias"]["count"]);
-    let conflict = format!("Vias kept where the copy has another size or protection: {conflicts}");
-    if layout["changed"] != true {
-        return vec![if conflicts > 0 { conflict } else { "These blocks already have this layout.".into() }];
-    }
     let added = &layout["added"];
     let copper = count(&added["tracks"]) + count(&added["arcs"]) + count(&added["vias"]);
-    let mut lines = vec![format!(
-        "Moves {} and adds {}.",
-        counted(count(&layout["moved"]["count"]), "part", "parts"),
-        counted(copper, "track or via", "tracks and vias")
-    )];
+    let mut lines = Vec::new();
+    if layout["changed"] == true {
+        lines.push(format!(
+            "Moves {} and adds {}.",
+            counted(count(&layout["moved"]["count"]), "part", "parts"),
+            counted(copper, "track or via", "tracks and vias")
+        ));
+    }
     let mut note = |value: &Value, text: &dyn Fn(u64) -> String| {
         let count = count(value);
         if count > 0 {
@@ -145,17 +150,20 @@ fn summary(reply: &Value) -> Vec<String> {
     note(&layout["skipped_copper"]["count"], &|n| {
         format!("Leaves out {} on nets the blocks do not match.", counted(n, "track or via", "tracks and vias"))
     });
-    note(&layout["conflicting_vias"]["count"], &|_| conflict.clone());
+    note(&layout["conflicting_vias"]["count"], &|n| format!("Vias kept where the copy has another size, protection or chosen net: {n}"));
     note(&layout["detached_copper"]["count"], &|n| format!("Old tracks that no longer reach a pad: {n}"));
     note(&layout["clearance"]["count"], &|n| format!("Clearance errors: {n}"));
     note(&reply["courtyard_overlaps"]["count"], &|n| format!("Overlapping courtyards: {n}"));
+    if lines.is_empty() {
+        lines.push("These blocks already have this layout.".into());
+    }
     lines
 }
 
 impl PcbApp {
-    /// Look for copies of the active board view's selected parts and open the form with all of
-    /// them chosen. Without a match, or when the board has no accepted nets yet, the status bar
-    /// says so and no form opens. Does nothing without selected parts or with another dialog open.
+    /// Look for copies of the active board view's selected parts and open the form with
+    /// them chosen, up to as many as one copy takes. Without a match, or when the board has no
+    /// accepted nets yet, the status bar says so and no form opens. Does nothing without selected parts or with another dialog open.
     pub(super) fn begin_copy_layout(&mut self) {
         let view = &self.views.active;
         if !matches!(self.dialog, Dialog::None) || view.workspace != Workspace::Board {
@@ -189,10 +197,17 @@ impl PcbApp {
     /// Never changes the project or its history.
     fn refresh_copy_layout(&mut self, edit: &mut Edit) -> bool {
         let revision = self.session.revision();
-        let Some(request) = edit.request() else {
-            let changed = edit.key.take().is_some();
-            edit.result = Err("Choose at least one block.".into());
-            return changed;
+        let refusal = match edit.blocks.iter().filter(|block| block.chosen).count() {
+            0 => Some("Choose at least one block.".to_owned()),
+            chosen if chosen > MAX_TARGETS => Some(format!("Choose at most {MAX_TARGETS} blocks at a time.")),
+            _ => None,
+        };
+        let request = match (edit.request(), refusal) {
+            (Some(request), None) => request,
+            (_, refusal) => {
+                edit.result = Err(refusal.unwrap_or_default());
+                return edit.key.take().is_some();
+            }
         };
         if edit.key.as_ref().is_some_and(|key| *key == (revision, request.clone())) {
             return false;
@@ -285,6 +300,9 @@ fn choices(ui: &mut Ui, edit: &mut Edit, scope: &str) {
             });
         }
     });
+    if edit.blocks.len() > MAX_TARGETS {
+        ui.weak(format!("{} blocks match. One copy takes at most {MAX_TARGETS}.", edit.blocks.len()));
+    }
     if edit.partial {
         ui.weak("Selected zones and drawings are not copied.");
     }
@@ -301,6 +319,15 @@ mod tests {
     fn references_are_named_up_to_a_limit() {
         assert_eq!(names(["R1", "", "C3"]), "R1, ?, C3");
         assert_eq!(names(["R1"; 10]), format!("{} and 2 more", ["R1"; NAMED].join(", ")));
+    }
+
+    /// One copy takes a limited number of blocks, so no more are chosen at first.
+    #[test]
+    fn only_as_many_blocks_as_one_copy_takes_start_chosen() {
+        let target = json!({"parts":[{"source":"a","target":"b","target_reference":"U2"}]});
+        let found = blocks(&json!({"block":{"targets":vec![target; MAX_TARGETS + 2]}}));
+        assert_eq!(found.len(), MAX_TARGETS + 2);
+        assert!(found[..MAX_TARGETS].iter().all(|block| block.chosen) && !found[MAX_TARGETS..].iter().any(|block| block.chosen));
     }
 
     /// A suggested pair is part of the request until it is unchecked; a part without one is named.
@@ -341,7 +368,9 @@ mod tests {
         for (changed, lines) in [(false, 1), (true, 2)] {
             let lines_shown = summary(&json!({"block_layout":{"changed":changed,"conflicting_vias":{"count":2}}}));
             assert_eq!(lines_shown.len(), lines);
-            assert_eq!(lines_shown[lines - 1], "Vias kept where the copy has another size or protection: 2");
+            assert_eq!(lines_shown[lines - 1], "Vias kept where the copy has another size, protection or chosen net: 2");
         }
+        let left_out = json!({"block_layout":{"changed":false,"skipped_copper":{"count":1}}});
+        assert_eq!(summary(&left_out), ["Leaves out 1 track or via on nets the blocks do not match."]);
     }
 }
