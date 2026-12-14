@@ -38,12 +38,17 @@ const MAX_LISTED: usize = 50;
 /// Why a target is refused when part of its copy has no valid coordinates.
 const OUT_OF_RANGE: &str = "the copied layout would reach outside the coordinate range";
 
-/// One pair of corresponding parts, by footprint ID.
+/// One pair of corresponding parts, by footprint ID. The references are accepted so that the pairs
+/// `pcb.match_block_targets` returns can be passed on unchanged; only the IDs decide.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pair {
     source: String,
     target: String,
+    #[serde(default, rename = "source_reference")]
+    _source_reference: Option<String>,
+    #[serde(default, rename = "target_reference")]
+    _target_reference: Option<String>,
 }
 
 /// One block to arrange like the source.
@@ -63,7 +68,7 @@ struct Request {
 /// The JSON schema of the `targets` parameter.
 pub(crate) fn targets_schema() -> Value {
     let id = json!({"type":"string","pattern":"^footprint-[1-9][0-9]*$"});
-    let pair = json!({"type":"object","properties":{"source":id,"target":id},"required":["source","target"],"additionalProperties":false});
+    let pair = json!({"type":"object","properties":{"source":id,"target":id,"source_reference":{"type":"string"},"target_reference":{"type":"string"}},"required":["source","target"],"additionalProperties":false});
     json!({"type":"array","minItems":1,"maxItems":MAX_TARGETS,"items":{"type":"object","properties":{
         "parts":{"type":"array","minItems":1,"maxItems":MAX_SOURCE_PARTS,"items":pair},
         "at":crate::point_schema(),
