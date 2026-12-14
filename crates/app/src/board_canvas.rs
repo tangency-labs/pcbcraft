@@ -17,6 +17,9 @@ use pcbcraft_engine::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod snapshot;
+
 /// Footprint transforms carry attached straight track ends, which the engine cannot yet do on a
 /// board with circular tracks; the canvas refuses the gesture before it starts a preview.
 pub(super) const ARC_FOOTPRINT_NOTICE: &str =
