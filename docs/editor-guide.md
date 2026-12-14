@@ -1223,6 +1223,12 @@ first. The routing menu has the same switch as **90° corners**, and **Router Se
 corners**. Click a copper connection, double-click
 or press **Enter** to finish at the last clicked vertex.
 
+**Corner radius** in the ribbon rounds the corners of the route; 0 keeps them sharp. While routing,
+**.** and **,** make it larger and smaller, and so does the wheel with **Alt** held. Every corner of
+the route gets the radius, also those already placed. A corner without room or clearance for it gets
+the largest radius that fits, or stays sharp, so a radius never stops a route
+([how it is chosen](pcb/route-planning.md#rounded-corners)).
+
 The route preview uses a lighter shade of each segment's copper layer color. A
 halo shows the default copper clearance (0.2 mm) around the draft tracks and vias.
 Press **V** while routing to drop a through via at the pointer and continue on the
@@ -1234,7 +1240,7 @@ width field sets the pad diameter and drill (0.6 mm and 0.3 mm by default).
 **Backspace** removes the last via, returning to the previous layer, or else the
 last vertex. Right-click a point on the board and choose **Finish track** to
 validate and finish the route at that target. The menu also offers Place next
-section (**Shift+Click**), Remove last vertex, Place through via, Flip track posture, 90° corners, and Cancel. **Esc** or **Cancel**
+section (**Shift+Click**), Remove last vertex, Place through via, Flip track posture, 90° corners, the two corner radius steps, and Cancel. **Esc** or **Cancel**
 drops the unfinished route, and a second **Esc** exits the tool. The whole route
 is one Undo step. When copper
 joins two terminals of a net, their airwire disappears. A route that would connect

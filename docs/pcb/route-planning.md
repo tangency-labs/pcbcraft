@@ -713,6 +713,34 @@ via); there is no pair via-size field yet. The tool and its fields are live MCP 
 `inspect_editor` reports the armed routing tool of each PCB view as `board.route_tool`:
 `track`, `via`, `pair`, `follow_circle`, `radius` or null.
 
+## Rounded corners
+
+`pcb.add_tracks` with `corner_radius_nm` adds an arc at each corner of the path, tangent to both
+segments, in the same undo step. The radius is that of the centerline. A corner gets less when there
+is no room for it, so the radius never refuses a route that is accepted with sharp corners:
+
+- Two corners that share a segment too short for both give up the same part of their radii. The
+  first and the last segment keep half a track width, so the track leaves a pad straight.
+- An arc lies inside its corner. Where it would come too near other copper or the board edge, or
+  enter an area that forbids tracks, the corner gets the largest radius that does not. A distance
+  that the sharp corner already fell short of does not count against the arc.
+- An arc never cuts away a joint: a via, a pad centre or the end of another track on a leg stays
+  on the track.
+- A corner stays sharp where the width changes, where the path doubles back, where other copper ends
+  on it, and where no radius of at least half the track width fits. A vertex with a layer change has
+  its via and is not a corner.
+
+The reply has the new arcs in `arc_ids` and, in `reduced_corners`, each corner `at` which the radius
+is smaller than requested, with the `radius_nm` it got, 0 for a sharp one. `track_ids` leaves out a
+segment that the arcs at both its ends use up. `replacements` and `via_moves` work as without a
+radius and are checked against the arcs. A board with teardrops refuses a corner radius, as it does every
+arc edit, and the `prefix` of a circular guide takes none.
+
+In the editor the **Corner radius** field of the route tool gives the radius. The preview draws the
+arcs at once; a corner that other copper leaves less room settles when the candidate has been
+checked. To round corners of tracks already on the board, use
+[`pcb.round_track_corners`](round-corners.md).
+
 ## Measurement
 
 `board_perf walkaround ARTIFACT ENVIRONMENT_JSON ITERATIONS REPORT` times complete
