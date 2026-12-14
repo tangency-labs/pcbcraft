@@ -10167,6 +10167,34 @@
         "type": "object"
       }
     },
+    "pcb.check_capability": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "profile": {
+            "required": [
+              "format",
+              "id",
+              "revision",
+              "name",
+              "version_date",
+              "provenance",
+              "units",
+              "constraints"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "profile"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.check_design": {
       "params": {
         "additionalProperties": false,

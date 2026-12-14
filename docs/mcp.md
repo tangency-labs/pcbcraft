@@ -640,6 +640,10 @@ flipped up. Existing copper, zones, holes and pads it cannot write are listed in
 the same board, and keeps its reply with `inspect: false`; see
 [Specctra DSN export](formats/specctra-dsn-export.md).
 
+`pcb.check_capability` checks the board against the limits of a fabrication profile, without
+using or changing the board's rules; see
+[Check a board against a fabrication profile](manufacturing/fabrication-profile-check.md).
+
 `pcb.route_pair` routes both tracks of a saved differential pair along one
 centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
 fanning each in from `start_positive`/`start_negative` and optionally out to
@@ -752,6 +756,7 @@ pcbcraft-cli timing-summary mcp-timing.jsonl
 - [Check a fabrication package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
 - [Generate BOM and placement files](manufacturing/bom-and-placement.md)
 - [Export a Specctra design for an external autorouter](formats/specctra-dsn-export.md)
+- [Check a board against a fabrication profile](manufacturing/fabrication-profile-check.md)
 
 `pcb.add_drawing` and `pcb.set_drawing` accept `arcs`, an optional array of
 exact circular-arc edges with `edge`, `center` and `direction`. MCP rejects

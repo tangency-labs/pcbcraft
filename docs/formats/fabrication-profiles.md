@@ -7,8 +7,9 @@ tier metadata are descriptive only; identity comes from `(id, revision)`, never 
 name or a file path.
 
 This slice defines the portable document schema, validation rules and canonical JSON import/export
-(`pcbcraft_engine::board::fabrication_profile::FabricationProfile`). Project attachment, board
-adoption, rule-floor resolution and DRC checks belong to later slices; see the
+(`pcbcraft_engine::board::fabrication_profile::FabricationProfile`). A board can be
+[checked against a profile](../manufacturing/fabrication-profile-check.md). Project attachment, board
+adoption and rule-floor resolution belong to later slices; see the
 [PCB representation design](../design/pcb-representation.md#project-settings-and-fabrication-profiles).
 
 ## Canonical units and strict decoding

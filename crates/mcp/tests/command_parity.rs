@@ -747,6 +747,13 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
             ("pcb.export_specctra_dsn", Payload("specctra_dsn"), json!({})),
             (
+                "pcb.check_capability",
+                Payload("capability_check"),
+                json!({"profile":{"format":"pcbcraft-fabrication-profile/1","id":"00000000-0000-0000-0000-000000000007","revision":1,"name":"Any",
+                    "version_date":"2026-12-13","provenance":{"document":"Synthetic"},"units":{"length":"nm","ratio":"1"},
+                    "constraints":{"holes":{"min_finished_plated_hole_nm":200_000}}}}),
+            ),
+            (
                 "pcb.import_artwork",
                 Payload("artwork_import"),
                 json!({
