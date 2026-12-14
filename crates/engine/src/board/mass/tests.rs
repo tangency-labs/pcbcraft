@@ -114,7 +114,8 @@ fn what_is_not_known_gives_its_reason() {
     let mass = report(&mut s, json!({}));
     let reason = mass["bare_board"]["copper"][0]["mass_mg"]["unavailable"].as_str().unwrap();
     assert!(reason.starts_with("Set the copper thickness of"), "{reason}");
-    assert_eq!(mass["bare_board"]["copper"][0]["area_nm2"]["value"], 0.);
+    let nothing = [&mass["bare_board"]["copper"][0]["area_nm2"]["value"], &mass["parts_mass_mg"]].map(Value::to_string);
+    assert_eq!(nothing, ["0.0", "0.0"], "no copper and no parts weigh nothing, without a sign");
 
     let mut s = routed_fixture();
     outline_square(&mut s, -5, -5, 40);
