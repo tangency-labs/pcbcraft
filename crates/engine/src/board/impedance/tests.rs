@@ -565,7 +565,11 @@ fn impedance_catalog_validates_topology_mode_reference_bounds_and_targets() {
     let forms = &published["params"]["oneOf"];
     assert_eq!(forms, &request_forms());
     let snapshot: Value = serde_json::from_str(include_str!("../../../../../docs/schemas/command-contracts.json")).unwrap();
-    assert_eq!(snapshot["commands"][CALCULATE_IMPEDANCE]["params"], published["params"]);
+    let contract = &snapshot["commands"][CALCULATE_IMPEDANCE]["params"];
+    assert_eq!(&contract["oneOf"], forms);
+    assert_eq!(contract["allOf"], published["params"]["allOf"]);
+    // The snapshot strips per-parameter descriptions from discovery.
+    assert_eq!(contract["properties"]["cross_section"], cross_section_schema());
     assert_eq!(forms[0]["required"], json!(["cross_section"]));
     assert_eq!(forms[0]["properties"].as_object().unwrap().len(), STACK_INPUTS.len());
     assert!(STACK_INPUTS.iter().all(|name| forms[0]["properties"][name] == json!(false)));
