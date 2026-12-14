@@ -320,6 +320,7 @@ pub(crate) enum SymbolAction {
     Mirror(pcbcraft_engine::schematic::MirrorAxis),
     EditFields,
     AssignFootprint,
+    LabelPins,
     Delete,
 }
 
@@ -1191,6 +1192,7 @@ pub(crate) fn show(
                 ),
                 ("Edit Fields…", ToolIcon::Settings, edit_key.as_str(), SymbolAction::EditFields),
                 ("Assign Footprint…", ToolIcon::Footprint, "", SymbolAction::AssignFootprint),
+                ("Label Pins…", ToolIcon::NetLabel, "", SymbolAction::LabelPins),
                 ("Delete", ToolIcon::Delete, "Del", SymbolAction::Delete),
             ];
             rows.into_iter().find_map(|(label, icon, key, action)| {

@@ -233,6 +233,10 @@ landings and connectivity changes; a move that joins, splits or renames a net ne
 clear spot around its symbol, for the given `symbols` or the whole sheet, and lists text it
 cannot clear. `dry_run: true` previews it. See [place symbol fields](schematic/place-fields.md).
 
+`schematic.label_pins` adds a short wire and a local, global or hierarchical label to the pins of
+one symbol, named from the pins or a given list, and lists the pins it leaves alone and names
+that join nets. `dry_run: true` previews it. See [label pins](schematic/label-pins.md).
+
 `schematic.route_wire` joins two pins with a new wire routed on the grid around symbol
 bodies, labels, other pins and wires, and reports every crossing and whether two named nets
 join; `dry_run` previews it. See
@@ -636,6 +640,10 @@ flipped up. Existing copper, zones, holes and pads it cannot write are listed in
 the same board, and keeps its reply with `inspect: false`; see
 [Specctra DSN export](formats/specctra-dsn-export.md).
 
+`pcb.check_capability` checks the board against the limits of a fabrication profile, without
+using or changing the board's rules; see
+[Check a board against a fabrication profile](manufacturing/fabrication-profile-check.md).
+
 `pcb.route_pair` routes both tracks of a saved differential pair along one
 centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
 fanning each in from `start_positive`/`start_negative` and optionally out to
@@ -748,6 +756,7 @@ pcbcraft-cli timing-summary mcp-timing.jsonl
 - [Check a fabrication package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
 - [Generate BOM and placement files](manufacturing/bom-and-placement.md)
 - [Export a Specctra design for an external autorouter](formats/specctra-dsn-export.md)
+- [Check a board against a fabrication profile](manufacturing/fabrication-profile-check.md)
 
 `pcb.add_drawing` and `pcb.set_drawing` accept `arcs`, an optional array of
 exact circular-arc edges with `edge`, `center` and `direction`. MCP rejects
