@@ -1537,7 +1537,7 @@ fn bus_only_and_mixed_block_sheets_keep_drawings_and_page_context() {
     dest.apply("project.new", &json!({"name":"Destination"})).unwrap();
     let before = dest.snapshot().unwrap();
     for (index, text) in [&bus_only, &mixed, &mixed].into_iter().enumerate() {
-        apply(&mut dest, INSERT, json!({"text":text,"x_nm":index as i64 * 60 * GRID_NM,"y_nm":0}));
+        apply(&mut dest, INSERT, json!({"sheet":before.sheet_target().id(),"text":text,"x_nm":index as i64 * 60 * GRID_NM,"y_nm":0}));
     }
     let after = dest.snapshot().unwrap();
     assert_eq!(before.page(), after.page());
