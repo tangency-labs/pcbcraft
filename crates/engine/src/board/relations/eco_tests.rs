@@ -166,7 +166,7 @@ fn a_eco_lazy_blocked_noop_and_no_board() {
     let before = bytes(&s);
     let observer = observe(&mut s);
     let blocked = preview(&mut s, json!({}), &SOURCE);
-    for key in ["components", "added_nets", "removed_nets"] {
+    for key in ["components", "added_nets", "removed_nets", "promoted_nets"] {
         assert_eq!(blocked["changes"][key], json!([]));
     }
     assert!(!s.cached_board_update().unwrap().can_apply);
