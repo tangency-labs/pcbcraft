@@ -158,8 +158,11 @@ fn track_group_fields_and_menu_are_live_targets() {
 #[test]
 fn track_fields_stay_on_screen_at_every_width() {
     for width in [1600., 1280., 700.] {
-        let mut h = ready_board();
+        let mut h = crate::tests::fill_harness();
         h.set_size(egui::vec2(width, 850.));
+        let ctx = h.ctx.clone();
+        h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        h.state_mut().automation.observing = true;
         h.run();
         click_handle(&mut h, "tab:Layout");
         click_handle(&mut h, "toolbar:Route:Track");
