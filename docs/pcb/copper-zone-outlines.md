@@ -160,7 +160,8 @@ leave square openings:
 
 A solid border one line wide follows the edge of the zone and every clearance in it, and surrounds the
 zone's own pads and vias, so no line ends free. An opening that a border leaves with less than 15% of
-its area is filled. Hatching only removes copper from a finished solid fill and never divides an
+its area is filled. One that the border leaves with an edge too short for a Gerber file is cut up to
+0.04 mm smaller on each side, or filled. Hatching only removes copper from a finished solid fill and never divides an
 island, so the same pads and vias stay connected. The grid starts at the board's zero point, so
 neighbouring zones with the same settings line up. Other zones treat a hatched zone as its solid
 outline and do not pour into the openings.

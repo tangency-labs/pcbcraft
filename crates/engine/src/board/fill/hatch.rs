@@ -6,7 +6,7 @@
 //! therefore nowhere narrower than a line because of the hatch, and an island stays in one piece.
 
 use super::{clip, region};
-use crate::board::{geometry::Contour, zones::Hatch};
+use crate::board::{fabrication::check_pour_island, geometry::Contour, origin::Frame, zones::Hatch};
 use pcbcraft_geometry::planar::{Operation, Regions};
 use std::sync::atomic::AtomicBool;
 
@@ -16,6 +16,10 @@ const MAX_OPENINGS: usize = 6_000;
 /// An opening cut down by a border or collar below this share of a whole one stays copper: a
 /// speck that small does not etch reliably.
 const MIN_OPENING_SHARE: f64 = 0.15;
+
+/// How much smaller, in nanometres on each side, a clipped opening is tried when fabrication could
+/// not write it: where the grid just misses a corner it has an edge of a micrometre or less.
+const TRIMS_NM: [i64; 4] = [0, 5_000, 15_000, 40_000];
 
 /// The grid of openings, anchored at board zero so that neighbouring zones line up.
 struct Grid {
@@ -48,10 +52,12 @@ impl Grid {
         [left, bottom, right, top]
     }
 
-    /// The whole opening of one cell, with corners on whole nanometres.
-    fn opening(&self, column: i64, row: i64) -> [[i64; 2]; 4] {
-        let (x0, y0) = (column as f64 * self.pitch + self.inset, row as f64 * self.pitch + self.inset);
-        let side = self.pitch - 2. * self.inset;
+    /// The whole opening of one cell, `trim_nm` smaller on each side, with corners on whole
+    /// nanometres.
+    fn opening(&self, column: i64, row: i64, trim_nm: i64) -> [[i64; 2]; 4] {
+        let inset = self.inset + trim_nm as f64;
+        let (x0, y0) = (column as f64 * self.pitch + inset, row as f64 * self.pitch + inset);
+        let side = self.pitch - 2. * inset;
         [[x0, y0], [x0 + side, y0], [x0 + side, y0 + side], [x0, y0 + side]]
             .map(|[x, y]| [(x * self.cos - y * self.sin).round() as i64, (x * self.sin + y * self.cos).round() as i64])
     }
@@ -62,6 +68,25 @@ fn envelope(corners: &[[i64; 2]; 4]) -> [f64; 4] {
     corners
         .iter()
         .fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, &[x, y]| [b[0].min(x as f64), b[1].min(y as f64), b[2].max(x as f64), b[3].max(y as f64)])
+}
+
+/// The parts of an opening inside `core` that are worth cutting: at least `least_nm2` large, and
+/// not around a collar, which such a part would cut off.
+fn clipped(corners: &[[i64; 2]; 4], core: &Regions, least_nm2: f64) -> Result<Vec<Regions>, String> {
+    let kernel = |error: pcbcraft_geometry::GeometryError| format!("hatch: {error}");
+    let mut pieces = Vec::new();
+    for piece in clip(&Regions::polygon(corners).map_err(kernel)?, core, Operation::Intersection)?.islands() {
+        let pierced = piece.boundaries().map_err(kernel)?.iter().any(|boundary| !boundary.holes.is_empty());
+        if !pierced && piece.area().map_err(kernel)?.value_nm2 >= least_nm2 {
+            pieces.push(piece);
+        }
+    }
+    Ok(pieces)
+}
+
+/// Whether the outline of an opening can be written to Gerber, so that the finished fill can.
+fn writable(opening: &Regions) -> bool {
+    check_pour_island(opening, Frame::BOARD_ZERO).is_ok()
 }
 
 /// Cut the hatch openings from one solid island. `contacts` are the zone's own pads and vias,
@@ -94,7 +119,7 @@ pub(super) fn cut(island: &Regions, hatch: Hatch, contacts: &[&Contour], cancele
     for row in bottom..=top {
         super::check_cancel(canceled)?;
         for column in left..=right {
-            let corners = grid.opening(column, row);
+            let corners = grid.opening(column, row, 0);
             let around = envelope(&corners);
             if !core.may_intersect_box(around).map_err(kernel)? {
                 continue;
@@ -103,13 +128,14 @@ pub(super) fn cut(island: &Regions, hatch: Hatch, contacts: &[&Contour], cancele
             if core.covers_box(around).map_err(kernel)? {
                 openings.push(whole);
             } else {
-                for piece in clip(&whole, &core, Operation::Intersection)?.islands() {
-                    // A piece around a collar would cut the collar off, so it stays copper.
-                    let pierced = piece.boundaries().map_err(kernel)?.iter().any(|boundary| !boundary.holes.is_empty());
-                    if !pierced && piece.area().map_err(kernel)?.value_nm2 >= whole_nm2 * MIN_OPENING_SHARE {
-                        openings.push(piece);
+                let mut pieces = Vec::new();
+                for trim in TRIMS_NM.into_iter().take_while(|trim| 2 * trim < hatch.gap_nm) {
+                    pieces = clipped(&grid.opening(column, row, trim), &core, whole_nm2 * MIN_OPENING_SHARE)?;
+                    if pieces.iter().all(writable) {
+                        break;
                     }
                 }
+                openings.extend(pieces.into_iter().filter(writable));
             }
             if openings.len() > MAX_OPENINGS {
                 return Err(too_fine());
@@ -200,7 +226,7 @@ mod tests {
         lap("mesh");
         hatched.area().unwrap();
         lap("area");
-        crate::board::fabrication::check_pour_island(&hatched, crate::board::origin::Frame::BOARD_ZERO).map_err(|refusal| refusal.reason).unwrap();
+        check_pour_island(&hatched, Frame::BOARD_ZERO).map_err(|refusal| refusal.reason).unwrap();
         lap("gerber");
         println!("hatch steps, total ms: {steps:?}");
     }
@@ -226,8 +252,7 @@ mod tests {
             let contacts: Vec<&Contour> = own.iter().collect();
             for (line, gap) in [(250_000, 750_000), (200_000, 400_000), (300_000, 1_200_000)] {
                 let hatched = cut(&solid, hatch(line, gap, angle), &contacts, None).unwrap();
-                crate::board::fabrication::check_pour_island(&hatched, crate::board::origin::Frame::BOARD_ZERO)
-                    .unwrap_or_else(|refusal| panic!("{angle} {line}/{gap}: {}", refusal.reason));
+                check_pour_island(&hatched, Frame::BOARD_ZERO).unwrap_or_else(|refusal| panic!("{angle} {line}/{gap}: {}", refusal.reason));
             }
         }
     }
