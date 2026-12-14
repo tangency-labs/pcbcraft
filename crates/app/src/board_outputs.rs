@@ -90,6 +90,20 @@ pub(super) fn media_type(name: &str) -> &'static str {
     }
 }
 
+/// A failed directory sync cannot undo a rename. Keep the replaced path until the
+/// UI has invalidated any earlier fabrication save at that destination.
+#[derive(Debug)]
+struct SaveError {
+    replaced: Option<PathBuf>,
+    message: String,
+}
+
+impl From<String> for SaveError {
+    fn from(message: String) -> Self {
+        Self { replaced: None, message }
+    }
+}
+
 #[derive(Debug)]
 struct Pending {
     kind: Kind,
@@ -97,7 +111,7 @@ struct Pending {
     source: Option<Source>,
     /// Whether the finished fabrication save should open or focus Manufacturing.
     open_in_viewer: bool,
-    result: Receiver<Result<Outcome, String>>,
+    result: Receiver<Result<Outcome, SaveError>>,
 }
 
 /// One completed export for the status bar.
@@ -131,7 +145,7 @@ pub(crate) struct Exports {
     #[cfg(test)]
     pub(super) captured_file: Option<(String, Vec<u8>)>,
     #[cfg(test)]
-    completion: Option<mpsc::SyncSender<Result<Outcome, String>>>,
+    completion: Option<mpsc::SyncSender<Result<Outcome, SaveError>>>,
 }
 
 impl Exports {
@@ -142,13 +156,19 @@ impl Exports {
 
     /// Record a saved ZIP and its viewer intent, returning the result without waiting. A worker
     /// that stopped without reporting is an error, and the slot is released either way.
+    /// A failed sync invalidates the overwritten save but never schedules a new review.
     pub(super) fn poll(&mut self) -> Option<Completed> {
         let pending = self.pending.as_ref()?;
         let kind = pending.kind;
         let source = pending.source;
         let open_in_viewer = pending.open_in_viewer;
         let result = match pending.result.try_recv() {
-            Ok(result) => result,
+            Ok(result) => result.map_err(|error| {
+                if let Some(path) = error.replaced {
+                    self.invalidate_destination(&path);
+                }
+                error.message
+            }),
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err(format!("The {} stopped before reporting its result.", kind.export())),
         };
@@ -157,20 +177,30 @@ impl Exports {
                 (Kind::Fabrication, Some(source)) => {
                     self.latest = Some(SavedFabrication { source, path: path.clone(), open_in_viewer, binding: Default::default() });
                 }
-                // A BOM file saved over the recorded fabrication ZIP replaced it.
-                (_, _) if self.latest.as_ref().is_some_and(|latest| latest.path == *path) => self.latest = None,
-                _ => {}
+                _ => self.invalidate_destination(path),
             }
         }
         self.pending = None;
         Some(Completed { kind, result })
     }
 
+    /// Discard the path, deferred request and reader binding together on replacement.
+    fn invalidate_destination(&mut self, path: &Path) {
+        if self.latest.as_ref().is_some_and(|latest| latest.path == path) {
+            self.latest = None;
+        }
+    }
+
     /// Successful saves are discoverable while their captured board belongs to this opening.
-    /// A later failed or cancelled save leaves the previous destination usable.
+    /// Cancellation or failure before publication leaves the previous destination usable.
     pub(super) fn latest(&self, session: &Session) -> Option<&Path> {
         let saved = self.latest.as_ref()?;
         saved.source.current(session).then_some(saved.path.as_path())
+    }
+
+    /// Only scan views for blocking pickers when a save is waiting for review.
+    pub(super) fn auto_open_pending(&self) -> bool {
+        self.latest.as_ref().is_some_and(|saved| saved.open_in_viewer)
     }
 
     /// Wait out temporary blockers, but discard stale intent even while blocked. Consume
@@ -265,7 +295,7 @@ impl Exports {
             #[cfg(target_arch = "wasm32")]
             {
                 let _ = directory;
-                let _ = send.send(request_file_download(&name, &bytes, request_download));
+                let _ = send.send(request_file_download(&name, &bytes, request_download).map_err(SaveError::from));
                 ctx.request_repaint();
             }
         }
@@ -277,7 +307,8 @@ impl Exports {
     /// Refuses if no captured request owns a completion sender.
     #[cfg(test)]
     pub(super) fn complete_captured(&mut self, result: Result<Outcome, String>) -> Result<(), String> {
-        self.completion.take().ok_or("No captured export is pending.")?.send(result).map_err(|error| error.to_string())
+        let send = self.completion.take().ok_or("No captured export is pending.")?;
+        send.send(result.map_err(SaveError::from)).map_err(|error| error.to_string())
     }
 }
 
@@ -285,7 +316,7 @@ impl Exports {
 /// drawing is filtered by its own extension. Cancellation writes nothing; publication errors are reported
 /// rather than success.
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
-fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Result<Outcome, String> {
+fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Result<Outcome, SaveError> {
     let extension = name.rsplit_once('.').map_or("zip", |(_, extension)| extension);
     let (title, filter) = match kind {
         Kind::Fabrication => ("Save fabrication outputs", "Zip archive"),
@@ -307,16 +338,19 @@ fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Res
 /// Stage, flush and rename before invoking the directory-sync boundary. Any earlier failure
 /// drops the staging file and leaves the destination intact; a later sync failure is propagated.
 #[cfg(not(target_arch = "wasm32"))]
-fn publish_archive_with_sync(path: &std::path::Path, bytes: &[u8], sync: impl FnOnce(&std::path::Path) -> std::io::Result<()>) -> Result<(), String> {
+fn publish_archive_with_sync(path: &Path, bytes: &[u8], sync: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<(), SaveError> {
     let permissions = match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => Some(metadata.permissions()),
-        Ok(_) => return Err("The archive destination is not a regular file.".into()),
+        Ok(_) => return Err("The archive destination is not a regular file.".to_owned().into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(error.to_string().into()),
     };
     let parent = output_directory(path);
     stage_output(parent, bytes, permissions).map_err(|error| error.to_string())?.persist(path).map_err(|error| error.error.to_string())?;
-    sync(parent).map_err(|error| format!("Archive published, but syncing its directory failed: {error}"))
+    sync(parent).map_err(|error| SaveError {
+        replaced: Some(path.to_owned()),
+        message: format!("Archive published, but syncing its directory failed: {error}"),
+    })
 }
 
 /// Use the destination directory for staging, including the current directory for a bare name.

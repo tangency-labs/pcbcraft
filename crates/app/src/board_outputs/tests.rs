@@ -191,17 +191,38 @@ fn publish_reports_post_rename_sync_errors_and_preserves_invalid_destinations() 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("board.zip");
     fs::write(&path, b"old").unwrap();
+    let ctx = egui::Context::default();
+    let mut session = Session::default();
+    session.apply("project.new", &serde_json::json!({"name":"Outputs","create_board":true})).unwrap();
+    let source =
+        Source { board: session.project().unwrap().board_target().unwrap(), opening: session.history_root_revision(), kind: Kind::Fabrication };
+    let mut exports = Exports::default();
+    exports.start(&ctx, source, "board.zip".into(), capture("").unwrap(), None, true).unwrap();
+    exports.complete_captured(Ok(Outcome::Saved(path.clone()))).unwrap();
+    exports.poll().unwrap().result.unwrap();
+    assert!(exports.take_auto_open(&session, true).is_none());
+    assert_eq!(exports.latest(&session), Some(path.as_path()));
+    let binding = std::sync::Arc::downgrade(&exports.latest.as_ref().unwrap().binding);
+    exports.start(&ctx, source, "board.zip".into(), capture("").unwrap(), None, false).unwrap();
     let error = publish_archive_with_sync(&path, b"complete replacement", |parent| {
         assert_eq!(parent, dir.path());
         assert_eq!(fs::read(&path).unwrap(), b"complete replacement");
         Err(std::io::Error::other("injected directory sync failure"))
     })
     .unwrap_err();
+    exports.completion.take().unwrap().send(Err(error)).unwrap();
+    let error = exports.poll().unwrap().result.unwrap_err();
     assert!(error.contains("Archive published") && error.contains("injected directory sync failure"));
+    assert!(!exports.busy());
+    assert!(binding.upgrade().is_none());
+    assert!(exports.take_auto_open(&session, false).is_none());
+    assert_eq!(exports.latest(&session), None);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     let folder = dir.path().join("folder.zip");
     fs::create_dir(&folder).unwrap();
-    assert!(publish_archive_with_sync(&folder, b"refused", sync_directory).unwrap_err().contains("not a regular file"));
+    let refused = publish_archive_with_sync(&folder, b"refused", sync_directory).unwrap_err();
+    assert!(refused.message.contains("not a regular file"));
+    assert!(refused.replaced.is_none());
     assert!(folder.is_dir());
     assert_eq!(fs::read(&path).unwrap(), b"complete replacement");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);

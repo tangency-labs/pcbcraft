@@ -318,6 +318,12 @@ impl Editors {
     pub(super) fn busy(&self) -> bool {
         self.files.busy() || self.publisher.busy()
     }
+    /// Hold the library file slot until the test dismisses the picker.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn hold_picker(&mut self) -> impl FnOnce() + use<> {
+        let send = self.files.stand_in();
+        move || send.send(Ok(io::Outcome::Cancelled)).unwrap()
+    }
     /// Inspection identifies each document and its own revision, never the project revision.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn inspect(&self) -> Value {

@@ -999,6 +999,41 @@ fn replacing_the_project_while_preferences_is_open_discards_the_saved_request() 
 }
 
 #[test]
+fn native_pickers_keep_focus_until_dismissed_then_open_the_saved_zip_once() {
+    for compare in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = PreferencesStorage::default();
+        let mut h = board_with_storage(&storage);
+        let board = h.state().views.active.id();
+        let path = dir.path().join("picker.zip");
+        click_tab(&mut h, "Manufacture");
+        click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+        click(&mut h, "Generate ZIP");
+        std::fs::write(&path, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
+        let dismiss: Box<dyn FnOnce()> = if compare {
+            Box::new(h.state_mut().views.active.board.compare.hold_picker())
+        } else {
+            Box::new(h.state_mut().library_editors.hold_picker())
+        };
+        h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
+        h.run_steps(3);
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert!(h.state().fabrication_exports.auto_open_pending());
+        assert_eq!(h.state().views.active.id(), board);
+        assert!(!h.state().views.is_split());
+        dismiss();
+        h.run_steps(3);
+        let view = h.state().views.active.id();
+        assert_ne!(view, board);
+        assert_eq!(wait_for_pane(&mut h, view, |state| state["reading"] == false)["package"]["filename"], "picker.zip");
+        let ctx = h.ctx.clone();
+        h.state_mut().activate_editor(&ctx, board);
+        h.run();
+        assert_eq!(h.state().views.active.id(), board);
+    }
+}
+
+#[test]
 fn modal_catalog_keeps_search_focus_until_it_becomes_compact() {
     let dir = tempfile::tempdir().unwrap();
     let storage = PreferencesStorage::default();

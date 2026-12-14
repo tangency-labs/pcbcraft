@@ -157,6 +157,19 @@ enum Action {
 }
 
 impl State {
+    /// The read worker may own a native picker. The later comparison needs no focus.
+    pub(super) fn reading_copy(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    /// Hold the picker channel open until the test dismisses it.
+    #[cfg(test)]
+    pub(super) fn hold_picker(&mut self) -> impl FnOnce() + use<> {
+        let (send, receive) = mpsc::sync_channel(1);
+        self.reading = Some(receive);
+        move || send.send(Ok(None)).unwrap()
+    }
+
     /// Read a copy on a worker: `path`, or the file the person picks, starting in `directory`.
     /// Refused while another copy is being read. Dismissing the picker keeps the current copy.
     fn read(&mut self, ctx: &egui::Context, path: Option<PathBuf>, directory: Option<PathBuf>) -> Result<(), String> {

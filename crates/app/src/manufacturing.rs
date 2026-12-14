@@ -181,11 +181,21 @@ impl PcbApp {
         Ok(())
     }
 
-    /// Leave focus alone during a dialog, modal catalog, project operation, save or package read.
+    /// Leave focus alone during a dialog, native picker, modal catalog, project operation, save or package read.
     /// Only the current export can start, once, on the first unblocked frame.
     pub(super) fn open_saved_fabrication_when_ready(&mut self, ctx: &egui::Context) {
+        if !self.fabrication_exports.auto_open_pending() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let choosing_copy = self.views.all_mut().any(|view| view.board.compare.reading_copy());
+        #[cfg(target_arch = "wasm32")]
+        let choosing_copy = false;
         let blocked = self.home
             || self.files.busy()
+            || choosing_copy
+            || self.library_editors.busy()
+            || self.library_sources.busy()
             || self.project_action_pending()
             || !matches!(self.dialog, Dialog::None)
             || self.fabrication_exports.busy()
