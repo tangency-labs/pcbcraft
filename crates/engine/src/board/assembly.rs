@@ -220,6 +220,8 @@ pub(crate) struct Tables<'a> {
     required: bool,
     /// Custom field columns: lower-case name to its header, the spelling first seen.
     custom: BTreeMap<String, String>,
+    /// Manufacturer, MPN and Note headers for each alternate rank any BOM part lists, after MPN.
+    alternates: Vec<String>,
     /// Each part's placement; board-only placements have no part.
     placed: BTreeMap<u64, &'a Footprint>,
     /// Each part's package name: its package choice's definition, else a legacy placement's.
@@ -264,6 +266,9 @@ impl<'a> Tables<'a> {
         let tolerance = listed().any(|part| tolerance(part).is_some() || required_tolerance(part).is_some());
         let required =
             listed().any(|part| part.part.as_ref().is_some_and(|selection| selection.manufacturer.is_some()) && required_tolerance(part).is_some());
+        let ranks = listed().map(|part| part.alternates.len()).max().unwrap_or_default();
+        let alternates: Vec<_> =
+            (1..=ranks).flat_map(|rank| ["Manufacturer", "MPN", "Note"].map(|cell| format!("Alternate {rank} {cell}"))).collect();
         // Mark a custom header as in the component table until no fixed or earlier header is
         // written the same, comparing the cells as written (after the formula guard).
         let added = SUBSTITUTION_COLUMNS.iter().filter(|_| substituted);
@@ -274,6 +279,7 @@ impl<'a> Tables<'a> {
         if required {
             headers.insert(REQUIRED_TOLERANCE_HEADER.to_lowercase());
         }
+        headers.extend(alternates.iter().map(|header| header.to_lowercase()));
         for header in custom.values_mut() {
             while !headers.insert(cell(header).to_lowercase()) {
                 header.push_str(" (custom field)");
@@ -296,7 +302,7 @@ impl<'a> Tables<'a> {
                 project.board.definition_for(footprint).map_or_else(|| footprint.definition.clone(), |definition| definition.name.clone())
             });
         }
-        Ok(Self { parts, tolerance, required, custom, placed, footprints, variant, substituted })
+        Ok(Self { parts, tolerance, required, custom, alternates, placed, footprints, variant, substituted })
     }
 
     /// Whether the exported build fits `part`: the variant's choice, else Base DNP.
@@ -319,9 +325,9 @@ impl<'a> Tables<'a> {
         if grouped { self.grouped(&bom) } else { self.bom(&bom) }
     }
 
-    /// Value, Footprint, Manufacturer, MPN, then the named, tolerance and required tolerance
-    /// (when the BOM has those columns) and custom field cells, then the substitution cells when
-    /// the table has them.
+    /// Value, Footprint, Manufacturer, MPN, the alternates' manufacturer, MPN and note by rank,
+    /// then the named, tolerance and required tolerance (when the BOM has those columns) and
+    /// custom field cells, then the substitution cells when the table has them.
     fn bom_part<'s>(&self, part: &'s PartInstance) -> Part<'s> {
         let field = |id: &str| part.metadata.fields.get(id).map_or("", |field| field.value.as_str()).to_owned();
         // Each custom name's first field, looked up once per column below.
@@ -330,7 +336,13 @@ impl<'a> Tables<'a> {
             named.entry(field.name.to_lowercase()).or_insert(field.value.as_str());
         }
         let mut cells = vec![part.display_value().into_owned(), self.footprint(part)];
-        cells.extend(ORDERING.iter().chain(NAMED.iter().map(|(id, _)| id)).map(|id| field(id)));
+        cells.extend(ORDERING.iter().map(|id| field(id)));
+        let ranked = part
+            .alternates
+            .iter()
+            .map(|alternate| [alternate.manufacturer.clone(), alternate.mpn.clone(), alternate.note.clone().unwrap_or_default()]);
+        cells.extend(ranked.chain(std::iter::repeat_with(<[String; 3]>::default)).take(self.alternates.len() / 3).flatten());
+        cells.extend(NAMED.iter().map(|(id, _)| field(id)));
         if self.tolerance {
             cells.push(tolerance(part).unwrap_or_default());
         }
@@ -349,12 +361,14 @@ impl<'a> Tables<'a> {
         self.footprints.get(&part.ordinal).cloned().unwrap_or_default()
     }
 
-    /// The headers from Value through the custom fields; Tolerance only when a part states one,
-    /// Required Tolerance only when a part with a selected manufacturer part has a requirement,
-    /// then the substitution columns when the table has them.
+    /// The headers from Value through the custom fields; alternate columns only up to the most
+    /// alternates a part lists, Tolerance only when a part states one, Required Tolerance only
+    /// when a part with a selected manufacturer part has a requirement, then the substitution
+    /// columns when the table has them.
     fn columns(&self) -> impl Iterator<Item = &str> {
         ["Value", "Footprint", "Manufacturer", "MPN"]
             .into_iter()
+            .chain(self.alternates.iter().map(String::as_str))
             .chain(NAMED.iter().map(|(_, header)| *header))
             .chain(self.tolerance.then_some(TOLERANCE_HEADER))
             .chain(self.required.then_some(REQUIRED_TOLERANCE_HEADER))

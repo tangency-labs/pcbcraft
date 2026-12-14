@@ -1951,3 +1951,6 @@ pub use dirty::{ChangeKind, DirtyRegion, EditDelta, ObjectChange, RegionFootprin
 
 mod incremental_copper;
 pub use incremental_copper::CopperCheck;
+
+mod incremental_placement;
+pub use incremental_placement::{PlacementCheck, PlacementReuse};
