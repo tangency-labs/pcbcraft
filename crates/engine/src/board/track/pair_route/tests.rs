@@ -378,7 +378,7 @@ fn a_sideways_step_keeps_the_direction_and_the_radius() {
         assert!(error.contains(&format!("needs {ahead} nm ahead")), "{error}");
     }
     let mut params = request(&f, &[p(7 * MM, 6 * MM), p(10 * MM, 6 * MM), p(14 * MM, 6_300_000)]);
-    params["sideways_steps"] = json!([{"at":2}]);
+    params["sideways_steps"] = json!([{"at":1},{"at":2}]);
     assert!(route(&mut f.s, params.clone()).unwrap_err().contains("no point after it"));
     // Without a radius the step is a 45° leg.
     params["sideways_steps"] = json!([{"at":1}]);
