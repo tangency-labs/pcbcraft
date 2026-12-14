@@ -35,6 +35,11 @@ fn copper(s: &Session) -> Vec<Uuid> {
 /// Two 0402 capacitors at (0, 0) and (4 mm, 0), each with pad 1 on 3V3 and pad 2 on GND, on a
 /// four-layer 20 mm board centred on the origin. GND fills Inner 1 and 3V3 fills Inner 2.
 fn decoupling_board() -> (Session, Vec<String>) {
+    decoupling_board_at(0, 10_000_000)
+}
+
+/// Shift both components and the left outline edge for coordinate-limit cases.
+fn decoupling_board_at(origin: i64, right: i64) -> (Session, Vec<String>) {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     let definition = basic_components("capacitor-0402").unwrap();
@@ -50,7 +55,7 @@ fn decoupling_board() -> (Session, Vec<String>) {
             json!({"component":component,"library":definition.library,"definition":definition.id,
                 "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}}),
         );
-        run(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":index as i64 * 4_000_000,"y_nm":0}));
+        run(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":origin + index as i64 * 4_000_000,"y_nm":0}));
     }
     for symbol in 0..2 {
         for (terminal, name) in [(0, "3V3"), (1, "GND")] {
@@ -63,13 +68,20 @@ fn decoupling_board() -> (Session, Vec<String>) {
     run(&mut s, INITIALIZE_BASELINE, json!({}));
     let outline = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     let corners = |half: i64| json!([{"x_nm":-half,"y_nm":-half},{"x_nm":half,"y_nm":-half},{"x_nm":half,"y_nm":half},{"x_nm":-half,"y_nm":half}]);
-    run(&mut s, ADD_DRAWING, json!({"layer":outline,"points":corners(10_000_000),"closed":true}));
+    let mut points = corners(10_000_000);
+    for point in points.as_array_mut().unwrap() {
+        point["x_nm"] = json!(if point["x_nm"].as_i64().unwrap() < 0 { origin - 10_000_000 } else { right });
+    }
+    run(&mut s, ADD_DRAWING, json!({"layer":outline,"points":points,"closed":true}));
+    let footprints = view(&s).footprints().map(|footprint| footprint.id).collect();
+    if origin != 0 {
+        return (s, footprints);
+    }
     let layers = copper(&s);
     for (layer, name) in [(layers[1], "GND"), (layers[2], "3V3")] {
         let target = net_target(&s, name);
         run(&mut s, ADD_ZONE, json!({"layer":layer,"target":target,"points":corners(9_000_000)}));
     }
-    let footprints = view(&s).footprints().map(|footprint| footprint.id).collect();
     (s, footprints)
 }
 
@@ -498,4 +510,79 @@ fn escape_pads_reports_blocker_and_preserves_atomicity() {
     let applied = s.execute(ESCAPE_PADS, &params).unwrap();
     assert_eq!(applied["escape"]["escaped"][0]["endpoint"], result["escaped"][0]["endpoint"]);
     assert_eq!(view(&s).tracks().len(), 1);
+}
+
+/// A stub fits at exactly 0.2 mm spacing but every non-reversing step hits the U.
+#[test]
+fn escape_pads_rejects_a_closed_channel() {
+    let (mut s, footprints) = decoupling_board();
+    let pad = pad_center(&s, &footprints[0], "2");
+    let layer = copper(&s)[0];
+    let x = pad.x_nm + 650_000;
+    let points = json!([{"x_nm":x,"y_nm":-700000},{"x_nm":x+700000,"y_nm":-700000},
+        {"x_nm":x+700000,"y_nm":700000},{"x_nm":x,"y_nm":700000}]);
+    run(&mut s, crate::ADD_TRACKS, json!({"layer":layer,"points":points,"width_nm":500000}));
+    let params = json!({"board":board(&s),"pads":[{"footprint":footprints[0],"pad":"2"}],"direction":"right","width_nm":500000,"dry_run":true});
+    let report = run(&mut s, ESCAPE_PADS, params);
+    assert_eq!(report["escape"]["escaped"], json!([]), "{report}");
+    let blocker = &report["escape"]["refused"][0]["blocked"];
+    assert!(matches!(blocker["rule"].as_str(), Some("occupied" | "copper_clearance" | "conflicting_contact")), "{report}");
+}
+
+/// Via search goes beyond the legal coordinate range after hitting the edge.
+#[test]
+fn escape_pads_coordinate_limit_keeps_the_next_pick() {
+    let limit = crate::schematic::MAX_CENTER_NM;
+    let (mut s, footprints) = decoupling_board_at(limit - 5_200_000, limit);
+    let mut pads: Vec<_> = footprints.iter().map(|fp| (pad_center(&s, fp, "2").x_nm, json!({"footprint":fp,"pad":"2"}))).collect();
+    pads.sort_by_key(|p| p.0);
+    let params = json!({"board":board(&s),"pads":[pads[1].1,pads[0].1],"direction":"right","dry_run":true});
+    let report = run(&mut s, ESCAPE_PADS, params);
+    assert_eq!(report["escape"]["refused"][0]["pad"], pads[1].1, "{report}");
+    assert_eq!(report["escape"]["escaped"][0]["pad"], pads[0].1, "{report}");
+}
+
+/// An unresolved default via pair matters only when the surface route cannot fit.
+#[test]
+fn escape_pads_only_requires_via_rules_for_dogbones() {
+    let (mut s, footprints) = decoupling_board();
+    run(&mut s, crate::net_classes::CREATE, json!({"name":"Ring","rules":{"min_annular_ring_nm":200000}}));
+    let ring = s.project().unwrap().net_classes().definitions.iter().find(|class| class.name == "Ring").unwrap().id;
+    let target = net_target(&s, "GND");
+    run(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[ring]}));
+    let mut params = json!({"board":board(&s),"pads":[{"footprint":footprints[0],"pad":"2"}],"direction":"right","dry_run":true});
+    let report = run(&mut s, ESCAPE_PADS, params.clone());
+    assert_eq!(report["escape"]["refused"], json!([]), "{report}");
+    assert!(report["escape"]["escaped"][0]["via"].is_null());
+    params["direction"] = json!("left");
+    let report = run(&mut s, ESCAPE_PADS, params);
+    assert_eq!(report["escape"]["refused"][0]["reason"], "net_class", "{report}");
+}
+
+/// A full via table refuses only the dogbone; the surface pick still applies once.
+#[test]
+fn escape_pads_respects_capacity_in_preview_and_apply() {
+    let (mut s, footprints) = decoupling_board();
+    let mut project = s.project().unwrap().clone();
+    std::sync::Arc::make_mut(&mut project.board).vias = (0..MAX_VIAS as i64)
+        .map(|i| through_via(Point { x_nm: 20_000_000 + (i % 128) * 1_000_000, y_nm: (i / 128) * 1_000_000 }, 600_000, 300_000).unwrap())
+        .collect();
+    s.change(project).unwrap();
+    let revision = s.revision();
+    let pads = json!([{"footprint":footprints[0],"pad":"1"},{"footprint":footprints[1],"pad":"2"}]);
+    let mut params = json!({"board":board(&s),"pads":pads,"direction":"right","dry_run":true,"expected_revision":revision});
+    let preview = s.execute(ESCAPE_PADS, &params).unwrap();
+    assert_eq!(preview["escape"]["refused"][0]["reason"], "capacity", "{preview}");
+    assert_eq!(preview["escape"]["escaped"][0]["pad"], pads[1]);
+    assert!(preview["escape"]["escaped"][0].get("track_ids").is_none());
+    assert_eq!(s.revision(), revision);
+    assert!(view(&s).tracks().is_empty());
+    params["dry_run"] = json!(false);
+    let applied = s.execute(ESCAPE_PADS, &params).unwrap();
+    assert_eq!(applied["escape"]["refused"], preview["escape"]["refused"]);
+    assert_eq!(applied["escape"]["escaped"][0]["tracks"], preview["escape"]["escaped"][0]["tracks"]);
+    assert_eq!(view(&s).tracks().len(), 1);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(view(&s).tracks().is_empty());
+    assert_eq!(view(&s).vias().len(), MAX_VIAS);
 }
