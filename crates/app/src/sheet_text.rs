@@ -4,7 +4,7 @@ use crate::{
     Dialog, PcbApp, ViewInput,
     schematic_canvas::{Camera, Click, Tool},
 };
-use egui::{Key, Modifiers, Pos2, Rect, Response, Ui};
+use egui::{Key, Modifiers, Painter, Pos2, Rect, Response, Ui};
 use pcbcraft_chrome::{MenuItem, Tokens, shell, units};
 use pcbcraft_engine::{
     Project, SheetTarget,
@@ -184,15 +184,22 @@ fn stroke_paths(painter: &egui::Painter, paths: &[Vec<Point>], to_screen: impl F
 }
 
 /// Paint committed notes and the placement preview with the stroke font used everywhere else.
-pub(super) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, tool: Option<&Tool>, pointer: Option<Point>, selected: &Selection) {
-    let painter = ui.painter_at(rect);
+pub(super) fn paint(
+    painter: &Painter,
+    rect: Rect,
+    camera: &Camera,
+    project: &Project,
+    tool: Option<&Tool>,
+    pointer: Option<Point>,
+    selected: &Selection,
+) {
     let tokens = Tokens::drawing();
     let scale = camera.unit_step() / GRID_NM as f32;
     let draw = |text: &Text, ink| {
         let projected = text.resolved(project);
-        let lettering = lettering(ui.ctx(), &projected);
+        let lettering = lettering(painter.ctx(), &projected);
         let width = (lettering.stroke_nm as f32 * scale).max(pcbcraft_chrome::authoring::MIN_DRAWING_STROKE);
-        stroke_paths(&painter, &lettering.paths, |p| camera.screen(p, rect), width, ink);
+        stroke_paths(painter, &lettering.paths, |p| camera.screen(p, rect), width, ink);
     };
     for text in project.texts() {
         draw(text, if selected.texts.contains(&text.object_id()) { tokens.accent } else { tokens.text });

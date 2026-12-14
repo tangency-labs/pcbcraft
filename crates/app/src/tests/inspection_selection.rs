@@ -470,7 +470,8 @@ fn pin_inspection_respects_modal_focus_and_does_not_drag_its_owner() {
     h.run();
     let (source, at) = pin(&h, 0);
     let before = document(&h);
-    h.state_mut().open_preferences();
+    // Preferences is no longer modal; About still is.
+    h.state_mut().dialog = Dialog::About;
     h.run();
     click_at(&mut h, at, Modifiers::NONE);
     assert!(h.state().views.active.inspection.is_empty());
