@@ -164,6 +164,12 @@ impl PcbApp {
             || !state.tracks.selected.is_empty()
             || pad.is_some()
             || self.net_inspector.open;
+        let properties_dock = {
+            use crate::workspace_panels::{LAYERS, PROPERTIES, follow, on_side};
+            let side = slot_panels[PROPERTIES].position();
+            follow(slots[PROPERTIES], [on_side(&slot_panels, LAYERS, side, layers)], compact)
+        };
+        let unit = self.preferences.units;
         let net_presentation = state.copper_connectivity(target, input, with_net_ids);
         let net_presentation = match net_presentation {
             Ok(value) => value,
@@ -182,8 +188,15 @@ impl PcbApp {
                 if setup_open {
                     self.begin_board_setup(view_id);
                 }
+                // Comments need no connectivity.
+                let mut comments = Rect::NOTHING;
+                if self.comments.open && !self.net_inspector.open {
+                    let author = &mut self.preferences.comment_author;
+                    self.comments.show(ui, view_id, properties_dock, author, unit, comments_enabled);
+                    comments = self.comments.rect;
+                }
                 let router = self.router_settings_panel(ui, area, slots[crate::workspace_panels::ROUTER]);
-                return ([browser, layers, Rect::NOTHING, router], Rect::NOTHING);
+                return ([browser, layers, comments, router], Rect::NOTHING);
             }
         };
         let names_pending = net_presentation.names_pending;
@@ -195,7 +208,6 @@ impl PcbApp {
         } else {
             None
         };
-        let unit = self.preferences.units;
         let revision = self.session.revision();
         if target.vias().iter().any(|v| state.tracks.selected.contains(&v.id)) {
             state.tracks.refresh_net_choices(target, revision);
@@ -209,11 +221,6 @@ impl PcbApp {
         let mut net_rules = false;
         let mut via_net_pick = None;
         let mut outline_corners_pick: Option<crate::board_outline_corners::OpenRequest> = None;
-        let properties_dock = {
-            use crate::workspace_panels::{LAYERS, PROPERTIES, follow, on_side};
-            let side = slot_panels[PROPERTIES].position();
-            follow(slots[PROPERTIES], [on_side(&slot_panels, LAYERS, side, layers)], compact)
-        };
         // The Net Inspector or Comments takes the Properties slot while open, as in the schematic.
         let mut inspector_action = None;
         let (properties, collapse) = if self.net_inspector.open {

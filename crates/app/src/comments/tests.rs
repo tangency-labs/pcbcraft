@@ -146,6 +146,38 @@ fn choosing_a_comment_on_a_sheet_shows_that_sheet() {
     assert!(h.state().comments.open && h.state().message.is_none());
 }
 
+/// A marker opens its thread from a collapsed card, and an unfinished comment waits meanwhile
+/// with its text.
+#[test]
+fn a_marker_shows_its_thread_over_an_unfinished_comment() {
+    let mut h = commented();
+    click(&mut h, "Add comment…");
+    h.state_mut().comments.draft.as_mut().unwrap().text = "Half a thought".into();
+    h.state_mut().comments.collapsed = true;
+    h.run();
+    let at = bubble(&h);
+    same_frame_click(&mut h, at);
+    h.run();
+    assert!(!h.state().comments.collapsed);
+    h.get_by_label("Resolve");
+    assert!(h.state().comments.subject.is_none(), "a waiting comment takes no clicks");
+    click(&mut h, "Continue comment…");
+    h.get_by_label("New comment");
+    assert_eq!(h.state().comments.draft.as_ref().unwrap().text, "Half a thought");
+}
+
+/// Switching to another arrangement and back keeps the card open.
+#[test]
+fn an_arrangement_remembers_the_card() {
+    let mut h = commented();
+    let saved = h.state().arrangement_snapshot().unwrap();
+    h.state_mut().comments.open = false;
+    h.state_mut().restore_editor_panels(&saved);
+    assert!(h.state().comments.open);
+    let json = serde_json::to_value(crate::arrangements::PanelState::default()).unwrap();
+    assert!(json.get("comments").is_none(), "a closed card leaves the saved form unchanged");
+}
+
 /// The Net Inspector and Comments share one place, so opening one closes the other.
 #[test]
 fn the_card_takes_turns_with_the_net_inspector() {

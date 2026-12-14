@@ -79,8 +79,9 @@ pub(crate) const CLASS_THERMAL_PROJECT_FORMAT: &str = "pcbcraft-project/75";
 /// alternates, so earlier readers report a newer file and other projects keep their header.
 pub(crate) const ALTERNATES_PROJECT_FORMAT: &str = "pcbcraft-project/76";
 /// Project/76 (each of its optional records still optional, class thermal settings and alternate
-/// parts included) plus review comments. Written only while the project has comments, so earlier
-/// readers report a newer file instead of dropping them.
+/// parts included) plus review comments. Written from the first saved comment on and kept after the
+/// last one is deleted, so earlier readers report a newer file instead of dropping comments that
+/// another branch adds.
 pub(crate) const COMMENT_PROJECT_FORMAT: &str = "pcbcraft-project/79";
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";

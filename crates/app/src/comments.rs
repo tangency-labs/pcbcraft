@@ -27,6 +27,8 @@ enum Filter {
 }
 
 impl Filter {
+    /// Whether a comment in this state is listed: `Open` takes unresolved comments, `Resolved` takes
+    /// resolved ones, and `All` takes both.
     fn shows(self, resolved: bool) -> bool {
         match self {
             Self::Open => !resolved,
@@ -91,6 +93,8 @@ pub(super) struct Comments {
     /// Scroll the chosen thread into view once, after it was chosen.
     reveal: bool,
     draft: Option<Draft>,
+    /// The draft waits while a thread is read; **Continue comment…** shows it again.
+    draft_waits: bool,
     reply: String,
     /// The project opening and revision `rows` was read from.
     source: Option<(Uuid, u64, u64)>,
@@ -111,6 +115,7 @@ impl Default for Comments {
             selected: None,
             reveal: false,
             draft: None,
+            draft_waits: false,
             reply: String::new(),
             source: None,
             rows: Vec::new(),
@@ -284,7 +289,7 @@ impl Comments {
                 self.reply.clear();
             }
         }
-        let spot = self.draft.as_ref().map(|draft| draft.spot);
+        let spot = self.draft.as_ref().filter(|_| !self.draft_waits).map(|draft| draft.spot);
         self.subject = spot.and_then(|spot| {
             let place = view_place(view)?;
             let board = match view.target()? {
@@ -326,12 +331,14 @@ impl Comments {
             ui.label(shell::dim("No project open"));
             return;
         }
-        if self.draft.is_some() {
+        if self.draft.is_some() && !self.draft_waits {
             self.form(ui, view, author, unit, enabled);
             return;
         }
-        if controls::form_button(ui, enabled, "Add comment…", format!("comments:{}:add", view.0)).clicked() {
-            self.draft = Some(Draft::default());
+        let add = if self.draft.is_some() { "Continue comment…" } else { "Add comment…" };
+        if controls::form_button(ui, enabled, add, format!("comments:{}:add", view.0)).clicked() {
+            self.draft.get_or_insert_default();
+            self.draft_waits = false;
             ui.ctx().request_repaint();
         }
         ui.add_space(6.);
@@ -515,7 +522,9 @@ impl PcbApp {
         }
         self.comments.selected = Some(id);
         self.comments.reveal = true;
+        self.comments.draft_waits = self.comments.draft.is_some();
         self.comments.open = true;
+        self.comments.collapsed = false;
         self.net_inspector.open = false;
         if view_place(&self.views.active) == Some(place) {
             self.views.active.camera.center_on(at);
@@ -573,7 +582,8 @@ impl PcbApp {
                 }
             }
         }
-        if let Some(draft) = self.comments.draft.as_mut().filter(|_| enabled && !on_marker)
+        let drafting = enabled && !on_marker && !self.comments.draft_waits;
+        if let Some(draft) = self.comments.draft.as_mut().filter(|_| drafting)
             && ui.input(|input| input.pointer.primary_clicked())
             && let Some(pointer) = ui.input(|input| input.pointer.interact_pos()).filter(|at| canvas.contains(*at))
             && ui.ctx().layer_id_at(pointer).is_none_or(|layer| layer.order == egui::Order::Background)

@@ -212,6 +212,7 @@ impl PcbApp {
                 browser: self.browser.saved_state(),
                 parts: self.parts.saved_state(),
                 nets: self.net_inspector.open,
+                comments: self.comments.open,
                 properties: self.properties_open,
                 ribbon: self.ribbon_tab,
             };
@@ -222,6 +223,7 @@ impl PcbApp {
                 browser: panels.browser.saved_state(),
                 parts: panels.parts.saved_state(),
                 nets: panels.nets.open,
+                comments: panels.comments.open,
                 properties: panels.properties,
                 ribbon: panels.ribbon,
             };
@@ -241,20 +243,22 @@ impl PcbApp {
             let parts = crate::parts_browser::PartsBrowser::from_state(&host.panels.parts);
             let mut nets = crate::net_inspector::NetInspector::default();
             nets.open = host.panels.nets;
+            let comments = crate::comments::Comments { open: host.panels.comments, ..Default::default() };
             if id == self.views.host {
                 self.browser = browser;
                 self.parts = parts;
                 self.net_inspector = nets;
-                self.comments = Default::default();
+                self.comments = comments;
                 self.properties_open = host.panels.properties;
                 self.ribbon_tab = host.panels.ribbon;
                 self.pointer = None;
                 self.pointer_next = None;
             } else {
                 #[cfg(not(target_arch = "wasm32"))]
-                self.windows
-                    .panels
-                    .insert(id, Panels { browser, parts, nets, properties: host.panels.properties, ribbon: host.panels.ribbon, ..Panels::default() });
+                self.windows.panels.insert(
+                    id,
+                    Panels { browser, parts, nets, comments, properties: host.panels.properties, ribbon: host.panels.ribbon, ..Panels::default() },
+                );
             }
         }
     }
