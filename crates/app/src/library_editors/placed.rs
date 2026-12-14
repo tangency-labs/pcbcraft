@@ -20,7 +20,8 @@ pub(crate) fn publish_hint(kind: sources::Kind) -> &'static str {
 }
 
 /// The placed part a library document was opened from: its reference, such as `R1`, and the
-/// exact library revision it pins. The editor and Publish name the destination library and this
+/// exact library revision it pinned at that moment. Updates may move the part to another
+/// revision later, so the texts below never state this one as the part's current pin. The editor and Publish name the destination library and this
 /// part while the document still edits that item; a copy under a new identity no longer matches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Origin {
@@ -47,8 +48,7 @@ impl Origin {
     pub(crate) fn publish_effect(&self, library: &str) -> String {
         let reference = if self.reference.is_empty() { "The part you opened this from" } else { &self.reference };
         let mut text = format!(
-            "Projects that load {library} can use the new revision. {reference} in this project keeps revision {} until you review Libraries → Updates.",
-            self.key.revision
+            "Projects that load {library} can use the new revision. {reference} in this project keeps the revision it pins until you review Libraries → Updates."
         );
         if self.key.kind == sources::Kind::Symbol {
             text.push_str(" Updates can apply only name and default-value changes to placed symbols.");
@@ -334,7 +334,12 @@ impl PcbApp {
         let (key, source) = self.placed_library_item(view, placed)?;
         let open = self.library_editors.open_definition_with_key(&key);
         let document = match open {
-            Some(document) => document,
+            // An open draft of this item, such as one read from a file, may have no destination
+            // yet; suggesting this source leaves its identity unbound, as for a new item.
+            Some(document) => {
+                self.library_editors.suggest_destination(document, Some(source));
+                document
+            }
             None => self.open_catalog_revision(&key, source, self.released_document(view, discard))?,
         };
         let previous = self.views.host;

@@ -316,7 +316,8 @@ library can use the new revision while the part keeps the revision it pins. Plac
 footprints take a new revision after you review **Libraries → Updates**; placed symbols take
 only a new name or default value that way, so a redrawn symbol does not reach them yet.
 Both cues disappear once the document is published as a copy under a new identity, and
-live clients read them from `opened_from` (reference, library, item ID and pinned revision)
+live clients read them from `opened_from` (reference, library, item ID and the revision
+pinned when the document was opened)
 in the document's `inspect_editor` entry. The action needs one selected part whose exact pinned
 revision is in a loaded writable library. Otherwise it is disabled, and its hover text gives
 the reason: a read-only library, a library that is not loaded, a conflicting revision, a

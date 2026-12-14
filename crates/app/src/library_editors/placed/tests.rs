@@ -493,7 +493,7 @@ fn a_value_typed_with_the_click_keeps_footprint_properties_open() {
 }
 
 /// The editor line names the destination and that the placed part stays as it is; the Publish
-/// sentence adds who can use the revision and which one the part keeps. A symbol also warns that
+/// sentence adds who can use the revision and that the part keeps its own. A symbol also warns that
 /// Updates takes only text changes. A document under another identity is no longer this item's.
 #[test]
 fn origin_texts_name_the_destination_and_the_kept_revision() {
@@ -501,7 +501,10 @@ fn origin_texts_name_the_destination_and_the_kept_revision() {
     let symbol = Origin { reference: "J1".into(), key: key(sources::Kind::Symbol) };
     assert_eq!(symbol.editor_line("Workshop"), "Library symbol · Publish writes to Workshop, not to J1 in this project");
     let effect = symbol.publish_effect("Workshop");
-    assert!(effect.starts_with("Projects that load Workshop can use the new revision. J1 in this project keeps revision 4 until"), "{effect}");
+    assert!(
+        effect.starts_with("Projects that load Workshop can use the new revision. J1 in this project keeps the revision it pins until"),
+        "{effect}"
+    );
     assert!(effect.contains("only name and default-value changes"), "{effect}");
     let footprint = Origin { reference: String::new(), key: key(sources::Kind::Footprint) };
     assert_eq!(footprint.editor_line("Workshop"), "Library footprint · Publish writes to Workshop, not to the placed part in this project");
@@ -529,4 +532,28 @@ fn library_item_opened_from_a_placed_part_names_its_destination() {
     h.state_mut().begin_library_publish(id).unwrap();
     h.run();
     assert!(h.query_by_label_contains("Projects that load Workshop can use the new revision.").is_some(), "Publish names who sees it");
+}
+
+/// A draft of the same item read from a file has no published revision and no destination. The
+/// action reuses it, suggests the library as its destination without binding it, and the editor
+/// still names where Publish writes (#1437 review).
+#[test]
+fn a_reused_unbound_draft_still_names_its_destination() {
+    let (mut app, _temp, connector, _) = fixture();
+    let schematic = app.views.active.id();
+    let definition = app.session.libraries().latest_symbol("workshop", "connector").unwrap();
+    let draft = app.library_editors.open(Item::edit_symbol(&definition).unwrap(), true).unwrap();
+    assert!(app.library_editors.published_drawing(draft).is_none(), "the draft has no published revision");
+    app.select(Selection::one_symbol(connector.clone()));
+    run(&mut app, schematic, "symbol").unwrap();
+    assert_eq!(app.library_editors.active, Some(draft), "the open draft is reused");
+    assert!(app.library_editors.documents[&draft].session.published().is_none(), "its identity stays unbound");
+    assert_eq!(app.library_editors.documents[&draft].publish_source.as_deref(), Some("workshop-source"));
+    let project = app.session.snapshot().unwrap();
+    let reference = project.reference(project.symbol(&connector).unwrap());
+    let line = format!("Library symbol · Publish writes to Workshop, not to {reference} in this project");
+
+    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    assert!(h.query_by_label(&line).is_some(), "the editor names the destination");
 }
