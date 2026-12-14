@@ -413,24 +413,46 @@ impl ErrorLimits {
     /// The interval `[z / (1 + r), z / (1 - r)]` that holds the reference value when the method's
     /// relative error against it is at most `r`; `None` for a bound of 100% or more or a bad `z`.
     ///
-    /// A zero bound gives the exact point `[z, z]`. A nonzero bound is rounded outward, so the
-    /// floating-point interval always contains the exact one: the denominators `1e6 ± ppm` are exact
-    /// integers, each endpoint takes two roundings (`z * 1e6` and the division, a relative error
-    /// below 2.000001 × 2^-53), and each endpoint is then moved three representable values outward
-    /// (at least 3 × 2^-53 relative).
+    /// A zero bound gives the exact point `[z, z]`. Otherwise round the exact rational endpoints
+    /// outward, returning `None` if no positive finite enclosing interval exists.
     pub fn interval(&self, ohms: f64) -> Option<ImpedanceInterval> {
-        const SCALE: f64 = 1_000_000.;
-        let ppm = self.max_relative_error_ppm;
-        if f64::from(ppm) >= SCALE {
+        const SCALE: u128 = 1_000_000;
+        let ppm = u128::from(self.max_relative_error_ppm);
+        if ppm >= SCALE || !ohms.is_finite() || ohms <= 0. {
             return None;
         }
         if ppm == 0 {
             return ImpedanceInterval::new(ohms, ohms);
         }
-        let scaled = ohms * SCALE;
-        let lower = (scaled / (SCALE + f64::from(ppm))).next_down().next_down().next_down();
-        let upper = (scaled / (SCALE - f64::from(ppm))).next_up().next_up().next_up();
-        ImpedanceInterval::new(lower, upper)
+        // In units of the input's least significant bit, the endpoint is exactly
+        // significand * SCALE / denominator. Subnormals use exponent 1 without the hidden bit.
+        const HIDDEN: u64 = 1 << 52;
+        let bits = ohms.to_bits();
+        let exponent = bits >> 52;
+        let significand = (bits & (HIDDEN - 1)) | if exponent == 0 { 0 } else { HIDDEN };
+        let endpoint = |mut denominator: u128, round_up: bool| {
+            let mut numerator = u128::from(significand) * SCALE;
+            let mut exp = exponent.max(1);
+            // Choose the output binade before division. The factor is in (1/2, 1e6],
+            // so at most one left shift of the 73-bit numerator or 20 of the denominator
+            // is needed. At exponent 1 the same units also cover all subnormals.
+            if exp > 1 && numerator < denominator << 52 {
+                numerator <<= 1;
+                exp -= 1;
+            }
+            while numerator >= denominator << 53 {
+                denominator <<= 1;
+                exp += 1;
+            }
+            if exp >= 0x7ff {
+                return f64::INFINITY;
+            }
+            // Floor or ceil once. Adding the quotient (including its hidden bit) carries
+            // into the next exponent even at the subnormal/normal and overflow boundaries.
+            let units = if round_up { numerator.div_ceil(denominator) } else { numerator / denominator };
+            f64::from_bits(((exp - 1) << 52) + units as u64)
+        };
+        ImpedanceInterval::new(endpoint(SCALE + ppm, false), endpoint(SCALE - ppm, true))
     }
 }
 
@@ -902,10 +924,17 @@ pub fn validate_cross_section(section: &CrossSection) -> Result<(), CommandError
 pub(crate) fn cross_section_schema() -> Value {
     let thickness = json!({"type":"integer","minimum":1,"maximum":MAX_LAYER_THICKNESS_NM});
     let source = json!({"type":"string","enum":["request","stackup_mask"]});
+    let confirmed: Vec<_> = Topology::ALL.into_iter().filter(|t| *t != Topology::EmbeddedMicrostrip).collect();
+    let surface: Vec<_> = confirmed.iter().filter(|t| t.is_surface()).collect();
     json!({
         "type":"object",
+        "if":{"properties":{"topology":{"enum":surface}}},
+        "then":{"required":["cover"],"properties":{"reference_spans":{"maxItems":1}}},
+        "else":{"properties":{"cover":false,"reference_spans":{"minItems":2,"prefixItems":[
+            {"properties":{"side":{"const":"front"}}}, {"properties":{"side":{"const":"back"}}}
+        ]}}},
         "properties":{
-            "topology":{"type":"string","enum":Topology::ALL},
+            "topology":{"type":"string","enum":confirmed},
             "signal_copper_thickness_nm":thickness,
             "dk_millionths":{"type":"integer","minimum":DIELECTRIC_DK_MILLIONTHS.start(),"maximum":DIELECTRIC_DK_MILLIONTHS.end()},
             "reference_spans":{
@@ -957,6 +986,25 @@ pub(crate) fn request_forms() -> Value {
         {"required":["cross_section"],"properties":excluded},
         {"required":required,"properties":{"cross_section":false}}
     ])
+}
+
+/// Apply the same trial rules to either location of the topology. The exclusive forms
+/// ensure exactly one location exists, so the absent property imposes no constraint.
+pub(crate) fn trial_schema() -> Value {
+    let pairs: Vec<_> = Topology::ALL.into_iter().filter(|t| t.is_differential()).collect();
+    let topology = json!({"topology":{"enum":pairs}});
+    json!({
+        "if":{"properties":{"topology":topology["topology"],"cross_section":{"properties":topology}}},
+        "then":{"oneOf":[
+            {"properties":{"mode":{"const":"forward"}},"required":["width_nm","gap_nm"]},
+            {"properties":{"mode":{"const":"inverse_width"},"target_z0_milliohm":false},"required":["gap_nm","target_zdiff_milliohm"]},
+            {"properties":{"mode":{"const":"inverse_gap"},"target_z0_milliohm":false},"required":["width_nm","target_zdiff_milliohm"]}
+        ]},
+        "else":{"oneOf":[
+            {"properties":{"mode":{"const":"forward"}},"required":["width_nm"]},
+            {"properties":{"mode":{"const":"inverse_width"},"target_zdiff_milliohm":false},"required":["target_z0_milliohm"]}
+        ]}
+    })
 }
 
 /// Catalog check of the command's `cross_section` parameter: an object. The command decodes and

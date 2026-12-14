@@ -146,8 +146,9 @@
   `recorded_mask_thickness_as_cover_over_copper`); an unrecorded mask is `missing_input`, never zero.
   A cover value that is known keeps its value and source in `inputs.cover` (with `source: "unknown"`)
   even while the other is missing. Set `uncoated` to declare a bare surface (`inputs.cover.source: "none"`).
-  `pcb.calculate_impedance` shares the same result contract as `pcb.estimate_impedance` (`version`,
-  `board`, `status`, `reasons`, `inputs`, `method`, `estimate`): `status` is one of `estimated` (a
+  Both commands return `{revision, impedance}` with `version`, `board`, `status`, `reasons` and
+  `method`. An unsupported inner-layer estimate omits `inputs`. Report-level `width_nm` and `band`
+  belong to `pcb.estimate_impedance` only. For `pcb.calculate_impedance`, `status` is `estimated` (a
   built-in closed-form estimate), `qualified` (field-solved for this cross-section), `external` (an
   imported value), `missing_input` or `unsupported`; only the first three carry an `estimate`. Its
   `method` block lists the method's name, sources, assumptions, scope/validity, numeric error limits,

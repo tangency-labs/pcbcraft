@@ -565,7 +565,7 @@ fn impedance_catalog_validates_topology_mode_reference_bounds_and_targets() {
     let forms = &published["params"]["oneOf"];
     assert_eq!(forms, &request_forms());
     let snapshot: Value = serde_json::from_str(include_str!("../../../../../docs/schemas/command-contracts.json")).unwrap();
-    assert_eq!(&snapshot["commands"][CALCULATE_IMPEDANCE]["params"]["oneOf"], forms);
+    assert_eq!(snapshot["commands"][CALCULATE_IMPEDANCE]["params"], published["params"]);
     assert_eq!(forms[0]["required"], json!(["cross_section"]));
     assert_eq!(forms[0]["properties"].as_object().unwrap().len(), STACK_INPUTS.len());
     assert!(STACK_INPUTS.iter().all(|name| forms[0]["properties"][name] == json!(false)));
@@ -1418,6 +1418,17 @@ fn error_limit_interval_is_rounded_outward_and_exact_at_zero_error() {
     assert_eq!(limits(1_000_000).interval(123.), None);
     assert_eq!(limits(25_000).interval(0.), None);
     assert_eq!(limits(25_000).interval(f64::NAN), None);
+
+    // Directed binary64 neighbors of the exact input times 40/41 and 40/39,
+    // independently computed with rational arithmetic.
+    let huge = limits(25_000).interval(1e303).unwrap().endpoints();
+    assert_eq!((huge.0.to_bits(), huge.1.to_bits()), (0x7ed6_c334_fce4_5713, 0x7ed7_ee09_c1a7_d843));
+    let tiny = limits(25_000).interval(f64::from_bits(3)).unwrap().endpoints();
+    assert_eq!((tiny.0.to_bits(), tiny.1.to_bits()), (2, 4));
+    for extreme in [f64::from_bits(1), f64::MAX] {
+        assert_eq!(limits(25_000).interval(extreme), None);
+        assert_eq!(limits(0).interval(extreme).unwrap().endpoints(), (extreme, extreme));
+    }
 
     for ohms in 1..=200_u32 {
         for ppm in [1, 7, 333, 25_000, 50_000, 123_457, 500_000, 999_999] {

@@ -2308,6 +2308,7 @@ impl Command {
             // A confirmed cross-section alone, or the stack inputs to resolve one; the handler refuses
             // a mix, naming the stack input given with the cross-section.
             schema["oneOf"] = board::impedance::request_forms();
+            schema["allOf"] = json!([board::impedance::trial_schema()]);
         }
         if self.id == board::zones::ADD_ZONE {
             schema["oneOf"] = board::zones::add_layer_selector();

@@ -44,7 +44,7 @@ No electrical value, supplier property or manufacturing qualification is inferre
 [`pcb.estimate_impedance`](impedance.md) reads the outer dielectric, copper and
 [solder mask](#solder-mask-entries) entries for an outer-layer microstrip estimate.
 The [read-only `pcb.calculate_impedance` interface](../capabilities/pcb.md) shares
-the same report contract (`status`, `reasons`, `inputs`, `method`, `estimate`) and can
+the [report envelope](impedance.md#report), not every estimate field, and can
 resolve inputs from pinned reports, but does not yet register a numeric solver.
 Other impedance calculations and manufacturing-profile/rule editors remain follow-up work.
 The standalone [fabrication profile document and codec](../formats/fabrication-profiles.md)

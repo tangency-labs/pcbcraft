@@ -10201,6 +10201,94 @@
     "pcb.calculate_impedance": {
       "params": {
         "additionalProperties": false,
+        "allOf": [
+          {
+            "else": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "mode": {
+                      "const": "forward"
+                    }
+                  },
+                  "required": [
+                    "width_nm"
+                  ]
+                },
+                {
+                  "properties": {
+                    "mode": {
+                      "const": "inverse_width"
+                    },
+                    "target_zdiff_milliohm": false
+                  },
+                  "required": [
+                    "target_z0_milliohm"
+                  ]
+                }
+              ]
+            },
+            "if": {
+              "properties": {
+                "cross_section": {
+                  "properties": {
+                    "topology": {
+                      "enum": [
+                        "edge_coupled_microstrip",
+                        "edge_coupled_stripline"
+                      ]
+                    }
+                  }
+                },
+                "topology": {
+                  "enum": [
+                    "edge_coupled_microstrip",
+                    "edge_coupled_stripline"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "mode": {
+                      "const": "forward"
+                    }
+                  },
+                  "required": [
+                    "width_nm",
+                    "gap_nm"
+                  ]
+                },
+                {
+                  "properties": {
+                    "mode": {
+                      "const": "inverse_width"
+                    },
+                    "target_z0_milliohm": false
+                  },
+                  "required": [
+                    "gap_nm",
+                    "target_zdiff_milliohm"
+                  ]
+                },
+                {
+                  "properties": {
+                    "mode": {
+                      "const": "inverse_gap"
+                    },
+                    "target_z0_milliohm": false
+                  },
+                  "required": [
+                    "width_nm",
+                    "target_zdiff_milliohm"
+                  ]
+                }
+              ]
+            }
+          }
+        ],
         "oneOf": [
           {
             "properties": {
@@ -10244,6 +10332,40 @@
           },
           "cross_section": {
             "additionalProperties": false,
+            "else": {
+              "properties": {
+                "cover": false,
+                "reference_spans": {
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "properties": {
+                        "side": {
+                          "const": "front"
+                        }
+                      }
+                    },
+                    {
+                      "properties": {
+                        "side": {
+                          "const": "back"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "if": {
+              "properties": {
+                "topology": {
+                  "enum": [
+                    "surface_microstrip",
+                    "edge_coupled_microstrip"
+                  ]
+                }
+              }
+            },
             "properties": {
               "cover": {
                 "oneOf": [
@@ -10340,7 +10462,6 @@
               "topology": {
                 "enum": [
                   "surface_microstrip",
-                  "embedded_microstrip",
                   "symmetric_stripline",
                   "asymmetric_stripline",
                   "edge_coupled_microstrip",
@@ -10355,6 +10476,16 @@
               "dk_millionths",
               "reference_spans"
             ],
+            "then": {
+              "properties": {
+                "reference_spans": {
+                  "maxItems": 1
+                }
+              },
+              "required": [
+                "cover"
+              ]
+            },
             "type": "object"
           },
           "gap_nm": {
