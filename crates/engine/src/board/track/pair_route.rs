@@ -149,10 +149,12 @@ fn pad_on_net(
         let on = object.net.as_deref().map_or_else(|| "no net".to_owned(), |net| format!("net {net}"));
         return Err(CommandError::InvalidParams(format!("{key}: pad {number} of {reference} is on {on}, not the pair's {role} net {net_name}")));
     }
-    let at = pad
+    // The copper of this very pad: another one with the same number has its own outline.
+    let (at, land) = pad
         .contact_on(layer)
+        .zip(pad.copper_land_on(layer))
         .ok_or_else(|| CommandError::InvalidParams(format!("{key}: pad {number} of {reference} has no copper a track can end on")))?;
-    Ok((at, params[key].clone(), object.contour.clone()))
+    Ok((at, params[key].clone(), land.contour()))
 }
 
 /// How far a track of `half_width_nm` leaving the pad copper `land` from `at` along the unit

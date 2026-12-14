@@ -1006,7 +1006,7 @@ fn a_layer_change_keeps_its_point_when_a_sharp_step_bends_there() {
 }
 
 /// Classes that only ask for a wide annular ring leave the preferred sizes unfit together. An omitted
-/// size is then fitted to the given one, as for a single net.
+/// size is then fitted to the given one, with the class on one net as with it on both.
 #[test]
 fn omitted_via_sizes_fit_a_wide_annular_ring() {
     let mut f = fixture();
@@ -1018,19 +1018,19 @@ fn omitted_via_sizes_fit_a_wide_annular_ring() {
         let class = project.net_classes().definitions.iter().find(|definition| definition.name == "Ring").unwrap().id;
         let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net };
         apply(&mut f.s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
-    }
-    for (given, expected) in [
-        (json!({"via_diameter_nm":800_000}), (800_000, 300_000)),
-        (json!({"via_drill_nm":300_000}), (700_000, 300_000)),
-        (json!({}), (700_000, 300_000)),
-    ] {
-        let mut params = request(&f, &[p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(18 * MM, 6 * MM)]);
-        params["layer_changes"] = json!([change(1, back)]);
-        params["dry_run"] = json!(true);
-        params.as_object_mut().unwrap().extend(given.as_object().unwrap().clone());
-        let reply = route(&mut f.s, params).unwrap();
-        let report = &reply["route_pair"];
-        assert_eq!((&report["via_diameter_nm"], &report["via_drill_nm"]), (&json!(expected.0), &json!(expected.1)), "given {given}");
+        for (given, expected) in [
+            (json!({"via_diameter_nm":800_000}), (800_000, 300_000)),
+            (json!({"via_drill_nm":300_000}), (700_000, 300_000)),
+            (json!({}), (700_000, 300_000)),
+        ] {
+            let mut params = request(&f, &[p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(18 * MM, 6 * MM)]);
+            params["layer_changes"] = json!([change(1, back)]);
+            params["dry_run"] = json!(true);
+            params.as_object_mut().unwrap().extend(given.as_object().unwrap().clone());
+            let reply = route(&mut f.s, params).unwrap();
+            let report = &reply["route_pair"];
+            assert_eq!((&report["via_diameter_nm"], &report["via_drill_nm"]), (&json!(expected.0), &json!(expected.1)), "given {given}");
+        }
     }
 }
 
