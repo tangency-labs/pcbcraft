@@ -943,7 +943,7 @@ mod tests {
         let same = read(&run(&mut session, "file.restore_version", serde_json::json!({"commit": commit, "expected_revision": revision})));
         assert_eq!((&same["changed"], &same["revision"]), (&serde_json::json!(false), &serde_json::json!(revision)));
 
-        let renamed = run(&mut session, "project.rename", serde_json::json!({"name": "Later", "expected_revision": revision}));
+        let renamed = run(&mut session, "project.rename", serde_json::json!({"name": "Later"}));
         assert_ne!(renamed["isError"], true, "{renamed}");
         let stale = serde_json::json!({"commit": commit, "expected_revision": revision});
         assert_eq!(error_code(&run(&mut session, "file.restore_version", stale)), "stale_revision");

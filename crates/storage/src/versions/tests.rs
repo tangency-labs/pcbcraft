@@ -51,6 +51,7 @@ fn committed_versions_are_listed_and_read() {
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "-q"]);
     let root = dir.path().join("boards").join("main board");
+    fs::create_dir_all(dir.path().join("boards")).unwrap();
     let mut session = Session::default();
     session.apply("project.new", &json!({"name":"Main board","create_board":true})).unwrap();
     place(&mut session, 0);
