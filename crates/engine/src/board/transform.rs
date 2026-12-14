@@ -7,6 +7,8 @@ use crate::{
 use serde_json::Value;
 use std::sync::Arc;
 
+pub mod circle;
+
 /// Align or distribute the addressed footprints by their bounds or at a set pitch, in one undo step.
 pub const ALIGN_FOOTPRINTS: &str = "pcb.align_footprints";
 /// Exchange the position, rotation and side of two placed footprints.
@@ -337,7 +339,7 @@ impl Session {
     /// the native footprint poses the request selects, carried to relation review (see
     /// `change_with_native_poses`). A dry run is refused exactly as the edit would be and
     /// publishes nothing, not even into a relation preview; `None` does nothing.
-    fn commit_planned_move(&mut self, next: Option<Project>, poses: Vec<u64>, params: &Value) -> Result<(), CommandError> {
+    pub(crate) fn commit_planned_move(&mut self, next: Option<Project>, poses: Vec<u64>, params: &Value) -> Result<(), CommandError> {
         let Some(next) = next else { return Ok(()) };
         if is_dry_run(params) { self.prepare_change(next).map(drop) } else { self.change_with_native_poses(next, poses) }
     }
@@ -444,7 +446,7 @@ impl PlannedMove {
 
 /// What a footprint move reports beside its revision: the dragged tracks and the courtyard
 /// overlaps that involve a moved footprint, both bounded in the reply, and for
-/// `pcb.place_near_pad` the chosen placement.
+/// `pcb.place_near_pad` and `pcb.arrange_on_circle` the chosen places.
 pub(crate) struct MoveFeedback {
     pub(crate) dragged: DraggedTracks,
     pub(crate) courtyards: super::drc::CourtyardOverlaps,
@@ -466,7 +468,7 @@ impl MoveFeedback {
         Self { courtyards: super::drc::CourtyardOverlaps { board: dragged.board, ..courtyards }, dragged, placement: None }
     }
 
-    /// Attach the `pcb.place_near_pad` placement report; `None` leaves the reply without one.
+    /// Attach the report of the chosen places; `None` leaves the reply without one.
     pub(crate) fn with_placement(self, placement: Option<Value>) -> Self {
         Self { placement, ..self }
     }
