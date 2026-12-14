@@ -1167,7 +1167,7 @@ impl Package<'_> {
         let key =
             authored.into_iter().chain(["1", "A1"]).find_map(|key| pads.iter().position(|pad| pad.number == key)).and_then(|at| numbers.get(at));
         let mut attributes = vec![("name", self.name.as_str()), ("type", "OTHER")];
-        attributes.extend(key.map(|key| ("pinOne", key)));
+        attributes.extend(key.map(|key| ("pinOne", key.as_str())));
         attributes.push(("pinOneOrientation", "OTHER"));
         xml.open("Package", &attributes);
         xml.open("Outline", &[]);
