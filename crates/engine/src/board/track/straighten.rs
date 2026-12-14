@@ -15,10 +15,11 @@ use super::{
     *,
 };
 use crate::board::{
-    clearance::{ClearanceQuery, ObjectKind},
+    clearance::{ClearanceQuery, ObjectKind, index::Tree},
     drc::Outline,
     footprint_rule_area::Restriction,
     route::elbow,
+    route_length::signal_path::PlacedFootprints,
     view::BoardTarget,
     work::yield_unit,
 };
@@ -168,6 +169,50 @@ struct Scene<'a> {
     /// Outline edges of each copper zone, with its layers and net.
     zones: Vec<(Vec<Uuid>, usize, Vec<PadContour>)>,
     view: BoardView<'a>,
+    placed: Placed,
+}
+
+/// The routes by layer and place, to find the few near a new leg. A new path stays within the box
+/// of the two points it joins, so a route never leaves the box it is listed with.
+#[derive(Default)]
+struct Placed {
+    layers: BTreeMap<Uuid, (Vec<usize>, Tree)>,
+    /// The widest track and the largest clearance of any route.
+    width_nm: i64,
+    clearance_nm: i64,
+}
+
+impl Placed {
+    fn new(routes: &[Route], chains: &Chains, query: &ClearanceQuery) -> Self {
+        let mut placed = Self::default();
+        let mut boxes: BTreeMap<Uuid, (Vec<usize>, Vec<[f64; 4]>)> = BTreeMap::new();
+        for (index, route) in routes.iter().enumerate() {
+            let Some(&Leg { source, .. }) = route.legs.first() else { continue };
+            let track = &chains.tracks[&source];
+            let nets = &query.objects()[source].intended_nets;
+            placed.width_nm = placed.width_nm.max(track.width_nm);
+            // The clearance between two nets is the larger of their own.
+            placed.clearance_nm = placed.clearance_nm.max(query.membership_clearance(nets, nets));
+            let (indices, bounds) = boxes.entry(track.layer).or_default();
+            indices.push(index);
+            bounds.push(flat(route.bounds));
+        }
+        placed.layers = boxes.into_iter().map(|(layer, (indices, bounds))| (layer, (indices, Tree::new(bounds)))).collect();
+        placed
+    }
+
+    /// The routes on `layer` whose copper can come within clearance of a track of `width_nm`
+    /// along the diagonal of `around`, and possibly others.
+    fn near(&self, layer: Uuid, around: [Point; 2], width_nm: i64) -> Vec<usize> {
+        let Some((indices, tree)) = self.layers.get(&layer) else { return Vec::new() };
+        let reach = (width_nm + self.width_nm) as f64 / 2. + self.clearance_nm as f64;
+        tree.candidates(flat(around), reach).into_iter().map(|at| indices[at]).collect()
+    }
+}
+
+/// A box as the coordinates that [`Tree`] takes.
+fn flat([low, high]: [Point; 2]) -> [f64; 4] {
+    [low.x_nm as f64, low.y_nm as f64, high.x_nm as f64, high.y_nm as f64]
 }
 
 impl Scene<'_> {
@@ -224,15 +269,16 @@ impl Scene<'_> {
         // The changed routes count where they are now.
         let reach = track.width_nm as f64 / 2.;
         let around = bounds(&leg);
-        for (count, (&other, &at)) in changed.iter().filter(|&(&other, _)| other != unit).enumerate() {
+        for (count, at) in self.placed.near(track.layer, around, track.width_nm).into_iter().enumerate() {
             if count % 256 == 255 {
                 yield_unit().await;
             }
-            let Some(&(member, _)) = self.chains.units[&other].members.first() else { continue };
-            let record = &self.chains.tracks[&member];
-            if record.layer != track.layer {
+            let other = routes[at].unit;
+            if other == unit || !routes[at].changed {
                 continue;
             }
+            let Some(&(member, _)) = self.chains.units[&other].members.first() else { continue };
+            let record = &self.chains.tracks[&member];
             let theirs = &self.query.objects()[member].intended_nets;
             let clearance = self.query.membership_clearance(nets, theirs) as f64;
             let wide = reach + record.width_nm as f64 / 2. + clearance;
@@ -372,13 +418,11 @@ impl Skip {
     }
 }
 
-/// The nets a length rule or a pair depends on, by membership index and, for a signal path's
-/// middle nets, by name.
+/// The nets a length rule or a pair depends on, by membership index.
 #[derive(Default)]
 struct Reserved {
     pairs: BTreeSet<usize>,
     matched: BTreeSet<usize>,
-    matched_names: BTreeSet<String>,
 }
 
 impl Reserved {
@@ -394,8 +438,7 @@ impl Reserved {
         reserved.pairs.extend(project.differential_pairs().iter().flat_map(|pair| [pair.positive, pair.negative]).filter_map(membership));
         let members: BTreeSet<Member> = project.board.matching_groups.iter().flat_map(|group| group.members.iter().copied()).collect();
         let paths = members.iter().any(|member| matches!(member, Member::Path { .. }));
-        let copper = paths.then(|| crate::board::power::voltage_drop::graph::BoardCopper::prepare(view));
-        let counterparts = paths.then(|| view.net_counterparts());
+        let footprints = paths.then(|| PlacedFootprints::new(view));
         for member in members {
             match member {
                 Member::Net { net } => reserved.matched.extend(membership(net)),
@@ -403,19 +446,8 @@ impl Reserved {
                     let (from, to) = (from.geometry_name(), to.geometry_name());
                     let ends = query.objects().iter().filter(|object| object.name == from || object.name == to);
                     reserved.matched.extend(ends.flat_map(|object| object.intended_nets.iter().copied()));
-                    let (Some(copper), Some(counterparts)) = (&copper, &counterparts) else { continue };
-                    let Ok(report) =
-                        crate::board::route_length::signal_path::signal_path(project, view, copper.as_ref(), counterparts, &from, &to, None)
-                    else {
-                        continue;
-                    };
-                    let names = report["segments"].as_array().into_iter().flatten().filter_map(|segment| segment["net"]["name"].as_str());
-                    reserved.matched_names.extend(names.map(str::to_owned));
-                    // A path that can no longer be followed names the parts it may run through.
-                    let parts: BTreeSet<&str> = report["candidates"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                    let on_path = |name: &str| name.split_once(':').is_some_and(|(footprint, _)| parts.contains(footprint));
-                    let pads = query.objects().iter().filter(|object| on_path(&object.name));
-                    reserved.matched.extend(pads.flat_map(|object| object.intended_nets.iter().copied()));
+                    // Also when the board no longer settles which chain the path takes.
+                    reserved.matched.extend(footprints.as_ref().and_then(|placed| placed.chain_nets(&from, &to).ok()).into_iter().flatten());
                 }
             }
         }
@@ -427,8 +459,7 @@ impl Reserved {
         if object.intended_nets.iter().any(|net| self.pairs.contains(net)) {
             return Some(Skip::DifferentialPair);
         }
-        let named = object.net.as_ref().is_some_and(|name| self.matched_names.contains(name));
-        (named || object.intended_nets.iter().any(|net| self.matched.contains(net))).then_some(Skip::LengthMatched)
+        object.intended_nets.iter().any(|net| self.matched.contains(net)).then_some(Skip::LengthMatched)
     }
 }
 
@@ -538,7 +569,8 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, query: &Clea
         let edges = rings.flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1))).map(|(a, b)| PadContour::capsule(*a, *b, 0.));
         zones.push((zone.layers.clone(), net, edges.collect()));
     }
-    let scene = Scene { query, chains: &chains, outline: view.outline_edges(), rules: query.authority().rules().values, zones, view };
+    let rules = query.authority().rules().values;
+    let mut scene = Scene { query, chains: &chains, outline: view.outline_edges(), rules, zones, view, placed: Placed::default() };
 
     let mut skipped: BTreeMap<Skip, Vec<Uuid>> = BTreeMap::new();
     let mut selected = BTreeSet::new();
@@ -559,6 +591,8 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, query: &Clea
     }
     let units: BTreeSet<usize> = selected.iter().map(|&index| chains.owner[index]).collect();
     let mut routes: Vec<Route> = units.into_iter().filter_map(|unit| Route::new(&chains, unit, &selected)).collect();
+
+    scene.placed = Placed::new(&routes, &chains, query);
 
     let net_of = |route: &Route| query.objects()[route.unit].net.clone();
     let stored = |route: &Route| chains.units[&route.unit].members.iter().map(|member| chains.tracks[&member.0].clone());
