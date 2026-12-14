@@ -122,10 +122,11 @@ impl Applied {
     }
 
     /// One via size that every policy accepts, for vias placed side by side on several nets. The
-    /// omitted operands start from the largest preference among the policies and are moved into the
-    /// limits they share, a larger diameter before a smaller drill. A given operand is never
-    /// changed. Refused when the policies have no size in common, or when a given operand breaks a
-    /// limit. `None` without policies.
+    /// omitted operands start from the largest preference among the policies, also where a policy's
+    /// own two preferences do not fit together, and are moved into the limits they share, a larger
+    /// diameter before a smaller drill. A given operand is never changed. Refused when the policies
+    /// have no size in common, when a given operand breaks a limit, or when classes of equal
+    /// precedence prefer different sizes. `None` without policies.
     pub(crate) fn shared_via_sizes(policies: &[Self], diameter: Option<i64>, drill: Option<i64>) -> Result<Option<(i64, i64)>, CommandError> {
         use Property::*;
         let [first, others @ ..] = policies else { return Ok(None) };
@@ -151,8 +152,17 @@ impl Applied {
         if drills.0 > drills.1 {
             return Err(unshared("drill", drills));
         }
-        let chosen_diameter = diameter.map_or_else(|| largest(PreferredViaDiameterNm).map(|value| value.clamp(diameters.0, diameters.1)), Ok)?;
-        let chosen_drill = drill.map_or_else(|| largest(PreferredViaDrillNm).map(|value| value.clamp(drills.0, drills.1)), Ok)?;
+        let preferred = |property: Property| {
+            let values = policies.iter().map(|policy| {
+                policy
+                    .resolution
+                    .unambiguous_preference(property)
+                    .ok_or_else(|| CommandError::Unavailable(format!("Net-class conflict leaves {} unresolved.", property.as_str())))
+            });
+            values.collect::<Result<Vec<_>, _>>().map(|values| values.into_iter().max().unwrap_or_default())
+        };
+        let chosen_diameter = diameter.map_or_else(|| preferred(PreferredViaDiameterNm).map(|value| value.clamp(diameters.0, diameters.1)), Ok)?;
+        let chosen_drill = drill.map_or_else(|| preferred(PreferredViaDrillNm).map(|value| value.clamp(drills.0, drills.1)), Ok)?;
         let chosen_diameter = if diameter.is_none() { chosen_diameter.max(chosen_drill + ring).min(diameters.1) } else { chosen_diameter };
         let chosen_drill = if drill.is_none() { chosen_drill.min(chosen_diameter - ring).max(drills.0) } else { chosen_drill };
         for policy in policies {
