@@ -15,11 +15,11 @@ use super::{
 use crate::{
     CommandError, Project, Session,
     board::{
-        BoardView,
         geometry::segment_distance,
         materials::{Construction, MaterialRef},
         setup::{BoardSetup, LayerPurpose, Side, Stratum},
         track::Track,
+        view::BoardView,
     },
 };
 
