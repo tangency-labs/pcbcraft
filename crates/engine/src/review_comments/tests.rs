@@ -345,6 +345,46 @@ fn a_net_comment_stays_behind_when_its_net_leaves_the_sheet() {
     assert_eq!((location.place, location.at, location.exists), (Place::Sheet(sheet), spot, false));
 }
 
+/// The accepted pads of a part stay on the board until an update removes them, so a comment on their
+/// net does too, also after the part is excluded from the board.
+#[test]
+fn a_net_stays_on_the_board_while_its_accepted_pads_do() {
+    let mut session = fixture();
+    let project = session.snapshot().unwrap();
+    let net = project.net_registry.records.iter().find(|record| matches!(record.state, crate::nets::State::Active {})).unwrap().id;
+    assert!(project.net_is_on_board(net));
+    let attributes = json!({"do_not_populate":false,"exclude_from_bom":false,"exclude_from_board":true,
+        "exclude_from_simulation":false,"exclude_from_position_files":false});
+    for symbol in project.symbols.iter().map(|symbol| symbol.id()) {
+        let params = json!({"symbol":symbol,"metadata":{"fields":{},"attributes":attributes}});
+        run(&mut session, crate::SET_SYMBOL_FIELDS, params).unwrap();
+    }
+    let project = session.snapshot().unwrap();
+    assert!(project.symbols.iter().all(|symbol| !project.component_is_board_eligible(symbol.component)));
+    assert!(project.net_is_on_board(net));
+}
+
+/// A via assigned to one net does not bring the nets that only have a label onto the board.
+#[test]
+fn a_net_with_only_a_label_is_not_on_the_board() {
+    let mut session = fixture();
+    run(&mut session, crate::net_labels::ADD, json!({"name":"GND","style":"global","x_nm":-50_000_000,"y_nm":0})).unwrap();
+    let project = session.snapshot().unwrap();
+    let net = project.net_registry.records.iter().find(|record| matches!(record.state, crate::nets::State::Active {})).unwrap().id;
+    let rows = project.inspect_net_registry().unwrap();
+    let ground = rows["nets"].as_array().unwrap().iter().find(|row| row["name"] == "GND").unwrap();
+    let ground = json!({"kind":"derived","anchor":ground["anchor"]});
+    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net});
+    run(&mut session, crate::ADD_VIA, json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000},"target":target})).unwrap();
+    let project = session.snapshot().unwrap();
+    let (promoted, label_net) = project.with_promoted_net(&crate::nets::ClassTarget::parse(&ground).unwrap()).unwrap();
+    assert!(promoted.net_is_on_board(net) && !promoted.net_is_on_board(label_net));
+    run(&mut session, crate::ADD_VIA, json!({"at":{"x_nm":-40_000_000,"y_nm":-30_000_000},"target":ground})).unwrap();
+    let project = session.snapshot().unwrap();
+    let label_net = project.board.vias.iter().filter_map(|via| via.net_assignment).find(|address| address.net != net).unwrap().net;
+    assert!(project.net_is_on_board(label_net));
+}
+
 /// A comment on a pin that is gone names the sheet and point where it was written.
 #[test]
 fn a_comment_on_a_deleted_pin_keeps_its_place() {
