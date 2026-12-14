@@ -109,6 +109,14 @@ struct Draft {
 }
 
 impl Draft {
+    /// The fixed vertices and steps extended to `to`: [`course_to`], or [`course_from_via`] when the
+    /// last vertex has a via pair.
+    fn course_to(&self, to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
+        let at_via = self.changes.last().is_some_and(|(vertex, _)| vertex + 1 == self.points.len());
+        let course = if at_via { course_from_via } else { course_to };
+        course(&self.points, &self.steps, to, style, extend)
+    }
+
     /// The layer the route is on after its last via pair; the starting layer without one.
     fn current_layer(&self) -> &str {
         self.changes.last().map_or(self.layer.as_str(), |(_, layer)| layer.as_str())
@@ -189,7 +197,7 @@ impl Shown {
         for member in ["positive", "negative"] {
             let arcs = report[member]["arcs"].as_array()?.iter().map(corner_arc).collect::<Option<Vec<_>>>()?;
             for section in report[member]["sections"].as_array()? {
-                sections.push((section["layer"].as_str()?.to_owned(), with_arcs(&points(&section["points"])?, &arcs)));
+                sections.push((section["layer"].as_str()?.to_owned(), with_arcs(&points(&section["points"])?, section["layer"].as_str()?, &arcs)));
             }
         }
         let mut vias = Vec::new();
@@ -211,22 +219,32 @@ impl Shown {
     }
 }
 
-/// A rounded corner in a `route_pair` report: the sharp corner and its arc.
-fn corner_arc(value: &Value) -> Option<(Point, ArcGeometry)> {
+/// A rounded corner in a route's report.
+struct CornerArc {
+    layer: String,
+    /// Where the corner would be without the arc.
+    corner: Point,
+    arc: ArcGeometry,
+}
+
+/// Read one row of a report's `arcs`; `None` when it lacks a field.
+fn corner_arc(value: &Value) -> Option<CornerArc> {
     let point = |key: &str| serde_json::from_value::<Point>(value[key].clone()).ok();
     let direction = match value["direction"].as_str()? {
         "clockwise" => Direction::Clockwise,
         "counterclockwise" => Direction::Counterclockwise,
         _ => return None,
     };
-    Some((point("corner")?, ArcGeometry::from_stroke(point("center")?, point("start")?, point("end")?, direction, MIN_WIDTH_NM).ok()?))
+    let arc = ArcGeometry::from_stroke(point("center")?, point("start")?, point("end")?, direction, MIN_WIDTH_NM).ok()?;
+    Some(CornerArc { layer: value["layer"].as_str()?.to_owned(), corner: point("corner")?, arc })
 }
 
-/// `points` with each corner in `arcs` replaced by short lines along its arc.
-fn with_arcs(points: &[Point], arcs: &[(Point, ArcGeometry)]) -> Vec<Point> {
+/// `points`, which are on `layer`, with each corner that an arc on the same layer rounds replaced by
+/// short lines along the arc.
+fn with_arcs(points: &[Point], layer: &str, arcs: &[CornerArc]) -> Vec<Point> {
     let mut path = Vec::with_capacity(points.len());
     for point in points {
-        let Some((_, arc)) = arcs.iter().find(|(corner, _)| corner == point) else {
+        let Some(CornerArc { arc, .. }) = arcs.iter().find(|arc| arc.corner == *point && arc.layer == layer) else {
             path.push(*point);
             continue;
         };
@@ -352,6 +370,24 @@ impl PairTool {
         }
     }
 
+    /// What the status bar says while the tool is armed: its next clicks and keys, with the shortcuts
+    /// that can be changed as they are set. An action without a shortcut is left out.
+    pub(crate) fn prompt(&self, keymap: &crate::keymap::Keymap) -> String {
+        if !self.routing() {
+            return "Route pair · Click a pad of a saved differential pair · Esc cancel".into();
+        }
+        let key = |id, action: &str| match keymap.display_or_empty(id) {
+            keys if keys.is_empty() => String::new(),
+            keys => format!(" · {keys} {action}"),
+        };
+        format!(
+            "Route pair · Click to fix a vertex · Click an end pad of the pair to finish there · / flip{}{}{} · V via pair · Backspace undo · Enter or End finish · Esc cancel",
+            key(crate::keymap::BOARD_ROUTE_OFFSET, "offset"),
+            key(crate::keymap::BOARD_RADIUS_DOWN, "smaller radius"),
+            key(crate::keymap::BOARD_RADIUS_UP, "larger radius"),
+        )
+    }
+
     /// Escape drops an unfinished pair route first, then disarms the tool. Returns false when
     /// the tool was not armed.
     pub(super) fn escape(&mut self) -> bool {
@@ -415,8 +451,9 @@ impl PairTool {
         }
     }
 
-    /// Choose a width, gap or corner radius explicitly. It applies to the current draft at once and to later
-    /// pickups until the board or its rules change. Refused, unchanged, outside the width
+    /// Choose a width, gap or corner radius explicitly. It applies to the current draft at once and to
+    /// later pickups: a width or gap until the board or its rules change, and a radius, which no rule
+    /// sets, until another is chosen. Refused, unchanged, outside the width
     /// limits, for a gap that is not above zero, or for a radius below zero or above the command's
     /// limit.
     pub(crate) fn select(&mut self, size: Size, value: i64) -> Result<(), String> {
@@ -441,7 +478,8 @@ impl PairTool {
 
     /// Adopt the pair's width and gap at pickup: the wider class track width and the larger
     /// class clearance at the two start pads, otherwise the board's preferred width and
-    /// clearance. Explicit choices keep priority. Returns the clearance for the halo.
+    /// clearance. Without any clearance the gap is the width, as the tracks may not touch. Explicit
+    /// choices keep priority. Returns the clearance for the halo.
     fn adopt_defaults(&mut self, view: BoardView<'_>, ends: &Ends, layer: Uuid) -> Result<i64, String> {
         let base = view.effective_rules().values;
         let (mut width, mut clearance) = (None::<i64>, base.clearance_nm);
@@ -455,7 +493,7 @@ impl PairTool {
             }
         }
         self.width_nm = self.width_override.or(width).unwrap_or(base.preferred_track_width_nm);
-        self.gap_nm = self.gap_override.unwrap_or(clearance);
+        self.gap_nm = self.gap_override.unwrap_or(if clearance > 0 { clearance } else { self.width_nm });
         Ok(clearance)
     }
 
@@ -519,7 +557,7 @@ fn pair_grid_target(pointer: Pos2, camera: &Camera, rect: Rect, origin: Point, s
 fn settled(from: Point, to: Point, corners: Posture, tolerance_nm: i64) -> Point {
     let (dx, dy) = (to.x_nm - from.x_nm, to.y_nm - from.y_nm);
     let (adx, ady) = (dx.abs(), dy.abs());
-    if adx == 0 || ady == 0 || adx == ady {
+    if adx == 0 || ady == 0 || (corners == Posture::Diagonal && adx == ady) {
         return to;
     }
     let diagonal = adx.min(ady);
@@ -566,6 +604,38 @@ fn course_to(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, 
     let drawn = pair_centerline(points, steps, width_nm + gap_nm, radius_nm).unwrap_or_else(|_| points.to_vec());
     let line = centerline_to(&drawn, to, style.bend, style.sizes);
     (points.iter().copied().chain(line[drawn.len()..].iter().copied()).collect(), steps.to_vec())
+}
+
+/// As [`course_to`], from a last vertex that has a via pair. A route runs straight on from one, so the
+/// other leg order is taken when only that does, and a free point (`extend`) beside the line moves
+/// onto it. End pads stay where they are, and so does a point behind the via pair; the command
+/// explains why those are refused.
+fn course_from_via(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
+    let chosen = course_to(points, steps, to, style, extend);
+    let at = points.len().saturating_sub(1);
+    let Some(d) = at.checked_sub(1).and_then(|segment| run_direction(points, steps, segment)) else { return chosen };
+    let straight_on = |(line, steps): &(Vec<Point>, Vec<SidewaysStep>)| {
+        steps.iter().any(|step| step.at == at)
+            || line.get(at + 1).is_none_or(|next| {
+                let (x, y) = ((next.x_nm - points[at].x_nm) as f64, (next.y_nm - points[at].y_nm) as f64);
+                (x * d.1 - y * d.0).abs() < 1. && x * d.0 + y * d.1 > 0.
+            })
+    };
+    if straight_on(&chosen) {
+        return chosen;
+    }
+    let flipped = Style { bend: Bend { flipped: !style.bend.flipped, ..style.bend }, ..style };
+    let other = course_to(points, steps, to, flipped, extend);
+    if straight_on(&other) {
+        return other;
+    }
+    let (unit, last) = ((d.0.round() as i64, d.1.round() as i64), points[at]);
+    let ahead = ((to.x_nm - last.x_nm) * unit.0 + (to.y_nm - last.y_nm) * unit.1) / (unit.0.abs() + unit.1.abs());
+    if !extend || ahead <= 0 {
+        return chosen;
+    }
+    let on_line = Point { x_nm: last.x_nm + unit.0 * ahead, y_nm: last.y_nm + unit.1 * ahead };
+    course_to(points, steps, on_line, style, extend)
 }
 
 /// The fixed vertices extended to `to` without a change of direction: straight on, with one step
@@ -753,7 +823,7 @@ fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, dr
 /// when the target is a pad pair. Via sizes are left to the command (net class, else board
 /// preference), as for MCP. A corner radius of zero is left out. `None` while the centerline has a single point.
 fn params(draft: &Draft, target: &Target, style: Style, board: Uuid, dry_run: bool) -> Option<Value> {
-    let (centerline, steps) = course_to(&draft.points, &draft.steps, target.point(), style, matches!(target, Target::Free(_)));
+    let (centerline, steps) = draft.course_to(target.point(), style, matches!(target, Target::Free(_)));
     let (width_nm, gap_nm, radius_nm) = style.sizes;
     if centerline.len() < 2 {
         return None;
@@ -963,7 +1033,7 @@ pub(super) fn interact(
         let style = state.pair.style(state.corners);
         state.preparation.cancel();
         if let Some(draft) = &mut state.pair.draft {
-            (draft.points, draft.steps) = course_to(&draft.points, &draft.steps, at, style, true);
+            (draft.points, draft.steps) = draft.course_to(at, style, true);
             match draft.switch_layer(next) {
                 Ok(()) => out.switch_layer = Some(draft.current_layer().to_owned()),
                 Err(error) => out.error = Some(error),
@@ -1028,7 +1098,7 @@ pub(super) fn interact(
             let on_start = pad_at(pointer, camera, rect, view, layer_id).is_some_and(|hit| draft.start.contains(&hit.pad.footprint, &hit.pad.number));
             let style = state.pair.style(state.corners);
             if let Some(draft) = state.pair.draft.as_mut().filter(|_| !on_start) {
-                (draft.points, draft.steps) = course_to(&draft.points, &draft.steps, at, style, true);
+                (draft.points, draft.steps) = draft.course_to(at, style, true);
             }
             // A double-click right after the start, with nothing fixed yet, finishes nothing.
             if response.double_clicked() && state.pair.draft.as_ref().is_some_and(|draft| draft.points.len() > 1) {
@@ -1074,6 +1144,18 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     }
 }
 
+/// Whether a dry run and the command that commits a route ask for the same tracks.
+fn same_route(preview: &Value, finished: &Value) -> bool {
+    let asked = |params: &Value| {
+        let mut params = params.clone();
+        if let Some(fields) = params.as_object_mut() {
+            fields.remove("dry_run");
+        }
+        params
+    };
+    asked(preview) == asked(finished)
+}
+
 /// Paint the draft: both tracks of the latest validated preview with their clearance halo, each
 /// section in its layer's colour, and its via pairs (all dimmed while a newer request is pending
 /// or was refused), the centerline guide, markers on the start and end pads, and the routing
@@ -1086,7 +1168,11 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
     let pair = &state.pair;
     if let Some(draft) = &pair.draft {
         if let Some(shown) = &pair.shown {
-            let current = Some(&shown.params) == pair.requested.as_ref() && state.preparation.refusal().is_none();
+            // While a finished route is being published, only its own tracks are current.
+            let current = match state.preparation.committing_params() {
+                Some(finished) => same_route(&shown.params, finished),
+                None => Some(&shown.params) == pair.requested.as_ref() && state.preparation.refusal().is_none(),
+            };
             let dimmed = pcbcraft_chrome::board::deferred_preview_painter(painter);
             let p = if current { painter } else { &dimmed };
             let width = width_px(camera, rect, shown.width_nm);
@@ -1110,7 +1196,7 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
             }
         }
         let target = pair.target.as_ref().map_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint())), Clone::clone);
-        let (points, steps) = course_to(&draft.points, &draft.steps, target.point(), pair.style(state.corners), matches!(target, Target::Free(_)));
+        let (points, steps) = draft.course_to(target.point(), pair.style(state.corners), matches!(target, Target::Free(_)));
         let guide = pair_centerline(&points, &steps, pair.width_nm + pair.gap_nm, pair.radius.nm).unwrap_or(points);
         for segment in guide.windows(2) {
             pcbcraft_chrome::board::airwire(painter, camera.screen(segment[0], rect), camera.screen(segment[1], rect));
@@ -1179,6 +1265,8 @@ mod tests {
             "a 30 µm straight step stays on the 45° line"
         );
         assert_eq!(settled(from, p(500_000, -2_540_000), Posture::Diagonal, 225_000), p(500_000, -2_540_000), "a real jog is kept");
+        assert_eq!(settled(from, p(100_000, 100_000), Posture::Diagonal, 200_000), p(100_000, 100_000), "one 45° segment");
+        assert_eq!(settled(from, p(100_000, 100_000), Posture::Orthogonal, 200_000), p(0, 100_000), "two legs too short for the pair");
         for to in [p(0, -2_540_000), p(1_000_000, -1_000_000), from] {
             assert_eq!(settled(from, to, Posture::Diagonal, 225_000), to);
         }
@@ -1277,5 +1365,22 @@ mod tests {
             );
             assert!(a.0 * b.0 + a.1 * b.1 >= 0, "no turn sharper than 90°: {line:?}");
         }
+    }
+
+    /// After a via pair the route runs straight on: a point beside the line moves onto it, also with
+    /// sharp corners, while a bend farther on is taken in the leg order that allows it.
+    #[test]
+    fn a_route_runs_straight_on_from_a_via_pair() {
+        let fixed = [p(0, 0), p(5_000_000, 0)];
+        let style = Style { bend: Bend::default(), offset: false, sizes: (200_000, 200_000, 0) };
+        let south = p(5_400_000, 3_000_000);
+        assert_eq!(course_to(&fixed, &[], south, style, true).0.last(), Some(&south), "without a via pair any turn is free");
+        for flipped in [false, true] {
+            let style = Style { bend: Bend { flipped, ..style.bend }, ..style };
+            let points = course_from_via(&fixed, &[], p(9_000_000, 2_000_000), style, true).0;
+            assert_eq!(points[1..], [p(5_000_000, 0), p(7_000_000, 0), p(9_000_000, 2_000_000)], "flipped {flipped}");
+            assert_eq!(course_from_via(&fixed, &[], south, style, true).0[1..], [p(5_000_000, 0), p(5_400_000, 0)], "flipped {flipped}");
+        }
+        assert_eq!(course_from_via(&fixed, &[], south, style, false).0.last(), Some(&south), "end pads stay where they are");
     }
 }
