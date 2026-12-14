@@ -806,6 +806,7 @@ pub(crate) struct PageData<'a> {
     saved_scheme: Option<String>,
     libraries: &'a mut crate::placement_filters::Editor,
     pub keymap: &'a mut crate::keymap::Keymap,
+    was_searching: bool,
     shortcuts_shown: bool,
     pending_scale: &'a mut Option<u16>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -963,6 +964,7 @@ impl PreferencesWindow {
         #[cfg(target_arch = "wasm32")]
         let saving_dirty = false;
         let unchanged = keymap.custom == self.kept_keymap && *preferences == self.kept && !libraries.dirty() && !saving_dirty;
+        let was_searching = !self.state.filter.trim().is_empty();
         let mut data = PageData {
             preferences,
             unchanged,
@@ -974,6 +976,7 @@ impl PreferencesWindow {
             saved_scheme: None,
             libraries,
             keymap,
+            was_searching,
             shortcuts_shown: false,
             pending_scale: &mut self.pending_scale,
             #[cfg(not(target_arch = "wasm32"))]
@@ -984,7 +987,11 @@ impl PreferencesWindow {
             request: None,
         };
         let button = settings::window(ctx, "Preferences", &mut data, &pages);
-        if button.is_some() || !data.shortcuts_shown {
+        let is_searching = !data.window.filter.trim().is_empty();
+        if button.is_some() || !data.shortcuts_shown || (data.was_searching && !is_searching) {
+            if data.keymap.capturing() {
+                ctx.request_repaint();
+            }
             data.keymap.stop_capture();
         }
         if button.is_some() || (unchanged && data.keymap.custom != self.kept_keymap) {
@@ -1697,6 +1704,13 @@ fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
     let searching = settings::is_searching(ui);
     if !settings::is_probing(ui) {
         data.shortcuts_shown = true;
+        if data.was_searching && !searching {
+            data.was_searching = false;
+            if data.keymap.capturing() {
+                ui.ctx().request_repaint();
+            }
+            data.keymap.stop_capture();
+        }
     }
     let query = settings::search_query(ui);
     if !searching {

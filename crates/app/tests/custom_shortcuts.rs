@@ -430,6 +430,82 @@ fn custom_shortcuts_exiting_global_search_on_other_page_stops_capture() -> TestR
     Ok(())
 }
 
+#[test]
+fn custom_shortcuts_exiting_global_search_on_shortcuts_stops_capture() -> TestResult {
+    let mut h = new_harness(PcbApp::default());
+    open_shortcuts_on_schematic(&mut h);
+    set_filter(&mut h, "file.save")?;
+    assert!(find_target(&h, "keymap:capture:file.save").is_some());
+    assert!(find_target(&h, "keymap:capture:schematic.draw_wire").is_none());
+
+    // Search globally for a command hidden by the local filter and start capturing it.
+    click_target(&mut h, "preferences:search")?;
+    h.event(egui::Event::Text("Draw wire".to_owned()));
+    h.run();
+    h.run();
+    click_target(&mut h, "keymap:capture:schematic.draw_wire")?;
+    h.get_by_label("Press a key...");
+
+    // Clicking the already-selected Shortcuts sidebar item clears global search and returns to
+    // the locally filtered Shortcuts page; capture must stop even though the row is now hidden.
+    click_target(&mut h, "preferences:page:Shortcuts")?;
+    assert!(find_target(&h, "keymap:capture:file.save").is_some());
+    assert!(find_target(&h, "keymap:capture:schematic.draw_wire").is_none());
+    assert!(h.query_by_label("Press a key...").is_none());
+
+    // Typing and settling J must not rebind the hidden Draw wire action.
+    record_and_settle(&mut h, Modifiers::NONE, Key::J);
+    assert_eq!(h.state().keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("W"));
+
+    // Escape must no longer be consumed by the recorder and should close Preferences.
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(find_target(&h, "preferences:search").is_none(), "Preferences should close on Escape");
+
+    // Reopen Shortcuts with the same local filter hiding Draw wire, start capturing in global
+    // search, press and release J so a settle timer is pending, then clear the global search
+    // query via the Clear button before it settles.
+    click(&mut h, "Preferences");
+    click(&mut h, "Shortcuts");
+    set_filter(&mut h, "file.save")?;
+    assert!(find_target(&h, "keymap:capture:schematic.draw_wire").is_none());
+    click_target(&mut h, "preferences:search")?;
+    h.event(egui::Event::Text("Draw wire".to_owned()));
+    h.run();
+    h.run();
+    click_target(&mut h, "keymap:capture:schematic.draw_wire")?;
+    h.get_by_label("Press a key...");
+    h.event(egui::Event::Key { key: Key::J, physical_key: Some(Key::J), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::Key { key: Key::J, physical_key: Some(Key::J), pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    h.step();
+    assert_eq!(h.state().keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("W"));
+
+    let clear = h.query_by_label("Clear search").or_else(|| h.query_by_label("Clear")).ok_or_else(|| {
+        let buttons: Vec<_> = h.query_all_by_role(egui::accesskit::Role::Button).filter_map(|node| node.accesskit_node().label()).collect();
+        format!("search clear button not found among buttons: {buttons:?}")
+    })?;
+    clear.click();
+    h.run();
+    h.run();
+    assert!(find_target(&h, "keymap:capture:file.save").is_some());
+    assert!(find_target(&h, "keymap:capture:schematic.draw_wire").is_none());
+    assert!(h.query_by_label("Press a key...").is_none());
+
+    // Waiting past the settle window and typing/settling J again must leave Draw wire unchanged.
+    for _ in 0..12 {
+        h.step();
+    }
+    record_and_settle(&mut h, Modifiers::NONE, Key::J);
+    assert_eq!(h.state().keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("W"));
+
+    // Escape must close Preferences cleanly rather than being swallowed by stale capture.
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(find_target(&h, "preferences:search").is_none(), "Preferences should close on Escape");
+    Ok(())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn custom_shortcuts_add_agent_from_preferences_holds_unapplied_edits() -> TestResult {
