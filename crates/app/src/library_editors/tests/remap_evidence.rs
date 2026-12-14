@@ -153,11 +153,9 @@ fn pin_remap_assistant_settings_retires_the_captured_review() {
         let token = reply["library_editors"]["pin_remap"]["token"].clone();
         assert!(token.is_string());
         assert_eq!(crate::window_commands::inspect_editor(&app)["library_editors"]["pin_remap"]["token"], token);
-        app.open_assistant_settings(if add {
-            crate::assistant::SettingsRequest::Add(Box::default())
-        } else {
-            crate::assistant::SettingsRequest::Settings
-        });
+        use crate::assistant::SettingsRequest;
+        let request = if add { SettingsRequest::Add(Box::default()) } else { SettingsRequest::Settings };
+        app.open_assistant_settings(&egui::Context::default(), request);
         assert!(if add { matches!(app.dialog, Dialog::Agent { .. }) } else { matches!(app.dialog, Dialog::Preferences(_)) });
         assert!(crate::window_commands::inspect_editor(&app)["library_editors"]["pin_remap"].is_null());
         assert!(live(&mut app, id, 0, "apply", token.clone()).is_err());

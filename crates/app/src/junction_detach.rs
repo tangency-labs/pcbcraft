@@ -147,7 +147,7 @@ impl PcbApp {
         }
     }
 
-    /// A close prompt can displace the inspector without running its form again.
+    /// Close prompts and Assistant settings can displace the inspector without running its form again.
     pub(super) fn dismiss_detach_branch(&mut self, ctx: &egui::Context) {
         if matches!(self.dialog, Dialog::DetachBranch(_))
             && let Dialog::DetachBranch(edit) = std::mem::replace(&mut self.dialog, Dialog::None)

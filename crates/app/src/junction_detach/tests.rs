@@ -450,6 +450,27 @@ fn cancelling_close_does_not_restore_the_detach_mark() {
     assert_eq!(h.state().views.active.schematic.selection.single_wire(), Some(wire.as_str()));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_settings_replace_the_inspector_without_leaving_a_segment_selected() {
+    use crate::assistant::SettingsRequest;
+
+    for request in [SettingsRequest::Settings, SettingsRequest::Add(Box::default())] {
+        let mut h = harness();
+        open(&mut h);
+        let wire = chosen(&h);
+        let revision = h.state().session.revision();
+        assert!(canvas_follows(&h, &wire));
+        let add = matches!(request, SettingsRequest::Add(_));
+        h.state_mut().open_assistant_settings(&egui::Context::default(), request);
+        assert!(if add { matches!(h.state().dialog, Dialog::Agent { .. }) } else { matches!(h.state().dialog, Dialog::Preferences(_)) });
+        let schematic = &h.state().views.active.schematic;
+        assert!(schematic.selected_leg.is_none());
+        assert_eq!(schematic.selection.single_wire(), Some(wire.as_str()));
+        assert_eq!(h.state().session.revision(), revision);
+    }
+}
+
 /// Esc closes without an edit and drops the canvas mark.
 #[test]
 fn escape_closes_without_an_edit() {

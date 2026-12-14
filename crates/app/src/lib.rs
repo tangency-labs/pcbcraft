@@ -1687,16 +1687,17 @@ impl PcbApp {
         self.assistant.show(ctx, workspace, &self.session, can_edit, has_document, &self.keymap);
         self.serve_chat(ctx);
         if let Some(request) = self.assistant.take_settings_request() {
-            self.open_assistant_settings(request);
+            self.open_assistant_settings(ctx, request);
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.request_repaint();
         }
     }
 
-    /// Retire the remap form's capture before either Assistant settings dialog displaces it.
+    /// A popped-out Assistant can replace an editor dialog without running its close handler.
     #[cfg(not(target_arch = "wasm32"))]
-    fn open_assistant_settings(&mut self, request: assistant::SettingsRequest) {
+    fn open_assistant_settings(&mut self, ctx: &egui::Context, request: assistant::SettingsRequest) {
         self.dismiss_library_pin_remap();
+        self.dismiss_detach_branch(ctx);
         match request {
             assistant::SettingsRequest::Settings => self.open_preferences_with(preferences::PreferencesWindow::at_ai),
             assistant::SettingsRequest::Add(form) => self.dialog = Dialog::Agent { form, return_to: None },
