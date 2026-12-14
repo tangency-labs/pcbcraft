@@ -37,31 +37,14 @@
 //! steps. A leg whose 45° or straight part would be shorter than half the pair pitch runs
 //! without it: such a sliver cannot carry two offset tracks, and at the end pads their fans
 //! take up the small offset instead.
+use super::course::{Hit, Pad, Sizes, Style, corner_arc, course_to, distance2, grid_from, pad_at, with_arcs};
 use super::planning::Bend;
 use super::radius_step::{CornerRadius, Note};
 use super::*;
 use pcbcraft_engine::board::track::{
-    BoardPair, MAX_WIDTH_NM, MIN_WIDTH_NM, PairRole, ROUTE_PAIR, SidewaysStep, pair_centerline, pair_for_membership, run_direction, step_ahead,
+    BoardPair, MAX_WIDTH_NM, MIN_WIDTH_NM, PairRole, ROUTE_PAIR, SidewaysStep, pair_centerline, pair_for_membership,
 };
 use serde_json::Value;
-
-/// A pointer this near the route's line goes straight on instead of stepping sideways: one micrometre.
-const SMALLEST_STEP_NM: f64 = 1_000.;
-
-/// One pad the pair runs from or to: its `{footprint, pad}` address and centre.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Pad {
-    footprint: String,
-    number: String,
-    center: Point,
-}
-
-impl Pad {
-    /// The command's pad address.
-    fn address(&self) -> Value {
-        json!({"footprint": self.footprint, "pad": self.number})
-    }
-}
 
 /// Both pads at one end of the pair.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,12 +64,6 @@ impl Ends {
     fn contains(&self, footprint: &str, number: &str) -> bool {
         [&self.positive, &self.negative].iter().any(|pad| pad.footprint == footprint && pad.number == number)
     }
-}
-
-/// A pad under the pointer, with its board net membership.
-struct Hit {
-    pad: Pad,
-    membership: Option<usize>,
 }
 
 /// An unfinished pair route captured with its input authority and starting layer.
@@ -211,30 +188,6 @@ impl Shown {
     }
 }
 
-/// A rounded corner in a `route_pair` report: the sharp corner and its arc.
-fn corner_arc(value: &Value) -> Option<(Point, ArcGeometry)> {
-    let point = |key: &str| serde_json::from_value::<Point>(value[key].clone()).ok();
-    let direction = match value["direction"].as_str()? {
-        "clockwise" => Direction::Clockwise,
-        "counterclockwise" => Direction::Counterclockwise,
-        _ => return None,
-    };
-    Some((point("corner")?, ArcGeometry::from_stroke(point("center")?, point("start")?, point("end")?, direction, MIN_WIDTH_NM).ok()?))
-}
-
-/// `points` with each corner in `arcs` replaced by short lines along its arc.
-fn with_arcs(points: &[Point], arcs: &[(Point, ArcGeometry)]) -> Vec<Point> {
-    let mut path = Vec::with_capacity(points.len());
-    for point in points {
-        let Some((_, arc)) = arcs.iter().find(|(corner, _)| corner == point) else {
-            path.push(*point);
-            continue;
-        };
-        path.extend(rounded::arc_points(arc));
-    }
-    path
-}
-
 /// Which pair dimension a ribbon field edits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Size {
@@ -242,20 +195,6 @@ pub(crate) enum Size {
     Gap,
     /// The inner track's corner radius; zero keeps sharp corners.
     Radius,
-}
-
-/// The centerline width, gap and corner radius of a request.
-type Sizes = (i64, i64, i64);
-
-/// How the next leg of the centerline is drawn.
-#[derive(Clone, Copy, Debug)]
-struct Style {
-    /// 45° or 90° corners, and which leg comes first. A step sideways is taken early when the bend
-    /// is flipped.
-    bend: Bend,
-    /// Step sideways and keep the direction instead of turning towards the pointer.
-    offset: bool,
-    sizes: Sizes,
 }
 
 /// The Route Differential Pair tool of one board view, never saved in files.
@@ -400,9 +339,10 @@ impl PairTool {
         }
     }
 
-    /// The dimensions the next request uses.
+    /// The dimensions the next request's centerline bends with.
     fn sizes(&self) -> Sizes {
-        (self.width_nm, self.gap_nm, self.radius.nm)
+        let pitch_nm = self.width_nm + self.gap_nm;
+        Sizes { pitch_nm, span_nm: pitch_nm, radius_nm: self.radius.nm }
     }
 
     /// The explicit width, gap or radius choice, if one was made.
@@ -493,193 +433,6 @@ impl PairTool {
     }
 }
 
-/// The pointer's free centerline point: the nearest point of the view's snap grid laid from
-/// `origin`, the start pads' midpoint, so every leg from the start spans whole grid steps even
-/// when that midpoint is off the board grid. As for single-track routing, the exact pointer
-/// position is used with Ctrl held (`snap_to_grid` false), with snapping off, or when the grid
-/// point is more than [`GRID_SNAP_PX`] away on screen.
-fn pair_grid_target(pointer: Pos2, camera: &Camera, rect: Rect, origin: Point, snap_to_grid: bool) -> Point {
-    let free = camera.unsnapped(pointer, rect);
-    if !snap_to_grid || !camera.snap_enabled() {
-        return free;
-    }
-    let step = camera.snap_nm().max(1);
-    let snap = |value: i64, origin: i64| origin + ((value - origin) as f64 / step as f64).round() as i64 * step;
-    let grid = Point { x_nm: snap(free.x_nm, origin.x_nm), y_nm: snap(free.y_nm, origin.y_nm) };
-    if camera.screen(grid, rect).distance(pointer) <= GRID_SNAP_PX { grid } else { free }
-}
-
-/// Move `to` so the posture leg from `from` has no part shorter than `tolerance_nm`: a 45° part
-/// that short is dropped by moving `to` onto the straight line from `from`, and a straight part
-/// that short by moving it onto the 45° line. Otherwise, or when the leg is already a single
-/// straight or 45° segment, `to` is returned unchanged. `to` moves by less than `tolerance_nm`
-/// along one axis, so a near-miss of the start or end midpoint never becomes a sliver leg that
-/// reverses the centerline or is too short to offset. With 90° corners only a horizontal or
-/// vertical part can be that short.
-fn settled(from: Point, to: Point, corners: Posture, tolerance_nm: i64) -> Point {
-    let (dx, dy) = (to.x_nm - from.x_nm, to.y_nm - from.y_nm);
-    let (adx, ady) = (dx.abs(), dy.abs());
-    if adx == 0 || ady == 0 || adx == ady {
-        return to;
-    }
-    let diagonal = adx.min(ady);
-    if diagonal < tolerance_nm {
-        return if adx > ady { Point { x_nm: to.x_nm, y_nm: from.y_nm } } else { Point { x_nm: from.x_nm, y_nm: to.y_nm } };
-    }
-    if corners == Posture::Diagonal && adx.max(ady) - diagonal < tolerance_nm {
-        return Point { x_nm: from.x_nm + dx.signum() * diagonal, y_nm: from.y_nm + dy.signum() * diagonal };
-    }
-    to
-}
-
-/// The fixed vertices extended in the chosen posture to `to`, settled (see [`settled`]) against
-/// half the pair pitch `(width_nm + gap_nm) / 2`. The fixed vertices themselves are unchanged.
-/// With a corner radius, a posture that would bend at the last fixed vertex where the arcs have no
-/// room (see [`bend_fits`]) gives way to the other one, if that runs straight on from there. So does
-/// one that would turn back there by more than 90°, which no pair can, if the other does not.
-fn centerline_to(points: &[Point], to: Point, bend: Bend, (width_nm, gap_nm, radius_nm): Sizes) -> Vec<Point> {
-    let half_pitch_nm = (width_nm + gap_nm) / 2;
-    let to = points.last().map_or(to, |&last| settled(last, to, bend.posture, half_pitch_nm));
-    let chosen = extended(points, to, bend);
-    let at = points.len().saturating_sub(1);
-    let other = extended(points, to, Bend { flipped: !bend.flipped, ..bend });
-    if turns_back(&chosen, at) {
-        return if turns_back(&other, at) { chosen } else { other };
-    }
-    if radius_nm <= 0 || bend_fits(&chosen, at, (radius_nm + half_pitch_nm) as f64) {
-        return chosen;
-    }
-    if straight_through(&other, at) { other } else { chosen }
-}
-
-/// The fixed vertices and sideways steps extended to `to` in `style`: an angle as
-/// [`centerline_to`] draws it, or a step sideways (see [`stepped_to`]). A point that does not lie
-/// ahead can not be reached by a step, so it gets an angle.
-fn course_to(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
-    if style.offset
-        && let Some(course) = stepped_to(points, steps, to, style, extend)
-    {
-        return course;
-    }
-    // The bends of the steps so far, so a new bend finds the room they leave.
-    let (width_nm, gap_nm, radius_nm) = style.sizes;
-    let drawn = pair_centerline(points, steps, width_nm + gap_nm, radius_nm).unwrap_or_else(|_| points.to_vec());
-    let line = centerline_to(&drawn, to, style.bend, style.sizes);
-    (points.iter().copied().chain(line[drawn.len()..].iter().copied()).collect(), steps.to_vec())
-}
-
-/// The fixed vertices extended to `to` without a change of direction: straight on, with one step
-/// sideways when `to` lies beside that line. With `extend` the new vertex moves ahead until the
-/// step's bends fit, so a small shift needs no aiming; end pads stay where they are. `None` when `to`
-/// is not ahead of the last vertex.
-fn stepped_to(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> Option<(Vec<Point>, Vec<SidewaysStep>)> {
-    let last = *points.last()?;
-    let delta = (to.x_nm - last.x_nm, to.y_nm - last.y_nm);
-    let direction = if points.len() > 1 {
-        run_direction(points, steps, points.len() - 2)?
-    } else {
-        // At the pads the route sets off along the axis on which the pointer is farther away.
-        run_direction(&[last, to], &[SidewaysStep { at: 0, early: false }], 0)?
-    };
-    let sign = |component: f64| if component.abs() < 1e-9 { 0 } else { component.signum() as i64 };
-    let unit = (sign(direction.0), sign(direction.1));
-    let length = ((unit.0 * unit.0 + unit.1 * unit.1) as f64).sqrt();
-    let ahead = (delta.0 * unit.0 + delta.1 * unit.1) as f64 / length;
-    let beside = (delta.0 * unit.1 - delta.1 * unit.0) as f64 / length;
-    if ahead <= 0. {
-        return None;
-    }
-    let mut end = to;
-    let (mut points, mut steps) = (points.to_vec(), steps.to_vec());
-    if beside.abs() < SMALLEST_STEP_NM {
-        // Straight on, exactly in the direction of the route.
-        let whole = (ahead / length).round() as i64;
-        end = Point { x_nm: last.x_nm + unit.0 * whole, y_nm: last.y_nm + unit.1 * whole };
-    } else {
-        let (width_nm, gap_nm, radius_nm) = style.sizes;
-        let needed = step_ahead(beside.round() as i64, width_nm + gap_nm, radius_nm) as f64 + 2.;
-        if extend && ahead < needed {
-            let farther = ((needed - ahead) / length).ceil() as i64;
-            end = Point { x_nm: end.x_nm + unit.0 * farther, y_nm: end.y_nm + unit.1 * farther };
-        }
-        steps.push(SidewaysStep { at: points.len() - 1, early: style.bend.flipped });
-    }
-    if end != last {
-        points.push(end);
-    }
-    Some((points, steps))
-}
-
-/// How much of both its legs an arc of `radius_nm` takes up at the interior point `at` of `line`:
-/// the radius times the tangent of half the turn. Zero where the line runs straight on.
-fn bend_length(line: &[Point], at: usize, radius_nm: f64) -> f64 {
-    let vector = |a: Point, b: Point| ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
-    let (from, to) = (vector(line[at - 1], line[at]), vector(line[at], line[at + 1]));
-    let cross = (from.0 * to.1 - from.1 * to.0).abs();
-    let dot = from.0 * to.0 + from.1 * to.1;
-    (cross.atan2(dot) / 2.).tan() * radius_nm
-}
-
-/// Whether `at` is an interior point of `line` where it turns by more than 90°.
-fn turns_back(line: &[Point], at: usize) -> bool {
-    if at == 0 || at + 1 >= line.len() {
-        return false;
-    }
-    let vector = |a: Point, b: Point| (i128::from(b.x_nm - a.x_nm), i128::from(b.y_nm - a.y_nm));
-    let (from, to) = (vector(line[at - 1], line[at]), vector(line[at], line[at + 1]));
-    from.0 * to.0 + from.1 * to.1 < 0
-}
-
-/// Whether `at` is an interior point of `line` that it runs straight through.
-fn straight_through(line: &[Point], at: usize) -> bool {
-    at > 0 && at + 1 < line.len() && bend_length(line, at, 1.) < 1e-9
-}
-
-/// Whether the straight run that ends at point `at` of `line` is long enough for an arc of
-/// `radius_nm` there besides the arc at the run's other end. True at the line's ends, which have no
-/// bend.
-fn bend_fits(line: &[Point], at: usize, radius_nm: f64) -> bool {
-    if at == 0 || at + 1 >= line.len() {
-        return true;
-    }
-    let mut start = at - 1;
-    while straight_through(line, start) {
-        start -= 1;
-    }
-    let before = if start > 0 { bend_length(line, start, radius_nm) } else { 0. };
-    let length = (distance2(line[start], line[at]) as f64).sqrt();
-    bend_length(line, at, radius_nm) == 0. || before + bend_length(line, at, radius_nm) <= length
-}
-
-/// The squared distance between two board points, exact for any board coordinates.
-fn distance2(a: Point, b: Point) -> i128 {
-    let (dx, dy) = (i128::from(a.x_nm - b.x_nm), i128::from(a.y_nm - b.y_nm));
-    dx * dx + dy * dy
-}
-
-/// The pad with copper on `layer` under the pointer, or else the pad whose contact point is nearest within the
-/// snap radius. Pad copper actually under the pointer wins, as for single-track routing.
-fn pad_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, layer: Uuid) -> Option<Hit> {
-    let free = camera.unsnapped(pointer, rect);
-    let mut best: Option<(f32, Hit)> = None;
-    for footprint in view.footprints() {
-        let id = footprint.id.clone();
-        for pad in footprint.pads {
-            let Some(land) = pad.copper_land_on(layer) else { continue };
-            let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
-            let over = egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free);
-            let Some(center) = pad.contact_on(layer) else { continue };
-            let distance = camera.screen(center, rect).distance(pointer);
-            let rank = if over { 0. } else { distance };
-            if (over || distance <= SNAP_PX) && best.as_ref().is_none_or(|(nearest, _)| rank < *nearest) {
-                let hit = Hit { pad: Pad { footprint: id.clone(), number: pad.number.clone(), center }, membership: pad.net_membership };
-                best = Some((rank, hit));
-            }
-        }
-    }
-    best.map(|(_, hit)| hit)
-}
-
 /// The partner of `pad`: the pad on board net `membership` with copper on `layer` nearest to
 /// it, among the same footprint's pads when it has any, otherwise among all pads. Refused when
 /// there is none, or when the two nearest are equally near.
@@ -731,7 +484,7 @@ fn start_ends(view: BoardView<'_>, layer: Uuid, hit: Hit) -> Result<(BoardPair, 
 /// the grid laid from the start midpoint (Ctrl bypasses the grid). The error explains
 /// a pair pad whose partner cannot be found, for a click to report.
 fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, draft: &Draft, snap_to_grid: bool) -> (Target, Option<String>) {
-    let free = Target::Free(pair_grid_target(pointer, camera, rect, draft.start.midpoint(), snap_to_grid));
+    let free = Target::Free(grid_from(pointer, camera, rect, draft.start.midpoint(), snap_to_grid));
     let Ok(layer) = Uuid::parse_str(draft.current_layer()) else { return (free, None) };
     let Some(hit) = pad_at(pointer, camera, rect, view, layer) else { return (free, None) };
     if draft.start.contains(&hit.pad.footprint, &hit.pad.number) {
@@ -748,9 +501,8 @@ fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, dr
 /// [`course_to`]), with the draft's via pairs as `layer_changes` and end pads
 /// when the target is a pad pair. Via sizes are left to the command (net class, else board
 /// preference), as for MCP. A corner radius of zero is left out. `None` while the centerline has a single point.
-fn params(draft: &Draft, target: &Target, style: Style, board: Uuid, dry_run: bool) -> Option<Value> {
+fn params(draft: &Draft, target: &Target, style: Style, (width_nm, gap_nm): (i64, i64), board: Uuid, dry_run: bool) -> Option<Value> {
     let (centerline, steps) = course_to(&draft.points, &draft.steps, target.point(), style, matches!(target, Target::Free(_)));
-    let (width_nm, gap_nm, radius_nm) = style.sizes;
     if centerline.len() < 2 {
         return None;
     }
@@ -760,8 +512,8 @@ fn params(draft: &Draft, target: &Target, style: Style, board: Uuid, dry_run: bo
         "start_positive": draft.start.positive.address(), "start_negative": draft.start.negative.address(),
         "expected_revision": draft.source.revision,
     });
-    if radius_nm > 0 {
-        params["corner_radius_nm"] = json!(radius_nm);
+    if style.sizes.radius_nm > 0 {
+        params["corner_radius_nm"] = json!(style.sizes.radius_nm);
     }
     if !steps.is_empty() {
         params["sideways_steps"] = json!(steps);
@@ -785,8 +537,8 @@ fn commit(state: &State, board: Uuid, target: Option<Target>) -> Result<Command,
     let pair = &state.pair;
     let draft = pair.draft.as_ref().ok_or("No pair route to finish.")?;
     let target = target.unwrap_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint())));
-    let params =
-        params(draft, &target, pair.style(state.corners), board, false).ok_or("Fix at least one centerline vertex before finishing the pair.")?;
+    let params = params(draft, &target, pair.style(state.corners), (pair.width_nm, pair.gap_nm), board, false)
+        .ok_or("Fix at least one centerline vertex before finishing the pair.")?;
     Ok(Command::new(draft.source, ROUTE_PAIR, params))
 }
 
@@ -954,7 +706,7 @@ pub(super) fn interact(
         let (Some(next), Some(pointer)) = (next.filter(|next| *next != current), pointer.filter(|point| rect.contains(*point))) else {
             return out;
         };
-        let at = pair_grid_target(pointer, camera, rect, draft.start.midpoint(), !ui.input(|input| input.modifiers.ctrl));
+        let at = grid_from(pointer, camera, rect, draft.start.midpoint(), !ui.input(|input| input.modifiers.ctrl));
         let style = state.pair.style(state.corners);
         state.preparation.cancel();
         if let Some(draft) = &mut state.pair.draft {
@@ -1052,7 +804,11 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
         state.pair.target = Some(target_at(pointer, camera, rect, view, draft, snap_to_grid).0);
     }
     let pair = &state.pair;
-    let Some(params) = pair.target.as_ref().and_then(|target| params(draft, target, pair.style(state.corners), view.target.board, true)) else {
+    let Some(params) = pair
+        .target
+        .as_ref()
+        .and_then(|target| params(draft, target, pair.style(state.corners), (pair.width_nm, pair.gap_nm), view.target.board, true))
+    else {
         state.preparation.cancel();
         state.pair.requested = None;
         return;
@@ -1132,143 +888,5 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
     }
     if let Some(pointer) = pointer {
         pair.note.paint(painter, pointer);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A point in whole nanometres.
-    fn p(x_nm: i64, y_nm: i64) -> Point {
-        Point { x_nm, y_nm }
-    }
-
-    /// A rounded corner is drawn along its arc, from where the arc leaves one line to where it
-    /// meets the other.
-    #[test]
-    fn a_rounded_corner_is_drawn_as_its_arc() {
-        let arc = json!({"corner":p(10_000, 0),"center":p(6_000, 4_000),"start":p(6_000, 0),"end":p(10_000, 4_000),"direction":"clockwise"});
-        let path = with_arcs(&[p(0, 0), p(10_000, 0), p(10_000, 10_000)], &[corner_arc(&arc).unwrap()]);
-        assert_eq!((path[0], path[1]), (p(0, 0), p(6_000, 0)));
-        assert_eq!(path[path.len() - 2..], [p(10_000, 4_000), p(10_000, 10_000)]);
-        for point in &path[1..path.len() - 1] {
-            let radius = ((point.x_nm - 6_000) as f64).hypot((point.y_nm - 4_000) as f64);
-            assert!((radius - 4_000.).abs() < 1., "{point:?}");
-            assert!(point.x_nm >= 6_000 && point.y_nm <= 4_000, "{point:?} is on the far side");
-        }
-    }
-
-    /// A leg whose 45° or straight part is under the tolerance loses that part; a whole leg,
-    /// a single straight or 45° segment and a coincident point are unchanged.
-    #[test]
-    fn settled_drops_sliver_parts_of_a_leg() {
-        let from = p(0, 0);
-        assert_eq!(settled(from, p(30_000, -2_540_000), Posture::Diagonal, 225_000), p(0, -2_540_000), "a 30 µm sideways step runs straight");
-        assert_eq!(settled(from, p(-2_540_000, 30_000), Posture::Diagonal, 225_000), p(-2_540_000, 0));
-        assert_eq!(
-            settled(from, p(1_000_000, -1_030_000), Posture::Diagonal, 225_000),
-            p(1_000_000, -1_000_000),
-            "a 30 µm straight step stays on the 45° line"
-        );
-        assert_eq!(settled(from, p(500_000, -2_540_000), Posture::Diagonal, 225_000), p(500_000, -2_540_000), "a real jog is kept");
-        for to in [p(0, -2_540_000), p(1_000_000, -1_000_000), from] {
-            assert_eq!(settled(from, to, Posture::Diagonal, 225_000), to);
-        }
-    }
-
-    /// A vertex fixed where an arc ends leaves no room for another bend there, so the next leg runs
-    /// straight on and bends later, whichever posture is chosen. With room, or without a radius, the
-    /// chosen posture stays.
-    #[test]
-    fn a_leg_runs_on_from_a_vertex_without_room_for_a_bend() {
-        let sizes = (200_000, 200_000, 500_000);
-        // The arc at (2, 0) takes tan(22.5°) × 0.7 mm ≈ 0.29 mm, of the 0.42 mm up to the fixed vertex.
-        let fixed = [p(0, 0), p(2_000_000, 0), p(2_300_000, 300_000)];
-        let on = centerline_to(&fixed, p(5_300_000, 1_300_000), Bend::default(), sizes);
-        assert_eq!(on[2..], [p(2_300_000, 300_000), p(3_300_000, 1_300_000), p(5_300_000, 1_300_000)]);
-        let sharp = centerline_to(&fixed, p(5_300_000, 1_300_000), Bend::default(), (200_000, 200_000, 0));
-        assert_eq!(sharp[3], p(4_300_000, 300_000), "without a radius the bend is at the vertex");
-        let far = [p(0, 0), p(2_000_000, 0), p(3_000_000, 1_000_000)];
-        assert_eq!(centerline_to(&far, p(6_000_000, 2_000_000), Bend::default(), sizes)[3], p(5_000_000, 1_000_000), "there is room for both bends");
-        // A second vertex on the same straight run counts the whole run.
-        let split = [p(0, 0), p(2_000_000, 0), p(2_900_000, 900_000), p(3_000_000, 1_000_000)];
-        assert_eq!(centerline_to(&split, p(6_000_000, 2_000_000), Bend::default(), sizes)[4], p(5_000_000, 1_000_000));
-    }
-
-    /// With 90° corners a leg runs horizontally, then vertically, or the other way round. It goes the
-    /// way that does not turn back on the route, and a near miss of the line runs straight on.
-    #[test]
-    fn right_angle_legs_do_not_turn_back_on_the_route() {
-        let sizes = (200_000, 200_000, 500_000);
-        let across = Bend { posture: Posture::Orthogonal, flipped: false };
-        let fixed = [p(0, 0), p(5_000_000, 0)];
-        let line = centerline_to(&fixed, p(9_000_000, 4_000_000), across, sizes);
-        assert_eq!(line[2..], [p(9_000_000, 0), p(9_000_000, 4_000_000)]);
-        let line = centerline_to(&fixed, p(9_000_000, 4_000_000), Bend { flipped: true, ..across }, sizes);
-        assert_eq!(line[2..], [p(5_000_000, 4_000_000), p(9_000_000, 4_000_000)]);
-        let line = centerline_to(&fixed, p(1_000_000, 4_000_000), across, sizes);
-        assert_eq!(line[2..], [p(5_000_000, 4_000_000), p(1_000_000, 4_000_000)], "left of the last vertex it goes down first");
-        assert_eq!(centerline_to(&fixed, p(9_000_000, 100_000), across, sizes)[2..], [p(9_000_000, 0)]);
-        assert_eq!(centerline_to(&fixed, p(9_000_000, 3_900_000), across, sizes).len(), 4, "a leg near 45° keeps its corner");
-    }
-
-    /// A step keeps the direction, moves ahead until its bends fit, and leaves the next leg going
-    /// the same way. Behind the route and without `offset` the leg is an angle.
-    #[test]
-    fn a_step_sideways_keeps_the_direction_of_the_route() {
-        let style = Style { bend: Bend::default(), offset: true, sizes: (200_000, 200_000, 500_000) };
-        let fixed = [p(0, 0), p(2_000_000, 0)];
-        let (points, steps) = course_to(&fixed, &[], p(2_100_000, 100_000), style, true);
-        assert_eq!(steps, [SidewaysStep { at: 1, early: false }]);
-        let needed = step_ahead(100_000, 400_000, 500_000);
-        assert!(points[2].y_nm == 100_000 && (points[2].x_nm - 2_000_000 - needed).abs() < 5, "{points:?}");
-        assert!(pair_centerline(&points, &steps, 400_000, 500_000).is_ok());
-        let pads = course_to(&fixed, &[], p(2_100_000, 100_000), style, false).0;
-        assert_eq!(pads[2], p(2_100_000, 100_000), "end pads stay where they are");
-
-        let (on, steps) = course_to(&points, &steps, p(9_000_000, 100_200), style, true);
-        assert_eq!((on[3], steps.len()), (p(9_000_000, 100_000), 1), "straight on along the new line");
-        let (turned, _) = course_to(&on, &steps, p(8_000_000, 3_000_000), style, true);
-        assert!(turned.len() > 4, "a point behind is reached with an angle: {turned:?}");
-        let angle = Style { offset: false, ..style };
-        assert_eq!(
-            course_to(&fixed, &[], p(6_000_000, 1_000_000), angle, true).0,
-            centerline_to(&fixed, p(6_000_000, 1_000_000), Bend::default(), style.sizes)
-        );
-
-        // A route may start with a step. A 45° leg after it does not change the step's direction.
-        let (first, steps) = course_to(&[p(0, 0)], &[], p(5_000_000, 700_000), style, true);
-        assert_eq!((first.as_slice(), steps.len()), ([p(0, 0), p(5_000_000, 700_000)].as_slice(), 1));
-        let next = Style { offset: false, bend: Bend { flipped: true, ..Bend::default() }, ..style };
-        let (line, _) = course_to(&first, &steps, p(9_000_000, 2_000_000), next, true);
-        assert!(line.len() > 3, "{line:?}");
-        let drawn = pair_centerline(&line, &steps, 400_000, 500_000).unwrap();
-        assert!(drawn[1].y_nm == 0 && drawn[1].x_nm > 0, "the step still leaves the pads horizontally: {drawn:?}");
-
-        let diagonal = [p(0, 0), p(2_000_000, 2_000_000)];
-        let (points, steps) = course_to(&diagonal, &[], p(4_000_000, 3_900_000), style, true);
-        assert_eq!((points[2], steps.len()), (p(4_000_000, 3_900_000), 1));
-    }
-
-    /// GUI regression (#85): the start midpoint 37 µm off a 0.127 mm grid with a vertex clicked
-    /// on the board grid above it. The old construction left a 37 µm 45° sliver at that vertex,
-    /// so turning 90° to the right reversed the centerline. Settled, it runs straight up, then
-    /// right, and passes the command's turn check.
-    #[test]
-    fn a_near_miss_vertex_does_not_reverse_the_centerline() {
-        let start = p(37_000, 21_000);
-        let sizes = (200_000, 250_000, 0);
-        let fixed = centerline_to(&[start], p(0, -2_519_000), Bend::default(), sizes);
-        assert_eq!(fixed, vec![start, p(37_000, -2_519_000)]);
-        let line = centerline_to(&fixed, p(5_080_000, -2_519_000), Bend::default(), sizes);
-        assert_eq!(line, vec![start, p(37_000, -2_519_000), p(5_080_000, -2_519_000)]);
-        for triple in line.windows(3) {
-            let (a, b) = (
-                (triple[1].x_nm - triple[0].x_nm, triple[1].y_nm - triple[0].y_nm),
-                (triple[2].x_nm - triple[1].x_nm, triple[2].y_nm - triple[1].y_nm),
-            );
-            assert!(a.0 * b.0 + a.1 * b.1 >= 0, "no turn sharper than 90°: {line:?}");
-        }
     }
 }

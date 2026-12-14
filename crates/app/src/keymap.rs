@@ -74,6 +74,8 @@ pub const SCHEMATIC_LEAVE_SHEET: &str = "schematic.leave_sheet";
 pub const BOARD_ROUTE: &str = "board.route";
 /// Start Route › Pair, which routes both tracks of a differential pair together.
 pub const BOARD_ROUTE_PAIR: &str = "board.route_pair";
+/// Start Route › Track group, which routes several nets side by side.
+pub const BOARD_ROUTE_GROUP: &str = "board.route_group";
 pub const BOARD_VIA: &str = "board.via";
 pub const BOARD_MEASURE: &str = "board.measure";
 pub const BOARD_POUR_COPPER: &str = "board.pour_copper";
@@ -353,6 +355,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     // Board
     spec(BOARD_ROUTE, "Board", "Route track", &["X"], Scope::Board),
     spec(BOARD_ROUTE_PAIR, "Board", "Route differential pair", &["6"], Scope::Board),
+    spec(BOARD_ROUTE_GROUP, "Board", "Route track group", &["Shift+X"], Scope::Board),
     spec(BOARD_VIA, "Board", "Place via", &["Ctrl+Shift+X"], Scope::Board),
     spec(BOARD_MEASURE, "Board", "Measure distance", &["Ctrl+Shift+M"], Scope::Board),
     spec(BOARD_POUR_COPPER, "Board", "Pour copper", &["B"], Scope::Board),

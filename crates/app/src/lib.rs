@@ -1799,11 +1799,11 @@ impl PcbApp {
 
     /// How many fields [`Self::board_ribbon_controls`] draws in the PCB ribbon's controls area,
     /// so the ribbon reserves room for each: the layer, then the track width and via size, plus the
-    /// via net while the via tool is armed. While Route › Pair is armed it is the layer and the
-    /// pair's width, gap and corner radius.
+    /// via net while the via tool is armed. While Route › Pair or Track group is armed it is the layer
+    /// and that tool's width, gap and corner radius.
     fn pinned_board_fields(&self) -> usize {
         let tracks = &self.views.active.board.tracks;
-        if tracks.pair.tool { 4 } else { 3 + usize::from(tracks.via_tool) }
+        if tracks.pair.tool || tracks.bundle.tool { 4 } else { 3 + usize::from(tracks.via_tool) }
     }
 
     /// The View tab: control the workspace grid, PCB dimension and relation display, contextual
@@ -2337,6 +2337,14 @@ impl PcbApp {
                             "Route pair · Click to fix a vertex · Click an end pad of the pair to finish there · / flip · O offset · . , radius · V via pair · Backspace undo · Enter or End finish · Esc cancel"
                         } else {
                             "Route pair · Click a pad of a saved differential pair · Esc cancel"
+                        }));
+                    }
+                    if self.views.active.board.tracks.bundle.tool {
+                        ui.label(dim(match self.views.active.board.tracks.bundle.progress() {
+                            (0, _) => "Track group · Click the pads to route from, or drag a box around them · Esc cancel",
+                            (1, _) => "Track group · Pick more pads · Click a picked pad to take it out · Esc cancel",
+                            (_, false) => "Track group · Pick more pads, or click beside them to start the tracks · / flip · . , radius · Backspace undo · Esc cancel",
+                            (_, true) => "Track group · Click to fix a vertex · Click an end pad to finish there · / flip · O offset · . , radius · Backspace undo · Enter or End finish · Esc cancel",
                         }));
                     }
                     if let Some(status) = self.views.active.board.tracks.preparation_status() {
@@ -3146,8 +3154,11 @@ impl PcbApp {
             && !egui::Popup::is_any_open(ctx)
             && !ctx.text_edit_focused()
         {
-            // A single-track or pair route in progress turns the front/back layer keys into a via.
-            let routing = self.views.active.board.tracks.routing() || self.views.active.board.tracks.pair.routing();
+            // A route in progress turns the front/back layer keys into a via; a group refuses one.
+            let routing = {
+                let tracks = &self.views.active.board.tracks;
+                tracks.routing() || tracks.pair.routing() || tracks.bundle.progress().1
+            };
             let layer_direction = ctx.input_mut(|input| {
                 if self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_FRONT_LAYER, routing) {
                     Some("front")
@@ -3258,7 +3269,10 @@ impl PcbApp {
                 return;
             }
             // Ctrl temporarily bypasses the routing grid while these tool controls stay available.
-            let routing = self.views.active.board.tracks.tool || self.views.active.board.tracks.pair.tool;
+            let routing = {
+                let tracks = &self.views.active.board.tracks;
+                tracks.tool || tracks.pair.tool || tracks.bundle.tool
+            };
             let route_keys = Modifiers { ctrl: routing && ctx.input(|i| i.modifiers.ctrl), ..Modifiers::NONE };
             if ctx.input_mut(|i| i.consume_key(route_keys, Key::Escape))
                 && (!board_clipboard::busy(&self.views.active.board)
@@ -3305,6 +3319,9 @@ impl PcbApp {
             if !board_clipboard::busy(&self.views.active.board) && self.keymap.consume(ctx, keymap::EDIT_SELECT_ALL) {
                 self.select_all_board();
             }
+            if self.keymap.consume(ctx, keymap::BOARD_ROUTE_GROUP) {
+                self.start_route_group();
+            }
             if self.keymap.consume(ctx, keymap::BOARD_ROUTE) {
                 self.start_route();
             }
@@ -3338,17 +3355,20 @@ impl PcbApp {
                 tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
                 tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
                 tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
-            } else if self.views.active.board.tracks.pair.tool {
-                // The pair tool finishes with Enter or End, as KiCad's does, and V places a via pair.
+            } else if self.views.active.board.tracks.pair.tool || self.views.active.board.tracks.bundle.tool {
+                // Both finish with Enter or End, as KiCad's pair router does, and V places a via pair.
+                let group = self.views.active.board.tracks.bundle.tool;
                 if self.keymap.consume(ctx, keymap::BOARD_ROUTE_OFFSET) {
-                    self.views.active.board.tracks.pair.toggle_offset(ctx);
+                    let tracks = &mut self.views.active.board.tracks;
+                    if group { tracks.bundle.toggle_offset(ctx) } else { tracks.pair.toggle_offset(ctx) }
                 }
                 let larger = self.keymap.consume(ctx, keymap::BOARD_RADIUS_UP);
                 let smaller = self.keymap.consume(ctx, keymap::BOARD_RADIUS_DOWN);
                 let corners = self.keymap.consume(ctx, keymap::BOARD_ROUTE_CORNERS);
                 let tracks = &mut self.views.active.board.tracks;
                 tracks.corners_requested = corners;
-                tracks.pair.radius.steps += i32::from(larger) - i32::from(smaller);
+                let radius = if group { &mut tracks.bundle.radius } else { &mut tracks.pair.radius };
+                radius.steps += i32::from(larger) - i32::from(smaller);
                 tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter) || i.consume_key(route_keys, Key::End));
                 tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
                 tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));

@@ -711,7 +711,7 @@ sizes come from the command's defaults (net class at the start pads, else the bo
 via); there is no pair via-size field yet. The tool and its fields are live MCP targets: `toolbar:Route:menu:Pair`, `routing_size:{view}:pair_width`,
 `routing_size:{view}:pair_gap`, `routing_size:{view}:pair_radius` and the `canvas_menu:{view}:route_pair:…` rows.
 `inspect_editor` reports the armed routing tool of each PCB view as `board.route_tool`:
-`track`, `via`, `pair`, `follow_circle`, `radius` or null.
+`track`, `via`, `pair`, `track_group`, `follow_circle`, `radius` or null.
 
 ## Rounded corners
 
@@ -779,13 +779,15 @@ a path.
   straight one. The 45° legs go next to the pads, or next to the bundle when the pads are closer
   together than the tracks. Where the pads do not leave room for `gap_nm`, the fans come closer
   than that, but never within clearance.
-
 - **Rounded bends.** `corner_radius_nm` turns every bend of the bundle into one arc per track about
   the same centre. The innermost track gets this radius and each other track as much more as it lies
   further out, so the gaps hold through the bend; they are 6 nm wider than `gap_nm`, so rounding to
   whole nanometres never takes them below your clearance. A radius without room is refused with the
   largest one that fits. The bends of a single track beside its pad get the same radius or the largest
   that fits, and stay sharp where there is no room. Boards with teardrops refuse a radius.
+- **Sideways steps.** `sideways_steps` marks centerline segments that shift the bundle and keep its
+  direction, exactly as [for a pair](#differential-pairs). The second point must lie far enough ahead
+  for the bends of the whole bundle; the refusal names the distance.
 
 For a row of pads, start the centerline in the middle of the row or in front of it and run it away
 from the pads. The tracks join the bundle as soon as their 45° legs have brought them there. A
@@ -800,8 +802,34 @@ tracks then pass the same checks as `pcb.add_tracks`, and `dry_run` runs all of 
 changing anything.
 
 `length_spread_nm` is the difference between the longest and the shortest track; even it out
-with [Length tuning](length-tuning.md). Not yet covered: a canvas tool and layer changes within
+with [Length tuning](length-tuning.md). Not yet covered: layer changes within
 the bundle. Two nets of a differential pair belong in [`pcb.route_pair`](#differential-pairs).
+
+### Interactive group routing
+
+**Route › Track group** in the Layout ribbon's Route menu, or **Shift+X**, arms the canvas client of
+`pcb.route_bundle` on the active copper layer. As for a pair, every preview is the command's `dry_run`
+on the view's copper worker, and finishing is one undo step.
+
+1. Click the pads to route from, one per net, or drag a box around them. A second click takes a pad out
+   again. A net with several pads in the box is left out with a message; click the pad you mean.
+2. With two or more pads the tracks follow the pointer. Click beside the pads to fix the first vertex;
+   the group then stays as it is. The centerline starts in the middle of the pads and takes the same
+   keys as [a pair](#interactive-pair-routing): **/** flips the posture, **Ctrl+/** switches 45° and 90°
+   corners, **O** steps sideways, and **.**, **,** or the wheel with **Alt** held change the corner radius.
+3. Click another pad of one of the nets to finish there. Every other net ends on its pad nearest to the
+   clicked one, on the same footprint if it has one there. **Enter**, **End** or a double-click finishes
+   at the last vertex without end pads.
+
+**Backspace** takes back the last vertex, then the last pad. **Esc** drops the group, and a second
+**Esc** the tool. A group stays on one layer: **V** says so, and changing the active layer drops the
+unfinished tracks. Vias and track ends can be starts in the command, not yet on the canvas.
+
+**Track width**, **Track gap** and **Corner radius** take the place of the track and via sizes in the
+ribbon. Each net keeps the width of its own rules until you enter one; the field reads *By net* while
+they differ. The gap starts as the largest clearance of the picked nets. The live MCP targets are
+`toolbar:Route:menu:Track group`, `routing_size:{view}:group_width`, `group_gap` and `group_radius`, and
+the `canvas_menu:{view}:route_bundle:…` rows.
 
 ## Measurement
 

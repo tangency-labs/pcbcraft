@@ -73,6 +73,7 @@ shared focus gates still apply.
 | --- | --- | --- |
 | X | Route tracks | Active layer must be visible copper; no footprint transform in progress. Drops drawing, zone and measure tools first. This is routing, not the schematic's mirror |
 | 6 | Route differential pair | Same conditions as X. Arms **Route › Pair**, which starts on a pad of a saved differential pair; see [Interactive pair routing](route-planning.md#interactive-pair-routing) |
+| Shift+X | Route track group | Same conditions as X. Arms **Route › Track group**, which routes several nets side by side; see [Interactive group routing](route-planning.md#interactive-group-routing) |
 | Ctrl+Shift+X | Place via | Board must have two copper layers and no footprint transform in progress; places vias at clicks until Esc |
 | Ctrl+Shift+M | Measure | Same transform gate; starts the distance ruler and drops other gestures |
 | PageUp / PageDown | Front / back layer | Switches the active layer. Mid-route, with the pointer on the canvas, they instead drop a via and continue on that side. Physical Ctrl still counts while routing — Ctrl+PageUp/PageDown work then |

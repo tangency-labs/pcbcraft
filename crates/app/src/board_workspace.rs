@@ -457,6 +457,7 @@ impl PcbApp {
             |icon, label, description| RibbonTool { icon, label, description, shortcut: "", enabled: false, active: false, menu_check: None };
         let route_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROUTE);
         let pair_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROUTE_PAIR);
+        let group_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROUTE_GROUP);
         let via_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_VIA);
         let tools = [
             RibbonTool {
@@ -515,6 +516,15 @@ impl PcbApp {
                 active: self.views.active.board.tracks.pair.tool,
                 menu_check: None,
             },
+            RibbonTool {
+                icon: ToolIcon::TrackGroup,
+                label: "Track group",
+                description: "Route several nets side by side on the active copper layer",
+                shortcut: &group_shortcut,
+                enabled: enabled && self.can_route() && !editing,
+                active: self.views.active.board.tracks.bundle.tool,
+                menu_check: None,
+            },
             planned(ToolIcon::Tune, "Tune", "Tune track length (planned)"),
         ];
         match workspace::ribbon_group_with_menu(ui, "Route", &tools, &menu) {
@@ -530,6 +540,7 @@ impl PcbApp {
             Some(3) => self.start_circle_route(),
             Some(4) => self.start_radius_route(),
             Some(5) => self.start_route_pair(),
+            Some(6) => self.start_route_group(),
             _ => {}
         }
     }
@@ -1054,17 +1065,32 @@ impl PcbApp {
     /// tool and any unfinished route are replaced. A finished route that is still being applied is
     /// left to complete, and the tool does not change.
     pub(super) fn start_route_pair(&mut self) {
+        if self.ready_to_route() {
+            self.views.active.board.tracks.start_pair();
+        }
+    }
+
+    /// Arm Route › Track group in the focused board view, as [`Self::start_route_pair`] does.
+    pub(super) fn start_route_group(&mut self) {
+        if self.ready_to_route() {
+            self.views.active.board.tracks.start_bundle();
+        }
+    }
+
+    /// Put other canvas tools of the focused board view away for a routing tool. False, with nothing
+    /// changed, where the board cannot be routed now.
+    fn ready_to_route(&mut self) -> bool {
         if self.views.active.board.tracks.committing() {
-            return;
+            return false;
         }
         if self.views.active.workspace != Workspace::Board || self.views.active.board.editing_footprint() || !self.can_route() {
-            return;
+            return false;
         }
         self.views.active.board.drawing.cancel();
         self.views.active.board.zones.cancel();
         self.views.active.board.measure.cancel();
         self.views.active.board.dimension.cancel();
-        self.views.active.board.tracks.start_pair();
+        true
     }
 
     /// Run the design rules check for the focused board view with the default rules, opening its
