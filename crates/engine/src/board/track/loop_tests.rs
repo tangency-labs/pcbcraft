@@ -3358,12 +3358,13 @@ fn a_route_onto_the_middle_of_an_arc_keeps_the_arc() {
 /// Crossings with a circular track are placed on both strands, also when a track cuts it twice.
 #[test]
 fn strands_cross_where_their_centerlines_do() {
-    let track = |start: Point, end: Point| Track { id: Uuid::nil(), layer: Uuid::nil(), width_nm: 1, start, end, locked: false };
+    let track =
+        |start: Point, end: Point| Track { id: Uuid::from_u128(1), layer: Uuid::from_u128(2), width_nm: DEFAULT_WIDTH_NM, start, end, locked: false };
     // The half circle above the center, from (-5, 0) to (5, 0) over (0, -5) mm.
     let half = crate::board::arc::ArcTrack {
-        id: Uuid::nil(),
-        layer: Uuid::nil(),
-        width_nm: 1,
+        id: Uuid::from_u128(1),
+        layer: Uuid::from_u128(2),
+        width_nm: DEFAULT_WIDTH_NM,
         center: at(0, 0),
         start: at(-5 * MM, 0),
         end: at(5 * MM, 0),
