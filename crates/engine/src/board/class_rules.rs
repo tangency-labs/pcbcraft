@@ -129,9 +129,8 @@ impl Applied {
     /// precedence prefer different sizes. `None` without policies.
     pub(crate) fn shared_via_sizes(policies: &[Self], diameter: Option<i64>, drill: Option<i64>) -> Result<Option<(i64, i64)>, CommandError> {
         use Property::*;
-        let [first, others @ ..] = policies else { return Ok(None) };
-        if others.is_empty() {
-            return first.via_sizes(diameter, drill).map(Some);
+        if policies.is_empty() {
+            return Ok(None);
         }
         for policy in policies {
             policy.require(&[MinViaDiameterNm, MaxViaDiameterNm, MinViaDrillNm, MaxViaDrillNm, MinAnnularRingNm])?;
