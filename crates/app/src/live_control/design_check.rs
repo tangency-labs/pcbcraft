@@ -129,14 +129,11 @@ impl PcbApp {
         if let Some(done) = queue.poll()
             && check.result.is_none()
         {
-            check.result = Some(
-                done.report
-                    .map_err(|message| snapshot_worker_failure(done.schedule_failure, message))
-                    .and_then(|report| match report {
-                        Some(super::RemoteCheckReport::Design(report)) => Ok(jobs::completed(&done.source, *report)),
-                        _ => Err(jobs::cancelled()),
-                    }),
-            );
+            check.result = Some(match done.report {
+                Ok(Some(super::RemoteCheckReport::Design(report))) => Ok(jobs::completed(&done.source, *report)),
+                Ok(_) => Err(jobs::cancelled()),
+                Err(message) => Err(snapshot_worker_failure(done.schedule_failure, message)),
+            });
         }
         ctx.request_repaint_after(if queue.busy() { Duration::from_millis(8) } else { check.ticket.remaining() });
         true
@@ -251,7 +248,7 @@ mod tests {
         app.start_remote_check(&ctx, second, false);
         let queued = second_reply.try_recv().unwrap();
         assert_eq!(queued["code"], "busy");
-        assert_eq!(queued["error"], "A design check is already running; retry after it completes");
+        assert_eq!(queued["error"], "A board check is already running; retry after it completes");
         let ticketed = live(&mut app, json!({"action":"start"}));
         assert_eq!(ticketed["code"], "busy");
         assert_eq!(ticketed["error"], neutral_busy);
