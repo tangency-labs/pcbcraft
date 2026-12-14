@@ -10167,6 +10167,34 @@
         "type": "object"
       }
     },
+    "pcb.check_capability": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "profile": {
+            "required": [
+              "format",
+              "id",
+              "revision",
+              "name",
+              "version_date",
+              "provenance",
+              "units",
+              "constraints"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "profile"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.check_design": {
       "params": {
         "additionalProperties": false,
@@ -27963,6 +27991,77 @@
         "properties": {
           "grouped": {
             "type": "boolean"
+          },
+          "variant": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "format": "uuid",
+                "not": {
+                  "const": "00000000-0000-0000-0000-000000000000"
+                },
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "project.check_bom": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "required_fields": {
+            "items": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "severity": {
+            "additionalProperties": false,
+            "properties": {
+              "field.required": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "off"
+                ],
+                "type": "string"
+              },
+              "package.mismatch": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "off"
+                ],
+                "type": "string"
+              },
+              "part_number.conflict": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "off"
+                ],
+                "type": "string"
+              },
+              "part_number.missing": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "off"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
           },
           "variant": {
             "oneOf": [
