@@ -237,6 +237,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             CANCEL_UPDATE | CANCEL_BOARD_SETUP_PREVIEW => continue, // Tested with their corresponding preview.
+            board::matching_objects::FIND_MATCHING => {
+                // A read: this fixture has no copper or placed footprint to compare with, so both
+                // hosts give the same lookup failure. The successful runs are in the module's tests.
+                let params = json!({"board":board,"object":"footprint-999","properties":["side"]});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::back_annotation::PREVIEW_REFERENCE_RENAME => {
                 // A read: this fixture has no placed footprint, so both hosts must give the same
                 // lookup failure, never a scope refusal. The successful read-only preview is in

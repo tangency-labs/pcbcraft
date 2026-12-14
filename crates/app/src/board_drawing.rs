@@ -263,7 +263,12 @@ impl State {
     }
     /// Escape cancels unfinished geometry first, then exits a tool, then clears a drawing selection.
     pub(super) fn escape(&mut self) -> bool {
-        if self.draft.take().is_some() || self.edit.take().is_some() || self.tool.take().is_some() {
+        if self.draft.take().is_some() || self.edit.take().is_some() {
+            return true;
+        }
+        if self.tool.take().is_some() {
+            // The prepared code belongs to the tool; keeping it would go on showing its preview.
+            self.code = None;
             return true;
         }
         let had = !self.selection().is_empty();

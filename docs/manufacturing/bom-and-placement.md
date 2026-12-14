@@ -63,6 +63,8 @@ Board-only placements, which have no schematic part, are not listed.
 ## Columns
 
 The per-part BOM has `Reference`, `Value`, `Footprint`, `Manufacturer`, `MPN`,
+`Alternate 1 Manufacturer`, `Alternate 1 MPN`, `Alternate 1 Note` and the same three
+for each further rank when any listed part has [alternate parts](../automation/part-commands.md#alternate-parts),
 `Datasheet`, `Description`, `Tolerance` when any listed part states one,
 `Required Tolerance` when a part with a selected orderable has a tolerance
 requirement, one column per custom field name, then `DNP`, `Component ID` and
@@ -74,20 +76,25 @@ when it states none), or for a part without a selected orderable its requirement
 the other operators). `Required Tolerance` shows the requirement in the same
 form, so a selected 1% part under a 0.5% requirement lists `1%` and `0.5%`.
 A BOM with no stated tolerance has neither column, so its files are unchanged. `Manufacturer` and `MPN` are the
-component's **Manufacturer** and **Manufacturer part number** fields. `Footprint`
+component's **Manufacturer** and **Manufacturer part number** fields, its first
+choice. The alternate columns follow in the component's order; a BOM has as many
+ranks as the part with the most alternates, and a part with fewer has empty cells.
+A BOM with no alternates has no such columns, so its files are unchanged. A part an
+assembly variant substitutes lists no alternates in that variant's BOM, since they
+were approved for the Base part. `Footprint`
 is the assigned package's name; a placed part with no package assignment, as in an
 older project, shows its placed footprint's name instead, and a part with no package has
 it empty. Custom field columns are matched and sorted
 without regard to case and use the first spelling met in reference order; a
-custom field named like a fixed column, such as `Manufacturer` (or `Tolerance`
-or `Required Tolerance` when that column is present), is headed `Manufacturer (custom field)`. An empty cell means the part has no such value. A BOM that would need more than
+custom field named like a fixed column, such as `Manufacturer` (or `Tolerance`,
+`Required Tolerance` or an alternate column when that column is present), is headed `Manufacturer (custom field)`. An empty cell means the part has no such value. A BOM that would need more than
 4,194,304 custom field cells (BOM parts times distinct custom field names) is refused.
 
 The grouped BOM has `References`, the same columns from `Value` through the custom
 fields, and `Quantity`. Parts share a row only when all those cells are equal, so
-two parts with the same value but different MPNs are two rows. `References` lists
-the parts of the row separated by commas. A part whose own reference has a comma
-gets a row of its own.
+parts with the same value get separate rows if their MPNs or alternates differ.
+`References` lists the parts of the row separated by commas. A part whose own reference
+has a comma gets a row of its own.
 
 The placement file has `Reference`, `Value`, `Footprint`, `X (mm)`, `Y (mm)`,
 `Rotation (deg)`, `Side` (`top` or `bottom`) and `Component ID`. Coordinates use the
