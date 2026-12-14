@@ -312,8 +312,8 @@ fn a_tolerance_field_is_told_from_the_tolerance_column() {
         Side::new(grid, contents).unwrap().columns[3..].iter().map(|column| (column.name.clone(), column.custom)).collect()
     };
     let (generated, field, marked) = (("Tolerance".to_owned(), false), ("Tolerance".to_owned(), true), ("Tolerance (custom field)".to_owned(), true));
-    assert_eq!(columns("Tolerance", &[]), [generated.clone()]);
-    assert_eq!(columns("Tolerance", &["tolerance"]), [field.clone()]);
+    assert_eq!(columns("Tolerance", &[]), std::slice::from_ref(&generated));
+    assert_eq!(columns("Tolerance", &["tolerance"]), std::slice::from_ref(&field));
     assert_eq!(columns("Tolerance,Tolerance (custom field)", &["tolerance"]), [generated.clone(), field.clone()]);
     let both = ["tolerance", "tolerance (custom field)"];
     assert_eq!(columns("Tolerance,Tolerance (custom field)", &both), [field.clone(), marked.clone()]);
