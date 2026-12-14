@@ -6,7 +6,7 @@ with its MIT and Apache-2.0 notices. PCBcraft's existing 0.36.2 changes were
 compared with the original crates.io package before being carried forward.
 The package manifest retains registry dependency versions; no dependency is fetched
 from a moving Git branch. The local changes are in `src/epi.rs`,
-`src/native/epi_integration.rs`, `src/native/canvas_shortcut.rs`, `src/native/wgpu_integration.rs`,
+`src/native/epi_integration.rs`, `src/native/canvas_shortcut.rs`, `src/native/winit_integration.rs`, `src/native/wgpu_integration.rs`,
 `src/native/glow_integration.rs` and `src/web/events.rs`, plus local license
 paths in `Cargo.toml`.
 
@@ -84,6 +84,20 @@ Text widgets and Windows Shift+Delete retain native clipboard handling. Plain V
 while routing is unchanged. The shortcut predicate has Windows/macOS modifier,
 non-Latin fallback and text-focus regression coverage. This original patch adds
 no dependency or external source.
+
+## Restored minimized window
+
+The native WGPU and Glow `Occluded` handlers record occlusion through
+`winit_integration::record_occlusion`, which also records `minimized = false`
+when the window is no longer occluded: a window shown on screen is not
+minimized. On macOS egui-winit 0.37 reads `minimized` only when a window is
+created (its runtime query can deadlock there), so a window minimized with
+`ViewportCommand::Minimized(true)`, as PCBcraft's title bar does, and restored
+from the Dock kept `minimized = true`. `ViewportInfo::visible()` then stayed
+false and the window was never painted again while input still arrived
+(PCBcraft #1006). Other platforms read `minimized` at runtime and are unchanged.
+A unit test covers the minimize, occlude and restore sequence. Reassess this
+change when updating eframe or egui-winit.
 
 ## Browser shutdown event
 

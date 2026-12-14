@@ -56,7 +56,7 @@ pub(crate) struct Layout {
 /// Paint the dimensions of `drawing` as currently shown (including an in-progress drag). Open,
 /// text and degenerate drawings get none; see [`layout`] for placement.
 pub(super) fn paint(p: &Painter, rect: Rect, camera: &Camera, drawing: &Drawing, unit: Unit) {
-    if !drawing.closed || drawing.text.is_some() || !drawing.arcs.is_empty() {
+    if !drawing.closed || drawing.is_anchored() || !drawing.arcs.is_empty() {
         return;
     }
     let placed = layout(&drawing.points, unit, |point| camera.screen(point, rect), |text| pcbcraft_chrome::board::dimension_label_size(p, text));

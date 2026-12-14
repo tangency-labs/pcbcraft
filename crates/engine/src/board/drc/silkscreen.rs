@@ -34,10 +34,11 @@ pub(super) struct Openings {
     pub(super) incomplete: Vec<(String, Point, Vec<String>)>,
 }
 
-struct Ink {
-    item: Arc<str>,
-    side: usize,
-    strokes: Vec<Contour>,
+/// One object's legend strokes on one face (0 front, 1 back).
+pub(super) struct Ink {
+    pub(super) item: Arc<str>,
+    pub(super) side: usize,
+    pub(super) strokes: Vec<Contour>,
 }
 
 /// Collect the resolved openings and physical legend paths, grouped by face and object.
@@ -196,9 +197,20 @@ impl Capture {
 
     /// Append standalone legend and mask markings and the vias left open in the mask, then
     /// index only the opening envelopes.
+    /// Legend closer than `clearance_nm` to an opening, or touching it, is a finding.
     /// Unresolved openings are reported as silkscreen findings only when there is legend to
     /// check; they are retained for the solder mask sliver check either way.
-    pub(super) fn finish(mut self, view: BoardView<'_>, found: &mut Findings) -> Check {
+    pub(super) fn finish(self, view: BoardView<'_>, clearance_nm: i64, found: &mut Findings) -> Check {
+        let (errors, check) = self.resolve(view, clearance_nm);
+        for error in errors {
+            found.push(error);
+        }
+        check
+    }
+
+    /// [`Self::finish`], returning the findings it would push before any ink is compared: the
+    /// unresolved setup and aperture errors, listed only when the board has legend ink.
+    pub(super) fn resolve(mut self, view: BoardView<'_>, clearance_nm: i64) -> (Vec<Violation>, Check) {
         for drawing in view.drawings() {
             let Some(layer) = self.layers.iter().find(|layer| layer.id == drawing.layer) else { continue };
             let Some(side) = layer.side.map(face) else { continue };
@@ -209,6 +221,10 @@ impl Capture {
             if drawing.text.is_some() {
                 for path in view.drawing_text_paths(&drawing) {
                     artwork(&mut shapes, &path, false, false, drawing.stroke_nm);
+                }
+            } else if drawing.code.is_some() {
+                for rect in view.drawing_code_ink(&drawing) {
+                    artwork(&mut shapes, &rect.corners(), true, true, None);
                 }
             } else {
                 let stroke = if drawing.filled { drawing.stroke_nm } else { drawing.stroke_nm.or(Some(OUTLINE_NM)) };
@@ -231,20 +247,14 @@ impl Capture {
             incomplete.push(("initialize the board setup to resolve pad mask openings".to_string(), at, Vec::new()));
         }
         incomplete.extend(self.errors);
-        if !self.ink.is_empty() {
-            for (reason, at, items) in &incomplete {
-                found.push(unavailable(reason, *at, items.clone()));
-            }
-        }
+        let errors = if !self.ink.is_empty() {
+            incomplete.iter().map(|(reason, at, items)| unavailable(reason, *at, items.clone())).collect()
+        } else {
+            Vec::new()
+        };
         let trees = self.openings.each_ref().map(|openings| Tree::new(openings.iter().map(|shape| shape.contour.bounds()).collect()));
-        Check {
-            ink: self.ink.into_iter(),
-            openings: self.openings,
-            trees,
-            current: None,
-            clearance: view.silkscreen().pad_clearance_nm as f64,
-            incomplete,
-        }
+        let check = Check { ink: self.ink.into_iter(), openings: self.openings, trees, current: None, clearance: clearance_nm as f64, incomplete };
+        (errors, check)
     }
 }
 
@@ -283,7 +293,9 @@ impl Check {
     }
 
     /// Spend one work unit on advancing a cursor, looking up candidates or comparing a pair.
-    /// Report at most one result per ink object and opening object, independent of stroke count.
+    /// Report at most one measured clearance finding per ink object and opening object,
+    /// independent of stroke count; unmeasurable strokes are not recorded as listed and may
+    /// produce multiple `SilkscreenUnavailable` findings for the same ink and opening.
     pub(super) fn step(&mut self, budget: usize, found: &mut Findings) -> bool {
         for _ in 0..budget {
             let Some(cursor) = &mut self.current else {
@@ -305,33 +317,65 @@ impl Check {
                 cursor.stroke += 1;
                 continue;
             };
-            let opening = &self.openings[side][index];
-            if cursor.listed.contains(&opening.item) {
-                continue;
-            }
-            let gap = stroke.clearance_gap(&opening.contour, stroke.gap(&opening.contour), self.clearance);
-            let unknown = gap == f64::MIN_POSITIVE;
-            if unknown || gap < self.clearance || gap <= 0.0 {
-                let mut items = vec![cursor.ink.item.to_string(), opening.item.to_string()];
-                items.sort();
-                items.dedup();
-                let at = stroke.gap_midpoint(&opening.contour);
-                let finding = if unknown {
-                    unavailable("could not measure an opening", at, items)
-                } else {
-                    let face = if side == 0 { "Front" } else { "Back" };
-                    let message =
-                        format!("{face} silkscreen to solder-mask opening: {:.3} mm, required {:.3} mm", gap.max(0.) * 1e-6, self.clearance * 1e-6);
-                    Violation { kind: Kind::SilkscreenClearance, message, at, items, nets: Vec::new() }
-                };
+            if let Some(finding) = compare(&self.openings[side][index], self.clearance, side, &cursor.ink.item, stroke, &mut cursor.listed) {
                 found.push(finding);
-                if !unknown {
-                    cursor.listed.insert(Arc::clone(&opening.item));
-                }
             }
         }
         false
     }
+
+    /// Every finding of one ink object, in the order [`Self::step`] reports them. They depend
+    /// only on the ink, the clearance and the openings on its face within the clearance of a
+    /// stroke's bounds.
+    pub(super) fn ink_findings(&self, ink: &Ink) -> Vec<Violation> {
+        let mut listed = BTreeSet::new();
+        let mut found = Vec::new();
+        for stroke in &ink.strokes {
+            for index in self.trees[ink.side].candidates(stroke.bounds(), self.clearance) {
+                found.extend(compare(&self.openings[ink.side][index], self.clearance, ink.side, &ink.item, stroke, &mut listed));
+            }
+        }
+        found
+    }
+
+    /// Ink objects not yet stepped through, in report order; all of them before the first step.
+    pub(super) fn inks(&self) -> &[Ink] {
+        self.ink.as_slice()
+    }
+
+    /// Resolved openings of one face (0 front, 1 back), in capture order.
+    pub(super) fn openings(&self, side: usize) -> &[Shape] {
+        &self.openings[side]
+    }
+
+    /// The legend-to-opening clearance, in nanometers.
+    pub(super) fn clearance(&self) -> f64 {
+        self.clearance
+    }
+}
+
+/// Compare one stroke of `ink` with one opening on its face. At most one measured result is
+/// reported per ink object and opening object: `listed` holds the openings already reported.
+fn compare(opening: &Shape, clearance: f64, side: usize, ink: &str, stroke: &Contour, listed: &mut BTreeSet<Arc<str>>) -> Option<Violation> {
+    if listed.contains(&opening.item) {
+        return None;
+    }
+    let gap = stroke.clearance_gap(&opening.contour, stroke.gap(&opening.contour), clearance);
+    let unknown = gap == f64::MIN_POSITIVE;
+    if !(unknown || gap < clearance || gap <= 0.0) {
+        return None;
+    }
+    let mut items = vec![ink.to_owned(), opening.item.to_string()];
+    items.sort();
+    items.dedup();
+    let at = stroke.gap_midpoint(&opening.contour);
+    if unknown {
+        return Some(unavailable("could not measure an opening", at, items));
+    }
+    listed.insert(Arc::clone(&opening.item));
+    let face = if side == 0 { "Front" } else { "Back" };
+    let message = format!("{face} silkscreen to solder-mask opening: {:.3} mm, required {:.3} mm", gap.max(0.) * 1e-6, clearance * 1e-6);
+    Some(Violation { kind: Kind::SilkscreenClearance, message, at, items, nets: Vec::new() })
 }
 
 #[cfg(test)]

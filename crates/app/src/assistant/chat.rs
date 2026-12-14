@@ -70,13 +70,22 @@ pub(super) enum Item {
     },
     Tool {
         id: String,
-        title: String,
+        title: ToolTitle,
         status: Option<ToolStatus>,
         input: Option<Value>,
         output: Option<String>,
     },
     Plan(Vec<(String, String)>),
+    /// A confirmed local edit, distinct from messages supplied by the agent.
+    Edit(String),
     Notice(String),
+}
+
+/// Keep the original title and identify calls whose name comes from PCBcraft's tool catalog.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ToolTitle {
+    pub(super) raw: String,
+    pub(super) pcbcraft: Option<String>,
 }
 
 /// A question waiting for the person: the agent's own permission request, or a tool call the
@@ -562,7 +571,9 @@ impl Chat {
                 self.state = State::Ready;
             }
             Event::Text { thought, text } => self.stream(thought, &text),
-            Event::Tool { id, title, kind: _, status, input, output } => self.tool(id, title, status, input, output),
+            Event::Tool { id, title, kind, status, input, output } => {
+                self.tool(id, title, kind.as_deref(), status, input, output);
+            }
             Event::Plan(entries) => match self.items.last_mut() {
                 Some(Item::Plan(plan)) => *plan = entries,
                 _ => self.push(Item::Plan(entries)),
@@ -641,8 +652,28 @@ impl Chat {
         self.push(Item::Agent { thought, text: part.to_owned(), parsed: Default::default(), cut });
     }
 
-    /// Record a new tool call or update one already shown.
-    fn tool(&mut self, id: String, title: Option<String>, status: Option<ToolStatus>, input: Option<Value>, output: Option<String>) {
+    /// Record or update a tool call, keeping the original title and its origin for display.
+    fn tool(
+        &mut self,
+        id: String,
+        title: Option<String>,
+        kind: Option<&str>,
+        status: Option<ToolStatus>,
+        input: Option<Value>,
+        output: Option<String>,
+    ) {
+        let title = title.map(|raw| {
+            let pcbcraft = if self.agent.as_ref().is_some_and(|entry| entry.kind.protocol().is_some()) {
+                Some(raw.clone())
+            } else {
+                self.bridge_name
+                    .as_deref()
+                    .filter(|server| acp::is_bridge_tool(&raw, kind, server))
+                    .and_then(|server| raw.strip_prefix("mcp__")?.strip_prefix(server)?.strip_prefix("__"))
+                    .map(str::to_owned)
+            };
+            ToolTitle { raw, pcbcraft }
+        });
         let existing = self.items.iter_mut().rev().find_map(|item| match item {
             Item::Tool { id: current, title, status, input, output } if *current == id => Some((title, status, input, output)),
             _ => None,
@@ -664,7 +695,8 @@ impl Chat {
             }
             None => {
                 let output = output.map(|output| capped(&output, MAX_TEXT).0.to_owned());
-                self.push(Item::Tool { title: title.unwrap_or_else(|| id.clone()), id, status, input, output });
+                let title = title.unwrap_or_else(|| ToolTitle { raw: id.clone(), pcbcraft: None });
+                self.push(Item::Tool { title, id, status, input, output });
             }
         }
     }
@@ -672,7 +704,7 @@ impl Chat {
     /// Add an item, dropping the oldest beyond the limit.
     pub(super) fn push(&mut self, mut item: Item) {
         // Notices carry agent and endpoint messages; they are bounded like replies.
-        if let Item::Notice(text) | Item::User(text) = &mut item {
+        if let Item::Notice(text) | Item::Edit(text) | Item::User(text) = &mut item {
             let (part, short) = capped(text, MAX_TEXT);
             if short {
                 *text = format!("{part}…");
@@ -795,6 +827,25 @@ fn cli_path() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Retain the current bridge identity and leave unrelated ACP titles alone even after disconnect.
+    #[test]
+    fn tool_titles_only_identify_calls_from_this_bridge() {
+        let server = acp::bridge_name("0123456789ab");
+        let own = format!("mcp__{server}__execute");
+        let other = format!("mcp__{}__execute", acp::bridge_name("abcdef012345"));
+        let mut chat = Chat::default();
+        chat.bridge_name = Some(server);
+        for (index, (title, expected)) in [("execute", None), (&other, None), (&own, Some("execute"))].into_iter().enumerate() {
+            chat.tool(index.to_string(), Some(title.to_owned()), Some("other"), None, None, None);
+            assert!(matches!(
+                chat.items.last(),
+                Some(Item::Tool { title: actual, .. }) if actual.raw == title && actual.pcbcraft.as_deref() == expected
+            ));
+        }
+        chat.disconnect();
+        assert!(matches!(chat.items.last(), Some(Item::Tool { title, .. }) if title.pcbcraft.as_deref() == Some("execute")));
+    }
 
     /// A normal turn end clears held tool requests without dismissing the agent's own questions.
     #[test]
