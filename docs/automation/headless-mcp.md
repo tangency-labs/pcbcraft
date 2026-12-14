@@ -306,7 +306,7 @@ published. Previewing loop removals requires both `dry_run: true` and
 planning removals); with `dry_run` true, revision and history stay unchanged and
 nothing is published. When either `remove_loops` or `dry_run` is true, callers
 must omit `replacements` and `via_moves` completely, including empty arrays,
-because loop removal would treat displaced copper as old copper. `remove_loops`
+because loop removal would treat displaced copper as old copper. `remove_loops: true`
 cannot be combined with `corner_radius_nm` either, because loop removal does not
 follow arcs.
 

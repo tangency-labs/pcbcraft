@@ -1226,7 +1226,8 @@ corners**. Click a copper connection, double-click
 or press **Enter** to finish at the last clicked vertex.
 
 **Corner radius** in the ribbon rounds the corners of the route; 0 keeps them sharp. While routing,
-**.** and **,** make it larger and smaller, and so does the wheel with **Alt** held. Every corner of
+**.** and **,** make it larger and smaller, and so does the wheel over the canvas with
+**Alt** held. Every corner of
 the route gets the radius, also those already placed. A corner without room or clearance for it gets
 the largest radius that fits, or stays sharp, so a radius never stops a route
 ([how it is chosen](pcb/route-planning.md#rounded-corners)).

@@ -703,8 +703,8 @@ take the wider class track width and the larger class clearance of the two start
 the board's preferred track width and clearance; a typed value is kept for this view until the
 board or its rules change. There is no pair width or gap rule yet (#302). **Corner radius** next
 to them is the command's `corner_radius_nm`; 0 keeps sharp corners. The preview draws the arcs.
-While routing, **.** and **,** make the radius larger and smaller, and so does the wheel with
-**Alt** held; the plain wheel still zooms. The steps are round numbers in the display unit, finer
+While routing, **.** and **,** make the radius larger and smaller, and so does the wheel over the
+canvas with **Alt** held; the plain wheel still zooms. The steps are round numbers in the display unit, finer
 for small radii. One step below half the track width gives sharp corners, and a step up from there
 a radius again. The radius applies to every corner of the route, also those already fixed.
 
@@ -719,7 +719,8 @@ via); there is no pair via-size field yet. The tool and its fields are live MCP 
 
 `pcb.add_tracks` with `corner_radius_nm` adds an arc at each corner of the path, tangent to both
 segments, in the same undo step. The radius is that of the centerline. A corner gets less when there
-is no room for it, so the radius never refuses a route that is accepted with sharp corners:
+is no room for it, so a lack of room never refuses the route. The rounded route must still
+pass every board check, which includes the limit of 4,096 arcs on a board:
 
 - Two corners that share a segment too short for both give up the same part of their radii. The
   first and the last segment keep half a track width, so the track leaves a pad straight.
