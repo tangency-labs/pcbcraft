@@ -1001,7 +1001,7 @@ fn replication_cases(coverage: &mut Coverage) {
     assert_eq!(expected["block"]["targets"].as_array().unwrap().len(), 1);
     assert_eq!(expected["block"]["targets"][0]["parts"].as_array().unwrap().len(), 2);
     let target = &expected["block"]["targets"][0]["parts"];
-    let copy = json!({"items":{"footprints":[footprints[0], footprints[1]]},"targets":[{"parts":target}],"expected_revision":null});
+    let copy = json!({"items":{"footprints":[footprints[0], footprints[1]]},"targets":[{"parts":target,"at":{"x_nm":10_000_000,"y_nm":5_000_000}}],"expected_revision":null});
     coverage.run(
         &s,
         &[
