@@ -1,0 +1,172 @@
+//! A corner radius on a new route, through the ordinary route command on the routed fixture.
+
+use crate::{
+    ADD_TRACKS, ADD_VIA, CommandError, Session,
+    board::{
+        arc::ArcTrack,
+        geometry::Contour,
+        round_corners::ROUND_CORNERS,
+        track::tests::{copper_layers, routed_fixture, view},
+    },
+    persistence::encode_documents,
+    schematic::Point,
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const MM: i64 = 1_000_000;
+
+/// A point in millimetres, exact to the nanometre.
+fn p(x_mm: f64, y_mm: f64) -> Point {
+    Point { x_nm: (x_mm * MM as f64).round() as i64, y_nm: (y_mm * MM as f64).round() as i64 }
+}
+
+/// Run a revision-checked command against the session's current revision.
+fn run(session: &mut Session, command: &str, mut params: Value) -> Result<Value, CommandError> {
+    params["expected_revision"] = json!(session.revision());
+    session.execute(command, &params)
+}
+
+/// Add a route with rounded corners and return the reply.
+fn rounded(session: &mut Session, points: &[Point], radius_nm: i64) -> Value {
+    let layer = copper_layers(session)[0];
+    run(session, ADD_TRACKS, json!({"layer": layer, "points": points, "corner_radius_nm": radius_nm})).unwrap()
+}
+
+/// The arcs the reply names, in path order.
+fn arcs(session: &Session, reply: &Value) -> Vec<ArcTrack> {
+    let ids: Vec<Uuid> = serde_json::from_value(reply["arc_ids"].clone()).unwrap();
+    ids.iter().map(|id| view(session).arc_tracks().iter().find(|arc| arc.id == *id).unwrap().clone()).collect()
+}
+
+/// The centerline radius of an arc in whole nanometres.
+fn radius(arc: &ArcTrack) -> i64 {
+    (arc.radius_squared_nm2().unwrap() as f64).sqrt().round() as i64
+}
+
+/// Every corner becomes an arc of the requested radius in the same undo step, exactly where
+/// rounding the finished route would put it.
+#[test]
+fn every_corner_of_a_new_route_gets_the_radius() {
+    let path = [p(-60., -30.), p(-50., -30.), p(-45., -25.), p(-45., -15.)];
+    let mut s = routed_fixture();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let history = s.undo.len();
+    let reply = rounded(&mut s, &path, 2 * MM);
+    assert_eq!(s.undo.len(), history + 1, "one undo step");
+    assert_eq!(reply["reduced_corners"], json!([]));
+    assert_eq!(reply["track_ids"].as_array().unwrap().len(), 3);
+    let made = arcs(&s, &reply);
+    assert_eq!(made.len(), 2);
+
+    let mut other = routed_fixture();
+    let layer = copper_layers(&other)[0];
+    let sharp = run(&mut other, ADD_TRACKS, json!({"layer": layer, "points": path})).unwrap();
+    assert!(sharp.get("arc_ids").is_none(), "a route without a radius answers as before");
+    run(&mut other, ROUND_CORNERS, json!({"tracks": sharp["track_ids"], "radius_nm": 2 * MM})).unwrap();
+    let shape = |s: &Session| {
+        let mut shape: Vec<_> = view(s).arc_tracks().iter().map(|arc| (arc.center, arc.start, arc.end, arc.width_nm)).collect();
+        shape.sort_by_key(|(center, ..)| (center.x_nm, center.y_nm));
+        shape
+    };
+    assert_eq!(shape(&s), shape(&other));
+
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Two corners on a segment too short for both share it evenly and are reported with the radius
+/// they got; the segment between them goes, and the copper still runs from end to end.
+#[test]
+fn corners_share_a_short_segment() {
+    let mut s = routed_fixture();
+    let reply = rounded(&mut s, &[p(-60., -30.), p(-50., -30.), p(-50., -28.), p(-40., -28.)], 5 * MM);
+    let made = arcs(&s, &reply);
+    assert_eq!(made.iter().map(radius).collect::<Vec<_>>(), [MM, MM]);
+    assert_eq!(reply["reduced_corners"], json!([{"at": p(-50., -30.), "radius_nm": MM}, {"at": p(-50., -28.), "radius_nm": MM}]));
+    let tracks: Vec<Uuid> = serde_json::from_value(reply["track_ids"].clone()).unwrap();
+    assert_eq!(tracks.len(), 2, "the arcs use up the segment between them");
+    let copper = view(&s).copper().unwrap();
+    let islands: Vec<_> = tracks.iter().chain(made.iter().map(|arc| &arc.id)).map(|id| copper.island_for(id)).collect();
+    assert!(islands.iter().all(|island| island.is_some() && *island == islands[0]), "{islands:?}");
+}
+
+/// A via inside the bend makes that arc smaller, down to the clearance, and leaves the other
+/// corner alone.
+#[test]
+fn an_obstacle_inside_the_bend_takes_a_smaller_radius() {
+    let mut s = routed_fixture();
+    let at = p(-51., -29.);
+    run(&mut s, ADD_VIA, json!({"at": at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000})).unwrap();
+    let clearance = s.project().unwrap().board.rules.as_ref().map_or_else(crate::board::rules::Values::default, |rules| rules.values).clearance_nm;
+    let reply = rounded(&mut s, &[p(-60., -30.), p(-50., -30.), p(-50., -15.), p(-40., -15.)], 3 * MM);
+    let made = arcs(&s, &reply);
+    assert_eq!(radius(&made[1]), 3 * MM);
+    assert!(radius(&made[0]) < 3 * MM, "{}", radius(&made[0]));
+    let via = Contour::capsule(at, at, 300_000.);
+    let gap = Contour::circular(&made[0]).unwrap().gap(&via);
+    assert!(gap >= clearance as f64, "{gap} nm");
+    assert!(gap < clearance as f64 + 5_000., "the largest radius that fits: {gap} nm");
+    assert_eq!(reply["reduced_corners"], json!([{"at": p(-50., -30.), "radius_nm": radius(&made[0])}]));
+}
+
+/// A corner stays sharp where other copper ends on it, where the width changes and where there is
+/// no room for half the track width; the route is accepted all the same.
+#[test]
+fn a_corner_that_cannot_round_stays_sharp() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let corner = p(-50., -30.);
+    run(&mut s, ADD_TRACKS, json!({"layer": layer, "points": [p(-45., -35.), corner]})).unwrap();
+    let path = [p(-60., -30.), corner, p(-50., -20.)];
+    let reply = rounded(&mut s, &path, MM);
+    assert_eq!(reply["arc_ids"], json!([]));
+    assert_eq!(reply["reduced_corners"], json!([{"at": corner, "radius_nm": 0}]));
+    assert_eq!(reply["track_ids"].as_array().unwrap().len(), 2);
+
+    let mut s = routed_fixture();
+    let widths = json!({"layer": layer, "points": path, "segment_widths_nm": [250_000, 400_000], "corner_radius_nm": MM});
+    let reply = run(&mut s, ADD_TRACKS, widths).unwrap();
+    assert_eq!(reply["reduced_corners"], json!([{"at": corner, "radius_nm": 0}]));
+
+    let mut s = routed_fixture();
+    let reply = rounded(&mut s, &[p(-60., -30.), corner, p(-50., -29.8)], MM);
+    assert_eq!((&reply["arc_ids"], reply["track_ids"].as_array().unwrap().len()), (&json!([]), 2));
+}
+
+/// A track that ends on a leg, short of the corner, keeps its joint: the arc starts after it.
+#[test]
+fn an_arc_stops_short_of_a_branch_on_the_leg() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    run(&mut s, ADD_TRACKS, json!({"layer": layer, "points": [p(-51., -35.), p(-51., -30.)]})).unwrap();
+    let reply = rounded(&mut s, &[p(-60., -30.), p(-50., -30.), p(-50., -20.)], 4 * MM);
+    let made = arcs(&s, &reply);
+    assert!((990_000..=MM).contains(&radius(&made[0])), "{}", radius(&made[0]));
+}
+
+/// A via at a layer change holds the path there, so only the corner on one layer is rounded.
+#[test]
+fn a_layer_change_is_not_rounded() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let points = [p(-60., -30.), p(-50., -30.), p(-50., -20.), p(-40., -20.)];
+    let route = json!({"layer": layers[0], "points": points, "layer_changes": [{"at": 2, "layer": layers[1]}], "corner_radius_nm": MM});
+    let reply = run(&mut s, ADD_TRACKS, route).unwrap();
+    assert_eq!(arcs(&s, &reply).iter().map(radius).collect::<Vec<_>>(), [MM]);
+    assert_eq!(reply["reduced_corners"], json!([]));
+}
+
+/// Shoved copper is checked against the finished arcs, so moving a track aside and rounding the
+/// route go together.
+#[test]
+fn a_rounded_route_moves_other_tracks_aside() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let old = run(&mut s, ADD_TRACKS, json!({"layer": layer, "points": [p(-58., -28.), p(-53., -28.)]})).unwrap();
+    let replacement = json!([{"track": old["track_ids"][0], "points": [p(-58., -28.), p(-55., -27.), p(-53., -28.)]}]);
+    let points = [p(-60., -30.), p(-50., -30.), p(-50., -20.)];
+    let route = json!({"layer": layer, "points": points, "replacements": replacement, "corner_radius_nm": 3 * MM});
+    let reply = run(&mut s, ADD_TRACKS, route).unwrap();
+    assert_eq!(arcs(&s, &reply).iter().map(radius).collect::<Vec<_>>(), [3 * MM]);
+}

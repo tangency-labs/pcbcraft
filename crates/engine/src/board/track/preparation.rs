@@ -4,7 +4,7 @@ use crate::board::transform::{ALIGN_FOOTPRINTS, alignment_candidate};
 use crate::board::{
     class_rules::{Context, NetRules},
     clearance::BoardGeometry,
-    teardrop,
+    round_corners, teardrop,
     view::BoardTarget,
     work::{Progress, Source},
 };
@@ -1281,6 +1281,32 @@ impl CopperEditJob {
         Ok(true)
     }
 
+    /// Round the corners of a new route that asks for a corner radius, before the candidate is
+    /// checked. The arcs join the added copper, and a segment that they use up leaves it.
+    /// Refused on a board with teardrops, as every arc edit is.
+    fn round_route(&mut self, candidate: Option<Project>) -> Result<Option<Project>, CommandError> {
+        let radius_nm = if self.command == ADD_TRACKS { self.params.get("corner_radius_nm").and_then(Value::as_i64) } else { None };
+        let (Some(radius_nm), Some(created), Some(sharp)) = (radius_nm, self.created.as_mut(), candidate.as_ref()) else { return Ok(candidate) };
+        if !sharp.board.teardrops.is_empty() {
+            return Err(CommandError::Unavailable(teardrop::UNSUPPORTED.into()));
+        }
+        let (rounded, corners) = round_corners::route::round_route(&self.context.source, sharp, &created.tracks, radius_nm)?;
+        created.tracks.retain(|id| !corners.removed.contains(id));
+        for (arc, arriving) in &corners.arcs {
+            self.added.insert(*arc);
+            // A refusal names the arc by the route vertex that it replaces.
+            if let Some(&(_, segment)) = self.route.get(arriving) {
+                self.route.insert(*arc, ("vertex", segment + 1));
+            }
+        }
+        for id in &corners.removed {
+            self.added.remove(id);
+            self.route.remove(id);
+        }
+        created.corners = Some(corners);
+        Ok(rounded.or(candidate))
+    }
+
     /// Shared native/browser phases use exactly the synchronous command's geometry and short policy.
     /// Added tracks and vias are refused first when they enter a footprint rule area forbidding them.
     /// A contact-preserving `pcb.move_items` builds and checks its candidate in one phase-0 step
@@ -1428,6 +1454,7 @@ impl CopperEditJob {
                 self.created = created;
                 self.added = added;
                 self.route = route;
+                let candidate = self.round_route(candidate)?;
                 self.report = report;
                 self.contact_check = contact_check;
                 self.replacement_origins = replacements;

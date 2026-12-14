@@ -2060,12 +2060,15 @@ pub(crate) struct CreatedCopper {
     tracks: Vec<Uuid>,
     vias: Vec<Uuid>,
     replacement_tracks: Vec<Uuid>,
+    /// What a requested corner radius did to the route.
+    corners: Option<super::round_corners::route::RouteCorners>,
 }
 
 impl CreatedCopper {
     /// Reply fields for the creating command: `track_ids`, `via_ids` and
     /// `replacement_track_ids` (each possibly empty) for a route, or `via_id` for a standalone
-    /// via.
+    /// via. A route with a corner radius adds `arc_ids` and `reduced_corners`, the corners that
+    /// got a smaller radius than the requested one, 0 for a sharp one.
     pub(crate) fn report(&self) -> serde_json::Map<String, Value> {
         let mut fields = serde_json::Map::new();
         if self.command == ADD_VIA {
@@ -2076,6 +2079,11 @@ impl CreatedCopper {
             fields.insert("track_ids".into(), json!(self.tracks));
             fields.insert("via_ids".into(), json!(self.vias));
             fields.insert("replacement_track_ids".into(), json!(self.replacement_tracks));
+            if let Some(corners) = &self.corners {
+                fields.insert("arc_ids".into(), json!(corners.arcs.iter().map(|(arc, _)| arc).collect::<Vec<_>>()));
+                let reduced = corners.reduced.iter().map(|(at, radius_nm)| json!({"at": at, "radius_nm": radius_nm}));
+                fields.insert("reduced_corners".into(), reduced.collect());
+            }
         }
         fields
     }
