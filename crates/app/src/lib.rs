@@ -545,6 +545,9 @@ pub struct PcbApp {
     /// What Cancel would restore while Preferences was open last frame: another dialog that took
     /// its place meanwhile cancels its draft instead of leaving it applied.
     preferences_cancel: Option<(Preferences, Preferences)>,
+    /// The running workers of Version History, which can outlive its dialog.
+    #[cfg(not(target_arch = "wasm32"))]
+    version_workers: project_versions::Workers,
     /// The BOM table's last choices, restored when it opens again in this session.
     bom_table: assembly_export::Table,
     #[cfg(not(target_arch = "wasm32"))]

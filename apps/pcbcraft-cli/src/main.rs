@@ -920,7 +920,12 @@ mod tests {
         let read =
             |result: &serde_json::Value| -> serde_json::Value { serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap() };
         let git = |arguments: &[&str]| {
-            let status = std::process::Command::new("git")
+            let mut command = std::process::Command::new("git");
+            // A repository named by the environment, as in a Git hook, is never touched.
+            for name in pcbcraft_storage::versions::REDIRECTING_ENVIRONMENT {
+                command.env_remove(name);
+            }
+            let status = command
                 .current_dir(&root)
                 .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "-c", "commit.gpgSign=false", "-c", "core.hooksPath="])
                 .args(["-c", "core.autocrlf=false"])

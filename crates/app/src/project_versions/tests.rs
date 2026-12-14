@@ -6,9 +6,14 @@ use std::path::Path;
 
 type App = Harness<'static, PcbApp>;
 
-/// Run Git in `folder` as a fixed author, whatever the machine's settings are.
+/// Run Git in `folder` as a fixed author, whatever the machine's settings are. A repository
+/// named by the environment, as in a Git hook, is never touched.
 fn git(folder: &Path, arguments: &[&str]) -> String {
-    let output = std::process::Command::new("git")
+    let mut command = std::process::Command::new("git");
+    for name in pcbcraft_storage::versions::REDIRECTING_ENVIRONMENT {
+        command.env_remove(name);
+    }
+    let output = command
         .current_dir(folder)
         .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "-c", "commit.gpgSign=false", "-c", "core.hooksPath="])
         .args(["-c", "core.autocrlf=false"])
@@ -141,4 +146,31 @@ fn a_restore_never_replaces_a_later_edit() {
     assert!(matches!(h.state().dialog, Dialog::None));
     assert!(!h.state().can_show_versions());
     assert!(run(&mut h, "file.versions", &json!({})).unwrap_err().contains("Save the project first"));
+}
+
+/// Workers that a closed dialog leaves behind are limited, so a repository on a stalled disk
+/// cannot collect them. A slot is free again as soon as one ends.
+#[test]
+fn left_behind_workers_are_limited() {
+    let ctx = egui::Context::default();
+    let workers = Workers::default();
+    let stalled: Vec<_> = (0..MAX_WORKERS)
+        .map(|_| {
+            let (release, wait) = mpsc::channel::<()>();
+            let pending = Pending::start(&workers, &ctx, move || wait.recv().map_err(|error| error.to_string())).unwrap();
+            drop(pending);
+            release
+        })
+        .collect();
+    assert!(Pending::start(&workers, &ctx, || Ok(())).unwrap_err().contains("still being read"));
+    for release in stalled {
+        release.send(()).unwrap();
+    }
+    for _ in 0..500 {
+        if workers.running() == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(Pending::start(&workers, &ctx, || Ok(())).is_ok());
 }

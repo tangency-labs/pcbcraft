@@ -18,6 +18,23 @@ use std::{
 
 /// The most versions one listing returns.
 pub const MAX_VERSIONS: usize = 1000;
+/// The entry file of project folders saved before [`ENTRY_POINT`] replaced it.
+const LEGACY_ENTRY_POINT: &str = "project.pc";
+/// Environment variables that point Git at another repository or change what a path argument
+/// means. Every command here runs without them, and tests that write repositories must too.
+pub const REDIRECTING_ENVIRONMENT: [&str; 11] = [
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+];
 /// Bytes of the version list that are read; far more than [`MAX_VERSIONS`] ordinary commits need.
 const MAX_LIST_BYTES: u64 = 16 * 1024 * 1024;
 /// Bytes of the file list of one version. The project folder can hold other files too.
@@ -63,9 +80,15 @@ pub struct History {
 }
 
 impl History {
-    /// Find the repository of a saved project: its folder, entry file or archive. Fails with the
-    /// reason when Git is not installed or the project is not in a repository.
+    /// Find the repository of a saved project: its folder, entry file or archive. The old entry
+    /// file still names its folder after a save replaced it. Fails with the reason when Git is
+    /// not installed or the project is not in a repository.
     pub fn open(project: &Path) -> Result<Self, String> {
+        let migrated = project.with_file_name(ENTRY_POINT);
+        let replaced = project.file_name().is_some_and(|name| name == LEGACY_ENTRY_POINT)
+            && matches!(fs::symlink_metadata(project), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            && migrated.is_file();
+        let project = if replaced { &migrated } else { project };
         let metadata = fs::metadata(project).map_err(|error| format!("Could not read {}: {error}", project.display()))?;
         let history = if metadata.is_dir() {
             Self { folder: project.to_path_buf(), stored: Stored::Folder }
@@ -107,12 +130,12 @@ impl History {
             // the folder, such as exports, do not make a version.
             Stored::Folder => arguments.extend([
                 ENTRY_POINT,
+                LEGACY_ENTRY_POINT,
                 "simulation.json",
                 "sheets",
                 "library",
                 "assets",
                 "variants",
-                "comments",
                 ":(glob)**/board.json",
                 ":(glob)**/instances.json",
             ]),
@@ -133,11 +156,12 @@ impl History {
         let missing = || "The project is not in this version.".to_owned();
         let listed = self.read_command(&["ls-tree", "-r", "-z", commit, "--", "."], MAX_TREE_BYTES)?;
         let wanted = |path: &str| match &self.stored {
-            Stored::Folder => is_document_path(path),
+            Stored::Folder => is_document_path(path) || path == LEGACY_ENTRY_POINT,
             Stored::Archive(name) => path == name,
         };
         let files: Vec<_> = parse_tree(&listed)?.into_iter().filter(|(path, _)| wanted(path)).collect();
-        if files.is_empty() || (self.stored == Stored::Folder && !files.iter().any(|(path, _)| path == ENTRY_POINT)) {
+        let has_entry = || files.iter().any(|(path, _)| path == ENTRY_POINT || path == LEGACY_ENTRY_POINT);
+        if files.is_empty() || (self.stored == Stored::Folder && !has_entry()) {
             return Err(missing());
         }
         if files.len() > MAX_DOCUMENTS {
@@ -225,7 +249,7 @@ impl History {
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::piped());
-        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE"] {
+        for name in REDIRECTING_ENVIRONMENT {
             command.env_remove(name);
         }
         #[cfg(windows)]

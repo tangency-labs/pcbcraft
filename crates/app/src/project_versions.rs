@@ -23,13 +23,32 @@ pub(super) const CLOSE: &str = "versions:close";
 /// Restores the chosen version.
 const RESTORE: &str = "versions:restore";
 
+/// Workers that may read repositories at once. Closing the dialog does not stop its workers, and
+/// each can hold a thread, a Git process and a project while a disk does not answer.
+const MAX_WORKERS: usize = 4;
+
+/// Counts the running workers of every dialog, open or closed: each holds a clone until it ends.
+#[derive(Debug, Default)]
+pub(crate) struct Workers(Arc<()>);
+
+impl Workers {
+    fn running(&self) -> usize {
+        Arc::strong_count(&self.0) - 1
+    }
+}
+
 /// A result that a worker sends once.
 #[derive(Debug)]
 struct Pending<T>(Receiver<Result<T, String>>);
 
 impl<T: Send + 'static> Pending<T> {
-    /// Run `work` on its own thread and repaint when it is done.
-    fn start(ctx: &egui::Context, work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<Self, String> {
+    /// Run `work` on its own thread and repaint when it is done. Refused while
+    /// [`MAX_WORKERS`] earlier ones still run.
+    fn start(workers: &Workers, ctx: &egui::Context, work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<Self, String> {
+        if workers.running() >= MAX_WORKERS {
+            return Err("The repository is still being read for earlier requests. Try again when its disk responds.".into());
+        }
+        let slot = Arc::clone(&workers.0);
         let (send, receive) = mpsc::sync_channel(1);
         let ctx = ctx.clone();
         std::thread::Builder::new()
@@ -37,6 +56,7 @@ impl<T: Send + 'static> Pending<T> {
             .spawn(move || {
                 // The dialog may be closed by now; then nobody needs the result.
                 let _ = send.send(work());
+                drop(slot);
                 ctx.request_repaint();
             })
             .map_err(|error| format!("Could not start reading the repository: {error}"))?;
@@ -75,16 +95,16 @@ pub(crate) struct Edit {
 
 impl Edit {
     /// Start listing the versions of the project saved at `path`.
-    fn open(path: PathBuf, ctx: &egui::Context) -> Result<Self, String> {
+    fn open(path: PathBuf, workers: &Workers, ctx: &egui::Context) -> Result<Self, String> {
         let source = path.clone();
-        let listing = Pending::start(ctx, move || History::open(&source)?.versions(MAX_VERSIONS))?;
+        let listing = Pending::start(workers, ctx, move || History::open(&source)?.versions(MAX_VERSIONS))?;
         Ok(Self { path, listing: Some(listing), listed: None, selected: None, restoring: None, error: None })
     }
 
     /// Read `commit` and prepare it as an edit of `current`.
-    fn restore(&mut self, commit: String, current: Arc<Project>, ctx: &egui::Context) -> Result<(), String> {
+    fn restore(&mut self, commit: String, current: Arc<Project>, workers: &Workers, ctx: &egui::Context) -> Result<(), String> {
         let (path, id) = (self.path.clone(), commit.clone());
-        let prepared = Pending::start(ctx, move || {
+        let prepared = Pending::start(workers, ctx, move || {
             let version = History::open(&path)?.read(&id)?;
             PreparedRestore::new(current, &version).map_err(|error| error.to_string())
         })?;
@@ -136,7 +156,7 @@ impl PcbApp {
     /// Open the dialog and start reading the list. Refused without a saved project.
     pub(super) fn show_versions(&mut self, ctx: &egui::Context) -> Result<(), String> {
         let path = self.versions_source().ok_or("Save the project first. Its versions come from the Git repository it is saved in.")?;
-        self.dialog = Dialog::Versions(Box::new(Edit::open(path, ctx)?));
+        self.dialog = Dialog::Versions(Box::new(Edit::open(path, &self.version_workers, ctx)?));
         Ok(())
     }
 
@@ -145,7 +165,7 @@ impl PcbApp {
         let current = self.session.snapshot().ok_or("No project is open.")?;
         self.show_versions(ctx)?;
         if let Dialog::Versions(edit) = &mut self.dialog {
-            edit.restore(commit.to_owned(), current, ctx)?;
+            edit.restore(commit.to_owned(), current, &self.version_workers, ctx)?;
         }
         Ok(())
     }
@@ -260,7 +280,7 @@ impl PcbApp {
         if restore
             && idle
             && let (Some(commit), Some(current)) = (edit.selected.clone(), self.session.snapshot())
-            && let Err(error) = edit.restore(commit, current, ctx)
+            && let Err(error) = edit.restore(commit, current, &self.version_workers, ctx)
         {
             edit.error = Some(error);
         }

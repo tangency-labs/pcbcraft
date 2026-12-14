@@ -3,9 +3,14 @@ use super::*;
 use pcbcraft_engine::{PLACE_RESISTOR, Session, persistence::encode_documents};
 use serde_json::json;
 
-/// Run Git in `folder` as a fixed author, whatever the machine's settings are.
+/// Run Git in `folder` as a fixed author, whatever the machine's settings are. A repository
+/// named by the environment, as in a Git hook, is never touched.
 fn git(folder: &Path, arguments: &[&str]) -> String {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    for name in REDIRECTING_ENVIRONMENT {
+        command.env_remove(name);
+    }
+    let output = command
         .current_dir(folder)
         .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"])
         .args(["-c", "core.hooksPath=", "-c", "core.autocrlf=false"])
@@ -90,6 +95,37 @@ fn committed_versions_are_listed_and_read() {
         assert_eq!(&encode_documents(history.read(id).unwrap()).unwrap(), documents);
     }
     assert_eq!(tree(dir.path()), before);
+}
+
+/// A folder committed with the old entry file is listed and read, also after a save replaced that
+/// file and the project is still named by it. A commit with both entry files is refused.
+#[test]
+fn versions_with_the_old_entry_file_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    let root = dir.path().join("board");
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Old"})).unwrap();
+    let saved = save(&session, &root, None);
+    let old = root.join("project.pc");
+    fs::rename(root.join(ENTRY_POINT), &old).unwrap();
+    let one = commit(dir.path(), "Old entry");
+    let history = History::open(&old).unwrap();
+    assert!(history.read(&one).unwrap().same_document(session.project().unwrap()));
+
+    fs::copy(&old, root.join(ENTRY_POINT)).unwrap();
+    let both = commit(dir.path(), "Both entries");
+    assert!(history.read(&both).unwrap_err().contains("both project.json and project.pc"));
+
+    fs::remove_file(&old).unwrap();
+    place(&mut session, 0);
+    save(&session, &root, Some(&saved));
+    let two = commit(dir.path(), "New entry");
+    let history = History::open(&old).unwrap();
+    assert_eq!(history, History::open(&root).unwrap());
+    let listed = history.versions(10).unwrap().versions;
+    assert_eq!(listed.iter().map(|version| version.commit.as_str()).collect::<Vec<_>>(), [two.as_str(), &both, &one]);
+    assert!(history.read(&two).unwrap().same_document(session.project().unwrap()));
 }
 
 /// An archive has versions too, next to other projects in the same folder.
