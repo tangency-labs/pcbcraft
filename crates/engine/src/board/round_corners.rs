@@ -838,7 +838,8 @@ fn check_room(tracks: &[Vec<Track>; 2], bends: &[[Corner; 2]], radius_nm: i64, n
 }
 
 /// Shorten every segment that ends at a planned corner to the arc's tangent point, and drop a
-/// segment the arcs consume entirely, see [`meeting_tolerance`]. Refuses the edit at the first segment whose corners need
+/// segment the arcs consume entirely, see [`meeting_tolerance`]; a piece longer than a quarter of the
+/// track's width always stays. Refuses the edit at the first segment whose corners need
 /// more of it than it has, naming the corner and the largest request that would fit there; for a
 /// pair that is the inner radius, so the outer corner's pitch is already taken off. Returns the
 /// remaining tracks, and by board index how much was left of each dropped segment. `name` words a
@@ -879,7 +880,9 @@ fn shorten(
                 .collect();
             return Err(does_not_fit(norm(vector(original.start, original.end)), &cuts, requested, &name(original)));
         }
-        if rest <= meeting {
+        // What is left between two arcs only goes while their round ends overlap well without it.
+        let short = if along < 0. { meeting } else { meeting.min((original.width_nm as f64 / 4.).max(MIN_REMAINING_NM)) };
+        if rest <= short {
             dropped.insert(index, if along < 0. { -rest } else { rest });
         }
     }
