@@ -85,8 +85,8 @@ impl From<&erc::hierarchy_pairing::Appearance> for Navigation {
 enum Waiver {
     /// Accept this finding with a reason.
     Add(FindingId),
-    /// Drop the waiver of this finding.
-    Remove(FindingId),
+    /// Drop the waiver of this finding, which has this reason.
+    Remove(FindingId, String),
 }
 
 /// One bounded display row uses an optional marker target for removal and sheet positions for navigation.
@@ -389,7 +389,7 @@ impl<'a> Rows<'a> {
     /// An accepted finding with its reason.
     fn waived(&self, Waived { id, reason, finding }: &Waived) -> Row {
         let row = self.finding(finding);
-        Row { target: None, summary: format!("Waived · {} · {reason}", row.summary), waiver: Some(Waiver::Remove(id.clone())), ..row }
+        Row { target: None, summary: format!("Waived · {}", row.summary), waiver: Some(Waiver::Remove(id.clone(), reason.clone())), ..row }
     }
 
     /// A waiver that does not apply. Its finding may be gone, so the key alone says what it was.
@@ -406,8 +406,8 @@ impl<'a> Rows<'a> {
             (Some(part), None) => format!("{part} · "),
             (None, _) => String::new(),
         };
-        let summary = format!("{status} · {subject}{rule} · {}", waiver.reason);
-        let waiver = Some(Waiver::Remove(waiver.finding.clone()));
+        let summary = format!("{status} · {subject}{rule}");
+        let waiver = Some(Waiver::Remove(waiver.finding.clone(), waiver.reason.clone()));
         Row { target: None, label: String::new(), summary, positions: Vec::new(), issue: None, waiver }
     }
 
@@ -618,7 +618,7 @@ impl PcbApp {
                         let Some(waiver) = waiver else { return };
                         let (name, action, id) = match waiver {
                             Waiver::Add(id) => ("Waive…", "waive", id),
-                            Waiver::Remove(id) => ("Remove waiver", "remove_waiver", id),
+                            Waiver::Remove(id, _) => ("Remove waiver", "remove_waiver", id),
                         };
                         if controls::named_button(ui, input.is_some(), name, waiver_target(action, id)).clicked() {
                             match (waiver, input, current_report) {
@@ -626,8 +626,12 @@ impl PcbApp {
                                     waive = Some(erc_waivers::Draft::new(source, report, id.clone(), summary.clone()));
                                 }
                                 (Waiver::Add(_), ..) => {}
-                                (Waiver::Remove(_), ..) => unwaive = Some(id.clone()),
+                                (Waiver::Remove(..), ..) => unwaive = Some(id.clone()),
                             }
+                        }
+                        if let Waiver::Remove(_, reason) = waiver {
+                            let label = egui::Label::new(shell::dim(reason.as_str())).truncate().show_tooltip_when_elided(false);
+                            ui.add(label).on_hover_text(reason.as_str());
                         }
                     });
                 }

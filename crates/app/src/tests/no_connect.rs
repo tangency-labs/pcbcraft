@@ -1227,7 +1227,8 @@ fn an_erc_finding_is_waived_with_a_reason_and_restored() {
     live_click(&mut h, "dialog:waive_erc_finding:waive");
     h.get_by_label("No-connect markers: 1 · Findings: 2");
     h.get_by_label("Waived: 1 · Stale waivers: 0");
-    h.get_by_label("Waived · J1 pin 2 · Unconnected pin · Spare pin");
+    h.get_by_label("Waived · J1 pin 2 · Unconnected pin");
+    h.get_by_label("Spare pin");
     h.get_by_label("Show J1 pin 2");
     assert_eq!(h.state().session.revision(), revision + 1);
 
@@ -1250,7 +1251,8 @@ fn an_erc_finding_is_waived_with_a_reason_and_restored() {
     click(&mut h, "Run again");
     h.run();
     h.get_by_label("Waived: 0 · Stale waivers: 1");
-    h.get_by_label("Waived finding no longer found · J1 pin 2 · Unconnected pin · Spare pin");
+    h.get_by_label("Waived finding no longer found · J1 pin 2 · Unconnected pin");
+    h.get_by_label("Spare pin");
 }
 
 /// Showing the dialog before any run says "Not run" and offers Run again.
