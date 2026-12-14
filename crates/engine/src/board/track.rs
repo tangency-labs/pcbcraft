@@ -1933,7 +1933,7 @@ pub(super) fn touched_pads(view: BoardView<'_>, moved: &BTreeSet<String>) -> BTr
         let on = |(land, contour): &&(Land, PadContour)| {
             land.layers.contains(&track.layer) && contour.overlaps_segment(end, end, track.width_nm as f64 / 2.)
         };
-        pads.iter().filter(on).map(|(land, _)| land.key.clone()).collect()
+        pads.iter().filter(on).map(|(land, _)| land.key.clone()).collect::<BTreeSet<_>>()
     };
     let ends = |track: &Track| [at(track, track.start), at(track, track.end)];
     view.tracks().iter().map(|track| (track.id, ends(track))).filter(|(_, ends)| ends.iter().any(|pads| !pads.is_empty())).collect()
