@@ -15,6 +15,8 @@ pub struct Zone {
     pub clearance_nm: Option<i64>,
     pub thermal_gap_nm: Option<i64>,
     pub spoke_width_nm: Option<i64>,
+    /// The fill's minimum thickness: KiCad removes copper narrower than this.
+    pub min_width_nm: Option<i64>,
     pub connection: ZoneConnection,
     pub remove_unconnected_islands: bool,
     /// Island removal mode 2: unconnected islands smaller than this many nm² are removed.
@@ -121,9 +123,6 @@ pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> R
         _ => return Err("unknown island removal mode"),
     };
     let mut omissions = Vec::new();
-    if node.child("min_thickness").is_some() {
-        omissions.push("minimum fill thickness left out");
-    }
     if fill.is_some_and(|f| f.child("smoothing").is_some() || f.child("radius").is_some()) {
         omissions.push("outline smoothing left out");
     }
@@ -139,6 +138,7 @@ pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> R
         clearance_nm: dimension(pads, "clearance")?,
         thermal_gap_nm: dimension(fill, "thermal_gap")?,
         spoke_width_nm: dimension(fill, "thermal_bridge_width")?,
+        min_width_nm: dimension(Some(node), "min_thickness")?,
         connection,
         remove_unconnected_islands,
         min_unconnected_island_area_nm2,
