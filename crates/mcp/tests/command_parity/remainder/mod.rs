@@ -117,11 +117,21 @@ fn execute(pair: &mut Pair, command: &str, [headless, live]: [&Value; 2]) -> [Va
 /// Require an observable one-revision edit, identical inspected state, and one-step Undo.
 fn check_edit(pair: &mut Pair, before: &Value, command: &str, [mut a, mut b]: [Value; 2], normalize: impl Fn(&Value, &Value) -> Value) -> Value {
     let (headless, live) = pair.call("project.inspect", json!({}));
-    if command == "pcb.create_board" {
-        assert!(!a["next"].is_null(), "headless {command} omitted next-step guidance");
+    let report = match command {
+        "pcb.create_board" => Some("next"),
+        "schematic.draw_wire" => Some("wire_changes"),
+        "pcb.add_zone" => Some("zone_id"),
+        _ => None,
+    };
+    if let Some(field) = report {
+        assert!(!a[field].is_null(), "headless {command} omitted {field}");
         assert_eq!(normalize(before, &a), normalize(before, &b), "reply after {command}");
-        a.as_object_mut().unwrap().remove("next");
-        b.as_object_mut().unwrap().remove("next");
+        for reply in [&mut a, &mut b] {
+            if field == "zone_id" {
+                assert_eq!(reply[field], reply["project"]["boards"][0]["zones"][0]["id"]);
+            }
+            reply.as_object_mut().unwrap().remove(field);
+        }
     }
     assert_eq!(a, headless.unwrap(), "headless reply after {command}");
     assert_eq!(b, live.unwrap(), "live reply after {command}");

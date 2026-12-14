@@ -438,6 +438,11 @@ impl Coverage {
                 Payload(field) => assert!(!reply[field].is_null(), "{id} did not return {field}"),
                 Read | PreparedClipboard { .. } => assert!(!reply.is_null(), "{id} returned no result"),
             }
+            match id {
+                "library.where_used" => assert_eq!(reply["instances"].as_array().map(Vec::len), Some(3)),
+                "pcb.inspect_layer_groups" => assert_eq!(reply["layer_groups"]["outer"].as_array().map(Vec::len), Some(2)),
+                _ => {}
+            }
             assert!(self.0.insert(id), "duplicate parity case: {id}");
         }
     }
@@ -489,6 +494,10 @@ fn schematic_cases(coverage: &mut Coverage) {
     let part = project.part_instance_addresses().next().unwrap();
     let unused_pin = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
     let symbols = json!({"symbols":[isolated],"wires":[]});
+    // All three placed resistors pin the same symbol revision.
+    let definition = &project.components().next().unwrap().definition;
+    let where_used = json!({"library":definition.library,"kind":"symbol","definition":definition.id,"definition_revision":definition.revision()});
+    coverage.run(&s, &[("library.where_used", Read, where_used)]);
     let land_pattern_check = json!({
         "library": "basic-components",
         "definition": "resistor-0603",
@@ -699,7 +708,14 @@ fn board_cases(coverage: &mut Coverage) {
     let state = seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2}));
     let board = &state["project"]["boards"][0]["id"];
     // Before any footprints are placed, the board has a well-defined empty accepted netlist.
-    coverage.run(&s, &[("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true}))]);
+    coverage.run(
+        &s,
+        &[
+            ("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true})),
+            ("pcb.inspect_layer_groups", Read, json!({"board":board})),
+            ("pcb.inspect_zone_fill", Read, json!({"board":board})),
+        ],
+    );
     let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
     let outline = &layers.iter().find(|l| l["purpose"] == "outline").unwrap()["id"];
     let copper = &layers.iter().find(|l| l["purpose"] == "copper").unwrap()["id"];
@@ -1234,7 +1250,6 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "library.preview_adoption",
             "library.preview_footprint_revision",
             "library.read_symbol",
-            "library.where_used",
             "nets.create_pair",
             "nets.inspect_appearance",
             "nets.remove_pair",
@@ -1256,9 +1271,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.export_assembly",
             "pcb.fanout_pads",
             "pcb.feature_catalog",
-            "pcb.inspect_layer_groups",
             "pcb.inspect_region",
-            "pcb.inspect_zone_fill",
             "pcb.measure_routes",
             "pcb.merge_tracks",
             "pcb.place_near_pad",
