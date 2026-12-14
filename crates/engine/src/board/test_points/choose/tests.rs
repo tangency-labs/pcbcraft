@@ -179,6 +179,34 @@ fn a_blocked_net_moves_the_pick_in_its_way() {
     assert_eq!(survey.pick(&[1, 2], &request).len(), 1);
 }
 
+/// A pick that moves can free a place for a net that had to go without, so that net is tried
+/// again and a second request finds nothing to add.
+#[test]
+fn a_moved_pick_makes_room_for_a_net_that_went_without() {
+    let net = |points: &[(i64, i64)]| Net {
+        candidates: points
+            .iter()
+            .map(|&(x_nm, y_nm)| Candidate {
+                target: Target::Via(uuid::Uuid::from_u128((x_nm * 1_000 + y_nm + 1) as u128)),
+                at: Point { x_nm, y_nm },
+                rank: Rank::Via,
+                land_nm: 1,
+            })
+            .collect(),
+        ..Net::default()
+    };
+    let nets = || BTreeMap::from([(1, net(&[(10, 10), (20, 0), (0, 0)])), (2, net(&[(11, 10), (40, 10), (0, 20)]))]);
+    let request = Request { purpose: Purpose::Assembly, side: Side::Front, per_net: 2, spacing_nm: 20, land_nm: 0, part_nm: 0, edge_nm: 0 };
+    let survey = Survey { nets: nets(), occupied: vec![] };
+    let picks = survey.pick(&[1, 2], &request);
+    let places: Vec<Point> = picks.iter().map(|pick| survey.candidate(*pick).unwrap().at).collect();
+    assert_eq!(picks.iter().filter(|pick| pick.net == 1).count(), 2, "{places:?}");
+    assert_eq!(picks.len(), 4);
+    assert!(places.iter().enumerate().all(|(index, at)| places[..index].iter().all(|other| !too_close(*at, *other, 20))));
+    let marked = Survey { nets: nets(), occupied: places };
+    assert!(marked.pick(&[1, 2], &request).is_empty());
+}
+
 /// A connector can have more nets than a fan-out filter takes, and the form names all of them.
 #[test]
 fn many_nets_can_be_named() {

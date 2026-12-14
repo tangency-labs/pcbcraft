@@ -285,29 +285,49 @@ impl Survey {
 
     /// Pick points until every net in `wanted` has `per_net`, as far as the spacing allows. Every
     /// net gets its first point before any gets a second, and nets with few candidates go first.
-    /// A net blocked only by one pick moves that pick to another candidate of its own net.
+    /// A net blocked only by one pick moves that pick to another candidate of its own net. The
+    /// place it leaves can serve a net that went without, so those are tried again after a move.
     fn pick(&self, wanted: &[usize], request: &Request) -> Vec<Pick> {
         let mut order: Vec<(usize, &Net)> = wanted.iter().filter_map(|id| Some((*id, self.nets.get(id)?))).collect();
         order.sort_by_key(|(id, net)| (net.candidates.len(), *id));
         let mut picks: Vec<Pick> = Vec::new();
+        let mut moved = false;
         let mut reached: BTreeMap<usize, usize> = order.iter().map(|(id, net)| (*id, net.kept)).collect();
         for round in 0..request.per_net {
             for (id, _) in &order {
                 // The count stays below the round once a net runs out, so it is not searched again.
                 let Some(count) = reached.get_mut(id).filter(|count| **count == round) else { continue };
-                if let Some(candidate) = self.free(&picks, *id, request.spacing_nm) {
-                    picks.push(Pick { net: *id, candidate });
+                if let Some(displaced) = self.serve(&mut picks, *id, request.spacing_nm) {
                     *count += 1;
-                } else if let Some((blocker, moved, candidate)) = self.make_room(&picks, *id, request.spacing_nm) {
-                    if let Some(pick) = picks.get_mut(blocker) {
-                        pick.candidate = moved;
-                    }
-                    picks.push(Pick { net: *id, candidate });
+                    moved |= displaced;
+                }
+            }
+        }
+        // Only a move opens a place. Each further pass needs a point from the one before, so this ends.
+        while std::mem::take(&mut moved) {
+            for (id, _) in &order {
+                let Some(count) = reached.get_mut(id).filter(|count| **count < request.per_net) else { continue };
+                if self.serve(&mut picks, *id, request.spacing_nm).is_some() {
                     *count += 1;
+                    // The net may lack more points, so it gets another pass.
+                    moved = true;
                 }
             }
         }
         picks
+    }
+
+    /// Add a point for `net`, moving one pick out of its way when no candidate is free. Returns
+    /// whether a pick moved, or `None` when the net cannot get a point.
+    fn serve(&self, picks: &mut Vec<Pick>, net: usize, spacing_nm: i64) -> Option<bool> {
+        if let Some(candidate) = self.free(picks, net, spacing_nm) {
+            picks.push(Pick { net, candidate });
+            return Some(false);
+        }
+        let (blocker, moved, candidate) = self.make_room(picks, net, spacing_nm)?;
+        picks.get_mut(blocker)?.candidate = moved;
+        picks.push(Pick { net, candidate });
+        Some(true)
     }
 
     /// The best candidate of `net` that keeps the spacing to every mark and pick.
