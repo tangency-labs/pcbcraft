@@ -98,6 +98,54 @@ fn reroute(session: &mut Session, layer: Uuid, width_nm: i64, points: &[Point], 
     result["loop_removal"].clone()
 }
 
+/// A two-tail split costs one slot. Its internal via must survive if the split cannot fit.
+#[test]
+fn split_and_internal_via_removal_are_atomic_at_track_limit() {
+    for free in [0usize, 1] {
+        let (mut s, front, _) = blank_two_layer_board();
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 0), at(20 * MM, 0)]);
+        let original = all_tracks(&s)[0];
+        s.apply(ADD_VIA, &json!({"board": board(&s), "at": at(10 * MM, 0), "expected_revision": s.revision()})).unwrap();
+        let via = all_vias(&s)[0];
+        let points = detour(at(4 * MM, 0), at(16 * MM, 0), 4 * MM);
+        let mut project = s.project().unwrap().clone();
+        let tracks = &mut std::sync::Arc::make_mut(&mut project.board).tracks;
+        for i in 0..MAX_TRACKS - 4 - free {
+            let x = (i % 256) as i64 * 2 * MM;
+            let y = (i / 256) as i64 * MM + 20 * MM;
+            tracks.push(Track {
+                id: Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | i as u128),
+                layer: front,
+                width_nm: DEFAULT_WIDTH_NM,
+                start: at(x, y),
+                end: at(x + MM, y),
+                locked: false,
+            });
+        }
+        tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(std::sync::Arc::new(project));
+        assert_eq!(all_tracks(&s).len() + 3, MAX_TRACKS - free);
+        let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &points, false);
+        let after = all_tracks(&s);
+        assert_eq!(after.len(), MAX_TRACKS);
+        assert_eq!(report["added_tracks"].as_array().unwrap().len(), 3);
+        assert_eq!(report["changed"], free == 1);
+        if free == 0 {
+            assert!(after.contains(&original));
+            assert_eq!(all_vias(&s), vec![via]);
+            assert_eq!(report["removed_tracks"], json!([]));
+            assert_eq!(report["removed_vias"], json!([]));
+            assert_eq!(report["split_tracks"], json!([]));
+        } else {
+            assert!(!after.contains(&original));
+            assert!(all_vias(&s).is_empty());
+            assert_eq!(report["removed_tracks"], json!([original]));
+            assert_eq!(report["removed_vias"], json!([via]));
+            assert_eq!(report["split_tracks"][0]["kept_tracks"].as_array().unwrap().len(), 2);
+        }
+    }
+}
+
 /// Done test: routing a new path parallel to an old one removes the old redundant segments
 /// in the same undo step, keeps pad connectivity unchanged, and survives save/reopen.
 #[test]

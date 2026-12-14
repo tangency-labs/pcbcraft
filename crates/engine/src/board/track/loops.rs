@@ -212,6 +212,7 @@ async fn remove_redundant_loops_async(
     let mut member_steps = 0usize;
     let mut pours = PourScan::new(candidate.board.zones.len());
     let mut accepted_split_tails: Vec<AcceptedSplitTail> = Vec::new();
+    let mut projected_track_count = n_tracks;
 
     for (island_idx, island) in members.iter().enumerate() {
         member_steps = member_steps.saturating_add(1);
@@ -292,9 +293,24 @@ async fn remove_redundant_loops_async(
             remove_vias,
         };
         let outcome = ctx.solve_async().await?;
-        // Deliberately conservative: record planned split tails before the post-loop `MAX_TRACKS`
-        // materialization check and keep earlier islands' pre-removal copper in the external scan,
-        // so later islands can never publish a short even if `MAX_TRACKS` skips an earlier split.
+        // Reserve the entire island before publishing any tails or dependent removals. Whole
+        // deletions free slots; each split reuses its original slot for the first tail.
+        let mut island_count = projected_track_count.saturating_sub(outcome.removed_tracks.len());
+        for split in &outcome.planned_splits {
+            member_steps = member_steps.saturating_add(1);
+            if member_steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            island_count = island_count.saturating_add(split.tail_spans.len().saturating_sub(1));
+        }
+        if island_count > MAX_TRACKS {
+            extend_set_async(&mut kept_narrower, outcome.initial_kept_narrower).await;
+            extend_set_async(&mut kept_locked, outcome.initial_kept_locked).await;
+            extend_set_async(&mut kept_vias, outcome.initial_kept_vias).await;
+            continue;
+        }
+        projected_track_count = island_count;
+        // The external scan conservatively also checks earlier islands' original copper.
         if island_idx + 1 < members.len() && !outcome.planned_splits.is_empty() {
             for split in &outcome.planned_splits {
                 member_steps = member_steps.saturating_add(1);
@@ -321,7 +337,6 @@ async fn remove_redundant_loops_async(
         extend_set_async(&mut kept_vias, outcome.kept_vias).await;
     }
 
-    let mut projected_track_count = candidate.board.tracks.len().saturating_sub(removed_tracks.len());
     let mut added_split_tracks: Vec<Track> = Vec::new();
     let mut split_tracks_map: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
     let mut split_origins: BTreeMap<Uuid, Uuid> = BTreeMap::new();
@@ -331,10 +346,6 @@ async fn remove_redundant_loops_async(
         materialize_steps = materialize_steps.saturating_add(1);
         if materialize_steps.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
-        }
-        let extra = split.tail_spans.len().saturating_sub(1);
-        if projected_track_count.saturating_add(extra) > MAX_TRACKS {
-            continue;
         }
         let mut kept_ids = Vec::with_capacity(split.tail_spans.len());
         for (start, end) in split.tail_spans {
@@ -358,7 +369,6 @@ async fn remove_redundant_loops_async(
         sort_uuids_async(&mut kept_ids, &mut materialize_steps).await;
         removed_tracks.insert(split.original.id);
         split_tracks_map.insert(split.original.id, kept_ids);
-        projected_track_count = projected_track_count.saturating_add(extra);
     }
 
     // A teardrop on a split old track follows the surviving tail that still ends at its via;
