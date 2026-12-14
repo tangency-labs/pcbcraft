@@ -48,9 +48,14 @@ and package choice.
   selected part variants. Models with a library-relative asset keep that asset
   and their transforms. Path-only models are omitted because they have no
   portable reference. Decoding rejects blocks that contain model source paths.
+  When the destination already pins the same footprint revision, insertion
+  reuses that definition, including its local model references, only if applying
+  these same omissions gives an exact match. Other differences are conflicts.
 - Copied child sheets keep their page settings, sheet parameters, graphical
   buses and bus entries. Even a sheet containing only a bus can be saved.
-  Insertion does not replace the destination parent's settings.
+  A selection exposing a port also keeps the source sheet's page and sheet
+  parameters on its new child, so a port such as `${TITLE}` can still use the
+  captured title. Insertion does not replace the destination parent's settings.
 - Capturing never mutates the source project, revision or undo history, and is
   available in `--read-only` headless sessions.
 

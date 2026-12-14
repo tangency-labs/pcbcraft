@@ -1753,8 +1753,13 @@ fn capture_strips_and_decode_rejects_footprint_body_model_source_paths() {
         .execute(CAPTURE, &json!({"name":"Back","sheet":root.id(),"items":{"symbols":[symbols[1].0],"wires":[]},"expected_revision":revision}))
         .unwrap();
     let text = block["block"].as_str().unwrap();
-    let different = text.replace("750000", "850000");
-    assert_ne!(different, text);
+    let mut changed: Value = serde_json::from_str(text).unwrap();
+    let documents = changed["documents"].as_object_mut().unwrap();
+    let (_, footprint) = documents.iter_mut().find(|(path, _)| path.starts_with("library/footprints/")).unwrap();
+    let mut definition: Value = serde_json::from_str(footprint.as_str().unwrap()).unwrap();
+    definition["imported_body_models"][0]["opacity_ppm"] = json!(850_000);
+    *footprint = json!(serde_json::to_string(&definition).unwrap());
+    let different = serde_json::to_string(&changed).unwrap();
     for dry_run in [true, false] {
         let mut args = json!({"sheet":root.id(),"text":different,"x_nm":72*GRID_NM,"y_nm":0,"expected_revision":revision,"dry_run":dry_run});
         let err = source.execute(INSERT, &args).unwrap_err();
