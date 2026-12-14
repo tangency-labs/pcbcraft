@@ -76,6 +76,8 @@ pub(super) enum Item {
         output: Option<String>,
     },
     Plan(Vec<(String, String)>),
+    /// A confirmed local edit, distinct from messages supplied by the agent.
+    Edit(String),
     Notice(String),
 }
 
@@ -672,7 +674,7 @@ impl Chat {
     /// Add an item, dropping the oldest beyond the limit.
     pub(super) fn push(&mut self, mut item: Item) {
         // Notices carry agent and endpoint messages; they are bounded like replies.
-        if let Item::Notice(text) | Item::User(text) = &mut item {
+        if let Item::Notice(text) | Item::Edit(text) | Item::User(text) = &mut item {
             let (part, short) = capped(text, MAX_TEXT);
             if short {
                 *text = format!("{part}…");
