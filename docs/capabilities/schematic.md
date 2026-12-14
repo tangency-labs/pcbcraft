@@ -71,6 +71,8 @@
   cut relocation, stable cached previews and pan/zoom.
 - A read-only list of nets that cross sheets, with pages and how each arrives (Net Inspector
   **Across sheets**, `nets.sheet_overview`).
+- Optional [page references](../schematic/page-references.md) beside global labels, hierarchical
+  labels and sheet pins, on the canvas and as links in the project PDF.
 - A read-only, paged list of one sheet's items, optionally only those in a rectangle and of chosen
   kinds, each as project inspection reports it (`schematic.inspect_sheet`; see
   [sheet inspection](../automation/board-commands.md#sheet-inspection)).

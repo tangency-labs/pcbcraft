@@ -35,6 +35,7 @@ pub mod netlist;
 pub mod nets;
 pub mod no_connect;
 pub mod package_completion;
+pub mod page_references;
 pub mod parameters;
 pub mod part_authoring;
 pub mod part_groups;
@@ -56,7 +57,10 @@ pub mod sheets;
 pub mod simulation_setup;
 pub mod wire;
 pub use board::assembly::EXPORT_ASSEMBLY;
-pub use board::assembly::bom::{BOM, EXPORT_BOM};
+pub use board::assembly::bom::{
+    BOM, EXPORT_BOM,
+    compare::{COMPARE_BOM, Comparison as BomComparison},
+};
 pub use board::assembly::variants::{
     CREATE_VARIANT, DELETE_VARIANT, INSPECT_VARIANTS, RENAME_VARIANT, SET_VARIANT_OVERRIDES, SET_VARIANT_POPULATION, SET_VARIANT_SUBSTITUTION,
 };
@@ -223,6 +227,8 @@ enum ParamKind {
     ExternalText,
     /// A netlist document's text, bounded before it is parsed.
     NetlistText,
+    /// The text of a BOM file saved earlier.
+    BomText,
     /// A KiCad schematic file's text, bounded so every transport can carry it.
     KicadSchematicText,
     ClipboardUnits,
@@ -365,6 +371,8 @@ enum ParamKind {
     PageOffset,
     /// Records per page of a paged reply.
     PageLimit,
+    /// Places listed at one label by page references.
+    PageReferenceLimit,
     /// Serialized byte budget of one page's records.
     PageBytes,
     /// A board box `{min_x_nm, min_y_nm, max_x_nm, max_y_nm}` that selects fill islands.
@@ -617,6 +625,9 @@ impl ParamKind {
             Self::NetlistText => {
                 json!({"type":"string","maxLength":netlist::compare::MAX_TEXT_BYTES,"description":"Netlist JSON text, at most 8 MiB when encoded as UTF-8."})
             }
+            Self::BomText => {
+                json!({"type":"string","maxLength":board::assembly::bom::compare::MAX_TEXT_BYTES,"description":"CSV or TSV text of a saved BOM, at most 8 MiB when encoded as UTF-8."})
+            }
             Self::KicadSchematicText => json!({"type":"string","maxLength":kicad_import::MAX_TEXT_BYTES,
                 "description":"A .kicad_sch file's text, at most 8 MiB when encoded as UTF-8."}),
             Self::ClipboardUnits => json!({"type":"string","enum":["mm","mil"]}),
@@ -738,6 +749,7 @@ impl ParamKind {
             }
             Self::PageOffset => json!({"type":"integer","minimum":0,"maximum":u32::MAX}),
             Self::PageLimit => json!({"type":"integer","minimum":1,"maximum":board::region::MAX_LIMIT}),
+            Self::PageReferenceLimit => json!({"type":"integer","minimum":page_references::LIMITS.start(),"maximum":page_references::LIMITS.end()}),
             Self::PageBytes => json!({"type":"integer","minimum":board::region::MIN_MAX_BYTES,"maximum":board::region::MAX_MAX_BYTES}),
             Self::ZoneIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":Self::DrawingId.schema()})
@@ -1115,7 +1127,8 @@ impl ParamKind {
             Self::ClipboardUnits if serde_json::from_value::<clipboard_text::CoordinateUnits>(value.clone()).is_ok() => Ok(()),
             Self::ExternalText => Err("must be UTF-8 text of at most 64 KiB"),
             Self::NetlistText if value.as_str().is_some_and(|s| s.len() <= netlist::compare::MAX_TEXT_BYTES) => Ok(()),
-            Self::NetlistText => Err("must be UTF-8 text of at most 8 MiB"),
+            Self::BomText if value.as_str().is_some_and(|s| s.len() <= board::assembly::bom::compare::MAX_TEXT_BYTES) => Ok(()),
+            Self::NetlistText | Self::BomText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::KicadSchematicText if value.as_str().is_some_and(|s| s.len() <= kicad_import::MAX_TEXT_BYTES) => Ok(()),
             Self::KicadSchematicText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::ClipboardUnits => Err("must be mm or mil"),
@@ -1530,6 +1543,8 @@ impl ParamKind {
             Self::FillRegion => board::fill::inspect::parse_region(value).map(|_| ()),
             Self::FillPointLimit if value.as_u64().is_some_and(|n| (1..=board::fill::inspect::MAX_POINTS as u64).contains(&n)) => Ok(()),
             Self::FillPointLimit => Err("must be a whole number of boundary vertices from 1 to 65536"),
+            Self::PageReferenceLimit if value.as_u64().and_then(|n| u8::try_from(n).ok()).is_some_and(|n| page_references::LIMITS.contains(&n)) => Ok(()),
+            Self::PageReferenceLimit => Err("must be a whole number from 1 to 20"),
             Self::RouteQualityLimit if value.as_u64().is_some_and(|n| (1..=board::route_quality::MAX_LIMIT as u64).contains(&n)) => Ok(()),
             Self::RouteQualityLimit => Err("must be a whole number from 1 to 500"),
             Self::ArcTracks => {
@@ -2266,7 +2281,7 @@ pub const PLACE_FOOTPRINT: &str = "pcb.place_footprint";
 pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS};
 pub use board::back_annotation::PREVIEW_REFERENCE_RENAME;
 pub use board::near::PLACE_NEAR_PAD;
-pub use board::transform::{ALIGN_FOOTPRINTS, ALIGN_MODES, AlignMode};
+pub use board::transform::{ALIGN_FOOTPRINTS, ALIGN_MODES, AlignMode, SWAP_FOOTPRINTS};
 pub use board::update::INITIALIZE_BASELINE as INITIALIZE_UPDATE_BASELINE;
 pub use board::update::{APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE};
 pub use library::sources::APPLY_FOOTPRINT_REVISION;
@@ -4998,6 +5013,22 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: SWAP_FOOTPRINTS,
+        title: "Swap Footprints",
+        summary: "Exchange the position, rotation and side of two placed footprints. Track ends follow the moving pads as in an ordinary move; edits that join two nets or move a locked footprint are refused, and courtyard overlaps with neighbours are reported as warnings. One undo step.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param {
+                required: true,
+                name: "footprints",
+                summary: "The two placed footprint IDs from board inspection",
+                kind: ParamKind::FootprintIds,
+            },
+            MOVE_DRY_RUN,
+        ],
+    },
+    Command {
         id: SET_RULES,
         title: "Set Board Rules",
         summary: "Replace board defaults in one undo step; null restores built-in defaults. Preferences must satisfy hard limits.",
@@ -5772,6 +5803,27 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: page_references::SET,
+        title: "Set Page References",
+        summary: "Show or hide page references beside global labels, hierarchical labels and sheet pins, on screen and in the schematic PDF. A global label lists the pages, with their frame zones, of the labels and power symbols of the same name on other sheets; a hierarchical label and its sheet pin list each other. The text is read from the current sheets and is never stored. One undo step.",
+        params: &[
+            EXPECTED_REVISION,
+            Param { name: "show", required: true, summary: "Show the references; false hides them", kind: ParamKind::Flag },
+            Param {
+                name: "limit",
+                required: false,
+                summary: "Most places listed at one label, 1–20; the rest are counted. Default: the current number, or 5",
+                kind: ParamKind::PageReferenceLimit,
+            },
+        ],
+    },
+    Command {
+        id: page_references::LIST,
+        title: "List Page References",
+        summary: "List the global labels, hierarchical labels and sheet pins whose signal appears on another sheet, with the page and frame zone of each place and a count of those beyond the limit. Works whether or not the references are shown.",
+        params: &[Param { required: false, summary: "Only this sheet UUID's labels; default every sheet", ..sheets::SHEET }],
+    },
+    Command {
         id: INSPECT_VARIANTS,
         title: "Inspect Assembly Variants",
         summary: "List the project's assembly variants. Edits nothing. Each has its ID, name, each choice with the part's current reference (null when the part was deleted) and the stale component IDs that refuse the variant's export.",
@@ -5779,6 +5831,7 @@ const CATALOG: &[Command] = &[
     },
     board::assembly::bom::BOM_COMMAND,
     board::assembly::bom::EXPORT_COMMAND,
+    board::assembly::bom::compare::COMMAND,
     board::assembly::drawing::COMMAND,
     Command {
         id: EXPORT_FABRICATION,
@@ -6546,6 +6599,10 @@ pub struct Project {
     pin_functions: Arc<pin_functions::Selections>,
     /// Derived index of each placed component unit to its symbol ID.
     units: Arc<BTreeMap<(u64, String), u64>>,
+    /// Whether labels show the other pages of their signals; none while they do not.
+    page_reference_settings: Option<page_references::Settings>,
+    /// The page references last read, shared by snapshots and checked against their records.
+    page_references: Arc<std::sync::Mutex<Option<page_references::Cached>>>,
     /// Unplaced package choices are project-owned while no physical board exists.
     schematic_packages: Arc<board::assignment::SchematicPackages>,
     board: Arc<Board>,
@@ -7387,6 +7444,8 @@ impl Session {
             | nets::intent::SET
             | nets::intent::INSPECT
             | nets::SHEET_OVERVIEW
+            | page_references::SET
+            | page_references::LIST
             | net_labels::bus::INSPECT
             | nets::SET_APPEARANCE
             | nets::SET_PROPERTIES
@@ -7457,6 +7516,7 @@ impl Session {
             | part_instances::model_storage::SET_MODEL_STORAGE
             | BOM
             | EXPORT_BOM
+            | COMPARE_BOM
             | PREVIEW_ASSEMBLY_PROFILE
             | ADOPT_ASSEMBLY_PROFILE
             | SET_SILKSCREEN
@@ -7470,6 +7530,7 @@ impl Session {
             | board::artwork_import::IMPORT_ARTWORK
             | SET_OUTLINE_DIMENSION
             | ALIGN_FOOTPRINTS
+            | SWAP_FOOTPRINTS
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
             | REFILL_ZONES
@@ -7657,6 +7718,7 @@ impl Session {
             });
             if !p.net_classes.definitions.is_empty() { inspected["net_classes"] = json!(p.net_classes()); }
             if !p.model_storage.is_default() { inspected["model_storage"] = p.model_storage.inspect(); }
+            if let Some(settings) = p.page_reference_settings { inspected["page_references"] = json!(settings); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
             if !p.simulation_setups.is_empty() { inspected["simulation_setups"] = json!(p.simulation_setups.as_ref()); }
@@ -7897,6 +7959,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.bom_report(id, params);
         }
+        if id == COMPARE_BOM {
+            self.validate_project_command(id, params)?;
+            return self.bom_changes(params);
+        }
         if id == INSPECT_LAYER_GROUPS {
             self.validate_project_command(id, params)?;
             let setup = self.open_project()?.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
@@ -7945,6 +8011,10 @@ impl Session {
         if id == schematic::sheet_inspect::INSPECT_SHEET {
             self.validate_project_command(id, params)?;
             return self.sheet_query(params);
+        }
+        if id == page_references::LIST {
+            self.validate_project_command(id, params)?;
+            return self.page_references_query(params);
         }
         if id == nets::SHEET_OVERVIEW {
             self.validate_project_command(id, params)?;
@@ -8362,6 +8432,7 @@ impl Session {
                 let (planned, placement) = self.placed_near_pad(params)?;
                 (planned, Some(placement))
             }
+            SWAP_FOOTPRINTS => (self.swapped_footprints(params)?, None),
             _ => (self.aligned_footprints(params)?, None),
         };
         let Some(next) = planned.next else {
@@ -8756,6 +8827,7 @@ impl Session {
                 | board::artwork_import::IMPORT_ARTWORK
                 | SET_OUTLINE_DIMENSION
                 | ALIGN_FOOTPRINTS
+                | SWAP_FOOTPRINTS
                 | CHECK_DESIGN
                 | CHECK_ASSEMBLY
                 | REFILL_ZONES
@@ -8868,6 +8940,8 @@ impl Session {
                 | nets::intent::SET
                 | nets::intent::INSPECT
                 | nets::SHEET_OVERVIEW
+                | page_references::SET
+                | page_references::LIST
                 | net_labels::bus::INSPECT
                 | buses::DRAW
                 | buses::SET
@@ -8988,6 +9062,8 @@ impl Session {
                     components: Arc::default(),
                     pin_functions: Arc::default(),
                     units: Arc::default(),
+                    page_reference_settings: None,
+                    page_references: Arc::default(),
                     schematic_packages: Arc::default(),
                     board: Arc::new(Board::for_new_project(params["create_board"].as_bool().unwrap_or(false))?),
                     named_graph: Arc::default(),
@@ -9050,6 +9126,10 @@ impl Session {
             }
             net_labels::bus::INSPECT => {
                 self.inspect_bus_members(params)?;
+            }
+            page_references::SET => self.set_page_references(params)?,
+            page_references::LIST => {
+                self.page_references_query(params)?;
             }
             nets::SHEET_OVERVIEW => {
                 self.sheet_overview_query(params)?;
@@ -9257,6 +9337,9 @@ impl Session {
             BOM | EXPORT_BOM => {
                 self.bom_report(id, params)?;
             }
+            COMPARE_BOM => {
+                self.bom_changes(params)?;
+            }
             ADOPT_ASSEMBLY_PROFILE => self.adopt_assembly_profile(params)?,
             PREVIEW_ASSEMBLY_PROFILE => return Err(CommandError::Unavailable("Use execute for an assembly profile preview.".into())),
             SET_SILKSCREEN => self.set_silkscreen(params)?,
@@ -9280,6 +9363,9 @@ impl Session {
             }
             ALIGN_FOOTPRINTS => {
                 self.align_footprints(params)?;
+            }
+            SWAP_FOOTPRINTS => {
+                self.swap_footprints(params)?;
             }
             CHECK_DESIGN => self.validate_design_check(params)?,
             board::reference_check::CHECK => {
@@ -9489,6 +9575,7 @@ impl Session {
                 simulation_source: None,
                 part: None,
                 no_connects: BTreeMap::new(),
+                alternates: Vec::new(),
             }
         };
         let component_id = component.ordinal;
@@ -10377,7 +10464,7 @@ impl Session {
         }
         let mut candidate = (*after.board).clone();
         candidate.drawings = before.board.drawings.clone();
-        candidate.outline = before.board.outline.clone();
+        candidate.outline = before.board.outline;
         Self::board_changed_beyond_reference_intent(&before.board, &Arc::new(candidate))
     }
 
@@ -10647,10 +10734,10 @@ fn returns_created_ids(id: &str) -> bool {
 }
 
 /// Whether `id` with `params` is a footprint move whose result names the tracks it drags:
-/// `pcb.set_footprint_transform`, `pcb.place_near_pad`, and `pcb.align_footprints` except set-pitch distribution,
+/// `pcb.set_footprint_transform`, `pcb.place_near_pad`, `pcb.swap_footprints`, and `pcb.align_footprints` except set-pitch distribution,
 /// which runs through the prepared copper path and answers like other copper edits.
 pub fn reports_dragged_tracks(id: &str, params: &Value) -> bool {
-    matches!(id, SET_FOOTPRINT_TRANSFORM | PLACE_NEAR_PAD)
+    matches!(id, SET_FOOTPRINT_TRANSFORM | PLACE_NEAR_PAD | SWAP_FOOTPRINTS)
         || (id == ALIGN_FOOTPRINTS && !board::track::preparation::can_prepare_copper_edit(id, params))
 }
 
