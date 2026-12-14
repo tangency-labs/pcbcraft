@@ -20,6 +20,8 @@ Each capacitor has at most one tie. Nothing is tied automatically.
 2. Choose **Layout › Modify › Decoupling…**.
 3. Choose the **Part**. With one capacitor, **Pins** shows the pins that share a net with it. The
    supply pins are chosen already. With several capacitors, each one gets the supply pins on its own net.
+   Ground pins are not chosen: ground is the net named as one, such as `GND`, `AGND` or `VSS`, or
+   the net with the most pins when no name tells them apart.
 4. Enter a **Max distance**, or leave it blank to use the **Default distance**, which applies to
    every tie in the project without its own.
    **Mixed** means that the capacitors have different distances. They keep them unless you enter a

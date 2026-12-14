@@ -233,7 +233,7 @@ impl PcbApp {
                 {
                     let name = project.components().find(|component| component.id() == *part).map(|component| component.reference().to_owned());
                     if let Some(reference) = name {
-                        let pin = |number: &String| decoupling::PinChoice { number: number.clone(), name: None, supply: true, larger_net: false };
+                        let pin = |number: &String| decoupling::PinChoice { number: number.clone(), name: None, supply: true, ground: false };
                         choices.push(Choice { part: part.clone(), reference, pins: pins.iter().map(pin).collect() });
                     }
                 }

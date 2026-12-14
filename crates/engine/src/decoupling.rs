@@ -151,15 +151,15 @@ pub struct PinChoice {
     pub name: Option<String>,
     /// Whether the pin takes supply power, by its selected function.
     pub supply: bool,
-    /// Whether it is on the larger of the capacitor's nets, usually the ground.
-    pub larger_net: bool,
+    /// Whether it is on the capacitor's ground net.
+    pub ground: bool,
 }
 
 impl Choice {
-    /// The pins to offer first: the supply pins off the larger net, or every pin off it when
+    /// The pins to offer first: the supply pins off the ground net, or every pin off it when
     /// none is marked as a supply.
     pub fn suggested(&self) -> Vec<String> {
-        let pins = || self.pins.iter().filter(|pin| !pin.larger_net);
+        let pins = || self.pins.iter().filter(|pin| !pin.ground);
         let any = pins().any(|pin| pin.supply);
         pins().filter(|pin| pin.supply || !any).map(|pin| pin.number.clone()).collect()
     }
@@ -171,10 +171,16 @@ pub fn is_capacitor(project: &Project, component: &str) -> bool {
     part.is_some_and(|part| part.definition.reference_prefix() == "C" || project.decoupling.tie(part.ordinal).is_some())
 }
 
+/// Whether a net's name says that it is a ground, such as `GND`, `AGND`, `GND_USB` or `VSS`.
+fn is_ground_name(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.contains("GND") || name.starts_with("VSS") || matches!(name.as_str(), "0" | "0V" | "GROUND" | "EARTH")
+}
+
 /// For each of `capacitors`, the parts whose pins it could serve, by reference. These are the
 /// parts, other than capacitors and power symbols, with a pin on one of its nets. A part that is
-/// only on the net with the most terminals is left out when there is another net: between a
-/// supply and ground that net is the ground. An unknown ID gets an empty list.
+/// only on the capacitor's ground net is left out. Ground is the net named as one, or the net with
+/// the most terminals when no name tells them apart. An unknown ID gets an empty list.
 pub fn choices(project: &Project, capacitors: &[String]) -> Vec<Vec<Choice>> {
     let connectivity = project.electrical_connectivity();
     let wanted: BTreeMap<u64, usize> = capacitors.iter().enumerate().filter_map(|(index, id)| Some((parse_id(id, "component-")?, index))).collect();
@@ -186,17 +192,21 @@ pub fn choices(project: &Project, capacitors: &[String]) -> Vec<Vec<Choice>> {
         }
     }
     let part_choices = |nets: &BTreeSet<usize>| {
-        let larger = nets.iter().copied().max_by_key(|net| connectivity.nets[*net].len()).filter(|_| nets.len() > 1);
-        // Each part's pins on these nets, with whether the net is the larger one.
+        let named = |net: &usize| connectivity.names.get(*net).is_some_and(|names| names.iter().any(|name| is_ground_name(name)));
+        let mut grounds: BTreeSet<usize> = nets.iter().copied().filter(named).collect();
+        if grounds.is_empty() || grounds.len() == nets.len() {
+            grounds = nets.iter().copied().max_by_key(|net| connectivity.nets[*net].len()).filter(|_| nets.len() > 1).into_iter().collect();
+        }
+        // Each part's pins on these nets, with whether the net is a ground.
         let mut parts: BTreeMap<u64, BTreeMap<&str, bool>> = BTreeMap::new();
         for &net in nets {
             for terminal in &connectivity.nets[net] {
                 if let Some(owner) = owners.get(&terminal.symbol) {
-                    parts.entry(*owner).or_default().insert(terminal.number(), larger == Some(net));
+                    parts.entry(*owner).or_default().insert(terminal.number(), grounds.contains(&net));
                 }
             }
         }
-        parts.retain(|_, pins| pins.values().any(|larger| !larger));
+        parts.retain(|_, pins| pins.values().any(|ground| !ground));
         let mut listed: Vec<Choice> = parts
             .into_iter()
             .filter_map(|(id, numbers)| {
@@ -206,8 +216,8 @@ pub fn choices(project: &Project, capacitors: &[String]) -> Vec<Vec<Choice>> {
                 }
                 let pin = |pin: &PinDefinition| {
                     let (name, kind) = project.effective_pin(part, pin);
-                    let larger_net = *numbers.get(pin.number.as_str())?;
-                    Some(PinChoice { number: pin.number.clone(), name: name.map(str::to_owned), supply: kind == ElectricalType::PowerIn, larger_net })
+                    let ground = *numbers.get(pin.number.as_str())?;
+                    Some(PinChoice { number: pin.number.clone(), name: name.map(str::to_owned), supply: kind == ElectricalType::PowerIn, ground })
                 };
                 let pins = part.definition.pins().iter().filter_map(pin).collect();
                 Some(Choice { part: format!("component-{id}"), reference: part.reference().to_owned(), pins })
