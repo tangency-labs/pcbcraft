@@ -70,9 +70,9 @@ fn shown(h: &Harness<'_, PcbApp>) -> usize {
 
 /// The number of pads with a test point mark.
 fn marked(h: &Harness<'_, PcbApp>) -> usize {
-    let board = h.state().session.project().unwrap().boards().next().unwrap().inspect();
-    let pads = board["footprints"].as_array().unwrap().iter().flat_map(|footprint| footprint["pads"].as_array().unwrap());
-    pads.filter(|pad| !pad["test_point"].is_null()).count()
+    let state = h.state().session.inspect();
+    let parts = state["project"]["board"]["footprints"].as_array().unwrap();
+    parts.iter().flat_map(|part| part["pins"].as_array().unwrap()).filter(|pin| !pin["test_point"].is_null()).count()
 }
 
 #[test]
