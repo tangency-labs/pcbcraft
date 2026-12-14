@@ -473,6 +473,8 @@ enum ParamKind {
     SchematicGrid,
     BoardSide,
     RuleLength,
+    /// Positive distance between the edges of two tracks.
+    CopperGap,
     /// A design-check page start in the canonical finding order, from 0.
     FindingOffset,
     /// Most findings one design-check page lists, from 1 to its listing cap.
@@ -946,6 +948,7 @@ impl ParamKind {
             Self::PairName => nets::pair_name_schema(),
             Self::PairRevision => json!({"type":"integer", "minimum":0, "maximum":u64::MAX}),
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
+            Self::CopperGap => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
             Self::FindingOffset => json!({"type":"integer","minimum":0,"maximum":board::drc::MAX_PAGE_OFFSET}),
             Self::FindingLimit => json!({"type":"integer","minimum":1,"maximum":board::drc::MAX_LISTED}),
             Self::FindingFingerprint => json!({"type":"string","pattern":"^[0-9a-f]{32}$"}),
@@ -1778,6 +1781,8 @@ impl ParamKind {
             Self::AssemblyProfileRevision => Err("must be a positive content revision or null"),
             Self::RuleLength if value.as_i64().is_some_and(|n| (0..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::RuleLength => Err("must be a length from 0 to the board coordinate range"),
+            Self::CopperGap if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
+            Self::CopperGap => Err("must be a length above 0, within the board coordinate range; the tracks may not touch"),
             Self::FindingOffset if value.as_u64().is_some_and(|n| n <= board::drc::MAX_PAGE_OFFSET) => Ok(()),
             Self::FindingOffset => {
                 Err("must be an integer finding offset from 0 to 9000; read later findings with after set to the report's next cursor")
@@ -5074,7 +5079,7 @@ const CATALOG: &[Command] = &[
                 name: "gap_nm",
                 required: true,
                 summary: "Edge-to-edge gap between neighbouring tracks in integer nanometers; at least the clearance between their nets",
-                kind: ParamKind::RuleLength,
+                kind: ParamKind::CopperGap,
             },
             Param {
                 name: "width_nm",

@@ -20434,7 +20434,7 @@
           },
           "gap_nm": {
             "maximum": 987300000,
-            "minimum": 0,
+            "minimum": 1,
             "type": "integer"
           },
           "layer": {
