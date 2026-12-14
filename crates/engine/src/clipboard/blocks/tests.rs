@@ -1519,6 +1519,58 @@ fn copied_same_sheet_anchors_match_by_resolved_electrical_name() {
     assert_eq!(w_electrical.net_index_for(child_pins[5][0]).unwrap(), w_electrical.net_index_for(child_pins[5][1]).unwrap());
 }
 
+/// A selection wrapped for an exposed port must resolve its title on the new child.
+#[test]
+fn exposed_selection_keeps_sheet_context_and_resolved_port_connection() {
+    let mut source = Session::default();
+    source.apply("project.new", &json!({"name":"Source"})).unwrap();
+    let root = source.project().unwrap().sheet_target();
+    apply(&mut source, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"Filter","x_nm":0,"y_nm":0}));
+    let sheet = source.project().unwrap().sheets().find(|sheet| sheet.name == "Filter").unwrap().target;
+    apply(&mut source, "sheet.set_page", json!({"sheet":sheet.id(),"paper":"a2","orientation":"portrait"}));
+    apply(&mut source, crate::parameters::SET, json!({"scope":"sheet","sheet":sheet.id(),"name":"Title","value":"SIGNAL"}));
+    apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":sheet.id(),"definition":"resistor","x_nm":0,"y_nm":0}));
+    apply(&mut source, net_labels::ADD, json!({"sheet":sheet.id(),"name":"SIGNAL","style":"local","x_nm":0,"y_nm":-6*GRID_NM}));
+    apply(&mut source, hierarchy::ADD_LABEL, json!({"sheet":sheet.id(),"name":"${TITLE}","direction":"input","x_nm":0,"y_nm":6*GRID_NM}));
+    let view = source.project().unwrap().for_sheet(sheet).unwrap();
+    let pins = view.symbols()[0].terminals();
+    connect(&mut source, sheet, WireEndpoint::Terminal(pins[0]), WireEndpoint::NetLabel(view.net_labels()[0].id));
+    connect(&mut source, sheet, WireEndpoint::Terminal(pins[1]), WireEndpoint::Label(view.labels[0].id));
+    let view = source.project().unwrap().for_sheet(sheet).unwrap();
+    let graph = view.electrical_connectivity();
+    assert_eq!(graph.net_index_for(pins[0]).unwrap(), graph.net_index_for(pins[1]).unwrap());
+    let mut args = json!({
+        "sheet":sheet.id(), "expected_revision":source.revision(), "objects":[format!("label-{}",view.labels[0].id)],
+        "items":{"symbols":[view.symbols()[0].id()],"net_labels":[view.net_labels()[0].object_id()],
+                 "wires":view.wires().iter().map(|wire| wire.id()).collect::<Vec<_>>()}
+    });
+    let copied = source.execute(crate::clipboard::COPY, &args).unwrap();
+    let ordinary = Fragment::from_text(copied["clipboard"].as_str().unwrap()).unwrap();
+    assert!(ordinary.project.sheets[0].parameters.is_empty());
+    assert_ne!(ordinary.project.page(), view.page());
+    args["name"] = json!("With port");
+    let block = source.execute(CAPTURE, &args).unwrap();
+    let mut target = Session::default();
+    target.apply("project.new", &json!({"name":"Destination"})).unwrap();
+    let before = target.snapshot().unwrap();
+    let mut insert = json!({"text":block["block"],"x_nm":0,"y_nm":0,"expected_revision":target.revision(),"dry_run":true});
+    let preview = target.execute(INSERT, &insert).unwrap();
+    assert_eq!(preview["block_preview"]["labels"][0]["name"], "SIGNAL");
+    assert_eq!(preview["block_preview"]["ports"][0]["name"], "${TITLE}");
+    insert["dry_run"] = json!(false);
+    target.execute(INSERT, &insert).unwrap();
+    let after = target.snapshot().unwrap();
+    assert_eq!(after.page(), before.page());
+    assert_eq!(after.parameters(), before.parameters());
+    assert_eq!(after.sheets[0].parameters, before.sheets[0].parameters);
+    let child = &after.sheets[1];
+    assert_eq!(child.page, view.page());
+    assert_eq!(child.parameters, view.sheets[view.sheet_index].parameters);
+    let pins = child.symbols[0].terminals();
+    let graph = after.electrical_connectivity();
+    assert_eq!(graph.net_index_for(pins[0]).unwrap(), graph.net_index_for(pins[1]).unwrap());
+}
+
 /// Even a bus alone has a whole-sheet origin. Child drawings and title context survive
 /// repeated insertion without sharing identities or modifying parent settings.
 #[test]
@@ -1696,6 +1748,29 @@ fn capture_strips_and_decode_rejects_footprint_body_model_source_paths() {
         assert!(Arc::ptr_eq(&dest_before, &target.snapshot().unwrap()));
     }
 
+    // A real portable difference still conflicts, but the exact projection reuses the original pin.
+    let block = source
+        .execute(CAPTURE, &json!({"name":"Back","sheet":root.id(),"items":{"symbols":[symbols[1].0],"wires":[]},"expected_revision":revision}))
+        .unwrap();
+    let text = block["block"].as_str().unwrap();
+    let different = text.replace("750000", "850000");
+    assert_ne!(different, text);
+    for dry_run in [true, false] {
+        let mut args = json!({"sheet":root.id(),"text":different,"x_nm":72*GRID_NM,"y_nm":0,"expected_revision":revision,"dry_run":dry_run});
+        let err = source.execute(INSERT, &args).unwrap_err();
+        assert!(matches!(&err, CommandError::InvalidParams(reason) if reason.contains("footprint conflicts")), "{err:?}");
+        assert!(Arc::ptr_eq(&before, &source.snapshot().unwrap()));
+        args["text"] = json!(text);
+        source.execute(INSERT, &args).unwrap();
+        if dry_run {
+            assert!(Arc::ptr_eq(&before, &source.snapshot().unwrap()));
+        }
+    }
+    let docs = crate::persistence::encode_documents(source.snapshot().unwrap()).unwrap();
+    let reopened = crate::persistence::decode_documents(&docs).unwrap();
+    assert_eq!(reopened.all_symbols().count(), 3);
+    assert_eq!(reopened.schematic_packages.definitions[&leaked_fp.key()], leaked_fp);
+
     // Plain schematic Copy and Paste of R2 (with its `source_path`) remain completely unchanged.
     let copied = source
         .execute(
@@ -1771,4 +1846,15 @@ fn capture_strips_and_decode_rejects_footprint_body_model_source_paths() {
     assert!(part.resolved.footprints["0603"].imported_body_models.is_empty());
     let original = part_source.project().unwrap().components[&comp_id].part.as_ref().unwrap();
     assert_eq!(original.resolved.footprints["0603"].imported_body_models[0].source_path.as_deref(), Some("/home/alice/private/variant.step"));
+    let expected = original.resolved.footprints["0603"].clone();
+    for dry_run in [true, false] {
+        let args = json!({"sheet":sheet.id(),"text":text,"x_nm":0,"y_nm":0,"expected_revision":part_source.revision(),"dry_run":dry_run});
+        part_source.execute(INSERT, &args).unwrap();
+    }
+    let docs = crate::persistence::encode_documents(part_source.snapshot().unwrap()).unwrap();
+    let reopened = crate::persistence::decode_documents(&docs).unwrap();
+    assert_eq!(reopened.components.len(), 2);
+    for component in reopened.components.values() {
+        assert_eq!(component.part.as_ref().unwrap().resolved.footprints["0603"], expected);
+    }
 }

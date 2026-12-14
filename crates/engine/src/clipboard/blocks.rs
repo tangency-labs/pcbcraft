@@ -155,6 +155,41 @@ fn strip_model_paths(definition: &mut Arc<crate::board::definition::FootprintDef
     }
 }
 
+/// Visit both package assignments and native part variants on the disposable block copy.
+fn block_footprints_mut(project: &mut Project) -> impl Iterator<Item = &mut Arc<crate::board::definition::FootprintDefinition>> {
+    let assigned = Arc::make_mut(&mut project.schematic_packages).definitions.values_mut();
+    let variants = Arc::make_mut(&mut project.components)
+        .values_mut()
+        .filter_map(|part| part.part.as_mut())
+        .flat_map(|selection| Arc::make_mut(&mut selection.resolved).footprints.values_mut());
+    assigned.chain(variants)
+}
+
+/// Reuse local provenance only when removing it reproduces the decoded footprint exactly.
+/// A different portable definition under the same pinned key is still a conflict.
+fn reuse_pinned_footprints(fragment: &mut Fragment, destination: &Project) -> Result<(), CommandError> {
+    let variants = destination.components.values().filter_map(|part| part.part.as_ref()).flat_map(|part| part.resolved.footprints.values());
+    let pinned: BTreeMap<_, _> = destination
+        .schematic_packages
+        .definitions
+        .values()
+        .chain(destination.board.definitions.values())
+        .chain(variants)
+        .map(|definition| (definition.key(), definition))
+        .collect();
+    for incoming in block_footprints_mut(Arc::make_mut(&mut fragment.project)) {
+        if let Some(&existing) = pinned.get(&incoming.key()) {
+            let mut portable = existing.clone();
+            strip_model_paths(&mut portable);
+            if portable != *incoming {
+                return Err(invalid("copied footprint conflicts with a pinned definition of the same identity/revision"));
+            }
+            *incoming = existing.clone();
+        }
+    }
+    Ok(())
+}
+
 /// Narrow a schematic capture to what a portable block may carry. Only the block path applies
 /// this: plain Copy keeps its own fragment scope. Project records, binary asset payloads and
 /// source layout state stay with the source project, and a captured footprint that needs a
@@ -178,14 +213,7 @@ fn block_scope(fragment: &mut Fragment) -> Result<(), CommandError> {
     {
         return Err(invalid("Reusable blocks cannot carry packaged footprint assets. Keep them in the project archive."));
     }
-    for definition in Arc::make_mut(&mut project.schematic_packages).definitions.values_mut() {
-        strip_model_paths(definition);
-    }
-    for selection in Arc::make_mut(&mut project.components).values_mut().filter_map(|part| part.part.as_mut()) {
-        for definition in Arc::make_mut(&mut selection.resolved).footprints.values_mut() {
-            strip_model_paths(definition);
-        }
-    }
+    block_footprints_mut(project).for_each(strip_model_paths);
     Ok(())
 }
 
@@ -195,7 +223,14 @@ fn capture(project: &Project, params: &Value) -> Result<Fragment, CommandError> 
     let mut fragment = if let Some(items) = params.get("items") {
         let items = Selection::parse(items).ok_or_else(|| invalid("invalid block selection"))?;
         let objects = hierarchy_objects(params.get("objects")).ok_or_else(|| invalid("invalid block hierarchy selection"))?;
-        Fragment::capture_with_hierarchy(project, &items, &objects, false)?
+        let mut selected = Fragment::capture_with_hierarchy(project, &items, &objects, false)?;
+        if !selected.project.labels.is_empty() {
+            // Exposed ports turn the selection root into a new child with its own title context.
+            let root = Arc::make_mut(&mut selected.project).sheet_mut();
+            root.page = project.page();
+            root.parameters = project.sheets[project.sheet_index].parameters.clone();
+        }
+        selected
     } else {
         if params.get("objects").is_some() {
             return Err(invalid("pass items alongside a hierarchy object selection"));
@@ -530,7 +565,8 @@ impl Session {
         let destination = self.open_project()?;
         let destination =
             destination.for_sheet(destination.resolve_sheet(params["sheet"].as_str())?).ok_or_else(|| invalid("missing destination sheet"))?;
-        let (id, version, name, fragment) = BlockDocument::decode(params["text"].as_str().ok_or_else(|| invalid("block text is required"))?)?;
+        let (id, version, name, mut fragment) = BlockDocument::decode(params["text"].as_str().ok_or_else(|| invalid("block text is required"))?)?;
+        reuse_pinned_footprints(&mut fragment, &destination)?;
         let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
         let first_id = self.next_object_id()?;
         let options = PasteOptions::default();
