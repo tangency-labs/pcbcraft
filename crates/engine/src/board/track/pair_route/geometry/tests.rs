@@ -194,6 +194,8 @@ fn a_sideways_step_is_as_short_as_its_arcs_allow() {
     let diagonal = direction(p(0, 0), p(1, 1));
     let [a, b] = sideways_step(p(0, 0), p(3_000_000, 2_800_000), diagonal, 700_000., true).unwrap();
     assert!(a.x_nm == a.y_nm && 3_000_000 - b.x_nm == 2_800_000 - b.y_nm, "{a:?} {b:?}");
+}
+
 /// Lanes around two corners stay at least their own pitch from each neighbour on every segment,
 /// with unequal pitches, and never drift more than rounding from it.
 #[test]
