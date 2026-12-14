@@ -2612,6 +2612,11 @@ fn a_hatched_zone_connects_and_checks_like_a_solid_one() {
         assert!(String::from_utf8_lossy(&saved[&path]).contains("pcbcraft-board/94"));
         let reopened = crate::persistence::decode_documents(&saved).unwrap();
         assert_eq!(crate::persistence::encode_documents(reopened).unwrap(), saved);
+        // A board whose pad overrides were all reset keeps that marker while a zone is hatched.
+        let mut marked = (*s.snapshot().unwrap()).clone();
+        std::sync::Arc::make_mut(&mut marked.board).pad_override_format = true;
+        let marked = crate::persistence::encode_documents(std::sync::Arc::new(marked)).unwrap();
+        assert!(crate::persistence::decode_documents(&marked).unwrap().board.pad_override_format);
         let mut older = saved.clone();
         older.insert(path.clone(), String::from_utf8_lossy(&saved[&path]).replacen("pcbcraft-board/94", "pcbcraft-board/88", 1).into_bytes());
         assert!(crate::persistence::decode_documents(&older).unwrap_err().contains("board format"));
