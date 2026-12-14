@@ -12,7 +12,9 @@
 //!
 //! **End pads.** A click on another pad of one of the nets finishes there. Every other net ends on its
 //! pad nearest to the clicked one: pads of the same footprint first, then any footprint.
-use super::course::{EndPads, Hit, Pad, Refusal, Sizes, Style, corner_arc, course_to, distance2, grid_from, pad_at, same_route, with_arcs};
+use super::course::{
+    Candidates, EndPads, Hit, NoEnd, Pad, Refusal, Sizes, Style, corner_arc, course_to, distance2, grid_from, pad_at, same_route, with_arcs,
+};
 use super::planning::Bend;
 use super::radius_step::{CornerRadius, Note, label_at};
 use super::*;
@@ -235,9 +237,9 @@ impl BundleTool {
             return;
         }
         let Ok(layer) = Uuid::parse_str(&draft.layer) else { return };
-        draft.ends = Some(EndPads::new(view, layer, |hit| {
-            hit.membership.and_then(|membership| draft.member(membership)).is_some_and(|index| draft.members[index].pad != hit.pad)
-                && end_pads(view, layer, draft, &hit).is_ok()
+        let pads = other_pads(view, layer, draft);
+        draft.ends = Some(EndPads::new(layer, &pads, |net, pad| {
+            draft.members.iter().all(|member| member.membership == net || pads.nearest(member.membership, pad).is_ok())
         }));
     }
 
@@ -421,41 +423,28 @@ fn pads_in(window: Rect, camera: &Camera, rect: Rect, view: BoardView<'_>, layer
     hits
 }
 
+/// The pads on the nets of the group with copper on `layer`, without those it starts from.
+fn other_pads(view: BoardView<'_>, layer: Uuid, draft: &Draft) -> Candidates {
+    Candidates::new(view, layer, |net, pad| draft.member(net).is_some_and(|index| draft.members[index].pad != *pad))
+}
+
 /// The pads that the tracks end on when `hit` is clicked, in the order of the members. Refused when
 /// a net has no other pad on the layer, or two that are equally near.
 fn end_pads(view: BoardView<'_>, layer: Uuid, draft: &Draft, hit: &Hit) -> Result<Vec<Pad>, String> {
-    let mut found: Vec<[Vec<(i128, Pad)>; 2]> = vec![Default::default(); draft.members.len()];
-    for footprint in view.footprints() {
-        let id = footprint.id.clone();
-        let elsewhere = usize::from(id != hit.pad.footprint);
-        for pad in footprint.pads {
-            let Some(index) = pad.net_membership.and_then(|membership| draft.member(membership)) else { continue };
-            let Some(center) = pad.contact_on(layer) else { continue };
-            let candidate = Pad { footprint: id.clone(), number: pad.number, center };
-            if candidate != draft.members[index].pad {
-                found[index][elsewhere].push((distance2(hit.pad.center, center), candidate));
-            }
-        }
-    }
-    let nearest = |(member, [same, other]): (&Member, [Vec<(i128, Pad)>; 2])| {
+    let pads = other_pads(view, layer, draft);
+    let nearest = |member: &Member| {
         if Some(member.membership) == hit.membership {
             return Ok(hit.pad.clone());
         }
-        let mut pool = if same.is_empty() { other } else { same };
-        pool.sort_by_key(|(distance, _)| *distance);
         let name = || net_name(view, member.membership);
-        match pool.as_slice() {
-            [] => Err(format!("{} has no other pad on this layer to end on. Press Enter to finish beside the last point instead.", name())),
-            [(first, a), (second, b), ..] if first == second => Err(format!(
-                "Pads {} and {} of {net} are equally near, so its end is ambiguous; click the pad of {net} instead.",
-                a.number,
-                b.number,
-                net = name()
-            )),
-            [(_, nearest), ..] => Ok(nearest.clone()),
-        }
+        pads.nearest(member.membership, &hit.pad).cloned().map_err(|missing| match missing {
+            NoEnd::None => format!("{} has no other pad on this layer to end on. Press Enter to finish beside the last point instead.", name()),
+            NoEnd::Tie(a, b) => {
+                format!("Pads {a} and {b} of {net} are equally near, so its end is ambiguous; click the pad of {net} instead.", net = name())
+            }
+        })
     };
-    draft.members.iter().zip(found).map(nearest).collect()
+    draft.members.iter().map(nearest).collect()
 }
 
 /// The target under the pointer. A click is refused where end pads cannot be found and, once the

@@ -61,6 +61,55 @@ impl Refusal {
     }
 }
 
+/// The pads with copper on one layer that tracks of a route can end on, with their board nets.
+pub(super) struct Candidates {
+    pads: Vec<(usize, Pad)>,
+}
+
+/// Why no pad of a net can be chosen.
+pub(super) enum NoEnd {
+    /// The net has no pad.
+    None,
+    /// The two pads with these numbers are nearest and equally near.
+    Tie(String, String),
+}
+
+impl Candidates {
+    /// The pads on `layer` that `allowed` takes, by board net and pad.
+    pub(super) fn new(view: BoardView<'_>, layer: Uuid, allowed: impl Fn(usize, &Pad) -> bool) -> Self {
+        let mut pads = Vec::new();
+        for footprint in view.footprints() {
+            for pad in footprint.pads {
+                let (Some(center), Some(net)) = (pad.contact_on(layer), pad.net_membership) else { continue };
+                let pad = Pad { footprint: footprint.id.clone(), number: pad.number, center };
+                if allowed(net, &pad) {
+                    pads.push((net, pad));
+                }
+            }
+        }
+        Self { pads }
+    }
+
+    /// The pad on board net `net` nearest to `from`: one of the same footprint if it has any.
+    pub(super) fn nearest(&self, net: usize, from: &Pad) -> Result<&Pad, NoEnd> {
+        let mut best: Option<((bool, i128), &Pad)> = None;
+        let mut tied = None;
+        for (_, pad) in self.pads.iter().filter(|(on, _)| *on == net) {
+            let rank = (pad.footprint != from.footprint, distance2(from.center, pad.center));
+            match best {
+                Some((nearest, _)) if rank > nearest => {}
+                Some((nearest, _)) if rank == nearest => tied = tied.or(Some(pad)),
+                _ => (best, tied) = (Some((rank, pad)), None),
+            }
+        }
+        match (best, tied) {
+            (None, _) => Err(NoEnd::None),
+            (Some((_, pad)), Some(other)) => Err(NoEnd::Tie(pad.number.clone(), other.number.clone())),
+            (Some((_, pad)), None) => Ok(pad),
+        }
+    }
+}
+
 /// The pads a route in progress can end on while it is on one layer, by footprint and number.
 #[derive(Clone, Debug)]
 pub(crate) struct EndPads {
@@ -69,20 +118,10 @@ pub(crate) struct EndPads {
 }
 
 impl EndPads {
-    /// The pads with copper on `layer` where a click would end the route, as `ends` tells.
-    pub(super) fn new(view: BoardView<'_>, layer: Uuid, ends: impl Fn(Hit) -> bool) -> Self {
-        let mut pads = BTreeSet::new();
-        for footprint in view.footprints() {
-            for pad in footprint.pads {
-                let Some(center) = pad.contact_on(layer).filter(|_| pad.net_membership.is_some()) else { continue };
-                let address = (footprint.id.clone(), pad.number);
-                let hit = Pad { footprint: address.0.clone(), number: address.1.clone(), center };
-                if ends(Hit { pad: hit, membership: pad.net_membership, over: true }) {
-                    pads.insert(address);
-                }
-            }
-        }
-        Self { layer, pads }
+    /// The `pads` on `layer` where a click would end the route, as `ends` tells by board net and pad.
+    pub(super) fn new(layer: Uuid, pads: &Candidates, ends: impl Fn(usize, &Pad) -> bool) -> Self {
+        let chosen = pads.pads.iter().filter(|(net, pad)| ends(*net, pad));
+        Self { layer, pads: chosen.map(|(_, pad)| (pad.footprint.clone(), pad.number.clone())).collect() }
     }
 
     /// Whether `footprint`'s pad `number` is one of them.
