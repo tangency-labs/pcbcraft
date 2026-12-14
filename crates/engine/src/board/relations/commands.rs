@@ -206,8 +206,8 @@ const SOURCES: &[Source] = &[
     Source::Assign,
     Source::Part,
     Source::SetPadProperties,
-    Source::ArrangeOnCircle,
     Source::Swap,
+    Source::ArrangeOnCircle,
 ];
 
 impl Source {
