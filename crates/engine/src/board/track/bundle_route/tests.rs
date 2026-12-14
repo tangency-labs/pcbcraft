@@ -300,7 +300,7 @@ fn bundles_start_from_vias_and_track_ends() {
 }
 
 /// Two halves of a bundle meet with a gap that just keeps the clearance, though one has rounded bends
-/// and so lies a few nanometres wider. Every track of the second half runs on to the very end of the first.
+/// and so lies a few nanometres wider. Every track of the second half ends exactly on one of the first.
 #[test]
 fn a_sharp_and_a_rounded_half_meet() {
     for radii in [[None, Some(MM)], [Some(MM), None]] {
