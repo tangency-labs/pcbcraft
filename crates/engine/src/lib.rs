@@ -9526,6 +9526,7 @@ impl Session {
                 simulation_source: None,
                 part: None,
                 no_connects: BTreeMap::new(),
+                alternates: Vec::new(),
             }
         };
         let component_id = component.ordinal;
@@ -10414,7 +10415,7 @@ impl Session {
         }
         let mut candidate = (*after.board).clone();
         candidate.drawings = before.board.drawings.clone();
-        candidate.outline = before.board.outline.clone();
+        candidate.outline = before.board.outline;
         Self::board_changed_beyond_reference_intent(&before.board, &Arc::new(candidate))
     }
 

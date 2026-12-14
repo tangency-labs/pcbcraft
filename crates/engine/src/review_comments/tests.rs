@@ -113,6 +113,26 @@ fn a_comment_follows_its_part_and_outlives_it() {
     assert_eq!((&comment["exists"], &comment["at"]), (&json!(false), &written));
 }
 
+/// Comments and alternate parts are saved together and reopen unchanged.
+#[test]
+fn comments_are_saved_with_alternate_parts() {
+    let mut session = fixture();
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let component = session.inspect()["project"]["components"][0]["id"].clone();
+    let alternates = json!([{"manufacturer":"Vishay","mpn":"CRCW040210K0FKED"}]);
+    let edits = json!({"edits":[{"component":component,"alternates":alternates}]});
+    run(&mut session, crate::part_instances::SET_FIELDS, edits).unwrap();
+    let footprint = session.snapshot().unwrap().boards().next().unwrap().footprint_ids().next().unwrap();
+    let id = add(&mut session, json!({"board":board,"object":{"footprint":footprint}}));
+
+    let saved = documents(&session);
+    let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+    assert_eq!((&entry["format"], &entry["components"][0]["alternates"]), (&json!("pcbcraft-project/79"), &alternates));
+    let mut session = reopened(&saved);
+    assert_eq!(listed(&mut session, &id)["exists"], true);
+    assert_eq!(documents(&session), saved, "a save after reopening changes nothing");
+}
+
 /// A comment on a symbol follows it to the sheet that splitting moves it to, while the stored
 /// comment stays as written. A new comment has to name the sheet its object is on.
 #[test]
