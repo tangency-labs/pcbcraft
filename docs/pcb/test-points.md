@@ -65,5 +65,8 @@ or via of its net if that makes room for a net that would otherwise get none.
 The result is not guaranteed to be the largest possible set. Running the same
 request again adds nothing.
 
+A request whose report would be longer than 8 MiB is refused and marks nothing; name
+fewer nets in `nets`.
+
 Like other `pcb.*` edits, the command is refused on boards with stored circular
 tracks or via teardrops.

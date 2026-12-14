@@ -430,6 +430,21 @@ impl Request {
     }
 }
 
+/// Largest report in bytes. A live reply holds 16 MiB, and the report must fit with room to spare.
+const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Refuse a report longer than `limit` bytes, so that no marks are made that the client never
+/// hears about.
+///
+/// # Errors
+/// `CapExceeded`, with the advice to name fewer nets.
+fn check_size(report: &Value, limit: usize) -> Result<(), CommandError> {
+    if report.to_string().len() > limit {
+        return Err(CommandError::CapExceeded("The report of these test points is too long; nothing was marked. Name fewer nets in `nets`.".into()));
+    }
+    Ok(())
+}
+
 /// The address a client uses for a chosen pad or via.
 fn address(target: Target) -> Address {
     match target {
@@ -470,8 +485,9 @@ impl Session {
     /// request that adds nothing leaves the revision and history unchanged.
     ///
     /// # Errors
-    /// A stale revision, an unknown board or net name, a board without a layer setup, and copper
-    /// whose net cannot be resolved are refused before anything changes.
+    /// A stale revision, an unknown board or net name, a board without a layer setup, copper whose
+    /// net cannot be resolved, and a report over [`MAX_REPORT_BYTES`] are refused before anything
+    /// changes.
     pub(crate) fn choose_test_points(&mut self, params: &Value) -> Result<Value, CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -486,6 +502,7 @@ impl Session {
         let wanted: Vec<usize> = names.keys().copied().collect();
         let picks = survey.pick(&wanted, &request);
         let report = report(&survey, &picks, &names, &request);
+        check_size(&report, MAX_REPORT_BYTES)?;
 
         let dry_run = params["dry_run"].as_bool() == Some(true);
         if !dry_run && !picks.is_empty() {
