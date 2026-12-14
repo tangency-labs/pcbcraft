@@ -21,6 +21,7 @@ mod kernel;
 mod land;
 mod material_offset;
 mod overlay;
+mod separation;
 mod stroke;
 
 /// Kernel loop/offset tolerance in nanometres. This is not a clearance allowance: consumers

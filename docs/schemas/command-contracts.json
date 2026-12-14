@@ -26393,6 +26393,55 @@
             },
             "type": "object"
           },
+          "parallel_runs": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "classes": {
+                  "items": {
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "format": "uuid",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "gap_nm": {
+                  "maximum": 987300000,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "layers": {
+                  "enum": [
+                    "same",
+                    "neighboring"
+                  ]
+                },
+                "length_nm": {
+                  "maximum": 987300000,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "classes",
+                "layers",
+                "gap_nm",
+                "length_nm"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "uniqueItems": true
+          },
           "rules": {
             "oneOf": [
               {
@@ -28098,6 +28147,56 @@
         "type": "object"
       }
     },
+    "project.compare_bom": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "before_bom": {
+            "maxLength": 8388608,
+            "type": "string"
+          },
+          "before_variant": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "format": "uuid",
+                "not": {
+                  "const": "00000000-0000-0000-0000-000000000000"
+                },
+                "type": "string"
+              }
+            ]
+          },
+          "format": {
+            "enum": [
+              "csv",
+              "tsv",
+              "xlsx",
+              "html"
+            ],
+            "type": "string"
+          },
+          "variant": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "format": "uuid",
+                "not": {
+                  "const": "00000000-0000-0000-0000-000000000000"
+                },
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "project.compare_netlist": {
       "params": {
         "additionalProperties": false,
@@ -28261,6 +28360,19 @@
         "type": "object"
       }
     },
+    "project.page_references": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "project.rename": {
       "params": {
         "additionalProperties": false,
@@ -28368,6 +28480,30 @@
         },
         "required": [
           "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "project.set_page_references": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "limit": {
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "show": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "show"
         ],
         "type": "object"
       }
@@ -34397,6 +34533,7 @@
                   "duplicate",
                   "paste",
                   "array",
+                  "circular_array",
                   "metadata",
                   "set_simulation_parameters",
                   "set_user_artwork",
