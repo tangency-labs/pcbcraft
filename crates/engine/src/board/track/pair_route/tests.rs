@@ -232,7 +232,7 @@ fn a_corner_radius_bends_both_tracks_about_one_centre() {
     assert_eq!(f.s.revision(), revision + 1);
     let report = &reply["route_pair"];
     let gap = &report["coupled"]["gap_nm"];
-    assert!(gap["min"].as_i64() >= Some(199_998) && gap["max"].as_i64() <= Some(200_002), "{reply}");
+    assert!(gap["min"].as_i64() >= Some(200_000) && gap["max"].as_i64() <= Some(200_010), "{reply}");
 
     let arcs = f.s.project().unwrap().board.arcs.clone();
     assert_eq!(arcs.len(), 4);
@@ -246,11 +246,13 @@ fn a_corner_radius_bends_both_tracks_about_one_centre() {
         assert_eq!(outer.center, inner.center);
         let radius = |arc: &crate::board::arc::ArcTrack| (arc.radius_squared_nm2().unwrap() as f64).sqrt();
         assert!((radius(inner) - 1e6).abs() < 2., "{inner:?}");
-        assert!((radius(outer) - 1.4e6).abs() < 3., "{outer:?}");
+        assert!((radius(outer) - 1.4e6).abs() < 10., "{outer:?}");
     }
     for member in ["positive", "negative"] {
         let row = &report[member];
-        assert_eq!(points(&reply, member), points(&sharp, member), "the path keeps its corners");
+        let (path, corners) = (points(&reply, member), points(&sharp, member));
+        assert_eq!(path.len(), corners.len(), "the path keeps its corners");
+        assert!(path.iter().zip(&corners).all(|(a, b)| geometry::distance(*a, *b) < 10.), "{path:?} {corners:?}");
         let tracks: f64 =
             f.s.project()
                 .unwrap()
@@ -306,6 +308,25 @@ fn a_corner_radius_that_does_not_fit_is_refused() {
     wide["corner_radius_nm"] = json!(8 * MM);
     let error = route(&mut f.s, wide).unwrap_err();
     assert!(error.contains("clearance"), "{error}");
+}
+
+/// Arcs have whole-nanometre centres and ends. Whatever the radius and the turn, that never brings
+/// a pair whose gap is exactly the clearance inside it.
+#[test]
+fn a_rounded_pair_keeps_a_gap_equal_to_the_clearance() {
+    let mut f = fixture();
+    for step in [2 * MM, 2 * MM + 12_345, 3 * MM + 1] {
+        for down in [1, -1] {
+            let (a, b) = (p(12 * MM, 6 * MM), p(12 * MM + step, 6 * MM + down * step));
+            for radius in [500_000, 777_777, MM, 1_234_567, 1_800_001] {
+                let mut params = request(&f, &[p(7 * MM, 6 * MM), a, b, p(b.x_nm, b.y_nm + down * 4 * MM)]);
+                params["corner_radius_nm"] = json!(radius);
+                params["dry_run"] = json!(true);
+                let reply = route(&mut f.s, params).unwrap_or_else(|error| panic!("{radius} nm, {step} nm, {down}: {error}"));
+                assert!(reply["route_pair"]["coupled"]["gap_nm"]["min"].as_i64() >= Some(200_000), "{reply}");
+            }
+        }
+    }
 }
 
 /// A gap below the clearance between the pair's nets is refused before any geometry.

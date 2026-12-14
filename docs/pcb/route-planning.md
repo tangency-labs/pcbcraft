@@ -564,7 +564,8 @@ route, and the command turns it into two coupled tracks and checks them.
   vertices round to whole nanometres away from the centerline, never closer.
 - **Corner radius.** `corner_radius_nm` rounds the bends of the coupled run. The inner track of a
   bend gets an arc of that centreline radius and the outer track one about the same centre, a
-  pitch larger, so the gap stays constant through the bend. Fan-in, fan-out and via corners stay
+  pitch larger, so the gap stays constant through the bend. Arc centres and ends are whole
+  nanometres, so a rounded pair runs 6 nm further apart than asked and never inside its clearance. Fan-in, fan-out and via corners stay
   sharp. Without it every corner is sharp; to round tracks that are already routed, use
   [Round Corners](round-corners.md).
 - **Sides.** The positive track takes the side that keeps both fans shortest;

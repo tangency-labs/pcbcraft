@@ -295,6 +295,11 @@ fn via_sizes(view: BoardView<'_>, params: &Value, preferred: (i64, i64), layer: 
     Ok(sizes.unwrap_or((diameter.unwrap_or(preferred.0), drill.unwrap_or(preferred.1))))
 }
 
+/// How much further from the centerline each member runs when its bends are rounded. An arc's centre
+/// and ends are whole nanometres, so it can lie up to about 1.5 nm nearer its partner than planned;
+/// without this, a pair whose gap equals its clearance could never be rounded.
+const ARC_ROUNDING_NM: f64 = 3.;
+
 /// One member's planned copper: one polyline per section, the coupled-run and fan lengths.
 struct Planned {
     /// `(layer, polyline)` per section, in path order; consecutive polylines share a via centre.
@@ -503,7 +508,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     }
 
     // Offset both sides of every section; a bend too tight on either side refuses the pair.
-    let half_pitch = pitch_nm as f64 / 2.;
+    let half_pitch = pitch_nm as f64 / 2. + if corner_radius_nm.is_some() { ARC_ROUNDING_NM } else { 0. };
     let offset = |section: &Section, side: Side| match geometry::offset(&section.centerline, side, half_pitch) {
         Offset::Track(points) => Ok(points),
         Offset::TooTight { segment, length_nm, needed_nm } => {
