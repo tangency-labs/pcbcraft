@@ -157,6 +157,8 @@ impl PcbApp {
             });
         if let Some(view) = pending
             && self.views.view(view).is_some_and(|view| view.definition == Some(id))
+            // A pane parked by a collapsed split has no owner; reopen it below instead.
+            && self.views.owner(view).is_some()
         {
             self.focus_definition_view(ctx, view);
         } else {
