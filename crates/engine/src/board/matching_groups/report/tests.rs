@@ -606,6 +606,35 @@ fn straightening_leaves_length_matched_paths_alone() {
     assert_eq!(report["skipped"], json!([{"reason":"length_matched","tracks":tracks}]));
 }
 
+/// Without an end part or a series part the path's nets are unknown, so nothing is straightened and
+/// the refusal names the group. Removing the group lifts it.
+#[test]
+fn straightening_is_refused_while_a_matched_path_is_broken() {
+    for middle in [false, true] {
+        let (mut session, ends, _) = two_paths(0);
+        let params = json!({"expected_revision":session.revision(),"name":"TX","members":[path(&ends[0]),path(&ends[1])],
+            "reference":null,"tolerance":{"kind":"absolute","length_nm":1_000_000}});
+        let group = session.execute(CREATE, &params).unwrap()["matching_group"]["id"].clone();
+        let end_parts: Vec<_> = ends.iter().flat_map(|(from, to)| [from["footprint"].clone(), to["footprint"].clone()]).collect();
+        let lost = if middle {
+            view(&session).footprints().map(|footprint| json!(footprint.id)).find(|id| !end_parts.contains(id)).unwrap()
+        } else {
+            end_parts[0].clone()
+        };
+        session.execute(crate::board::clipboard::DELETE, &json!({"items":{"footprints":[lost]},"expected_revision":session.revision()})).unwrap();
+        let tracks: Vec<_> = view(&session).tracks().iter().map(|track| track.id).collect();
+        let straighten = |session: &mut Session| {
+            let params = json!({"tracks":tracks,"dry_run":true,"expected_revision":session.revision()});
+            session.execute(crate::STRAIGHTEN_TRACKS, &params)
+        };
+        let error = straighten(&mut session).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Unavailable, "{error}");
+        assert!(error.to_string().contains("Matching group TX"), "{error}");
+        session.execute(REMOVE, &json!({"group":group,"expected_revision":session.revision()})).unwrap();
+        straighten(&mut session).unwrap();
+    }
+}
+
 /// A path that can no longer be followed, because two parts in parallel both lead on, still
 /// protects the copper between its parts.
 #[test]

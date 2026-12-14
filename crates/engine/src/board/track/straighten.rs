@@ -428,7 +428,12 @@ struct Reserved {
 impl Reserved {
     /// Resolve the board's differential pairs and matching groups. A net that no longer exists
     /// has no copper to protect and is passed over.
-    fn new(project: &Project, view: BoardView<'_>, query: &ClearanceQuery) -> Self {
+    ///
+    /// # Errors
+    /// `Unavailable` naming the group when a signal path in it can no longer be followed, because an
+    /// end pad is gone or no series parts join the pads. Its copper is then unknown, so nothing on
+    /// the board can be straightened safely.
+    fn new(project: &Project, view: BoardView<'_>, query: &ClearanceQuery) -> Result<Self, CommandError> {
         use crate::board::matching_groups::Member;
         let membership = |net: Uuid| {
             let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net };
@@ -436,10 +441,16 @@ impl Reserved {
         };
         let mut reserved = Self::default();
         reserved.pairs.extend(project.differential_pairs().iter().flat_map(|pair| [pair.positive, pair.negative]).filter_map(membership));
-        let members: BTreeSet<Member> = project.board.matching_groups.iter().flat_map(|group| group.members.iter().copied()).collect();
-        let paths = members.iter().any(|member| matches!(member, Member::Path { .. }));
+        // Each distinct member once, with the name of the first group that holds it.
+        let mut members: BTreeMap<Member, &str> = BTreeMap::new();
+        for group in &project.board.matching_groups {
+            for member in &group.members {
+                members.entry(*member).or_insert(&group.name);
+            }
+        }
+        let paths = members.keys().any(|member| matches!(member, Member::Path { .. }));
         let footprints = paths.then(|| PlacedFootprints::new(view));
-        for member in members {
+        for (member, group) in members {
             match member {
                 Member::Net { net } => reserved.matched.extend(membership(net)),
                 Member::Path { from, to } => {
@@ -447,11 +458,16 @@ impl Reserved {
                     let ends = query.objects().iter().filter(|object| object.name == from || object.name == to);
                     reserved.matched.extend(ends.flat_map(|object| object.intended_nets.iter().copied()));
                     // Also when the board no longer settles which chain the path takes.
-                    reserved.matched.extend(footprints.as_ref().and_then(|placed| placed.chain_nets(&from, &to).ok()).into_iter().flatten());
+                    let Some(placed) = &footprints else { continue };
+                    reserved.matched.extend(placed.chain_nets(&from, &to).map_err(|error| {
+                        CommandError::Unavailable(format!(
+                            "Matching group {group} has a signal path from {from} to {to} that can no longer be followed, so its tracks can't be protected. Update or remove the group first. {error}"
+                        ))
+                    })?);
                 }
             }
         }
-        reserved
+        Ok(reserved)
     }
 
     /// Why copper of these nets must keep its shape, if it must.
@@ -574,7 +590,7 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, query: &Clea
 
     let mut skipped: BTreeMap<Skip, Vec<Uuid>> = BTreeMap::new();
     let mut selected = BTreeSet::new();
-    let reserved = Reserved::new(project, view, query);
+    let reserved = Reserved::new(project, view, query)?;
     for index in addressed(project, view, query, &chains, params)? {
         yield_unit().await;
         let track = &chains.tracks[&index];

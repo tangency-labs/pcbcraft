@@ -31,6 +31,10 @@ that another net holds in place stays as it is. Vias are not removed.
 | `own_zone` | Tracks that touch a zone of their own net. Other copper can divide the zone, and the track can be what joins the parts |
 | `unsupported_route` | Tracks in a loop, or in a route too long to check |
 
+If a signal path in a matching group can no longer be followed, for example because an
+end part was removed, nothing is straightened and the message names the group. Update or
+remove the group first.
+
 A net tuned by hand without a matching group has nothing that says its length
 matters. Lock its tracks, or put it in a matching group, before straightening.
 

@@ -554,10 +554,13 @@ impl<'a> PlacedFootprints<'a> {
 
     /// The nets that a path between two `footprint:pad` geometry names can run on: those of both
     /// pads and of every series part on any chain between them, however many there are. Fails as
-    /// [`signal_path`] does for equal, unplaced and unconnected pads.
+    /// [`signal_path`] does for equal, unplaced and unconnected pads, and when no chain joins the pads.
     pub(crate) fn chain_nets(&self, from: &str, to: &str) -> Result<BTreeSet<usize>, CommandError> {
         let Selection { from_net, to_net, parts, .. } = self.select(from, to, None)?;
         let between = parts_between(&parts, from_net, to_net);
+        if between.is_empty() && from_net != to_net {
+            return Err(CommandError::Unavailable("No chain of two-pad series parts joins the pads.".into()));
+        }
         Ok(between.into_iter().flat_map(|part| parts[part].pads.iter().map(|pad| pad.1)).chain([from_net, to_net]).collect())
     }
 
