@@ -1276,7 +1276,7 @@ mod tests {
         // A route may start with a step. A 45° leg after it does not change the step's direction.
         let (first, steps) = course_to(&[p(0, 0)], &[], p(5_000_000, 700_000), style, true);
         assert_eq!((first.as_slice(), steps.len()), ([p(0, 0), p(5_000_000, 700_000)].as_slice(), 1));
-        let next = Style { offset: false, diagonal_first: true, ..style };
+        let next = Style { offset: false, bend: Bend { flipped: true, ..Bend::default() }, ..style };
         let (line, _) = course_to(&first, &steps, p(9_000_000, 2_000_000), next, true);
         assert!(line.len() > 3, "{line:?}");
         let drawn = pair_centerline(&line, &steps, 400_000, 500_000).unwrap();
