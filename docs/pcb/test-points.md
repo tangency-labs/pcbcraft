@@ -28,6 +28,7 @@ A pad or via is chosen only if all of this holds on the probed `side`:
   are never used, unless the part is a single pad, such as a test pad.
   `fabrication` tests the bare board, so parts are ignored.
 - The copper is inside the board outline and at least `edge_clearance_nm` from it.
+  This is not checked while the board has no closed outline, so draw one first.
 - Its center is at least `spacing_nm` from every other test point of the same
   purpose on that side, including points on nets outside the request.
 - Its pad number is used once in the footprint, because a mark names the number.

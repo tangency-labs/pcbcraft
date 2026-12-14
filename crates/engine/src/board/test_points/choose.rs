@@ -32,6 +32,8 @@ pub const CHOOSE_TEST_POINTS: &str = "pcb.choose_test_points";
 
 /// Most test points one request may ask for on each net.
 pub const MAX_PER_NET: u64 = 100;
+/// Most nets one request can name.
+pub const MAX_NETS: usize = 4_096;
 
 /// The limits and scope of one request.
 struct Request {
@@ -432,7 +434,8 @@ fn covered(view: BoardView<'_>, params: &Value) -> Result<BTreeMap<usize, String
         return Ok(pads.into_iter().filter(|(_, (_, count))| *count > 1).map(|(member, (name, _))| (member, name)).collect());
     };
     let names: BTreeSet<&str> = names.iter().filter_map(Value::as_str).collect();
-    if let Some(unknown) = names.iter().find(|name| !pads.values().any(|(known, _)| known == *name)) {
+    let known: BTreeSet<&str> = pads.values().map(|(name, _)| name.as_str()).collect();
+    if let Some(unknown) = names.difference(&known).next() {
         return Err(CommandError::InvalidParams(format!("no placed pad is on a net named {unknown}")));
     }
     Ok(pads.into_iter().filter(|(_, (name, _))| names.contains(name.as_str())).map(|(member, (name, _))| (member, name)).collect())
