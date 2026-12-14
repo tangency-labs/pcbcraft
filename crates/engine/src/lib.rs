@@ -323,6 +323,7 @@ enum ParamKind {
     FootprintId,
     FootprintIds,
     BlockFootprintIds,
+    CircleFootprintIds,
     PartIds,
     ResolveExistingFootprints,
     BoardRotation,
@@ -444,6 +445,16 @@ enum ParamKind {
     /// How a tuned segment's meander bumps are chosen and placed.
     MeanderLayout,
     FootprintPitch,
+    /// Radius of a circle footprints are arranged on.
+    CircleRadius,
+    /// Angle of the first place on the circle, in thousandths of a degree.
+    CircleStart,
+    /// Angle between two places on the circle, in thousandths of a degree.
+    CircleStep,
+    /// How footprints turn on the circle.
+    CircleFacing,
+    /// Which footprint takes which place on the circle.
+    CircleOrder,
     /// Unique symbol IDs on the addressed sheet, at least one.
     SymbolIds,
     /// The coordinate a symbol arrangement changes: x or y.
@@ -852,6 +863,11 @@ impl ParamKind {
             Self::MeanderSide => json!({"type":"string","enum":board::track::meander::Side::ALL}),
             Self::MeanderLayout => json!({"type":"string","enum":board::track::meander::Layout::ALL}),
             Self::PlacementDirection => json!({"type":"string","enum":board::near::DIRECTIONS}),
+            Self::CircleRadius => board::transform::circle::radius_schema(),
+            Self::CircleStart => board::transform::circle::angle_schema(0),
+            Self::CircleStep => board::transform::circle::angle_schema(1),
+            Self::CircleFacing => json!({"type":"string","enum":["keep","center","outward"]}),
+            Self::CircleOrder => json!({"type":"string","enum":["given","reference","current"]}),
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
             Self::SymbolIds => json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::SymbolId.schema()}),
             Self::SymbolAxis => json!({"type":"string","enum":schematic::align::AXES}),
@@ -1030,6 +1046,13 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}})
             }
             Self::FootprintIds => json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::FootprintId.schema()}),
+            Self::CircleFootprintIds => json!({
+                "type":"array",
+                "minItems":2,
+                "maxItems":board::transform::circle::MAX_FOOTPRINTS,
+                "uniqueItems":true,
+                "items":Self::FootprintId.schema()
+            }),
             Self::BlockFootprintIds => json!({
                 "type":"array",
                 "minItems":1,
@@ -1800,6 +1823,13 @@ impl ParamKind {
             Self::PlacementDirection if value.as_str().is_some_and(|name| board::near::DIRECTIONS.contains(&name)) => Ok(()),
             Self::PlacementDirection => Err("must be auto, left, right, above or below"),
             Self::FootprintPitch if value.as_i64().is_some_and(|n| (1..=board::transform::MAX_FOOTPRINT_PITCH_NM).contains(&n)) => Ok(()),
+            Self::CircleRadius => board::transform::circle::validate_radius(value),
+            Self::CircleStart => board::transform::circle::validate_angle(value, 0),
+            Self::CircleStep => board::transform::circle::validate_angle(value, 1),
+            Self::CircleFacing if serde_json::from_value::<board::transform::circle::Facing>(value.clone()).is_ok() => Ok(()),
+            Self::CircleFacing => Err("must be keep, center or outward"),
+            Self::CircleOrder if serde_json::from_value::<board::transform::circle::Order>(value.clone()).is_ok() => Ok(()),
+            Self::CircleOrder => Err("must be given, reference or current"),
             Self::FootprintPitch => Err("requires pitch_nm to be a positive whole number of nanometers within the maximum placement span"),
             Self::SymbolIds
                 if value.as_array().is_some_and(|ids| {
@@ -1950,6 +1980,13 @@ impl ParamKind {
             {
                 Ok(())
             }
+            Self::CircleFootprintIds
+                if value
+                    .as_array()
+                    .is_some_and(|ids| (2..=board::transform::circle::MAX_FOOTPRINTS).contains(&ids.len()) && Self::FootprintIds.validate(value).is_ok()) =>
+            {
+                Ok(())
+            }
             Self::BlockFootprintIds
                 if value.as_array().is_some_and(|ids| {
                     !ids.is_empty()
@@ -2049,6 +2086,7 @@ impl ParamKind {
             Self::FootprintId => Err("must identify a placed footprint"),
             Self::PartIds => Err("must contain unique component IDs within the symbol limit"),
             Self::FootprintIds => Err("must contain unique placed footprint IDs within the symbol limit"),
+            Self::CircleFootprintIds => Err("must contain 2 to 512 unique placed footprint IDs"),
             Self::BlockFootprintIds => Err("must contain 1 to 256 unique placed footprint IDs"),
             Self::ResolveExistingFootprints => Err("must be a boolean"),
             Self::PadNumber => Err("must be physical pad 1 or 2"),
@@ -2318,6 +2356,7 @@ pub const PLACE_FOOTPRINT: &str = "pcb.place_footprint";
 pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS};
 pub use board::back_annotation::PREVIEW_REFERENCE_RENAME;
 pub use board::near::PLACE_NEAR_PAD;
+pub use board::transform::circle::{self as footprint_circle, ARRANGE_ON_CIRCLE};
 pub use board::transform::{ALIGN_FOOTPRINTS, ALIGN_MODES, AlignMode, SWAP_FOOTPRINTS};
 pub use board::update::INITIALIZE_BASELINE as INITIALIZE_UPDATE_BASELINE;
 pub use board::update::{APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE};
@@ -5098,6 +5137,55 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: ARRANGE_ON_CIRCLE,
+        title: "Arrange Footprints on Circle",
+        summary: "Place footprints at even angles around a point, spread over the full circle or a set step apart, and optionally turn each one to face the center or away from it. Positions round to the nanometer and rotations to whole degrees. Track ends follow moving pads; edits that join two nets or move a locked footprint are refused. The reply's placement lists each footprint's place, in order; courtyard overlaps are reported as warnings. One undo step.",
+        params: &[
+            BOARD,
+            Param { required: true, name: "footprints", summary: "2 to 512 placed footprint IDs", kind: ParamKind::CircleFootprintIds },
+            Param { required: true, name: "center", summary: "Center of the circle in board coordinates", kind: ParamKind::Point },
+            Param {
+                required: true,
+                name: "radius_nm",
+                summary: "Distance from the center to each footprint's origin",
+                kind: ParamKind::CircleRadius,
+            },
+            Param {
+                required: false,
+                name: "start_mdeg",
+                summary: "Angle of the first footprint in thousandths of a degree, counterclockwise from the right. Default 0",
+                kind: ParamKind::CircleStart,
+            },
+            Param {
+                required: false,
+                name: "step_mdeg",
+                summary: "Angle between footprints in thousandths of a degree. Omit to spread them evenly over the full circle",
+                kind: ParamKind::CircleStep,
+            },
+            Param { required: false, name: "clockwise", summary: "Place them clockwise instead of counterclockwise", kind: ParamKind::Flag },
+            Param {
+                required: false,
+                name: "facing",
+                summary: "keep each rotation (default), or turn the side that is up at rotation 0 to the center or outward",
+                kind: ParamKind::CircleFacing,
+            },
+            Param {
+                required: false,
+                name: "rotation",
+                summary: "Extra counterclockwise turn of each footprint in whole degrees, with facing center or outward",
+                kind: ParamKind::BoardRotation,
+            },
+            Param {
+                required: false,
+                name: "order",
+                summary: "given by the request (default), by reference, or current for the order they already have around the center",
+                kind: ParamKind::CircleOrder,
+            },
+            MOVE_DRY_RUN,
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
         id: SWAP_FOOTPRINTS,
         title: "Swap Footprints",
         summary: "Exchange the position, rotation and side of two placed footprints. Track ends follow the moving pads as in an ordinary move; edits that join two nets or move a locked footprint are refused, and courtyard overlaps with neighbours are reported as warnings. One undo step.",
@@ -7600,6 +7688,7 @@ impl Session {
             | board::padstack::SET_PAD_PROPERTIES
             | SET_FOOTPRINT_TRANSFORM
             | PLACE_NEAR_PAD
+            | ARRANGE_ON_CIRCLE
             | SET_FOOTPRINT_REFERENCE_OFFSET
             | SET_FOOTPRINT_REFERENCE_TEXT
             | TIDY_FOOTPRINT_REFERENCES
@@ -8529,7 +8618,7 @@ impl Session {
     }
 
     /// Validate and plan a footprint move, report the dragged tracks, the courtyard overlaps
-    /// that involve a moved footprint and, for `pcb.place_near_pad`, the chosen placement, show
+    /// that involve a moved footprint and, for `pcb.place_near_pad` and `pcb.arrange_on_circle`, the chosen places, show
     /// `check` the session as it would be after the move, then publish it and tell the edit
     /// observer. Callers check scope and revision first.
     /// A refusal from `check` restores the session exactly (see [`Self::publish_change_checked`]).
@@ -8550,6 +8639,10 @@ impl Session {
             SET_FOOTPRINT_TRANSFORM => (self.transformed_footprint(params)?, None),
             PLACE_NEAR_PAD => {
                 let (planned, placement) = self.placed_near_pad(params)?;
+                (planned, Some(placement))
+            }
+            ARRANGE_ON_CIRCLE => {
+                let (planned, placement) = self.arranged_on_circle(params)?;
                 (planned, Some(placement))
             }
             SWAP_FOOTPRINTS => (self.swapped_footprints(params)?, None),
@@ -8931,6 +9024,7 @@ impl Session {
                 | board::padstack::SET_PAD_PROPERTIES
                 | SET_FOOTPRINT_TRANSFORM
                 | PLACE_NEAR_PAD
+                | ARRANGE_ON_CIRCLE
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
                 | TIDY_FOOTPRINT_REFERENCES
@@ -9132,6 +9226,7 @@ impl Session {
                 | board::padstack::SET_PAD_PROPERTIES
                 | SET_FOOTPRINT_TRANSFORM
                 | PLACE_NEAR_PAD
+                | ARRANGE_ON_CIRCLE
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
                 | TIDY_FOOTPRINT_REFERENCES
@@ -9444,6 +9539,10 @@ impl Session {
                 if let Some(next) = self.placed_near_pad(params)?.0.next {
                     self.change(next)?;
                 }
+            }
+            ARRANGE_ON_CIRCLE => {
+                let planned = self.arranged_on_circle(params)?.0;
+                self.commit_planned_move(planned.next, planned.poses, params)?;
             }
             SET_FOOTPRINT_REFERENCE_OFFSET => self.set_footprint_reference_offset(params)?,
             SET_FOOTPRINT_REFERENCE_TEXT => self.set_footprint_reference_text(params)?,
@@ -10883,10 +10982,10 @@ fn returns_created_ids(id: &str) -> bool {
 }
 
 /// Whether `id` with `params` is a footprint move whose result names the tracks it drags:
-/// `pcb.set_footprint_transform`, `pcb.place_near_pad`, `pcb.swap_footprints`, and `pcb.align_footprints` except set-pitch distribution,
+/// `pcb.set_footprint_transform`, `pcb.place_near_pad`, `pcb.arrange_on_circle`, `pcb.swap_footprints`, and `pcb.align_footprints` except set-pitch distribution,
 /// which runs through the prepared copper path and answers like other copper edits.
 pub fn reports_dragged_tracks(id: &str, params: &Value) -> bool {
-    matches!(id, SET_FOOTPRINT_TRANSFORM | PLACE_NEAR_PAD | SWAP_FOOTPRINTS)
+    matches!(id, SET_FOOTPRINT_TRANSFORM | PLACE_NEAR_PAD | ARRANGE_ON_CIRCLE | SWAP_FOOTPRINTS)
         || (id == ALIGN_FOOTPRINTS && !board::track::preparation::can_prepare_copper_edit(id, params))
 }
 
