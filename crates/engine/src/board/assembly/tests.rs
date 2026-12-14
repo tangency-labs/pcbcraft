@@ -572,6 +572,39 @@ fn two_placed_resistors() -> Session {
     s
 }
 
+/// Deleting a symbol leaves its accepted label on the board until Update PCB. A lone
+/// pending removal is harmless; only an actual collision needs the update guidance.
+#[test]
+fn drawing_rechecks_duplicate_labels_until_pending_removal_is_applied() {
+    let draw = super::drawing::EXPORT_ASSEMBLY_DRAWING;
+    let base = two_placed_resistors();
+    let mut s = reopen_with_rewritten_references(&base, &[(1, "R5")]);
+    let symbol = last_symbol(&s);
+    let error = s.execute(draw, &json!({})).unwrap_err().to_string();
+    assert!(error.contains("R5") && error.contains("Annotate") && !error.contains("Update PCB"), "{error}");
+    apply(&mut s, crate::DELETE_SYMBOL, json!({"symbol":symbol}));
+    assert!(s.project().unwrap().duplicate_references().is_empty());
+    let error = s.execute(draw, &json!({})).unwrap_err().to_string();
+    assert!(error.contains("R5") && error.contains("Update PCB") && !error.contains("Annotate"), "{error}");
+    update(&mut s);
+    s.execute(draw, &json!({})).unwrap();
+
+    let mut unique = base;
+    let symbol = last_symbol(&unique);
+    apply(&mut unique, crate::DELETE_SYMBOL, json!({"symbol":symbol}));
+    unique.execute(draw, &json!({})).unwrap();
+}
+
+/// One placed claimant is enough for a live duplicate to make its drawing label ambiguous.
+#[test]
+fn drawing_refuses_a_live_duplicate_with_an_unplaced_claimant() {
+    let mut base = two_placed_resistors();
+    apply(&mut base, PLACE_RESISTOR, json!({"x_nm":20 * MM,"y_nm":0}));
+    let mut s = reopen_with_rewritten_references(&base, &[(2, "R5")]);
+    let error = s.execute(super::drawing::EXPORT_ASSEMBLY_DRAWING, &json!({})).unwrap_err().to_string();
+    assert!(error.contains("R5") && error.contains("Annotate") && !error.contains("Update PCB"), "{error}");
+}
+
 /// A project opened with two placed R5s keeps native save and duplicate repair available, while
 /// BOM, assembly and assembly-drawing exports refuse naming R5 before repair and succeed after.
 #[test]
