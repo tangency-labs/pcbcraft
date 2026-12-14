@@ -263,6 +263,10 @@ fn bridges(parts: &[SeriesPart], adjacency: &BTreeMap<usize, Vec<usize>>, start:
     found
 }
 
+/// One step of the search in [`parts_between`]: the net, the part it was reached by with the number
+/// of open parts before it, and the next adjacency index.
+type Frame = (usize, Option<(usize, usize)>, usize);
+
 /// Every part on any chain from `from_net` to `to_net` that crosses no net twice.
 ///
 /// With one more part joining the two end nets, these are the parts that lie on a cycle with it:
@@ -278,9 +282,8 @@ fn parts_between(parts: &[SeriesPart], from_net: usize, to_net: usize) -> Vec<us
     let mut order: BTreeMap<usize, (usize, usize)> = BTreeMap::from([(from_net, (0, 0)), (to_net, (1, 0))]);
     // The parts walked so far that may still share a component with the extra part.
     let mut open: Vec<usize> = Vec::new();
-    // Each frame: the net, the part it was reached by with the length of `open` before that part,
-    // and the next adjacency index. The extra part leads to the first frame.
-    let mut stack: Vec<(usize, Option<(usize, usize)>, usize)> = vec![(to_net, None, 0)];
+    // The extra part leads to the first frame.
+    let mut stack: Vec<Frame> = vec![(to_net, None, 0)];
     while let Some(frame) = stack.last_mut() {
         let (net, via, cursor) = *frame;
         let (discovered, low) = order.get(&net).copied().unwrap_or_default();
