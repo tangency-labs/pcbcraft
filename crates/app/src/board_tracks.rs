@@ -1349,6 +1349,9 @@ fn menu_anchor(response: &Response) -> Option<Pos2> {
 /// frame and ignored while input is disabled. `over_pad` gives actual pad copper priority for picks.
 /// Selection and connected copper selection honor `kinds`; routing uses the full board geometry.
 /// The route popup owns input through dismissal and uses its opening point for via placement.
+/// While Route › Pair is armed it owns all of this input instead: clicks pick the pair, fix its
+/// vertices and finish on its pads, and V places a via for each track there and continues the pair
+/// on the paired layer. See [`pair::interact`].
 /// Circular arcs are selected like tracks. Straight tracks and vias keep their ordinary commands
 /// beside arcs; a selection holding an arc is deleted with the mixed `pcb.delete_items` and moved
 /// rigidly with `pcb.move_items`. Drag Track (D) reshapes straight tracks only.
