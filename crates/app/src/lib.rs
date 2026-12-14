@@ -2328,7 +2328,7 @@ impl PcbApp {
                     }
                     if self.views.active.board.tracks.pair.tool {
                         ui.label(dim(if self.views.active.board.tracks.pair.routing() {
-                            "Route pair · Click to fix a vertex · Click an end pad of the pair to finish there · / flip · V via pair · Backspace undo · Enter or End finish · Esc cancel"
+                            "Route pair · Click to fix a vertex · Click an end pad of the pair to finish there · / flip · O offset · . , radius · V via pair · Backspace undo · Enter or End finish · Esc cancel"
                         } else {
                             "Route pair · Click a pad of a saved differential pair · Esc cancel"
                         }));
@@ -3326,6 +3326,9 @@ impl PcbApp {
                 tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
             } else if self.views.active.board.tracks.pair.tool {
                 // The pair tool finishes with Enter or End, as KiCad's does, and V places a via pair.
+                if self.keymap.consume(ctx, keymap::BOARD_ROUTE_OFFSET) {
+                    self.views.active.board.tracks.pair.toggle_offset(ctx);
+                }
                 let larger = self.keymap.consume(ctx, keymap::BOARD_RADIUS_UP);
                 let smaller = self.keymap.consume(ctx, keymap::BOARD_RADIUS_DOWN);
                 let tracks = &mut self.views.active.board.tracks;

@@ -16,6 +16,10 @@
 //! pad and its partner, at their midpoint. Enter, End or a double-click finishes at the fixed
 //! vertices without end pads.
 //!
+//! **Sideways steps.** With O the next leg keeps the route's direction and steps sideways to the
+//! pointer, as one of the command's `sideways_steps`; `/` then takes the step early or late. The
+//! vertex moves ahead when the pointer is too near for the bends.
+//!
 //! **Layer changes.** V (or PgUp/PgDn for front/back copper, as for a single track) places a via
 //! pair at the pointer's centerline point and continues on the other layer, as KiCad's pair
 //! router does: the point becomes a fixed vertex with a `layer_changes` entry, and the view's
@@ -34,11 +38,16 @@
 //! take up the small offset instead.
 use super::*;
 use pcbcraft_engine::board::round_corners::MAX_RADIUS_NM;
-use pcbcraft_engine::board::track::{BoardPair, MAX_WIDTH_NM, MIN_WIDTH_NM, PairRole, ROUTE_PAIR, pair_for_membership};
+use pcbcraft_engine::board::track::{
+    BoardPair, MAX_WIDTH_NM, MIN_WIDTH_NM, PairRole, ROUTE_PAIR, SidewaysStep, pair_centerline, pair_for_membership, run_direction, step_ahead,
+};
 use serde_json::Value;
 
-/// How long a stepped corner radius stays at the pointer, in seconds.
-const RADIUS_NOTE_S: f64 = 1.2;
+/// How long a change made with a key or the wheel stays at the pointer, in seconds.
+const NOTE_S: f64 = 1.2;
+
+/// A pointer this near the route's line goes straight on instead of stepping sideways: one micrometre.
+const SMALLEST_STEP_NM: f64 = 1_000.;
 
 /// One pad the pair runs from or to: its `{footprint, pad}` address and centre.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +103,8 @@ struct Draft {
     start: Ends,
     /// Fixed centerline vertices; the first is the midpoint of the start pads.
     points: Vec<Point>,
+    /// Segments between fixed vertices that step sideways, by the index of their first vertex.
+    steps: Vec<SidewaysStep>,
     /// The larger class clearance of the two start pads, for the clearance halo.
     clearance_nm: i64,
 }
@@ -111,6 +122,7 @@ impl Draft {
         let count = self.points.len();
         let before = self.changes.len();
         self.changes.retain(|(at, _)| *at < count);
+        self.steps.retain(|step| step.at + 1 < count);
         self.changes.len() != before
     }
 
@@ -244,6 +256,16 @@ pub(crate) enum Size {
 /// The centerline width, gap and corner radius of a request.
 type Sizes = (i64, i64, i64);
 
+/// How the next leg of the centerline is drawn.
+#[derive(Clone, Copy, Debug)]
+struct Style {
+    /// Take the diagonal leg, or the step sideways, first.
+    diagonal_first: bool,
+    /// Step sideways and keep the direction instead of turning towards the pointer.
+    offset: bool,
+    sizes: Sizes,
+}
+
 /// The Route Differential Pair tool of one board view, never saved in files.
 #[derive(Debug, Default)]
 pub(crate) struct PairTool {
@@ -270,10 +292,12 @@ pub(crate) struct PairTool {
     pub(crate) radius_steps: i32,
     /// The part of a step that a touchpad has scrolled so far with Alt held.
     radius_scroll: f32,
-    /// The new radius shown at the pointer after a step, and the time it goes away.
-    radius_note: Option<(String, f64)>,
-    /// The keys of the two radius steps, larger then smaller, as the menu shows them.
-    radius_keys: [String; 2],
+    /// Whether the next leg steps sideways and keeps its direction, instead of turning.
+    offset: bool,
+    /// What a key or the wheel just changed, shown at the pointer, and the time it goes away.
+    note: Option<(String, f64)>,
+    /// The keys of the larger and the smaller radius and of the sideways step, as the menu shows them.
+    keys: [String; 3],
     /// Ribbon field text and whether the field is being edited, per [`Size`].
     pub(crate) text: [String; 3],
     pub(crate) editing: [bool; 3],
@@ -303,7 +327,20 @@ impl PairTool {
         self.shown = None;
         self.radius_steps = 0;
         self.radius_scroll = 0.;
-        self.radius_note = None;
+        self.note = None;
+    }
+
+    /// Switch the next leg between turning towards the pointer and stepping sideways. The choice shows
+    /// at the pointer for a moment and stays for later pairs.
+    pub(crate) fn toggle_offset(&mut self, ctx: &egui::Context) {
+        self.offset = !self.offset;
+        let label = if self.offset { "Sideways offset" } else { "Angle" };
+        self.note = Some((label.into(), ctx.input(|input| input.time) + NOTE_S));
+    }
+
+    /// How the next leg is drawn.
+    fn style(&self) -> Style {
+        Style { diagonal_first: self.diagonal_first, offset: self.offset, sizes: self.sizes() }
     }
 
     /// Apply this frame's corner radius steps: those queued by the shortcuts and the menu, and the
@@ -316,7 +353,8 @@ impl PairTool {
         if !self.tool || !enabled {
             return;
         }
-        self.radius_keys = [crate::keymap::BOARD_RADIUS_UP, crate::keymap::BOARD_RADIUS_DOWN].map(|id| keymap.display_or_empty(id));
+        self.keys = [crate::keymap::BOARD_RADIUS_UP, crate::keymap::BOARD_RADIUS_DOWN, crate::keymap::BOARD_ROUTE_OFFSET]
+            .map(|id| keymap.display_or_empty(id));
         let wheel = if response.contains_pointer() {
             response.ctx.input_mut(|input| radius_step::take_wheel(&mut input.events, &mut self.radius_scroll))
         } else {
@@ -329,7 +367,7 @@ impl PairTool {
         self.radius_nm = radius_step::stepped(self.radius_nm, steps, self.width_nm, unit);
         self.text[2] = units::edit_label(self.radius_nm, unit);
         let label = if self.radius_nm == 0 { "Sharp corners".into() } else { format!("Radius {}", units::label(self.radius_nm, unit)) };
-        self.radius_note = Some((label, response.ctx.input(|input| input.time) + RADIUS_NOTE_S));
+        self.note = Some((label, response.ctx.input(|input| input.time) + NOTE_S));
     }
 
     /// Escape drops an unfinished pair route first, then disarms the tool. Returns false when
@@ -531,6 +569,64 @@ fn centerline_to(points: &[Point], to: Point, diagonal_first: bool, (width_nm, g
     if straight_through(&other, at) { other } else { chosen }
 }
 
+/// The fixed vertices and sideways steps extended to `to` in `style`: an angle as
+/// [`centerline_to`] draws it, or a step sideways (see [`stepped_to`]). A point that does not lie
+/// ahead can not be reached by a step, so it gets an angle.
+fn course_to(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
+    if style.offset
+        && let Some(course) = stepped_to(points, steps, to, style, extend)
+    {
+        return course;
+    }
+    // The bends of the steps so far, so a new bend finds the room they leave.
+    let (width_nm, gap_nm, radius_nm) = style.sizes;
+    let drawn = pair_centerline(points, steps, width_nm + gap_nm, radius_nm).unwrap_or_else(|_| points.to_vec());
+    let line = centerline_to(&drawn, to, style.diagonal_first, style.sizes);
+    (points.iter().copied().chain(line[drawn.len()..].iter().copied()).collect(), steps.to_vec())
+}
+
+/// The fixed vertices extended to `to` without a change of direction: straight on, with one step
+/// sideways when `to` lies beside that line. With `extend` the new vertex moves ahead until the
+/// step's bends fit, so a small shift needs no aiming; end pads stay where they are. `None` when `to`
+/// is not ahead of the last vertex.
+fn stepped_to(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> Option<(Vec<Point>, Vec<SidewaysStep>)> {
+    let last = *points.last()?;
+    let delta = (to.x_nm - last.x_nm, to.y_nm - last.y_nm);
+    let direction = if points.len() > 1 {
+        run_direction(points, steps, points.len() - 2)?
+    } else {
+        // At the pads the route sets off along the axis on which the pointer is farther away.
+        run_direction(&[last, to], &[SidewaysStep { at: 0, early: false }], 0)?
+    };
+    let sign = |component: f64| if component.abs() < 1e-9 { 0 } else { component.signum() as i64 };
+    let unit = (sign(direction.0), sign(direction.1));
+    let length = ((unit.0 * unit.0 + unit.1 * unit.1) as f64).sqrt();
+    let ahead = (delta.0 * unit.0 + delta.1 * unit.1) as f64 / length;
+    let beside = (delta.0 * unit.1 - delta.1 * unit.0) as f64 / length;
+    if ahead <= 0. {
+        return None;
+    }
+    let mut end = to;
+    let (mut points, mut steps) = (points.to_vec(), steps.to_vec());
+    if beside.abs() < SMALLEST_STEP_NM {
+        // Straight on, exactly in the direction of the route.
+        let whole = (ahead / length).round() as i64;
+        end = Point { x_nm: last.x_nm + unit.0 * whole, y_nm: last.y_nm + unit.1 * whole };
+    } else {
+        let (width_nm, gap_nm, radius_nm) = style.sizes;
+        let needed = step_ahead(beside.round() as i64, width_nm + gap_nm, radius_nm) as f64 + 2.;
+        if extend && ahead < needed {
+            let farther = ((needed - ahead) / length).ceil() as i64;
+            end = Point { x_nm: end.x_nm + unit.0 * farther, y_nm: end.y_nm + unit.1 * farther };
+        }
+        steps.push(SidewaysStep { at: points.len() - 1, early: style.diagonal_first });
+    }
+    if end != last {
+        points.push(end);
+    }
+    Some((points, steps))
+}
+
 /// How much of both its legs an arc of `radius_nm` takes up at the interior point `at` of `line`:
 /// the radius times the tangent of half the turn. Zero where the line runs straight on.
 fn bend_length(line: &[Point], at: usize, radius_nm: f64) -> f64 {
@@ -655,12 +751,13 @@ fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, dr
     }
 }
 
-/// The `pcb.route_pair` parameters for the fixed centerline extended to `target` in the chosen
-/// posture (see [`centerline_to`]), with the draft's via pairs as `layer_changes` and end pads
+/// The `pcb.route_pair` parameters for the fixed centerline extended to `target` in `style` (see
+/// [`course_to`]), with the draft's via pairs as `layer_changes` and end pads
 /// when the target is a pad pair. Via sizes are left to the command (net class, else board
 /// preference), as for MCP. A corner radius of zero is left out. `None` while the centerline has a single point.
-fn params(draft: &Draft, target: &Target, diagonal_first: bool, (width_nm, gap_nm, radius_nm): Sizes, board: Uuid, dry_run: bool) -> Option<Value> {
-    let centerline = centerline_to(&draft.points, target.point(), diagonal_first, (width_nm, gap_nm, radius_nm));
+fn params(draft: &Draft, target: &Target, style: Style, board: Uuid, dry_run: bool) -> Option<Value> {
+    let (centerline, steps) = course_to(&draft.points, &draft.steps, target.point(), style, matches!(target, Target::Free(_)));
+    let (width_nm, gap_nm, radius_nm) = style.sizes;
     if centerline.len() < 2 {
         return None;
     }
@@ -672,6 +769,9 @@ fn params(draft: &Draft, target: &Target, diagonal_first: bool, (width_nm, gap_n
     });
     if radius_nm > 0 {
         params["corner_radius_nm"] = json!(radius_nm);
+    }
+    if !steps.is_empty() {
+        params["sideways_steps"] = json!(steps);
     }
     if !draft.changes.is_empty() {
         params["layer_changes"] = json!(draft.changes.iter().map(|(at, layer)| json!({"at": at, "layer": layer})).collect::<Vec<_>>());
@@ -692,8 +792,7 @@ fn commit(state: &State, board: Uuid, target: Option<Target>) -> Result<Command,
     let pair = &state.pair;
     let draft = pair.draft.as_ref().ok_or("No pair route to finish.")?;
     let target = target.unwrap_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint())));
-    let params = params(draft, &target, pair.diagonal_first, pair.sizes(), board, false)
-        .ok_or("Fix at least one centerline vertex before finishing the pair.")?;
+    let params = params(draft, &target, pair.style(), board, false).ok_or("Fix at least one centerline vertex before finishing the pair.")?;
     Ok(Command::new(draft.source, ROUTE_PAIR, params))
 }
 
@@ -704,6 +803,8 @@ enum PairAction {
     Back,
     SwitchLayer,
     Posture,
+    /// Switch between an angle and a step sideways.
+    Offset,
     /// Step the corner radius: up as positive.
     Radius(i32),
     Cancel,
@@ -711,8 +812,9 @@ enum PairAction {
 
 /// Present the pair tool's commands in the shared canvas menu. Escape cancels the same step as
 /// the canvas shortcut. Switch layer is enabled while routing when another visible copper layer
-/// exists (`switch`). `radius_keys` are the shortcuts of the larger and the smaller corner radius.
-fn pair_menu(ui: &mut Ui, routing: bool, switch: bool, radius_keys: &[String; 2]) -> Option<PairAction> {
+/// exists (`switch`). `offset` tells whether the next leg steps sideways. `keys` are the shortcuts of
+/// the larger and the smaller corner radius and of the switch between angle and offset.
+fn pair_menu(ui: &mut Ui, routing: bool, switch: bool, offset: bool, keys: &[String; 3]) -> Option<PairAction> {
     if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         ui.close();
         return Some(PairAction::Cancel);
@@ -729,8 +831,11 @@ fn pair_menu(ui: &mut Ui, routing: bool, switch: bool, radius_keys: &[String; 2]
     if MenuItem::new("Flip pair posture").tool_icon(ToolIcon::Pair).shortcut("/").show(ui) {
         return Some(PairAction::Posture);
     }
+    if MenuItem::new(if offset { "Turn towards the pointer" } else { "Step sideways" }).shortcut(&keys[2]).show(ui) {
+        return Some(PairAction::Offset);
+    }
     menu::separator(ui);
-    for (label, shortcut, steps) in [("Larger corner radius", &radius_keys[0], 1), ("Smaller corner radius", &radius_keys[1], -1)] {
+    for (label, shortcut, steps) in [("Larger corner radius", &keys[0], 1), ("Smaller corner radius", &keys[1], -1)] {
         if MenuItem::new(label).shortcut(shortcut).show(ui) {
             return Some(PairAction::Radius(steps));
         }
@@ -796,7 +901,7 @@ pub(super) fn interact(
     let routing = state.pair.draft.is_some();
     let switch = state.pair.draft.as_ref().is_some_and(|draft| paired_layer(view, draft.current_layer(), hidden).is_some());
     let action = menu::named_context(response, format!("canvas_menu:{}:route_pair", source.view().0), |ui| {
-        pair_menu(ui, routing, switch, &state.pair.radius_keys)
+        pair_menu(ui, routing, switch, state.pair.offset, &state.pair.keys)
     })
     .and_then(|menu| menu.inner);
     if action == Some(PairAction::Cancel) {
@@ -808,6 +913,10 @@ pub(super) fn interact(
     }
     if keys.posture || action == Some(PairAction::Posture) {
         state.pair.diagonal_first = !state.pair.diagonal_first;
+    }
+    if action == Some(PairAction::Offset) {
+        state.pair.toggle_offset(ui.ctx());
+        return out;
     }
     if let Some(PairAction::Radius(steps)) = action {
         state.pair.radius_steps += steps;
@@ -836,10 +945,10 @@ pub(super) fn interact(
             return out;
         };
         let at = pair_grid_target(pointer, camera, rect, draft.start.midpoint(), !ui.input(|input| input.modifiers.ctrl));
-        let (diagonal_first, sizes) = (state.pair.diagonal_first, state.pair.sizes());
+        let style = state.pair.style();
         state.preparation.cancel();
         if let Some(draft) = &mut state.pair.draft {
-            draft.points = centerline_to(&draft.points, at, diagonal_first, sizes);
+            (draft.points, draft.steps) = course_to(&draft.points, &draft.steps, at, style, true);
             match draft.switch_layer(next) {
                 Ok(()) => out.switch_layer = Some(draft.current_layer().to_owned()),
                 Err(error) => out.error = Some(error),
@@ -882,7 +991,8 @@ pub(super) fn interact(
             Ok((pair, start, clearance_nm)) => {
                 let points = vec![start.midpoint()];
                 state.pair.drop_draft();
-                state.pair.draft = Some(Draft { source, layer: layer.to_owned(), changes: Vec::new(), pair, start, points, clearance_nm });
+                state.pair.draft =
+                    Some(Draft { source, layer: layer.to_owned(), changes: Vec::new(), pair, start, points, steps: Vec::new(), clearance_nm });
             }
             Err(error) => out.error = Some(error),
         }
@@ -901,9 +1011,9 @@ pub(super) fn interact(
         Target::Free(at) => {
             // A click on a start pad, such as the second click of a double-click there, adds nothing.
             let on_start = pad_at(pointer, camera, rect, view, layer_id).is_some_and(|hit| draft.start.contains(&hit.pad.footprint, &hit.pad.number));
-            let (diagonal_first, sizes) = (state.pair.diagonal_first, state.pair.sizes());
+            let style = state.pair.style();
             if let Some(draft) = state.pair.draft.as_mut().filter(|_| !on_start) {
-                draft.points = centerline_to(&draft.points, at, diagonal_first, sizes);
+                (draft.points, draft.steps) = course_to(&draft.points, &draft.steps, at, style, true);
             }
             // A double-click right after the start, with nothing fixed yet, finishes nothing.
             if response.double_clicked() && state.pair.draft.as_ref().is_some_and(|draft| draft.points.len() > 1) {
@@ -932,8 +1042,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
         state.pair.target = Some(target_at(pointer, camera, rect, view, draft, snap_to_grid).0);
     }
     let pair = &state.pair;
-    let Some(params) = pair.target.as_ref().and_then(|target| params(draft, target, pair.diagonal_first, pair.sizes(), view.target.board, true))
-    else {
+    let Some(params) = pair.target.as_ref().and_then(|target| params(draft, target, pair.style(), view.target.board, true)) else {
         state.preparation.cancel();
         state.pair.requested = None;
         return;
@@ -986,7 +1095,8 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
             }
         }
         let target = pair.target.as_ref().map_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint())), Clone::clone);
-        let guide = centerline_to(&draft.points, target.point(), pair.diagonal_first, pair.sizes());
+        let (points, steps) = course_to(&draft.points, &draft.steps, target.point(), pair.style(), matches!(target, Target::Free(_)));
+        let guide = pair_centerline(&points, &steps, pair.width_nm + pair.gap_nm, pair.radius_nm).unwrap_or(points);
         for segment in guide.windows(2) {
             pcbcraft_chrome::board::airwire(painter, camera.screen(segment[0], rect), camera.screen(segment[1], rect));
         }
@@ -1010,7 +1120,7 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         painter.ctx().set_cursor_icon(egui::CursorIcon::None);
         pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(grid_target(pointer, camera, rect, snap_to_grid), rect), false);
     }
-    if let (Some(pointer), Some((label, until))) = (pointer, &pair.radius_note) {
+    if let (Some(pointer), Some((label, until))) = (pointer, &pair.note) {
         let left = until - painter.ctx().input(|input| input.time);
         if left > 0. {
             let size = pcbcraft_chrome::board::dimension_label_size(painter, label);
@@ -1075,6 +1185,35 @@ mod tests {
         // A second vertex on the same straight run counts the whole run.
         let split = [p(0, 0), p(2_000_000, 0), p(2_900_000, 900_000), p(3_000_000, 1_000_000)];
         assert_eq!(centerline_to(&split, p(6_000_000, 2_000_000), false, sizes)[4], p(5_000_000, 1_000_000));
+    }
+
+    /// A step keeps the direction, moves ahead until its bends fit, and leaves the next leg going
+    /// the same way. Behind the route and without `offset` the leg is an angle.
+    #[test]
+    fn a_step_sideways_keeps_the_direction_of_the_route() {
+        let style = Style { diagonal_first: false, offset: true, sizes: (200_000, 200_000, 500_000) };
+        let fixed = [p(0, 0), p(2_000_000, 0)];
+        let (points, steps) = course_to(&fixed, &[], p(2_100_000, 100_000), style, true);
+        assert_eq!(steps, [SidewaysStep { at: 1, early: false }]);
+        let needed = step_ahead(100_000, 400_000, 500_000);
+        assert!(points[2].y_nm == 100_000 && (points[2].x_nm - 2_000_000 - needed).abs() < 5, "{points:?}");
+        assert!(pair_centerline(&points, &steps, 400_000, 500_000).is_ok());
+        let pads = course_to(&fixed, &[], p(2_100_000, 100_000), style, false).0;
+        assert_eq!(pads[2], p(2_100_000, 100_000), "end pads stay where they are");
+
+        let (on, steps) = course_to(&points, &steps, p(9_000_000, 100_200), style, true);
+        assert_eq!((on[3], steps.len()), (p(9_000_000, 100_000), 1), "straight on along the new line");
+        let (turned, _) = course_to(&on, &steps, p(8_000_000, 3_000_000), style, true);
+        assert!(turned.len() > 4, "a point behind is reached with an angle: {turned:?}");
+        let angle = Style { offset: false, ..style };
+        assert_eq!(
+            course_to(&fixed, &[], p(6_000_000, 1_000_000), angle, true).0,
+            centerline_to(&fixed, p(6_000_000, 1_000_000), false, style.sizes)
+        );
+
+        let diagonal = [p(0, 0), p(2_000_000, 2_000_000)];
+        let (points, steps) = course_to(&diagonal, &[], p(4_000_000, 3_900_000), style, true);
+        assert_eq!((points[2], steps.len()), (p(4_000_000, 3_900_000), 1));
     }
 
     /// GUI regression (#85): the start midpoint 37 µm off a 0.127 mm grid with a vertex clicked

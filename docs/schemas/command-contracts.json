@@ -23636,6 +23636,27 @@
             "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
             "type": "string"
           },
+          "sideways_steps": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "maximum": 254,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "early": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "at"
+              ],
+              "type": "object"
+            },
+            "maxItems": 255,
+            "type": "array"
+          },
           "start_negative": {
             "additionalProperties": false,
             "properties": {

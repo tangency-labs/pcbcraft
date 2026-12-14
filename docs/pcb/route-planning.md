@@ -569,6 +569,15 @@ route, and the command turns it into two coupled tracks and checks them.
   nanometres, so a rounded pair runs 6 nm further apart than asked and never inside its clearance. Fan-in, fan-out and via corners stay
   sharp. Without it every corner is sharp; to round tracks that are already routed, use
   [Round Corners](round-corners.md).
+- **Sideways steps.** `sideways_steps` marks centerline segments that shift the route and keep its
+  direction, as `{"at": 1}` for the segment from point 1 to point 2. That segment may have any
+  angle: point 2 is how far ahead and how far sideways the route goes. With a corner radius the
+  step is two opposite arcs with the full radius. A small step turns by less than 45°, so it needs
+  no smaller radius; a large one has a straight 45° part. Without a radius it is a 45° leg. The
+  step is taken right before the second point, or right after the first with `"early": true`. If the
+  second point is too near, the refusal names the distance ahead that the step needs. A step at the
+  first point takes the direction of the next segment that is no step, otherwise the axis on which it
+  moves most.
 - **Sides.** The positive track takes the side that keeps both fans shortest;
   `positive_side` reports it, looking along the centerline from its first point on screen.
 - **Fan-in and fan-out.** Each track leaves its start pad straight along the centerline until it
@@ -657,7 +666,10 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    midpoint is off the grid in whole grid steps. A leg whose 45° or straight part would be
    shorter than half the pair pitch runs without it; at end pads the fans take up that offset.
    With a corner radius, a leg that would bend at the last fixed vertex where the arcs have no
-   room runs straight on from it first and bends later.
+   room runs straight on from it first and bends later. **O** switches to a sideways offset: the
+   route keeps its direction and steps over to the pointer's line, early or late with **/**. If the
+   pointer is too near for the two bends, the next vertex moves ahead as far as they need. **O**
+   again turns towards the pointer as before.
 3. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
    the same rule): the centerline ends at their midpoint and both tracks fan out to the pads.
    **Enter**, **End** or a double-click finishes at the fixed vertices without end pads.
@@ -676,7 +688,8 @@ When the command refuses the current centerline, its reason is shown in the stat
 last accepted preview stays dimmed; the pointer is never blocked. A result for an older
 pointer position or revision is not drawn as current, and an edit from another client drops the
 draft. The right-click menu offers **Finish pair**, **Remove last vertex**, **Switch layer**
-(the via pair at the menu's opening point), **Flip pair posture** and **Cancel**.
+(the via pair at the menu's opening point), **Flip pair posture**, **Step sideways** or **Turn towards the
+pointer**, the two corner radius steps and **Cancel**.
 
 **Pair width** and **Pair gap** take the place of the track and via sizes in the ribbon while the
 tool is armed. At each start they

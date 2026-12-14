@@ -39,8 +39,9 @@ const ENDS_ROUNDING_NM: f64 = 2.0;
 /// A new arc may come this much closer than the replaced corner did: integer centres and
 /// tangent points each round by up to about a nanometre.
 const CLEARANCE_SLACK_NM: f64 = 2.0;
-/// A shortened segment this short or shorter is removed; the arcs at its ends then meet.
-const MIN_REMAINING_NM: f64 = 2.0;
+/// A shortened segment this short or shorter is removed; the arcs at its ends then meet. They may
+/// also overlap by this much: both ends of each arc round to whole nanometres.
+const MIN_REMAINING_NM: f64 = 4.0;
 
 /// Most segment pairs at joints, and most parallel corner pairs across a differential pair's
 /// conductors, that one request may compare. Both grow with the square of the selection.
@@ -821,16 +822,16 @@ fn shorten(
             }
         }
         let along = dot(vector(track.start, track.end), vector(original.start, original.end));
-        if along < 0. {
+        let rest = norm(vector(track.start, track.end));
+        if along < 0. && rest > MIN_REMAINING_NM {
             let cuts: Vec<Cut> = cuts
                 .iter()
                 .map(|(at, _, cut, plan)| Cut { at: *at, length_nm: *cut, radius_nm: plan.radius_nm, offset_nm: plan.offset_nm })
                 .collect();
             return Err(does_not_fit(norm(vector(original.start, original.end)), &cuts, requested, &name(original)));
         }
-        let rest = norm(vector(track.start, track.end));
         if rest <= MIN_REMAINING_NM {
-            dropped.insert(index, rest);
+            dropped.insert(index, if along < 0. { -rest } else { rest });
         }
     }
     let mut index = 0..;
