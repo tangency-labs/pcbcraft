@@ -109,7 +109,7 @@ acceptance evidence.
 
 ## Authoring basics
 
-[![An editable copy of the Resistor 0603 footprint, showing numbered pads, the reference text, and its Properties.](../book/images/footprint-editor.png)](../book/images/footprint-editor.png)
+[![An editable copy of the Resistor 0603 footprint in the Footprint Editor, with its pads and reference text on the canvas, its items in the Browser, and its Properties.](../book/images/footprint-editor.png)](../book/images/footprint-editor.png)
 
 Choose **Symbol Editor** or **Footprint Editor** from the workspace picker.
 The picker remains accessible in compact headers, and each editor's **Library → New**
@@ -126,6 +126,11 @@ launchers; inside an editor it holds document operations.
 The browser tree selects definition metadata or a stable primitive ID.
 Compact and expanded properties share one revision-bound draft, including invalid
 typed lengths; Apply commits once, and Reset discards only those field edits.
+
+A symbol's **Definition** properties group its default fields under their names:
+**Reference**, **Value** and then each optional field. Every group holds that
+field's text settings, such as **Visible**, **Show name** and **Height (mm)**;
+an optional field's group also holds its name and value.
 
 Symbols have integrated pin leads with length, four directions, name/number visibility,
 label sizes and line, inverted, clock or inverted-clock styles. Electrical type is
@@ -205,7 +210,8 @@ positive annulus; circles share one diameter. Slot/pad-stack/mask/paste editing
 is still outside this slice.
 
 Modifier-click and directional selection boxes select groups; the Browser supports
-modifier selection too. Draw/Modify/Copy ribbon groups expose move, quarter-turn
+modifier selection too. It starts collapsed in the Symbol Editor, where the
+[Pin table](#edit-pins-in-a-table) finds pins by number and name. Draw/Modify/Copy ribbon groups expose move, quarter-turn
 rotation, mirrors, delete, duplicate, clipboard and rectangular arrays. An array
 includes its original cell, accepts unit-aware row/column pitches and creates unused
 electrical numbers in row order. The whole operation is one validated undo step.
@@ -266,7 +272,8 @@ plated slots, `pcbcraft-library-item/9` with per-layer pad stacks,
 `pcbcraft-library-item/11` with windowed paste openings. A
 footprint draft with a courtyard height or the courtyard requirement uses
 `pcbcraft-library-item/13` until both are removed, and one with filled silkscreen
-artwork uses `pcbcraft-library-item/16` while the fill remains. The envelope records definition identity,
+artwork uses `pcbcraft-library-item/16` while the fill remains. One with a rule area that
+[allows pad nets](footprint-schema-v14.md#allow-the-nets-of-some-pads) uses `pcbcraft-library-item/17`. The envelope records definition identity,
 revision, provenance (including a forked footprint’s original source record and
 a version-9 symbol’s [`source`](symbol-schema.md#source-provenance), kept in
 `pcbcraft-library-item/12`)
@@ -331,7 +338,8 @@ published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols, or
 the wider format the draft has moved to or was opened in, and
 [`pcbcraft-footprint/22`](footprint-schema.md) for footprints, including after
 optional records are removed, or [`pcbcraft-footprint/23`](footprint-schema.md#filled-silkscreen-artwork)
-for a footprint with filled silkscreen artwork. Older published and project-pinned revisions
+for a footprint with filled silkscreen artwork, or
+[`pcbcraft-footprint/24`](footprint-schema-v14.md#allow-the-nets-of-some-pads) with a rule area that allows pad nets. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before
 saving or exporting. Native source registration/search is available through
@@ -409,6 +417,13 @@ and takes its name and type. A sorted table stays sorted when a pin is added or 
 edit in the sorted column ends. A pin without a native lead shows an empty length
 and keeps no lead unless a length is entered; its style and orientation are
 read-only until then.
+
+The canvas highlights the pin of the row clicked or edited last, and pans when the
+dialog would cover it. The dialog can also be dragged by its title bar. A pin of
+another unit is shown with that unit's drawing while its row is picked. The
+highlight changes neither the selection nor the active unit and ends when the table
+closes. A pin added in the table is highlighted only once **OK** has added it and the
+table is opened again.
 
 While a cell is being edited, the table can be filled from the keyboard. Opening a
 text cell selects its value, so typing replaces it. **Tab** and **Shift+Tab** move

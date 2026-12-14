@@ -376,6 +376,10 @@ impl PcbApp {
                 (Some(crate::sheet_parameters::Edit::Parameter(change)), Some(sheet)) => {
                     self.run(pcbcraft_engine::parameters::SET, &change.params(sheet, revision));
                 }
+                (Some(crate::sheet_parameters::Edit::PageReferences(mut params)), Some(_)) => {
+                    params["expected_revision"] = serde_json::json!(revision);
+                    self.run(pcbcraft_engine::page_references::SET, &params);
+                }
                 (Some(crate::sheet_parameters::Edit::Page(action)), Some(_)) => {
                     let view = self.views.active.id();
                     self.queue_view_action(ui.ctx(), view, crate::editor_windows::ViewAction::Browse(action));

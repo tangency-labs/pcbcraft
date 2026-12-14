@@ -28,6 +28,7 @@ pub(super) enum Action {
     Duplicate,
     Delete,
     SelectAll,
+    SelectMatching,
 }
 
 /// One view-local physical ghost, cancelled by ordinary input-authority changes.
@@ -177,6 +178,23 @@ pub(super) fn editable_straight_track<'a>(
 
 /// A canvas tool or preview retains exclusive ownership of input and its source selection.
 pub(super) fn busy(state: &BoardState) -> bool {
+    shows_earlier(state) || editing(state)
+}
+/// Whether the canvas shows an earlier version instead of this board. Edits of the selection
+/// wait for that view to end, because their result would not be visible.
+pub(super) fn shows_earlier(state: &BoardState) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        state.compare.shows_earlier()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = state;
+        false
+    }
+}
+/// Whether a tool, a gesture or a clipboard preview is under way on this board.
+pub(super) fn editing(state: &BoardState) -> bool {
     state.clipboard.active() || authored_tool(state)
 }
 /// Tools, including the view-only ruler, supersede a clipboard preview before canvas input runs.
@@ -209,6 +227,7 @@ impl PcbApp {
             Action::Duplicate => self.duplicate_board_clipboard(),
             Action::Delete => self.delete_board_items(),
             Action::SelectAll => self.select_all_board(),
+            Action::SelectMatching => self.begin_select_matching(),
         }
     }
 
