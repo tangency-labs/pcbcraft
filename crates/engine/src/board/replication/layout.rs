@@ -498,6 +498,9 @@ struct Copy {
     needs_contact: bool,
 }
 
+/// A via with the one net it joins, if any.
+type PlacedVia = (Via, Option<usize>);
+
 /// What [`copy_copper`] added and left out.
 #[derive(Default)]
 struct Copied {
@@ -531,7 +534,7 @@ fn copy_copper(
     for track in &next.board.tracks {
         tracks.entry(track_shape(track)).or_default().push((track.id, nets.copper.get(&track.id).copied()));
     }
-    let mut vias: BTreeMap<(i64, i64), Vec<(Via, Option<usize>)>> = BTreeMap::new();
+    let mut vias: BTreeMap<(i64, i64), Vec<PlacedVia>> = BTreeMap::new();
     for via in &next.board.vias {
         vias.entry((via.at.x_nm, via.at.y_nm)).or_default().push((via.clone(), nets.copper.get(&via.id).copied()));
     }
@@ -579,7 +582,7 @@ fn copy_copper(
                 ..source.clone()
             };
             let there = vias.entry((at.x_nm, at.y_nm)).or_default();
-            let same = |(via, on): &&(Via, Option<usize>)| {
+            let same = |(via, on): &&PlacedVia| {
                 (via.diameter_nm, via.drill_nm, via.protection) == (copy.diameter_nm, copy.drill_nm, copy.protection)
                     && (*on == Some(net) || on.is_none() && via.net_assignment == copy.net_assignment)
             };
