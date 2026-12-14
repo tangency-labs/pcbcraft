@@ -264,6 +264,8 @@ fn ambiguous_split_has_explicit_persisted_revision_checked_resolution() {
 
 /// A full registry survives folder/archive round trips; one extra record or a named edit
 /// requiring a new identity is refused without publishing a partial project transaction.
+/// Block preview and insertion both need the same new registry slot, so both must fail
+/// at capacity without changing the project, revision, undo/redo history or update preview.
 #[test]
 fn exhausted_registry_preserves_the_project_revision_history_and_update_preview() {
     assert_eq!(MAX_RECORDS, 4096);

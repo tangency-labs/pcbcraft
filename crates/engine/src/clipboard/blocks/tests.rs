@@ -1519,11 +1519,56 @@ fn copied_same_sheet_anchors_match_by_resolved_electrical_name() {
     assert_eq!(w_electrical.net_index_for(child_pins[5][0]).unwrap(), w_electrical.net_index_for(child_pins[5][1]).unwrap());
 }
 
-/// Capturing a component whose assigned footprint or native part variant carries a body-model
-/// `source_path` is refused without mutating state, decoding rejects hand-edited blocks that
-/// embed `source_path`, and plain schematic Copy/Paste of the same component remains unchanged.
+/// Even a bus alone has a whole-sheet origin. Child drawings and title context survive
+/// repeated insertion without sharing identities or modifying parent settings.
 #[test]
-fn capture_and_decode_reject_footprint_body_model_source_paths() {
+fn bus_only_and_mixed_block_sheets_keep_drawings_and_page_context() {
+    let mut source = Session::default();
+    source.apply("project.new", &json!({"name":"Drawing"})).unwrap();
+    let root = source.project().unwrap().sheet_target();
+    apply(&mut source, crate::buses::DRAW, json!({"sheet":root.id(),"points":[{"x_nm":0,"y_nm":0},{"x_nm":10*GRID_NM,"y_nm":0}]}));
+    let bus_only = saved_block(&mut source, root);
+    apply(&mut source, crate::buses::PLACE_ENTRY, json!({"sheet":root.id(),"x_nm":GRID_NM,"y_nm":0,"direction":"down_right"}));
+    apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":0,"y_nm":20*GRID_NM}));
+    apply(&mut source, "sheet.set_page", json!({"sheet":root.id(),"paper":"a2","orientation":"portrait"}));
+    apply(&mut source, crate::parameters::SET, json!({"scope":"sheet","sheet":root.id(),"name":"Title","value":"Private drawing"}));
+    let mixed = saved_block(&mut source, root);
+    let mut dest = Session::default();
+    dest.apply("project.new", &json!({"name":"Destination"})).unwrap();
+    let before = dest.snapshot().unwrap();
+    for (index, text) in [&bus_only, &mixed, &mixed].into_iter().enumerate() {
+        apply(&mut dest, INSERT, json!({"text":text,"x_nm":index as i64 * 60 * GRID_NM,"y_nm":0}));
+    }
+    let after = dest.snapshot().unwrap();
+    assert_eq!(before.page(), after.page());
+    assert_eq!(before.parameters(), after.parameters());
+    assert_eq!(before.sheets[0].parameters, after.sheets[0].parameters);
+    let mut ids = BTreeSet::new();
+    assert_eq!(after.sheets.len(), 4);
+    for (index, sheet) in after.sheets.iter().enumerate().skip(1) {
+        assert_eq!(sheet.buses.len(), 1);
+        assert_eq!(sheet.buses[0].points, source.project().unwrap().buses[0].points);
+        assert!(ids.insert(sheet.buses[0].id));
+        if index == 1 {
+            assert!(sheet.bus_entries.is_empty());
+            continue;
+        }
+        assert_eq!(sheet.symbols.len(), 1);
+        assert_eq!(sheet.bus_entries.len(), 1);
+        assert!(ids.insert(sheet.bus_entries[0].id));
+        assert_eq!(sheet.bus_entries[0].at, source.project().unwrap().bus_entries[0].at);
+        assert_eq!(sheet.bus_entries[0].direction, crate::buses::Direction::DownRight);
+        assert_eq!(sheet.page, source.project().unwrap().page());
+        assert_eq!(sheet.parameters, source.project().unwrap().sheets[0].parameters);
+        let target = SheetTarget { project: after.id(), sheet: sheet.sheet_id };
+        assert_eq!(after.resolve_text(Some(target), "${TITLE}").text, "Private drawing");
+    }
+}
+
+/// Strip paths from assigned and variant models without mutating the source; refuse
+/// injected paths on decode and retain local references in ordinary Copy/Paste.
+#[test]
+fn capture_strips_and_decode_rejects_footprint_body_model_source_paths() {
     use crate::board::{assignment::Assignment, footprint_assets::BodyModel};
 
     let mut source = Session::default();
@@ -1563,6 +1608,18 @@ fn capture_and_decode_reject_footprint_body_model_source_paths() {
         opacity_ppm: None,
         visible: None,
     }];
+    leaked_fp.assets.push(crate::board::footprint_assets::Asset {
+        id: "body".into(),
+        sha256: "a".repeat(64),
+        media_type: crate::board::footprint_assets::MediaType::Step,
+        storage: crate::board::footprint_assets::Storage::LibraryRelative,
+        path: "models/body.step".into(),
+    });
+    let mut portable = leaked_fp.imported_body_models[0].clone();
+    portable.asset = Some("body".into());
+    portable.opacity_ppm = Some(750_000);
+    leaked_fp.imported_body_models.push(portable.clone());
+    portable.source_path = None;
     let leaked_fp = Arc::new(leaked_fp);
     source
         .assign_native_footprint(
@@ -1590,7 +1647,7 @@ fn capture_and_decode_reject_footprint_body_model_source_paths() {
         .to_owned();
     assert!(!clean_block.contains("source_path"));
 
-    // Capturing R2 (selection or whole sheet) is refused cleanly without mutating state or history.
+    // Selection and whole-sheet captures omit the path-only model and keep the portable one.
     let before = source.snapshot().unwrap();
     let revision = source.revision();
     let history = (source.undo.len(), source.redo.len());
@@ -1598,8 +1655,18 @@ fn capture_and_decode_reject_footprint_body_model_source_paths() {
         json!({"name":"Leaked R2","sheet":root.id(),"items":{"symbols":[symbols[1].0],"wires":[]},"expected_revision":revision}),
         json!({"name":"Leaked sheet","sheet":root.id(),"expected_revision":revision}),
     ] {
-        let err = source.execute(CAPTURE, &params).unwrap_err();
-        assert!(matches!(&err, CommandError::InvalidParams(reason) if reason.contains("source paths")), "{err:?}");
+        let result = source.execute(CAPTURE, &params).unwrap();
+        let text = result["block"].as_str().unwrap();
+        assert!(!text.contains("source_path") && !text.contains("/home/alice"));
+        let mut target = Session::default();
+        target.apply("project.new", &json!({"name":"Portable","create_board":false})).unwrap();
+        apply(&mut target, INSERT, json!({"text":text,"x_nm":0,"y_nm":0}));
+        let docs = crate::persistence::encode_documents(target.snapshot().unwrap()).unwrap();
+        let reopened = crate::persistence::decode_documents(&docs).unwrap();
+        let pinned = &reopened.schematic_packages.definitions[&leaked_fp.key()];
+        assert_eq!(pinned.imported_body_models.as_slice(), std::slice::from_ref(&portable));
+        assert_eq!(pinned.assets, leaked_fp.assets);
+        assert_eq!(before.schematic_packages.definitions[&leaked_fp.key()].imported_body_models.len(), 2);
         assert!(Arc::ptr_eq(&before, &source.snapshot().unwrap()));
         assert_eq!(source.revision(), revision);
         assert_eq!((source.undo.len(), source.redo.len()), history);
@@ -1641,7 +1708,10 @@ fn capture_and_decode_reject_footprint_body_model_source_paths() {
     apply(&mut source, crate::clipboard::PASTE, json!({"sheet":root.id(),"text":clip_text,"x_nm":48*GRID_NM,"y_nm":0}));
     assert_eq!(source.project().unwrap().all_symbols().count(), before_count + 1);
 
-    // Selected native part whose resolved footprint variant carries a `source_path` is also refused.
+    assert!(clip_text.contains("/home/alice/private/body.step"));
+    assert_eq!(source.project().unwrap().schematic_packages.definitions[&leaked_fp.key()], leaked_fp);
+
+    // The only model on a selected native part variant has no portable reference.
     let part_docs: crate::library::sources::Documents = [
         ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
         ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
@@ -1693,6 +1763,12 @@ fn capture_and_decode_reject_footprint_body_model_source_paths() {
     assert!(crate::persistence::encode_documents(Arc::new(part_project.clone())).is_ok());
     part_source.open_snapshot(Arc::new(part_project));
 
-    let err = part_source.execute(CAPTURE, &json!({"name":"Leaked variant","expected_revision":part_source.revision()})).unwrap_err();
-    assert!(matches!(&err, CommandError::InvalidParams(reason) if reason.contains("source paths")), "{err:?}");
+    let sheet = part_source.project().unwrap().sheet_target();
+    let text = saved_block(&mut part_source, sheet);
+    assert!(!text.contains("source_path") && !text.contains("/home/alice"));
+    let (_, _, _, fragment) = BlockDocument::decode(&text).unwrap();
+    let part = fragment.project.components[&comp_id].part.as_ref().unwrap();
+    assert!(part.resolved.footprints["0603"].imported_body_models.is_empty());
+    let original = part_source.project().unwrap().components[&comp_id].part.as_ref().unwrap();
+    assert_eq!(original.resolved.footprints["0603"].imported_body_models[0].source_path.as_deref(), Some("/home/alice/private/variant.step"));
 }

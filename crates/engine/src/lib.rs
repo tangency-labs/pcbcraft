@@ -7931,7 +7931,7 @@ impl Session {
         }
         if id == clipboard::blocks::INSERT && params["dry_run"].as_bool() == Some(true) {
             self.validate_project_command(id, params)?;
-            return self.block_candidate(params).map(|(_, preview)| preview);
+            return self.block_candidate(params, true).map(|(_, preview)| preview);
         }
         if id.starts_with("library.") {
             let before = self.revision;
@@ -8542,7 +8542,7 @@ impl Session {
         }
         if id == clipboard::blocks::INSERT && params["dry_run"].as_bool() == Some(true) {
             self.validate_project_command(id, params)?;
-            self.block_candidate(params)?;
+            self.block_candidate(params, false)?;
             return Ok(self.revision);
         }
         if id == schematic::place_fields::PLACE_FIELDS {
@@ -9305,7 +9305,7 @@ impl Session {
                 self.capture_block(params)?;
             }
             clipboard::blocks::INSERT => {
-                let (prepared, _) = self.block_candidate(params)?;
+                let (prepared, _) = self.block_candidate(params, false)?;
                 if params["dry_run"].as_bool() != Some(true) {
                     self.publish(prepared);
                 }

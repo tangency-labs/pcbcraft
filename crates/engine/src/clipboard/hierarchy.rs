@@ -125,7 +125,7 @@ impl Fragment {
             Arc::new(project.no_connect_ends.iter().filter_map(|id| detached.get(&WireEndpoint::Junction(*id)).copied()).collect());
         let mut sheets = vec![root];
         sheets.extend(project.sheets.iter().filter(|s| included.contains(&s.sheet_id)).cloned());
-        let fragment = Self::captured(project, sheets, cursor, cut_sheets, IntentScope::SelectedUnits)?;
+        let fragment = Self::captured(project, sheets, cursor, cut_sheets, IntentScope::SelectedUnits, None)?;
         fragment.validate_scope(true)?;
         Ok(fragment)
     }
@@ -162,12 +162,14 @@ impl Fragment {
     /// endpoints are rebound by wire order before validation, retaining exact shared connectivity.
     /// Duplicated sheets receive new occurrence IDs in the destination use; Cut reuse keeps IDs.
     /// If any new owner carries a lock, adopt storage metadata on the completed hierarchy.
+    /// Standalone blocks also retain child paper, parameters and graphical bus drawings.
     pub(super) fn placed_hierarchy(
         &self,
         destination: &Project,
         at: Point,
         first_id: u64,
         options: &PasteOptions,
+        standalone_block: bool,
     ) -> Result<(Project, Selection), CommandError> {
         if options.net_name_suffix.len() > 200 || options.net_name_suffix.chars().any(char::is_control) {
             return Err(invalid("invalid net-name suffix"));
@@ -208,7 +210,21 @@ impl Fragment {
             for source in sources.iter().skip(1) {
                 let id = crate::fresh_id()?;
                 sheet_map.insert(source.sheet_id, id);
-                let sheet = next.new_sheet_record(id, unique_sheet_name(&source.sheet_name, &mut names)?)?;
+                let mut sheet = next.new_sheet_record(id, unique_sheet_name(&source.sheet_name, &mut names)?)?;
+                if standalone_block {
+                    sheet.page = source.page;
+                    sheet.parameters = source.parameters.clone();
+                    // Child coordinates are unchanged. Allocate here, before the flat selection
+                    // can skip a sheet whose only objects are buses or entries.
+                    sheet.buses = source.buses.clone();
+                    for bus in Arc::make_mut(&mut sheet.buses) {
+                        bus.id = allocate(&mut cursor)?;
+                    }
+                    sheet.bus_entries = source.bus_entries.clone();
+                    for entry in Arc::make_mut(&mut sheet.bus_entries) {
+                        entry.id = allocate(&mut cursor)?;
+                    }
+                }
                 Arc::make_mut(&mut next.sheets).push(sheet);
             }
         }

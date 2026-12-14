@@ -44,10 +44,13 @@ and package choice.
   references a project-owned packaged footprint asset (`storage: "packaged"`) is
   refused because `.pcblock` is a standalone UTF-8 JSON document without binary
   asset payloads.
-- Capturing a component whose assigned footprint or selected native part carries
-  a footprint body model `source_path` is refused, and `.pcblock` decoding
-  rejects any block containing a body model `source_path`, so local host paths
-  never enter a saved block.
+- Capture removes body model `source_path` values from assigned footprints and
+  selected part variants. Models with a library-relative asset keep that asset
+  and their transforms. Path-only models are omitted because they have no
+  portable reference. Decoding rejects blocks that contain model source paths.
+- Copied child sheets keep their page settings, sheet parameters, graphical
+  buses and bus entries. Even a sheet containing only a bus can be saved.
+  Insertion does not replace the destination parent's settings.
 - Capturing never mutates the source project, revision or undo history, and is
   available in `--read-only` headless sessions.
 

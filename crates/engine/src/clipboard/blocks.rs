@@ -144,11 +144,21 @@ fn wrap(fragment: &mut Fragment) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// Keep asset-backed models and their transforms, omitting path-only models because a
+/// native body model needs at least one reference. Never edit the source definition.
+fn strip_model_paths(definition: &mut Arc<crate::board::definition::FootprintDefinition>) {
+    if definition.imported_body_models.iter().any(|model| model.source_path.is_some()) {
+        Arc::make_mut(definition).imported_body_models.retain_mut(|model| {
+            model.source_path = None;
+            model.asset.is_some()
+        });
+    }
+}
+
 /// Narrow a schematic capture to what a portable block may carry. Only the block path applies
 /// this: plain Copy keeps its own fragment scope. Project records, binary asset payloads and
 /// source layout state stay with the source project, and a captured footprint that needs a
-/// packaged asset or carries a local body-model `source_path` is refused rather than inserted
-/// with a missing payload or disclosing a host path.
+/// packaged asset is refused. Remove local model paths from assignments and part variants.
 fn block_scope(fragment: &mut Fragment) -> Result<(), CommandError> {
     let project = Arc::make_mut(&mut fragment.project);
     project.net_classes = Arc::default();
@@ -168,8 +178,13 @@ fn block_scope(fragment: &mut Fragment) -> Result<(), CommandError> {
     {
         return Err(invalid("Reusable blocks cannot carry packaged footprint assets. Keep them in the project archive."));
     }
-    if super::fragment_footprints(project).any(|definition| definition.imported_body_models.iter().any(|model| model.source_path.is_some())) {
-        return Err(invalid("Reusable blocks cannot carry footprint body model source paths."));
+    for definition in Arc::make_mut(&mut project.schematic_packages).definitions.values_mut() {
+        strip_model_paths(definition);
+    }
+    for selection in Arc::make_mut(&mut project.components).values_mut().filter_map(|part| part.part.as_mut()) {
+        for definition in Arc::make_mut(&mut selection.resolved).footprints.values_mut() {
+            strip_model_paths(definition);
+        }
     }
     Ok(())
 }
@@ -189,7 +204,8 @@ fn capture(project: &Project, params: &Value) -> Result<Fragment, CommandError> 
         let mut sheets = vec![project.sheets[project.sheet_index].clone()];
         sheets.extend(project.sheets.iter().filter(|sheet| descendants.contains(&sheet.sheet_id)).cloned());
         let cursor = project.allocation_high_water().checked_add(1).ok_or_else(|| invalid("block exhausts object IDs"))?;
-        Fragment::captured(project, sheets, cursor, false, IntentScope::CapturedParts)?
+        let origin = (!project.buses.is_empty() || !project.bus_entries.is_empty()).then_some(Point { x_nm: 0, y_nm: 0 });
+        Fragment::captured(project, sheets, cursor, false, IntentScope::CapturedParts, origin)?
     };
     block_scope(&mut fragment)?;
     if project.units.iter().any(|(unit, _)| fragment.project.components.contains_key(&unit.0) && !fragment.project.units.contains_key(unit)) {
@@ -508,19 +524,29 @@ impl Session {
 
     /// Plan a validated disposable insertion on the addressed sheet. Neither preview nor a failed
     /// insertion consumes object IDs, history, or the saved `.pcblock` document.
-    pub(crate) fn block_candidate(&self, params: &Value) -> Result<(crate::board::relations::Prepared, Value), CommandError> {
+    /// Only the execute dry-run needs the rendered preview; apply skips the snapshot scan.
+    pub(crate) fn block_candidate(&self, params: &Value, render_preview: bool) -> Result<(crate::board::relations::Prepared, Value), CommandError> {
         self.check_revision(params)?;
         let destination = self.open_project()?;
         let destination =
             destination.for_sheet(destination.resolve_sheet(params["sheet"].as_str())?).ok_or_else(|| invalid("missing destination sheet"))?;
         let (id, version, name, fragment) = BlockDocument::decode(params["text"].as_str().ok_or_else(|| invalid("block text is required"))?)?;
         let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
-        let (mut next, _) = fragment.placed(&destination, at, self.next_object_id()?, &PasteOptions::default())?;
+        let first_id = self.next_object_id()?;
+        let options = PasteOptions::default();
+        let (mut next, _) = if fragment.has_hierarchy() {
+            fragment.placed_hierarchy(&destination, at, first_id, &options, true)?
+        } else {
+            fragment.placed(&destination, at, first_id, &options)?
+        };
         let originals: HashMap<Uuid, &SchematicSheet> = destination.sheets.iter().map(|sheet| (sheet.sheet_id, sheet)).collect();
         isolate_local_names(&mut next, &originals);
         let mut next = validate_candidate(next)?;
         next.sheet_index = 0;
         let prepared = self.prepare_change(next)?;
+        if !render_preview {
+            return Ok((prepared, Value::Null));
+        }
         let next = &prepared.snapshot;
         let references: Vec<_> =
             next.components.iter().filter(|(key, _)| !destination.components.contains_key(key)).map(|(_, part)| part.reference()).collect();
