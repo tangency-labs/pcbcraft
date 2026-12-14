@@ -208,7 +208,7 @@ fn equal_designators_of_new_parts_are_reported_and_neither_part_is_lost() {
         let project = decode_documents(&merge(&base, &ours, &theirs, Some(side)).unwrap().documents).unwrap();
         assert_eq!(references(&project), ["R1", "R2", "R3", "R4"]);
         let kept = project.components().find(|part| part.reference() == "R3").unwrap().id();
-        let footprint = project.boards().next().unwrap().footprints().find(|footprint| footprint.reference.to_string() == "R3").unwrap();
+        let footprint = project.boards().next().unwrap().footprints().find(|footprint| footprint.reference == "R3").unwrap();
         assert_eq!(footprint.position.x_nm, if side == Side::Ours { 15_000_000 } else { 20_000_000 }, "{kept}");
     }
 }
