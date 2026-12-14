@@ -914,7 +914,9 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             .filter(|object| !object.mechanical && object.kind != clearance::ObjectKind::Other && object.contour.touches(&land))
             .collect();
         let own = [&positive_copper, &negative_copper][member];
-        let joins = |layer: &Uuid| own.iter().any(|(contour, at)| at.as_ref() == Some(layer) && contour.touches(&land));
+        // The last item is this via itself. Earlier vias of the route (no layer) reach every layer.
+        let own = own.split_last().map_or(&[][..], |(_, earlier)| earlier);
+        let joins = |layer: &Uuid| own.iter().any(|(contour, at)| at.is_none_or(|at| at == *layer) && contour.touches(&land));
         let contact = |layer: &&Uuid| **layer == via.from || joins(layer) || met.iter().any(|object| object.layers.contains(*layer));
         stackup.distance(*stack.iter().find(contact)?, *stack.iter().rfind(contact)?)
     });
