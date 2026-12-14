@@ -7,10 +7,11 @@ pub(crate) mod pdf;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use crate::{
     Project, SheetTarget,
+    board::assembly::variants::Variant,
     hierarchy::PinEdge,
     library_graphics::{Fill, Geometry, Graphic},
     net_labels::Style,
@@ -23,6 +24,10 @@ pub use command::{EXPORT_PDF, SchematicPdf};
 const PT_PER_NM: f64 = 72. / 25_400_000.;
 const STROKE_NM: i64 = 180_000;
 const LABEL_NM: i64 = GRID_NM;
+/// Line width of the cross over a part that is not fitted.
+const CROSS_NM: i64 = 3 * STROKE_NM;
+/// Distance of the variant's note from the sheet border, clear of the frame's zone marks.
+const NOTE_INSET_NM: i64 = 8_000_000;
 /// Page references read smaller than the label they follow.
 const REFERENCE_NM: i64 = LABEL_NM * 3 / 4;
 /// Vertical clearance between a turned body's centre line and its automatic Reference or Value.
@@ -41,6 +46,22 @@ pub enum PrintStyle {
     Color,
 }
 
+/// What one export prints: the build and its colours.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Print<'a> {
+    pub style: PrintStyle,
+    /// The assembly variant whose values are printed and whose missing parts are crossed out;
+    /// `None` is Base.
+    pub variant: Option<&'a Variant>,
+}
+
+impl From<PrintStyle> for Print<'_> {
+    /// Base in this style.
+    fn from(style: PrintStyle) -> Self {
+        Self { style, variant: None }
+    }
+}
+
 /// A complete schematic PDF could not be produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PdfError {
@@ -49,6 +70,8 @@ pub enum PdfError {
     MissingPaper,
     FontUnavailable,
     DocumentTooLarge,
+    /// The variant holds a substitute that no longer suits its part.
+    UnusableVariant,
 }
 
 impl std::fmt::Display for PdfError {
@@ -59,6 +82,7 @@ impl std::fmt::Display for PdfError {
             Self::InvalidHierarchy => "The schematic occurrences do not form a valid hierarchy.",
             Self::MissingPaper => "The sheet has no paper; open it with paper adoption before exporting.",
             Self::FontUnavailable => "The bundled regular stroke face could not be loaded.",
+            Self::UnusableVariant => "The variant substitutes a part that can no longer list the substitute's fields.",
             Self::DocumentTooLarge => "The document exceeds the PDF cross-reference offset range.",
         })
     }
@@ -74,10 +98,11 @@ pub fn export(project: &Project, target: SheetTarget) -> Result<Vec<u8>, PdfErro
     export_with_style(project, target, PrintStyle::Monochrome)
 }
 
-/// Encode one sheet at its saved paper size with explicit print colours and no on-page links.
-pub fn export_with_style(project: &Project, target: SheetTarget, style: PrintStyle) -> Result<Vec<u8>, PdfError> {
+/// Encode one sheet at its saved paper size with an explicit style or variant and no on-page
+/// links.
+pub fn export_with_style<'a>(project: &Project, target: SheetTarget, print: impl Into<Print<'a>>) -> Result<Vec<u8>, PdfError> {
     let sheet = project.for_sheet(target).ok_or(PdfError::UnknownSheet)?;
-    draw_page(&sheet, None, None, style)?.finish()
+    draw_page(&sheet, None, None, print.into())?.finish()
 }
 
 /// Export every project sheet occurrence, with a bookmark per page and nested child bookmarks.
@@ -91,13 +116,13 @@ pub fn export_project(project: &Project) -> Result<Vec<u8>, PdfError> {
     export_project_with_style(project, PrintStyle::Monochrome)
 }
 
-/// Export the same project hierarchy, bookmarks and links using an explicit print style.
-pub fn export_project_with_style(project: &Project, style: PrintStyle) -> Result<Vec<u8>, PdfError> {
-    export_occurrences(project, &project.occurrence_instances().sheet_occurrences, style)
+/// Export the same project hierarchy, bookmarks and links using an explicit style or variant.
+pub fn export_project_with_style<'a>(project: &Project, print: impl Into<Print<'a>>) -> Result<Vec<u8>, PdfError> {
+    export_occurrences(project, &project.occurrence_instances().sheet_occurrences, print.into())
 }
 
 /// Draw pages from the occurrence projection rather than from a set of unique definitions.
-fn export_occurrences(project: &Project, records: &[crate::instances::SheetOccurrence], style: PrintStyle) -> Result<Vec<u8>, PdfError> {
+fn export_occurrences(project: &Project, records: &[crate::instances::SheetOccurrence], print: Print) -> Result<Vec<u8>, PdfError> {
     let ordered = occurrences::ordered(project, records)?;
     let sheets = ordered.iter().map(|visit| project.for_sheet(visit.sheet.target).ok_or(PdfError::UnknownSheet)).collect::<Result<Vec<_>, _>>()?;
     let links = navigation::Navigation::new(project, &ordered, &sheets);
@@ -105,7 +130,7 @@ fn export_occurrences(project: &Project, records: &[crate::instances::SheetOccur
     let pages = ordered.len();
     let mut bookmarks = Vec::with_capacity(pages);
     for (index, (visit, sheet)) in ordered.into_iter().zip(&sheets).enumerate() {
-        document.add_page(draw_page(sheet, Some((index + 1, pages)), Some((&links, index)), style)?);
+        document.add_page(draw_page(sheet, Some((index + 1, pages)), Some((&links, index)), print)?);
         bookmarks.push(pdf::Bookmark { title: visit.sheet.name, parent: visit.parent.map(|(parent, _)| parent) });
     }
     document.finish(&bookmarks)
@@ -118,8 +143,9 @@ fn draw_page(
     sheet: &Project,
     output_page: Option<(usize, usize)>,
     nav: Option<(&navigation::Navigation, usize)>,
-    style: PrintStyle,
+    print: Print,
 ) -> Result<pdf::Page, PdfError> {
+    let style = print.style;
     let paper = sheet.page().ok_or(PdfError::MissingPaper)?;
     let frame = match output_page {
         Some((page, pages)) => paper.frame(&|text| sheet.resolve_text_for_output_page(sheet.sheet_target(), text, page, pages)),
@@ -151,14 +177,16 @@ fn draw_page(
     if style == PrintStyle::Color {
         page.pdf.set_ink(SYMBOL_INK);
     }
+    let mut crossed = false;
     for symbol in sheet.symbols() {
-        draw_symbol(sheet, &mut page, symbol)?;
+        crossed |= draw_symbol(sheet, &mut page, symbol, print.variant)?;
     }
     if style == PrintStyle::Color {
         page.pdf.set_ink(LABEL_INK);
     }
     draw_labels(sheet, &mut page, nav)?;
     draw_texts(sheet, &mut page)?;
+    draw_build(&mut page, paper, print, crossed)?;
     Ok(page.pdf)
 }
 
@@ -364,10 +392,17 @@ fn draw_shapes(page: &mut Drawing, symbol: &SymbolPlacement, shapes: Vec<Shape>,
 }
 
 /// Draw the selected unit of a placed symbol in its authored pose, then its instance fields.
-fn draw_symbol(sheet: &Project, page: &mut Drawing, symbol: &SymbolPlacement) -> Result<(), PdfError> {
+///
+/// With a `variant` the fields show its values. A part the build does not fit is crossed out;
+/// the result says whether this one was.
+fn draw_symbol(sheet: &Project, page: &mut Drawing, symbol: &SymbolPlacement, variant: Option<&Variant>) -> Result<bool, PdfError> {
     let mut bounds = [symbol.position.y_nm; 2];
     draw_shapes(page, symbol, sheet.symbol_graphics(symbol), &mut bounds)?;
-    let Some(part) = sheet.component(symbol) else { return Ok(()) };
+    let Some(base) = sheet.component(symbol) else { return Ok(false) };
+    let part = match variant {
+        Some(variant) => variant.effective(base).map_err(|_| PdfError::UnusableVariant)?,
+        None => Cow::Borrowed(base),
+    };
     let reference = symbol.display_reference(part.reference());
     let value = part.display_value();
     let fields = [("reference", "Reference", reference.as_str()), ("value", "Value", value.as_ref())];
@@ -403,7 +438,29 @@ fn draw_symbol(sheet: &Project, page: &mut Drawing, symbol: &SymbolPlacement) ->
             page.no_connect(at);
         }
     }
-    Ok(())
+    let crossed = !variant.map_or(!base.metadata.attributes.do_not_populate, |variant| variant.fitted(base));
+    if crossed {
+        let [low, high] = body_bounds(symbol, &symbol.unit_definition().drawing);
+        page.path([low, high], CROSS_NM, false, Fill::None);
+        page.path([Point { x_nm: low.x_nm, y_nm: high.y_nm }, Point { x_nm: high.x_nm, y_nm: low.y_nm }], CROSS_NM, false, Fill::None);
+    }
+    Ok(crossed)
+}
+
+/// Name the printed variant, and explain the crosses on a page that has any, in the lower left
+/// corner of the sheet. A page of Base with every part fitted gets no note.
+fn draw_build(page: &mut Drawing, paper: Page, print: Print, crossed: bool) -> Result<(), PdfError> {
+    let variant = print.variant.map(|variant| format!("Variant: {}.", variant.name));
+    let cross = crossed.then(|| "Crossed-out parts are not fitted.".to_owned());
+    let note = variant.into_iter().chain(cross).collect::<Vec<_>>().join(" ");
+    if note.is_empty() {
+        return Ok(());
+    }
+    if print.style == PrintStyle::Color {
+        page.pdf.set_ink([0, 0, 0]);
+    }
+    let [top_left, bottom_right] = paper.border_corners();
+    page.text(Point { x_nm: top_left.x_nm + NOTE_INSET_NM, y_nm: bottom_right.y_nm - NOTE_INSET_NM }, LABEL_NM, 0, TextAlign::Start, &note)
 }
 
 /// The extent of the posed body drawing without generated pin ink, or `None` for an empty

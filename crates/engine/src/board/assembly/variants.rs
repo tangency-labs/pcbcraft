@@ -603,12 +603,17 @@ impl Project {
         &self.assembly_variants
     }
 
-    /// The variant `params["variant"]` selects: none for an absent or null value (Base). An
-    /// unknown variant, one with stale entries, or one whose substitute no longer matches its
-    /// Base part's accepted package is refused.
+    /// The variant `params["variant"]` selects: none for an absent or null value (Base), else
+    /// the one [`Self::usable_variant`] returns.
     pub(crate) fn selected_variant(&self, params: &Value) -> Result<Option<&Variant>, CommandError> {
         let Some(value) = params.get("variant").filter(|value| !value.is_null()) else { return Ok(None) };
-        let id = variant_id(value)?;
+        self.usable_variant(variant_id(value)?).map(Some)
+    }
+
+    /// The variant `id` when its build can be listed and drawn. An unknown variant, one with
+    /// stale entries, or one whose substitute no longer matches its Base part's accepted package
+    /// is refused.
+    pub fn usable_variant(&self, id: Uuid) -> Result<&Variant, CommandError> {
         let variant = self.assembly_variants.iter().find(|variant| variant.id == id).ok_or_else(|| missing(id))?;
         let stale = variant.stale(self);
         if !stale.is_empty() {
@@ -676,7 +681,7 @@ impl Project {
                 )));
             }
         }
-        Ok(Some(variant))
+        Ok(variant)
     }
 }
 

@@ -44,3 +44,41 @@ fn the_command_draws_all_sheets_or_one_in_either_style() {
         assert!(s.execute(EXPORT_PDF, &params).is_err(), "{params}");
     }
 }
+
+/// Base crosses out its do-not-populate part. A variant crosses out what it leaves off, prints
+/// its own value, and is named on the page and in the file.
+#[test]
+fn a_variant_crosses_out_what_it_does_not_fit_and_prints_its_values() {
+    use crate::{CREATE_VARIANT, SET_VARIANT_OVERRIDES, SET_VARIANT_POPULATION, schematic_pdf::tests::text_runs};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Power stage"})).unwrap();
+    let apply = |s: &mut Session, command: &str, mut params: Value| {
+        params["expected_revision"] = json!(s.revision());
+        s.apply(command, &params).unwrap();
+    };
+    for x_nm in [0, 20_320_000] {
+        apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":x_nm,"y_nm":0}));
+    }
+    let parts: Vec<_> = s.project().unwrap().components().map(|part| part.id()).collect();
+    let variant = uuid::Uuid::from_u128(0x1111_0000_0000_4000_8000_0000_0000_0001);
+    apply(&mut s, CREATE_VARIANT, json!({"variant":variant,"name":"Lite"}));
+    let plain = pdf(&mut s, json!({})).1;
+    let (named, all_fitted) = pdf(&mut s, json!({"variant":variant}));
+    assert!(named["file"]["name"].as_str().unwrap().ends_with("-Schematic-Lite.pdf"), "{}", named["file"]["name"]);
+
+    apply(&mut s, SET_VARIANT_POPULATION, json!({"variant":variant,"population":{parts[0].clone():false}}));
+    apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":variant,"overrides":{parts[1].clone():{"value":"4.7k"}}}));
+    let lite = pdf(&mut s, json!({"variant":variant})).1;
+    let texts = |bytes: &[u8]| -> Vec<String> {
+        let objects = objects(bytes);
+        text_runs(&objects, kids(&objects)[0]).into_iter().map(|(text, _)| text).collect()
+    };
+    let has = |bytes: &[u8], text: &str| texts(bytes).iter().any(|line| line.contains(text));
+    let width = format!("{:.5} w", super::super::CROSS_NM as f64 * super::super::PT_PER_NM);
+    let crosses = |bytes: &[u8]| String::from_utf8_lossy(bytes).matches(&width).count();
+    assert_eq!([&plain, &all_fitted, &lite].map(|bytes| crosses(bytes)), [0, 0, 2], "two lines cross out one part");
+    assert!(has(&lite, "Variant: Lite. Crossed-out parts are not fitted."));
+    assert!(has(&all_fitted, "Variant: Lite.") && !has(&all_fitted, "Crossed-out"));
+    assert!(has(&lite, "4.7k") && !has(&plain, "4.7k") && !has(&plain, "Variant"));
+    assert_eq!(pdf(&mut s, json!({})).1, plain, "Base is drawn as before");
+}

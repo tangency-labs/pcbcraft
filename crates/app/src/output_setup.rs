@@ -49,6 +49,10 @@ pub(super) struct Draft {
     user_layers: Vec<Layer>,
     /// The chosen notes layer; never saved in a recipe.
     notes: Option<Uuid>,
+    /// The project's assembly variants by name, offered as the assembly drawing's build.
+    variants: Vec<(Uuid, String)>,
+    /// The build to draw, `None` for Base; never saved in a recipe.
+    build: Option<Uuid>,
 }
 
 impl Draft {
@@ -209,6 +213,13 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> bool {
     let notes: Vec<_> = std::iter::once((None, "none", "None"))
         .chain(draft.user_layers.iter().zip(&keys).map(|(layer, key)| (Some(layer.id), key.as_str(), layer.name.as_str())))
         .collect();
+    if !draft.variants.is_empty() {
+        let keys: Vec<_> = draft.variants.iter().map(|(id, _)| id.to_string()).collect();
+        let builds: Vec<_> = std::iter::once((None, "base", "Base"))
+            .chain(draft.variants.iter().zip(&keys).map(|((id, name), key)| (Some(*id), key.as_str(), name.as_str())))
+            .collect();
+        settings::named_choice(ui, "Build", &mut draft.build, &builds, &format!("{scope}:build"));
+    }
     settings::named_choice(ui, "Notes layer", &mut draft.notes, &notes, &format!("{scope}:notes_layer"));
     let generate = ui.horizontal_wrapped(|ui| {
         let clicked = controls::named_button(ui, idle, "Generate assembly drawing", format!("{scope}:assembly_drawing")).clicked();
@@ -350,6 +361,8 @@ impl PcbApp {
             feedback: None,
             user_layers,
             notes: None,
+            variants: project.assembly_variants().iter().map(|variant| (variant.id, variant.name.clone())).collect(),
+            build: None,
         }));
     }
 
@@ -461,11 +474,12 @@ impl PcbApp {
     }
 
     /// Draw the form's board through `BoardView::assembly_drawing`, the function behind the
-    /// `pcb.export_assembly_drawing` command, with the chosen notes layer, then hand the PDF to
+    /// `pcb.export_assembly_drawing` command, with the chosen notes layer and build, then hand the PDF to
     /// the export slot. A refusal returns the engine's reason; nothing is saved or edited.
     fn generate_assembly_drawing(&mut self, ctx: &Context, draft: &Draft) -> Result<(), String> {
         let board = self.session.project().and_then(|project| project.board_view(draft.board)).ok_or("The board is no longer available.")?;
-        let drawing = board.assembly_drawing(draft.notes).map_err(|error| error.to_string())?;
+        let variant = draft.build.map(|id| board.project().usable_variant(id)).transpose().map_err(|error| error.to_string())?;
+        let drawing = board.assembly_drawing(draft.notes, variant).map_err(|error| error.to_string())?;
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.file_notice = None;
         self.fabrication_exports.start_file(ctx, board_outputs::Kind::Drawing, drawing.name, drawing.bytes, directory)?;
