@@ -78,9 +78,11 @@ pub(crate) const CLASS_THERMAL_PROJECT_FORMAT: &str = "pcbcraft-project/75";
 /// ranked alternate parts on components, which it requires. Written only while a component has
 /// alternates, so earlier readers report a newer file and other projects keep their header.
 pub(crate) const ALTERNATES_PROJECT_FORMAT: &str = "pcbcraft-project/76";
-/// Project/76 (each of its optional records still optional, class thermal settings and alternate
-/// parts included) plus review comments. Written only while the project has comments, so earlier
-/// readers report a newer file instead of dropping them.
+/// Project/76 with every one of its records optional, alternate parts included, plus the required
+/// `page_references` setting. Written only while page references are shown, so other projects keep their header.
+pub const PAGE_REFERENCE_PROJECT_FORMAT: &str = "pcbcraft-project/78";
+/// Project/78 with `page_references` optional as well, plus review comments. Written only while the
+/// project has comments, so earlier readers report a newer file instead of dropping them.
 pub(crate) const COMMENT_PROJECT_FORMAT: &str = "pcbcraft-project/79";
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
@@ -410,13 +412,14 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | SIMULATION_SETUP_PROJECT_FORMAT
                     | CLASS_THERMAL_PROJECT_FORMAT
                     | ALTERNATES_PROJECT_FORMAT
+                    | PAGE_REFERENCE_PROJECT_FORMAT
                     | COMMENT_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/79` do when their `simulation_setup`
+/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78` and `/79` do when their `simulation_setup`
 /// field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -427,7 +430,10 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     }
     serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
         header.format == SIMULATION_SETUP_PROJECT_FORMAT
-            || (matches!(header.format.as_str(), CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT)
+            || (matches!(
+                header.format.as_str(),
+                CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT
+            )
                 && header.simulation_setup == Some(true))
     })
 }
@@ -449,36 +455,41 @@ fn substitutes_pin_models(project: &Project) -> bool {
     project.assembly_variants().iter().any(|variant| variant.substitutions.values().any(|substitute| !substitute.resolved.models.is_empty()))
 }
 
+/// The authored data that each need a newer project envelope, oldest first.
+struct EnvelopeNeeds {
+    variants: bool,
+    pinned_models: bool,
+    source_settings: bool,
+    model_storage: bool,
+    variable_names: bool,
+    simulation_setup: bool,
+    class_thermal: bool,
+    alternates: bool,
+    page_references: bool,
+    comments: bool,
+}
+
 /// Select the oldest current envelope that represents all authored data.
-#[allow(clippy::too_many_arguments)] // one fact per optional record, newest envelope first
-fn project_write_format_for(
-    has_variants: bool,
-    has_pinned_models: bool,
-    has_source_settings: bool,
-    has_model_storage: bool,
-    has_variable_names: bool,
-    has_simulation_setup: bool,
-    has_class_thermal: bool,
-    has_alternates: bool,
-    owns_comments: bool,
-) -> &'static str {
-    if owns_comments {
+fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
+    if needs.comments {
         COMMENT_PROJECT_FORMAT
-    } else if has_alternates {
+    } else if needs.page_references {
+        PAGE_REFERENCE_PROJECT_FORMAT
+    } else if needs.alternates {
         ALTERNATES_PROJECT_FORMAT
-    } else if has_class_thermal {
+    } else if needs.class_thermal {
         CLASS_THERMAL_PROJECT_FORMAT
-    } else if has_simulation_setup {
+    } else if needs.simulation_setup {
         SIMULATION_SETUP_PROJECT_FORMAT
-    } else if has_variable_names {
+    } else if needs.variable_names {
         VARIABLE_NET_PROJECT_FORMAT
-    } else if has_model_storage {
+    } else if needs.model_storage {
         STORAGE_PROJECT_FORMAT
-    } else if has_source_settings {
+    } else if needs.source_settings {
         SIMULATION_PROJECT_FORMAT
-    } else if has_pinned_models {
+    } else if needs.pinned_models {
         MODEL_PROJECT_FORMAT
-    } else if has_variants {
+    } else if needs.variants {
         VARIANT_PROJECT_FORMAT
     } else {
         CURRENT_PROJECT_FORMAT
@@ -497,17 +508,18 @@ fn has_variable_net_names(project: &Project) -> bool {
 
 /// Select the entry-point writer generation for a snapshot.
 fn project_write_format(project: &Project) -> &'static str {
-    project_write_format_for(
-        !project.assembly_variants().is_empty(),
-        has_pinned_models(project),
-        project.components.values().any(|part| part.simulation_source.is_some()),
-        !project.model_storage.is_default(),
-        has_variable_net_names(project),
-        !project.simulation_setups.is_empty(),
-        project.net_classes.has_thermal(),
-        project.components.values().any(|part| !part.alternates.is_empty()),
-        project.owns_comments,
-    )
+    project_write_format_for(&EnvelopeNeeds {
+        variants: !project.assembly_variants().is_empty(),
+        pinned_models: has_pinned_models(project),
+        source_settings: project.components.values().any(|part| part.simulation_source.is_some()),
+        model_storage: !project.model_storage.is_default(),
+        variable_names: has_variable_net_names(project),
+        simulation_setup: !project.simulation_setups.is_empty(),
+        class_thermal: project.net_classes.has_thermal(),
+        alternates: project.components.values().any(|part| !part.alternates.is_empty()),
+        page_references: project.page_reference_settings.is_some(),
+        comments: project.owns_comments,
+    })
 }
 
 /// The document of one review comment, in the project's `comments` folder.
@@ -606,7 +618,10 @@ struct ProjectDocument {
     assembly_variants: Option<Vec<Uuid>>,
     #[serde(default, deserialize_with = "present")]
     model_storage: Option<crate::part_instances::model_storage::Stored>,
-    /// Project/75 and /79: true when the Simulation setup document exists, otherwise omitted.
+    /// Project/78, which requires it, and /79: how page references are shown.
+    #[serde(default, deserialize_with = "present")]
+    page_references: Option<crate::page_references::Settings>,
+    /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
     #[serde(default, deserialize_with = "present")]
     simulation_setup: Option<bool>,
     sheets: Vec<SheetReference>,
@@ -709,6 +724,7 @@ impl ProjectDocument {
             | SIMULATION_SETUP_PROJECT_FORMAT
             | CLASS_THERMAL_PROJECT_FORMAT
             | ALTERNATES_PROJECT_FORMAT
+            | PAGE_REFERENCE_PROJECT_FORMAT
             | COMMENT_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
@@ -1058,17 +1074,28 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Project/75 accepts every project/74 record, each of them optional, and requires a class
     // with thermal settings; its `simulation_setup` field says whether the setup document exists.
     // Project/76 accepts every project/75 record, class thermal settings optional too, and requires
-    // a component with alternate parts.
-    // Project/79 accepts every project/76 record, alternate parts optional too, and owns the comments.
+    // a component with alternate parts. Project/78 makes those optional as well and requires
+    // `page_references`. Project/79 makes that optional too, and owns the review comments.
     let comment_format = project.format == COMMENT_PROJECT_FORMAT;
+    let page_reference_format = project.format == PAGE_REFERENCE_PROJECT_FORMAT;
+    let page_references = match (page_reference_format || comment_format, project.page_references.take()) {
+        (true, Some(settings)) => Some(settings.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?),
+        (false, None) => None,
+        (true, None) if comment_format => None,
+        (required, _) => check_project_field(&project.format, "page_references", required, !required).map(|()| None)?,
+    };
     let class_thermal_format = project.format == CLASS_THERMAL_PROJECT_FORMAT;
     let alternates_format = project.format == ALTERNATES_PROJECT_FORMAT;
-    let variable_format = class_thermal_format || alternates_format || comment_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
+    // The formats that accept every earlier record, each of them optional.
+    let open_format = page_reference_format || comment_format;
+    let variable_format = open_format || alternates_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
     let setup_format = match (project.format.as_str(), project.simulation_setup) {
-        (SIMULATION_SETUP_PROJECT_FORMAT, None) | (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT, Some(true)) => {
-            true
-        }
-        (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT, Some(false)) => {
+        (SIMULATION_SETUP_PROJECT_FORMAT, None)
+        | (
+            CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT,
+            Some(true),
+        ) => true,
+        (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT, Some(false)) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
         }
         (format, Some(_)) => return Err(format!("{ENTRY_POINT}: simulation_setup not allowed in {format}.")),
@@ -1077,7 +1104,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let review_comments = decode_comments(documents, comment_format)?;
     // Checked first, so an earlier header names the alternates rather than a later rule.
     match (alternates_format, project.components.iter().any(|part| part.alternates.is_some())) {
-        (false, true) if !comment_format => return Err(format!("{ENTRY_POINT}: Alternate parts require {ALTERNATES_PROJECT_FORMAT}.")),
+        (false, true) if !open_format => return Err(format!("{ENTRY_POINT}: Alternate parts require {ALTERNATES_PROJECT_FORMAT}.")),
         (true, false) => return Err(format!("{ENTRY_POINT}: {ALTERNATES_PROJECT_FORMAT} holds alternate parts, and that format requires them.")),
         _ => {}
     }
@@ -1095,7 +1122,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT} or {COMMENT_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT} or {COMMENT_PROJECT_FORMAT}, require each other."
             ));
         }
         (false, false) => Default::default(),
@@ -1527,8 +1554,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
     }
     let has_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
-    if has_thermal && !class_thermal_format && !alternates_format && !comment_format {
-        return Err(format!("Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT} or {ALTERNATES_PROJECT_FORMAT}."));
+    if has_thermal && !class_thermal_format && !alternates_format && !open_format {
+        return Err(format!(
+            "Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT} or {PAGE_REFERENCE_PROJECT_FORMAT}."
+        ));
     }
     if class_thermal_format && !has_thermal {
         return Err(format!("{CLASS_THERMAL_PROJECT_FORMAT} holds class thermal settings, and that format requires them."));
@@ -1781,6 +1810,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         components: Arc::default(),
         pin_functions: Arc::default(),
         units: Arc::default(),
+        page_reference_settings: None,
+        page_references: Arc::default(),
         schematic_packages: Arc::default(),
         board: Arc::default(),
         named_graph: Arc::default(),
@@ -2800,6 +2831,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     project_data.simulation_setups = Arc::new(simulation_setups);
     project_data.review_comments = Arc::new(review_comments);
     project_data.owns_comments = comment_format;
+    project_data.page_reference_settings = page_references;
     project_data.layout = storage_layout;
     project_data.prefer_compact_part_groups = compact_part_groups;
     let wires_by_id: BTreeMap<u64, &Wire> = if layouts.iter().any(|(_, _, _, _, generated, _)| !generated.is_empty()) {
@@ -3714,17 +3746,18 @@ impl DocumentsEncoder {
                             .map_err(|error| error.to_string())?,
                         );
                     }
-                    let format = project_write_format_for(
-                        !p.assembly_variants().is_empty(),
-                        self.header.has_pinned_models,
-                        self.header.has_source_settings,
-                        !p.model_storage.is_default(),
-                        self.header.has_variable_names,
-                        !p.simulation_setups.is_empty(),
-                        p.net_classes.has_thermal(),
-                        self.header.has_alternates,
-                        p.owns_comments,
-                    );
+                    let format = project_write_format_for(&EnvelopeNeeds {
+                        variants: !p.assembly_variants().is_empty(),
+                        pinned_models: self.header.has_pinned_models,
+                        source_settings: self.header.has_source_settings,
+                        model_storage: !p.model_storage.is_default(),
+                        variable_names: self.header.has_variable_names,
+                        simulation_setup: !p.simulation_setups.is_empty(),
+                        class_thermal: p.net_classes.has_thermal(),
+                        alternates: self.header.has_alternates,
+                        page_references: p.page_reference_settings.is_some(),
+                        comments: p.owns_comments,
+                    });
                     crate::review_comments::check_totals(p.review_comments())?;
                     for comment in p.review_comments().values() {
                         self.documents.insert(comment_path(comment.id), comment.encode()?);
@@ -3798,8 +3831,13 @@ impl DocumentsEncoder {
                     if !p.model_storage.is_default() {
                         writeln!(self.bytes, "  \"model_storage\": {},", p.model_storage.encode()?).map_err(|e| e.to_string())?;
                     }
-                    // /75, /76 and /79 own the setup document only through this flag; /74 owns it implicitly.
-                    if (p.net_classes.has_thermal() || self.header.has_alternates || p.owns_comments) && !p.simulation_setups.is_empty() {
+                    if let Some(settings) = p.page_reference_settings {
+                        writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
+                    }
+                    // /75, /76, /78 and /79 own the setup document only through this flag; /74 owns it implicitly.
+                    if (p.net_classes.has_thermal() || self.header.has_alternates || p.page_reference_settings.is_some() || p.owns_comments)
+                        && !p.simulation_setups.is_empty()
+                    {
                         self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
                     }
                     write_parameters(&mut self.bytes, &p.parameters)?;

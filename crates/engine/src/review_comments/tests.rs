@@ -133,6 +133,26 @@ fn comments_are_saved_with_alternate_parts() {
     assert_eq!(documents(&session), saved, "a save after reopening changes nothing");
 }
 
+/// Comments and shown page references are saved together. Hiding the references keeps the format,
+/// because the project still owns its comments.
+#[test]
+fn comments_are_saved_with_page_references() {
+    let mut session = fixture();
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let footprint = session.snapshot().unwrap().boards().next().unwrap().footprint_ids().next().unwrap();
+    add(&mut session, json!({"board":board,"object":{"footprint":footprint}}));
+    let hidden = documents(&session);
+    run(&mut session, crate::page_references::SET, json!({"show":true,"limit":4})).unwrap();
+
+    let shown = documents(&session);
+    let entry: Value = serde_json::from_slice(&shown[ENTRY_POINT]).unwrap();
+    assert_eq!((&entry["format"], &entry["page_references"]), (&json!("pcbcraft-project/79"), &json!({"limit":4})));
+    let mut session = reopened(&shown);
+    assert_eq!(documents(&session), shown, "a save after reopening changes nothing");
+    run(&mut session, crate::page_references::SET, json!({"show":false})).unwrap();
+    assert_eq!(documents(&session), hidden);
+}
+
 /// A comment on a symbol follows it to the sheet that splitting moves it to, while the stored
 /// comment stays as written. A new comment has to name the sheet its object is on.
 #[test]

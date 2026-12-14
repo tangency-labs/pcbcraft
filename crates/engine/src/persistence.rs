@@ -554,6 +554,9 @@ impl Encoder {
         if project.owns_comments {
             return Err("Review comments require split documents or a packed archive.".into());
         }
+        if project.page_reference_settings.is_some() {
+            return Err("Page references require split documents or a packed archive.".into());
+        }
         if !project.asset_payloads.is_empty() {
             return Err("Binary project assets require split documents or a packed archive.".into());
         }
@@ -1188,6 +1191,8 @@ fn validate_with_hierarchy(
         components: Arc::new(components),
         pin_functions: Arc::default(),
         units: Arc::new(units),
+        page_reference_settings: None,
+        page_references: Arc::default(),
         schematic_packages: Arc::default(),
         board: Arc::new(layout),
         named_graph: Arc::default(),
