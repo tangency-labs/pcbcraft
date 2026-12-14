@@ -210,7 +210,7 @@ impl PcbApp {
                 label: "Keep layout",
                 description: "Turn parts with their dimension-connected group",
                 shortcut: "",
-                enabled,
+                enabled: enabled && !crate::board_clipboard::shows_earlier(&self.views.active.board),
                 active: keeps_layout,
                 menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
             },
@@ -273,6 +273,7 @@ impl PcbApp {
         }
         workspace::ribbon_separator(ui);
 
+        let enabled = enabled && !crate::board_clipboard::shows_earlier(&self.views.active.board);
         let group_moving = self.views.active.board.movement.active();
         let selected = enabled && self.views.active.board.selection.len() == 1;
         let reference = enabled && self.views.active.board.reference.selected.is_some();
@@ -348,6 +349,15 @@ impl PcbApp {
                 menu_check: None,
             })
             .collect();
+        let circle = RibbonTool {
+            icon: ToolIcon::Align,
+            label: "Arrange on Circle…",
+            description: "Place selected footprints at even angles around a point",
+            shortcut: "",
+            enabled: enabled && !editing && crate::arrange_circle::can_arrange(count),
+            active: matches!(self.dialog, Dialog::ArrangeCircle(_)),
+            menu_check: None,
+        };
         let tidy = RibbonTool {
             icon: ToolIcon::Text,
             label: "Tidy Reference Text",
@@ -366,7 +376,7 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
-        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).chain([swap, tidy]).collect();
+        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).chain([circle, swap, tidy]).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
@@ -374,8 +384,9 @@ impl PcbApp {
             Some(3) => self.delete_board_items(),
             Some(4) => self.merge_selected_tracks(),
             Some(index) if (5..5 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 5].1),
-            Some(index) if index == 5 + ALIGNMENTS.len() => self.swap_footprints(),
-            Some(index) if index == 6 + ALIGNMENTS.len() => self.tidy_reference_text(),
+            Some(index) if index == 5 + ALIGNMENTS.len() => self.begin_arrange_circle(),
+            Some(index) if index == 6 + ALIGNMENTS.len() => self.swap_footprints(),
+            Some(index) if index == 7 + ALIGNMENTS.len() => self.tidy_reference_text(),
             _ => {}
         }
     }
@@ -799,6 +810,7 @@ impl PcbApp {
             Some(3) => {
                 self.views.active.board.drc.cancel();
                 self.views.active.board.drc.open = false;
+                self.views.active.board.compare.close();
                 self.views.active.board.reference_check.open = true;
             }
             _ => {}
@@ -836,10 +848,28 @@ impl PcbApp {
             self.views.reveal_highlight(id, &self.session, self.preferences.selection_follow);
         }
         workspace::ribbon_separator(ui);
-        match workspace::ribbon_group(ui, "Reports", &[self.bom_tool(), self.variants_tool()]) {
+        let reports = [
+            self.bom_tool(),
+            self.variants_tool(),
+            #[cfg(not(target_arch = "wasm32"))]
+            RibbonTool {
+                icon: ToolIcon::SplitView,
+                label: "Compare",
+                description: "Show what changed on the board since an earlier copy of the project",
+                shortcut: "",
+                enabled,
+                active: self.views.active.board.compare.open,
+                menu_check: None,
+            },
+        ];
+        match workspace::ribbon_group(ui, "Reports", &reports) {
             Some(0) => self.open_bom(),
-            Some(_) => self.open_variants(),
-            None => {}
+            Some(1) => self.open_variants(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(2) => {
+                self.message = self.compare_board(ui.ctx(), view, None).err();
+            }
+            _ => {}
         }
     }
 
@@ -1003,7 +1033,10 @@ impl PcbApp {
     /// results card. The check reads the current board and never edits it.
     pub(super) fn run_drc(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        self.views.active.board.reference_check.close();
+        {
+            self.views.active.board.reference_check.close();
+            self.views.active.board.compare.close();
+        }
         if let Some(target) = self.views.active.board.target {
             let had_deferred = self.views.active.board.drc.has_deferred_frame_hint();
             self.message = self.views.active.board.drc.run(&self.session, target).err();
@@ -1290,6 +1323,13 @@ impl PcbApp {
         let highlighted_net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.board_membership);
         let navigation = self.group_pan_navigation();
         let label = if self.views.is_split() { format!("PCB canvas {}", id.0 + 1) } else { "PCB canvas".to_owned() };
+        // A tool works on the current board, whichever command started it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(view) = self.views.view_mut(id)
+            && crate::board_clipboard::editing(&view.board)
+        {
+            view.board.compare.leave_earlier();
+        }
         if self.board_move_ready(ui.ctx(), id, enabled)
             && let Some(widget) = self.views.view(id).map(|v| v.widget_id())
         {
@@ -1300,6 +1340,10 @@ impl PcbApp {
             && let Some(widget) = self.views.view(id).map(|v| v.widget_id())
         {
             ui.push_id(widget, |ui| shell::canvas(ui, |ui| self.board_clipboard_canvas(ui, id, &label)));
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.earlier_board_canvas(ui, id, navigation_enabled, &label) {
             return;
         }
         let outline_preview = Self::outline_corners_preview(&self.dialog, &self.views, &self.session, id);
@@ -1323,6 +1367,9 @@ impl PcbApp {
                 .reference_check
                 .location(&self.session, project.target, Self::reference_check_selection(view, project))
                 .filter(|location| !view.board.hidden_layers.contains(&location.layer.to_string())),
+            #[cfg(not(target_arch = "wasm32"))]
+            compare: view.board.compare.overlay(project.target),
+            read_only: false,
         };
         let pick = ui
             .push_id(view.widget_id(), |ui| {
