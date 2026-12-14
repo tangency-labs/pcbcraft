@@ -13,7 +13,7 @@
 //! designators have the same letters.
 use super::{
     super::{
-        CUSTOM_FIELD_MARK, SUBSTITUTION_COLUMNS, guard, reference_order,
+        CUSTOM_FIELD_MARK, Contents, FIXED, REQUIRED_TOLERANCE_HEADER, SUBSTITUTION_COLUMNS, TOLERANCE_HEADER, guard, reference_order,
         variants::{MAPPING_COMPATIBLE, NOT_VERIFIED},
     },
     BomFile, Grid, Tables, VARIANT, stem,
@@ -217,13 +217,37 @@ struct Part {
     cells: Vec<String>,
 }
 
+/// A column that describes the parts. A custom field may have the name of a column that only some
+/// BOMs have, such as `Tolerance`, so the two are kept apart by what they hold, not by header.
+#[derive(Clone, Debug)]
+struct Column {
+    name: String,
+    custom: bool,
+}
+
+impl Column {
+    /// What identifies the column on both sides.
+    fn key(&self) -> (bool, String) {
+        (self.custom, self.name.to_lowercase())
+    }
+}
+
 /// The fitted parts of one BOM and the columns that describe them.
 #[derive(Debug)]
 struct Side {
-    columns: Vec<String>,
-    /// Whether the build wrote substitution notes, and so marked the fields named like them.
-    notes: bool,
+    columns: Vec<Column>,
     parts: Vec<Part>,
+}
+
+/// Each header in lower case with its position. Fails when one is written twice.
+fn positions(header: &[String]) -> Result<BTreeMap<String, usize>, String> {
+    let mut index = BTreeMap::new();
+    for (position, name) in header.iter().enumerate() {
+        if index.insert(name.trim().to_lowercase(), position).is_some() {
+            return Err(format!("It has two {name:?} columns."));
+        }
+    }
+    Ok(index)
 }
 
 impl Side {
@@ -232,15 +256,9 @@ impl Side {
     /// naming the problem, when a column is missing or written twice, a row's quantity doesn't
     /// match its designators, or the parts' cells would need more than [`MAX_CELL_BYTES`].
     ///
-    /// `substituted` says whether the two substitution columns are the notes the build added, where
-    /// that is known. For a file with `None`, columns that hold nothing but such notes are.
-    fn new(grid: Grid, substituted: Option<bool>) -> Result<Self, String> {
-        let mut index = BTreeMap::new();
-        for (position, header) in grid.header.iter().enumerate() {
-            if index.insert(header.trim().to_lowercase(), position).is_some() {
-                return Err(format!("It has two {header:?} columns."));
-            }
-        }
+    /// `contents` says what each column holds.
+    fn new(grid: Grid, contents: Vec<Contents>) -> Result<Self, String> {
+        let index = positions(&grid.header)?;
         let grouped = !index.contains_key("reference");
         let missing = |name: &str| format!("It has no {name} column. Choose a BOM saved from the BOM table.");
         let reference = *index.get(if grouped { "references" } else { "reference" }).ok_or_else(|| missing("Reference"))?;
@@ -249,11 +267,19 @@ impl Side {
             return Err(missing("Value"));
         }
         let (dnp, component) = (index.get("dnp").copied(), index.get("component id").copied());
-        let substitution = substitution_notes(&grid, &index, substituted);
-        let kept: Vec<_> = (0..grid.header.len())
-            .filter(|column| ![Some(reference), Some(quantity), dnp, component].contains(&Some(*column)) && !substitution.contains(&Some(*column)))
-            .collect();
-        let columns = kept.iter().map(|column| grid.header[*column].trim().to_owned()).collect();
+        let (kept, columns): (Vec<_>, Vec<_>) = contents
+            .into_iter()
+            .enumerate()
+            .filter(|(column, _)| ![Some(reference), Some(quantity), dnp, component].contains(&Some(*column)))
+            .filter_map(|(column, contents)| {
+                let (name, custom) = match contents {
+                    Contents::Note => return None,
+                    Contents::Generated => (grid.header.get(column)?.trim().to_owned(), false),
+                    Contents::Custom(name) => (name, true),
+                };
+                Some((column, Column { name, custom }))
+            })
+            .unzip();
         let mut parts = Vec::new();
         let mut bytes = 0_usize;
         for mut row in grid.rows {
@@ -283,37 +309,17 @@ impl Side {
                 cells: cells.clone(),
             }));
         }
-        Ok(Self { columns, notes: substitution != [None, None], parts })
-    }
-
-    /// Give the custom fields this side marked because of its notes the names they have in `other`,
-    /// a build without notes. The notes push a field with their name to the marked name, which
-    /// pushes a field that has that name to the next, and so on. A field is therefore only known
-    /// to be pushed when `other` has the name before it; any other field keeps its own marks.
-    fn unmark(&mut self, other: &Self) {
-        if !self.notes || other.notes {
-            return;
-        }
-        let has = |name: &str| other.columns.iter().any(|column| column.eq_ignore_ascii_case(name));
-        for name in SUBSTITUTION_COLUMNS {
-            let mut plain = name.to_owned();
-            // Each turn takes another column of `other`, so this ends.
-            while has(&plain) {
-                let marked = format!("{plain}{CUSTOM_FIELD_MARK}");
-                let Some(column) = self.columns.iter_mut().find(|column| column.eq_ignore_ascii_case(&marked)) else { break };
-                plain = std::mem::replace(column, plain);
-            }
-        }
+        Ok(Self { columns, parts })
     }
 
     /// Put every part's cells under `columns`; a column this side lacks is blank. Fails when that
     /// would need more than [`MAX_CELL_BYTES`].
-    fn arrange(&mut self, columns: &[String]) -> Result<(), String> {
+    fn arrange(&mut self, columns: &[Column]) -> Result<(), String> {
         if cell_bytes(columns.len(), 0).saturating_mul(self.parts.len()) > MAX_CELL_BYTES {
             return Err(TOO_LARGE.into());
         }
-        let own: BTreeMap<_, _> = self.columns.iter().enumerate().map(|(position, column)| (column.to_lowercase(), position)).collect();
-        let order: Vec<_> = columns.iter().map(|column| own.get(&column.to_lowercase()).copied()).collect();
+        let own: BTreeMap<_, _> = self.columns.iter().enumerate().map(|(position, column)| (column.key(), position)).collect();
+        let order: Vec<_> = columns.iter().map(|column| own.get(&column.key()).copied()).collect();
         for part in &mut self.parts {
             part.cells =
                 order.iter().map(|position| position.map_or_else(String::new, |position| std::mem::take(&mut part.cells[position]))).collect();
@@ -353,20 +359,74 @@ fn cell_bytes(columns: usize, text: usize) -> usize {
     columns.saturating_mul(size_of::<String>()).saturating_add(text)
 }
 
-/// The two columns a build with substituted parts adds, when they hold only the notes written
-/// there or `substituted` says so. A custom field may have one of these names in a build without
-/// substituted parts, and its cells are compared like any other.
-fn substitution_notes(grid: &Grid, index: &BTreeMap<String, usize>, substituted: Option<bool>) -> [Option<usize>; 2] {
-    let columns = SUBSTITUTION_COLUMNS.map(|column| index.get(&column.to_lowercase()).copied());
-    let [Some(mapping), Some(suitability)] = columns else { return [None, None] };
+/// Whether the two columns a build with substituted parts adds hold only the notes written there.
+/// A custom field may have one of these names in a build without substituted parts, and its cells
+/// are compared like any other.
+fn holds_notes(grid: &Grid, index: &BTreeMap<String, usize>) -> bool {
+    let [Some(mapping), Some(suitability)] = SUBSTITUTION_COLUMNS.map(|column| index.get(&column.to_lowercase()).copied()) else { return false };
     let cell = |row: &Vec<String>, column: usize| row.get(column).map_or("", |cell| cell.trim()).to_owned();
-    let generated = substituted.unwrap_or_else(|| {
-        grid.rows.iter().all(|row| {
-            let notes = (cell(row, mapping), cell(row, suitability));
-            [("", ""), (MAPPING_COMPATIBLE, NOT_VERIFIED)].contains(&(notes.0.as_str(), notes.1.as_str()))
-        })
+    grid.rows.iter().all(|row| {
+        let notes = (cell(row, mapping), cell(row, suitability));
+        [("", ""), (MAPPING_COMPATIBLE, NOT_VERIFIED)].contains(&(notes.0.as_str(), notes.1.as_str()))
+    })
+}
+
+/// Whether a lower-case header has the form of an alternate part's column, such as
+/// `alternate 1 mpn`.
+fn is_alternate(header: &str) -> bool {
+    header.strip_prefix("alternate ").and_then(|rest| rest.split_once(' ')).is_some_and(|(rank, cell)| {
+        rank.parse::<usize>().is_ok_and(|number| number > 0 && number.to_string() == rank) && ["manufacturer", "mpn", "note"].contains(&cell)
+    })
+}
+
+/// What each column of a saved BOM holds. `fields` has the lower-case names of the project's
+/// custom fields, and `substituted` says whether the project's own build has substitution notes.
+///
+/// A BOM has some generated columns only when a part needs them, and a custom field with such a
+/// name gets [`CUSTOM_FIELD_MARK`] only beside them. Alternate columns are written before
+/// Datasheet and custom fields after it. For the others, a marked field tells the two apart, and
+/// without one the header is the project's field if it has one of that name. Fails when a header is
+/// written twice.
+fn file_contents(grid: &Grid, fields: &BTreeSet<&str>, substituted: bool) -> Result<Vec<Contents>, String> {
+    let index = positions(&grid.header)?;
+    let mark = CUSTOM_FIELD_MARK;
+    let marked = |name: &str, times: usize| format!("{name}{}", mark.repeat(times));
+    // Whether a field beside the generated column `name` was marked. Where the project has a field
+    // with the marked name itself, only a second mark says so.
+    let beside = |name: &str| index.contains_key(&marked(name, if fields.contains(marked(name, 1).as_str()) { 2 } else { 1 }));
+    let [mapping, suitability] = SUBSTITUTION_COLUMNS.map(str::to_lowercase);
+    let notes = [&mapping, &suitability];
+    let authored = !substituted && notes.iter().all(|name| fields.contains(name.as_str()));
+    let has_notes = if authored { notes.iter().all(|name| index.contains_key(*name) && beside(name)) } else { holds_notes(grid, &index) };
+    let datasheet = index.get("datasheet").copied();
+    let optional = [TOLERANCE_HEADER, REQUIRED_TOLERANCE_HEADER].map(str::to_lowercase);
+    let generated = |name: &str| {
+        let Some(&position) = index.get(name) else { return false };
+        FIXED.iter().any(|fixed| fixed.eq_ignore_ascii_case(name))
+            || notes.iter().any(|note| *note == name) && has_notes
+            || match datasheet {
+                Some(datasheet) if is_alternate(name) => position < datasheet,
+                _ => (is_alternate(name) || optional.iter().any(|header| header == name)) && (beside(name) || !fields.contains(name)),
+            }
+    };
+    let contents = grid.header.iter().map(|header| {
+        let (header, name) = (header.trim(), header.trim().to_lowercase());
+        if has_notes && notes.contains(&&name) {
+            return Contents::Note;
+        }
+        if generated(&name) {
+            return Contents::Generated;
+        }
+        let root = name.trim_end_matches(mark);
+        let times = (name.len() - root.len()) / mark.len();
+        // Fields named `X` and `X (custom field)` are both marked once more beside a column `X`.
+        let shifted = times > 0
+            && generated(root)
+            && (1..times).all(|fewer| index.contains_key(&marked(root, fewer)))
+            && (fields.contains(root) || !fields.contains(marked(root, 1).as_str()));
+        Contents::Custom(if shifted { header.get(..header.len() - mark.len()).unwrap_or(header) } else { header }.to_owned())
     });
-    if generated { columns } else { [None, None] }
+    Ok(contents.collect())
 }
 
 /// The letters a designator starts with: `R` for `R12`.
@@ -393,16 +453,30 @@ fn partners(before: &Side, after: &Side) -> Vec<Option<usize>> {
     partners
 }
 
+/// The columns' headers, all different: a custom field with the name of a generated column carries
+/// [`CUSTOM_FIELD_MARK`], as in the BOM itself.
+fn headers(columns: &[Column]) -> Vec<String> {
+    let generated = columns.iter().filter(|column| !column.custom).map(|column| column.name.to_lowercase());
+    let mut used: BTreeSet<_> = generated.chain(FIXED.iter().map(|name| name.to_lowercase())).collect();
+    let header = |column: &Column| {
+        let mut name = column.name.clone();
+        while column.custom && !used.insert(name.to_lowercase()) {
+            name.push_str(CUSTOM_FIELD_MARK);
+        }
+        name
+    };
+    columns.iter().map(header).collect()
+}
+
 /// Compare two BOMs as the module documentation describes. Fails when their columns together
 /// need too much memory.
 fn compare(mut before: Side, mut after: Side) -> Result<Comparison, String> {
-    before.unmark(&after);
-    after.unmark(&before);
     let mut columns = after.columns.clone();
-    let known: BTreeSet<_> = columns.iter().map(|column| column.to_lowercase()).collect();
-    columns.extend(before.columns.iter().filter(|column| !known.contains(&column.to_lowercase())).cloned());
+    let known: BTreeSet<_> = columns.iter().map(Column::key).collect();
+    columns.extend(before.columns.iter().filter(|column| !known.contains(&column.key())).cloned());
     before.arrange(&columns)?;
     after.arrange(&columns)?;
+    let columns = headers(&columns);
 
     let (old_lines, new_lines) = (before.lines(), after.lines());
     let mut line_of = vec![0; before.parts.len()];
@@ -566,7 +640,7 @@ impl Session {
         let project = self.open_project()?;
         let tables = |variant: &Value| Tables::new(project, project.selected_variant(&json!({"variant": variant}))?);
         let side = |tables: &Tables<'_>| {
-            let side = Side::new(tables.grid(false), Some(tables.substituted));
+            let side = Side::new(tables.grid(false), tables.contents());
             side.map_err(|reason| CommandError::Unavailable(format!("Could not compare this BOM. {reason}")))
         };
         let later = tables(&params["variant"])?;
@@ -576,24 +650,10 @@ impl Session {
             }
             Some(text) if text.len() > MAX_TEXT_BYTES => return Err(CommandError::InvalidParams("a BOM file is at most 8 MiB".into())),
             Some(text) => {
-                // Where the project has fields with the names of the substitution columns, so has its
-                // file. A build with substituted parts marks those fields, as they clash with its notes.
-                // The mark says nothing when the project has fields with the marked names as well:
-                // then both columns are compared, so that no field is left out.
-                let fields = |mark: &str| {
-                    SUBSTITUTION_COLUMNS.iter().all(|name| {
-                        let field = format!("{name}{mark}");
-                        later.columns().any(|column| column.eq_ignore_ascii_case(&field))
-                    })
-                };
-                let authored = !later.substituted && fields("");
-                let ambiguous = fields(CUSTOM_FIELD_MARK);
+                let fields = later.custom_names().collect();
                 let side = read(text).and_then(|grid| {
-                    let marked = SUBSTITUTION_COLUMNS.iter().all(|name| {
-                        let field = format!("{name}{CUSTOM_FIELD_MARK}");
-                        grid.header.iter().any(|header| header.trim().eq_ignore_ascii_case(&field))
-                    });
-                    Side::new(grid, authored.then_some(marked && !ambiguous))
+                    let contents = file_contents(&grid, &fields, later.substituted)?;
+                    Side::new(grid, contents)
                 });
                 side.map_err(|reason| CommandError::InvalidParams(format!("Could not read the BOM file. {reason}")))?
             }

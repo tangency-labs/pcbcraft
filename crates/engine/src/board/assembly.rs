@@ -376,6 +376,28 @@ impl<'a> Tables<'a> {
             .chain(SUBSTITUTION_COLUMNS.into_iter().filter(|_| self.substituted))
     }
 
+    /// The custom field columns' lower-case names, whatever marks their headers carry.
+    pub(crate) fn custom_names(&self) -> impl Iterator<Item = &str> {
+        self.custom.keys().map(String::as_str)
+    }
+
+    /// What each column of the per-part BOM holds, in order: for a custom field its name without
+    /// the marks its header may carry.
+    fn contents(&self) -> Vec<Contents> {
+        let generated = 4 + self.alternates.len() + NAMED.len() + usize::from(self.tolerance) + usize::from(self.required);
+        let custom = self.custom.iter().map(|(key, header)| {
+            let mut name = header.as_str();
+            while name.to_lowercase() != *key {
+                let Some(unmarked) = name.strip_suffix(CUSTOM_FIELD_MARK) else { break };
+                name = unmarked;
+            }
+            Contents::Custom(name.to_owned())
+        });
+        let notes = SUBSTITUTION_COLUMNS.iter().filter(|_| self.substituted).map(|_| Contents::Note);
+        // Reference first, and DNP, Component ID and Quantity last.
+        (0..=generated).map(|_| Contents::Generated).chain(custom).chain(notes).chain([const { Contents::Generated }; 3]).collect()
+    }
+
     fn bom(&self, parts: &[Part]) -> Grid {
         let header = std::iter::once("Reference").chain(self.columns()).chain(["DNP", "Component ID", "Quantity"]).map(str::to_owned).collect();
         let rows = parts
@@ -454,6 +476,17 @@ fn tolerance(part: &PartInstance) -> Option<String> {
 /// The Required Tolerance cell: the effective requirement, shown beside a selected part's rating.
 fn required_tolerance(part: &PartInstance) -> Option<String> {
     part.part.as_ref()?.required_tolerance()
+}
+
+/// What one column of a BOM holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Contents {
+    /// A column PCBCraft names.
+    Generated,
+    /// A note about substituted parts, which does not describe the part itself.
+    Note,
+    /// The custom field of this name.
+    Custom(String),
 }
 
 /// Added to a custom field's header that a fixed column already uses.
