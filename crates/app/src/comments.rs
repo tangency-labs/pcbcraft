@@ -4,13 +4,13 @@
 use egui::{Rect, Ui};
 use pcbcraft_chrome::{controls, library_sources, properties, shell, units::Unit, workspace};
 use pcbcraft_engine::{
-    Project, Session, WireEndpoint,
+    Project, Session,
     board::{
         correspondence::Source,
         view::{BoardTarget, BoardView},
     },
     review_comments::{self, MAX_AUTHOR, MAX_TEXT, Object, PadAddress, PinAddress, Place, Reply},
-    schematic::Point,
+    schematic::{Point, WireEndpoint},
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
