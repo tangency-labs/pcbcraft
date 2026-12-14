@@ -1326,7 +1326,8 @@ versions appear in the Gerber header. Saving can be cancelled, busy or fail at t
 destination; generation alone is not a successful save. Run DRC first: outputs do not
 check the design. **Generate assembly drawing** in the same form saves the board's
 [assembly drawing](manufacturing/assembly-drawings.md#in-the-editor) PDF, with notes from the
-chosen User layer.
+chosen User layer. **Export DXF** beside Output Setup saves chosen layers and the
+holes as a [DXF drawing](manufacturing/dxf-export.md) for mechanical CAD.
 
 Choose **Manufacturing** from the workspace picker, or from **Manufacture →
 Fabrication** in PCB Layout. In Manufacturing, **Open ZIP** opens a PCBcraft

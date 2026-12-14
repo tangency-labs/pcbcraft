@@ -3,7 +3,7 @@
 
 use super::{BoardView, Contour, Findings, Kind, Point, Violation};
 use crate::board::{
-    arc::geometry::ArcGeometry,
+    arc::{Direction, geometry::ArcGeometry},
     clearance::index::Tree,
     definition::GraphicPurpose,
     drawing::DrawingArc,
@@ -12,6 +12,7 @@ use crate::board::{
     setup::{Layer, LayerPurpose, Side},
     view::FootprintView,
 };
+use crate::library_graphics::Curve;
 use std::{collections::BTreeSet, sync::Arc, vec::IntoIter};
 use uuid::Uuid;
 
@@ -43,6 +44,8 @@ pub(super) struct Ink {
 
 /// Collect the resolved openings and physical legend paths, grouped by face and object.
 pub(super) struct Capture {
+    /// Leaves out artwork drawn on any other mask layer. Pads, slots and vias open both faces.
+    mask_layer: Option<Uuid>,
     layers: Vec<Layer>,
     copper: [Option<Uuid>; 2],
     unresolved_pad: Option<Point>,
@@ -59,12 +62,20 @@ fn face(side: Side) -> usize {
 }
 
 /// Append round-ended strokes (including circular-arc edges) and the optional filled interior.
-fn artwork_with_arcs(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bool, width: Option<i64>, arcs: &[DrawingArc]) {
+pub(in crate::board) fn artwork_with_arcs(
+    shapes: &mut Vec<Contour>,
+    points: &[Point],
+    closed: bool,
+    filled: bool,
+    width: Option<i64>,
+    arcs: &[DrawingArc],
+) {
     if filled && points.len() >= 3 {
         shapes.push(Contour::polygon(points.into(), 0));
     }
     let Some(radius) = width.filter(|width| *width > 0).map(|width| width as f64 / 2.) else { return };
-    if let [point] = points {
+    // One point, or a tiny arc whose points all round to one place, still prints a dot.
+    if let Some(point) = points.first().filter(|first| points.iter().all(|point| point == *first)) {
         shapes.push(Contour::capsule(*point, *point, radius));
     }
     let count = if closed { points.len() } else { points.len().saturating_sub(1) };
@@ -86,6 +97,44 @@ fn artwork_with_arcs(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, 
     }
 }
 
+/// The signed sweep of `curve` in board coordinates. The placed path shows which way it runs,
+/// also on a mirrored part. `None` when the path is too short to turn.
+pub(in crate::board) fn curve_sweep(curve: Curve, points: &[Point]) -> Option<f64> {
+    let from = |point: &Point| [(point.x_nm - curve.center.x_nm) as f64, (point.y_nm - curve.center.y_nm) as f64];
+    // Over the whole path, as neighboring points of a small arc can round to the same place.
+    let turn: f64 = points
+        .windows(2)
+        .map(|pair| {
+            let (a, b) = (from(&pair[0]), from(&pair[1]));
+            a[0] * b[1] - a[1] * b[0]
+        })
+        .sum();
+    (turn != 0.).then(|| f64::from(curve.sweep_degrees).to_radians().copysign(turn))
+}
+
+/// The ink of a printed circle or arc with its exact edge. `None` when the rounded ends of an
+/// arc do not lie on one circle; its sampled path is printed then.
+pub(in crate::board) fn curve_ink(curve: Curve, points: &[Point], filled: bool, stroke_nm: i64) -> Option<Vec<Contour>> {
+    let Curve { center, radius_nm, sweep_degrees } = curve;
+    if !filled && stroke_nm <= 0 {
+        return Some(Vec::new());
+    }
+    let half = stroke_nm as f64 / 2.;
+    if sweep_degrees >= 360 && filled {
+        return Some(vec![Contour::capsule(center, center, radius_nm as f64 + half)]);
+    }
+    let edge = |start: Point, end: Point, direction: Direction| {
+        ArcGeometry::from_edge_with_radius(ArcEdge { center, start, end, direction }, half).ok().map(Contour::from_arc)
+    };
+    if sweep_degrees >= 360 {
+        let [east, west] = [radius_nm, -radius_nm].map(|x| Point { x_nm: center.x_nm + x, ..center });
+        return Some(vec![edge(east, west, Direction::Clockwise)?, edge(west, east, Direction::Clockwise)?]);
+    }
+    // Y points down: increasing angles run clockwise on screen.
+    let direction = if curve_sweep(curve, points)? > 0. { Direction::Clockwise } else { Direction::Counterclockwise };
+    Some(vec![edge(*points.first()?, *points.last()?, direction)?])
+}
+
 /// Append round-ended strokes and the optional filled interior, as plotted by fabrication.
 fn artwork(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bool, width: Option<i64>) {
     artwork_with_arcs(shapes, points, closed, filled, width, &[]);
@@ -97,7 +146,16 @@ impl Capture {
     pub(super) fn new(view: BoardView<'_>) -> Self {
         let layers = view.layers();
         let copper = view.setup().map_or([None; 2], aperture_copper_faces);
-        Self { layers, copper, unresolved_pad: None, openings: [Vec::new(), Vec::new()], owners: 0, ink: Vec::new(), errors: Vec::new() }
+        Self {
+            mask_layer: None,
+            layers,
+            copper,
+            unresolved_pad: None,
+            openings: [Vec::new(), Vec::new()],
+            owners: 0,
+            ink: Vec::new(),
+            errors: Vec::new(),
+        }
     }
 
     /// Allocate a fresh owner identity for the next opening-producing object.
@@ -140,13 +198,20 @@ impl Capture {
             }
         }
         for graphic in &footprint.user_graphics {
+            if self.mask_layer.is_some_and(|only| only != graphic.layer) {
+                continue;
+            }
             let Some(side) =
                 self.layers.iter().find(|layer| layer.id == graphic.layer && layer.purpose == LayerPurpose::Mask).and_then(|layer| layer.side)
             else {
                 continue;
             };
             let mut shapes = Vec::new();
-            artwork(&mut shapes, &graphic.points, graphic.closed, !graphic.triangles.is_empty(), Some(graphic.stroke_nm));
+            let filled = !graphic.triangles.is_empty();
+            match graphic.curve.and_then(|curve| curve_ink(curve, &graphic.points, filled, graphic.stroke_nm)) {
+                Some(curve) => shapes.extend(curve),
+                None => artwork(&mut shapes, &graphic.points, graphic.closed, filled, Some(graphic.stroke_nm)),
+            }
             let owner = self.owner();
             Self::openings(&mut self.openings[face(side)], &footprint.id, owner, shapes);
         }
@@ -217,6 +282,9 @@ impl Capture {
             if !matches!(layer.purpose, LayerPurpose::Silkscreen | LayerPurpose::Mask) {
                 continue;
             }
+            if layer.purpose == LayerPurpose::Mask && self.mask_layer.is_some_and(|only| only != layer.id) {
+                continue;
+            }
             let mut shapes = Vec::new();
             if drawing.text.is_some() {
                 for path in view.drawing_text_paths(&drawing) {
@@ -256,6 +324,21 @@ impl Capture {
         let check = Check { ink: self.ink.into_iter(), openings: self.openings, trees, current: None, clearance: clearance_nm as f64, incomplete };
         (errors, check)
     }
+}
+
+/// The openings of the solder mask layer `layer` on `side`: the pad apertures, mechanical slots
+/// and open vias of that face, and the artwork drawn on this layer. Returns why when an opening cannot be resolved.
+pub(in crate::board) fn mask_openings(view: BoardView<'_>, side: Side, layer: Uuid) -> Result<Vec<Contour>, String> {
+    let mut capture = Capture { mask_layer: Some(layer), ..Capture::new(view) };
+    for footprint in view.footprints() {
+        capture.footprint(view, &footprint);
+    }
+    // The clearance is for legend beside an opening, which this does not check.
+    let Openings { faces: [front, back], incomplete } = capture.finish(view, 0, &mut Findings::default()).into_openings();
+    if let Some((reason, ..)) = incomplete.into_iter().next() {
+        return Err(reason);
+    }
+    Ok(if side == Side::Front { front } else { back }.into_iter().map(|shape| shape.contour).collect())
 }
 
 fn unavailable(reason: &str, at: Point, items: Vec<String>) -> Violation {

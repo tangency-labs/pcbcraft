@@ -189,6 +189,8 @@ pub struct Path {
     pub closed: bool,
     pub stroke_nm: i64,
     pub triangles: Vec<[u32; 3]>,
+    /// The exact circle or arc that `points` samples.
+    pub curve: Option<crate::library_graphics::Curve>,
 }
 
 impl Artwork {
@@ -260,7 +262,13 @@ impl Text {
     /// Resolve field and label text into the same local stroke paths as board text.
     fn paths(&self, component: Option<(&str, &str)>, fields: &[Field]) -> impl Iterator<Item = Path> + use<> {
         let stroke_nm = self.style.stroke_nm;
-        self.drawing(component, fields).text_paths().into_iter().map(move |points| Path { points, stroke_nm, closed: false, triangles: Vec::new() })
+        self.drawing(component, fields).text_paths().into_iter().map(move |points| Path {
+            points,
+            stroke_nm,
+            closed: false,
+            triangles: Vec::new(),
+            curve: None,
+        })
     }
 
     /// Validate the label with its authored text and require any linked field to exist.
@@ -309,7 +317,7 @@ impl Artwork {
                             points.pop();
                         }
                         let triangles = if filled { fill_triangles(&points).unwrap_or_default() } else { Vec::new() };
-                        Path { points, closed: shape.closed(), stroke_nm: shape.stroke_nm, triangles }
+                        Path { points, closed: shape.closed(), stroke_nm: shape.stroke_nm, triangles, curve: shape.curve() }
                     })
                     .collect()
             }
