@@ -104,7 +104,7 @@ mod tests {
         session.open_snapshot(laid_out.clone());
         place(&mut session, 10_160_000);
         place(&mut session, 20_320_000);
-        session.apply("project.rename", &json!({"name":"Later","expected_revision":session.revision()})).unwrap();
+        session.apply("project.rename", &json!({"name":"Later"})).unwrap();
         let later = session.snapshot().unwrap();
         let symbols = |project: &Project| project.symbols.iter().map(|symbol| symbol.id()).collect::<std::collections::BTreeSet<_>>();
         let before = symbols(&later);

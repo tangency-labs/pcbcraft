@@ -57,7 +57,7 @@ fn opened() -> (App, tempfile::TempDir, [String; 2]) {
 }
 
 fn parts(h: &App) -> usize {
-    h.state().session.project().map_or(0, |project| project.symbols.len())
+    h.state().session.project().map_or(0, |project| project.symbols().len())
 }
 
 fn run(h: &mut App, command: &str, params: &Value) -> Result<(), String> {
