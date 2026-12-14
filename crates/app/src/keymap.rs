@@ -88,7 +88,10 @@ pub const BOARD_ROTATE_CW: &str = "board.rotate_cw";
 pub const BOARD_FLIP: &str = "board.flip";
 pub const BOARD_SELECT_CONNECTED: &str = "board.select_connected";
 pub const BOARD_DRAG_TRACK: &str = "board.drag_track";
+/// Make the corner radius larger while routing a differential pair.
 pub const BOARD_RADIUS_UP: &str = "board.corner_radius_up";
+/// Make the corner radius smaller while routing a differential pair; below half the track width the
+/// corners are sharp.
 pub const BOARD_RADIUS_DOWN: &str = "board.corner_radius_down";
 pub const BOARD_VIEW_PRESET_ALL: &str = "board.view_preset_all";
 pub const BOARD_VIEW_PRESET_TOP: &str = "board.view_preset_top";

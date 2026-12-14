@@ -296,11 +296,10 @@ fn a_short_shift_sideways_is_rounded() {
     for (step, radius) in [(150_000, 500_000), (200_000, 1_000_000), (250_000, 1_000_000), (300_000, 500_000), (400_000, 2_000_000)] {
         let error = shift(step, radius).unwrap_err();
         assert!(error.contains("does not fit"), "{step} nm at {radius} nm: {error}");
-        if let Some(largest) =
-            error.split("fits there is about ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|nm| nm.parse::<i64>().ok())
-            && largest > 100_000
-        {
-            shift(step, largest - 1_000).unwrap_or_else(|error| panic!("{step} nm at {largest} nm: {error}"));
+        let largest = error.split("fits there is about ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|nm| nm.parse::<i64>().ok());
+        match largest.filter(|largest| *largest > 100_000) {
+            Some(largest) => drop(shift(step, largest - 1_000).unwrap_or_else(|error| panic!("{step} nm at {largest} nm: {error}"))),
+            None => assert!(step < 300_000, "{step} nm has room for an arc: {error}"),
         }
     }
 }
@@ -700,7 +699,87 @@ fn a_change_at_the_last_point_ends_on_the_via_pair() {
     for member in ["positive", "negative"] {
         let end = *points(&reply, member).last().unwrap();
         assert_eq!(json!(end), via[member]["at"], "{member} ends on its via");
+        assert_eq!(report[member]["with_vias_nm"], report[member]["length_nm"], "nothing runs through the last barrel yet");
         assert_eq!(report[member]["sections"].as_array().unwrap().len(), 1);
     }
     assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+}
+
+/// On a pad shaped like a U the straight way out ends past the second arm, and a 45° step that
+/// would cross an arm again is not taken.
+#[test]
+fn the_way_out_of_a_notched_pad_clears_every_arm() {
+    let um = |x: i64, y: i64| p(x * 1_000, y * 1_000);
+    // Arms at 0..0.5 mm and 1.5..2 mm, joined below y = 1.5 mm.
+    let outline = [um(0, 0), um(500, 0), um(500, 1_500), um(1_500, 1_500), um(1_500, 0), um(2_000, 0), um(2_000, 2_000), um(0, 2_000)];
+    let land = PadContour::polygon(outline.into(), 0);
+    let (at, half) = (um(250, 500), 100_000.);
+    let across = reach(&land, at, (1., 0.), half);
+    assert!((across - 1_850_000.).abs() <= 2., "past the far arm: {across}");
+    let up = reach(&land, at, (0., -1.), half);
+    assert!((up - 600_000.).abs() <= 2., "straight off the near arm: {up}");
+
+    // Up and then 45° to the right over the far arm's corner, or well clear of it to the left.
+    let onto = |x: i64| way_out(Some(&land), (at, up), um(x, -3_000), (0., -1.), half);
+    assert!(onto(-500).is_some());
+    let solid = PadContour::polygon([um(0, 0), um(500, 0), um(500, 2_000), um(0, 2_000)].into(), 0);
+    assert!(way_out(Some(&solid), (at, up), um(1_500, -3_000), (0., -1.), half).is_some());
+    let tall = [um(0, 0), um(500, 0), um(500, 1_500), um(1_500, 1_500), um(1_500, -3_000), um(2_000, -3_000), um(2_000, 2_000), um(0, 2_000)];
+    let tall = PadContour::polygon(tall.into(), 0);
+    assert_eq!(way_out(Some(&tall), (at, up), um(2_500, -3_500), (0., -1.), half), None);
+}
+
+/// The radius limit holds for the request, so a route without bends is refused as well.
+#[test]
+fn a_straight_route_refuses_a_radius_below_half_the_width() {
+    let mut f = fixture();
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(15 * MM, 6 * MM)]);
+    params["corner_radius_nm"] = json!(1);
+    let error = route(&mut f.s, params.clone()).unwrap_err();
+    assert!(error.contains("less than half"), "{error}");
+    params["corner_radius_nm"] = json!(params["width_nm"].as_i64().unwrap());
+    route(&mut f.s, params).unwrap();
+}
+
+/// Two via pairs so near each other that a net's drills overlap are refused, and one further on is not.
+#[test]
+fn refuses_via_pairs_whose_drills_overlap() {
+    let mut f = fixture();
+    let copper = copper_layers(&f.s);
+    let (front, back) = (copper[0], copper[1]);
+    let mut attempt = |apart: i64| {
+        let line = [p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(12 * MM + apart, 6 * MM), p(20 * MM, 6 * MM)];
+        let mut params = with_changes(&f, &line, json!([change(1, back), change(2, front)]), false);
+        // Wide enough that the tracks need no step out to their vias.
+        params["gap_nm"] = json!(2 * MM);
+        params["dry_run"] = json!(true);
+        route(&mut f.s, params)
+    };
+    let error = attempt(DEFAULT_VIA_DRILL_NM / 2).unwrap_err();
+    assert!(error.contains("points 1 and 2") && error.contains("drills"), "{error}");
+    attempt(2 * MM).unwrap();
+}
+
+/// Omitted via sizes are ones that both nets' classes allow, though each class prefers another.
+#[test]
+fn omitted_via_sizes_fit_both_net_classes() {
+    let mut f = fixture();
+    let back = copper_layers(&f.s)[1];
+    let nets = f.s.project().unwrap().differential_pairs()[0].clone();
+    let rules = |least: i64, most: i64, preferred: i64| {
+        json!({"min_via_diameter_nm":least,"max_via_diameter_nm":most,"preferred_via_diameter_nm":preferred,
+            "min_via_drill_nm":200_000,"max_via_drill_nm":400_000,"preferred_via_drill_nm":300_000})
+    };
+    for (name, net, rules) in [("Near", nets.positive, rules(500_000, 600_000, 550_000)), ("Far", nets.negative, rules(500_000, 900_000, 800_000))] {
+        apply(&mut f.s, crate::net_classes::CREATE, json!({"name":name,"rules":rules}));
+        let project = f.s.project().unwrap();
+        let class = project.net_classes().definitions.iter().find(|definition| definition.name == name).unwrap().id;
+        let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net };
+        apply(&mut f.s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
+    }
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(18 * MM, 6 * MM)]);
+    params["layer_changes"] = json!([change(1, back)]);
+    params["dry_run"] = json!(true);
+    let reply = route(&mut f.s, params).unwrap();
+    assert_eq!((&reply["route_pair"]["via_diameter_nm"], &reply["route_pair"]["via_drill_nm"]), (&json!(600_000), &json!(300_000)));
 }
