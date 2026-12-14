@@ -474,3 +474,28 @@ fn cancelling_during_the_plane_fill_stops_the_job_without_a_result() {
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(s.revision(), revision);
 }
+
+/// The live copper job reports a blocked pick and can refuse the whole reviewed batch.
+#[test]
+fn escape_pads_reports_blocker_and_preserves_atomicity() {
+    let (mut s, footprints) = decoupling_board();
+    let pads = json!([{"footprint":footprints[1],"pad":"2"},{"footprint":footprints[0],"pad":"1"}]);
+    let before = s.revision();
+    let mut params = json!({"board":board(&s),"expected_revision":before,"pads":pads,"direction":"right","all_or_nothing":true});
+    let mut job = s.prepare_copper_edit(ESCAPE_PADS, &params).unwrap();
+    while !job.step(16) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    let (revision, report) = s.commit_copper_edit_with_report(prepared).unwrap();
+    assert_eq!(revision, before);
+    let report = report.unwrap();
+    let result = &report["escape"];
+    assert_eq!(result["applied"], false, "{result}");
+    assert_eq!(result["escaped"][0]["pad"], pads[0]);
+    assert_eq!(result["refused"][0]["pad"], pads[1]);
+    assert_eq!(result["refused"][0]["reason"], "no_free_spot");
+    assert!(result["refused"][0]["blocked"]["rule"].is_string());
+    params["all_or_nothing"] = json!(false);
+    let applied = s.execute(ESCAPE_PADS, &params).unwrap();
+    assert_eq!(applied["escape"]["escaped"][0]["endpoint"], result["escaped"][0]["endpoint"]);
+    assert_eq!(view(&s).tracks().len(), 1);
+}

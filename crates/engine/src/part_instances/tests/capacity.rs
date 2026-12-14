@@ -513,3 +513,67 @@ fn raised_limits_accept_the_last_good_value_and_refuse_the_next() {
     assert!(project.no_connect_count() <= crate::no_connect::MAX_MARKERS);
     assert_eq!(project.validate_no_connects(), Err("No-connect intent exceeds its terminal or project limits.".to_string()));
 }
+
+/// A three-row slice of the native BGA, with the inner ball requested before the outer one.
+#[test]
+fn escape_pads_inner_and_outer_bga_rows_share_one_review_and_undo() {
+    use crate::{ADD_DRAWING, ESCAPE_PADS, INITIALIZE_BOARD_SETUP, board::setup::LayerPurpose};
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let mut grid = footprint(96, 0);
+    for pad in grid["pads"].as_array_mut().unwrap() {
+        pad["center"]["y_nm"] = json!(pad["center"]["y_nm"].as_i64().unwrap() + 14_500_000);
+    }
+    assert_eq!(load(&mut session, symbol(96), grid, part(96)), json!([]));
+    let resolved = session.execute(sources::RESOLVE_PART, &json!({"library":"grid","definition":"bga-1024","definition_revision":1})).unwrap();
+    apply(
+        &mut session,
+        PLACE_PART,
+        json!({"library":"grid","definition":"bga-1024","definition_revision":1,"definition_digest":resolved["digest"],"x_nm":0,"y_nm":0}),
+    );
+    let id = session.project().unwrap().components().next().unwrap().id();
+    apply(&mut session, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":id,"x_nm":0,"y_nm":0}));
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    apply(&mut session, INITIALIZE_BASELINE, json!({}));
+    let project = session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let view = project.board_view(target).unwrap();
+    let fp = view.footprints().next().unwrap().id;
+    let outline = view.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let layers: Vec<_> = view.setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
+    apply(
+        &mut session,
+        ADD_DRAWING,
+        json!({"layer":outline,"points":[{"x_nm":-20000000,"y_nm":-20000000},{"x_nm":20000000,"y_nm":-20000000},{"x_nm":20000000,"y_nm":20000000},{"x_nm":-20000000,"y_nm":20000000}],"closed":true}),
+    );
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let pads = json!([{"footprint":fp,"pad":"B16"},{"footprint":fp,"pad":"A20"}]);
+    let revision = session.revision();
+    let mut params =
+        json!({"board":target.board,"expected_revision":revision,"pads":pads,"dry_run":true,"via_diameter_nm":400000,"via_drill_nm":200000});
+    let preview = session.execute(ESCAPE_PADS, &params).unwrap();
+    assert_eq!(preview["escape"]["refused"], json!([]), "{preview}");
+    assert_eq!(session.revision(), revision);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    let rows = &preview["escape"]["escaped"];
+    assert_eq!(rows[0]["exit_layer"], json!(layers[1]), "{preview}");
+    assert_eq!(rows[0]["via"]["at"], rows[0]["tracks"][1]["start"]);
+    assert_eq!(rows[1]["exit_layer"], json!(layers[0]));
+    assert!(rows[1]["via"].is_null());
+    params["dry_run"] = json!(false);
+    let applied = session.execute(ESCAPE_PADS, &params).unwrap();
+    let board = session.project().unwrap().board_view(target).unwrap();
+    assert_eq!((board.tracks().len(), board.vias().len()), (3, 1));
+    for i in 0..2 {
+        let row = &applied["escape"]["escaped"][i];
+        assert_eq!(row["pad"], pads[i]);
+        assert_eq!(row["tracks"], rows[i]["tracks"]);
+        let last = row["track_ids"].as_array().unwrap().last().unwrap();
+        let track = board.tracks().iter().find(|track| json!(track.id) == *last).unwrap();
+        assert_eq!(json!(track.end), rows[i]["endpoint"]);
+        assert_eq!(json!(track.layer), rows[i]["exit_layer"]);
+    }
+    assert!(session.execute(ESCAPE_PADS, &params).is_err());
+    session.apply("edit.undo", &Json::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
