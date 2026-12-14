@@ -996,15 +996,17 @@ fn replication_cases(coverage: &mut Coverage) {
         footprints.push(placed.iter().find(|fp| fp["component"] == *component).unwrap()["id"].clone());
     }
     seed(&mut s, "pcb.initialize_update_baseline", json!({}));
+    // The two connected nets each have a surface pad a bare-board probe can reach.
+    let mut probed = Session::default();
+    probed.open_snapshot(s.snapshot().unwrap());
+    seed(&mut probed, "pcb.initialize_board_setup", json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let choose = json!({"purpose":"fabrication","side":"top","spacing_nm":100_000,"land_nm":100_000,"expected_revision":null});
+    coverage.run(&probed, &[("pcb.choose_test_points", EditReport("test_points"), choose)]);
     let params = json!({"footprints":[footprints[0], footprints[1]]});
     let expected = s.execute("pcb.match_block_targets", &params).unwrap();
     assert_eq!(expected["block"]["targets"].as_array().unwrap().len(), 1);
     assert_eq!(expected["block"]["targets"][0]["parts"].as_array().unwrap().len(), 2);
     coverage.run(&s, &[("pcb.match_block_targets", Payload("block"), params)]);
-    // The two connected nets each have a surface pad a bare-board probe can reach.
-    seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2,"resolve_existing_footprints":true}));
-    let choose = json!({"purpose":"fabrication","side":"top","spacing_nm":100_000,"land_nm":100_000,"expected_revision":null});
-    coverage.run(&s, &[("pcb.choose_test_points", EditReport("test_points"), choose)]);
 }
 
 /// Compare circular arc transforms on a seeded arc board without affecting straight-copper cases.
