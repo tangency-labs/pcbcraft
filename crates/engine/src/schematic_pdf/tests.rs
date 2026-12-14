@@ -556,9 +556,9 @@ fn repeated_definition_has_two_destinations_and_reproducible_bytes() {
     let parent = records.iter().find(|r| r.definition == right.id()).unwrap().id;
     let id = (1..).map(uuid::Uuid::from_u128).find(|id| records.iter().all(|r| r.id != *id)).unwrap();
     records.push(crate::instances::SheetOccurrence { id, parent: Some(parent), parent_slot: Some(1), ..shared_occurrence.clone() });
-    let bytes = export_occurrences(&project, &records, PrintStyle::Monochrome).unwrap();
+    let bytes = export_occurrences(&project, &records, PrintStyle::Monochrome.into()).unwrap();
     records.reverse();
-    assert_eq!(bytes, export_occurrences(&project, &records, PrintStyle::Monochrome).unwrap());
+    assert_eq!(bytes, export_occurrences(&project, &records, PrintStyle::Monochrome.into()).unwrap());
     let objects = objects(&bytes);
     let pages = kids(&objects);
     assert_eq!(pages.len(), 6);
@@ -598,7 +598,7 @@ fn hierarchy_export_refuses_an_incomplete_document() {
     let root = records.iter_mut().find(|r| r.definition == root.id()).unwrap();
     root.parent = Some(leaf);
     root.parent_slot = Some(1);
-    assert_eq!(export_occurrences(&project, &records, PrintStyle::Monochrome), Err(PdfError::InvalidHierarchy));
+    assert_eq!(export_occurrences(&project, &records, PrintStyle::Monochrome.into()), Err(PdfError::InvalidHierarchy));
     let mut active = project.for_sheet(shared).unwrap();
     active.sheet_mut().page = None;
     assert_eq!(export_project(&active), Err(PdfError::MissingPaper));
