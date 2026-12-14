@@ -3838,7 +3838,7 @@ impl DocumentsEncoder {
                     let p = &self.project;
                     if let Some((index, ordinal)) = next_substitute(p.assembly_variants(), self.substitute_cursor) {
                         let selection = &p.assembly_variants()[index].substitutions[&ordinal];
-                        if self.dependency_encoding.step(selection, &mut self.documents)? {
+                        if self.dependency_encoding.step(selection, &p.asset_payloads, &mut self.documents)? {
                             let symbol = selection.resolved.symbol.as_ref().ok_or("substituted part without a pinned symbol during save")?;
                             collect_definition(
                                 &mut self.definitions,
@@ -3933,7 +3933,7 @@ impl DocumentsEncoder {
                 35 => {
                     let part =
                         self.project.components.get(&self.cursor).and_then(|component| component.part.as_ref()).ok_or("missing part during save")?;
-                    if self.dependency_encoding.step(part, &mut self.documents)? {
+                    if self.dependency_encoding.step(part, &self.project.asset_payloads, &mut self.documents)? {
                         self.phase = 1;
                     }
                 }

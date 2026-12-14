@@ -69,9 +69,13 @@ destination creates a ZIP; other destinations create a new working folder. See
 Open **Assistant** from the chat icon next to Preferences or press
 **Ctrl+Shift+A** (**Cmd+Shift+A** on Mac). Drag the title to switch sides,
 drag the inside edge to resize, or use **Pop out Assistant** to move the chat
-into its own window. **Dock Assistant** returns it to the workspace.
+into its own window. **Dock Assistant** returns it to the workspace. The minimized strip shows
+when the agent is working or waiting for your approval.
 Minimize folds the panel into the bottom-right strip. Close hides the panel
 and keeps the conversation available when you reopen it.
+
+Right-click the draft to cut or copy selected text, or paste at the cursor.
+Right-click a message or reply to copy its full text, including Markdown formatting.
 
 [![The native Assistant panel with the agent chooser and Connect button.](book/images/assistant.png)](book/images/assistant.png)
 
@@ -88,7 +92,8 @@ dropdown when it lists them, and the chosen model is remembered for that agent.
 The agent works on the open project through its own live MCP connection, which PCBCraft starts
 for the chat and revokes when it disconnects. It runs the same commands as the menus and any MCP
 client (see [Live MCP](#live-mcp-in-the-desktop-editor)), so every edit shows at once and is one
-**Undo**; the conversation notes each edit. Its own shell and file tools are turned off where
+**Undo** step. Expand a group of completed actions to inspect each tool call and edit. Failed calls
+show a short reason when the agent supplies one. The agent’s shell and file tools are turned off where
 the agent allows it. `pcbcraft-cli` must be beside the PCBCraft program (as in `target/debug`)
 for the agent to reach the project. The agent starts it as
 `pcbcraft-cli mcp --connect PORT --token-file FILE --wait 300`: the endpoint's credential stays in a
@@ -455,6 +460,7 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `app.library_new`, `app.library_fork_selected`, `app.library_edit`, `app.library_focus`, `app.library_view`, `app.library_open`, `app.library_save`, `app.library_close` | Definition creation/forking, revision-checked edits, document focus, per-pane authoring ribbon/panels/navigation and open/save/export/close |
 | `app.library_pin_remap` | Library **Remap pins…**: preview explicit numbers/current pinned evidence, then apply/cancel the captured review; definition-only, no placed adoption |
 | `pcb.align_footprints` | Align by bounds (`left`, `right`, `top`, `bottom`, `center_x`, `center_y`) or distribute along X or Y (`distribute_x`, `distribute_y`). Omit `pitch_nm` for equal gaps by bounds with the physical outermost footprints and span fixed; supply it for exact origin spacing. See [set-pitch distribution](pcb/set-pitch-distribution.md#set-pitch-distribution) and [fixed reference alignment](pcb/align-to-reference-footprint.md). Track ends follow moving pads in the same undo step; without `pitch_nm` the result lists them in `dragged_tracks` and lists courtyard overlaps with neighbours as warnings in `courtyard_overlaps`. `dry_run: true` returns those reports, also with `pitch_nm`, without changing anything |
+| `pcb.arrange_on_circle` | Place 2 to 512 `footprints` at even angles around `center` at `radius_nm`, over the full circle or `step_mdeg` apart from `start_mdeg`, and with `facing` turn them to the center or outward. See [arrange footprints on a circle](pcb/arrange-on-circle.md#through-mcp). One undo step; `dry_run: true` returns the places, dragged tracks and courtyard overlaps without changing anything |
 | `pcb.swap_footprints` | Exchange the position, rotation and side of the two `footprints`. Track ends follow moving pads in the same undo step and are listed in `dragged_tracks`; courtyard overlaps with neighbours are warnings in `courtyard_overlaps`. A locked part or a new short is refused. `dry_run: true` returns the reports without changing anything |
 | `pcb.match_block_targets` | Read-only. Give the placed `footprints` of a source block (at most 256). Returns other copies of that block on the board by matching accepted parts and connectivity. A target includes decided source-to-target pairs, `undecided` source footprints without distinguishing connectivity (for example an unconnected part or a decoupling capacitor on shared rails), and groups of pairs the connectivity could exchange (for example two equal resistors in parallel). Needs accepted board connectivity. See [matching repeated blocks](pcb/match-repeated-blocks.md) |
 | `pcb.place_near_pad` | Move a footprint next to a pad of another footprint: its courtyard sits `gap_nm` beyond the anchor footprint's courtyard `left`, `right`, `above` or `below`, or the nearest free side with `auto`, with its pad in the anchor pad's net membership (or its origin when no pad shares it) level with the anchor pad. Refused with each direction's reason when the spot overlaps another same-side courtyard, a footprint rule area or the board edge. One undo step; the result adds `placement` and, like other moves, `dragged_tracks` and `courtyard_overlaps`. See [placing next to a pad](automation/board-commands.md#placing-a-footprint-next-to-a-pad) |
