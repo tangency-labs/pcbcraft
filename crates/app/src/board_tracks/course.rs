@@ -61,16 +61,33 @@ impl Refusal {
     }
 }
 
-/// The pads a route in progress can end on: those on its nets, without the ones it starts from.
+/// The pads a route in progress can end on while it is on one layer, by footprint and number.
+#[derive(Clone, Debug)]
 pub(crate) struct EndPads {
-    pub(super) nets: Vec<usize>,
-    pub(super) starts: Vec<Pad>,
+    pub(super) layer: Uuid,
+    pads: BTreeSet<(String, String)>,
 }
 
 impl EndPads {
-    /// Whether `footprint`'s pad `number` on board net `membership` is one of them.
-    pub(crate) fn contains(&self, footprint: &str, number: &str, membership: Option<usize>) -> bool {
-        membership.is_some_and(|net| self.nets.contains(&net)) && !self.starts.iter().any(|pad| pad.footprint == footprint && pad.number == number)
+    /// The pads with copper on `layer` where a click would end the route, as `ends` tells.
+    pub(super) fn new(view: BoardView<'_>, layer: Uuid, ends: impl Fn(Hit) -> bool) -> Self {
+        let mut pads = BTreeSet::new();
+        for footprint in view.footprints() {
+            for pad in footprint.pads {
+                let Some(center) = pad.contact_on(layer).filter(|_| pad.net_membership.is_some()) else { continue };
+                let address = (footprint.id.clone(), pad.number);
+                let hit = Pad { footprint: address.0.clone(), number: address.1.clone(), center };
+                if ends(Hit { pad: hit, membership: pad.net_membership, over: true }) {
+                    pads.insert(address);
+                }
+            }
+        }
+        Self { layer, pads }
+    }
+
+    /// Whether `footprint`'s pad `number` is one of them.
+    pub(crate) fn contains(&self, footprint: &str, number: &str) -> bool {
+        self.pads.iter().any(|(id, pad)| id == footprint && pad == number)
     }
 }
 
