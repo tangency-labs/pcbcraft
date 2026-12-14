@@ -33,7 +33,7 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(report.rules[2].title, rules()[2].title);
     assert_eq!(report.rules[2].total_findings, 0);
     assert!(!report.rules[2].truncated);
-    assert_eq!(report.total_findings, 2);
+    assert_eq!((report.total_findings, report.total_errors()), (2, 0), "an open pin and a dangling end are warnings");
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
 }

@@ -1134,8 +1134,8 @@ so saving a project does not advance the format of an existing pinned footprint.
 
 | File | Format | Contents |
 |---|---|---|
-| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants; `/70` with pinned 3D model records and optional assembly variants; `/71` with simulation source settings; `/72` with a [3D model storage](#3d-model-storage) setting; `/73` for scalar electrical names containing the reserved `${` prefix; `/74` with saved Simulation setups; `/75` with [class thermal settings](net-classes.md#class-thermal-settings)) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
-| `simulation.json` | `pcbcraft-project-simulation/1`, required with `pcbcraft-project/74` and with `/75` when its `simulation_setup` is `true` | Authored analysis settings, playback speed and probe placements keyed by sheet UUID. |
+| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants; `/70` with pinned 3D model records and optional assembly variants; `/71` with simulation source settings; `/72` with a [3D model storage](#3d-model-storage) setting; `/73` for scalar electrical names containing the reserved `${` prefix; `/74` with saved Simulation setups; `/75` with [class thermal settings](net-classes.md#class-thermal-settings); `/76` with [alternate part records](#alternate-part-records)) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
+| `simulation.json` | `pcbcraft-project-simulation/1`, required with `pcbcraft-project/74` and with `/75` and `/76` when their `simulation_setup` is `true` | Authored analysis settings, playback speed and probe placements keyed by sheet UUID. |
 | `variants/<variant-uuid>.json` | `pcbcraft-variant/1` or `/2` | One named assembly variant of the project: its fitted choices, and with `/2` its field overrides and substituted parts. See [assembly variants](#assembly-variants). |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
 | `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions, `/14` with multi-line text notes, `/15` with buses or bus entries, `/12` with a locked wire, `/16` with a locked wire and a multi-line note, `/17` with a locked wire and buses or bus entries, `/18` with drawings, `/19` with drawings and buses or bus entries, `/20` with drawings and a locked wire; `/13` is unassigned) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
@@ -1525,6 +1525,31 @@ validation and refuses if either does not fit, without changing the live project
 A successful Apply is therefore not a promise that Save will fit: a refused Save
 reports the encoding error, leaves the authored session dirty and does not publish
 the new document set. Undo the edit or reduce the document before trying Save again.
+
+### Alternate part records
+
+Project/76 stores a component's ranked alternate manufacturer parts as an optional
+`alternates` list on its record in the `components` array:
+
+```json
+"alternates": [{"manufacturer":"Vishay","mpn":"CRCW040210K0FKED","note":"same size"},{"manufacturer":"Panasonic","mpn":"ERJ-2RKF1002X"}]
+```
+
+The list keeps the authored order, the order of preference after the first choice
+in the Manufacturer and MPN fields. It holds 1 to 16 entries. `manufacturer` and
+`mpn` are required and `note` is optional; each is nonblank single-line text of at
+most 2048 characters without surrounding spaces, and no manufacturer and part
+number pair repeats (compared without case). A component without alternates omits
+the field; an empty list, null, an empty note and unknown fields are refused.
+
+Project/76 accepts every project/75 record, class thermal settings and the
+`simulation_setup` field included, each optional, and requires at least one
+component with alternates. The writer uses it only while a component has them, so
+other projects keep their header and bytes, and clearing the last list returns to
+the earlier header. Earlier headers refuse the field, and earlier releases report
+the file as saved by a newer PCBCraft. The diagnostic single-file encoding refuses
+alternates. See [alternate parts](../automation/part-commands.md#alternate-parts)
+for the command.
 
 ### Parameter records
 
@@ -2638,6 +2663,6 @@ placements. Each setup is limited to 64 KiB and omitted when all settings and
 probes are at their defaults. Solver samples and transient UI state are discarded
 on reopen. Project format 74 retains the source settings and accepts optional
 model storage settings and assets from format 72. Projects with no sheet setup use the earlier applicable
-format. Project format 75 accepts the same document and sets `"simulation_setup": true` in
+format. Project formats 75 and 76 accept the same document and set `"simulation_setup": true` in
 `project.json` when it exists; otherwise the field is omitted and a `simulation.json` in the
 folder does not belong to the project. Standalone `.pcsim` files remain supported for setup import and export.
