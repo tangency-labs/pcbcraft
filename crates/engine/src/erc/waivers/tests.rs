@@ -160,7 +160,7 @@ fn waivers_are_saved_with_the_project() {
         let mut documents = saved.clone();
         let mut header: Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
         change(&mut header);
-        *documents.get_mut(ENTRY_POINT).unwrap() = serde_json::to_vec(&header).unwrap().into();
+        *documents.get_mut(ENTRY_POINT).unwrap() = serde_json::to_vec(&header).unwrap();
         decode_documents(&documents).err()
     };
     assert!(altered(&|_| ()).is_none());
