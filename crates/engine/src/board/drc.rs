@@ -890,7 +890,8 @@ impl BoardView<'_> {
         }
     }
 
-    /// Report slot and layer-specific pad ring minima on the resolved copper geometry.
+    /// Report the ring minima of plated slots and pads on the resolved copper geometry. A pad with
+    /// its own land on some layers is measured on each of them.
     fn check_plated_rings(self, lands: &[Land], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
         if let Ok(mouths) = self.plated_recess_mouths() {
             for mouth in mouths {
@@ -1807,3 +1808,6 @@ pub use dirty::{ChangeKind, DirtyRegion, EditDelta, ObjectChange, RegionFootprin
 
 mod incremental_copper;
 pub use incremental_copper::CopperCheck;
+
+mod incremental_placement;
+pub use incremental_placement::{PlacementCheck, PlacementReuse};
