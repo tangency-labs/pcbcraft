@@ -95,8 +95,11 @@ mod net_highlight;
 mod net_inspector;
 mod net_labels;
 mod no_connect;
+#[cfg(not(target_arch = "wasm32"))]
+mod offscreen;
 mod output_setup;
 mod pad_properties;
+mod page_references;
 mod pair_editor;
 mod part_documents;
 mod parts_browser;
@@ -120,6 +123,10 @@ mod requirement_input;
 mod ribbon;
 mod rule_diagram;
 mod schematic_canvas;
+#[cfg(not(target_arch = "wasm32"))]
+pub use board_canvas::snapshot as layout_snapshot;
+#[cfg(not(target_arch = "wasm32"))]
+pub use schematic_canvas::snapshot as sheet_snapshot;
 mod selection_filters;
 mod sheet_editing;
 mod sheet_graphics;

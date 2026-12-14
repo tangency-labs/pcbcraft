@@ -185,6 +185,11 @@ across sheets (`global_label`, `power_symbol`, `hierarchical_label`, `sheet_pin`
 the nets that reach that sheet; an unknown sheet is `not_found`. Results are kept
 with `inspect: false`. See [hierarchical sheets](../schematic/hierarchical-sheets.md).
 
+`project.page_references` lists, for each global label, hierarchical label and
+sheet pin, the pages and frame zones where its signal appears on other sheets.
+`project.set_page_references` shows or hides them beside the labels. See
+[page references](../schematic/page-references.md).
+
 `pcb.export_netlist` takes `board` and `dry_run` and returns the same shape for
 one board: `<project name>-<board name>-netlist.json`, format `pcbcraft-netlist/2` with `basis: accepted`, the
 components, packages, terminal pads and nets the board accepted at its last
@@ -788,3 +793,48 @@ and connected MCP sessions do not expose the store. See the
 [storage and failure rules][recovery].
 
 [recovery]: ../formats/native-project-storage.md#opening-abandoned-work
+
+## Pictures
+
+`schematic.render_sheet` returns a PNG of one schematic sheet as MCP image
+content, drawn by the editor's own painters: the same symbols, text, wires, labels
+and frame, without a grid or selection. It works in `--read-only` mode and never
+changes the project. All parameters are optional:
+
+| Parameter | Meaning |
+| --- | --- |
+| `sheet` | Sheet UUID. Required when the project has several sheets. |
+| `region` | `{"min": {"x_nm", "y_nm"}, "max": {"x_nm", "y_nm"}}` in sheet coordinates, y downward, at most 1000 mm from the origin. The whole sheet by default. |
+| `theme` | `light` (default) or `dark`. |
+| `width`, `height` | 1 to 4096 pixels, 1600 × 1131 by default. |
+
+The result also gives the `region` the image covers. It is larger than the
+requested one when the proportions differ. To convert a pixel to sheet
+coordinates, scale it between the corners of that `region`.
+
+Like the editor, the picture leaves out references, values and other component
+text at small scales. `component_text` is then `false`: request a region or a
+larger image to read them. The default size shows this text on an A4 sheet.
+
+`pcb.render_layout` does the same for the 2D PCB layout: copper, zone fills,
+silkscreen, drawings, net names, airwires and dimensions. It takes `region`,
+`theme`, `width` and `height` as above, with the whole board and 1600 × 1200 pixels
+by default, and:
+
+| Parameter | Meaning |
+| --- | --- |
+| `board` | Board UUID. Required when the project has several boards. |
+| `layers` | UUIDs of the layers to show. By default all except fabrication and courtyard, as in a new board view. |
+| `side` | `top` (default) or `bottom`. From the bottom, x runs from right to left. |
+
+The shown copper layer nearest to the viewer is drawn in front; the result names
+it as `active_layer` and lists the shown `layers`. Zones are filled for the
+picture when the session has no current fill, and `copper_pours` says whether the
+fills are shown: `none` (no zones), `filled`, `hidden` (no shown layer has a filled
+zone), `removed` or `unavailable` (the fill failed, or a zone's net no longer
+exists). `region` always holds board coordinates, so for the bottom side the left
+edge of the image is `region.max.x_nm`.
+
+Personal settings, such as a custom paper colour or layer colours, are not used.
+For a board picture in 3D see [`pcb.render_snapshot`](../pcb/board-3d-view.md), and for the
+live editor window [`ui.screenshot`](ui-automation.md).

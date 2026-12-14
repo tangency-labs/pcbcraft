@@ -28125,6 +28125,19 @@
         "type": "object"
       }
     },
+    "project.page_references": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "project.rename": {
       "params": {
         "additionalProperties": false,
@@ -28232,6 +28245,30 @@
         },
         "required": [
           "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "project.set_page_references": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "limit": {
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "show": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "show"
         ],
         "type": "object"
       }
