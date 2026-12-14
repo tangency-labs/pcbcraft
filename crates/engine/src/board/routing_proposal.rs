@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::{
     clearance::{Authority, BindingMismatch, BoardGeometry, ClearanceQuery, ObstacleId, Overlay, OverlayDecision, OverlayResults, QueryBinding},
-    drc::{Report as DrcReport, Violation as DrcViolation},
+    drc::{Kind, Page, Report as DrcReport, Violation as DrcViolation},
     footprint_rule_area,
     geometry::Contour,
     track::{self, Track, Via},
@@ -84,6 +84,14 @@ impl ProposalDrcReport {
     }
 }
 
+impl Project {
+    /// DRC can populate or evict board-specific caches even when checking the baseline.
+    fn routing_snapshot(&self) -> Self {
+        let fill = self.board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner).detached();
+        Self { board_fill: Arc::new(std::sync::Mutex::new(fill)), board_graphics: Arc::default(), via_contacts: Arc::default(), ..self.clone() }
+    }
+}
+
 /// Added-copper routing proposal bound to one immutable snapshot [`Authority`].
 ///
 /// Proposals never remove or modify existing copper. Dropping a proposal discards it with zero
@@ -132,7 +140,7 @@ impl RoutingProposal {
         &self.authority
     }
 
-    /// True only while the session still matches the exact snapshot and rules captured at build.
+    /// Check snapshot currency. Apply additionally compares diagnostic overrides with live rules.
     pub fn is_current(&self, session: &Session) -> bool {
         self.authority.is_current(session)
     }
@@ -276,9 +284,14 @@ impl RoutingProposal {
         Ok(ProposalOverlayReport { authority: self.authority.clone(), checked_items: results.len(), results, findings })
     }
 
-    /// Build an in-memory candidate [`Project`] with all proposed tracks and vias validated.
+    /// Build a detached candidate with schema, keepout and net-join checks, before full DRC.
     pub fn candidate_project(&self) -> Result<Project, CommandError> {
-        let mut candidate = (**self.authority.snapshot()).clone();
+        let baseline = self.authority.snapshot().routing_snapshot();
+        self.build_candidate(&baseline)
+    }
+
+    fn build_candidate(&self, baseline: &Project) -> Result<Project, CommandError> {
+        let mut candidate = baseline.routing_snapshot();
         let mut added_ids = BTreeSet::new();
         {
             let board = Arc::make_mut(&mut candidate.board);
@@ -290,7 +303,7 @@ impl RoutingProposal {
                 added_ids.insert(entry.via.id);
                 board.vias.push(entry.via.clone());
             }
-            track::validate(self.authority.snapshot(), &mut board.tracks, &mut board.vias).map_err(CommandError::InvalidParams)?;
+            track::validate(baseline, &mut board.tracks, &mut board.vias).map_err(CommandError::InvalidParams)?;
         }
         if !added_ids.is_empty() {
             let view = candidate
@@ -302,7 +315,7 @@ impl RoutingProposal {
             }
             if track::has_placed_net_ties(&candidate) {
                 let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
-                track::validate_tie_contacts(self.authority.snapshot(), self.authority.target(), &geometry, &added_ids, &BTreeSet::new())?;
+                track::validate_tie_contacts(baseline, self.authority.target(), &geometry, &added_ids, &BTreeSet::new())?;
             }
         }
         Ok(candidate)
@@ -310,15 +323,41 @@ impl RoutingProposal {
 
     /// Run DRC on the captured baseline snapshot and on the in-memory candidate snapshot.
     pub fn check_drc(&self) -> Result<ProposalDrcReport, CommandError> {
-        let rules = self.authority.rules().values;
-        let baseline_view = self.authority.view().ok_or_else(|| CommandError::NotFound("captured board is no longer available".into()))?;
-        let baseline = baseline_view.check_design(rules);
-        let candidate_project = self.candidate_project()?;
-        let candidate_view =
-            candidate_project.board_view(self.authority.target()).ok_or_else(|| CommandError::NotFound("candidate board view unavailable".into()))?;
-        let candidate = candidate_view.check_design(rules);
+        self.checked_candidate().map(|(_, report)| report)
+    }
+
+    fn checked_candidate(&self) -> Result<(Project, ProposalDrcReport), CommandError> {
+        let source = self.authority.snapshot().routing_snapshot();
+        let project = self.build_candidate(&source)?;
+        let check = |snapshot: &Project| {
+            let view = snapshot.board_view(self.authority.target()).ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
+            Ok::<_, CommandError>(view.check_design_resolved(self.authority.rules().clone(), Page::default()))
+        };
+        let baseline = check(&source)?;
+        let candidate = check(&project)?;
         let new_violations = diff_new_violations(&baseline.violations, &candidate.violations);
-        Ok(ProposalDrcReport { baseline, candidate, new_violations })
+        Ok((project, ProposalDrcReport { baseline, candidate, new_violations }))
+    }
+
+    /// DRC exempts same-island pairs. Test against the original pads before a new contact
+    /// can make an unassigned pad inherit the very net being routed, even at zero spacing.
+    fn refuse_unassigned_contacts(&self, source: &ClearanceQuery) -> Result<(), CommandError> {
+        let check = |contour: Contour, layers: &[Uuid]| {
+            for index in source.candidates_within(&contour, layers, 0.)? {
+                let item = &source.objects()[index];
+                if item.kind == super::clearance::ObjectKind::Pad && item.intended_nets.is_empty() && contour.touches(&item.contour) {
+                    return Err(CommandError::InvalidParams(format!("Routing proposal contacts unassigned pad {}.", item.name)));
+                }
+            }
+            Ok(())
+        };
+        for track in self.tracks() {
+            check(Contour::segment(track.start, track.end, track.width_nm)?, &[track.layer])?;
+        }
+        for via in self.vias() {
+            check(via_contour(via), &self.copper_layers)?;
+        }
+        Ok(())
     }
 }
 
@@ -363,10 +402,46 @@ impl Session {
         if !proposal.is_current(self) {
             return Err(CommandError::StaleRevision { current: self.revision() });
         }
+        let source = self.clearance_query_with_rules(proposal.authority.target(), &serde_json::json!({}))?;
+        let live = source.authority().rules();
+        let captured = proposal.authority.rules();
+        // An explicit request for the same value has different provenance but identical limits.
+        if captured.values != live.values
+            || captured.hole_spacing != live.hole_spacing
+            || captured.solder_mask != live.solder_mask
+            || captured.parallel_runs != live.parallel_runs
+        {
+            return Err(CommandError::InvalidParams("Proposal rules differ from the current board rules.".into()));
+        }
         if proposal.is_empty() {
             return Ok(self.revision());
         }
-        let candidate = proposal.candidate_project()?;
+        proposal.refuse_unassigned_contacts(&source)?;
+        // Full DRC resolves classes on the final islands, including via dimensions, mechanical
+        // openings and class clearances. Never publish a partial or unsupported comparison.
+        let (candidate, report) = proposal.checked_candidate()?;
+        if !report.introduces_no_new_findings() {
+            return Err(CommandError::InvalidParams("Routing proposal introduces design violations or exceeds the DRC page limit.".into()));
+        }
+        for result in [&report.baseline, &report.candidate] {
+            if result.counts.keys().any(|kind| {
+                matches!(
+                    kind,
+                    Kind::UnsupportedGeometry
+                        | Kind::UnsupportedNetClasses
+                        | Kind::NetClassConflict
+                        | Kind::ZoneFillUnavailable
+                        | Kind::ZoneNetUnavailable
+                        | Kind::ViaNetUnresolved
+                        | Kind::UnconnectedUnavailable
+                        | Kind::SilkscreenUnavailable
+                        | Kind::MaskSliverUnavailable
+                        | Kind::ParallelRunUnavailable
+                )
+            }) {
+                return Err(CommandError::Unavailable("Routing proposal requires a complete design check.".into()));
+            }
+        }
         self.change(candidate)?;
         Ok(self.revision())
     }

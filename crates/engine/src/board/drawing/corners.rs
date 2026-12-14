@@ -97,7 +97,7 @@ fn classify_corner(points: &[Point], index: usize) -> CornerKind {
 /// Return all 0-based corner vertex indices of `drawing` that lie between two meeting straight
 /// edges. Open drawings, text drawings and degenerate polygons have no eligible corners.
 pub fn eligible_corners(drawing: &Drawing) -> Vec<usize> {
-    if !drawing.closed || drawing.text.is_some() || drawing.points.len() < 3 {
+    if !drawing.closed || drawing.is_anchored() || drawing.points.len() < 3 {
         return Vec::new();
     }
     (0..drawing.points.len()).filter(|&index| classify_corner(&drawing.points, index) == CornerKind::StraightCorner).collect()
@@ -413,7 +413,7 @@ pub(super) fn collect_other_outlines(items: &[Drawing], edited_index: usize, out
     let others = items
         .iter()
         .enumerate()
-        .filter(|(index, item)| *index != edited_index && item.text.is_none() && outline_layers.contains(&item.layer))
+        .filter(|(index, item)| *index != edited_index && !item.is_anchored() && outline_layers.contains(&item.layer))
         .map(|(_, item)| item)
         .chain(owned);
     for item in others {
@@ -652,7 +652,7 @@ pub(crate) fn plan_outline_corners(
         .position(|item| item.id == drawing_id)
         .ok_or_else(|| CommandError::NotFound(format!("Unknown board drawing {drawing_id}.")))?;
     let drawing = &data.items[item_index];
-    if drawing.text.is_some() {
+    if drawing.is_anchored() {
         return Err(CommandError::InvalidParams(format!("Text drawing {drawing_id} is not a closed outline chain.")));
     }
     if !drawing.closed || drawing.points.len() < 3 {
@@ -687,13 +687,13 @@ pub(crate) fn plan_outline_corners(
     let is_outline_layer = outline_layers.contains(&drawing.layer);
     if is_outline_layer {
         let before_authored: Vec<Drawing> =
-            data.items.iter().filter(|item| item.text.is_none() && outline_layers.contains(&item.layer)).cloned().collect();
+            data.items.iter().filter(|item| !item.is_anchored() && outline_layers.contains(&item.layer)).cloned().collect();
         let owned: Vec<Drawing> = view.footprint_outline().collect();
         let before_profile_valid = resolve_candidate_profile(view, &before_authored, &owned).is_ok();
 
         data.items[item_index].points = after.clone();
         let after_authored: Vec<Drawing> =
-            data.items.iter().filter(|item| item.text.is_none() && outline_layers.contains(&item.layer)).cloned().collect();
+            data.items.iter().filter(|item| !item.is_anchored() && outline_layers.contains(&item.layer)).cloned().collect();
 
         match resolve_candidate_profile(view, &after_authored, &owned) {
             // The substrate counted the resolved profile against its vertex limit.

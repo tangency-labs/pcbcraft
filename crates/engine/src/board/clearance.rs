@@ -110,12 +110,19 @@ impl Authority {
             .as_ref()
             .map_err(|why| CommandError::Unavailable(why.clone()))
     }
-    /// Return the first authored area the proposed copper would violate.
-    pub(super) fn restricted_area(&self, contour: &Contour, layers: &[Uuid], restriction: Restriction) -> Result<Option<String>, CommandError> {
+    /// Return the first authored area the proposed copper would violate, with the pads whose nets
+    /// it does allow. `nets` are the copper's intended memberships, which an area can let through.
+    pub(super) fn restricted_area(
+        &self,
+        contour: &Contour,
+        layers: &[Uuid],
+        restriction: Restriction,
+        nets: &[usize],
+    ) -> Result<Option<String>, CommandError> {
         self.route_keepouts()?
-            .matches(contour, layers, restriction, None)
+            .matches(contour, layers, restriction, nets, None)
             .next()
-            .map(|result| result.map(|(_, name)| name.to_owned()))
+            .map(|result| result.map(|hit| hit.text()))
             .transpose()
             .map_err(CommandError::Unavailable)
     }
