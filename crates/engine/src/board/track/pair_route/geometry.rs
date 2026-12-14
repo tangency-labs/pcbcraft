@@ -374,6 +374,8 @@ fn largest(least: i64, most: i64, fits: impl Fn(i64) -> bool) -> Option<i64> {
         }
     }
     Some(fitting)
+}
+
 /// How each vertex moves for every nanometre a track is offset to the left: along the normal at
 /// the two ends, and to the mitre point `(n1 + n2) / (1 + n1·n2)` in between, which stays the
 /// same distance from both adjacent segments' lines.
