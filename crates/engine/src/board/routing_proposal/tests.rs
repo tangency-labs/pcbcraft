@@ -443,13 +443,31 @@ fn apply_rechecks_rules_and_copper_without_requiring_preview() {
 }
 
 #[test]
+fn apply_enforces_saved_via_diameter_and_drill_limits() {
+    use crate::board::rules::{SET_RULES, Values};
+    let mut fixture = routing_fixture();
+    let rules = Values { max_via_diameter_nm: 700_000, min_via_drill_nm: 250_000, ..Values::default() };
+    fixture.session.apply(SET_RULES, &json!({"board":fixture.board,"rules":rules,"expected_revision":fixture.session.revision()})).unwrap();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let mut proposal = build_five_track_proposal(&fixture, &query);
+    proposal.vias[0].via.diameter_nm = 800_000;
+    proposal.vias[1].via.drill_nm = 200_000;
+    let report = proposal.check_drc().unwrap();
+    for kind in [Kind::ViaDiameter, Kind::ViaDrill] {
+        assert!(report.new_violations.iter().any(|v| v.kind == kind));
+    }
+    assert_refused(&mut fixture.session, &proposal);
+}
+
+#[test]
 fn apply_checks_dimensions_on_the_connected_net_not_the_hint() {
     let mut fixture = routing_fixture();
     let session = &mut fixture.session;
     let target = session.project().unwrap().board_target().unwrap();
     let view = session.project().unwrap().board_view(target).unwrap();
     let line = &view.ratsnest().unwrap().lines[0];
-    let pad = format!("{}:{}", line.from.footprint, line.from.pad.number);
+    let pad = format!("{}:{}", line.from.footprint, line.from.pad.number.as_str());
     let net = view.net_class_target_for_copper(&pad).unwrap().unwrap();
     session
         .apply(

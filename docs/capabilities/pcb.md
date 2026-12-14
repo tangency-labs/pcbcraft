@@ -118,8 +118,10 @@
   unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
 - Reviewable routing proposals (board::routing_proposal::RoutingProposal) project added tracks
   and through vias onto the shared disposable clearance overlay, compare candidate DRC findings
-  against the captured snapshot without editing, refuse stale authority, rule-area violations and
-  net shorts on apply and commit all added copper in a single undo step.
+  against the captured snapshot without editing, and commit all added copper in a single undo
+  step. Apply requires current authority and matching board limits, checks contacts against
+  unassigned pads and refuses net shorts, new design violations or incomplete DRC comparisons.
+  Diagnostic rule overrides can be previewed but cannot change the limits used for apply.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
   per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
   nets, from the accepted ratsnest, read-only, so
