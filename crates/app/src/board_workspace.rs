@@ -273,6 +273,7 @@ impl PcbApp {
         }
         workspace::ribbon_separator(ui);
 
+        let enabled = enabled && !crate::board_clipboard::shows_earlier(&self.views.active.board);
         let group_moving = self.views.active.board.movement.active();
         let selected = enabled && self.views.active.board.selection.len() == 1;
         let reference = enabled && self.views.active.board.reference.selected.is_some();

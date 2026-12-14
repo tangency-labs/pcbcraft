@@ -182,6 +182,55 @@ fn a_tool_works_on_the_current_board() {
     assert_eq!(shown(&h), Shown::Earlier);
 }
 
+/// The Modify tools and their keys act on the selection of the current board, so they wait
+/// while the canvas shows the earlier one.
+#[test]
+fn selected_parts_stay_put_while_the_earlier_board_is_shown() {
+    let (mut h, _folder, copy) = board_and_copy();
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    let parts: Vec<String> = {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        board.footprints().map(|footprint| footprint.id).take(2).collect()
+    };
+    assert_eq!(parts.len(), 2);
+    h.state_mut().views.active.board.selection = parts.iter().cloned().collect();
+    h.run();
+    let enabled = |h: &mut App| -> Vec<bool> {
+        click(h, "toolbar:Modify:menu");
+        let ctx = h.ctx.clone();
+        let targets = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":"toolbar:Modify:"})).unwrap();
+        let targets = targets["handles"].as_array().unwrap().clone();
+        let state = ["Move", "menu:Align to Left", "menu:Swap Parts", "menu:Tidy Reference Text"].map(|tool| {
+            let name = format!("toolbar:Modify:{tool}");
+            targets.iter().find(|target| target["name"] == name).unwrap_or_else(|| panic!("{name}: {targets:?}"))["enabled"] == true
+        });
+        h.key_press(egui::Key::Escape);
+        h.run();
+        state.to_vec()
+    };
+    assert_eq!(enabled(&mut h), [true; 4]);
+    h.state_mut().views.active.board.selection = parts.iter().cloned().collect();
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    assert_eq!(enabled(&mut h), [false; 4]);
+
+    h.state_mut().views.active.board.selection = [parts[0].clone()].into();
+    let revision = h.state().session.revision();
+    for key in [egui::Key::R, egui::Key::F, egui::Key::M] {
+        h.key_press(key);
+        h.run();
+    }
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().views.active.board.compare.shown, Shown::Earlier);
+    h.state_mut().views.active.board.compare.shown = Shown::Current;
+    h.run();
+    h.key_press(egui::Key::R);
+    h.run();
+    assert_eq!(h.state().session.revision(), revision + 1, "the keys work again on the current board");
+}
+
 /// Saved teardrops stop the canvas of a board that can be edited, but not this view of one.
 #[test]
 fn an_earlier_board_with_teardrops_is_drawn() {
