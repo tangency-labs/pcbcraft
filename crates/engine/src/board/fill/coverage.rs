@@ -121,12 +121,18 @@ pub struct Coverage {
     pub edge_margin: Option<EdgeMargin>,
 }
 
-/// Inspect the full straight-track capsule on a known reference layer. The caller must supply
+/// Inspect the full straight-track capsule on a known reference layer, and optionally check
+/// its minimum edge margin when `minimum_edge_margin_nm` is `Some`. The caller must supply
 /// the authored track, layer and persistent net from the same current source as `fill`, not a
-/// stale or unfilled board. A checked kernel refusal is an error, never empty (or full) coverage.
-/// Cancellation is sampled between kernel operations and returns no partial classification.
-/// Only the expected-net subtraction can produce `Incomplete`. Advisory work limits set
-/// `evidence_truncated` instead; an encountered geometry or provenance error remains unavailable.
+/// stale or unfilled board. Cancellation is sampled between kernel operations and returns no
+/// partial classification.
+///
+/// Coverage and edge-margin outcomes are tracked separately: only the expected-net coverage
+/// subtraction can produce `State::Incomplete`, advisory work limits set `evidence_truncated`,
+/// and coverage geometry or provenance errors return `Err`. Once coverage proves
+/// `State::Covered`, edge-margin work limits and kernel size-limit refusals report
+/// `EdgeMargin::Incomplete`, while other edge-margin geometry failures report
+/// `EdgeMargin::Unavailable`, without discarding the proved coverage verdict.
 pub(in crate::board) fn analyze_cancellable(
     fill: &Fill,
     track: &Track,
@@ -164,8 +170,16 @@ impl ZoneIsland<'_> {
     }
 }
 
-/// Keep island order across independent proof and advisory passes. Islands outside the
-/// projection still spend scan units in the relevant net pass.
+/// Run the coverage proof, advisory evidence passes, and optional edge-margin check over one
+/// layer's islands in a fixed order. Islands outside the projection still spend scan units in
+/// the relevant net pass.
+///
+/// When `minimum_edge_margin_nm` is supplied, an incomplete coverage proof reports
+/// `EdgeMargin::Incomplete`, any coverage deficit reports `EdgeMargin::CoverageGap`, and
+/// `edge_margin_evidence` runs only after coverage proves `State::Covered`. Edge-margin work
+/// limits, kernel size-limit refusals, and geometry errors stay local to `report.edge_margin`
+/// (`Incomplete` or `Unavailable`) so the proved coverage state stays intact, whereas
+/// cancellation and malformed island envelopes still fail the row with `Err`.
 fn analyze_islands<'a>(
     islands: impl Iterator<Item = ZoneIsland<'a>> + Clone,
     track: &Track,

@@ -137,7 +137,7 @@ pub(super) struct State {
     manual_layer: Option<Uuid>,
     manual_net: Option<ManualReferenceNet>,
     edge_margin_text: String,
-    edge_margin_unit: units::Unit,
+    edge_margin_unit: Option<units::Unit>,
     owner: Option<(BoardTarget, u64)>,
     nets: Option<NetLabels>,
     net_picker: ReferencePicker,
@@ -160,7 +160,7 @@ impl Default for State {
             manual_layer: None,
             manual_net: None,
             edge_margin_text: String::new(),
-            edge_margin_unit: units::Unit::Mm,
+            edge_margin_unit: None,
             owner: None,
             nets: None,
             net_picker: ReferencePicker::default(),
@@ -331,16 +331,29 @@ impl State {
         if text.is_empty() {
             return Ok(None);
         }
-        let value = units::parse_length(text, self.edge_margin_unit).map_err(|error| error.to_string())?;
+        let value = units::parse_length(text, self.edge_margin_unit.unwrap_or_default()).map_err(|error| error.to_string())?;
         if !(0..=pcbcraft_engine::schematic::MAX_CENTER_NM).contains(&value) {
             return Err("Edge margin must be from 0 to the board coordinate range.".into());
         }
         Ok(Some(value))
     }
 
-    /// Present only saved profiles that address the selected signal layer, or explicit manual controls.
+/// Reformat a valid minimum edge-margin draft when display units change, preserving its
+/// physical value while leaving blank and invalid drafts unchanged.
+fn set_edge_margin_unit(&mut self, unit: units::Unit) {
+if let Some(previous) = self.edge_margin_unit {
+if previous == unit {
+return;
+}
+if let Ok(Some(nm)) = self.parsed_edge_margin() {
+self.edge_margin_text = units::edit_label(nm, unit);
+}
+}
+self.edge_margin_unit = Some(unit);
+}
+/// Present only saved profiles that address the selected signal layer, or explicit manual controls.
     fn track_controls(&mut self, ui: &mut Ui, board: BoardView<'_>, selection: Selection, unit: units::Unit) -> Option<Submission> {
-        self.edge_margin_unit = unit;
+        self.set_edge_margin_unit(unit);
         let Selection::Track { layer, .. } = selection;
         let applicable = board.reference_intent().profiles().iter().filter(|profile| profile.signal(layer).is_some());
         if applicable.clone().next().is_some() || self.profile.is_some() {
@@ -408,7 +421,8 @@ impl State {
             self.rect = Rect::NOTHING;
             return None;
         }
-        self.sync(session, Some(board), selection);
+self.set_edge_margin_unit(unit);
+self.sync(session, Some(board), selection);
         let mut run = None;
         let mut cancel = false;
         let mut close = false;
@@ -502,6 +516,18 @@ fn layer_name(board: BoardView<'_>, id: Uuid) -> &str {
     board.setup().and_then(|setup| setup.layers().iter().find(|layer| layer.id == id)).map_or("Reference layer", |layer| layer.name.as_str())
 }
 
+/// Format a below-minimum (measured, minimum) pair so display rounding never renders
+/// distinct nanometre values identically in either summary or locator text.
+fn below_minimum_labels(measured_nm: i64, minimum_nm: i64, unit: units::Unit) -> (String, String) {
+let measured = units::label(measured_nm, unit);
+let minimum = units::label(minimum_nm, unit);
+if measured != minimum || measured_nm == minimum_nm {
+return (measured, minimum);
+}
+let measured = units::edit_label(measured_nm, unit);
+let minimum = units::edit_label(minimum_nm, unit);
+if measured != minimum { (measured, minimum) } else { (format!("{measured_nm} nm"), format!("{minimum_nm} nm")) }
+}
 /// Compare only complete, single-group zone coverage on both sides of this one track.
 /// Group IDs are meaningful only within this report's shared retained fill, and never name anchors.
 fn shared_zone_component(rows: &[ResultRow]) -> Option<bool> {
@@ -558,7 +584,8 @@ fn show_reference(
         let summary = match edge_margin {
             EdgeMargin::Pass { minimum_nm } => format!("Edge margin meets {} minimum.", units::label(*minimum_nm, unit)),
             EdgeMargin::BelowMinimum { minimum_nm, measured_nm, .. } => {
-                format!("Edge margin {} is below {} minimum.", units::label(*measured_nm, unit), units::label(*minimum_nm, unit))
+                let (measured, minimum) = below_minimum_labels(*measured_nm, *minimum_nm, unit);
+format!("Edge margin {measured} is below {minimum} minimum.")
             }
             EdgeMargin::CoverageGap { minimum_nm } => {
                 format!("Edge margin ({}) not checked because coverage has a gap.", units::label(*minimum_nm, unit))
@@ -594,7 +621,8 @@ fn show_reference(
             }
             FindingKind::InsufficientEdgeMargin { measured_nm, minimum_nm, .. } => {
                 edge_margin_index += 1;
-                let detail = format!("{} < {}", units::label(*measured_nm, unit), units::label(*minimum_nm, unit));
+                let (measured, minimum) = below_minimum_labels(*measured_nm, *minimum_nm, unit);
+let detail = format!("{measured} < {minimum}");
                 let label = if edge_margin_total == 1 {
                     format!("Show edge-margin site ({detail})")
                 } else {

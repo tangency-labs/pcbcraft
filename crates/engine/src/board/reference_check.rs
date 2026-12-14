@@ -241,6 +241,12 @@ impl Session {
     /// Validate exact board-local identities and capture only already available evidence.
     /// Explicit unfill/repour revokes the job, and Ready evidence additionally requires the
     /// same completed slot. Pending reports describe only their capture instant.
+    ///
+    /// The optional `minimum_edge_margin_nm` parameter requests coverage only when omitted;
+    /// when supplied, it must be an integer from `0` through
+    /// [`crate::schematic::MAX_CENTER_NM`] inclusive (otherwise [`CommandError::InvalidParams`]
+    /// is returned). Passing `0` requests an edge-margin result and is distinct from omitting
+    /// the parameter.
     pub fn reference_check_job(&self, params: &Value) -> Result<Job, CommandError> {
         self.authorize_command(CHECK)?;
         self.refuse_stale(CHECK, params)?;

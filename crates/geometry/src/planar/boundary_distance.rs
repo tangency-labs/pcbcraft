@@ -112,6 +112,10 @@ fn arc_distance(center: Vec2, radius: f64, start: f64, sweep: f64, length: f64) 
     best
 }
 
+/// Return exact start and end points for line and circular-arc boundary segments, and reject
+/// unsupported curves with [`crate::ErrorCode::InvalidParams`]. Boundary scanning uses these
+/// endpoints to synthesize implicit closing joins between unequal adjacent vertices and
+/// propagates that error.
 fn segment_endpoints(segment: &Seg2) -> Result<[Vec2; 2]> {
     match *segment {
         Seg2::Line { a, b } => Ok([a, b]),
