@@ -788,7 +788,8 @@ fn convert(
                 }
                 placed_reference_offset = (placed != board::DEFAULT_REFERENCE_OFFSET).then_some(placed);
             }
-            definition.format = definition::write_format(&definition.artwork, &definition.rule_areas).into();
+            definition.format =
+                definition::write_format(&definition.pads, &definition.non_plated_holes, &definition.artwork, &definition.rule_areas).into();
             definition.validate().map_err(error)?;
             let mapping = mapping.into_iter().map(|(pin, pads)| (pin, PadIds::from(pads))).collect();
             if let Some((_, part)) = owner {

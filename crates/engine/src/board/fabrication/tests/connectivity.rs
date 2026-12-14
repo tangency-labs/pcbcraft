@@ -252,7 +252,7 @@ fn a_non_plated_hole_through_a_track_breaks_the_connection() {
     let (accepted, _) = nets(&s);
     let resolved = origin(&s);
     let cut = at(accepted[0].center.x_nm, accepted[0].center.y_nm - MM);
-    let holes = BTreeMap::from([(800_000, vec![[cut; 2]])]);
+    let holes = BTreeMap::from([(DrillTool { diameter_nm: 800_000, finished: None }, vec![[cut; 2]])]);
     let mut files = export(&s);
     files.push(Output {
         name: "control-NPTH.drl".into(),

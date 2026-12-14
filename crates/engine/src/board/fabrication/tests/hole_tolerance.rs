@@ -102,7 +102,7 @@ fn a_board_pad_override_keeps_the_library_requirements() {
     let refused = edit(&|pad| pad.drill_nm = Some(50_000)).unwrap_err();
     assert!(format!("{refused:?}").contains("smaller than the hole"), "{refused:?}");
     let project = edit(&|pad| pad.drill_nm = Some(1_200_000)).unwrap();
-    let documents = encode_documents(&project).unwrap();
+    let documents = encode_documents(project).unwrap();
     let board = String::from_utf8_lossy(&documents[&crate::persistence::test_board_path(&documents)]).into_owned();
     assert!(!board.contains("finished_hole"));
     let mut reopened = Session::default();
