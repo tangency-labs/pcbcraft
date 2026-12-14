@@ -901,11 +901,9 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         }
     }
     // The barrel length in use of each via. Like `pcb.measure_routes`, it runs between the outermost
-    // layers where the via has contact: the route's tracks, and any pad, via, track or arc it meets
-    // on the board; at the route's end also those earlier in this route. The checks above refuse
-    // copper of any other net there.
-    let used_barrel = |member: usize, via: &ViaPair| {
-        let ends = via.at == last;
+    // layers where the via has contact: the layers it joins, and those of any pad, via, track or arc
+    // it meets, on the board or in this route. The checks above refuse copper of any other net there.
+    let used_barrel = |member: usize, (index, via): (usize, &ViaPair)| {
         let land = PadContour::capsule(via.centers[member], via.centers[member], via_radius);
         let met: Vec<_> = query
             .objects()
@@ -913,14 +911,18 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             .filter(|object| !object.mechanical && object.kind != clearance::ObjectKind::Other && object.contour.touches(&land))
             .collect();
         let own = [&positive_copper, &negative_copper][member];
-        // The last item is this via itself. Earlier vias of the route (no layer) reach every layer.
-        let own = own.split_last().map_or(&[][..], |(_, earlier)| earlier);
-        let joins = |layer: &Uuid| own.iter().any(|(contour, at)| at.is_none_or(|at| at == *layer) && contour.touches(&land));
-        let on_route = |layer: &Uuid| *layer == via.from || if ends { joins(layer) } else { *layer == via.to };
-        let contact = |layer: &&Uuid| on_route(layer) || met.iter().any(|object| object.layers.contains(*layer));
+        // The route's vias, in order, have no layer: they reach every layer. This one is passed over.
+        let other_vias = own.iter().filter(|(_, at)| at.is_none()).enumerate().filter(|(at, _)| *at != index).map(|(_, via)| via);
+        let met_own: Vec<_> =
+            own.iter().filter(|(_, at)| at.is_some()).chain(other_vias).filter(|(contour, _)| contour.touches(&land)).map(|(_, at)| *at).collect();
+        // At the route's end nothing goes on from the via on the layer it changes to.
+        let joined = |layer: &Uuid| *layer == via.from || (*layer == via.to && via.at != last);
+        let contact = |layer: &&Uuid| {
+            joined(layer) || met_own.iter().any(|at| at.is_none_or(|at| at == **layer)) || met.iter().any(|object| object.layers.contains(*layer))
+        };
         stackup.distance(*stack.iter().find(contact)?, *stack.iter().rfind(contact)?)
     };
-    let barrels_nm = [0, 1].map(|member| via_pairs.iter().try_fold(0_i64, |total, via| Some(total + used_barrel(member, via)?)));
+    let barrels_nm = [0, 1].map(|member| via_pairs.iter().enumerate().try_fold(0_i64, |total, via| Some(total + used_barrel(member, via)?)));
     drop(query);
 
     // The candidate: both members' tracks in path order, positive first, then the arcs and vias.
