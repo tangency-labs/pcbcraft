@@ -232,6 +232,9 @@ pub(crate) fn step_ahead(sideways_nm: f64, radius_nm: f64) -> i64 {
 /// taken as soon as its bend of `radius_nm` allows with `early`, otherwise as late. Refused, with
 /// the distance ahead that it needs and the one it has, when `to` is not far enough ahead.
 pub(crate) fn sideways_step(from: Point, to: Point, d: Vector, radius_nm: f64, early: bool) -> Result<[Point; 2], (i64, i64)> {
+    if radius_nm == 0. {
+        return sharp_step(from, to, d, early);
+    }
     let (ahead, beside) = ahead_and_beside(from, to, d);
     let needed = step_ahead(beside, radius_nm);
     // The points are whole nanometres, so a step of exactly the needed length may measure less.
@@ -243,6 +246,25 @@ pub(crate) fn sideways_step(from: Point, to: Point, d: Vector, radius_nm: f64, e
     let (first, second) = if early { (bend, ahead - bend - leg) } else { (ahead - bend - leg, bend) };
     let back = (-d.0, -d.1);
     Ok([along(from, d, first.round() as i64), along(to, back, second.round() as i64)])
+}
+
+/// [`sideways_step`] without a radius, in whole nanometres, so its leg is at exactly 45° to `d`.
+fn sharp_step(from: Point, to: Point, d: Vector, early: bool) -> Result<[Point; 2], (i64, i64)> {
+    let axis = |component: f64| if component.abs() < 1e-9 { 0 } else { component.signum() as i64 };
+    let (x, y) = (axis(d.0), axis(d.1));
+    let (dx, dy) = (to.x_nm - from.x_nm, to.y_nm - from.y_nm);
+    // Grid steps along `d` outside the leg. A diagonal run leaves the rest of the longer axis to it.
+    let straight = if x != 0 && y != 0 { (dx * x).min(dy * y) } else { dx * x + dy * y - (dx * y - dy * x).abs() };
+    if straight < 0 {
+        let (ahead, beside) = ahead_and_beside(from, to, d);
+        return Err((beside.ceil() as i64, ahead.floor() as i64));
+    }
+    let moved = Point { x_nm: x * straight, y_nm: y * straight };
+    Ok(if early {
+        [from, Point { x_nm: to.x_nm - moved.x_nm, y_nm: to.y_nm - moved.y_nm }]
+    } else {
+        [Point { x_nm: from.x_nm + moved.x_nm, y_nm: from.y_nm + moved.y_nm }, to]
+    })
 }
 
 /// `point` moved along the octilinear unit direction `d` by at least `length_nm`, staying on
