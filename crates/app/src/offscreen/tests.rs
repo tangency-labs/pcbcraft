@@ -1,8 +1,8 @@
 use super::*;
-use egui::{Stroke, pos2};
+use egui::{Painter, Stroke, pos2};
 
 fn draw(paint: impl FnOnce(&Painter, Rect)) -> Image {
-    render([64, 48], true, paint).unwrap()
+    render([64, 48], true, |ui| paint(ui.painter(), ui.max_rect())).unwrap()
 }
 
 /// Filled shapes cover exactly their pixels, clipping cuts them, and the rest keeps the backdrop.
@@ -58,6 +58,6 @@ fn extreme_geometry_and_sizes_are_bounded() {
     });
     assert_eq!(image.pixel(32, 24), Some([255; 4]));
     assert_eq!(image.pixel(32, 40), Some([0, 0, 0, 255]));
-    assert!(render([0, 10], true, |_, _| ()).is_err());
-    assert!(render([10, 5000], true, |_, _| ()).is_err());
+    assert!(render([0, 10], true, |_| ()).is_err());
+    assert!(render([10, 5000], true, |_| ()).is_err());
 }
