@@ -1104,6 +1104,10 @@ fn omitted_via_sizes_fit_a_wide_annular_ring() {
 #[test]
 fn omitted_via_sizes_leave_a_drill_smaller_than_the_via() {
     let mut f = fixture();
+    let board = view(&f.s).target.board;
+    let mut rules = serde_json::to_value(view(&f.s).effective_rules().values).unwrap();
+    rules["min_annular_ring_nm"] = json!(0);
+    apply(&mut f.s, crate::board::rules::SET_RULES, json!({"board":board,"rules":rules}));
     let back = copper_layers(&f.s)[1];
     let pair = f.s.project().unwrap().differential_pairs()[0].clone();
     let rules = |most: i64, diameter: i64, drill: i64| {
