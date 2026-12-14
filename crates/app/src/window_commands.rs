@@ -1505,6 +1505,37 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "view.apply_preset",
+            title: "Apply View Preset",
+            summary: "Apply a built-in or saved view preset to one board view, as Layers › View presets does: layer visibility and, for a saved one, its overlays, selection filters and active layer. Names are in inspect_editor.view_presets. Changes no project data or undo history.",
+            params: &[VIEW, Param { name: "preset", summary: "The preset's name, ignoring case", required: true, kind: Kind::Name }],
+        },
+        WindowCommand {
+            id: "view.save_preset",
+            title: "Save View Preset",
+            summary: "Save what one board view shows as a named view preset in the person's settings, as Save this view does. An existing saved preset is refused unless replace is true. Up to 32.",
+            params: &[
+                VIEW,
+                Param { name: "name", summary: "Its name, unique ignoring case", required: true, kind: Kind::Name },
+                Param { name: "replace", summary: "Replace the saved preset that has this name", required: false, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
+            id: "view.rename_preset",
+            title: "Rename View Preset",
+            summary: "Rename a saved view preset. Built-in presets cannot be renamed.",
+            params: &[
+                Param { name: "preset", summary: "The saved preset's current name", required: true, kind: Kind::Name },
+                Param { name: "name", summary: "Its new name, unique ignoring case", required: true, kind: Kind::Name },
+            ],
+        },
+        WindowCommand {
+            id: "view.delete_preset",
+            title: "Delete View Preset",
+            summary: "Delete a saved view preset. Views that show it stay as they are. This can't be undone.",
+            params: &[Param { name: "preset", summary: "The saved preset's name", required: true, kind: Kind::Name }],
+        },
+        WindowCommand {
             id: "view.set_panel_position",
             title: "Panel Position",
             summary: "Float or dock Layers, Properties or Selection filters in this view.",
@@ -2317,6 +2348,7 @@ mod live {
             "library_preferences": app.library_preferences,
         });
         // Added outside the literal above, which is near serde_json's macro recursion limit.
+        inspection["view_presets"] = app.view_presets.inspect();
         // The dialog report is desktop-only, like live control; the browser build reports null.
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2706,6 +2738,14 @@ mod live {
                     let layers = board.layers().iter().map(|layer| layer.id.to_string()).collect::<Vec<_>>();
                     self.views.view_mut(view).ok_or("The addressed view closed")?.board.set_layer_visibility(layers, active_only);
                 }
+                ("view.apply_preset", Some((view, _)), _) => self.apply_view_preset(view, params["preset"].as_str().unwrap_or_default())?,
+                ("view.save_preset", Some((view, _)), _) => {
+                    self.save_view_preset(view, params["name"].as_str().unwrap_or_default(), params["replace"].as_bool() == Some(true))?;
+                }
+                ("view.rename_preset", _, _) => {
+                    self.rename_view_preset(params["preset"].as_str().unwrap_or_default(), params["name"].as_str().unwrap_or_default())?;
+                }
+                ("view.delete_preset", _, _) => self.delete_view_preset(params["preset"].as_str().unwrap_or_default())?,
                 ("view.set_layer", Some((view, _)), _) => {
                     if self.views.view(view).is_some_and(|view| view.render.is_some()) {
                         if params["active"].as_bool() == Some(true) {
