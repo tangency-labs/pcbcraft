@@ -108,6 +108,7 @@ fn tracks_leave_their_pads_straight() {
     assert_eq!(escape(p(0, 0), 250., p(1_000, 100), east), Some(vec![p(0, 0), p(250, 0), p(350, 100), p(1_000, 100)]));
     assert_eq!(escape(p(0, 0), 250., p(300, -100), east), Some(vec![p(0, 0), p(200, 0), p(300, -100)]));
     assert_eq!(escape(p(0, 0), 250., p(99, 100), east), None);
+    assert_eq!(escape(p(0, 0), 250., p(353, 100), east), Some(vec![p(0, 0), p(253, 0), p(353, 100)]), "no track of 3 nm");
     assert_eq!(escape(p(0, 0), 250., p(1_000, 0), east), Some(vec![p(0, 0), p(250, 0), p(1_000, 0)]));
     let north = (0., -1.);
     assert_eq!(escape(p(0, 0), 250., p(-100, -350), north), Some(vec![p(0, 0), p(0, -250), p(-100, -350)]));
@@ -116,8 +117,7 @@ fn tracks_leave_their_pads_straight() {
         let path = escape(p(0, 0), 250., beside, d).unwrap();
         assert_eq!(path.len(), 4, "{path:?}");
         assert!(path.windows(2).all(|pair| is_octilinear(pair[0], pair[1]) && dot(direction(pair[0], pair[1]), d) > 0.7), "{path:?}");
-        assert_eq!(direction(path[0], path[1]), d);
-        assert_eq!(direction(path[2], path[3]), d);
+        assert!([(0, 1), (2, 3)].iter().all(|&(from, to)| dot(direction(path[from], path[to]), d) > 1. - 1e-9), "{path:?}");
     }
 }
 

@@ -255,9 +255,13 @@ pub(crate) fn share(room_nm: f64, wanted: [f64; 2]) -> [f64; 2] {
     [first, wanted[1].min(room - first)]
 }
 
+/// A rest that rounding leaves between a 45° step and the coupled run, and no track of its own.
+const SMALLEST_REST_NM: i64 = 10;
+
 /// The way out of a pad: from `pad` straight along `onward`, the octilinear unit direction of the
 /// coupled track, for `reach_nm`, then at 45° onto the track's line, then along it to `join`. The
-/// straight part is shorter where `join` is too near for all of it. `None` when `join` is too near
+/// straight part is shorter where `join` is too near for all of it, and takes up a rest of up to
+/// [`SMALLEST_REST_NM`] before `join`. `None` when `join` is too near
 /// even for the 45° step alone.
 pub(crate) fn escape(pad: Point, reach_nm: f64, join: Point, onward: Vector) -> Option<Vec<Point>> {
     let sign = |component: f64| if component.abs() < 1e-9 { 0 } else { component.signum() as i64 };
@@ -278,7 +282,8 @@ pub(crate) fn escape(pad: Point, reach_nm: f64, join: Point, onward: Vector) -> 
         return None;
     }
     let unit = ((ux * ux + uy * uy) as f64).sqrt();
-    let straight = ((reach_nm / unit).ceil().max(0.) as i64).min(remaining);
+    let straight = (reach_nm / unit).ceil().max(0.) as i64;
+    let straight = if remaining - straight <= SMALLEST_REST_NM { remaining } else { straight };
     let edge = Point { x_nm: pad.x_nm + ux * straight, y_nm: pad.y_nm + uy * straight };
     let mut points = vec![pad, edge, Point { x_nm: edge.x_nm + sx, y_nm: edge.y_nm + sy }, join];
     points.dedup();

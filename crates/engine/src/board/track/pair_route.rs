@@ -149,15 +149,16 @@ fn pad_on_net(
     Ok((at, params[key].clone(), object.contour.clone()))
 }
 
-/// How far a track leaving the pad copper `land` from `at` along the unit direction `d` runs before
-/// its centre reaches the pad's edge, to within a nanometre; never less than that.
-fn reach(land: &PadContour, at: Point, d: geometry::Vector) -> f64 {
+/// How far a track of `half_width_nm` leaving the pad copper `land` from `at` along the unit
+/// direction `d` runs before its round end is off the pad, to within a nanometre; never less than
+/// that. A next segment that starts there does not touch the pad, so only one way leads out of it.
+fn reach(land: &PadContour, at: Point, d: geometry::Vector, half_width_nm: f64) -> f64 {
     let outside = |length: f64| {
         let tip = Point { x_nm: at.x_nm + (d.0 * length).round() as i64, y_nm: at.y_nm + (d.1 * length).round() as i64 };
-        PadContour::capsule(tip, tip, 0.).gap(land) > 0.
+        !land.overlaps_segment(tip, tip, half_width_nm)
     };
     let bounds = land.bounds();
-    let (mut inside, mut past) = (0., (bounds[2] - bounds[0]).hypot(bounds[3] - bounds[1]) + 2.);
+    let (mut inside, mut past) = (0., (bounds[2] - bounds[0]).hypot(bounds[3] - bounds[1]) + half_width_nm + 2.);
     while past - inside > 1. {
         let middle = (inside + past) / 2.;
         if outside(middle) {
@@ -369,7 +370,7 @@ fn shared_bends<'a>(planned: &[Planned], run: impl Fn(usize, usize) -> &'a Vec<P
 /// at least a via diameter plus the clearance between the nets apart, centre to centre, and the
 /// next run starts `spread` beyond the vertex with the tracks stepping back in at 45°.
 ///
-/// Each track leaves its pad straight along the centerline to the pad's edge, then steps onto its
+/// Each track leaves its pad straight along the centerline until it is off the pad, then steps onto its
 /// coupled line at 45° (see [`geometry::escape`]). Where the centerline starts or ends between the
 /// pads, the coupled run is shortened for that as far as its segment has room.
 ///
@@ -563,8 +564,8 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let positive_side = if cost(Side::Right) < cost(Side::Left) { Side::Right } else { Side::Left };
     let sides = [positive_side, positive_side.other()];
 
-    // Each track leaves its pad straight along the centerline to the pad's edge and steps onto its
-    // coupled line at 45° from there. Where the centerline starts or ends too near the pads for
+    // Each track leaves its pad straight along the centerline until it is off the pad and steps
+    // onto its coupled line at 45° from there. Where the centerline starts or ends too near the pads for
     // that, the coupled run starts later or ends earlier, as far as its segment has room.
     // `reaches` holds both members' straight lengths at the start and at the end.
     let mut reaches = [[0.; 2]; 2];
@@ -579,7 +580,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             let (Some(pad), Some(land)) = (pad, &member.lands[end]) else { continue };
             let track = &runs[index][usize::from(side == Side::Right)];
             let (ahead, beside) = geometry::ahead_and_beside(pad, if starting { track[0] } else { track[track.len() - 1] }, d);
-            reaches[end][row] = reach(land, pad, d);
+            reaches[end][row] = reach(land, pad, d, width_nm as f64 / 2.);
             // Offset and grid rounding move a point by up to 2 nm.
             moves[end] = f64::max(moves[end], reaches[end][row] + beside - ahead + 2.);
         }

@@ -297,7 +297,7 @@ fn a_short_shift_sideways_is_rounded() {
 }
 
 /// A centerline that starts and ends midway between the pads: each track leaves its pad straight
-/// to the pad's edge, steps onto its line at 45°, and the pair closes in only after that.
+/// until it is off the pad, steps onto its line at 45°, and the pair closes in only after that.
 #[test]
 fn tracks_leave_pads_straight_when_the_centerline_starts_between_them() {
     let mut f = fixture();
