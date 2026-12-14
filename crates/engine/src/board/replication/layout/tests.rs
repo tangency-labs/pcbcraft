@@ -238,7 +238,8 @@ fn findings_of_new_copper_are_the_same_in_a_dry_run() {
     let at = p(30 * MM, 20 * MM);
     let (anchor, west) = (pose(&session, &ids[0]), view(&session).vias()[0].at);
     let x = at.x_nm + west.x_nm - anchor.0 - 250_000;
-    let beside = json!({"layer":layer,"points":[p(x, 20 * MM + 500_000), p(x, 22 * MM)],"width_nm":200_000});
+    // Below the copied vias, which are wider than the track.
+    let beside = json!({"layer":layer,"points":[p(x, 22 * MM), p(x, 23 * MM)],"width_nm":200_000});
     let other = run(&mut session, crate::ADD_TRACKS, beside).unwrap()["track_ids"][0].clone();
     let mut params = json!({"items":items,"targets":[{"parts":pairs(&ids, 1),"at":at}],"anchor":ids[0],"dry_run":true});
     let planned = run(&mut session, COPY_BLOCK_LAYOUT, params.clone()).unwrap()["block_layout"].clone();
@@ -359,10 +360,19 @@ fn a_chosen_via_net_that_cannot_follow_needs_contact() {
     let (mut session, ids, mut items) = channels(2);
     let via = items["vias"][0].clone();
     let rows = session.project().unwrap().inspect_net_registry().unwrap()["nets"].as_array().unwrap().clone();
+    let node = parse_id(&ids[0], "footprint-").unwrap();
+    // The via stays on the node's net only if that is the net it was given.
     let assigned = |session: &mut Session, anchor: &Value| {
-        run(session, crate::SET_VIA_NET, json!({"vias":[via],"target":{"kind":"derived","anchor":anchor}})).is_ok()
-            && view(session).routed_copper_presentation().is_ok()
-            && session.project().unwrap().board.vias.iter().any(|placed| json!(placed.id) == via && placed.net_assignment.is_some())
+        if run(session, crate::SET_VIA_NET, json!({"vias":[via],"target":{"kind":"derived","anchor":anchor}})).is_err() {
+            return false;
+        }
+        let nets = Nets::new(view(session), &BoardGeometry::try_with_arcs(view(session)).unwrap());
+        let on = nets.copper.iter().find(|(id, _)| json!(id) == via).map(|(_, net)| *net);
+        let kept = on.is_some() && on == nets.of(node)[0];
+        if !kept {
+            session.apply("edit.undo", &json!({})).unwrap();
+        }
+        kept
     };
     assert!(rows.iter().any(|row| assigned(&mut session, &row["anchor"])));
     let before = session.snapshot().unwrap();
