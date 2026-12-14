@@ -121,6 +121,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::reference_check::CHECK
             | board::plane_zone::PREVIEW_PLANE_ZONE
             | CHECK_ASSEMBLY
+            | board::drc::capability::CHECK_CAPABILITY
             | EXPORT_FABRICATION
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
@@ -129,6 +130,7 @@ pub fn is_read_command(id: &str) -> bool {
             | crate::INSPECT_VARIANTS
             | crate::BOM
             | crate::EXPORT_BOM
+            | crate::CHECK_BOM
             | crate::COMPARE_BOM
             | net_classes::INSPECT
             | net_classes::RESOLVE
