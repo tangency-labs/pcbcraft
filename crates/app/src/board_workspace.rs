@@ -366,7 +366,16 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
-        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).chain([swap, tidy]).collect();
+        let copy_layout = RibbonTool {
+            icon: ToolIcon::Sheet,
+            label: "Copy Layout to Matching Blocks…",
+            description: "Place and route the copies of the selected block like the block itself",
+            shortcut: "",
+            enabled: enabled && !editing && count > 0,
+            active: matches!(self.dialog, Dialog::CopyLayout(_)),
+            menu_check: None,
+        };
+        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).chain([swap, tidy, copy_layout]).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
@@ -376,6 +385,7 @@ impl PcbApp {
             Some(index) if (5..5 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 5].1),
             Some(index) if index == 5 + ALIGNMENTS.len() => self.swap_footprints(),
             Some(index) if index == 6 + ALIGNMENTS.len() => self.tidy_reference_text(),
+            Some(index) if index == 7 + ALIGNMENTS.len() => self.begin_copy_layout(),
             _ => {}
         }
     }
