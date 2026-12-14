@@ -378,8 +378,10 @@ planner and validated track edit available to MCP. Ordinary straight-track and v
 selection and editing, including Drag Track, remain enabled beside arcs, and the canvas
 [selects and edits existing arcs](../pcb/circular-copper-records.md#editing-circular-tracks-in-pcb-layout):
 click and box selection, move, rotate, delete, clipboard, snapping and
-width/layer in Properties. Footprint transforms, copper locks and track merging
-still refuse boards containing arcs.
+width/layer in Properties. Other board edits work beside arcs too, including
+footprint moves, zones, graphics, rules, board setup and Update PCB. A footprint cannot move
+while an arc ends on one of its pads. Track merging, unrouting, differential pair
+routing, the voltage-drop context and teardrops still refuse boards containing arcs.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
 undo step and native save/reopen. Shared native track and via edits regenerate or

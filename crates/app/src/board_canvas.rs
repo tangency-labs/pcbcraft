@@ -20,10 +20,6 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod snapshot;
 
-/// Footprint transforms carry attached straight track ends, which the engine cannot yet do on a
-/// board with circular tracks; the canvas refuses the gesture before it starts a preview.
-pub(super) const ARC_FOOTPRINT_NOTICE: &str =
-    "Footprints can't be moved, rotated or flipped on a board with circular tracks yet. Arcs, tracks and vias can still be moved.";
 /// Contact-preserving moves cover straight copper only, so on an arc board a via leaves what is attached.
 pub(super) const ARC_VIA_NOTICE: &str = "On a board with circular tracks, a moved via can't carry the track or arc attached to it. Select the attached copper as well, or select the connected copper with U.";
 /// Drag Track reshapes straight tracks; a circular arc moves as a whole instead.
@@ -726,10 +722,13 @@ pub(super) fn show(
             } else if let Some((press, items)) = group {
                 state.movement.request_drag(source, camera.snap(press, rect), items);
                 ui.ctx().request_repaint();
-            } else if let Some(footprint) = picked.filter(|_| !project.arc_tracks().is_empty()) {
-                // Footprint transforms carry straight track ends, which the engine refuses on arc boards.
+            } else if let Some((footprint, message)) = picked.and_then(|footprint| {
+                let moved = BTreeSet::from([footprint.id.clone()]);
+                Some((footprint, project.require_no_attached_arcs(&moved).err()?))
+            }) {
+                // Refuse before a preview starts: the engine would refuse the finished move.
                 out.selection = Some(BTreeSet::from([footprint.id.clone()]));
-                out.error = Some((source, ARC_FOOTPRINT_NOTICE.to_owned()));
+                out.error = Some((source, message));
             } else if let Some(footprint) = picked {
                 state.drawing.select(None);
                 out.selection = Some(BTreeSet::from([footprint.id.clone()]));

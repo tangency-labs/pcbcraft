@@ -1,3 +1,4 @@
+mod board_edits;
 mod clearance;
 mod contact;
 mod limits;
@@ -210,10 +211,10 @@ fn invalid_arcs_fail_atomically_on_the_shared_command_path() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
 
-/// Connectivity, short detection, clearance queries, DRC, route contacts, copper preparation and
-/// board clipboard handle circular arcs; every remaining unsupported geometry consumer still
-/// refuses curves instead of substituting a chord, while stackup inspection and the assembly
-/// check remain available.
+/// Connectivity, short detection, clearance queries, DRC, route contacts, copper preparation,
+/// footprint moves and board clipboard handle circular arcs; every remaining unsupported
+/// geometry consumer still refuses curves instead of substituting a chord, while stackup
+/// inspection and the assembly check remain available.
 #[test]
 fn unsupported_consumers_refuse_curves_instead_of_using_the_chord() {
     let (mut s, arc) = fixture();
@@ -227,7 +228,8 @@ fn unsupported_consumers_refuse_curves_instead_of_using_the_chord() {
     assert!(v.ratsnest().is_ok());
     assert!(v.copper_shorts().is_ok());
     assert_eq!(v.require_linear_copper().unwrap_err(), UNSUPPORTED);
-    assert_eq!(v.carried_tracks("footprint-1", Point { x_nm: 0, y_nm: 0 }, 0, false).unwrap_err(), UNSUPPORTED);
+    let part = v.footprint_ids().next().unwrap();
+    assert!(v.carried_tracks(&part, Point { x_nm: 0, y_nm: 0 }, 0, false).unwrap().is_empty(), "no arc ends on this part");
     assert_unavailable(v.net_class_target_for_copper("anything").err().unwrap(), UNSUPPORTED);
     assert!(v.route_rules_at(Point { x_nm: 0, y_nm: 0 }, None).is_ok(), "route contacts use the exact arc geometry");
     let report = v.check_design(Default::default());
@@ -237,7 +239,7 @@ fn unsupported_consumers_refuse_curves_instead_of_using_the_chord() {
     assert!(s.design_check_job(&json!({"board":target.board})).is_ok());
     // Copper preparation captures arc boards for supported track and via edits.
     assert!(s.copper_preparation(target).is_ok());
-    assert_unavailable(super::super::movement::MovePlan::new(s.snapshot().unwrap(), target, selection.clone()).err().unwrap(), UNSUPPORTED);
+    assert!(super::super::movement::MovePlan::new(s.snapshot().unwrap(), target, selection.clone()).is_ok());
     assert!(super::super::clipboard::BoardFragment::capture(s.project().unwrap(), &selection, false).is_ok());
     let original = encode_documents(s.snapshot().unwrap()).unwrap();
     let groups = view(&s).setup().unwrap().layer_groups();
