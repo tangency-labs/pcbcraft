@@ -190,7 +190,7 @@ impl Shown {
         for member in ["positive", "negative"] {
             let arcs = report[member]["arcs"].as_array()?.iter().map(corner_arc).collect::<Option<Vec<_>>>()?;
             for section in report[member]["sections"].as_array()? {
-                sections.push((section["layer"].as_str()?.to_owned(), with_arcs(&points(&section["points"])?, &arcs)));
+                sections.push((section["layer"].as_str()?.to_owned(), with_arcs(&points(&section["points"])?, section["layer"].as_str()?, &arcs)));
             }
         }
         let mut vias = Vec::new();
@@ -212,23 +212,33 @@ impl Shown {
     }
 }
 
-/// A rounded corner in a `route_pair` report: the sharp corner and its arc.
-fn corner_arc(value: &Value) -> Option<(Point, ArcGeometry)> {
+/// A rounded corner in a route's report.
+struct CornerArc {
+    layer: String,
+    /// Where the corner would be without the arc.
+    corner: Point,
+    arc: ArcGeometry,
+}
+
+/// Read one row of a report's `arcs`; `None` when it lacks a field.
+fn corner_arc(value: &Value) -> Option<CornerArc> {
     let point = |key: &str| serde_json::from_value::<Point>(value[key].clone()).ok();
     let direction = match value["direction"].as_str()? {
         "clockwise" => Direction::Clockwise,
         "counterclockwise" => Direction::Counterclockwise,
         _ => return None,
     };
-    Some((point("corner")?, ArcGeometry::from_stroke(point("center")?, point("start")?, point("end")?, direction, MIN_WIDTH_NM).ok()?))
+    let arc = ArcGeometry::from_stroke(point("center")?, point("start")?, point("end")?, direction, MIN_WIDTH_NM).ok()?;
+    Some(CornerArc { layer: value["layer"].as_str()?.to_owned(), corner: point("corner")?, arc })
 }
 
-/// `points` with each corner in `arcs` replaced by short lines along its arc.
-fn with_arcs(points: &[Point], arcs: &[(Point, ArcGeometry)]) -> Vec<Point> {
+/// `points`, which are on `layer`, with each corner that an arc on the same layer rounds replaced by
+/// short lines along the arc.
+fn with_arcs(points: &[Point], layer: &str, arcs: &[CornerArc]) -> Vec<Point> {
     const STEP: f64 = std::f64::consts::PI / 36.;
     let mut path = Vec::with_capacity(points.len());
     for point in points {
-        let Some((_, arc)) = arcs.iter().find(|(corner, _)| corner == point) else {
+        let Some(CornerArc { arc, .. }) = arcs.iter().find(|arc| arc.corner == *point && arc.layer == layer) else {
             path.push(*point);
             continue;
         };
@@ -370,6 +380,24 @@ impl PairTool {
         self.note = Some((label, response.ctx.input(|input| input.time) + NOTE_S));
     }
 
+    /// What the status bar says while the tool is armed: its next clicks and keys, with the shortcuts
+    /// that can be changed as they are set. An action without a shortcut is left out.
+    pub(crate) fn prompt(&self, keymap: &crate::keymap::Keymap) -> String {
+        if !self.routing() {
+            return "Route pair · Click a pad of a saved differential pair · Esc cancel".into();
+        }
+        let key = |id, action: &str| match keymap.display_or_empty(id) {
+            keys if keys.is_empty() => String::new(),
+            keys => format!(" · {keys} {action}"),
+        };
+        format!(
+            "Route pair · Click to fix a vertex · Click an end pad of the pair to finish there · / flip{}{}{} · V via pair · Backspace undo · Enter or End finish · Esc cancel",
+            key(crate::keymap::BOARD_ROUTE_OFFSET, "offset"),
+            key(crate::keymap::BOARD_RADIUS_DOWN, "smaller radius"),
+            key(crate::keymap::BOARD_RADIUS_UP, "larger radius"),
+        )
+    }
+
     /// Escape drops an unfinished pair route first, then disarms the tool. Returns false when
     /// the tool was not armed.
     pub(super) fn escape(&mut self) -> bool {
@@ -433,8 +461,9 @@ impl PairTool {
         }
     }
 
-    /// Choose a width, gap or corner radius explicitly. It applies to the current draft at once and to later
-    /// pickups until the board or its rules change. Refused, unchanged, outside the width
+    /// Choose a width, gap or corner radius explicitly. It applies to the current draft at once and to
+    /// later pickups: a width or gap until the board or its rules change, and a radius, which no rule
+    /// sets, until another is chosen. Refused, unchanged, outside the width
     /// limits, for a gap that is not above zero, or for a radius below zero or above the command's
     /// limit.
     pub(crate) fn select(&mut self, size: Size, value: i64) -> Result<(), String> {
@@ -463,7 +492,8 @@ impl PairTool {
 
     /// Adopt the pair's width and gap at pickup: the wider class track width and the larger
     /// class clearance at the two start pads, otherwise the board's preferred width and
-    /// clearance. Explicit choices keep priority. Returns the clearance for the halo.
+    /// clearance. Without any clearance the gap is the width, as the tracks may not touch. Explicit
+    /// choices keep priority. Returns the clearance for the halo.
     fn adopt_defaults(&mut self, view: BoardView<'_>, ends: &Ends, layer: Uuid) -> Result<i64, String> {
         let base = view.effective_rules().values;
         let (mut width, mut clearance) = (None::<i64>, base.clearance_nm);
@@ -477,7 +507,7 @@ impl PairTool {
             }
         }
         self.width_nm = self.width_override.or(width).unwrap_or(base.preferred_track_width_nm);
-        self.gap_nm = self.gap_override.unwrap_or(clearance);
+        self.gap_nm = self.gap_override.unwrap_or(if clearance > 0 { clearance } else { self.width_nm });
         Ok(clearance)
     }
 
@@ -688,14 +718,18 @@ fn pad_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, layer
 }
 
 /// The partner of `pad`: the pad on board net `membership` with copper on `layer` nearest to
-/// it, among the same footprint's pads when it has any, otherwise among all pads. Refused when
-/// there is none, or when the two nearest are equally near.
-fn partner(view: BoardView<'_>, layer: Uuid, pad: &Pad, membership: usize) -> Result<Pad, String> {
+/// it, among the same footprint's pads when it has any, otherwise among all pads. The pads of
+/// `start`, where the route already begins, are passed over. Refused when there is none, or when
+/// the two nearest are equally near.
+fn partner(view: BoardView<'_>, layer: Uuid, pad: &Pad, membership: usize, start: Option<&Ends>) -> Result<Pad, String> {
     let (mut same, mut other) = (Vec::new(), Vec::new());
     for footprint in view.footprints() {
         let id = footprint.id.clone();
         for candidate in footprint.pads {
             let Some(center) = candidate.contact_on(layer).filter(|_| candidate.net_membership == Some(membership)) else { continue };
+            if start.is_some_and(|start| start.contains(&id, &candidate.number)) {
+                continue;
+            }
             let found = (distance2(pad.center, center), Pad { footprint: id.clone(), number: candidate.number, center });
             if id == pad.footprint { same.push(found) } else { other.push(found) }
         }
@@ -729,7 +763,7 @@ fn start_ends(view: BoardView<'_>, layer: Uuid, hit: Hit) -> Result<(BoardPair, 
         let name = view.net_membership_name(membership).unwrap_or_else(|| "This pad's net".into());
         format!("{name} is not in a saved differential pair. Save the pair under Rules › Differential pairs, or start on a pad of a saved pair.")
     })?;
-    let other = partner(view, layer, &hit.pad, pair.partner(role))?;
+    let other = partner(view, layer, &hit.pad, pair.partner(role), None)?;
     Ok((pair, ends(role, hit.pad, other)))
 }
 
@@ -745,7 +779,7 @@ fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, dr
         return (free, None);
     }
     let Some(role) = hit.membership.and_then(|membership| draft.pair.role(membership)) else { return (free, None) };
-    match partner(view, layer, &hit.pad, draft.pair.partner(role)) {
+    match partner(view, layer, &hit.pad, draft.pair.partner(role), Some(&draft.start)) {
         Ok(other) => (Target::Pads(ends(role, hit.pad, other)), None),
         Err(error) => (free, Some(error)),
     }
@@ -851,7 +885,8 @@ fn pair_menu(ui: &mut Ui, routing: bool, switch: bool, offset: bool, keys: &[Str
 /// menu's Switch layer, or PgUp/PgDn (`via_side`) fixes the pointer's centerline point and puts
 /// a via pair there to the other (or the chosen side's) visible copper layer, reported through
 /// `switch_layer` so the view follows. A changed revision or view, an active layer other than
-/// the route's current one, or disabled input drops the draft without editing; a pending commit
+/// the route's current one, or disabled input drops the draft without editing. An open menu or
+/// chooser elsewhere (`popup_suspended`) only pauses input and keeps the draft. A pending commit
 /// owns input until it is published or refused. Refusals come back in `error` for the status
 /// bar.
 #[allow(clippy::too_many_arguments)]
@@ -864,7 +899,7 @@ pub(super) fn interact(
     active: Option<&str>,
     hidden: &BTreeSet<String>,
     source: Option<ViewInput>,
-    enabled: bool,
+    (enabled, popup_suspended): (bool, bool),
     keys: KeyRequests,
 ) -> Interaction {
     let mut out = Interaction { consumed: true, ..Interaction::default() };
@@ -879,10 +914,10 @@ pub(super) fn interact(
         egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(response));
     }
     if let Some(draft) = &state.pair.draft
-        && (!enabled || Some(draft.source) != source || draft.current_layer() != layer)
+        && (!(enabled || popup_suspended) || Some(draft.source) != source || draft.current_layer() != layer)
         && !state.preparation.committing()
     {
-        if enabled && draft.current_layer() != layer {
+        if (enabled || popup_suspended) && draft.current_layer() != layer {
             out.error =
                 Some("The active layer changed, so the pair route was dropped. Press V while routing to change layers through a via pair.".into());
         }
@@ -1111,7 +1146,9 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
             && let Some(pointer) = pointer
         {
             painter.ctx().set_cursor_icon(egui::CursorIcon::None);
-            pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(target.point(), rect), end.is_some());
+            // A click fixes the settled point that the guide ends on, not the pointer's grid point.
+            let aim = if end.is_some() { target.point() } else { guide.last().copied().unwrap_or(target.point()) };
+            pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(aim, rect), end.is_some());
         }
     } else if anchor.is_none()
         && let Some(pointer) = pointer

@@ -649,7 +649,9 @@ using or changing the board's rules; see
 centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
 fanning each in from `start_positive`/`start_negative` and optionally out to
 `end_positive`/`end_negative`, in one undo step. Bends are mitred so the gap
-stays constant, or with `corner_radius_nm` become arcs about one centre. Optional `layer_changes` (as for `pcb.add_tracks`) put a through
+stays constant, or with `corner_radius_nm` become arcs about one centre. A segment listed
+in `sideways_steps` may have any angle: its second point says how far ahead and to the side
+the route goes, and the bends are worked out. Optional `layer_changes` (as for `pcb.add_tracks`) put a through
 via pair on a centerline vertex and continue on another copper layer. Pads off
 the pair's nets, a gap below the clearance between the nets, a bend too tight
 for the pitch, a via pair without room for its pitch or on a layer no via spans,

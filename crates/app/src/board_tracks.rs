@@ -823,6 +823,11 @@ impl State {
     pub(super) fn committing(&self) -> bool {
         self.preparation.committing() || self.planning.committing()
     }
+    /// Whether a finished copper edit is prepared and held back by [`Self::pause_publication`].
+    #[cfg(test)]
+    pub(crate) fn publication_waits(&self) -> bool {
+        self.preparation.publication_waits()
+    }
     /// Hold back or release the publication of finished copper edits.
     #[cfg(test)]
     pub(crate) fn pause_publication(&mut self, paused: bool) {
@@ -1343,7 +1348,8 @@ fn menu_anchor(response: &Response) -> Option<Pos2> {
     Some(response.ctx.layer_transform_from_global(response.layer_id).map_or(pointer, |transform| transform * pointer))
 }
 
-/// Route on the active copper layer, or select tracks and vias when no tool owns input. V drops a
+/// Route on the active copper layer, or select tracks and vias when no tool owns input. While the
+/// pair tool is armed it takes over all of this input (see [`pair::interact`]). V drops a
 /// via at the pointer and continues on the paired layer, reported through `switch_layer`.
 /// Release over chrome, stale input, disabled input or a hidden/changed layer never
 /// commits an unfinished route. Key requests (Delete, Enter, Backspace, `/`, V) are consumed every
@@ -1372,7 +1378,7 @@ pub(super) fn interact(
     state.sync_snap_source(source);
     if state.pair.tool {
         let keys = state.take_key_requests();
-        return pair::interact(ui, response, camera, view, state, active, hidden, source, enabled, keys);
+        return pair::interact(ui, response, camera, view, state, active, hidden, source, (enabled, popup_suspended), keys);
     }
     match state.auto_circle(ui, response, camera, radius::Input { view, active, hidden, source, enabled, popup_suspended }) {
         Ok(true) => {
@@ -2551,6 +2557,7 @@ pub(super) fn paint_collisions(painter: &egui::Painter, rect: Rect, camera: &Cam
     }
 }
 
+/// Request the preview of the armed tool, the pair tool's own when that is armed.
 /// Resolve requests before copper painting, keeping displaced originals and replacement
 /// paths in the same frame. Cold work stays in the bounded snapshot queue.
 pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>) {
@@ -2743,9 +2750,11 @@ fn paint_draft_groups(
 /// Hovering the status-bar Place next section button keeps the draft preview visible with tail
 /// sections dimmed while leaving the pointer outside the canvas unhidden.
 /// Paint the clearance envelope behind the draft copper at the same width used by DRC.
-/// The draft retains its layer color while preparation is pending; readiness is status, not
-/// a different copper material that flashes on every pointer change. Validation uses the
-/// current reached path and its endpoint via, independently of the retained display preview.
+/// A single track's draft retains its layer color while preparation is pending; readiness is
+/// status, not a different copper material that flashes on every pointer change. Validation uses
+/// the current reached path and its endpoint via, independently of the retained display preview.
+/// The pair tool shows the tracks of its last validated request instead, dimmed while a newer one
+/// is pending or was refused (see [`pair::paint`]).
 pub(super) fn paint_draft(
     painter: &egui::Painter,
     response: &Response,

@@ -1447,9 +1447,9 @@ To route both tracks of a saved differential pair together, choose **Layout → 
 or press **6**. Click a pad of the pair, click centerline vertices, and click a pad of the pair
 at the far end to finish there, or press **Enter**, **End** or double-click to finish at the last
 vertex. **Pair width**, **Pair gap** and **Corner radius** sit in the ribbon while the tool is
-armed; a radius above 0 bends both tracks in arcs about one centre. **.** and **,**, or the wheel
-with **Alt** held, change the radius while you route. **O** shifts the route sideways without
-changing its direction, and back. The preview is
+armed; a radius of at least half the track width bends both tracks in arcs about one centre, and 0
+keeps the corners sharp. **.** and **,**, or the wheel with **Alt** held, change the radius while
+you route. **O** shifts the route sideways without changing its direction, and back. The preview is
 the command's dry run, and a refusal is explained in the status bar; see
 [Interactive pair routing](pcb/route-planning.md#interactive-pair-routing).
 

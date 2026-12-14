@@ -580,8 +580,14 @@ fn arming_pair_keeps_a_finished_route_and_drops_the_dimension_tool() {
     h.drag_at(pos);
     h.run_steps(1);
     h.drop_at(pos);
-    h.run_steps(5);
-    assert!(h.state().views.active.board.tracks.committing());
+    for _ in 0..300 {
+        h.step();
+        if h.state().views.active.board.tracks.publication_waits() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(h.state().views.active.board.tracks.publication_waits(), "the route is prepared and held back");
     h.state_mut().start_route_pair();
     h.run_steps(5);
     assert!(h.state().views.active.board.tracks.committing(), "choosing Pair again leaves the finished route in place");
@@ -624,4 +630,20 @@ fn pair_size_fields_start_from_the_current_size() {
     h.run();
     let pair = &h.state().views.active.board.tracks.pair;
     assert_eq!((pair.size(Size::Width), pair.chosen(Size::Width)), (width, None));
+}
+
+/// A menu or chooser open elsewhere pauses the tool but keeps the fixed vertices.
+#[test]
+fn an_open_chooser_keeps_the_pair_route() {
+    let mut h = pair_board(true);
+    start_pair(&mut h);
+    click_board(&mut h, p(0, -2_540_000));
+    let fixed = h.state().views.active.board.tracks.pair.fixed_centerline().map(<[Point]>::to_vec);
+    egui::Popup::open_id(&h.ctx, egui::Id::unique("pair_chooser_fixture"));
+    assert!(egui::Popup::is_any_open(&h.ctx));
+    h.step();
+    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline().map(<[Point]>::to_vec), fixed);
+    egui::Popup::close_all(&h.ctx);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline().map(<[Point]>::to_vec), fixed);
 }

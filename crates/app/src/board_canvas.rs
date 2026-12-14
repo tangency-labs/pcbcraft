@@ -265,6 +265,8 @@ fn paint_reference_location(
 /// Eligible pad presses take priority over owner/track picks, and idle Shift+Space cycles
 /// through the visible selectable items at the pointer.
 /// `navigation_enabled` grants pan and zoom alone, so an unfocused pane follows the pointer.
+/// The wheel with Alt held steps the corner radius of an armed route tool before navigation reads the
+/// wheel, so it does not zoom as well.
 /// Inspection overlays are paint-only; they cannot select an object or take canvas input.
 /// A footprint drag also takes every part that placement dimensions tie to the dragged parts,
 /// selects them and hands the group to the group move; when a tied part is not visible it stays
@@ -314,7 +316,9 @@ pub(super) fn show(
         state.context_menu_allowed = idle;
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Pane, true, label));
-    state.tracks.pair.step_radius(&response, enabled, unit, keymap);
+    // A pending commit keeps the sizes it was made with, as the ribbon fields do.
+    let radius_enabled = enabled && !state.tracks.committing();
+    state.tracks.pair.step_radius(&response, radius_enabled, unit, keymap);
     camera.navigate_board(&response, rect, project, navigation_enabled && !egui::Popup::is_any_open(ui.ctx()), navigation);
     let placement_enabled = enabled;
     let enabled = enabled && state.placement.is_none();

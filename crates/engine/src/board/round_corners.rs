@@ -39,15 +39,18 @@ const ENDS_ROUNDING_NM: f64 = 2.0;
 /// A new arc may come this much closer than the replaced corner did: integer centres and
 /// tangent points each round by up to about a nanometre.
 const CLEARANCE_SLACK_NM: f64 = 2.0;
-/// A shortened segment this short or shorter is removed; the arcs at its ends then meet. They may
-/// also overlap by this much: both ends of each arc round to whole nanometres.
-const MIN_REMAINING_NM: f64 = 4.0;
+/// A segment with an arc at one end that is left this short or shorter is removed. A longer rest stays, as
+/// it can join other copper at its untouched end.
+const MIN_REMAINING_NM: f64 = 2.0;
+/// The same for a segment between two arcs, which then meet. They may also overlap by this much: both
+/// ends of each arc round to whole nanometres.
+const MIN_BETWEEN_ARCS_NM: f64 = 4.0;
 
 /// How far from each other the tangent points of two arcs of `radii_nm` together, at the ends of one
 /// segment of `length_nm`, may lie and still count as one point. Rounding the segment's ends turns
 /// it a little, which moves the tangent points of a shallow bend by many nanometres.
 fn meeting_tolerance(length_nm: f64, radii_nm: f64) -> f64 {
-    MIN_REMAINING_NM + radii_nm * ENDS_ROUNDING_NM / (2. * length_nm.max(1.))
+    MIN_BETWEEN_ARCS_NM + radii_nm * ENDS_ROUNDING_NM / (2. * length_nm.max(1.))
 }
 
 /// Most segment pairs at joints, and most parallel corner pairs across a differential pair's
@@ -662,16 +665,13 @@ fn plan_arc(corner: &Corner, centre: Vec2, centre_nm: Point, (radius, offset): (
 }
 
 /// Refuse a radius below half the track width, where the inside edge of the arc would fold over.
-fn check_radius(corner: &Corner, r: f64) -> Result<(), CommandError> {
-    if 2. * r < corner.width_nm as f64 {
+/// `corner` is named in the message when the radius is for one corner.
+pub(crate) fn check_radius(width_nm: i64, r: f64, corner: Option<Point>) -> Result<(), CommandError> {
+    if 2. * r < width_nm as f64 {
+        let place = corner.map_or_else(String::new, |corner| format!(" at the corner at {}", at(corner)));
         return Err(CommandError::InvalidValue {
             reason: "radius_too_small",
-            message: format!(
-                "a {r:.0} nm radius is less than half the {} nm track width at the corner at {}; use at least {} nm",
-                corner.width_nm,
-                at(corner.at),
-                (corner.width_nm + 1) / 2
-            ),
+            message: format!("a {r:.0} nm radius is less than half the {width_nm} nm track width{place}; use at least {} nm", (width_nm + 1) / 2),
         });
     }
     Ok(())
@@ -722,7 +722,7 @@ pub(super) fn round_pair(
         };
         let inner = if second_inner { &second } else { &first };
         let r = radius.for_width(inner.width_nm);
-        check_radius(inner, r)?;
+        check_radius(inner.width_nm, r, Some(inner.at))?;
         let centre = inner.centre(r);
         let centre_nm = rounded(centre);
         for (plans, (corner, is_inner)) in planned.iter_mut().zip([(&first, !second_inner), (&second, second_inner)]) {
@@ -918,7 +918,7 @@ fn plan(project: &Project, view: BoardView<'_>, selected: &[Uuid], radius: Radiu
             None => None,
         };
         let r = radius.for_width(corner.width_nm);
-        check_radius(corner, r)?;
+        check_radius(corner.width_nm, r, Some(corner.at))?;
         let centre = corner.centre(r);
         let centre_nm = rounded(centre);
         planned[index] = Some(plan_arc(corner, centre, centre_nm, (r, 0.), crate::fresh_id()?)?);
