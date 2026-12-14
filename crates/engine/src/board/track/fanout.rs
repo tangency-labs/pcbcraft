@@ -274,6 +274,8 @@ struct Fanned {
 struct Planner<'q> {
     query: &'q ClearanceQuery,
     overlay: Overlay<'q>,
+    /// Stable pad and obstacle descriptions for signal escapes only.
+    escape_obstacles: BTreeMap<Uuid, String>,
     outline: Outline,
     copper: Vec<Uuid>,
     /// Inner-layer zones as (net, zone index into the board's zones).
@@ -327,6 +329,7 @@ impl<'q> Planner<'q> {
         Ok(Self {
             query,
             overlay: query.overlay(),
+            escape_obstacles: BTreeMap::new(),
             outline: view.outline_edges(),
             copper,
             planes,
@@ -571,7 +574,13 @@ impl<'q> Planner<'q> {
             let probe = self.overlay.probe(contour, layers, Some(ObstacleId::Source(pad)))?;
             let mut spacing = None;
             for decision in &probe.decisions {
-                let other = self.overlay.object(decision.obstacle).map_or_else(String::new, |object| object.name.clone());
+                let other = if let ObstacleId::Added(id) = decision.obstacle
+                    && let Some(label) = self.escape_obstacles.get(&id)
+                {
+                    label.clone()
+                } else {
+                    self.overlay.object(decision.obstacle).map_or_else(String::new, |object| object.name.clone())
+                };
                 if decision.touches && decision.conflicting_nets {
                     return block("conflicting_contact", other, Some(decision.clearance_nm), Some(decision.gap_nm));
                 }

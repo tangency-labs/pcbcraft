@@ -43,6 +43,15 @@ impl Planner<'_> {
         bounds
     }
 
+    /// The overlay sorts hits by ID. Use insertion order in its separate Added namespace
+    /// so even competing blockers are reported consistently across preview and apply.
+    fn add_escape_obstacle(&mut self, index: usize, kind: &str, contour: Contour, layers: Vec<Uuid>) -> Result<(), CommandError> {
+        let id = Uuid::from_u128(self.escape_obstacles.len() as u128 + 1);
+        self.overlay.add(id, contour, layers, Some(index))?;
+        self.escape_obstacles.insert(id, format!("{kind} for {}", self.query.objects()[index].name));
+        Ok(())
+    }
+
     /// Reserve one track width of onward travel in the disposable overlay only. The
     /// next pick must not close this channel. Try straight first, then turns up to 90°.
     #[allow(clippy::too_many_arguments)]
@@ -67,7 +76,7 @@ impl Planner<'_> {
                 first_block.get_or_insert(block);
                 continue;
             }
-            self.overlay.add(crate::fresh_id()?, channel, vec![layer], Some(index))?;
+            self.add_escape_obstacle(index, "reserved continuation", channel, vec![layer])?;
             return Ok(true);
         }
         Ok(false)
@@ -152,7 +161,7 @@ impl Planner<'_> {
                     continue;
                 }
                 let stub = Track { id: crate::fresh_id()?, locked: false, layer: pad_layer, width_nm, start: center, end: endpoint };
-                self.overlay.add(stub.id, stub_contour, vec![pad_layer], Some(index))?;
+                self.add_escape_obstacle(index, "planned track", stub_contour, vec![pad_layer])?;
                 return Ok(Ok(Escaped {
                     pad: (footprint.to_owned(), number.to_owned()),
                     net: pad_net_name,
@@ -255,9 +264,9 @@ impl Planner<'_> {
                     let via = through_via(via_at, diameter_nm, drill_nm)?;
                     let stub = Track { id: crate::fresh_id()?, locked: false, layer: pad_layer, width_nm, start: center, end: via_at };
                     let exit_track = Track { id: crate::fresh_id()?, locked: false, layer: exit_layer, width_nm, start: via_at, end: endpoint };
-                    self.overlay.add(via.id, via_contour, self.copper.clone(), Some(index))?;
-                    self.overlay.add(stub.id, stub_contour, vec![pad_layer], Some(index))?;
-                    self.overlay.add(exit_track.id, exit_contour, vec![exit_layer], Some(index))?;
+                    self.add_escape_obstacle(index, "planned via", via_contour, self.copper.clone())?;
+                    self.add_escape_obstacle(index, "planned track", stub_contour, vec![pad_layer])?;
+                    self.add_escape_obstacle(index, "planned exit track", exit_contour, vec![exit_layer])?;
                     return Ok(Ok(Escaped {
                         pad: (footprint.to_owned(), number.to_owned()),
                         net: pad_net_name,

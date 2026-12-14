@@ -514,6 +514,62 @@ fn raised_limits_accept_the_last_good_value_and_refuse_the_next() {
     assert_eq!(project.validate_no_connects(), Err("No-connect intent exceeds its terminal or project limits.".to_string()));
 }
 
+/// The second stub clears the first stub, but not its unpublished continuation.
+#[test]
+fn escape_pads_names_the_same_reserved_channel_on_replay_and_apply() {
+    use crate::{ADD_DRAWING, ESCAPE_PADS, INITIALIZE_BOARD_SETUP, board::setup::LayerPurpose};
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let mut grid = footprint(1, 0);
+    grid["pads"][0]["center"] = json!({"x_nm":0,"y_nm":0});
+    grid["pads"][0]["width_nm"] = json!(400_000);
+    grid["pads"][0]["height_nm"] = json!(400_000);
+    grid["graphics"][0]["width_nm"] = json!(600_000);
+    grid["graphics"][0]["height_nm"] = json!(600_000);
+    assert_eq!(load(&mut session, symbol(1), grid, part(1)), json!([]));
+    let resolved = session.execute(sources::RESOLVE_PART, &json!({"library":"grid","definition":"bga-1024","definition_revision":1})).unwrap();
+    for (name, x, bx, by) in [("A", 0, 0, 0), ("B", 38_100_000, 1_150_000, 670_000)] {
+        apply(
+            &mut session,
+            PLACE_PART,
+            json!({"library":"grid","definition":"bga-1024","definition_revision":1,"definition_digest":resolved["digest"],"x_nm":x,"y_nm":0}),
+        );
+        apply(&mut session, crate::net_labels::ADD, json!({"name":name,"style":"global","x_nm":x-10_160_000,"y_nm":-5_080_000}));
+        let id = session.project().unwrap().components().last().unwrap().id();
+        apply(&mut session, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":id,"x_nm":bx,"y_nm":by}));
+    }
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    apply(&mut session, INITIALIZE_BASELINE, json!({}));
+    let project = session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let view = project.board_view(target).unwrap();
+    let mut fps: Vec<_> = view.footprints().collect();
+    fps.sort_by_key(|fp| fp.position.x_nm);
+    let pads = json!([{"footprint":fps[0].id,"pad":"A1"},{"footprint":fps[1].id,"pad":"A1"}]);
+    let expected = format!("reserved continuation for {}:A1", fps[0].id);
+    let outline = view.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    apply(
+        &mut session,
+        ADD_DRAWING,
+        json!({"layer":outline,"points":[{"x_nm":-5000000,"y_nm":-5000000},{"x_nm":5000000,"y_nm":-5000000},{"x_nm":5000000,"y_nm":5000000},{"x_nm":-5000000,"y_nm":5000000}],"closed":true}),
+    );
+    let mut params =
+        json!({"board":target.board,"expected_revision":session.revision(),"pads":pads,"direction":"right","width_nm":500000,"dry_run":true});
+    let preview = session.execute(ESCAPE_PADS, &params).unwrap();
+    let report = &preview["escape"];
+    assert_eq!(report["escaped"][0]["pad"], pads[0], "{preview}");
+    assert_eq!(report["refused"][0]["pad"], pads[1], "{preview}");
+    let block = &report["refused"][0]["blocked"];
+    assert_eq!(block["rule"], "copper_clearance", "{preview}");
+    assert_eq!(block["other_object"], expected);
+    assert_eq!(block["actual_nm"], 170_000);
+    assert_eq!(session.execute(ESCAPE_PADS, &params).unwrap(), preview);
+    params["dry_run"] = json!(false);
+    let applied = session.execute(ESCAPE_PADS, &params).unwrap();
+    assert_eq!(applied["escape"]["refused"], report["refused"]);
+    assert_eq!(session.project().unwrap().board_view(target).unwrap().tracks().len(), 1);
+}
+
 /// A three-row slice of the native BGA, with the inner ball requested before the outer one.
 #[test]
 fn escape_pads_inner_and_outer_bga_rows_share_one_review_and_undo() {
