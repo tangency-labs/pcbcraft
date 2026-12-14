@@ -1,4 +1,6 @@
 //! Authored, board-side probe intent on physical pads and vias, independent of net assignment.
+pub mod choose;
+
 use super::{Board, Pad};
 use crate::{CommandError, Session, schematic::PinNumber};
 use serde::{Deserialize, Serialize};
