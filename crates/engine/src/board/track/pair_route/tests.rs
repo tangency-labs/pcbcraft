@@ -52,7 +52,7 @@ fn fixture() -> Fixture {
 }
 
 /// [`fixture`] on a board with this many copper layers.
-fn fixture_on(copper_layers: usize) -> Fixture {
+fn fixture_on(layer_count: usize) -> Fixture {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     let places = [(5 * MM, 5 * MM), (5 * MM, 7 * MM), (25 * MM, 5 * MM), (25 * MM, 7 * MM), (15 * MM, 15 * MM)];
@@ -76,7 +76,7 @@ fn fixture_on(copper_layers: usize) -> Fixture {
     apply(&mut s, CONNECT_PINS, json!({"from":terminal(1, "2"),"to":terminal(3, "1")}));
     // The spare part's pad 1 shares a third net with the unused left pad at (5, 5) mm.
     apply(&mut s, CONNECT_PINS, json!({"from":terminal(4, "1"),"to":terminal(0, "1")}));
-    apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":copper_layers,"resolve_existing_footprints":true}));
+    apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":layer_count,"resolve_existing_footprints":true}));
     apply(&mut s, INITIALIZE_BASELINE, json!({}));
     for index in [0, 1] {
         let anchor = terminal(index, "2");
