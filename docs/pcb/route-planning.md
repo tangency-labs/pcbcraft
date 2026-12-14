@@ -632,7 +632,8 @@ report gives each member's `points` (the whole path through the via centres), it
 (`layer` and `points` per run), the `arcs` of rounded corners (the sharp `corner`, `center`, `start`, `end`, `direction` and
 `layer`), total `length_nm`, `barrel_nm` (the via barrels between the
 layers each via joins, from the stackup, `null` where a stratum has no thickness; a via at the
-route's end counts only when it meets a pad, via, track or arc on its new layer),
+route's end counts as far as the farthest layer where it meets a pad, via, track
+or arc),
 `with_vias_nm`, `coupled_nm`, `fan_in_nm` at the start and end, the new `track_ids`, `arc_ids`
 and `via_ids` (empty on a dry run) and `routed`: the net's routed length with and without barrels
 and, with end pads, the pad-to-pad path as [`pcb.measure_routes`](route-length.md) measures it
