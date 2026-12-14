@@ -456,7 +456,7 @@ impl State {
     }
 
     /// How the next planned section bends: at 45° or 90°, and which leg comes first.
-    pub(super) fn bend(&self) -> planning::Bend {
+    fn bend(&self) -> planning::Bend {
         planning::Bend { posture: self.corners, flipped: self.diagonal_first }
     }
 
@@ -1381,8 +1381,7 @@ fn route_menu(
     draft: Option<&Draft>,
     via: bool,
     mode: Mode,
-    (corners, corners_key): (Posture, &str),
-    radius_keys: &[String; 2],
+    (corners, corners_key, radius_keys): (Posture, &str, &[String; 2]),
     merge_same_net: bool,
     next_section_hovered: &mut bool,
 ) -> Option<RouteAction> {
@@ -1654,8 +1653,7 @@ pub(super) fn interact(
                 state.draft.as_ref(),
                 paired_layer(view, layer, hidden).is_some(),
                 state.mode,
-                (state.corners, &state.corners_key),
-                &state.radius_keys,
+                (state.corners, &state.corners_key, &state.radius_keys),
                 state.merge_same_net,
                 &mut state.next_section_menu_hovered,
             )
@@ -2598,7 +2596,7 @@ pub(super) fn paint(
                 );
             }
         }
-        for (layer, line, width) in committed.rounded.iter().filter(|(layer, ..)| !hidden.contains(layer)) {
+        for (_, line, width) in committed.rounded.iter().filter(|(layer, ..)| !hidden.contains(layer)) {
             let line: Vec<_> = line.iter().map(|at| camera.screen(*at, rect)).collect();
             for ends in line.windows(2) {
                 labels.cover_track([ends[0], ends[1]], width_px(camera, rect, *width));
@@ -2820,6 +2818,10 @@ impl DraftPaintGroups {
     }
 }
 
+/// The lines to draw for a range of segments of a route with rounded corners, each with the index of
+/// its first segment.
+type RoundedLines<'a> = dyn Fn(std::ops::Range<usize>) -> Vec<(usize, Vec<Pos2>)> + 'a;
+
 /// Paint one draft's clearance envelopes, copper segments and vias split cleanly across:
 /// (a) already-fixed segments (`draft.points`), (b) active-commit preview section(s), and
 /// (c) deferred/unplaced tail sections (rendered at reduced opacity when `dim_tail` is true).
@@ -2828,7 +2830,7 @@ impl DraftPaintGroups {
 #[allow(clippy::too_many_arguments)]
 fn paint_draft_groups(
     painter: &egui::Painter,
-    (path, rounded): (&[Pos2], Option<&dyn Fn(std::ops::Range<usize>) -> Vec<(usize, Vec<Pos2>)>>),
+    (path, rounded): (&[Pos2], Option<&RoundedLines>),
     layers: &[&str],
     changes: &[(usize, String)],
     fixed_points: usize,
@@ -2964,7 +2966,7 @@ pub(super) fn paint_draft(
         let via_width = width_px(camera, rect, state.via_diameter_nm);
         let via_drill = width_px(camera, rect, state.via_drill_nm);
         let dim_tail = painter.ctx().input(|input| input.modifiers.shift) || state.next_section_hovered || state.next_section_menu_hovered;
-        let lines = lines.as_ref().map(|lines| lines as &dyn Fn(std::ops::Range<usize>) -> Vec<(usize, Vec<Pos2>)>);
+        let lines = lines.as_ref().map(|lines| lines as &RoundedLines);
         paint_draft_groups(
             painter,
             (&path, lines),
