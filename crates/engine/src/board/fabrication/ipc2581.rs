@@ -527,7 +527,7 @@ impl BoardView<'_> {
         };
         let step = file_part(self.name());
         let lines = bom_lines(&rows);
-        let numbers = PartNumbers::new(lines);
+        let numbers = PartNumbers::new(lines, &mut findings);
         let has_bom = !rows.is_empty() || !sheet.components.is_empty();
         let bom_name = format!("{stem}-BOM");
 
@@ -624,8 +624,8 @@ struct PartNumbers<'a> {
 
 impl<'a> PartNumbers<'a> {
     /// Name each line by its MPN, or by its value and footprint without one. A name the format
-    /// cannot hold is changed, and a taken one gets a suffix.
-    fn new(lines: Vec<Vec<&'a BomRow>>) -> Self {
+    /// cannot hold is changed, and a taken one gets a suffix; both are added to `findings`.
+    fn new(lines: Vec<Vec<&'a BomRow>>, findings: &mut Vec<Value>) -> Self {
         let mut names = Names::default();
         let mut line_of = BTreeMap::new();
         let mut numbers = Vec::with_capacity(lines.len());
@@ -635,6 +635,10 @@ impl<'a> PartNumbers<'a> {
             let wanted = if cell("MPN").is_empty() { format!("{} {}", cell("Value"), cell("Footprint")) } else { cell("MPN").to_owned() };
             line_of.extend(line.iter().map(|row| (row.ordinal, index)));
             let number = names.allocate(wanted.trim(), "Part");
+            // A line without an MPN, value or footprint has no name of its own to change.
+            if !wanted.trim().is_empty() {
+                renamed(findings, "part", wanted.trim(), &number);
+            }
             numbers.push((number, line));
         }
         Self { lines: numbers, excluded: names.allocate("Not in the bill of materials", "Part"), line_of }
@@ -950,6 +954,24 @@ impl<'a> Sheet<'a> {
         if overall == 0 {
             note(findings, "unknown_board_thickness", 1, "The board has no finished thickness and is written with 0. Set it in Board Setup.".into());
         }
+        if let Some(minimum) = stackup.declared_minimum_thickness_nm {
+            note(
+                findings,
+                "minimum_thickness",
+                1,
+                format!("The declared minimum board thickness, {} mm, is not written. Send it with the order.", length(minimum)),
+            );
+        }
+        let masks: Vec<_> = [("top", &stackup.front_solder_mask), ("bottom", &stackup.back_solder_mask)]
+            .into_iter()
+            .filter_map(|(side, mask)| mask.as_ref().map(|_| side))
+            .collect();
+        note(
+            findings,
+            "solder_mask_build",
+            masks.len(),
+            format!("The thickness and material of the {} solder mask are not written. Send them with the order.", masks.join(" and ")),
+        );
     }
 
     /// Write the placed parts. Each has the ID of the bill of materials entry that lists it.
@@ -1135,10 +1157,15 @@ fn textual(xml: &mut Xml, name: &str, value: &str) {
 }
 
 impl Package<'_> {
-    /// Write the footprint as a package in its own axes, Y up: its body outline and its pins.
+    /// Write the footprint as a package in its own axes, Y up: its body outline and its pins. Pin
+    /// one is the pad the footprint's orientation names, else a pad numbered 1 or A1.
     fn write(&self, xml: &mut Xml) {
         let pads = &self.definition.pads;
-        let key = ["1", "A1"].into_iter().find(|key| pads.iter().any(|pad| pad.number == *key));
+        let mut names = Names::default();
+        let numbers: Vec<_> = pads.iter().map(|pad| names.allocate(&pad.number, "Pad")).collect();
+        let authored = self.definition.orientation.as_ref().and_then(|orientation| orientation.pin_1.as_deref());
+        let key =
+            authored.into_iter().chain(["1", "A1"]).find_map(|key| pads.iter().position(|pad| pad.number == key)).and_then(|at| numbers.get(at));
         let mut attributes = vec![("name", self.name.as_str()), ("type", "OTHER")];
         attributes.extend(key.map(|key| ("pinOne", key)));
         attributes.push(("pinOneOrientation", "OTHER"));
@@ -1149,11 +1176,9 @@ impl Package<'_> {
         xml.close();
         xml.line_desc(0);
         xml.close();
-        let mut numbers = Names::default();
-        for pad in pads {
+        for (pad, number) in pads.iter().zip(&numbers) {
             let through = pad.drill_nm.is_some() || pad.plated_slot.is_some();
-            let number = numbers.allocate(&pad.number, "Pad");
-            xml.open("Pin", &[("number", &number), ("type", if through { "THRU" } else { "SURFACE" }), ("electricalType", "ELECTRICAL")]);
+            xml.open("Pin", &[("number", number), ("type", if through { "THRU" } else { "SURFACE" }), ("electricalType", "ELECTRICAL")]);
             if !pad.rotation.is_multiple_of(360) {
                 xml.empty("Xform", &[("rotation", &(pad.rotation % 360).to_string())]);
             }

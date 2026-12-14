@@ -169,16 +169,86 @@ fn placements_and_the_bom_agree_on_part_ids() {
         let document = Document::parse(text(&report)).unwrap();
         check_references(&document);
         let components = all(&document, "Component");
-        ["R1", "R2", "R3"].map(|reference| {
+        let parts = ["R1", "R2", "R3"].map(|reference| {
             let component = components.iter().find(|component| component.attribute("refDes") == Some(reference)).unwrap();
             component.attribute("part").unwrap().to_owned()
-        })
+        });
+        let findings = report["findings"].as_array().unwrap().iter().filter(|finding| finding["object"] == "part");
+        (parts, findings.map(|finding| ["name", "exported"].map(|key| finding[key].as_str().unwrap().to_owned())).collect::<Vec<_>>())
     };
-    let [first, second, third] = ids([("", false), ("", false), ("", false)]);
+    let ([first, second, third], renames) = ids([("", false), ("", false), ("", false)]);
+    assert!(renames.is_empty(), "{renames:?}");
     assert_ne!(first, second, "the packages differ");
     assert_eq!(second, third);
-    let [first, second, third] = ids([("AB:1", false), ("AB_1", false), ("", true)]);
+    let ([first, second, third], renames) = ids([("AB:1", false), ("AB_1", false), ("", true)]);
+    assert_eq!(renames, [["AB:1", first.as_str()], ["AB_1", second.as_str()]]);
     assert!(first != second && second != third && first != third, "{first} {second} {third}");
+}
+
+/// A pin whose outer lands are left out keeps its reference on the inner lands, while a pad stated
+/// as unconnected has none on any layer.
+#[test]
+fn inner_lands_keep_their_pin() {
+    use crate::board::padstack::{CopperOverride, CopperSelector, LayerFeature, PadStack};
+    let land = || (PadShape::Circle, 2_000_000, 2_000_000, 0, 0);
+    let pitch = Point { x_nm: 4_000_000, y_nm: 0 };
+    let at = Point { x_nm: 10_000_000, y_nm: 10_000_000 };
+    let mut s = footprint_fixture(&[land(), land()], (0, false), (Point { x_nm: 0, y_nm: 0 }, pitch), at, Some(0), None, &[]);
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(s.project.as_mut().unwrap()).board);
+    let definition = std::sync::Arc::make_mut(board.definitions.values_mut().next().unwrap());
+    let copper = [CopperSelector::Mounting, CopperSelector::Opposite].map(|layer| CopperOverride { layer, feature: LayerFeature::Omitted });
+    definition.pads[0].pad_stack = Some(Box::new(PadStack { copper: copper.into(), ..PadStack::default() }));
+    let pins = |session: &mut Session| {
+        let report = export(session);
+        let document = Document::parse(text(&report)).unwrap();
+        check_references(&document);
+        let drawn = all(&document, "Pad").into_iter().filter_map(|pad| pad.children().find(|child| child.has_tag_name((NAMESPACE, "PinRef"))));
+        ["1", "2"].map(|number| drawn.clone().filter(|pin| pin.attribute("pin") == Some(number)).count())
+    };
+    assert_eq!(pins(&mut s), [2, 4]);
+    let project = std::sync::Arc::make_mut(s.project.as_mut().unwrap());
+    let component = project.board.footprints()[0].component;
+    let board = std::sync::Arc::make_mut(&mut project.board);
+    let placement = board.footprints_mut().iter_mut().find(|footprint| footprint.component == component).unwrap();
+    placement.unconnected_pads = vec!["1".into()];
+    assert_eq!(pins(&mut s), [0, 4]);
+}
+
+/// Pin one is the pad the footprint names, and the pad numbered 1 without one.
+#[test]
+fn the_authored_pin_one_is_marked() {
+    let land = || (PadShape::Circle, 800_000, 800_000, 0, 0);
+    let pitch = Point { x_nm: 4_000_000, y_nm: 0 };
+    let at = Point { x_nm: 10_000_000, y_nm: 10_000_000 };
+    let mut s = footprint_fixture(&[land(), land()], (0, false), (Point { x_nm: 0, y_nm: 0 }, pitch), at, None, None, &[]);
+    let pin_one = |session: &mut Session| {
+        let report = export(session);
+        all(&Document::parse(text(&report)).unwrap(), "Package")[0].attribute("pinOne").unwrap().to_owned()
+    };
+    assert_eq!(pin_one(&mut s), "1");
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(s.project.as_mut().unwrap()).board);
+    std::sync::Arc::make_mut(board.definitions.values_mut().next().unwrap()).orientation =
+        Some(crate::board::definition::Orientation { polarized: true, pin_1: Some("2".into()), zero: None });
+    assert_eq!(pin_one(&mut s), "2");
+}
+
+/// Stackup requirements the file cannot state are reported.
+#[test]
+fn unwritten_stackup_requirements_are_reported() {
+    let mut s = round_trip_fixture().unwrap();
+    let kinds = |report: &Value| -> Vec<_> {
+        let wanted = |finding: &&Value| finding["kind"] == "minimum_thickness" || finding["kind"] == "solder_mask_build";
+        report["findings"].as_array().unwrap().iter().filter(wanted).map(|finding| (finding["kind"].clone(), finding["count"].clone())).collect()
+    };
+    assert_eq!(kinds(&export(&mut s)), []);
+    let mut setup = s.inspect()["project"]["board"]["setup"].clone();
+    setup["stackup"]["declared_minimum_thickness_nm"] = json!(1_500_000);
+    setup["stackup"]["back_solder_mask"] = json!({"thickness_nm":20_000,"dk_millionths":3_500_000});
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":s.revision()})).unwrap();
+    let report = export(&mut s);
+    assert_eq!(kinds(&report), [(json!("minimum_thickness"), json!(1)), (json!("solder_mask_build"), json!(1))]);
+    let messages = report["findings"].to_string();
+    assert!(messages.contains("1.500000 mm") && messages.contains("the bottom solder mask"), "{messages}");
 }
 
 /// Plated and non-plated holes keep their position and size, and unknown stackup thicknesses are

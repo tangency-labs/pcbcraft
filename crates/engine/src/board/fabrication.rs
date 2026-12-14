@@ -1189,8 +1189,12 @@ impl BoardView<'_> {
                 // part pins on outer copper, not inner plated lands (§5.6.14). The pad-derived
                 // mask opening does not shrink the mounting-side copper land (CuDef).
                 let function = if pad.through_hole { ApertureFunction::ThroughHolePad } else { ApertureFunction::SmdPad };
-                let pin = outer.then_some(if *has_pin { pad.number.as_str() } else { "" });
+                let number = if *has_pin { pad.number.as_str() } else { "" };
+                let pin = outer.then_some(number);
                 gerber.object(Object { net: Some(net), component: reference.as_ref().map(|reference| (reference.as_ref(), pin)) }, |gerber| {
+                    if let Some(record) = &mut gerber.record {
+                        record.set_pin(number);
+                    }
                     gerber.pad(&land, *placed_cardinal && land.cardinal, function)
                 })?;
             }

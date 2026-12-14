@@ -14,12 +14,14 @@ use crate::{
 };
 use uuid::Uuid;
 
-/// What a drawn shape belongs to, as the Gerber object attributes state it.
+/// What a drawn shape belongs to, as the Gerber object attributes state it. The pin of an inner
+/// land is kept too, although the Gerber layer leaves it out.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Owner {
     /// `Some("")` is copper on no net; `None` leaves the net unstated.
     pub(super) net: Option<String>,
-    /// A component reference and, on outer copper, its pin number.
+    /// A component reference and the pin number of a pad. An empty pin is a pad stated as
+    /// unconnected.
     pub(super) component: Option<(String, Option<String>)>,
 }
 
@@ -82,6 +84,13 @@ pub(super) struct Record {
 }
 
 impl Record {
+    /// State the pin of the component the current owner names. Does nothing without a component.
+    pub(super) fn set_pin(&mut self, pin: &str) {
+        if let Some((_, stated)) = &mut self.owner.component {
+            *stated = Some(pin.to_owned());
+        }
+    }
+
     /// Add one shape drawn for the current owner.
     pub(super) fn push(&mut self, function: Option<ApertureFunction>, ink: Ink) {
         self.items.push(Item { function, owner: self.owner.clone(), ink });
