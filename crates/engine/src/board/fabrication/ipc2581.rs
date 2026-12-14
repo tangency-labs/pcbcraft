@@ -25,8 +25,8 @@ use crate::{
     board::{
         Footprint,
         assembly::{self, BomRow, Tables},
-        definition::{FootprintDefinition, GraphicPurpose, PadShape},
-        materials::{Construction, MaterialRef},
+        definition::{FootprintDefinition, GraphicPurpose, Key, PadShape},
+        materials::{Construction, Material, MaterialRef},
         origin::Frame,
         setup::{BoardSetup, CopperRole, LayerPurpose, Side, Stratum, ThicknessBasis},
         slot::ResolvedPlatedSlot,
@@ -530,7 +530,8 @@ impl BoardView<'_> {
             None => format!("{}-{}", file_part(&project.name), file_part(self.name())),
         };
         let step = file_part(self.name());
-        let lines = bom_lines(&rows);
+        let packages = project.effective_package_assignments().into_iter().map(|(part, assignment)| (part, assignment.key())).collect();
+        let lines = bom_lines(&rows, &packages);
         let numbers = PartNumbers::new(lines, &mut findings);
         let has_bom = !rows.is_empty() || !sheet.components.is_empty();
         let bom_name = format!("{stem}-BOM");
@@ -602,12 +603,13 @@ impl BoardView<'_> {
     }
 }
 
-/// BOM rows that order the same part, in row order.
-fn bom_lines(rows: &[BomRow]) -> Vec<Vec<&BomRow>> {
+/// BOM rows that order the same part, in row order. Rows with the same cells but different
+/// `packages` stay apart: two footprints can share a name, and each line states one pin count.
+fn bom_lines<'r>(rows: &'r [BomRow], packages: &BTreeMap<u64, Key>) -> Vec<Vec<&'r BomRow>> {
     let mut lines: Vec<Vec<&BomRow>> = Vec::new();
     let mut index = BTreeMap::new();
     for row in rows {
-        let line = *index.entry(&row.cells).or_insert_with(|| {
+        let line = *index.entry((&row.cells, packages.get(&row.ordinal))).or_insert_with(|| {
             lines.push(Vec::new());
             lines.len() - 1
         });
@@ -962,6 +964,16 @@ impl<'a> Sheet<'a> {
                 format!("The declared minimum board thickness, {} mm, is not written. Send it with the order.", length(minimum)),
             );
         }
+        let characterized = characterized_materials(setup);
+        note(
+            findings,
+            "material_properties",
+            characterized.len(),
+            format!(
+                "The recorded properties of {}, such as Dk, Df and Tg, are not written. Send them with the order.",
+                characterized.iter().map(|material| material.name.as_str()).collect::<Vec<_>>().join(", ")
+            ),
+        );
         let masks: Vec<_> = [("top", &stackup.front_solder_mask), ("bottom", &stackup.back_solder_mask)]
             .into_iter()
             .filter_map(|(side, mask)| mask.as_ref().map(|_| side))
@@ -1159,14 +1171,16 @@ fn stated_facts(setup: &BoardSetup, stratum: &Stratum) -> (&'static str, Vec<Str
         Stratum::Copper { base_copper, thickness_basis, .. } => {
             let foil = base_copper.and_then(|foil| foil.thickness_nm).map(|nm| format!("Base foil thickness {}", short(nm)));
             let least = (*thickness_basis == Some(ThicknessBasis::Minimum)).then(|| "The finished thickness is a minimum".to_owned());
-            return ("INSTRUCTION", foil.into_iter().chain(least).collect());
+            let weight = base_copper.and_then(|foil| foil.weight_milli_oz);
+            let weight = weight.map(|weight| format!("Base foil weight {} oz/ft²", trimmed(&format!("{}.{:03}", weight / 1000, weight % 1000))));
+            return ("INSTRUCTION", foil.into_iter().chain(weight).chain(least).collect());
         }
         Stratum::Dielectric { material, construction, .. } => (construction, material.clone()),
     };
     let named = |wanted: &Option<MaterialRef>| {
         let known = setup.materials().iter().find(|known| Some(known.reference()) == *wanted)?;
         Some(
-            [Some(&known.name), known.manufacturer.as_ref(), known.product.as_ref()]
+            [Some(&known.name), known.family.as_ref(), known.manufacturer.as_ref(), known.product.as_ref()]
                 .into_iter()
                 .flatten()
                 .map(String::as_str)
@@ -1190,6 +1204,31 @@ fn stated_facts(setup: &BoardSetup, stratum: &Stratum) -> (&'static str, Vec<Str
             .collect(),
     };
     ("MATERIAL", label.into_iter().chain(built).filter(|fact| !fact.is_empty()).collect())
+}
+
+/// The materials of the stackup's cores and plies with recorded properties. Each value is valid
+/// for its own frequency, axis or temperature, so none is written as a plain value.
+fn characterized_materials(setup: &BoardSetup) -> Vec<&Material> {
+    let used: Vec<_> = setup
+        .stackup()
+        .strata
+        .iter()
+        .filter_map(|stratum| if let Stratum::Dielectric { construction, .. } = stratum { construction.as_ref() } else { None })
+        .flat_map(|construction| match construction {
+            Construction::Core { material, .. } => vec![material],
+            Construction::Prepreg { plies } => plies.iter().map(|ply| &ply.material).collect(),
+        })
+        .filter_map(Option::as_ref)
+        .collect();
+    let recorded = |material: &&Material| {
+        !(material.tg.is_empty()
+            && material.dielectric.is_empty()
+            && material.thermal_conductivity.is_empty()
+            && material.cte.is_empty()
+            && material.dielectric_strength.is_empty()
+            && material.cti.is_empty())
+    };
+    setup.materials().iter().filter(|material| used.contains(&&material.reference())).filter(recorded).collect()
 }
 
 /// The stated tolerance on a stratum's thickness.

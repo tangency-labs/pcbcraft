@@ -185,6 +185,31 @@ fn placements_and_the_bom_agree_on_part_ids() {
     assert!(first != second && second != third && first != third, "{first} {second} {third}");
 }
 
+/// Parts whose different footprints share a name get a line each, with their own pin count.
+#[test]
+fn footprints_that_share_a_name_are_ordered_apart() {
+    let mut s = round_trip_fixture().unwrap();
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    for (index, symbol) in symbols.iter().enumerate() {
+        let fields = json!({"symbol":symbol,"reference":format!("R{}", index + 1),"value":"10k","metadata":crate::schematic::fields::Metadata::default(),"expected_revision":s.revision()});
+        s.apply(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
+    }
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(s.project.as_mut().unwrap()).board);
+    for definition in board.definitions.values_mut() {
+        std::sync::Arc::make_mut(definition).name = "Connector".into();
+    }
+    let report = export(&mut s);
+    let document = Document::parse(text(&report)).unwrap();
+    check_references(&document);
+    let lines: Vec<_> = all(&document, "BomItem")
+        .into_iter()
+        .map(|item| {
+            all(&document, "RefDes").into_iter().filter(|part| part.parent() == Some(item)).filter_map(|part| part.attribute("name")).collect()
+        })
+        .collect::<Vec<Vec<_>>>();
+    assert_eq!(lines, [vec!["R1"], vec!["R2", "R3"]]);
+}
+
 /// A pin whose outer lands are left out keeps its reference on the inner lands, while a pad stated
 /// as unconnected has none on any layer.
 #[test]
@@ -255,7 +280,8 @@ fn fitting_does_not_follow_the_bom_exclusion() {
 fn construction_details_are_written() {
     let mut s = round_trip_fixture().unwrap();
     let mut setup = s.inspect()["project"]["board"]["setup"].clone();
-    setup["materials"] = json!([{"id":uuid::Uuid::from_u128(7),"revision":1,"name":"Bond sheet","manufacturer":"Example"}]);
+    setup["materials"] = json!([{"id":uuid::Uuid::from_u128(7),"revision":1,"name":"Bond sheet","manufacturer":"Example",
+        "dielectric":[{"dk_millionths":4_200_000,"frequency_hz":1_000_000_000,"basis":"typical","source":{"document":"Data sheet"}}]}]);
     let material = json!({"id":uuid::Uuid::from_u128(7),"revision":1});
     let ply = |id: u128| json!({"id":uuid::Uuid::from_u128(id)});
     let mut known = ply(8);
@@ -265,7 +291,7 @@ fn construction_details_are_written() {
         known[key] = value;
     }
     let strata = setup["stackup"]["strata"].as_array_mut().unwrap();
-    strata[0]["base_copper"] = json!({"thickness_nm":18_000});
+    strata[0]["base_copper"] = json!({"thickness_nm":18_000,"weight_milli_oz":500});
     (strata[0]["thickness_nm"], strata[0]["thickness_basis"]) = (json!(35_000), json!("minimum"));
     strata[1]["construction"] = json!({"kind":"prepreg","plies":[known, ply(9)]});
     s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":s.revision()})).unwrap();
@@ -277,6 +303,7 @@ fn construction_details_are_written() {
         texts,
         [
             "Base foil thickness 0.018 mm",
+            "Base foil weight 0.5 oz/ft²",
             "The finished thickness is a minimum",
             "Ply 1: Bond sheet, Example, glass 1080, resin 62.5%, 0.075 mm",
             "Ply 2: not specified"
@@ -284,6 +311,8 @@ fn construction_details_are_written() {
     );
     let loose = report["findings"].as_array().unwrap().iter().find(|finding| finding["kind"] == "unknown_tolerance").unwrap();
     assert_eq!(loose["count"], 1);
+    let properties = report["findings"].as_array().unwrap().iter().find(|finding| finding["kind"] == "material_properties").unwrap();
+    assert!(properties["message"].as_str().unwrap().contains("Bond sheet"), "{properties}");
 }
 
 /// Stackup requirements the file cannot state are reported.
