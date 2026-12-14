@@ -1581,10 +1581,11 @@ impl PcbApp {
     }
 
     /// Whether the panes' navigation bars are blocked: Home, a pending project action, a dialog
-    /// or the modal Parts browser owns input. A dialog drawn only in another window leaves this
-    /// one enabled, so the bars check it here as the project canvases do.
+    /// other than Preferences, or the modal Parts browser owns input. Preferences is not modal,
+    /// so the bars stay usable beside it, while the project canvases still take input only with
+    /// no dialog open. A dialog drawn only in another window leaves this one enabled.
     pub(super) fn navigation_blocked(&self) -> bool {
-        self.home || self.project_action_pending() || !matches!(self.dialog, Dialog::None) || self.parts.is_modal()
+        self.home || self.project_action_pending() || !matches!(self.dialog, Dialog::None | Dialog::Preferences(_)) || self.parts.is_modal()
     }
 
     /// Note a workspace pane's navigation bar so a press on it next frame leaves focus alone.
@@ -1920,6 +1921,8 @@ impl PcbApp {
         };
         #[cfg(not(target_arch = "wasm32"))]
         let mut reference_focus = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut compare_focus = None;
         if board && let Some((panels, _)) = board_panel {
             use crate::workspace_panels::{FILTERS, ROUTER, follow, on_side};
             use pcbcraft_chrome::workspace::panels::Position;
@@ -1963,6 +1966,11 @@ impl PcbApp {
                     self.repaint_editors(ui.ctx());
                 }
                 covered.push(self.views.active.board.reference_check.rect);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.views.active.board.compare.open {
+                compare_focus = self.compare_card(ui, drc_area).map(|bounds| (self.views.active.id(), bounds));
+                covered.extend(self.views.active.board.compare.rect);
             }
 
             if self.views.active.board.voltage_drop.open {
@@ -2145,6 +2153,13 @@ impl PcbApp {
                         && let Some(view) = self.views.view_mut(id)
                     {
                         let bounds = crate::board_canvas::reference_range_rect(&view.camera, Rect::ZERO, bounds_nm);
+                        view.camera.frame_bounds(bounds);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some((owner, bounds)) = compare_focus
+                        && owner == id
+                        && let Some(view) = self.views.view_mut(id)
+                    {
                         view.camera.frame_bounds(bounds);
                     }
                     self.board_pane(ui, id);
@@ -2349,7 +2364,7 @@ impl PcbApp {
         if let Some(pick) = catalog_pick {
             match pick {
                 crate::parts_browser::Pick::Filters => {
-                    self.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_libraries(self.preferences.clone()));
+                    self.open_preferences_with(crate::preferences::PreferencesWindow::at_libraries);
                 }
                 crate::parts_browser::Pick::Place(placement) => self.begin_template(placement),
                 crate::parts_browser::Pick::Unit { definition, component, unit, value } => {

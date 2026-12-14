@@ -42,6 +42,8 @@
 - Core-resolved physical pad-layer membership with per-layer copper rendering, editable
   copper/technical layer swatches, ribbon color patches, keyboard layer navigation and a local
   palette shared across views.
+- Built-in and personal [view presets](../pcb/view-presets.md) that set a view's layer visibility,
+  overlays, selection filters and active layer on any board.
 - Layer-addressed Board Outline lines and rectangles with canvas creation, selection,
   vertex/whole-graphic movement and deletion, shared GUI/live/headless MCP transactions, undo,
   stable folder/archive persistence, layer visibility and Fit.
@@ -53,7 +55,8 @@
   It can displace through vias, preserves spacing by default and can merge same-net copper.
 - A route retains its starting net through vertices and vias and refuses foreign-net adoption
   from unconnected pads. Routes, `pcb.add_tracks` and `pcb.add_via` refuse new tracks and vias
-  inside a footprint rule area that forbids them on that layer. Layer-colored previews remain stable during background preparation and
+  inside a footprint rule area that forbids them on that layer. An area can
+  [allow the nets of some pads](../libraries/footprint-schema-v14.md#allow-the-nets-of-some-pads). Layer-colored previews remain stable during background preparation and
   show a clearance halo and pointer-following crosshair. Held Ctrl overrides proximity-based grid
   snapping, which also recognizes pads, track ends and vias.
 - V places a through via with an explicit diameter and drill and switches the routing layer.
@@ -93,6 +96,8 @@
   With [Keep layout](../pcb/placement-dimensions.md#keep-layout) (Place › Keep layout or
   `pcb.set_dimension_follow`), a quarter turn turns the whole dimension-connected group rigidly
   with its driving dimensions; board format 90 stores the setting.
+- Select matching… in the canvas menu and `pcb.find_matching_objects` find the tracks, arcs, vias
+  or footprints that [share chosen properties](../pcb/select-matching.md) with one object.
 - Modify › Merge Tracks and `pcb.merge_tracks` merge collinear and stacked duplicate segments with
   free shared ends in one undo step.
 - `pcb.replace_track_path` replaces one connected run of segments with a new path between the
@@ -109,7 +114,8 @@
   clearance to resolved pad contours, width, annular ring, optional hole-to-hole and
   hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), an optional
   minimum [solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) between same-side mask
-  openings, unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
+  openings, optional limits on [parallel runs](../pcb/board-rules.md#parallel-runs) of two nets,
+  unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
   per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
   nets, from the accepted ratsnest, read-only, so
@@ -185,6 +191,9 @@
   `pcb.align_footprints` align or distribute footprints, with
   [exact origin pitch](../pcb/set-pitch-distribution.md) and
   [fixed-reference alignment](../pcb/align-to-reference-footprint.md) available through MCP.
+  **Swap Parts** and `pcb.swap_footprints` exchange the position, rotation and side of two.
+- **Arrange on Circle…** and `pcb.arrange_on_circle` place footprints at even angles around a
+  point and can turn them to face it ([details](../pcb/arrange-on-circle.md)).
 - `pcb.place_near_pad` places a footprint next to a named pad of another footprint, with a
   courtyard gap and orientation, and refuses a spot that is blocked or off the board
   ([placing next to a pad](../automation/board-commands.md#placing-a-footprint-next-to-a-pad)).
@@ -330,11 +339,11 @@
 
 ## Implementation notes
 
-The engine can [compare board objects by UUID](../pcb/board-object-diff.md) across two
-revisions of the same board. The Rust API returns a bounded JSON-serializable
-report for authored tracks, vias, drawings and zone outlines; boards with
-circular arc tracks or via teardrops are refused. There is no file
-comparison command, connectivity or rule analysis, or visual overlay yet.
+**Analyze → Reports → Compare** and headless MCP [compare the board with an earlier copy of the project](../pcb/board-object-diff.md).
+The card marks the changes on the canvas and lists them. `file.compare_board` lists added, removed and changed tracks, arcs, vias, teardrops,
+drawings, zone outlines and placements, and names other board data that differs.
+A Git commit cannot be chosen yet
+([#1457](https://github.com/tangency-labs/pcbcraft/issues/1457)).
 
 The physical stack also exposes [derived and named layer groups](../pcb/board-materials.md#layer-groups).
 Physical stackup stages copper roles and named memberships; `pcb.inspect_layer_groups`

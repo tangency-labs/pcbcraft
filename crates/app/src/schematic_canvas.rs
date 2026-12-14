@@ -5,6 +5,8 @@ mod overlaps;
 pub(crate) use overlaps::Cache as OverlapCache;
 mod selection;
 mod sheet;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod snapshot;
 mod tool_menu;
 pub(crate) use tool_menu::Action as ToolAction;
 mod thumbnail;
@@ -316,6 +318,7 @@ pub(crate) enum SymbolAction {
     Mirror(pcbcraft_engine::schematic::MirrorAxis),
     EditFields,
     AssignFootprint,
+    LabelPins,
     Delete,
 }
 
@@ -1187,6 +1190,7 @@ pub(crate) fn show(
                 ),
                 ("Edit Fields…", ToolIcon::Settings, edit_key.as_str(), SymbolAction::EditFields),
                 ("Assign Footprint…", ToolIcon::Footprint, "", SymbolAction::AssignFootprint),
+                ("Label Pins…", ToolIcon::NetLabel, "", SymbolAction::LabelPins),
                 ("Delete", ToolIcon::Delete, "Del", SymbolAction::Delete),
             ];
             rows.into_iter().find_map(|(label, icon, key, action)| {
@@ -1765,6 +1769,9 @@ fn body(definition: &pcbcraft_engine::schematic::SymbolUnit, turns: u8, mirrored
 /// turned with the symbol. Background-filled library graphics take the shared symbol-body
 /// colour. `background` is the colour of the surface under the symbol (see [`surface_at`]);
 /// lettering anchored on one of the symbol's Solid fills is drawn in it, so it stays readable.
+/// `graphics` are in library coordinates and get their pose here: native lettering is posed as a
+/// whole ([`pcbcraft_engine::library_graphics::Graphic::in_pose`]), while plain text stays
+/// horizontal and only its anchor and alignment follow the symbol.
 /// Part instance fields are drawn separately so their layout never changes the body or pins.
 #[allow(clippy::too_many_arguments)]
 fn paint_symbol(

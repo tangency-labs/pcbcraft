@@ -372,7 +372,9 @@ field is still refused. Saved records never contain them.
 
 ## Footprint moves and dragged tracks
 
-`pcb.set_footprint_transform`, `pcb.place_near_pad` and `pcb.align_footprints` carry the ends of tracks
+`pcb.set_footprint_transform`, `pcb.place_near_pad`, `pcb.align_footprints`,
+`pcb.swap_footprints` and
+[`pcb.arrange_on_circle`](../pcb/arrange-on-circle.md#through-mcp) carry the ends of tracks
 that sit on a moved pad on the track's layer; the rest of each track stretches
 (see [align to a reference footprint](../pcb/align-to-reference-footprint.md)).
 Their result names those tracks in `dragged_tracks`, taken from the same pass
@@ -421,11 +423,12 @@ changes nothing reports `count: 0`.
 With the default `inspect: true`, `dragged_tracks` and `courtyard_overlaps` are
 added beside the project inspection. With `inspect: false` the result is only
 `revision`, `dragged_tracks` and `courtyard_overlaps`, plus `placement` for
-`pcb.place_near_pad`. Undo restores the tracks with the footprints in one step.
+`pcb.place_near_pad` and `pcb.arrange_on_circle`. Undo restores the tracks with
+the footprints in one step.
 
-For `pcb.set_footprint_transform` and `pcb.align_footprints`, `dry_run: true`
-plans the move and refuses it exactly as the edit would (a
-stale revision, a locked footprint or a new short), then returns `revision`,
+For `pcb.set_footprint_transform`, `pcb.align_footprints`, `pcb.swap_footprints` and
+`pcb.arrange_on_circle`, `dry_run: true` plans the move and refuses it exactly as
+the edit would (a stale revision, a locked footprint or a new short), then returns `revision`,
 `"dry_run": true`, `dragged_tracks` and `courtyard_overlaps` without the
 project inspection. The project, revision and Undo/Redo do not change.
 
