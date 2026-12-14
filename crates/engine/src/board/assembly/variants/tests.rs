@@ -1196,6 +1196,23 @@ mod substitution {
         assert!(base["rows"].to_string().contains("CRCW060310R0FKEA"), "{base}");
     }
 
+    /// The mass typed on the Base part is not the substitute's. The variant gives its own.
+    #[test]
+    fn a_substitute_needs_its_own_mass() {
+        const MASS: &str = "00000000-0000-4000-8000-00000000a551";
+        let (mut s, component) = fixture();
+        let symbol = s.project().unwrap().symbols()[0].id();
+        metadata(&mut s, &symbol, json!({MASS:{"name":"Mass","value":"2 mg"}}), &[]);
+        let alternative = request(&s, "resistor", Some("test-resistor-alt"));
+        substitute(&mut s, &component, alternative).unwrap();
+        let mut part = |variant: Value| s.execute(crate::board::mass::BOARD_MASS, &json!({"variant":variant})).unwrap()["mass"]["parts"][0].clone();
+        assert_eq!(part(Value::Null)["mass_mg"]["value"], 2.);
+        assert_eq!(part(json!(LITE))["mass_mg"]["unavailable"], "The variant substitutes this part. Override its Mass field.");
+        set_overrides(&mut s, LITE, json!({component:{MASS:"3 mg"}}));
+        let reply = s.execute(crate::board::mass::BOARD_MASS, &json!({"variant":LITE})).unwrap();
+        assert_eq!(reply["mass"]["parts"][0]["mass_mg"]["value"], 3.);
+    }
+
     /// A substituted row orders the substitute: its manufacturer and MPN replace Base's, even
     /// when Base's MPN text was edited, and a substitute without a manufacturer record lists
     /// none. Base keeps its edited MPN; explicit overrides still win.

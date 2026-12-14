@@ -698,6 +698,7 @@ fn board_cases(coverage: &mut Coverage) {
     // Before any footprints are placed, the board has a well-defined empty accepted netlist.
     coverage.run(&s, &[("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true}))]);
     coverage.run(&s, &[("pcb.board_statistics", Payload("statistics"), json!({"board":board,"format":"csv"}))]);
+    coverage.run(&s, &[("pcb.board_mass", Payload("mass"), json!({"board":board,"laminate_density_kg_m3":1900}))]);
     let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
     let outline = &layers.iter().find(|l| l["purpose"] == "outline").unwrap()["id"];
     let copper = &layers.iter().find(|l| l["purpose"] == "copper").unwrap()["id"];
