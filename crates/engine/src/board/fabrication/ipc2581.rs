@@ -284,6 +284,11 @@ impl Xml {
         match aperture {
             Aperture::Circle(diameter) => self.empty("Circle", &[("diameter", &length(*diameter))]),
             Aperture::Rectangle(width, height) => sized(self, "RectCenter", *width, *height),
+            // The format only accepts an oval that is at least as wide as it is high.
+            Aperture::Obround(width, height) if height > width => {
+                let reach = height - width;
+                self.contour(&grown(&[(0, -reach / 2), (0, reach - reach / 2)], *width), &[], (0, 0));
+            }
             Aperture::Obround(width, height) => sized(self, "Oval", *width, *height),
             Aperture::Diamond(diameter) => {
                 let r = diameter / 2;
@@ -1143,7 +1148,9 @@ impl<'a> Sheet<'a> {
             findings,
             "copper_without_net",
             unnamed,
-            format!("{unnamed} tracks, vias and pours are written without a net: their net is ambiguous, or the board has circular tracks."),
+            format!(
+                "{unnamed} copper features are written without a net, counting a via once on each layer: the net is ambiguous, or the board has circular tracks."
+            ),
         );
         let protected =
             self.view.vias().iter().filter(|via| !matches!(self.view.via_protection(via), None | Some(ViaProtection::FilledCapped))).count();
@@ -1152,6 +1159,14 @@ impl<'a> Sheet<'a> {
             "via_protection",
             protected,
             format!("The protection of {protected} vias is drawn in the solder mask but not stated. Send the via protection schedule too."),
+        );
+        let marked = self.view.vias().iter().filter(|via| !via.test_points.is_empty()).count()
+            + self.view.project().board.footprints().iter().map(|footprint| footprint.test_points.len()).sum::<usize>();
+        note(
+            findings,
+            "test_points",
+            marked,
+            format!("{marked} pads and vias are marked as test points, which the file does not say. Send them separately."),
         );
         let machined = self.view.machined_recesses_for(None).count();
         note(
@@ -1271,11 +1286,15 @@ impl Package<'_> {
         for (pad, number) in pads.iter().zip(&numbers) {
             let through = pad.drill_nm.is_some() || pad.plated_slot.is_some();
             xml.open("Pin", &[("number", number), ("type", if through { "THRU" } else { "SURFACE" }), ("electricalType", "ELECTRICAL")]);
-            if !pad.rotation.is_multiple_of(360) {
-                xml.empty("Xform", &[("rotation", &(pad.rotation % 360).to_string())]);
+            // A high oval is written as a wide one turned by 90 degrees, as the format asks.
+            let turned = pad.shape == PadShape::Oval && pad.height_nm > pad.width_nm;
+            let rotation = (pad.rotation + if turned { 90 } else { 0 }) % 360;
+            if rotation != 0 {
+                xml.empty("Xform", &[("rotation", &rotation.to_string())]);
             }
             xml.location((pad.center.x_nm, -pad.center.y_nm));
-            let size = [("width", length(pad.width_nm)), ("height", length(pad.height_nm))];
+            let [width_nm, height_nm] = if turned { [pad.height_nm, pad.width_nm] } else { [pad.width_nm, pad.height_nm] };
+            let size = [("width", length(width_nm)), ("height", length(height_nm))];
             let size = [(size[0].0, size[0].1.as_str()), (size[1].0, size[1].1.as_str())];
             match pad.shape {
                 PadShape::Circle => xml.empty("Circle", &[("diameter", size[0].1)]),

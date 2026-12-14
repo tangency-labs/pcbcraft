@@ -645,7 +645,7 @@ the same board, and keeps its reply with `inspect: false`; see
 layers, stackup, copper, mask, paste, legend, holes, nets, placements and BOM,
 for Base or the assembly variant `variant` names. It is refused where the Gerber
 or BOM export is, edits nothing and lists what the file renames or leaves out in
-`findings`; see [IPC-2581 export](manufacturing/ipc-2581.md).
+`findings`. Save the returned `contents` under its `name`; see [IPC-2581 export](manufacturing/ipc-2581.md).
 
 `pcb.check_capability` checks the board against the limits of a fabrication profile, without
 using or changing the board's rules; see

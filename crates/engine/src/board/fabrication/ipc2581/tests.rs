@@ -234,6 +234,32 @@ fn inner_lands_keep_their_pin() {
     assert_eq!(["1", "2", "3"].map(pins), [2, 4, 0]);
 }
 
+/// The format only accepts an oval at least as wide as it is high: a higher pad is a contour on the
+/// board and a turned oval in its package. A marked pad is reported.
+#[test]
+fn high_ovals_and_test_points() {
+    let oval = |width_nm, height_nm| (PadShape::Oval, width_nm, height_nm, 0, 0);
+    let pitch = Point { x_nm: 4_000_000, y_nm: 0 };
+    let at = Point { x_nm: 10_000_000, y_nm: 10_000_000 };
+    let mut s =
+        footprint_fixture(&[oval(400_003, 800_001), oval(800_001, 400_003)], (0, false), (Point { x_nm: 0, y_nm: 0 }, pitch), at, None, None, &[]);
+    let report = export(&mut s);
+    assert!(!report["findings"].to_string().contains("\"test_points\""));
+    let document = Document::parse(text(&report)).unwrap();
+    let ovals = all(&document, "Oval");
+    assert!(!ovals.is_empty() && ovals.iter().all(|oval| number(*oval, "width") >= number(*oval, "height")));
+    let pins: Vec<_> = all(&document, "Pin").into_iter().map(|pin| child(pin, "Oval").attribute("width").unwrap()).collect();
+    assert_eq!(pins, ["0.800001", "0.800001"]);
+    let turned: Vec<_> = all(&document, "Pin").into_iter().map(|pin| pin.children().any(|child| child.has_tag_name((NAMESPACE, "Xform")))).collect();
+    assert_eq!(turned, [true, false]);
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(s.project.as_mut().unwrap()).board);
+    let flags = crate::board::test_points::Flags { assembly: Some(crate::board::test_points::Sides::Top), fabrication: None };
+    board.footprints.first_mut().unwrap().test_points.insert("1".into(), flags);
+    let report = export(&mut s);
+    let marked = report["findings"].as_array().unwrap().iter().find(|finding| finding["kind"] == "test_points").unwrap();
+    assert_eq!(marked["count"], 1);
+}
+
 /// Pin one is the pad the footprint names, and the pad numbered 1 without one.
 #[test]
 fn the_authored_pin_one_is_marked() {
