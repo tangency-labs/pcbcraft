@@ -204,7 +204,9 @@ impl Project {
 
     /// Report each unmarked free end separately. Marking an end suppresses only that warning;
     /// actual pin connectivity and other ERC/DRC rules remain authoritative.
-    pub(super) fn check_wire_no_connects(&self, report: &mut Report) {
+    /// Findings `screen` covers are left out.
+    pub(super) fn check_wire_no_connects(&self, report: &mut Report, screen: &mut Screen) {
+        let graph = self.borrowed_electrical_connectivity();
         for sheet in self.sheets() {
             let Some(view) = self.for_sheet(sheet.target) else { continue };
             let degree = view.wire_end_degrees();
@@ -240,16 +242,19 @@ impl Project {
                     }
                 }
                 if let Some(rule) = rule {
+                    let key = format!("{rule}/{}", target.junction);
+                    let circuit = || {
+                        let net = graph.net_index_for_endpoint(WireEndpoint::Junction(id));
+                        net.map(|net| [graph.net_names(net).to_vec(), waivers::pins_on_net(self, graph, net)].concat()).unwrap_or_default()
+                    };
+                    let finding = WireFinding { key: key.clone(), rule, severity: if marked { "error" } else { "warning" }, target, appearance };
+                    if screen.covers(&key, None, circuit, || waivers::Finding::WireEnd(finding.clone())) {
+                        continue;
+                    }
                     report.total_findings += 1;
                     report.total_errors += usize::from(marked);
                     if report.findings.len() + report.wire_findings.len() < MAX_FINDINGS {
-                        report.wire_findings.push(WireFinding {
-                            key: format!("{rule}/{}", target.junction),
-                            rule,
-                            severity: if marked { "error" } else { "warning" },
-                            target,
-                            appearance,
-                        });
+                        report.wire_findings.push(finding);
                     }
                 }
             }

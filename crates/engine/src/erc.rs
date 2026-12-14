@@ -10,15 +10,18 @@
 //! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
 //! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
 //! The fourth compares part voltage ratings with declared net voltages ([`voltage_rating::check`]).
+//! A run leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]).
 
 use crate::{CommandError, Project, Session, buses, no_connect};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use waivers::{Screen, StaleWaiver, Waived};
 
 pub mod conflict_table;
 pub mod hierarchy_pairing;
 pub mod voltage_rating;
+pub mod waivers;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
@@ -32,13 +35,19 @@ pub struct Rule {
     pub id: &'static str,
     /// Plain label for reports and the editor.
     pub title: &'static str,
-    evaluate: fn(&Project, u64) -> RuleResult,
+    evaluate: fn(&Project, u64, &mut Screen) -> RuleResult,
 }
 
 impl Rule {
-    /// Evaluate only this rule on `project`, stamped with `revision`. Read-only.
+    /// Evaluate only this rule on `project`, stamped with `revision`, with every finding counted,
+    /// waived or not. Read-only.
     pub fn evaluate(&self, project: &Project, revision: u64) -> RuleResult {
-        (self.evaluate)(project, revision)
+        self.screened(project, revision, &mut Screen::default())
+    }
+
+    /// Evaluate this rule, leaving out the findings `screen` covers. Read-only.
+    pub(crate) fn screened(&self, project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+        (self.evaluate)(project, revision, screen)
     }
 }
 
@@ -64,23 +73,23 @@ pub fn rules() -> &'static [Rule] {
 }
 
 /// Reuse the existing focused evaluator; its report, keys and limits are unchanged.
-fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
-    RuleResult::NoConnectCheck(project.check_no_connects(revision))
+fn no_connect_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::NoConnectCheck(project.screen_no_connects(revision, screen))
 }
 
 /// Evaluate every sheet's buses and entries; the revision is stamped by the report.
-fn bus_rule(project: &Project, _revision: u64) -> RuleResult {
-    RuleResult::BusCheck(project.check_buses())
+fn bus_rule(project: &Project, _revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::BusCheck(project.check_buses(screen))
 }
 
 /// Report hierarchical labels on sheets without a parent placement across the project.
-fn hierarchy_pairing_rule(project: &Project, revision: u64) -> RuleResult {
-    RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision))
+fn hierarchy_pairing_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::HierarchyPairing(hierarchy_pairing::screen(project, revision, screen))
 }
 
 /// Compare the parts of every category with a rating rule.
-fn voltage_rating_rule(project: &Project, revision: u64) -> RuleResult {
-    RuleResult::VoltageRating(voltage_rating::check(project, revision))
+fn voltage_rating_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::VoltageRating(voltage_rating::screen(project, revision, screen))
 }
 
 /// The output of one rule, in that rule's existing result shape.
@@ -179,7 +188,14 @@ pub struct Report {
     pub project: uuid::Uuid,
     pub revision: u64,
     pub rules: Vec<RuleRun>,
+    /// Findings that count: those a waiver covers are only in `waived`.
     pub total_findings: usize,
+    /// Accepted findings with their reasons, in rule order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waived: Vec<Waived>,
+    /// Waivers whose finding changed or is gone.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_waivers: Vec<StaleWaiver>,
 }
 
 /// Whether a report describes the project as it is now.
@@ -225,17 +241,20 @@ impl Report {
     }
 }
 
-/// Evaluate every registered rule on `project`, stamped with `revision`. Read-only.
+/// Evaluate every registered rule on `project`, stamped with `revision`, and apply its waivers.
+/// Read-only.
 pub fn run(project: &Project, revision: u64) -> Report {
+    let mut screen = Screen::new(project.erc_waivers());
     let rules = RULES
         .iter()
         .map(|rule| {
-            let result = rule.evaluate(project, revision);
+            let result = rule.screened(project, revision, &mut screen);
             RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result }
         })
         .collect::<Vec<_>>();
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
-    Report { project: project.id(), revision, rules, total_findings }
+    let (waived, stale_waivers) = screen.finish();
+    Report { project: project.id(), revision, rules, total_findings, waived, stale_waivers }
 }
 
 impl Session {

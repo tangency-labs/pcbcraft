@@ -8,6 +8,7 @@
 
 mod rules;
 
+use super::waivers::{self, Screen};
 use crate::{
     PartInstance, Project, SheetTarget,
     library::parts::{FieldType, Quantity, Value, display_quantity},
@@ -249,6 +250,12 @@ fn compare(rating: i128, percent: u8, nets: &[(usize, &Chain)]) -> Result<Compar
 /// Compare every part whose category has a rating rule. Read-only, and without rules it does not
 /// look at any net.
 pub fn check(project: &Project, revision: u64) -> Report {
+    screen(project, revision, &mut Screen::default())
+}
+
+/// The same check, leaving out the findings `screen` covers. A covered part is neither over nor
+/// within its limit.
+pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> Report {
     let mut report = Report {
         project: project.id(),
         revision,
@@ -310,10 +317,18 @@ pub fn check(project: &Project, revision: u64) -> Report {
             Ok(comparison) if !comparison.over => report.total_within_limit += 1,
             Ok(comparison) => {
                 let error = comparison.applied > comparison.rating;
+                let found = || finding(project, part, rule, &comparison, error, comparison.nets.map(|net| graph.net_name(net)));
+                let circuit = || {
+                    let Finding { rating_volts, limit_volts, applied_volts, .. } = found();
+                    vec![rule.field.clone(), rating_volts, limit_volts, applied_volts]
+                };
+                if screen.covers(&finding_key(part), None, circuit, || waivers::Finding::VoltageRating(found())) {
+                    continue;
+                }
                 report.total_findings += 1;
                 report.total_errors += usize::from(error);
                 if report.findings.len() < MAX_LISTED {
-                    report.findings.push(finding(project, part, rule, &comparison, error, comparison.nets.map(|net| graph.net_name(net))));
+                    report.findings.push(found());
                 }
             }
             Err((reason, nets)) => {
@@ -338,6 +353,11 @@ pub fn check(project: &Project, revision: u64) -> Report {
     report
 }
 
+/// The stable key of a part's finding.
+fn finding_key(part: &PartInstance) -> String {
+    format!("{VOLTAGE_RATING_EXCEEDED}/{}", part.id())
+}
+
 /// Describe a part over its limit. Above the full rating the message names the rating, not the
 /// usable share of it.
 fn finding(project: &Project, part: &PartInstance, rule: &Rule, comparison: &Comparison, error: bool, nets: [String; 2]) -> Finding {
@@ -351,7 +371,7 @@ fn finding(project: &Project, part: &PartInstance, rule: &Rule, comparison: &Com
     };
     let message = format!("{reference}: {} between {} and {}, over {limit}", volts(comparison.applied), nets[0], nets[1]);
     Finding {
-        key: format!("{VOLTAGE_RATING_EXCEEDED}/{}", part.id()),
+        key: finding_key(part),
         rule: VOLTAGE_RATING_EXCEEDED,
         severity: if error { "error" } else { "warning" },
         part: part.id(),

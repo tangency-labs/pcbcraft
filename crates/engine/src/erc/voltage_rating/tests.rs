@@ -320,3 +320,23 @@ fn quanta_are_exact() {
     }
     assert_eq!(quanta(&"9".repeat(36)), None);
 }
+
+/// A waived part is neither over nor within its limit. A higher voltage counts it again.
+#[test]
+fn a_waiver_accepts_the_compared_voltages() {
+    let mut session = session();
+    let part = place(&mut session, "rated", 0, ["VCC", "GND"]);
+    declare(&mut session, "VCC", "5", "dc", Some("GND"));
+    apply(&mut session, SET, rules(50)).unwrap();
+    let key = report(&session).findings[0].key.clone();
+    assert_eq!(key, format!("{VOLTAGE_RATING_EXCEEDED}/{part}"));
+    apply(&mut session, erc::waivers::WAIVE, json!({"finding":{"key":key},"reason":"Short pulses only"})).unwrap();
+    let run = |session: &Session| erc::run(session.project().unwrap(), session.revision());
+    let waived = run(&session);
+    let ratings = waived.voltage_rating().unwrap();
+    assert_eq!((ratings.total_findings, ratings.total_within_limit, ratings.total_not_checked, waived.waived.len()), (0, 0, 0, 1));
+    declare(&mut session, "VCC", "6", "dc", Some("GND"));
+    let higher = run(&session);
+    assert_eq!((higher.voltage_rating().unwrap().total_findings, higher.waived.len()), (1, 0));
+    assert_eq!(higher.stale_waivers[0].status, erc::waivers::Stale::Changed);
+}

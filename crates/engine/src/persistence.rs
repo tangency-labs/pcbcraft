@@ -550,6 +550,9 @@ impl Encoder {
         if !project.simulation_setups.is_empty() {
             return Err("Simulation setups require split documents or a packed archive.".into());
         }
+        if !project.erc_waivers.is_empty() {
+            return Err("ERC waivers require split documents or a packed archive.".into());
+        }
         if !project.rating_rules.is_empty() {
             return Err("Voltage rating rules require split documents or a packed archive.".into());
         }
@@ -1192,6 +1195,7 @@ fn validate_with_hierarchy(
         units: Arc::new(units),
         page_reference_settings: None,
         rating_rules: Arc::default(),
+        erc_waivers: Arc::default(),
         page_references: Arc::default(),
         schematic_packages: Arc::default(),
         board: Arc::new(layout),

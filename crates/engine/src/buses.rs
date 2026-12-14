@@ -11,6 +11,7 @@
 //! or several members, or whose wire end touches several nets, is reported by inspection and by the electrical rules check, as are a
 //! bus without a label and a bus whose labels name different members.
 
+use crate::erc::waivers::{self, Screen};
 use crate::net_labels::{Style, bus};
 use crate::schematic::{GRID_NM, MirrorAxis, Point, WireEndpoint};
 use crate::*;
@@ -585,10 +586,15 @@ impl Project {
     }
 
     /// Evaluate the bus rule on every sheet in project order, then by bus group and entry
-    /// identity. Read-only.
-    pub(crate) fn check_buses(&self) -> Report {
+    /// identity, leaving out the findings `screen` covers. Read-only.
+    pub(crate) fn check_buses(&self, screen: &mut Screen) -> Report {
         let mut report = Report::default();
-        let mut add = |finding: Finding| {
+        // `carried` is the text a waiver depends on beside the names in the finding.
+        let mut add = |finding: Finding, carried: &dyn Fn() -> Vec<String>| {
+            let circuit = || [finding.names.as_slice(), &carried()].concat();
+            if screen.covers(&finding.key, Some(finding.sheet.sheet), circuit, || waivers::Finding::Bus(finding.clone())) {
+                return;
+            }
             report.total_findings += 1;
             report.total_errors += usize::from(finding.severity == "error");
             if report.findings.len() < MAX_FINDINGS {
@@ -613,12 +619,20 @@ impl Project {
                 let bus = &view.buses[first];
                 let object = bus.object_id();
                 let at = bus.points.first().copied().unwrap_or(Point { x_nm: 0, y_nm: 0 });
-                add(Finding { key: format!("{rule}/{object}"), rule, severity, sheet: sheet.target, object, at, names });
+                let labels = || {
+                    let labels = view.net_labels().iter().filter(|label| group.labels.contains(&label.object_id()));
+                    group.buses.iter().cloned().chain(labels.map(|label| label.name.clone())).collect()
+                };
+                add(Finding { key: format!("{rule}/{object}"), rule, severity, sheet: sheet.target, object, at, names }, &labels);
             }
             for entry in analysis.entries {
                 let Some((rule, severity)) = entry.status.finding() else { continue };
                 let at = if matches!(entry.status, EntryStatus::OffBus | EntryStatus::SeveralBuses) { entry.at } else { entry.wire_end };
-                add(Finding { key: format!("{rule}/{}", entry.id), rule, severity, sheet: sheet.target, object: entry.id, at, names: entry.names });
+                let members = || entry.group.and_then(|group| analysis.groups.get(group)).map(|group| group.members.clone()).unwrap_or_default();
+                add(
+                    Finding { key: format!("{rule}/{}", entry.id), rule, severity, sheet: sheet.target, object: entry.id, at, names: entry.names },
+                    &members,
+                );
             }
         }
         report
