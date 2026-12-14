@@ -75,6 +75,7 @@ mod issue_report;
 pub mod keymap;
 #[cfg(not(target_arch = "wasm32"))]
 mod kicad_import_ui;
+mod label_pins;
 mod launch_splash;
 mod library_editors;
 mod library_preview;
@@ -95,8 +96,11 @@ mod net_highlight;
 mod net_inspector;
 mod net_labels;
 mod no_connect;
+#[cfg(not(target_arch = "wasm32"))]
+mod offscreen;
 mod output_setup;
 mod pad_properties;
+mod page_references;
 mod pair_editor;
 mod part_documents;
 mod parts_browser;
@@ -121,6 +125,10 @@ mod requirement_input;
 mod ribbon;
 mod rule_diagram;
 mod schematic_canvas;
+#[cfg(not(target_arch = "wasm32"))]
+pub use board_canvas::snapshot as layout_snapshot;
+#[cfg(not(target_arch = "wasm32"))]
+pub use schematic_canvas::snapshot as sheet_snapshot;
 mod selection_filters;
 mod sheet_editing;
 mod sheet_graphics;
@@ -381,6 +389,8 @@ enum Dialog {
     WireCleanup(Box<wire_cleanup::Edit>),
     /// A search through schematic text with the changes it would make, before they are applied.
     ReplaceText(Box<replace_text::Edit>),
+    /// Labels for the pins of one symbol, reviewed before they are added.
+    LabelPins(Box<label_pins::Edit>),
     NetLabel(Box<net_labels::Edit>),
     Text(Box<sheet_text::Edit>),
     /// Chooses and pins a package independently of board placement.
@@ -545,6 +555,8 @@ pub struct PcbApp {
     preferences_cancel: Option<(Preferences, Preferences)>,
     /// The BOM table's last choices, restored when it opens again in this session.
     bom_table: assembly_export::Table,
+    /// A BOM file being chosen for the table's comparison.
+    bom_file: Option<assembly_export::FileJob>,
     #[cfg(not(target_arch = "wasm32"))]
     updater: desktop_update::Updater,
     /// Whether the Home page replaces the ribbon and canvas. The project stays open behind it.
@@ -1271,8 +1283,8 @@ impl PcbApp {
         project.symbols().iter().find(|symbol| symbol.id() == id).map(|symbol| project.reference(symbol))
     }
 
-    /// Rotate, delete, edit fields, open the symbol component's footprint chooser, or pick up a
-    /// symbol with its wires attached (Grab) or disconnected (DisconnectMove).
+    /// Rotate, delete, edit fields, open the symbol component's footprint chooser or the pin label
+    /// form, or pick up a symbol with its wires attached (Grab) or disconnected (DisconnectMove).
     /// Pickup stays view-only until a click commits it; deleting clears selection and failures show in status.
     fn edit_selected(&mut self, action: SymbolAction) {
         if self.views.active.workspace != Workspace::Schematic {
@@ -1304,6 +1316,7 @@ impl PcbApp {
                     self.select(Selection::default());
                 }
             }
+            SymbolAction::LabelPins => self.begin_label_pins(),
             SymbolAction::AssignFootprint => {
                 let component = self
                     .views
@@ -1523,6 +1536,7 @@ impl PcbApp {
                 Dialog::SelectMatching(edit) => self.views.owner(edit.source.view()),
                 Dialog::Code(edit) => self.views.owner(edit.source.view()),
                 Dialog::ReplaceText(edit) => self.views.owner(edit.source.view()),
+                Dialog::LabelPins(edit) => self.views.owner(edit.source.view()),
                 Dialog::ViewPreset(edit) => self.views.owner(edit.view),
                 _ => None,
             })
@@ -3627,6 +3641,7 @@ impl PcbApp {
             Dialog::MergeSheet(edit) => self.merge_sheet_dialog(ctx, edit),
             Dialog::WireCleanup(edit) => self.wire_cleanup_dialog(ctx, edit),
             Dialog::ReplaceText(edit) => self.replace_text_dialog(ctx, edit),
+            Dialog::LabelPins(edit) => self.label_pins_dialog(ctx, edit),
             Dialog::NetLabel(edit) => self.net_label_dialog(ctx, *edit),
             Dialog::Text(edit) => self.text_dialog(ctx, *edit),
             Dialog::SaveChanges(then) => self.save_changes_dialog(ctx, then),

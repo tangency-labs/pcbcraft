@@ -114,7 +114,8 @@
   clearance to resolved pad contours, width, annular ring, optional hole-to-hole and
   hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), an optional
   minimum [solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) between same-side mask
-  openings, unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
+  openings, optional limits on [parallel runs](../pcb/board-rules.md#parallel-runs) of two nets,
+  unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
   per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
   nets, from the accepted ratsnest, read-only, so
@@ -190,6 +191,7 @@
   `pcb.align_footprints` align or distribute footprints, with
   [exact origin pitch](../pcb/set-pitch-distribution.md) and
   [fixed-reference alignment](../pcb/align-to-reference-footprint.md) available through MCP.
+  **Swap Parts** and `pcb.swap_footprints` exchange the position, rotation and side of two.
 - `pcb.place_near_pad` places a footprint next to a named pad of another footprint, with a
   courtyard gap and orientation, and refuses a spot that is blocked or off the board
   ([placing next to a pad](../automation/board-commands.md#placing-a-footprint-next-to-a-pad)).

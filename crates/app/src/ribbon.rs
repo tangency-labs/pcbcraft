@@ -86,6 +86,7 @@ enum Action {
     Heal,
     CleanUp,
     ReplaceText,
+    LabelPins,
     AutoHeal,
     OpenLibraryItem,
     ResumeLibraryEditors,
@@ -272,6 +273,7 @@ const CAPTURE: &[Group] = &[
             tool(Action::Delete, "Delete", Icon::Delete, "Delete selected items", Some(keymap::EDIT_DELETE)),
             tool(Action::Slice, "Slice", Icon::Slice, "Slice selected wire", None),
             tool(Action::Heal, "Heal", Icon::Heal, "Heal selected wires", None),
+            tool(Action::LabelPins, "Label Pins…", Icon::NetLabel, "Add a wire and a label to the pins of the selected symbol", None),
             tool(Action::CleanUp, "Clean Up Wires…", Icon::Heal, "Review and redraw selected wires around symbols and labels", None),
             tool(
                 Action::ReplaceText,
@@ -381,6 +383,7 @@ impl Action {
                 | Self::Heal
                 | Self::CleanUp
                 | Self::ReplaceText
+                | Self::LabelPins
                 | Self::AutoHeal
                 | Self::Sync
                 | Self::Annotate
@@ -467,6 +470,9 @@ impl Action {
             }
             Self::Slice => schematic && app.views.active.schematic.selected_leg.as_ref().is_some_and(|leg| leg.split.is_some()),
             Self::ReplaceText => schematic && app.session.project().is_some() && app.views.active.schematic.tool.is_none(),
+            Self::LabelPins => {
+                schematic && app.views.active.schematic.tool.is_none() && app.views.active.schematic.selection.single_symbol().is_some()
+            }
             Self::CleanUp => {
                 schematic
                     && app.views.active.schematic.tool.is_none()
@@ -757,6 +763,7 @@ impl PcbApp {
             }
             Action::CleanUp => self.begin_wire_cleanup(),
             Action::ReplaceText => self.begin_replace_text(),
+            Action::LabelPins => self.begin_label_pins(),
             Action::Arrange(arrange) => self.arrange_symbols(arrange),
             Action::AutoHeal => self.preferences.auto_heal_wires = !self.preferences.auto_heal_wires,
         }

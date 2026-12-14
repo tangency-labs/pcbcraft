@@ -580,6 +580,9 @@ impl PcbApp {
             Dialog::ReplaceText(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::LabelPins(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::WireCleanup(edit) => {
                 self.views.bind(edit.source.view());
             }

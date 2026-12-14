@@ -59,6 +59,10 @@
 - **Find and Replace…** and `schematic.replace_text` change text in labels, notes, values and
   fields on one sheet or all of them, after a review that names nets the new text joins or
   splits. See [find and replace text](../schematic/find-and-replace.md).
+- **Label Pins…** in the Modify menu and the symbol's context menu, and `schematic.label_pins`, add a
+  short wire and a local, global or hierarchical label to many pins of one symbol in one undo step.
+  Connected, no-connect and blocked pins are left alone and names that join nets are listed. See
+  [label pins](../schematic/label-pins.md).
 - `schematic.place_fields` (MCP) moves reference and value text that covers parts, pins, wires,
   labels or other text to a clear spot around its symbol in one undo step, and reports text with no
   clear spot; `dry_run` previews it. See [place symbol fields](../schematic/place-fields.md).
@@ -74,6 +78,8 @@
   cut relocation, stable cached previews and pan/zoom.
 - A read-only list of nets that cross sheets, with pages and how each arrives (Net Inspector
   **Across sheets**, `nets.sheet_overview`).
+- Optional [page references](../schematic/page-references.md) beside global labels, hierarchical
+  labels and sheet pins, on the canvas and as links in the project PDF.
 - A read-only, paged list of one sheet's items, optionally only those in a rectangle and of chosen
   kinds, each as project inspection reports it (`schematic.inspect_sheet`; see
   [sheet inspection](../automation/board-commands.md#sheet-inspection)).
