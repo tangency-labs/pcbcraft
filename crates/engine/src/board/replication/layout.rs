@@ -195,12 +195,11 @@ fn listed<T: serde::Serialize>(name: &str, items: impl IntoIterator<Item = T>) -
 }
 
 /// Copper identity without its ID, so that a second copy to the same place adds nothing.
-type TrackShape = (Uuid, i64, Point, Point);
+type TrackShape = (Uuid, i64, (i64, i64), (i64, i64));
 
 fn track_shape(track: &Track) -> TrackShape {
-    let (a, b) = (track.start, track.end);
-    let ordered = (a.x_nm, a.y_nm) <= (b.x_nm, b.y_nm);
-    (track.layer, track.width_nm, if ordered { a } else { b }, if ordered { b } else { a })
+    let [a, b] = [track.start, track.end].map(|end| (end.x_nm, end.y_nm));
+    (track.layer, track.width_nm, a.min(b), a.max(b))
 }
 
 /// Clearance findings that involve a moved part or new copper, as the design check words them.
