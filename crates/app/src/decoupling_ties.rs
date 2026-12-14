@@ -1,0 +1,373 @@
+//! "Decoupling…" ties the selected capacitors to the supply pins of a part, with the longest
+//! distance allowed. The engine stores, measures and checks the ties; this form edits the
+//! request and lists the dry run's distances.
+
+use crate::{Dialog, PcbApp, ViewId, Workspace};
+use egui::Ui;
+use pcbcraft_chrome::{
+    automation, controls, properties, shell,
+    units::{self, Unit},
+};
+use pcbcraft_engine::{
+    decoupling::{self, Choice, EDIT, Row, State},
+    schematic::MAX_CENTER_NM,
+};
+use serde_json::{Value, json};
+
+/// Shown in place of the distances once the project changed under the form.
+const STALE: &str = "The project changed. Cancel and open Decoupling again.";
+/// The part choice that takes the ties away.
+const NONE: &str = "none";
+
+/// One selected capacitor.
+#[derive(Debug)]
+struct Capacitor {
+    /// `component-N`.
+    id: String,
+    reference: String,
+    /// The parts it could serve, with the part of its present tie.
+    choices: Vec<Choice>,
+    /// Its stored tie: the part and the pins.
+    tie: Option<(String, Vec<String>)>,
+}
+
+impl Capacitor {
+    /// The pins that a tie to `part` starts with: the stored ones for the same part, else the
+    /// suggested ones. `None` when the capacitor shares no supply net with the part.
+    fn pins(&self, part: &str) -> Option<Vec<String>> {
+        if let Some((_, pins)) = self.tie.as_ref().filter(|(tied, _)| tied == part) {
+            return Some(pins.clone());
+        }
+        self.choices.iter().find(|choice| choice.part == part).map(Choice::suggested)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Edit {
+    view: ViewId,
+    /// The revision the choices were read at.
+    revision: u64,
+    capacitors: Vec<Capacitor>,
+    unit: Unit,
+    /// `component-N`, [`NONE`], or empty until one is chosen.
+    part: String,
+    /// The pins of a single capacitor. Several capacitors each get the pins on their own net.
+    pins: Vec<String>,
+    /// The ties' own limit; blank for the default.
+    limit: String,
+    default_limit: String,
+    /// The request the preview is for.
+    key: Option<Value>,
+    /// Each capacitor's reference with its pins and distance, as text.
+    preview: Result<Vec<(String, String, bool)>, String>,
+}
+
+impl Edit {
+    /// The view that opened the form.
+    pub(super) fn view(&self) -> ViewId {
+        self.view
+    }
+
+    /// The live target prefix `decoupling:<view>` of this form's controls.
+    fn scope(&self) -> String {
+        format!("decoupling:{}", self.view.0)
+    }
+
+    /// The form's Cancel target, which `editor.inspect` reports as the dialog's dismiss.
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("{}:cancel", self.scope())
+    }
+
+    /// The parts that at least one capacitor could serve, by reference, then "None".
+    fn parts(&self) -> Vec<(String, String)> {
+        let mut parts: Vec<(String, String)> = Vec::new();
+        for choice in self.capacitors.iter().flat_map(|capacitor| &capacitor.choices) {
+            if !parts.iter().any(|(id, _)| *id == choice.part) {
+                parts.push((choice.part.clone(), choice.reference.clone()));
+            }
+        }
+        parts.sort_by(|a, b| pcbcraft_engine::authoring::natural_cmp(&a.1, &b.1));
+        parts.push((NONE.into(), "None".into()));
+        parts
+    }
+
+    /// Choose a part by its key, as the Part list does.
+    #[cfg(test)]
+    pub(crate) fn choose(&mut self, part: &str) {
+        self.part = part.into();
+        self.choose_part();
+    }
+
+    /// Take the pins of the chosen part for a single capacitor.
+    fn choose_part(&mut self) {
+        self.pins = match self.capacitors.as_slice() {
+            [only] => only.pins(&self.part).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+    }
+
+    /// The command parameters the fields describe, without revision, or why there are none.
+    fn request(&self) -> Result<Value, String> {
+        let limit = optional_length(&self.limit, self.unit, "Max distance")?;
+        let mut params = json!({"default_max_distance_nm":optional_length(&self.default_limit, self.unit, "Default distance")?});
+        match self.part.as_str() {
+            "" => {}
+            NONE => {
+                let tied: Vec<_> = self.capacitors.iter().filter(|capacitor| capacitor.tie.is_some()).map(|capacitor| &capacitor.id).collect();
+                if !tied.is_empty() {
+                    params["remove"] = json!(tied);
+                }
+            }
+            part => {
+                let single = self.capacitors.len() == 1;
+                let pins = |capacitor: &Capacitor| if single { Some(self.pins.clone()) } else { capacitor.pins(part) };
+                let ties: Vec<_> = self
+                    .capacitors
+                    .iter()
+                    .filter_map(|capacitor| Some(json!({"capacitor":capacitor.id,"part":part,"pins":pins(capacitor)?,"max_distance_nm":limit})))
+                    .collect();
+                if single && self.pins.is_empty() {
+                    return Err("Choose at least one pin.".into());
+                }
+                params["ties"] = json!(ties);
+            }
+        }
+        Ok(params)
+    }
+}
+
+/// A distance in the form's display units, or `None` for a blank field.
+fn optional_length(text: &str, unit: Unit, name: &str) -> Result<Option<i64>, String> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let value = units::parse_length(text.trim(), unit).map_err(|error| format!("{name}: {error}"))?;
+    if (1..=MAX_CENTER_NM).contains(&value) { Ok(Some(value)) } else { Err(format!("{name} must be greater than 0.")) }
+}
+
+/// What the dry run says about one capacitor, and whether its distance is over the limit.
+fn describe(capacitor: &Capacitor, rows: &[Value], unit: Unit) -> (String, String, bool) {
+    let Some(row) = rows.iter().find(|row| row["capacitor"] == json!(capacitor.id)) else {
+        return (capacitor.reference.clone(), "Not tied".into(), false);
+    };
+    let pins: Vec<&str> = row["pins"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let target = format!("{} {}", row["part_reference"].as_str().unwrap_or("Deleted part"), pins.join(", "));
+    let (state, over) = match (row["state"].as_str(), row["distance_nm"].as_i64()) {
+        (Some("measured"), Some(distance)) => {
+            let limit = row["max_distance_nm"].as_i64();
+            let shown = units::label(distance, unit);
+            match limit.filter(|limit| distance > *limit) {
+                Some(limit) => (format!("{shown}, over {}", units::label(limit, unit)), true),
+                None => (shown, false),
+            }
+        }
+        (Some("no_shared_net"), _) => ("not on the same net".into(), true),
+        (Some("part_missing"), _) => ("part deleted".into(), true),
+        _ => ("not placed".into(), false),
+    };
+    (capacitor.reference.clone(), format!("{target} · {state}"), over)
+}
+
+impl PcbApp {
+    /// The capacitors among the active board view's selected footprints, by reference, and the
+    /// other selected components.
+    fn selected_capacitors(&self) -> (Vec<(String, String)>, Vec<String>) {
+        let view = &self.views.active;
+        let Some(project) = self.session.project().filter(|_| view.workspace == Workspace::Board) else { return Default::default() };
+        let Some(board) = view.board.target.and_then(|target| project.board_view(target)) else { return Default::default() };
+        let (mut capacitors, mut others) = (Vec::new(), Vec::new());
+        for footprint in board.footprints_for_ids(&view.board.selection).filter(|footprint| !footprint.component.is_empty()) {
+            if decoupling::is_capacitor(project, &footprint.component) {
+                capacitors.push((footprint.component.clone(), footprint.reference.to_string()));
+            } else {
+                others.push(footprint.component.clone());
+            }
+        }
+        capacitors.sort_by(|a, b| pcbcraft_engine::authoring::natural_cmp(&a.1, &b.1));
+        (capacitors, others)
+    }
+
+    /// Open the form for the selected capacitors. A selected part that they can serve is
+    /// chosen already, else the part they are all tied to. Does nothing without a capacitor or
+    /// with another dialog open.
+    pub(super) fn begin_decoupling(&mut self) {
+        if !matches!(self.dialog, Dialog::None) {
+            return;
+        }
+        let (selected, others) = self.selected_capacitors();
+        let Some(project) = self.session.project().filter(|_| !selected.is_empty()) else { return };
+        let ties = project.decoupling();
+        let ids: Vec<String> = selected.iter().map(|(id, _)| id.clone()).collect();
+        let mut limits = Vec::new();
+        let capacitors: Vec<_> = selected
+            .into_iter()
+            .zip(decoupling::choices(project, &ids))
+            .map(|((id, reference), mut choices)| {
+                let stored = ties.ties.iter().find(|tie| format!("component-{}", tie.capacitor) == id);
+                limits.push(stored.and_then(|tie| tie.max_distance_nm));
+                let tie = stored.map(|tie| (format!("component-{}", tie.part), tie.pins.clone()));
+                if let Some((part, pins)) = &tie
+                    && !choices.iter().any(|choice| choice.part == *part)
+                {
+                    let name = project.components().find(|component| component.id() == *part).map(|component| component.reference().to_owned());
+                    if let Some(reference) = name {
+                        let pin = |number: &String| decoupling::PinChoice { number: number.clone(), name: None, supply: true, larger_net: false };
+                        choices.push(Choice { part: part.clone(), reference, pins: pins.iter().map(pin).collect() });
+                    }
+                }
+                Capacitor { id, reference, choices, tie }
+            })
+            .collect();
+        let offered = |part: &&String| capacitors.iter().any(|capacitor| capacitor.choices.iter().any(|choice| choice.part == **part));
+        let tied = capacitors.first().and_then(|first| first.tie.as_ref()).map(|(part, _)| part);
+        let tied = tied.filter(|part| capacitors.iter().all(|capacitor| capacitor.tie.as_ref().is_some_and(|(other, _)| other == *part)));
+        let part = others.iter().find(offered).or(tied.filter(offered)).cloned().unwrap_or_default();
+        let unit = self.preferences.units;
+        let text = |limit: Option<i64>| limit.map_or_else(String::new, |limit| units::edit_label(limit, unit));
+        let shared = limits.first().copied().flatten().filter(|first| limits.iter().all(|limit| *limit == Some(*first)));
+        let mut edit = Edit {
+            view: self.views.active.id(),
+            revision: self.session.revision(),
+            capacitors,
+            unit,
+            part,
+            pins: Vec::new(),
+            limit: text(shared),
+            default_limit: text(ties.max_distance_nm),
+            key: None,
+            preview: Err(String::new()),
+        };
+        edit.choose_part();
+        self.message = None;
+        self.dialog = Dialog::Decoupling(Box::new(edit));
+    }
+
+    /// Whether the Modify menu offers the form: a capacitor is selected.
+    pub(super) fn can_tie_capacitors(&self) -> bool {
+        !self.selected_capacitors().0.is_empty()
+    }
+
+    /// Dry-run the request again when a field changed, and return whether it was. Never changes
+    /// the project or its history.
+    fn refresh_decoupling(&mut self, edit: &mut Edit) -> bool {
+        let request = match edit.request() {
+            Ok(request) => request,
+            Err(error) => {
+                let changed = edit.preview.as_ref().err() != Some(&error);
+                (edit.key, edit.preview) = (None, Err(error));
+                return changed;
+            }
+        };
+        if edit.key.as_ref() == Some(&request) {
+            return false;
+        }
+        let mut params = request.clone();
+        params["dry_run"] = json!(true);
+        params["expected_revision"] = json!(edit.revision);
+        edit.preview = self.session.execute(EDIT, &params).map_err(|error| error.to_string()).map(|reply| {
+            let rows = reply["decoupling"]["ties"].as_array().map_or(&[][..], Vec::as_slice);
+            edit.capacitors.iter().map(|capacitor| describe(capacitor, rows, edit.unit)).collect()
+        });
+        edit.key = Some(request);
+        true
+    }
+
+    /// Render the form and store the ties through the shared engine command. An OK click in the
+    /// frame that changed a field is ignored, so only distances that were shown are stored. Cancel
+    /// and closing change nothing.
+    pub(super) fn decoupling_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
+        let current = self.session.revision() == edit.revision && self.views.view(edit.view).is_some();
+        let scope = edit.scope();
+        let (mut submit, mut cancel) = (false, false);
+        let body = |ui: &mut Ui, edit: &mut Box<Edit>| {
+            properties::label_column(ui, ui.available_width() * 0.45, |ui| fields(ui, edit, &scope));
+            ui.add_space(pcbcraft_chrome::Tokens::get().space_8);
+            if let Ok(rows) = &edit.preview {
+                distances(ui, rows);
+            }
+        };
+        let closing = shell::form_dialog_width(ctx, "decoupling_dialog", "Decoupling", 440.0, &mut edit, body, |ui, edit| {
+            if !current {
+                ui.label(shell::error(STALE));
+            } else if let Err(error) = &edit.preview
+                && !error.is_empty()
+            {
+                ui.label(shell::error(error.as_str()));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let ok = ui.add_enabled(current && edit.preview.is_ok(), controls::action("OK", true));
+                let dismiss = ui.add(controls::action("Cancel", false));
+                automation::publish(ui, &ok, format!("{scope}:ok"));
+                automation::publish(ui, &dismiss, edit.dismiss_target());
+                submit = ok.clicked();
+                cancel = dismiss.clicked();
+            });
+        });
+        if closing || cancel {
+            return;
+        }
+        if current && self.refresh_decoupling(&mut edit) {
+            ctx.request_repaint();
+            submit = false;
+        }
+        if submit
+            && current
+            && edit.preview.is_ok()
+            && let Some(mut params) = edit.key.clone()
+        {
+            params["expected_revision"] = json!(edit.revision);
+            match self.run_project_command(EDIT, &params, None) {
+                None => return,
+                Some(error) => {
+                    self.message = None;
+                    edit.preview = Err(error.to_string());
+                }
+            }
+        }
+        self.dialog = Dialog::Decoupling(edit);
+    }
+}
+
+/// Draw each measured tie as a line between its pads with the distance between their edges.
+pub(super) fn paint(p: &egui::Painter, rect: egui::Rect, camera: &crate::canvas_camera::Camera, unit: Unit, rows: Vec<Row>) {
+    for row in rows {
+        if let State::Measured { distance_nm, capacitor, pin } = &row.state {
+            let [from, to] = [capacitor.at, pin.at].map(|at| camera.screen(at, rect));
+            pcbcraft_chrome::board::decoupling_tie(p, from, to, &units::label(*distance_nm, unit), row.too_far());
+        }
+    }
+}
+
+/// The part, the pins of a single capacitor, and the two limits.
+fn fields(ui: &mut Ui, edit: &mut Edit, scope: &str) {
+    let parts = edit.parts();
+    let options: Vec<(&str, String)> = parts.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
+    let before = edit.part.clone();
+    properties::named_choice(ui, "Part", (scope, "part"), &mut edit.part, &options, &format!("{scope}:part"));
+    if edit.part != before {
+        edit.choose_part();
+    }
+    if let [only] = edit.capacitors.as_slice()
+        && let Some(choice) = only.choices.iter().find(|choice| choice.part == edit.part)
+    {
+        let label = |pin: &decoupling::PinChoice| pin.name.as_ref().map_or_else(|| pin.number.clone(), |name| format!("{} {name}", pin.number));
+        let options: Vec<(&str, String)> = choice.pins.iter().map(|pin| (pin.number.as_str(), label(pin))).collect();
+        properties::named_multi_choice(ui, "Pins", (scope, "pins"), &mut edit.pins, &options, &format!("{scope}:pins"));
+    }
+    let symbol = edit.unit.symbol();
+    properties::named_text(ui, &format!("Max distance ({symbol})"), &mut edit.limit, format!("{scope}:limit"))
+        .on_hover_text("Blank uses the default distance.");
+    properties::named_text(ui, &format!("Default distance ({symbol})"), &mut edit.default_limit, format!("{scope}:default"))
+        .on_hover_text("For every tie in the project without its own distance. Blank for no limit.");
+}
+
+/// One line per capacitor: its pins and the distance on the board.
+fn distances(ui: &mut Ui, rows: &[(String, String, bool)]) {
+    egui::ScrollArea::vertical().id_salt("decoupling_distances").max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
+        properties::label_column(ui, ui.available_width() * 0.45, |ui| {
+            for (reference, text, over) in rows {
+                properties::field(ui, reference, |ui| if *over { ui.label(shell::error(text.as_str())) } else { ui.label(text) });
+            }
+        });
+    });
+}

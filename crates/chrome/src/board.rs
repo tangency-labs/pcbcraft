@@ -344,6 +344,22 @@ pub fn placement_relation(p: &Painter, a: Pos2, b: Pos2) {
     p.extend(relation_dashes(a, b, p.clip_rect()));
 }
 
+/// Join a decoupling capacitor's pad to the pin it serves, with the distance beside the middle.
+/// The line is dashed and takes the error colour when the capacitor is too far away.
+pub fn decoupling_tie(p: &Painter, a: Pos2, b: Pos2, label: &str, too_far: bool) {
+    let t = Tokens::plain();
+    let scheme = canvas_scheme::active();
+    let color = if too_far { scheme.drc_error } else { scheme.text };
+    if let Some((start, end)) = clip_span(a, b, p.clip_rect()) {
+        let [dash, gap] = RELATION_DASH;
+        p.extend(Shape::dashed_line(&[a + (b - a) * start, a + (b - a) * end], Stroke::new(1.5, color), dash, gap));
+    }
+    let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), color);
+    let rect = Rect::from_center_size(a + (b - a) / 2. - vec2(0., galley.size().y / 2. + t.space_4), galley.size() + vec2(t.space_8, t.space_4));
+    p.rect_filled(rect, t.radius_sm, scheme.background.gamma_multiply(0.85));
+    p.galley(rect.center() - galley.size() / 2., galley, color);
+}
+
 /// The dashes of the relation line `a`-`b` that can show in `clip`. The kept part starts on a
 /// whole dash period from `a`, so every dash stays where the unclipped line puts it.
 fn relation_dashes(a: Pos2, b: Pos2, clip: Rect) -> Vec<Shape> {

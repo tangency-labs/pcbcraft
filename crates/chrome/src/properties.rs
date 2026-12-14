@@ -198,9 +198,8 @@ pub fn named_multi_choice(
     options: &[(&str, String)],
     handle: &str,
 ) -> egui::Response {
-    let t = Tokens::get();
     ui.horizontal(|ui| {
-        let label = ui.add_sized(vec2(72.0, t.control_height), egui::Label::new(label).halign(Align::Min));
+        let label = label_cell(ui, label);
         let chosen: Vec<_> = options.iter().filter(|(key, _)| values.iter().any(|value| value == key)).map(|(_, text)| text.as_str()).collect();
         let selected = if chosen.is_empty() { "None".to_owned() } else { chosen.join(", ") };
         let escape = escape_pending(ui);

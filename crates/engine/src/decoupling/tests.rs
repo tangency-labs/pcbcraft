@@ -174,3 +174,19 @@ fn copied_pairs_keep_their_tie() {
     let tie = &session.project().unwrap().decoupling().ties[1];
     assert_eq!([tie.capacitor, tie.part].map(|id| format!("component-{id}")), [now[4].clone(), now[5].clone()]);
 }
+
+/// A capacitor is offered the parts on its nets, with the pins off its larger net first.
+#[test]
+fn parts_on_the_capacitors_nets_are_offered() {
+    let session = routed_fixture();
+    let ids = parts(&session);
+    let project = session.project().unwrap();
+    let offered = choices(project, &ids[1..]);
+    // Terminals 1 join all three parts and terminals 2 only the last two.
+    let listed: Vec<_> = offered[0].iter().map(|choice| choice.part.clone()).collect();
+    assert_eq!(listed, ids[2..], "the first part is only on the larger net");
+    assert_eq!(offered[0][0].pins.iter().map(|pin| (pin.number.as_str(), pin.larger_net)).collect::<Vec<_>>(), [("1", true), ("2", false)]);
+    assert_eq!(offered[0][0].suggested(), ["2"]);
+    assert!(!is_capacitor(project, &ids[0]));
+    assert!(choices(project, &["component-99".into()])[0].is_empty());
+}

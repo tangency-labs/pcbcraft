@@ -376,7 +376,16 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
-        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).chain([circle, swap, tidy]).collect();
+        let decoupling = RibbonTool {
+            icon: ToolIcon::Align,
+            label: "Decoupling…",
+            description: "Tie selected capacitors to the supply pins they serve and set how near they must be",
+            shortcut: "",
+            enabled: enabled && !editing && self.can_tie_capacitors(),
+            active: matches!(self.dialog, Dialog::Decoupling(_)),
+            menu_check: None,
+        };
+        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).chain([circle, swap, tidy, decoupling]).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
@@ -387,6 +396,7 @@ impl PcbApp {
             Some(index) if index == 5 + ALIGNMENTS.len() => self.begin_arrange_circle(),
             Some(index) if index == 6 + ALIGNMENTS.len() => self.swap_footprints(),
             Some(index) if index == 7 + ALIGNMENTS.len() => self.tidy_reference_text(),
+            Some(index) if index == 8 + ALIGNMENTS.len() => self.begin_decoupling(),
             _ => {}
         }
     }
