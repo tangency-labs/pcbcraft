@@ -44,16 +44,16 @@ pub(super) struct Expanded {
 }
 
 /// The unit direction in which the centerline runs along `segment`. A step keeps the direction that
-/// the route arrives in. At the route's start it takes that of the first segment which is no step,
-/// or else runs along the axis on which it moves most. `None` when there is no such segment or its
-/// points coincide.
+/// the route arrives in. At the route's start it runs along the axis on which it moves most, whatever
+/// follows, so a route under construction never changes the steps it has. `None` when there is no
+/// such segment or its points coincide.
 pub fn run_direction(points: &[Point], steps: &[SidewaysStep], segment: usize) -> Option<Vector> {
     let stepped = |segment: usize| steps.iter().any(|step| step.at == segment);
     let direction = |segment: usize| Some(geometry::direction(*points.get(segment)?, *points.get(segment + 1)?)).filter(|d| *d != (0., 0.));
     if segment + 1 >= points.len() {
         return None;
     }
-    if let Some(straight) = (0..=segment).rev().chain(segment + 1..points.len() - 1).find(|segment| !stepped(*segment)) {
+    if let Some(straight) = (0..=segment).rev().find(|segment| !stepped(*segment)) {
         return direction(straight);
     }
     let (x, y) = direction(0)?;
