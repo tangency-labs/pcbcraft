@@ -747,6 +747,23 @@ impl BoardView<'_> {
         self.check_design_resolved(effective, Page::default())
     }
 
+    /// Clearance findings of routed copper, pads and openings that involve an object for which
+    /// `edited` holds, in board order, under the board's own rules and net classes. Zone fills and
+    /// the other design rules are not checked.
+    pub(crate) fn clearance_findings(self, edited: impl Fn(&str) -> bool) -> Result<Vec<Violation>, String> {
+        self.require_post_machining_support()?;
+        self.require_pad_group_drc_support()?;
+        self.require_no_teardrops()?;
+        let geometry = BoardGeometry::try_with_arcs(self)?;
+        let effective = self.effective_rules();
+        let class_rules = capture_class_rules(self, &geometry, &effective, &mut Findings::default());
+        Ok(geometry
+            .clearance_pairs(effective.values.clearance_nm, class_rules.as_ref())
+            .filter(|decision| [decision.first, Some(decision.second)].into_iter().flatten().any(|index| edited(&geometry.items[index].name)))
+            .filter_map(|decision| clearance_finding(&geometry.items, decision))
+            .collect())
+    }
+
     /// Report an unavailable check without publishing partial findings; its single finding is
     /// listed only when `page` covers canonical position 0.
     fn unsupported_geometry(self, effective: &super::rules::Effective, page: Page, message: String) -> Report {

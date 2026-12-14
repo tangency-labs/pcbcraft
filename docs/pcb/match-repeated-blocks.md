@@ -47,4 +47,38 @@ The query does not use schematic sheet instances yet, so it cannot tell which
 copy belongs to which channel. It is bounded: a source block of at most 256
 footprints, a fixed search budget, and a reply size limit; exceeding either
 refuses the request with `cap_exceeded` rather than returning a partial answer.
-Copying the placement and routing onto the matched copies is separate work.
+
+## Copy the layout
+
+`pcb.copy_block_layout` places and routes the copies like the source block, in
+one undo step. It takes the source as `items` (placed `footprints` with the
+`tracks`, `vias` and `arcs` to copy) and one entry in `targets` per copy. The
+`parts` of an entry are the pairs that the query returned, with a pairing added
+for every part that should follow and was `undecided`.
+
+Each copy is arranged round one part, the `anchor`. Without `at` and `rotation`
+the anchor's counterpart stays as it stands and the others take their places
+round it. With them, the counterpart goes to `at` and the whole block turns by
+`rotation` degrees counterclockwise against the source. A copy lies on the same
+side of the board as the source. Without `anchor`, the part with the most pads
+that every target pairs is used.
+
+- Parts take the side, rotation and reference text placement of their source
+  part. A locked part that would have to move is refused.
+- Paired parts must be the same accepted part, with pads on corresponding nets.
+- Copper is copied when its net has a counterpart in the target. Other copper
+  of the source is listed in `skipped_copper`. Copper that is already there is
+  not added twice, so repeating the command changes nothing.
+- Copies are unlocked, and copied vias are not test points or members of a
+  stitch group.
+- Existing copper of a target stays. `replace_routing: true` first deletes the
+  copper on nets that only the target's own parts use. Copper that ends on a pad
+  that moved away is listed in `detached_copper`.
+- A copy that would connect two nets is refused. Copies too close to other
+  copper are made; the `clearance` list in the result names each place. Zone
+  fills are not checked, so refill the zones and run the design check afterwards.
+
+The result is `block_layout`, with `moved`, `added`, `removed` and the lists
+above. Each list gives its full `count` and at most 50 entries.
+`dry_run: true` returns the same report and changes nothing. Zones and drawings
+are not copied.
