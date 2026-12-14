@@ -383,6 +383,13 @@ fn holes_and_the_stackup_are_written() {
     assert_eq!(unknown["count"], 7);
     // Unknown parts leave the whole build unknown, not as thick as the parts that are known.
     assert_eq!(number(all(&document, "StackupGroup")[0], "thickness"), 0.);
+    let mut setup = s.inspect()["project"]["board"]["setup"].clone();
+    setup["stackup"]["strata"][0]["thickness_nm"] = json!(35_000);
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":s.revision()})).unwrap();
+    let partly = export(&mut s);
+    let partly = Document::parse(text(&partly)).unwrap();
+    assert_eq!(all(&partly, "StackupLayer").into_iter().filter(|layer| number(*layer, "thickness") == 0.035).count(), 1);
+    assert_eq!(number(all(&partly, "StackupGroup")[0], "thickness"), 0.);
     // Both outer layers and both inner layers have the two plated lands, and each mask opens over them.
     let lands = |tag| {
         let circles = all(&document, tag).into_iter().filter(|shape| shape.children().any(|child| child.attribute("diameter") == Some("2.000000")));
