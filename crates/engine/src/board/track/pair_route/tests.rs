@@ -219,12 +219,9 @@ fn a_corner_radius_bends_both_tracks_about_one_centre() {
     let mut f = fixture();
     let before = f.s.snapshot().unwrap();
     let centerline = [p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(14 * MM, 8 * MM), p(14 * MM, 12 * MM)];
-    let sharp = route(&mut f.s, {
-        let mut params = request(&f, &centerline);
-        params["dry_run"] = json!(true);
-        params
-    })
-    .unwrap();
+    let mut params = request(&f, &centerline);
+    params["dry_run"] = json!(true);
+    let sharp = route(&mut f.s, params).unwrap();
     let mut params = request(&f, &centerline);
     params["corner_radius_nm"] = json!(MM);
     let revision = f.s.revision();
