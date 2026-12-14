@@ -919,6 +919,23 @@ fn the_last_barrel_counts_where_its_via_lands_on_copper() {
     assert_eq!(report["skew_nm"], json!(skew));
 }
 
+/// A route that turns back and ends on a via beside its own first track counts that member's last
+/// barrel: the via lands on the track laid by the same request.
+#[test]
+fn the_last_barrel_counts_where_its_via_lands_on_the_route_itself() {
+    let mut f = fixture();
+    let board = view(&f.s).target.board;
+    crate::board::power::tests::command::drop_command::known_thickness(&mut f.s, board);
+    let (front, back) = (copper_layers(&f.s)[0], copper_layers(&f.s)[1]);
+    let line = [p(7 * MM, 6 * MM), p(14 * MM, 6 * MM), p(16 * MM, 6 * MM), p(16 * MM, 6_950_000), p(11 * MM, 6_950_000)];
+    let mut params = request(&f, &line);
+    params["layer_changes"] = json!([change(1, back), change(4, front)]);
+    params["dry_run"] = json!(true);
+    let reply = route(&mut f.s, params).unwrap();
+    let report = &reply["route_pair"];
+    assert_eq!((&report["positive"]["barrel_nm"], &report["negative"]["barrel_nm"]), (&json!(1_550_000), &json!(3_100_000)));
+}
+
 /// A through via at the route's end that meets copper of its net on an inner layer only counts the
 /// barrel down to that layer.
 #[test]
