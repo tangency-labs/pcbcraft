@@ -30516,6 +30516,77 @@
         "type": "object"
       }
     },
+    "schematic.label_pins": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "length_nm": {
+            "default": 2540000,
+            "maximum": 50800000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pins": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "pin": {
+                  "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pin"
+              ],
+              "type": "object"
+            },
+            "maxItems": 1024,
+            "minItems": 1,
+            "type": "array"
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "style": {
+            "enum": [
+              "local",
+              "global",
+              "hierarchical"
+            ],
+            "type": "string"
+          },
+          "suffix": {
+            "type": "string"
+          },
+          "symbol": {
+            "pattern": "^symbol-[1-9][0-9]*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "symbol",
+          "style",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.merge_sheet": {
       "params": {
         "additionalProperties": false,
