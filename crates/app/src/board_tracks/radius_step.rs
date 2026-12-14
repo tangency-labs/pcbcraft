@@ -1,14 +1,85 @@
 //! Changing a routing tool's corner radius in steps of round numbers (#1501), from two keys or the
 //! wheel with Alt held. The steps follow the radius: fine for small ones, coarser for large ones.
 
-use egui::{Event, MouseWheelUnit};
-use pcbcraft_chrome::units::{NM_PER_MIL, NM_PER_MM, Unit};
+use egui::{Event, MouseWheelUnit, Painter, Pos2, Response};
+use pcbcraft_chrome::units::{self, NM_PER_MIL, NM_PER_MM, Unit};
 use pcbcraft_engine::board::round_corners::MAX_RADIUS_NM;
 
 /// Most steps one frame's input may take, so a fast wheel or a replayed burst stays bounded.
 const MAX_STEPS: i32 = 50;
 /// Scroll distance of one step for a touchpad, which reports points instead of wheel notches.
 const POINTS_PER_STEP: f32 = 40.;
+/// How long a change made with a key or the wheel stays at the pointer, in seconds.
+const NOTE_S: f64 = 1.2;
+
+/// The corner radius of a routing tool. It follows no rule, so a board or rule change keeps it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CornerRadius {
+    /// Zero keeps sharp corners.
+    pub(super) nm: i64,
+    /// Steps queued by the shortcuts or the menu, up as positive.
+    pub(crate) steps: i32,
+    /// The part of a step that a touchpad has scrolled so far with Alt held.
+    scroll: f32,
+}
+
+impl CornerRadius {
+    /// Drop steps that were queued or begun but not applied.
+    pub(super) fn forget_steps(&mut self) {
+        (self.steps, self.scroll) = (0, 0.);
+    }
+
+    /// Apply this frame's steps for a track of `width_nm`: those queued, and the wheel turned over
+    /// the canvas with Alt held, which is taken from the input so it does not zoom too. The steps
+    /// are round numbers in `unit` (see [`stepped`]). Returns what to show when the radius stepped.
+    pub(super) fn step(&mut self, response: &Response, width_nm: i64, unit: Unit) -> Option<String> {
+        let queued = std::mem::take(&mut self.steps);
+        let wheel = if response.contains_pointer() { response.ctx.input_mut(|input| take_wheel(&mut input.events, &mut self.scroll)) } else { 0 };
+        let steps = queued.saturating_add(wheel);
+        if steps == 0 {
+            return None;
+        }
+        self.nm = stepped(self.nm, steps, width_nm, unit);
+        Some(if self.nm == 0 { "Sharp corners".into() } else { format!("Radius {}", units::label(self.nm, unit)) })
+    }
+
+    /// Choose a radius; zero gives sharp corners. Refused, unchanged, below zero or above the
+    /// commands' limit.
+    pub(crate) fn select(&mut self, value: i64) -> Result<(), String> {
+        if !(0..=MAX_RADIUS_NM).contains(&value) {
+            return Err(format!("Corner radius must be between 0 and {MAX_RADIUS_NM} nm."));
+        }
+        self.nm = value;
+        Ok(())
+    }
+
+    /// The `corner_radius_nm` of a request, when corners are rounded.
+    pub(crate) fn requested(&self) -> Option<i64> {
+        (self.nm > 0).then_some(self.nm)
+    }
+}
+
+/// What a key or the wheel just changed, shown beside the pointer for a moment, and when it goes.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Note(Option<(String, f64)>);
+
+impl Note {
+    /// Show `label` from now on.
+    pub(super) fn show(&mut self, label: impl Into<String>, ctx: &egui::Context) {
+        self.0 = Some((label.into(), ctx.input(|input| input.time) + NOTE_S));
+    }
+
+    /// Paint the note at the pointer while it lasts.
+    pub(super) fn paint(&self, painter: &Painter, pointer: Pos2) {
+        let Some((label, until)) = &self.0 else { return };
+        let left = until - painter.ctx().input(|input| input.time);
+        if left > 0. {
+            let size = pcbcraft_chrome::board::dimension_label_size(painter, label);
+            pcbcraft_chrome::board::dimension_label(painter, pointer + egui::vec2(16. + size.x / 2., 16. + size.y / 2.), label);
+            painter.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
+        }
+    }
+}
 
 /// The step between round radii just above `radius_nm` in `unit`.
 fn step_above(radius_nm: i64, unit: Unit) -> i64 {

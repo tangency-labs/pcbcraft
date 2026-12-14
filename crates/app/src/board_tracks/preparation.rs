@@ -222,6 +222,14 @@ impl Preparation {
     pub(super) fn ready_report(&self) -> Option<&Value> {
         self.ready.as_ref().filter(|ready| self.wanted.as_ref().is_some_and(|w| w.key == ready.key)).and_then(|ready| ready.edit.report())
     }
+    /// The corners of the latest route that get less than the requested corner radius, with the
+    /// radius each gets, once the route is validated. `None` before that and for other edits.
+    pub(super) fn ready_reduced_corners(&self) -> Option<Vec<(Point, i64)>> {
+        let ready = self.ready.as_ref().filter(|ready| self.wanted.as_ref().is_some_and(|w| w.key == ready.key))?;
+        let report = ready.edit.created_report()?;
+        let corner = |corner: &Value| Some((serde_json::from_value(corner["at"].clone()).ok()?, corner["radius_nm"].as_i64()?));
+        report.get("reduced_corners")?.as_array()?.iter().map(corner).collect()
+    }
     /// Whether the latest pointer's candidate has completed the ordinary command validation.
     pub(super) fn ready(&self) -> bool {
         self.ready.is_some() && self.wanted.is_some()
