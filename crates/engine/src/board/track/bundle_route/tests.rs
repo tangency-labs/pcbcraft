@@ -349,7 +349,8 @@ fn a_sharp_and_a_rounded_half_meet() {
             }
             let report = view(&f.s).check_design(Rules::default());
             for kind in [Kind::Clearance, Kind::Short, Kind::Unconnected] {
-                assert_eq!(report.counts.get(&kind).copied().unwrap_or(0), 0, "{radii:?} {diagonal} {kind:?}");
+                let found: Vec<_> = report.violations.iter().filter(|violation| violation.kind == kind).map(|violation| &violation.message).collect();
+                assert!(found.is_empty(), "{radii:?} {diagonal} {kind:?}: {found:?}");
             }
         }
     }
