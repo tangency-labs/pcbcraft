@@ -745,6 +745,20 @@ fn the_way_out_of_a_notched_pad_clears_every_arm() {
     let up = reach(&land, at, (0., -1.), half);
     assert!((up - 600_000.).abs() <= 2., "straight off the near arm: {up}");
 
+    // A far arm thinner than the track is wide counts as well.
+    let thin = [
+        p(0, 0),
+        p(500_000, 0),
+        p(500_000, 16_658_000),
+        p(10_250_000, 16_658_000),
+        p(10_250_000, 0),
+        p(10_251_000, 0),
+        p(10_251_000, 17_158_000),
+        p(0, 17_158_000),
+    ];
+    let across = reach(&PadContour::polygon(thin.into(), 0), at, (1., 0.), 5_000.5);
+    assert!((across - 10_006_000.5).abs() <= 2., "past the thin arm: {across}");
+
     // Up and then 45° to the right over the far arm's corner, or well clear of it to the left.
     let onto = |x: i64| way_out(Some(&land), (at, up), um(x, -3_000), (0., -1.), half);
     assert!(onto(-500).is_some());
