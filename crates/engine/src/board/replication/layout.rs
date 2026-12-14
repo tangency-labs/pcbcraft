@@ -93,6 +93,29 @@ pub(crate) fn validate_targets(value: &Value) -> Result<(), &'static str> {
         .ok_or("must contain 1–64 targets with part pairs, and optionally a position and a rotation of 0, 90, 180 or 270 degrees")
 }
 
+/// The JSON schema of the `items` parameter: a board selection with parts and routed copper only.
+pub(crate) fn items_schema() -> Value {
+    let mut schema = crate::ParamKind::BoardSelection.schema();
+    if let Some(lists) = schema["properties"].as_object_mut() {
+        lists.remove("drawings");
+        lists.remove("zones");
+    }
+    schema["properties"]["footprints"]["minItems"] = json!(1);
+    schema["properties"]["footprints"]["maxItems"] = json!(MAX_SOURCE_PARTS);
+    schema["required"] = json!(["footprints"]);
+    schema
+}
+
+/// Check the `items` parameter against [`items_schema`]. The command itself checks what the IDs name.
+pub(crate) fn validate_items(value: &Value) -> Result<(), &'static str> {
+    if ["drawings", "zones"].iter().any(|key| value.get(key).is_some()) {
+        return Err("holds parts, tracks, arcs and vias; leave out zones and drawings");
+    }
+    crate::ParamKind::BoardSelection.validate(value)?;
+    let parts = value["footprints"].as_array().map_or(0, Vec::len);
+    if (1..=MAX_SOURCE_PARTS).contains(&parts) { Ok(()) } else { Err("must contain 1 to 256 placed source footprints") }
+}
+
 fn invalid(message: impl ToString) -> CommandError {
     CommandError::InvalidParams(message.to_string())
 }
@@ -206,7 +229,7 @@ fn listed<T: serde::Serialize>(name: &str, items: impl IntoIterator<Item = T>) -
     value
 }
 
-/// Copper identity without its ID, so that a second copy to the same place adds nothing.
+/// Track identity without its ID, so that a copy finds the same track already in its place.
 type TrackShape = (Uuid, i64, (i64, i64), (i64, i64));
 
 fn track_shape(track: &Track) -> TrackShape {
@@ -215,12 +238,34 @@ fn track_shape(track: &Track) -> TrackShape {
 }
 
 /// Clearance findings that involve a moved part or new copper, as the design check words them.
-fn clearance_findings(next: &Project, target: BoardTarget, moved: &BTreeSet<String>, added: &BTreeSet<Uuid>) -> Result<Value, CommandError> {
-    let view = next.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-    let added: BTreeSet<String> = added.iter().map(Uuid::to_string).collect();
-    let edited = |name: &str| added.contains(name) || name.split_once(':').is_some_and(|(footprint, _)| moved.contains(footprint));
-    let findings = view.clearance_findings(edited).map_err(CommandError::Unavailable)?;
+/// New copper gets its ID only when the copy is made, so it is named `SOURCE@TARGET` after the
+/// object it copies and the number of its target, counted from 1. A dry run then reports the same.
+fn clearance_findings(next: BoardView<'_>, moved: &BTreeSet<String>, copied: &Copied) -> Result<Value, CommandError> {
+    let added: BTreeMap<String, String> =
+        copied.added.iter().map(|(id, copy)| (id.to_string(), format!("{}@{}", copy.source, copy.target + 1))).collect();
+    let edited = |name: &str| added.contains_key(name) || name.split_once(':').is_some_and(|(footprint, _)| moved.contains(footprint));
+    let mut findings = next.clearance_findings(edited).map_err(CommandError::Unavailable)?;
+    for finding in &mut findings {
+        for item in &mut finding.items {
+            if let Some(name) = added.get(item) {
+                item.clone_from(name);
+            }
+        }
+        finding.items.sort();
+    }
+    findings.sort_by(|a, b| (&a.items, a.at.x_nm, a.at.y_nm).cmp(&(&b.items, b.at.x_nm, b.at.y_nm)));
     Ok(listed("findings", findings.iter().map(|finding| json!({"message": finding.message, "at": finding.at, "items": finding.items}))))
+}
+
+/// Tracks of `before` that ended on a pad of a moved part and do not any more.
+fn detached(before: BoardView<'_>, next: BoardView<'_>, moved: &BTreeSet<String>, removed: &BTreeSet<Uuid>) -> BTreeSet<Uuid> {
+    let now = super::super::track::carried_ends(next, moved);
+    let lost = |id: &Uuid, (start, end): (bool, bool)| {
+        let (starts, ends) = now.get(id).copied().unwrap_or_default();
+        start && !starts || end && !ends
+    };
+    let old = super::super::track::carried_ends(before, moved);
+    old.into_iter().filter(|(id, ends)| !removed.contains(id) && lost(id, *ends)).map(|(id, _)| id).collect()
 }
 
 impl Session {
@@ -230,10 +275,12 @@ impl Session {
     ///
     /// Zones and drawings of the selection are refused. Copper whose net has no counterpart in a
     /// target, or that is already there, is not copied; the former is listed in `skipped_copper`.
-    /// With `replace_routing`, unlocked copper on nets that only the target's own parts use is
-    /// removed first. Other copper stays, also where it ended on a pad that moved away; that is
-    /// listed in `detached_copper`. Refuses parts that differ, nets that do not correspond,
-    /// locked parts, and copper that would join two nets.
+    /// With `replace_routing`, copper on nets that only the target's own parts use is removed,
+    /// except where it already is what the copy would be. Other copper stays, also where it ended
+    /// on a pad that moved away; that is listed in `detached_copper`. A different via that stays
+    /// in the place of a copied one is listed in `conflicting_vias`. Refuses parts that differ,
+    /// nets that do not correspond, locked parts and routing, and copper that would join two nets
+    /// or lie on the wrong one.
     pub(crate) fn copied_block_layout(&self, params: &Value) -> Result<(PlannedMove, Value), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -241,13 +288,7 @@ impl Session {
         let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         view.require_no_teardrops().map_err(CommandError::Unavailable)?;
         let items = BoardSelection::parse(&params["items"]).ok_or_else(|| invalid("items must name placed objects of the board"))?;
-        if !items.zones.is_empty() || !items.drawings.is_empty() {
-            return Err(invalid("a block layout holds parts, tracks, arcs and vias; leave out zones and drawings"));
-        }
         let source: BTreeSet<u64> = items.footprints.iter().filter_map(|id| parse_id(id, "footprint-")).collect();
-        if source.is_empty() || source.len() > MAX_SOURCE_PARTS {
-            return Err(invalid(format!("select 1 to {MAX_SOURCE_PARTS} placed parts as the source block")));
-        }
         if source.iter().any(|&id| project.board.placement(id).is_none())
             || view.tracks().iter().filter(|track| items.tracks.contains(&track.id)).count() != items.tracks.len()
             || view.vias().iter().filter(|via| items.vias.contains(&via.id)).count() != items.vias.len()
@@ -307,15 +348,15 @@ impl Session {
         }
 
         let mut next = project.clone();
-        let removed =
-            if params["replace_routing"].as_bool() == Some(true) { remove_own_routing(&mut next, &nets, &targets)? } else { BTreeSet::new() };
+        let removable = if params["replace_routing"].as_bool() == Some(true) { own_routing(project, &nets, &targets) } else { BTreeSet::new() };
         let moved = place_parts(&mut next, &targets)?;
         super::super::transform::require_unlocked_placements(project, moved.iter().map(|&id| project.board.placement(id)))?;
         let targeted: BTreeSet<u64> = targets.iter().flat_map(|target| &target.pairs).map(|&(_, to)| to).chain(source).collect();
         let followers = super::super::relations::follow(project, &mut next, &targeted)?;
         let moved: BTreeSet<String> = moved.into_iter().chain(followers).map(|id| format!("footprint-{id}")).collect();
-        let copied = copy_copper(project, &mut next, &items, &nets, &targets)?;
-        let detached: BTreeSet<Uuid> = super::super::track::carried_ends(view, &moved).into_keys().filter(|track| !removed.contains(track)).collect();
+        let copied = copy_copper(project, &mut next, &items, &nets, &targets, &removable)?;
+        let removed: BTreeSet<Uuid> = removable.difference(&copied.kept).copied().collect();
+        remove_copper(&mut next, &removed)?;
 
         let changed = !moved.is_empty() || !copied.added.is_empty() || !removed.is_empty();
         if changed {
@@ -324,11 +365,15 @@ impl Session {
             super::super::arc::validate(&next, &next.board.arcs).map_err(invalid)?;
             let data = Arc::make_mut(&mut next.board);
             (data.tracks, data.vias) = (tracks, vias);
-            if let Some(join) = super::super::track::short_for_copper_edit(&next, &copied.added, &moved).map_err(invalid)? {
+            let added = copied.added.keys().copied().collect();
+            if let Some(join) = super::super::track::short_for_copper_edit(&next, &added, &moved).map_err(invalid)? {
                 return Err(join.refuse(|a, b| format!("the copied layout would connect nets {a} and {b}"), &Default::default()));
             }
         }
-        let clearance = if changed { clearance_findings(&next, board, &moved, &copied.added)? } else { listed::<Value>("findings", []) };
+        let after = next.board_view(board).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        check_copied_nets(after, &copied)?;
+        let detached = detached(view, after, &moved, &removed);
+        let clearance = if changed { clearance_findings(after, &moved, &copied)? } else { listed::<Value>("findings", []) };
         let rows: Vec<Value> = targets
             .iter()
             .map(|target| {
@@ -351,6 +396,7 @@ impl Session {
             "removed": listed("copper", &removed),
             "skipped_copper": listed("copper", &copied.skipped),
             "detached_copper": listed("copper", &detached),
+            "conflicting_vias": listed("vias", &copied.conflicts),
             "clearance": clearance,
         });
         let dragged = DraggedTracks { board: Some(board.board), tracks: Vec::new() };
@@ -367,8 +413,9 @@ impl Session {
     }
 }
 
-/// Give every paired part the pose of its source, seen from the target's anchor. Reference text
-/// follows, as it belongs to the layout. Returns the placements that changed.
+/// Give every paired part the pose of its source, seen from the target's anchor. The place and
+/// looks of the reference text follow, as they belong to the layout; words that replace the
+/// reference stay with their part. Returns the placements that changed.
 fn place_parts(next: &mut Project, targets: &[Target]) -> Result<Vec<u64>, CommandError> {
     let mut moved = Vec::new();
     for target in targets {
@@ -382,7 +429,10 @@ fn place_parts(next: &mut Project, targets: &[Target]) -> Result<Vec<u64>, Comma
             (placed.x_nm, placed.y_nm) = (at.x_nm, at.y_nm);
             placed.rotation = (source.rotation + u16::from(target.quarter_turns) * 90) % 360;
             placed.bottom = source.bottom;
-            (placed.reference_offset, placed.reference_text) = (source.reference_offset, source.reference_text);
+            placed.reference_offset = source.reference_offset;
+            let words = placed.reference_text.take().and_then(|text| text.text);
+            let text = crate::board::reference::Text { text: words, ..source.reference_text.unwrap_or_default() };
+            placed.reference_text = (text != Default::default()).then_some(text);
             if placed != *current {
                 if !placed.valid() {
                     return Err(invalid(OUT_OF_RANGE));
@@ -395,23 +445,38 @@ fn place_parts(next: &mut Project, targets: &[Target]) -> Result<Vec<u64>, Comma
     Ok(moved)
 }
 
-/// Delete the copper on nets that only the targets' own parts use. Returns the deleted IDs.
-fn remove_own_routing(next: &mut Project, nets: &Nets, targets: &[Target]) -> Result<BTreeSet<Uuid>, CommandError> {
+/// The copper on nets that only the targets' own parts use. A net with an accepted pin on any
+/// other part, placed or not, is shared.
+fn own_routing(project: &Project, nets: &Nets, targets: &[Target]) -> BTreeSet<Uuid> {
     let mut own = BTreeSet::new();
+    let accepted = project.board.baseline.as_deref().map_or(&[][..], |baseline| &baseline.nets);
     for target in targets {
+        let parts: BTreeSet<u64> =
+            target.pairs.iter().filter_map(|&(_, to)| project.board.placement(to).and_then(Footprint::schematic_owner)).collect();
         let mut count: BTreeMap<usize, usize> = BTreeMap::new();
         for net in target.pairs.iter().flat_map(|&(_, to)| nets.of(to)).flatten() {
             *count.entry(*net).or_default() += 1;
         }
-        own.extend(count.into_iter().filter(|(net, count)| nets.pad_count.get(net) == Some(count)).map(|(net, _)| net));
+        own.extend(count.into_iter().filter_map(|(net, count)| {
+            // A net made on the board alone has no accepted row; its pads decide.
+            let inside = accepted.get(net).is_none_or(|row| row.terminals.iter().all(|pin| parts.contains(&pin.component)));
+            (inside && nets.pad_count.get(&net) == Some(&count)).then_some(net)
+        }));
     }
-    let on_own = |id: &Uuid| nets.copper.get(id).is_some_and(|net| own.contains(net));
+    nets.copper.iter().filter(|(_, net)| own.contains(net)).map(|(id, _)| *id).collect()
+}
+
+/// Delete `removed` from the board.
+///
+/// # Errors
+/// When a track or via in it is locked.
+fn remove_copper(next: &mut Project, removed: &BTreeSet<Uuid>) -> Result<(), CommandError> {
     let board = &next.board;
-    if board.tracks.iter().any(|track| track.locked && on_own(&track.id)) || board.vias.iter().any(|via| via.locked && on_own(&via.id)) {
+    if board.tracks.iter().any(|track| track.locked && removed.contains(&track.id))
+        || board.vias.iter().any(|via| via.locked && removed.contains(&via.id))
+    {
         return Err(invalid("unlock the targets' routing before replacing it"));
     }
-    let ids = board.tracks.iter().map(|track| track.id).chain(board.vias.iter().map(|via| via.id)).chain(board.arcs.iter().map(|arc| arc.id));
-    let removed: BTreeSet<Uuid> = ids.filter(on_own).collect();
     if !removed.is_empty() {
         let board = Arc::make_mut(&mut next.board);
         board.tracks.retain(|track| !removed.contains(&track.id));
@@ -421,42 +486,75 @@ fn remove_own_routing(next: &mut Project, nets: &Nets, targets: &[Target]) -> Re
             board.local_nets = Arc::new(nets);
         }
     }
-    Ok(removed)
+    Ok(())
+}
+
+/// One copied object: what it was copied from, for which target, and the net it must be on.
+struct Copy {
+    source: Uuid,
+    target: usize,
+    net: usize,
+    /// A via whose assignment could not follow, so that only its contacts give it the net.
+    needs_contact: bool,
 }
 
 /// What [`copy_copper`] added and left out.
 #[derive(Default)]
 struct Copied {
-    added: BTreeSet<Uuid>,
+    added: BTreeMap<Uuid, Copy>,
     tracks: usize,
     arcs: usize,
     vias: usize,
     /// Source copper without a counterpart net in at least one target.
     skipped: BTreeSet<Uuid>,
+    /// Copper that already was what a copy would be.
+    kept: BTreeSet<Uuid>,
+    /// Vias that stay in the place of a copy although they differ from it.
+    conflicts: BTreeSet<Uuid>,
 }
 
 /// Add the source's copper to each target. Copies are unlocked and outside any stitch group, and a
-/// via that was assigned to a net is assigned to that net's counterpart.
-fn copy_copper(project: &Project, next: &mut Project, items: &BoardSelection, nets: &Nets, targets: &[Target]) -> Result<Copied, CommandError> {
+/// via that was assigned to a net is assigned to that net's counterpart. Copper that is already
+/// there on the same net is kept instead. A different via at the same center stays as well, unless
+/// it is `removable`, because two drills cannot share a center.
+fn copy_copper(
+    project: &Project,
+    next: &mut Project,
+    items: &BoardSelection,
+    nets: &Nets,
+    targets: &[Target],
+    removable: &BTreeSet<Uuid>,
+) -> Result<Copied, CommandError> {
     let mut copied = Copied::default();
-    let mut tracks: BTreeSet<TrackShape> = next.board.tracks.iter().map(track_shape).collect();
-    let mut vias: BTreeSet<(i64, i64)> = next.board.vias.iter().map(|via| (via.at.x_nm, via.at.y_nm)).collect();
+    // The net is `None` for copper that joins no net or several.
+    let mut tracks: BTreeMap<TrackShape, Vec<(Uuid, Option<usize>)>> = BTreeMap::new();
+    for track in &next.board.tracks {
+        tracks.entry(track_shape(track)).or_default().push((track.id, nets.copper.get(&track.id).copied()));
+    }
+    let mut vias: BTreeMap<(i64, i64), Vec<(Via, Option<usize>)>> = BTreeMap::new();
+    for via in &next.board.vias {
+        vias.entry((via.at.x_nm, via.at.y_nm)).or_default().push((via.clone(), nets.copper.get(&via.id).copied()));
+    }
     let intent = project.board_intent_memberships();
-    for target in targets {
+    for (index, target) in targets.iter().enumerate() {
         let counterpart = |id: Uuid| nets.copper.get(&id).and_then(|net| target.nets.get(net)).copied();
         let board = Arc::make_mut(&mut next.board);
         for source in project.board.tracks.iter().filter(|track| items.tracks.contains(&track.id)) {
-            if counterpart(source.id).is_none() {
+            let Some(net) = counterpart(source.id) else {
                 copied.skipped.insert(source.id);
                 continue;
-            }
+            };
             let copy =
                 Track { id: crate::fresh_id()?, locked: false, start: target.place(source.start)?, end: target.place(source.end)?, ..source.clone() };
-            if tracks.insert(track_shape(&copy)) {
-                copied.added.insert(copy.id);
-                copied.tracks += 1;
-                board.tracks.push(copy);
+            let there = tracks.entry(track_shape(&copy)).or_default();
+            if let Some((id, _)) = there.iter().find(|(_, on)| on.is_none_or(|on| on == net)) {
+                copied.kept.insert(*id);
+                continue;
             }
+            there.push((copy.id, Some(net)));
+            copied.added.insert(copy.id, Copy { source: source.id, target: index, net, needs_contact: false });
+            copied.tracks += 1;
+            board.tracks.push(copy);
         }
         for source in project.board.vias.iter().filter(|via| items.vias.contains(&via.id)) {
             let Some(net) = counterpart(source.id) else {
@@ -480,29 +578,80 @@ fn copy_copper(project: &Project, next: &mut Project, items: &BoardSelection, ne
                 net_assignment,
                 ..source.clone()
             };
-            if vias.insert((at.x_nm, at.y_nm)) {
-                copied.added.insert(copy.id);
-                copied.vias += 1;
-                board.vias.push(copy);
-            }
-        }
-        for source in project.board.arcs.iter().filter(|arc| items.arcs.contains(&arc.id)) {
-            if counterpart(source.id).is_none() {
-                copied.skipped.insert(source.id);
+            let there = vias.entry((at.x_nm, at.y_nm)).or_default();
+            let same = |(via, on): &&(Via, Option<usize>)| {
+                (via.diameter_nm, via.drill_nm, via.protection) == (copy.diameter_nm, copy.drill_nm, copy.protection)
+                    && (*on == Some(net) || on.is_none() && via.net_assignment == copy.net_assignment)
+            };
+            if let Some((via, _)) = there.iter().find(same) {
+                copied.kept.insert(via.id);
                 continue;
             }
-            let mut copy = source.transformed(target.from, target.to, target.quarter_turns)?;
-            let same = |other: &crate::board::arc::ArcTrack| crate::board::arc::ArcTrack { id: copy.id, ..other.clone() } == copy;
-            if !board.arcs.iter().any(same) {
-                copy.id = crate::fresh_id()?;
-                copied.added.insert(copy.id);
-                copied.arcs += 1;
-                board.arcs.push(copy);
+            if let Some((via, _)) = there.iter().find(|(via, _)| !removable.contains(&via.id)) {
+                copied.conflicts.insert(via.id);
+                continue;
             }
+            there.push((copy.clone(), Some(net)));
+            let needs_contact = source.net_assignment.is_some() && copy.net_assignment.is_none();
+            copied.added.insert(copy.id, Copy { source: source.id, target: index, net, needs_contact });
+            copied.vias += 1;
+            board.vias.push(copy);
+        }
+        for source in project.board.arcs.iter().filter(|arc| items.arcs.contains(&arc.id)) {
+            let Some(net) = counterpart(source.id) else {
+                copied.skipped.insert(source.id);
+                continue;
+            };
+            let mut copy = source.transformed(target.from, target.to, target.quarter_turns)?;
+            let on = |id: &Uuid| copied.added.get(id).map(|copy| copy.net).or_else(|| nets.copper.get(id).copied());
+            let same = |other: &&crate::board::arc::ArcTrack| {
+                on(&other.id).is_none_or(|on| on == net) && crate::board::arc::ArcTrack { id: copy.id, ..(*other).clone() } == copy
+            };
+            if let Some(there) = board.arcs.iter().find(same) {
+                copied.kept.insert(there.id);
+                continue;
+            }
+            copy.id = crate::fresh_id()?;
+            copied.added.insert(copy.id, Copy { source: source.id, target: index, net, needs_contact: false });
+            copied.arcs += 1;
+            board.arcs.push(copy);
         }
         board.arcs.sort_by_key(|arc| arc.id);
     }
     Ok(copied)
+}
+
+/// Refuse copies that landed on another net than the counterpart of their source's. A track that
+/// touches only foreign copper joins no two nets, so the check for shorts does not see it.
+///
+/// # Errors
+/// The first such copy, and a via that lost its assignment and touches nothing that gives it the
+/// net.
+fn check_copied_nets(view: BoardView<'_>, copied: &Copied) -> Result<(), CommandError> {
+    if copied.added.is_empty() {
+        return Ok(());
+    }
+    let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?;
+    for object in geometry.items.iter().filter(|object| !object.mechanical && object.kind != ObjectKind::Pad) {
+        let Some(copy) = Uuid::parse_str(&object.name).ok().and_then(|id| copied.added.get(&id)) else { continue };
+        match object.intended_nets[..] {
+            [net] if net != copy.net => {
+                return Err(invalid(format!(
+                    "a copy for target {} would lie on copper of another net than the one it belongs to; place the target elsewhere",
+                    copy.target + 1
+                )));
+            }
+            [] if copy.needs_contact => {
+                return Err(invalid(format!(
+                    "via {} is assigned to a net, and the corresponding net of target {} cannot be assigned; assign a via to that net or leave this one out",
+                    copy.source,
+                    copy.target + 1
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

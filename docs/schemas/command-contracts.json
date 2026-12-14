@@ -10561,21 +10561,13 @@
                 "type": "array",
                 "uniqueItems": true
               },
-              "drawings": {
-                "items": {
-                  "format": "uuid",
-                  "type": "string"
-                },
-                "maxItems": 512,
-                "type": "array",
-                "uniqueItems": true
-              },
               "footprints": {
                 "items": {
                   "pattern": "^footprint-[1-9][0-9]*$",
                   "type": "string"
                 },
-                "maxItems": 4096,
+                "maxItems": 256,
+                "minItems": 1,
                 "type": "array",
                 "uniqueItems": true
               },
@@ -10596,17 +10588,11 @@
                 "maxItems": 16384,
                 "type": "array",
                 "uniqueItems": true
-              },
-              "zones": {
-                "items": {
-                  "format": "uuid",
-                  "type": "string"
-                },
-                "maxItems": 256,
-                "type": "array",
-                "uniqueItems": true
               }
             },
+            "required": [
+              "footprints"
+            ],
             "type": "object"
           },
           "replace_routing": {
