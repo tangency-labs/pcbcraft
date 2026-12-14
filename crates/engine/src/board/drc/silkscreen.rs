@@ -253,14 +253,7 @@ impl Capture {
             Vec::new()
         };
         let trees = self.openings.each_ref().map(|openings| Tree::new(openings.iter().map(|shape| shape.contour.bounds()).collect()));
-        let check = Check {
-            ink: self.ink.into_iter(),
-            openings: self.openings,
-            trees,
-            current: None,
-            clearance: clearance_nm as f64,
-            incomplete,
-        };
+        let check = Check { ink: self.ink.into_iter(), openings: self.openings, trees, current: None, clearance: clearance_nm as f64, incomplete };
         (errors, check)
     }
 }
