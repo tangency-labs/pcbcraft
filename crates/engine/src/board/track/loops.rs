@@ -350,6 +350,7 @@ impl<'a> Strand<'a> {
         Ok(strands)
     }
 
+    /// The ID of the track or the arc.
     fn id(&self) -> Uuid {
         match self {
             Self::Straight(track) => track.id,
@@ -357,6 +358,7 @@ impl<'a> Strand<'a> {
         }
     }
 
+    /// The copper layer of the track or the arc.
     fn layer(&self) -> Uuid {
         match self {
             Self::Straight(track) => track.layer,
@@ -364,6 +366,7 @@ impl<'a> Strand<'a> {
         }
     }
 
+    /// The copper width of the track or the arc.
     fn width_nm(&self) -> i64 {
         match self {
             Self::Straight(track) => track.width_nm,
@@ -377,6 +380,12 @@ impl<'a> Strand<'a> {
             Self::Straight(track) => [track.start, track.end],
             Self::Circular(arc, _) => [arc.start, arc.end],
         }
+    }
+
+    /// Whether the strand runs far from its ends although they are close together: an arc of more
+    /// than half a turn. Any other strand is at most π/2 times as long as its ends are apart.
+    fn loops_back(&self) -> bool {
+        matches!(self, Self::Circular(_, sweep) if sweep.sweep() > std::f64::consts::PI)
     }
 
     /// Whether the author locked it. Circular tracks have no lock.
@@ -1118,7 +1127,8 @@ impl IslandContext<'_> {
         let mut edges: Vec<Edge> = Vec::new();
         let mut sub_edge_count: Vec<usize> = vec![0; n_tracks];
         // Old tracks so short that both ends touch the same neighbor, by that vertex. They join
-        // nothing, so they are in no chain.
+        // nothing, so they are in no chain. An arc around most of a circle is no such stub: it is
+        // copper of its own, and the connectivity check below keeps what it hangs on.
         let mut stubs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         let mut split_steps = 0usize;
         for (local_ti, &is_added) in track_is_added.iter().enumerate() {
@@ -1162,7 +1172,8 @@ impl IslandContext<'_> {
             if let Some(count) = sub_edge_count.get_mut(local_ti) {
                 *count = emitted;
             }
-            if emitted == 0 && !is_added {
+            let loops_back = || self.island_tracks.get(local_ti).and_then(|&index| self.tracks.get(index)).is_some_and(Strand::loops_back);
+            if emitted == 0 && !is_added && !loops_back() {
                 stubs.entry(vs).or_default().push(local_ti);
             }
         }

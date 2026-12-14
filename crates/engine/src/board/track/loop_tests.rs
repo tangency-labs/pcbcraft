@@ -3390,3 +3390,66 @@ fn strands_cross_where_their_centerlines_do() {
     let meeting = (4f64 / 5.).asin() / std::f64::consts::PI;
     near(loops::crossings(&arc, &loops::Strand::Circular(&shifted, circular(&shifted))), &[(1. - meeting, meeting)]);
 }
+
+/// An arc around most of a circle, with both ends at the corner of the old path, is copper of its
+/// own and not a short corner. It is never removed with the path, and the path it hangs on stays.
+#[test]
+fn a_ring_on_the_old_path_is_not_taken_for_a_stub() {
+    use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
+    let (a, b) = (pads[0], pads[1]);
+    add(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, 6 * MM));
+    let old = all_tracks(&s);
+    let outward = (a.x_nm - b.x_nm).signum() * 3 * MM;
+    let ring = [Direction::Clockwise, Direction::Counterclockwise]
+        .map(|direction| ArcTrack {
+            id: Uuid::from_u128(0x1001),
+            layer: front,
+            width_nm: DEFAULT_WIDTH_NM,
+            center: at(a.x_nm + outward, 6 * MM),
+            start: at(a.x_nm, 6 * MM),
+            end: at(a.x_nm, 6 * MM - 1),
+            direction,
+        })
+        .into_iter()
+        .find(|ring| ArcGeometry::from_track(ring).unwrap().sweep() > 6.)
+        .unwrap();
+    s.apply(SET_ARCS, &json!({"board":board(&s),"arcs":[ring],"expected_revision":s.revision()})).unwrap();
+
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM), false);
+    assert_eq!((ids(&report, "removed_tracks"), ids(&report, "removed_arcs")), (Vec::new(), Vec::new()));
+    assert_eq!(all_arcs(&s), [ring.id]);
+    assert!(old.iter().all(|id| all_tracks(&s).contains(id)));
+}
+
+/// The inspection prepared with a route describes the board after its loops are removed, with and
+/// without an arc on the board.
+#[test]
+fn prepared_inspection_leaves_out_the_removed_path() {
+    for with_arc in [false, true] {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let pads = accepted_pads(&s);
+        if with_arc {
+            add_rounded(&mut s, front, DEFAULT_WIDTH_NM, &[at(30 * MM, 30 * MM), at(40 * MM, 30 * MM), at(40 * MM, 40 * MM)], 2 * MM);
+        }
+        add(&mut s, front, DEFAULT_WIDTH_NM, &detour(pads[0], pads[1], 6 * MM));
+        let count = all_tracks(&s).len();
+        let params = json!({
+            "board": board(&s),
+            "layer": front,
+            "width_nm": DEFAULT_WIDTH_NM,
+            "points": detour(pads[0], pads[1], -4 * MM),
+            "remove_loops": true,
+            "expected_revision": s.revision(),
+        });
+        let mut job = s.prepare_copper_edit(ADD_TRACKS, &params).unwrap().with_via_inspection();
+        while !job.step(64) {}
+        let prepared = job.take_result().unwrap().unwrap();
+        let inspection = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
+        assert_eq!(all_tracks(&s).len(), count, "three tracks replace three");
+        assert_eq!(inspection, s.inspect());
+    }
+}

@@ -1084,6 +1084,11 @@ impl CopperEditJob {
         let (candidate, report) = prepared?;
         let needs_revalidation = !candidate.board.teardrops.is_empty()
             || (report.changed() && (has_placed_net_ties(&candidate) || self.needs_relation_islands(&candidate)));
+        let reinspect = self.inspect_vias && report.changed();
+        if reinspect {
+            // The inspection was taken with the old path still on the board.
+            self.via_inspection = None;
+        }
         if needs_revalidation && let Some(lands) = &self.lands {
             // Rebuild copper contacts and run teardrop regeneration, net-tie validation or
             // relation island checks against the post-loop-removal board before finalizing.
@@ -1099,6 +1104,10 @@ impl CopperEditJob {
         }
         if report.changed() {
             self.relation_groups = None;
+        }
+        if reinspect {
+            let view = candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+            self.via_inspection = Some(view.inspect_routed());
         }
         self.candidate = Some(candidate);
         self.loop_removal = Some(report);
