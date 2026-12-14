@@ -25,19 +25,30 @@ const PURPOSES: [(&str, &str, &str); 2] = [("assembly", "assembly", "Assembled b
 const SIDES: [(&str, &str, &str); 2] = [("top", "top", "Top"), ("bottom", "bottom", "Bottom")];
 const SCOPES: [(bool, &str, &str); 2] = [(false, "all", "All with two or more pads"), (true, "selected", "Nets of the selected parts")];
 
-/// One length field: its parameter, its label and the value it starts with.
+/// One length field: its parameter, its label and the round value it starts with in each unit.
 struct Length {
     name: &'static str,
     label: &'static str,
-    start_nm: i64,
+    start_mm: &'static str,
+    start_mil: &'static str,
+}
+
+impl Length {
+    /// The text the field starts with.
+    fn start(&self, unit: Unit) -> String {
+        match unit {
+            Unit::Mm => format!("{} {}", self.start_mm, unit.symbol()),
+            Unit::Mil => format!("{} {}", self.start_mil, unit.symbol()),
+        }
+    }
 }
 
 /// The limits a test house states. The form starts with values common for spring probes.
 const LENGTHS: [Length; 4] = [
-    Length { name: "spacing_nm", label: "Probe spacing", start_nm: 2_540_000 },
-    Length { name: "land_nm", label: "Smallest land", start_nm: 1_000_000 },
-    Length { name: "part_clearance_nm", label: "To parts", start_nm: 500_000 },
-    Length { name: "edge_clearance_nm", label: "To board edge", start_nm: 3_000_000 },
+    Length { name: "spacing_nm", label: "Probe spacing", start_mm: "2.54", start_mil: "100" },
+    Length { name: "land_nm", label: "Smallest land", start_mm: "1", start_mil: "40" },
+    Length { name: "part_clearance_nm", label: "To parts", start_mm: "0.5", start_mil: "20" },
+    Length { name: "edge_clearance_nm", label: "To board edge", start_mm: "3", start_mil: "120" },
 ];
 
 /// What a dry run found.
@@ -192,7 +203,7 @@ impl PcbApp {
             only_selected: !selected_nets.is_empty(),
             selected_nets,
             per_net: "1".into(),
-            lengths: LENGTHS.map(|length| units::edit_label(length.start_nm, unit)),
+            lengths: LENGTHS.map(|length| length.start(unit)),
             key: None,
             result: Err(String::new()),
         }));
