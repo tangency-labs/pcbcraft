@@ -661,9 +661,9 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    two partner pads are exactly as near, the start is refused as ambiguous; start from the other
    member's pad instead. A pad on no saved pair, or on a pair awaiting review, is refused with a
    status-bar message.
-2. The centerline starts midway between the two pad centres and follows the pointer in the
-   single-track posture: a straight leg and a 45° leg, swapped with **/**. Click to fix the
-   vertices up to the pointer; **Backspace** removes the last one. Free points snap to the
+2. The centerline starts midway between the points where tracks meet the two pads, normally their
+   centres, and follows the pointer in the single-track posture: a straight leg and a 45° leg,
+   swapped with **/**. Click to fix the vertices up to the pointer; **Backspace** removes the last one. Free points snap to the
    view's grid laid from that midpoint, not from the board origin, so a pair leaves pads whose
    midpoint is off the grid in whole grid steps. A leg whose 45° or straight part would be
    shorter than half the pair pitch runs without it; at end pads the fans take up that offset.
