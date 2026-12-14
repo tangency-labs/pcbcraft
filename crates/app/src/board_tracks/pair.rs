@@ -190,7 +190,7 @@ impl Shown {
         for member in ["positive", "negative"] {
             let arcs = report[member]["arcs"].as_array()?.iter().map(corner_arc).collect::<Option<Vec<_>>>()?;
             for section in report[member]["sections"].as_array()? {
-                sections.push((section["layer"].as_str()?.to_owned(), with_arcs(&points(&section["points"])?, &arcs)));
+                sections.push((section["layer"].as_str()?.to_owned(), with_arcs(&points(&section["points"])?, section["layer"].as_str()?, &arcs)));
             }
         }
         let mut vias = Vec::new();
@@ -212,23 +212,33 @@ impl Shown {
     }
 }
 
-/// A rounded corner in a `route_pair` report: the sharp corner and its arc.
-fn corner_arc(value: &Value) -> Option<(Point, ArcGeometry)> {
+/// A rounded corner in a route's report.
+struct CornerArc {
+    layer: String,
+    /// Where the corner would be without the arc.
+    corner: Point,
+    arc: ArcGeometry,
+}
+
+/// Read one row of a report's `arcs`; `None` when it lacks a field.
+fn corner_arc(value: &Value) -> Option<CornerArc> {
     let point = |key: &str| serde_json::from_value::<Point>(value[key].clone()).ok();
     let direction = match value["direction"].as_str()? {
         "clockwise" => Direction::Clockwise,
         "counterclockwise" => Direction::Counterclockwise,
         _ => return None,
     };
-    Some((point("corner")?, ArcGeometry::from_stroke(point("center")?, point("start")?, point("end")?, direction, MIN_WIDTH_NM).ok()?))
+    let arc = ArcGeometry::from_stroke(point("center")?, point("start")?, point("end")?, direction, MIN_WIDTH_NM).ok()?;
+    Some(CornerArc { layer: value["layer"].as_str()?.to_owned(), corner: point("corner")?, arc })
 }
 
-/// `points` with each corner in `arcs` replaced by short lines along its arc.
-fn with_arcs(points: &[Point], arcs: &[(Point, ArcGeometry)]) -> Vec<Point> {
+/// `points`, which are on `layer`, with each corner that an arc on the same layer rounds replaced by
+/// short lines along the arc.
+fn with_arcs(points: &[Point], layer: &str, arcs: &[CornerArc]) -> Vec<Point> {
     const STEP: f64 = std::f64::consts::PI / 36.;
     let mut path = Vec::with_capacity(points.len());
     for point in points {
-        let Some((_, arc)) = arcs.iter().find(|(corner, _)| corner == point) else {
+        let Some(CornerArc { arc, .. }) = arcs.iter().find(|arc| arc.corner == *point && arc.layer == layer) else {
             path.push(*point);
             continue;
         };
@@ -370,6 +380,24 @@ impl PairTool {
         self.note = Some((label, response.ctx.input(|input| input.time) + NOTE_S));
     }
 
+    /// What the status bar says while the tool is armed: its next clicks and keys, with the shortcuts
+    /// that can be changed as they are set. An action without a shortcut is left out.
+    pub(crate) fn prompt(&self, keymap: &crate::keymap::Keymap) -> String {
+        if !self.routing() {
+            return "Route pair · Click a pad of a saved differential pair · Esc cancel".into();
+        }
+        let key = |id, action: &str| match keymap.display_or_empty(id) {
+            keys if keys.is_empty() => String::new(),
+            keys => format!(" · {keys} {action}"),
+        };
+        format!(
+            "Route pair · Click to fix a vertex · Click an end pad of the pair to finish there · / flip{}{}{} · V via pair · Backspace undo · Enter or End finish · Esc cancel",
+            key(crate::keymap::BOARD_ROUTE_OFFSET, "offset"),
+            key(crate::keymap::BOARD_RADIUS_DOWN, "smaller radius"),
+            key(crate::keymap::BOARD_RADIUS_UP, "larger radius"),
+        )
+    }
+
     /// Escape drops an unfinished pair route first, then disarms the tool. Returns false when
     /// the tool was not armed.
     pub(super) fn escape(&mut self) -> bool {
@@ -433,8 +461,9 @@ impl PairTool {
         }
     }
 
-    /// Choose a width, gap or corner radius explicitly. It applies to the current draft at once and to later
-    /// pickups until the board or its rules change. Refused, unchanged, outside the width
+    /// Choose a width, gap or corner radius explicitly. It applies to the current draft at once and to
+    /// later pickups: a width or gap until the board or its rules change, and a radius, which no rule
+    /// sets, until another is chosen. Refused, unchanged, outside the width
     /// limits, for a gap that is not above zero, or for a radius below zero or above the command's
     /// limit.
     pub(crate) fn select(&mut self, size: Size, value: i64) -> Result<(), String> {
@@ -463,7 +492,8 @@ impl PairTool {
 
     /// Adopt the pair's width and gap at pickup: the wider class track width and the larger
     /// class clearance at the two start pads, otherwise the board's preferred width and
-    /// clearance. Explicit choices keep priority. Returns the clearance for the halo.
+    /// clearance. Without any clearance the gap is the width, as the tracks may not touch. Explicit
+    /// choices keep priority. Returns the clearance for the halo.
     fn adopt_defaults(&mut self, view: BoardView<'_>, ends: &Ends, layer: Uuid) -> Result<i64, String> {
         let base = view.effective_rules().values;
         let (mut width, mut clearance) = (None::<i64>, base.clearance_nm);
@@ -477,7 +507,7 @@ impl PairTool {
             }
         }
         self.width_nm = self.width_override.or(width).unwrap_or(base.preferred_track_width_nm);
-        self.gap_nm = self.gap_override.unwrap_or(clearance);
+        self.gap_nm = self.gap_override.unwrap_or(if clearance > 0 { clearance } else { self.width_nm });
         Ok(clearance)
     }
 
