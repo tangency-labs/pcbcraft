@@ -1695,7 +1695,8 @@ mod substitution {
         let after = encode_documents(target.snapshot().unwrap()).unwrap();
         assert_eq!(after[UNSELECTED], saved[UNSELECTED]);
         let reopened = decode_documents(&after).unwrap();
-        assert_eq!(reopened.schematic_packages.definitions[&local.key()], local);
+        assert!(reopened.package_assignments().values().any(|assignment| assignment.key() == local.key()));
+        assert_eq!(reopened.assignment_definition(&local.key()), Some(&local));
         assert_eq!(reopened.assembly_variants(), before.assembly_variants());
     }
 
