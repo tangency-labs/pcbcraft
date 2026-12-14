@@ -29,9 +29,10 @@ A pad or via is chosen only if all of this holds on the probed `side`:
   `fabrication` tests the bare board, so parts are ignored.
 - The copper is inside the board outline and at least `edge_clearance_nm` from it.
   This is not checked while the board has no closed outline, so draw one first.
-  The exception is a footprint with outline paths or a cutout that make no valid
-  outline with the board's: then otherwise eligible pads and vias are refused as
-  `near_edge`.
+  The exception is a footprint with outline paths or a cutout that cannot be
+  combined with the board outline, either because the result is not valid or
+  because the board outline has arcs: then otherwise eligible pads and vias are
+  refused as `near_edge`.
 - Its center is at least `spacing_nm` from every other test point of the same
   purpose on that side, including points on nets outside the request.
 - Its pad number is used once in the footprint, because a mark names the number.
@@ -43,9 +44,9 @@ lands come first within each kind.
 
 By default every net with two or more pads gets one point. `nets` limits the
 choice to the named nets, and `per_net` asks for more points on each. Points that
-are already marked stay marked. A mark counts, on either side, when the solder
-mask leaves a side it covers open. On a via tented on one side, only a mark that
-covers the open side counts. To use both
+are already marked stay marked. Only marks of the requested `purpose` count. Such a mark
+counts, on either side, when the solder mask leaves a side it covers open. On a
+via tented on one side, only a mark that covers the open side counts. To use both
 sides, run the command for one side and then for the other: the second run only
 fills the nets that the first one left short.
 
@@ -56,7 +57,7 @@ fills the nets that the first one left short.
 | Field | Meaning |
 | --- | --- |
 | `nets`, `per_net` | Nets covered and points wanted on each |
-| `kept` | Marks that were already there and count: the solder mask leaves a side they cover open |
+| `kept` | Marks of the requested purpose that were already there and count: the solder mask leaves a side they cover open |
 | `added` | For each new point: the `net`, the `target` as `pcb.set_test_point` takes it, its center `at` and the diameter `land_nm` of its open copper |
 | `short` | Each net that has fewer points than wanted, with how many it `has` and `refused`: how many of its pads and vias failed, by `reason` |
 
