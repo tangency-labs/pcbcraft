@@ -749,18 +749,31 @@ impl BoardView<'_> {
 
     /// Clearance findings of routed copper, pads and openings that involve an object for which
     /// `edited` holds, in board order, under the board's own rules and net classes. Zone fills and
-    /// the other design rules are not checked.
-    pub(crate) fn clearance_findings(self, edited: impl Fn(&str) -> bool) -> Result<Vec<Violation>, String> {
+    /// the other design rules are not checked. Objects listed in `names` go by the name given
+    /// there, in `edited` and in the findings. Names also decide the order of the two nets in the
+    /// text and which of two equally near places is marked, so findings do not depend on IDs that
+    /// are renamed.
+    pub(crate) fn clearance_findings(self, names: &BTreeMap<String, String>, edited: impl Fn(&str) -> bool) -> Result<Vec<Violation>, String> {
         self.require_post_machining_support()?;
         self.require_pad_group_drc_support()?;
         self.require_no_teardrops()?;
-        let geometry = BoardGeometry::try_with_arcs(self)?;
+        let mut geometry = BoardGeometry::try_with_arcs(self)?;
+        for item in &mut geometry.items {
+            if let Some(name) = names.get(&item.name) {
+                item.name.clone_from(name);
+            }
+        }
         let effective = self.effective_rules();
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut Findings::default());
         Ok(geometry
             .clearance_pairs(effective.values.clearance_nm, class_rules.as_ref())
             .filter(|decision| [decision.first, Some(decision.second)].into_iter().flatten().any(|index| edited(&geometry.items[index].name)))
-            .filter_map(|decision| clearance_finding(&geometry.items, decision))
+            .filter_map(|mut decision| {
+                if let Some(first) = decision.first.filter(|&first| geometry.items[first].name > geometry.items[decision.second].name) {
+                    (decision.first, decision.second) = (Some(decision.second), first);
+                }
+                clearance_finding(&geometry.items, decision)
+            })
             .collect())
     }
 

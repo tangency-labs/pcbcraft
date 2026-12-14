@@ -241,31 +241,27 @@ fn track_shape(track: &Track) -> TrackShape {
 /// New copper gets its ID only when the copy is made, so it is named `SOURCE@TARGET` after the
 /// object it copies and the number of its target, counted from 1. A dry run then reports the same.
 fn clearance_findings(next: BoardView<'_>, moved: &BTreeSet<String>, copied: &Copied) -> Result<Value, CommandError> {
-    let added: BTreeMap<String, String> =
+    let names: BTreeMap<String, String> =
         copied.added.iter().map(|(id, copy)| (id.to_string(), format!("{}@{}", copy.source, copy.target + 1))).collect();
-    let edited = |name: &str| added.contains_key(name) || name.split_once(':').is_some_and(|(footprint, _)| moved.contains(footprint));
-    let mut findings = next.clearance_findings(edited).map_err(CommandError::Unavailable)?;
-    for finding in &mut findings {
-        for item in &mut finding.items {
-            if let Some(name) = added.get(item) {
-                item.clone_from(name);
-            }
-        }
-        finding.items.sort();
-    }
+    let added: BTreeSet<&str> = names.values().map(String::as_str).collect();
+    let edited = |name: &str| added.contains(name) || name.split_once(':').is_some_and(|(footprint, _)| moved.contains(footprint));
+    let mut findings = next.clearance_findings(&names, edited).map_err(CommandError::Unavailable)?;
     findings.sort_by(|a, b| (&a.items, a.at.x_nm, a.at.y_nm).cmp(&(&b.items, b.at.x_nm, b.at.y_nm)));
     Ok(listed("findings", findings.iter().map(|finding| json!({"message": finding.message, "at": finding.at, "items": finding.items}))))
 }
 
-/// Tracks of `before` that ended on a pad of a moved part and do not any more.
+/// Tracks of `before` that ended on a pad of a moved part and are off that pad in `next`, also
+/// when the end now lies on another pad.
 fn detached(before: BoardView<'_>, next: BoardView<'_>, moved: &BTreeSet<String>, removed: &BTreeSet<Uuid>) -> BTreeSet<Uuid> {
-    let now = super::super::track::carried_ends(next, moved);
-    let lost = |id: &Uuid, (start, end): (bool, bool)| {
-        let (starts, ends) = now.get(id).copied().unwrap_or_default();
-        start && !starts || end && !ends
-    };
-    let old = super::super::track::carried_ends(before, moved);
-    old.into_iter().filter(|(id, ends)| !removed.contains(id) && lost(id, *ends)).map(|(id, _)| id).collect()
+    let now = super::super::track::touched_pads(next, moved);
+    let old = super::super::track::touched_pads(before, moved);
+    old.into_iter()
+        .filter(|(id, pads)| {
+            let stayed = now.get(id).is_some_and(|now| pads.iter().zip(now).all(|(old, now)| old.is_subset(now)));
+            !removed.contains(id) && !stayed
+        })
+        .map(|(id, _)| id)
+        .collect()
 }
 
 impl Session {
@@ -512,6 +508,8 @@ struct Copied {
     skipped: BTreeSet<Uuid>,
     /// Copper that already was what a copy would be.
     kept: BTreeSet<Uuid>,
+    /// The kept vias on no net yet whose source is assigned to one that could not follow.
+    unassigned: BTreeMap<Uuid, Copy>,
     /// Vias that stay in the place of a copy although they differ from it.
     conflicts: BTreeSet<Uuid>,
 }
@@ -586,8 +584,12 @@ fn copy_copper(
                 (via.diameter_nm, via.drill_nm, via.protection) == (copy.diameter_nm, copy.drill_nm, copy.protection)
                     && (*on == Some(net) || on.is_none() && via.net_assignment == copy.net_assignment)
             };
+            let needs_contact = source.net_assignment.is_some() && copy.net_assignment.is_none();
             if let Some((via, _)) = there.iter().find(same) {
                 copied.kept.insert(via.id);
+                if needs_contact {
+                    copied.unassigned.insert(via.id, Copy { source: source.id, target: index, net, needs_contact });
+                }
                 continue;
             }
             if let Some((via, _)) = there.iter().find(|(via, _)| !removable.contains(&via.id)) {
@@ -595,7 +597,6 @@ fn copy_copper(
                 continue;
             }
             there.push((copy.clone(), Some(net)));
-            let needs_contact = source.net_assignment.is_some() && copy.net_assignment.is_none();
             copied.added.insert(copy.id, Copy { source: source.id, target: index, net, needs_contact });
             copied.vias += 1;
             board.vias.push(copy);
@@ -624,19 +625,21 @@ fn copy_copper(
     Ok(copied)
 }
 
-/// Refuse copies that landed on another net than the counterpart of their source's. A track that
+/// Refuse copies, and vias kept in place of one, that landed on another net than the counterpart of their source's. A track that
 /// touches only foreign copper joins no two nets, so the check for shorts does not see it.
 ///
 /// # Errors
 /// The first such copy, and a via that lost its assignment and touches nothing that gives it the
 /// net.
 fn check_copied_nets(view: BoardView<'_>, copied: &Copied) -> Result<(), CommandError> {
-    if copied.added.is_empty() {
+    if copied.added.is_empty() && copied.unassigned.is_empty() {
         return Ok(());
     }
     let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?;
     for object in geometry.items.iter().filter(|object| !object.mechanical && object.kind != ObjectKind::Pad) {
-        let Some(copy) = Uuid::parse_str(&object.name).ok().and_then(|id| copied.added.get(&id)) else { continue };
+        let Some(copy) = Uuid::parse_str(&object.name).ok().and_then(|id| copied.added.get(&id).or_else(|| copied.unassigned.get(&id))) else {
+            continue;
+        };
         match object.intended_nets[..] {
             [net] if net != copy.net => {
                 return Err(invalid(format!(
