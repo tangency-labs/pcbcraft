@@ -163,7 +163,8 @@ fn a_group_takes_a_radius_and_steps_sideways_while_routing() {
     let board = h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().to_vec();
     let widest = board.iter().map(|arc| (arc.radius_squared_nm2().unwrap() as f64).sqrt() as i64).max().unwrap();
     assert!(board.len() >= 4 && widest > 500_000, "{} arcs up to {widest}", board.len());
-    let up = tracks(&h).iter().map(|track| track.start.y_nm.min(track.end.y_nm)).min().unwrap();
+    // The step is taken late, so it ends in an arc at the last vertex.
+    let up = board.iter().map(|arc| arc.start.y_nm.min(arc.end.y_nm)).min().unwrap();
     assert_eq!(up, -5_080_000, "both tracks end beside the last vertex");
 }
 
