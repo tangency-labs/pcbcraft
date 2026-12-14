@@ -55,7 +55,7 @@ fn a_picture_paints_what_the_editor_paints() {
 
     let editor = egui::Context::default();
     let input = begin(&editor);
-    let display = Display { opacity: 0, outside_paper: false, appearance: Default::default() };
+    let display = Display { opacity: 0, outside_paper: false, appearance: Default::default(), hatch_unconfirmed_previews: false };
     let mut view = camera.clone();
     let mut canvas = Rect::NOTHING;
     let shown = shapes(editor.run_ui(input, |ui| {
@@ -91,6 +91,8 @@ fn a_picture_paints_what_the_editor_paints() {
             "Schematic canvas",
             None,
             &crate::keymap::Keymap::default(),
+            false,
+            &Default::default(),
         );
     }));
 

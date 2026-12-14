@@ -50,7 +50,8 @@ pub fn render_sheet(project: &Project, region: Option<[Point; 2]>, size: [u32; 2
 
 /// Paint the saved sheet in `rect` with the current theme's paper and no grid.
 fn paint(painter: &Painter, project: &Project, camera: &Camera, rect: Rect) {
-    let display = Display { opacity: 0, outside_paper: false, appearance: pcbcraft_chrome::paper::Appearance::default() };
+    let display =
+        Display { opacity: 0, outside_paper: false, appearance: pcbcraft_chrome::paper::Appearance::default(), hatch_unconfirmed_previews: false };
     let appearances = Draft::default().appearances(project, 0, true);
     sheet::Sheet { painter, project, camera, rect, display, appearances: &appearances }.saved();
 }
