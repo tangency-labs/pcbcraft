@@ -22,6 +22,8 @@ mod board_artwork_import;
 mod board_canvas;
 mod board_clipboard;
 mod board_code;
+#[cfg(not(target_arch = "wasm32"))]
+mod board_compare;
 mod board_dimension;
 mod board_dimensions;
 mod board_drawing;
@@ -3264,10 +3266,13 @@ impl PcbApp {
             // A Delete/Backspace chord bound to an action that runs here (Shift+Delete, say) stays for
             // that action's own dispatch below.
             let board_actions = keymap::active_in(keymap::Scope::Board);
-            if ctx.input_mut(|i| {
+            let delete = ctx.input_mut(|i| {
                 self.keymap.consume_unbound_key(i, Key::Delete, &board_actions)
                     || (backspace_deletes && self.keymap.consume_unbound_key(i, Key::Backspace, &board_actions))
-            }) {
+            });
+            // The earlier board's canvas never takes a deletion request, so one made there would
+            // delete from the current board once the comparison closes.
+            if delete && !board_clipboard::shows_earlier(&self.views.active.board) {
                 if !board_clipboard::busy(&self.views.active.board) {
                     self.delete_board_items();
                 } else if !self.views.active.board.tracks.selected.is_empty() {
@@ -3325,6 +3330,10 @@ impl PcbApp {
             } else {
                 0
             };
+            if board_clipboard::shows_earlier(&self.views.active.board) {
+                let board = &mut self.views.active.board;
+                (board.move_requested, board.flip_requested, board.rotate_requested) = (false, false, 0);
+            }
             if self.keymap.consume(ctx, keymap::VIEW_GRID_COARSER) {
                 self.cycle_grid(false);
             } else if self.keymap.consume(ctx, keymap::VIEW_GRID_FINER) {
@@ -4097,6 +4106,7 @@ impl PcbApp {
         self.poll_library_sources(ctx);
         self.poll_model_previews(ctx);
         self.poll_zone_fills(ctx);
+        self.poll_board_comparisons(ctx);
         self.poll_live_control_unpainted(ctx);
         self.assistant.poll_chat_events(ctx);
         self.update_tick(ctx);
@@ -4181,6 +4191,8 @@ impl PcbApp {
         self.finish_view_actions(&ctx);
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_board_comparisons(&ctx);
         for view in self.views.all_mut() {
             // Canvas input runs after the card; use its final selection before publication.
             #[cfg(not(target_arch = "wasm32"))]

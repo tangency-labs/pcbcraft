@@ -987,7 +987,8 @@ The PCB ribbon separates **Layout**, **Draw**, **Analyze**, **Manufacture**,
 **Libraries** and **View**. Layout contains footprint placement, Route, clipboard,
 Modify and board setup/synchronization. Alignment and distribution are available
 in the Modify menu. Draw contains Line and Rectangle, which use the active layer.
-Analyze contains checks, measurement, cross-probing and the BOM report; Manufacture contains
+Analyze contains checks, measurement, cross-probing, the BOM report and
+[Compare](pcb/board-object-diff.md), which shows changes since an earlier copy; Manufacture contains
 fabrication outputs; Libraries contains library editors and sources; View contains
 panels, navigation, Flip view and window layout.
 
