@@ -27,6 +27,51 @@ impl Pad {
 pub(super) struct Hit {
     pub(super) pad: Pad,
     pub(super) membership: Option<usize>,
+    /// The pointer is on the pad's copper, not just near its centre.
+    pub(super) over: bool,
+}
+
+impl Hit {
+    /// Why a route cannot go to this pad of another net, for a pointer on its copper; `None` beside
+    /// it, where the route may well pass. `route` is what the tool routes: `pair`, say.
+    pub(super) fn off_route(&self, view: BoardView<'_>, route: &str) -> Option<String> {
+        let number = &self.pad.number;
+        self.over.then(|| match self.membership.and_then(|membership| view.net_membership_name(membership)) {
+            Some(net) => format!("Pad {number} is on {net}, not on this {route}"),
+            None => format!("Pad {number} has no net"),
+        })
+    }
+}
+
+/// Why a click at the pointer is refused.
+pub(super) enum Refusal {
+    /// The pad is on the route, but the other ends cannot be found. Nothing is previewed.
+    NoEnds(String),
+    /// The pad is not on the route. The preview goes on, since the pointer may only pass.
+    OffRoute(String),
+}
+
+impl Refusal {
+    /// What a click reports in the status bar.
+    pub(super) fn message(self) -> String {
+        match self {
+            Self::NoEnds(message) => message,
+            Self::OffRoute(reason) => format!("{reason}. Click an outlined pad to finish there."),
+        }
+    }
+}
+
+/// The pads a route in progress can end on: those on its nets, without the ones it starts from.
+pub(crate) struct EndPads {
+    pub(super) nets: Vec<usize>,
+    pub(super) starts: Vec<Pad>,
+}
+
+impl EndPads {
+    /// Whether `footprint`'s pad `number` on board net `membership` is one of them.
+    pub(crate) fn contains(&self, footprint: &str, number: &str, membership: Option<usize>) -> bool {
+        membership.is_some_and(|net| self.nets.contains(&net)) && !self.starts.iter().any(|pad| pad.footprint == footprint && pad.number == number)
+    }
 }
 
 /// A rounded corner in the report of `pcb.route_pair` or `pcb.route_bundle`.
@@ -307,7 +352,7 @@ pub(super) fn pad_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView
             let distance = camera.screen(center, rect).distance(pointer);
             let rank = if over { 0. } else { distance };
             if (over || distance <= SNAP_PX) && best.as_ref().is_none_or(|(nearest, _)| rank < *nearest) {
-                let hit = Hit { pad: Pad { footprint: id.clone(), number: pad.number.clone(), center }, membership: pad.net_membership };
+                let hit = Hit { pad: Pad { footprint: id.clone(), number: pad.number.clone(), center }, membership: pad.net_membership, over };
                 best = Some((rank, hit));
             }
         }

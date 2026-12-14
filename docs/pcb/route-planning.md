@@ -681,6 +681,8 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    again turns towards the pointer as before.
 3. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
    the same rule): the centerline ends at their midpoint and both tracks fan out to the pads.
+   The pads the pair can end on are outlined while you route. On a pad of another net the pointer
+   says which net it is, and a click there is refused instead of fixing a vertex.
    **Enter**, **End** or a double-click finishes at the fixed vertices without end pads.
    **Esc** drops the unfinished route without editing; a second **Esc** disarms the tool.
 4. To change layers, press **V** (or **PgUp**/**PgDn** for the front or back copper, as for a
@@ -825,7 +827,8 @@ on the view's copper worker, and finishing is one undo step.
    corners, **O** steps sideways, and **.**, **,** or the wheel
    over the canvas with **Alt** held change the corner radius.
 3. Click another pad of one of the nets to finish there. Every other net ends on its pad nearest to the
-   clicked one, on the same footprint if it has one there. **Enter**, **End** or a double-click finishes
+   clicked one, on the same footprint if it has one there. The pads of these nets are outlined once the
+   route has left its start, and a click on a pad of another net is refused with the name of its net. **Enter**, **End** or a double-click finishes
    at the last vertex without end pads.
 
 **Backspace** takes back the last vertex, then the last pad. **Esc** drops the group, and a second

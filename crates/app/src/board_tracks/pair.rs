@@ -37,9 +37,11 @@
 //! steps. A leg whose 45° or straight part would be shorter than half the pair pitch runs
 //! without it: such a sliver cannot carry two offset tracks, and at the end pads their fans
 //! take up the small offset instead.
-use super::course::{Hit, Pad, Sizes, Style, corner_arc, course_from_via, course_to, distance2, grid_from, pad_at, same_route, with_arcs};
+use super::course::{
+    EndPads, Hit, Pad, Refusal, Sizes, Style, corner_arc, course_from_via, course_to, distance2, grid_from, pad_at, same_route, with_arcs,
+};
 use super::planning::Bend;
-use super::radius_step::{CornerRadius, Note};
+use super::radius_step::{CornerRadius, Note, label_at};
 use super::*;
 use pcbcraft_engine::board::track::{
     BoardPair, MAX_WIDTH_NM, MIN_WIDTH_NM, PairRole, ROUTE_PAIR, SidewaysStep, pair_centerline, pair_for_membership,
@@ -213,6 +215,8 @@ pub(crate) struct PairTool {
     draft: Option<Draft>,
     /// The latest pointer target, kept when the pointer leaves the canvas.
     target: Option<Target>,
+    /// Why the pad under the pointer cannot end the route, shown at the pointer.
+    off_route: Option<String>,
     /// The latest dry-run request, so painting can tell a current preview from an older one.
     requested: Option<Value>,
     shown: Option<Shown>,
@@ -256,6 +260,7 @@ impl PairTool {
     fn drop_draft(&mut self) {
         self.draft = None;
         self.target = None;
+        self.off_route = None;
         self.requested = None;
         self.shown = None;
         self.radius.forget_steps();
@@ -315,6 +320,20 @@ impl PairTool {
             key(crate::keymap::BOARD_RADIUS_DOWN, "smaller radius"),
             key(crate::keymap::BOARD_RADIUS_UP, "larger radius"),
         )
+    }
+
+    /// The pads the route in progress can end on.
+    pub(super) fn end_pads(&self) -> Option<EndPads> {
+        self.draft.as_ref().map(|draft| EndPads {
+            nets: vec![draft.pair.positive, draft.pair.negative],
+            starts: vec![draft.start.positive.clone(), draft.start.negative.clone()],
+        })
+    }
+
+    /// Why the pad under the pointer cannot end the route, if it cannot.
+    #[cfg(test)]
+    pub(crate) fn off_route(&self) -> Option<&str> {
+        self.off_route.as_deref()
     }
 
     /// Escape drops an unfinished pair route first, then disarms the tool. Returns false when
@@ -513,19 +532,21 @@ fn start_ends(view: BoardView<'_>, layer: Uuid, hit: Hit) -> Result<(BoardPair, 
 
 /// The target under the pointer: a pad of the pair with copper on the route's current layer,
 /// other than the start pads, ends the route on it and its partner; anything else is a point of
-/// the grid laid from the start midpoint (Ctrl bypasses the grid). The error explains
-/// a pair pad whose partner cannot be found, for a click to report.
-fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, draft: &Draft, snap_to_grid: bool) -> (Target, Option<String>) {
+/// the grid laid from the start midpoint (Ctrl bypasses the grid). A click is refused on a
+/// pair pad whose partner cannot be found and on the copper of any other net's pad.
+fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, draft: &Draft, snap_to_grid: bool) -> (Target, Option<Refusal>) {
     let free = Target::Free(grid_from(pointer, camera, rect, draft.start.midpoint(), snap_to_grid));
     let Ok(layer) = Uuid::parse_str(draft.current_layer()) else { return (free, None) };
     let Some(hit) = pad_at(pointer, camera, rect, view, layer) else { return (free, None) };
     if draft.start.contains(&hit.pad.footprint, &hit.pad.number) {
         return (free, None);
     }
-    let Some(role) = hit.membership.and_then(|membership| draft.pair.role(membership)) else { return (free, None) };
+    let Some(role) = hit.membership.and_then(|membership| draft.pair.role(membership)) else {
+        return (free, hit.off_route(view, "pair").map(Refusal::OffRoute));
+    };
     match partner(view, layer, &hit.pad, draft.pair.partner(role), Some(&draft.start)) {
         Ok(other) => (Target::Pads(ends(role, hit.pad, other)), None),
-        Err(error) => (free, Some(error)),
+        Err(error) => (free, Some(Refusal::NoEnds(error))),
     }
 }
 
@@ -794,9 +815,9 @@ pub(super) fn interact(
         }
         return out;
     };
-    let (target, error) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
-    if let Some(error) = error {
-        out.error = Some(error);
+    let (target, refusal) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
+    if let Some(refusal) = refusal {
+        out.error = Some(refusal.message());
         return out;
     }
     match target {
@@ -837,7 +858,11 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
         let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
         // A click on a pair pad whose partner cannot be found is refused, so nothing is previewed there.
         let (target, refusal) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
-        state.pair.target = refusal.is_none().then_some(target);
+        (state.pair.target, state.pair.off_route) = match refusal {
+            None => (Some(target), None),
+            Some(Refusal::OffRoute(reason)) => (Some(target), Some(reason)),
+            Some(Refusal::NoEnds(_)) => (None, None),
+        };
     }
     let pair = &state.pair;
     let Some(params) = pair
@@ -865,7 +890,8 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
 /// section in its layer's colour, and its via pairs (all dimmed while a newer request is pending
 /// or was refused), the centerline guide, markers on the start and end pads, and the routing
 /// crosshair at the target. Before a route starts, only the crosshair follows the pointer. A corner
-/// radius that was just stepped shows beside the pointer for a moment.
+/// radius that was just stepped shows beside the pointer for a moment, and so does the reason why the
+/// pad there cannot end the route, for as long as the pointer is on it.
 pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camera, view: BoardView<'_>, state: &State, appearance: &Appearance) {
     let rect = response.rect;
     let anchor = menu_anchor(response);
@@ -929,6 +955,9 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(grid_target(pointer, camera, rect, snap_to_grid), rect), false);
     }
     if let Some(pointer) = pointer {
-        pair.note.paint(painter, pointer);
+        match &pair.off_route {
+            Some(reason) => label_at(painter, pointer, reason),
+            None => pair.note.paint(painter, pointer),
+        }
     }
 }

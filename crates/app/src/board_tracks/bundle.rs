@@ -12,9 +12,9 @@
 //!
 //! **End pads.** A click on another pad of one of the nets finishes there. Every other net ends on its
 //! pad nearest to the clicked one: pads of the same footprint first, then any footprint.
-use super::course::{Hit, Pad, Sizes, Style, corner_arc, course_to, distance2, grid_from, pad_at, same_route, with_arcs};
+use super::course::{EndPads, Hit, Pad, Refusal, Sizes, Style, corner_arc, course_to, distance2, grid_from, pad_at, same_route, with_arcs};
 use super::planning::Bend;
-use super::radius_step::{CornerRadius, Note};
+use super::radius_step::{CornerRadius, Note, label_at};
 use super::*;
 use pcbcraft_engine::{
     ROUTE_BUNDLE,
@@ -144,6 +144,8 @@ pub(crate) struct BundleTool {
     draft: Option<Draft>,
     /// The latest pointer target, kept when the pointer leaves the canvas.
     target: Option<Target>,
+    /// Why the pad under the pointer cannot end the route, shown at the pointer.
+    off_route: Option<String>,
     /// Where a drag that picks pads started.
     box_start: Option<Pos2>,
     /// The latest dry-run request, so painting can tell a current preview from an older one.
@@ -186,6 +188,7 @@ impl BundleTool {
     fn drop_draft(&mut self) {
         self.draft = None;
         self.target = None;
+        self.off_route = None;
         self.box_start = None;
         self.requested = None;
         self.shown = None;
@@ -216,6 +219,20 @@ impl BundleTool {
             self.text[2] = units::edit_label(self.radius.nm, unit);
             self.note.show(label, &response.ctx);
         }
+    }
+
+    /// The pads the route in progress can end on; `None` while pads are still picked.
+    pub(super) fn end_pads(&self) -> Option<EndPads> {
+        self.draft.as_ref().filter(|draft| !draft.points.is_empty()).map(|draft| EndPads {
+            nets: draft.members.iter().map(|member| member.membership).collect(),
+            starts: draft.members.iter().map(|member| member.pad.clone()).collect(),
+        })
+    }
+
+    /// Why the pad under the pointer cannot end the route, if it cannot.
+    #[cfg(test)]
+    pub(crate) fn off_route(&self) -> Option<&str> {
+        self.off_route.as_deref()
     }
 
     /// Escape drops the picked pads and the unfinished route first, then disarms the tool. Returns
@@ -380,7 +397,7 @@ fn pads_in(window: Rect, camera: &Camera, rect: Rect, view: BoardView<'_>, layer
         for pad in footprint.pads {
             let Some(center) = pad.contact_on(layer).filter(|center| window.contains(camera.screen(*center, rect))) else { continue };
             if pad.net_membership.is_some() {
-                hits.push(Hit { pad: Pad { footprint: id.clone(), number: pad.number, center }, membership: pad.net_membership });
+                hits.push(Hit { pad: Pad { footprint: id.clone(), number: pad.number, center }, membership: pad.net_membership, over: true });
             }
         }
     }
@@ -424,21 +441,21 @@ fn end_pads(view: BoardView<'_>, layer: Uuid, draft: &Draft, hit: &Hit) -> Resul
     draft.members.iter().zip(found).map(nearest).collect()
 }
 
-/// The target under the pointer. The error explains end pads that cannot be found, for a click to
-/// report. Once the route left its pads, the pads of other nets are ordinary points.
-fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, draft: &Draft, snap_to_grid: bool) -> (Target, Option<String>) {
+/// The target under the pointer. A click is refused where end pads cannot be found and, once the
+/// route left its pads, on the copper of a pad of another net.
+fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, draft: &Draft, snap_to_grid: bool) -> (Target, Option<Refusal>) {
     let free = Target::Free(grid_from(pointer, camera, rect, draft.middle(), snap_to_grid));
     let Ok(layer) = Uuid::parse_str(&draft.layer) else { return (free, None) };
     let Some(hit) = pad_at(pointer, camera, rect, view, layer) else { return (free, None) };
     let Some(index) = hit.membership.and_then(|membership| draft.member(membership)) else {
-        return (if draft.points.is_empty() { Target::Pick(hit.pad) } else { free }, None);
+        return if draft.points.is_empty() { (Target::Pick(hit.pad), None) } else { (free, hit.off_route(view, "group").map(Refusal::OffRoute)) };
     };
     if draft.members[index].pad == hit.pad || draft.members.len() < 2 {
         return (Target::Pick(hit.pad), None);
     }
     match end_pads(view, layer, draft, &hit) {
         Ok(pads) => (Target::Pads(pads), None),
-        Err(error) => (free, Some(error)),
+        Err(error) => (free, Some(Refusal::NoEnds(error))),
     }
 }
 
@@ -756,9 +773,9 @@ pub(super) fn interact(
         out.advanced = out.error.is_none();
         return out;
     };
-    let (target, error) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
-    if let Some(error) = error {
-        out.error = Some(error);
+    let (target, refusal) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
+    if let Some(refusal) = refusal {
+        out.error = Some(refusal.message());
         return out;
     }
     match target {
@@ -805,7 +822,11 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
         let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
         // A click on a pad whose group cannot find its ends is refused, so nothing is previewed there.
         let (target, refusal) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
-        state.bundle.target = refusal.is_none().then_some(target);
+        (state.bundle.target, state.bundle.off_route) = match refusal {
+            None => (Some(target), None),
+            Some(Refusal::OffRoute(reason)) => (Some(target), Some(reason)),
+            Some(Refusal::NoEnds(_)) => (None, None),
+        };
     }
     let source = draft.source;
     let tool = &state.bundle;
@@ -904,6 +925,9 @@ pub(super) fn paint(
             painter.ctx().set_cursor_icon(egui::CursorIcon::None);
             pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(aim, rect), landed);
         }
-        tool.note.paint(painter, pointer);
+        match &tool.off_route {
+            Some(reason) => label_at(painter, pointer, reason),
+            None => tool.note.paint(painter, pointer),
+        }
     }
 }

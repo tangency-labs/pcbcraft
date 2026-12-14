@@ -59,6 +59,12 @@ impl CornerRadius {
     }
 }
 
+/// Paint `label` beside the pointer, clear of the crosshair.
+pub(super) fn label_at(painter: &Painter, pointer: Pos2, label: &str) {
+    let size = pcbcraft_chrome::board::dimension_label_size(painter, label);
+    pcbcraft_chrome::board::dimension_label(painter, pointer + egui::vec2(16. + size.x / 2., 16. + size.y / 2.), label);
+}
+
 /// What a key or the wheel just changed, shown beside the pointer for a moment, and when it goes.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Note(Option<(String, f64)>);
@@ -74,8 +80,7 @@ impl Note {
         let Some((label, until)) = &self.0 else { return };
         let left = until - painter.ctx().input(|input| input.time);
         if left > 0. {
-            let size = pcbcraft_chrome::board::dimension_label_size(painter, label);
-            pcbcraft_chrome::board::dimension_label(painter, pointer + egui::vec2(16. + size.x / 2., 16. + size.y / 2.), label);
+            label_at(painter, pointer, label);
             painter.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
         }
     }

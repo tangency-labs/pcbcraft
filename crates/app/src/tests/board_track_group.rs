@@ -1,6 +1,6 @@
 //! Route › Track group drives `pcb.route_bundle` through real canvas input: pads are picked by clicks
 //! or a box, the preview is the command's dry run, and finishing is one undo step.
-use super::board_pair_route::{PITCH, click_board, footprint_at, geometry, p, pad_center, pair_board};
+use super::board_pair_route::{BYSTANDER, PITCH, click_board, crowded_board, footprint_at, geometry, marked, p, pad_center, pair_board};
 use super::board_tracks::{at, tracks};
 use super::*;
 use crate::board_tracks::bundle::{BundleTool, Size};
@@ -166,6 +166,34 @@ fn a_group_takes_a_radius_and_steps_sideways_while_routing() {
     // The step is taken late, so it ends in an arc at the last vertex.
     let up = board.iter().map(|arc| arc.start.y_nm.min(arc.end.y_nm)).min().unwrap();
     assert!((up + 5_080_000).abs() <= 2, "the tracks end beside the last vertex, to whole nanometres: {up}");
+}
+
+/// A pad of another net can be picked until the route leaves its pads. Then the far pads of the picked
+/// nets are marked as ends, and the other pad is refused with the name of its net.
+#[test]
+fn a_pad_of_another_net_explains_why_the_group_cannot_end_there() {
+    let mut h = crowded_board(false);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    pick_left(&mut h);
+    let [right, other] = [PITCH, BYSTANDER.x_nm].map(|x| footprint_at(&h, x));
+    let wrong = pad_center(&h, &other, "1");
+    let pos = at(&h, wrong);
+    h.hover_at(pos);
+    h.run();
+    assert_eq!(group(&h).off_route(), None, "it can still be picked");
+    assert!(h.state().views.active.board.tracks.end_pads().is_none());
+
+    click_board(&mut h, p(3_000_000, 0));
+    assert_eq!(group(&h).progress(), (2, true));
+    assert_eq!(marked(&h), [(right.clone(), "1".to_owned()), (right, "2".to_owned())]);
+    h.hover_at(pos);
+    h.run();
+    let reason = group(&h).off_route().expect("the pad is not in the group").to_owned();
+    assert!(reason.ends_with(", not on this group"), "{reason}");
+    click_board(&mut h, wrong);
+    assert_eq!(h.state().message, Some(format!("{reason}. Click an outlined pad to finish there.")));
+    assert_eq!(group(&h).progress(), (2, true));
 }
 
 /// A menu or chooser open elsewhere pauses the tool but keeps the picked pads and vertices.
