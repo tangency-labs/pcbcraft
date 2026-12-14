@@ -977,6 +977,36 @@ fn the_last_barrel_counts_down_to_the_layer_it_meets() {
     assert_eq!((&report["positive"]["barrel_nm"], &report["negative"]["barrel_nm"]), (&json!(1_550_000), &json!(0)));
 }
 
+/// A via between two sections that also meets copper of its net on a deeper layer counts down to
+/// that layer, for that member only.
+#[test]
+fn a_barrel_between_sections_counts_down_to_the_layer_it_meets() {
+    let mut f = fixture_on(4);
+    let board = view(&f.s).target.board;
+    crate::board::power::tests::command::drop_command::known_thickness(&mut f.s, board);
+    let stack = copper_stack(view(&f.s));
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(15 * MM, 6 * MM), p(20 * MM, 6 * MM)]);
+    params["layer_changes"] = json!([change(1, stack[1])]);
+    params["dry_run"] = json!(true);
+    let reply = route(&mut f.s, params.clone()).unwrap();
+    let barrel = |report: &Value, member: &str| report[member]["barrel_nm"].as_i64().unwrap();
+    let planned = barrel(&reply["route_pair"], "negative");
+    assert_eq!(barrel(&reply["route_pair"], "positive"), planned);
+    let at: Point = serde_json::from_value(reply["route_pair"]["vias"][0]["positive"]["at"].clone()).unwrap();
+    let beyond = p(at.x_nm, at.y_nm - 3 * MM);
+    let project = f.s.project().unwrap();
+    let net = project.differential_pairs()[0].positive;
+    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net});
+    apply(&mut f.s, crate::ADD_VIA, json!({"at":beyond,"target":target}));
+    apply(&mut f.s, crate::ADD_TRACKS, json!({"layer":stack[3],"width_nm":200_000,"points":[beyond, at]}));
+    params["expected_revision"] = json!(f.s.revision());
+    let reply = route(&mut f.s, params).unwrap();
+    let report = &reply["route_pair"];
+    assert_eq!(barrel(report, "negative"), planned);
+    assert!(barrel(report, "positive") > planned, "{report}");
+    assert_eq!(report["vias"][0]["barrel_nm"], json!(planned), "the layer change itself is as long as before");
+}
+
 /// On a pad shaped like a U the straight way out ends past the second arm, and a 45° step that
 /// would cross an arm again is not taken.
 #[test]
