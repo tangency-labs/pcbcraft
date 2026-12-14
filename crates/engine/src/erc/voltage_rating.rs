@@ -15,7 +15,7 @@ use crate::{
     no_connect::Appearance,
     part_instances::Selection,
 };
-pub use rules::{CategoryKey, INSPECT, MAX_RULES, Rule, Rules, SET};
+pub use rules::{Category, CategoryKey, INSPECT, MAX_RULES, Rule, Rules, SET};
 pub(crate) use rules::{rules_schema, valid_rules};
 use serde::Serialize;
 use std::collections::BTreeMap;
