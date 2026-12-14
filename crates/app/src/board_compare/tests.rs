@@ -192,7 +192,7 @@ fn an_earlier_board_with_teardrops_is_drawn() {
     edit(&mut h, pcbcraft_engine::SET_RULES, |board| json!({"board":board.target.board,"rules":rules}));
     edit(&mut h, pcbcraft_engine::ADD_VIA, |_| json!({"at":{"x_nm":2_000_000,"y_nm":2_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000}));
     edit(&mut h, EDIT_TEARDROPS, |board| {
-        let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None };
+        let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 100, max_width_nm: None };
         let record = Record { id: uuid::Uuid::from_u128(7), via: board.vias()[0].id, track: board.tracks()[0].id, parameters };
         json!({"board":board.target.board,"edits":{"add":[record],"remove":[]}})
     });
