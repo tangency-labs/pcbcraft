@@ -241,6 +241,11 @@ The rules, in this order, are:
   parent sheet-symbol placement. Findings name the label and give its sheet path and
   position. The result includes at most 256 detailed findings, with the exact
   `total_findings` and a `truncated` flag.
+- `voltage_rating`: `result.voltage_rating` compares part voltage ratings with the
+  declared net voltages, for the part categories that have a
+  [rating rule](../schematic/voltage-ratings.md). `findings` lists the parts over
+  their limit, `not_checked` the parts that could not be compared, each with a
+  `reason`. Unchecked parts do not count as findings or as passes.
 
 Two runs on one revision return identical bytes.
 

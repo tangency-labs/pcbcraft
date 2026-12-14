@@ -365,6 +365,21 @@ impl PcbApp {
             .collect()
     }
 
+    /// List parts over their voltage limit, then the parts that could not be compared, in the
+    /// engine's own words.
+    fn voltage_rating_rows(report: &erc::voltage_rating::Report) -> Vec<Row> {
+        let row = |reference: &str, message: &str, appearances: &[Appearance], issue| Row {
+            target: None,
+            label: reference.to_owned(),
+            summary: message.to_owned(),
+            positions: appearances.iter().map(Navigation::from).collect(),
+            issue,
+        };
+        let over = report.findings.iter().map(|finding| row(&finding.reference, &finding.message, &finding.appearances, Some(finding.rule)));
+        let not_checked = report.not_checked.iter().map(|part| row(&part.reference, &part.message, &part.appearances, None));
+        over.chain(not_checked).collect()
+    }
+
     /// Arm repeated marking at current view authority, releasing prior selection and highlights.
     /// Escape/right-click cancels normally without changing authored state.
     pub(super) fn begin_no_connect(&mut self) {
@@ -424,6 +439,7 @@ impl PcbApp {
         let current_report = ran.as_ref().filter(|_| current).map(|(report, _)| report);
         let no_connect = current_report.and_then(|report| report.no_connect());
         let pairing = current_report.and_then(|report| report.hierarchy_pairing());
+        let ratings = current_report.and_then(|report| report.voltage_rating());
         let snapshot = self.session.snapshot();
         let rows: &[Row] = match current_report {
             Some(ran_report) => {
@@ -439,6 +455,9 @@ impl PcbApp {
                     let mut built = no_connect.map(|report| self.no_connect_rows(report)).unwrap_or_default();
                     if let Some(pairing) = pairing {
                         built.extend(Self::hierarchy_pairing_rows(pairing));
+                    }
+                    if let Some(ratings) = ratings {
+                        built.extend(Self::voltage_rating_rows(ratings));
                     }
                     inspection.cached = Some(CachedRows { report: Arc::clone(ran_report), project: snapshot.clone(), rows: built });
                     #[cfg(test)]
@@ -461,8 +480,13 @@ impl PcbApp {
                     ui.label(shell::dim(format!("Revision {} · {rule_titles}", ran.revision)));
                     let total_markers = no_connect.map_or(0, |report| report.total_markers);
                     ui.label(format!("No-connect markers: {total_markers} · Findings: {}", ran.total_findings));
+                    let not_checked = ratings.map_or(0, |report| report.total_not_checked);
+                    if let Some(ratings) = ratings.filter(|report| report.total_within_limit + report.total_findings + report.total_not_checked > 0) {
+                        let (within, over) = (ratings.total_within_limit, ratings.total_findings);
+                        ui.label(format!("Voltage ratings: {within} within limit · {over} over · {not_checked} not checked"));
+                    }
                     let buses = ran.bus().filter(|buses| buses.total_findings > 0);
-                    if ran.total_findings == 0 && total_markers == 0 {
+                    if ran.total_findings == 0 && total_markers == 0 && not_checked == 0 {
                         ui.label("No problems found.");
                     }
                     if let Some(buses) = buses {
@@ -486,7 +510,8 @@ impl PcbApp {
                 let shown_markers = no_connect.map_or(0, |report| report.markers.len() + report.wire_markers.len());
                 let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
                     + ran.bus().map_or(0, |report| report.findings.len().min(BUS_ROWS))
-                    + pairing.map_or(0, |report| report.findings.len());
+                    + pairing.map_or(0, |report| report.findings.len())
+                    + ratings.map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }
             let count = rows.len();

@@ -213,9 +213,10 @@ netlist and physical DRC findings. Marked targets block new wires and endpoint
 attachments through both GUI and MCP until the mark is removed; automatic wire
 hover/start is suppressed throughout their magnetic target area. The on-demand ERC report
 (**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs the no-connect check, the
-[bus name and entry check](../schematic/net-labels.md#bus-wires-and-entries) and an
+[bus name and entry check](../schematic/net-labels.md#bus-wires-and-entries), an
 [unmatched hierarchical label check](../schematic/hierarchical-sheets.md) for labels on sheets
-without a parent placement. The symmetric default
+without a parent placement, and a comparison of [part voltage ratings](../schematic/voltage-ratings.md)
+with declared net voltages, whose rules are set by command. The symmetric default
 [pin-type conflict table](../schematic/erc-pin-conflict-table.md) is engine data only.
 Independent parent sheet-pin mismatch checks, per-net type-conflict and power-driver evaluation,
 boundary direction checks, duplicate child sheet-name checks, project storage, GUI grid editing

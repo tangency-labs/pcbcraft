@@ -9,6 +9,7 @@
 //! `schematic.check_no_connects` response stay as they were. The second rule checks bus
 //! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
 //! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
+//! The fourth compares part voltage ratings with declared net voltages ([`voltage_rating::check`]).
 
 use crate::{CommandError, Project, Session, buses, no_connect};
 use serde::Serialize;
@@ -17,6 +18,7 @@ use std::sync::Arc;
 
 pub mod conflict_table;
 pub mod hierarchy_pairing;
+pub mod voltage_rating;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
@@ -50,8 +52,11 @@ pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", evaluate
 /// The hierarchy pairing rule: unmatched hierarchical labels on sheets without a parent placement.
 pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unmatched hierarchical labels", evaluate: hierarchy_pairing_rule };
 
+/// The voltage rating rule: parts whose declared voltage is over the usable share of their rating.
+pub const VOLTAGE_RATING: Rule = Rule { id: "voltage_rating", title: "Voltage ratings", evaluate: voltage_rating_rule };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING];
+static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, VOLTAGE_RATING];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -73,6 +78,11 @@ fn hierarchy_pairing_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision))
 }
 
+/// Compare the parts of every category with a rating rule.
+fn voltage_rating_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::VoltageRating(voltage_rating::check(project, revision))
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,6 +93,8 @@ pub enum RuleResult {
     BusCheck(buses::Report),
     /// Unmatched hierarchical label findings for sheets without a parent placement.
     HierarchyPairing(hierarchy_pairing::Report),
+    /// Parts over their voltage limit, and parts that could not be compared.
+    VoltageRating(voltage_rating::Report),
 }
 
 impl RuleResult {
@@ -92,6 +104,7 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.total_findings,
             Self::BusCheck(report) => report.total_findings,
             Self::HierarchyPairing(report) => report.total_findings,
+            Self::VoltageRating(report) => report.total_findings,
         }
     }
 
@@ -102,6 +115,7 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.total_errors,
             Self::BusCheck(report) => report.total_errors,
             Self::HierarchyPairing(report) => report.total_findings,
+            Self::VoltageRating(report) => report.total_errors,
         }
     }
 
@@ -111,6 +125,7 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.truncated,
             Self::BusCheck(report) => report.truncated,
             Self::HierarchyPairing(report) => report.truncated,
+            Self::VoltageRating(report) => report.truncated,
         }
     }
 
@@ -118,7 +133,7 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::BusCheck(_) | Self::HierarchyPairing(_) => None,
+            Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::VoltageRating(_) => None,
         }
     }
 
@@ -126,7 +141,7 @@ impl RuleResult {
     pub fn bus(&self) -> Option<&buses::Report> {
         match self {
             Self::BusCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::HierarchyPairing(_) => None,
+            Self::NoConnectCheck(_) | Self::HierarchyPairing(_) | Self::VoltageRating(_) => None,
         }
     }
 
@@ -134,7 +149,15 @@ impl RuleResult {
     pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
         match self {
             Self::HierarchyPairing(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) => None,
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::VoltageRating(_) => None,
+        }
+    }
+
+    /// This result as the voltage rating report, when it is that rule's result.
+    pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
+        match self {
+            Self::VoltageRating(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) => None,
         }
     }
 }
@@ -194,6 +217,11 @@ impl Report {
     /// The hierarchy pairing rule's report, which the schematic findings list navigates.
     pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
         self.rules.iter().find_map(|run| run.result.hierarchy_pairing())
+    }
+
+    /// The voltage rating rule's report, which the schematic findings list navigates.
+    pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
+        self.rules.iter().find_map(|run| run.result.voltage_rating())
     }
 }
 

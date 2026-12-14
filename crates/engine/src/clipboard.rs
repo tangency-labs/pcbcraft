@@ -208,6 +208,7 @@ impl Fragment {
         fragment.part_groups = Arc::default();
         fragment.part_group_memberships = Arc::default();
         fragment.pin_functions = Arc::default();
+        fragment.rating_rules = Arc::default();
         fragment.simulation_setups = Arc::default();
         fragment.page_reference_settings = None;
         fragment.sheets = Arc::new(sheets);
