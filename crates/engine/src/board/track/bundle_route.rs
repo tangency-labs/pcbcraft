@@ -113,9 +113,14 @@ fn resolve(view: BoardView<'_>, query: &ClearanceQuery, key: &str, joint: &Joint
     let (kind, name, at) = match joint {
         Joint::Pad(PadJoint { footprint, pad }) => {
             let placed = view.footprints().find(|candidate| candidate.id == *footprint).ok_or_else(|| unknown(format!("footprint {footprint}")))?;
-            let land = placed.pads.iter().find(|candidate| candidate.number == *pad).ok_or_else(|| unknown(format!("pad {pad} of {footprint}")))?;
-            // An inner layer can move the pad's copper away from its own point.
-            (clearance::ObjectKind::Pad, format!("{footprint}:{pad}"), land.contact_on(layer).unwrap_or(land.center))
+            // A footprint can repeat a number, so the land on the route's layer goes first. Its copper there
+            // can lie away from the pad's own point.
+            let named = || placed.pads.iter().filter(|candidate| candidate.number == *pad);
+            let at = match named().find_map(|candidate| candidate.contact_on(layer)) {
+                Some(contact) => contact,
+                None => named().next().ok_or_else(|| unknown(format!("pad {pad} of {footprint}")))?.center,
+            };
+            (clearance::ObjectKind::Pad, format!("{footprint}:{pad}"), at)
         }
         Joint::Via(ViaJoint { via }) => {
             let found = view.vias().iter().find(|candidate| candidate.id == *via).ok_or_else(|| unknown(format!("via {via}")))?;
