@@ -7,6 +7,9 @@
 - Compact Home cards start a New Schematic or New PCB in the chosen workspace.
 - New Project opens Untitled at once and a desktop first save names it after its folder/archive.
 - rename, open, save/save-as folders or `.pc`.
+- `pcbcraft-cli merge` combines two edited copies of a project from their common base, by hand or
+  as a Git merge driver for `.pc` packages. It lists conflicts and can settle them for one side. See
+  [Merge two copies of a project](../automation/command-line-merge.md).
 - Desktop `pcbcraft <path>` opens a project folder, `project.json` or `.pc` at startup and a failed
   open keeps Home usable.
 - Home's Example projects cards open fresh, unsaved copies of the bundled sensor-node and

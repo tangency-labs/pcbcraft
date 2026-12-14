@@ -36,6 +36,7 @@ const RENDER_SHEET_COMMAND: &str = "schematic.render_sheet";
 const RENDER_LAYOUT_COMMAND: &str = "pcb.render_layout";
 
 mod checks;
+mod merge;
 mod new_output;
 mod recovery;
 
@@ -81,6 +82,13 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli export PROJECT RECIPE OUTPUT.zip
                         Write the files of a saved output recipe, named by its name or ID, to a new
                         ZIP. Copper zones are poured in memory first. The project is never changed.
+       pcbcraft-cli merge BASE OURS THEIRS OUTPUT [--ours|--theirs]
+                        Merge two edited copies of a project from the version both started with, and
+                        write the result to OUTPUT, a new folder or .pc package. The inputs are
+                        folders or packages and are never changed, except that OUTPUT may name the
+                        package OURS to replace it. When both copies changed the same thing, the
+                        conflicts are listed, nothing is written and the exit status is 3; --ours or
+                        --theirs takes that side's version instead.
        pcbcraft-cli timing-summary FILE
                         Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
        pcbcraft-cli --help, -h
@@ -124,6 +132,20 @@ fn main() -> ExitCode {
             }
         }
         [command, project, recipe, output] if command == "export" => checks::export(Path::new(project), recipe, Path::new(output)),
+        [command, base, ours, theirs, output, options @ ..] if command == "merge" => {
+            let Some(prefer) = merge::preference(options) else {
+                return usage_error();
+            };
+            match merge::merge([base, ours, theirs].map(Path::new), Path::new(output), prefer) {
+                Ok(merge::Outcome::Merged(notes)) => report_merge("", &notes),
+                Ok(merge::Outcome::Conflicts(conflicts)) => {
+                    let heading =
+                        "Both copies changed the same things, so nothing was written. Add --ours or --theirs to take that side's version.\n";
+                    return report_merge(heading, &conflicts).map_or(ExitCode::FAILURE, |()| ExitCode::from(checks::FINDINGS_EXIT));
+                }
+                Err(error) => Err(error),
+            }
+        }
         [command, file] if command == "timing-summary" => timing_summary(Path::new(file)),
         [command, options @ ..] if command == "recovery" => {
             let Some(action) = recovery_options(options) else {
@@ -169,6 +191,17 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Print what a merge reports on stderr, which Git shows beside its own messages.
+fn report_merge(heading: &str, lines: &[String]) -> Result<(), String> {
+    let mut text = heading.to_owned();
+    for line in lines {
+        text.push_str("  ");
+        text.push_str(line);
+        text.push('\n');
+    }
+    io::stderr().write_all(text.as_bytes()).map_err(|error| format!("could not write the output: {error}"))
 }
 
 /// Show the usage for arguments that were not understood and give exit status 2. A failed write
