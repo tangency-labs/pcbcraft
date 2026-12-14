@@ -512,6 +512,9 @@ fn paper_preferences_are_optional_and_cancelable() {
         assert!(h.query_by_label(hint).is_none());
         click(&mut h, "Custom");
         assert!(!h.get_by_role_and_label(egui::Role::ColorWell, "Sheet color").accesskit_node().is_disabled());
+        // The toolkit window's page is shorter than the old modal's: bring the row into view.
+        h.get_by_role_and_label(egui::Role::ColorWell, "Canvas color").scroll_to_me();
+        h.run();
         h.get_by_role_and_label(egui::Role::ColorWell, "Canvas color").click();
         h.run();
         assert!(egui::Popup::is_any_open(&h.ctx), "the canvas colour picker opens");

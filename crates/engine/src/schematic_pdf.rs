@@ -601,7 +601,9 @@ fn global_tag(shape: Option<crate::net_labels::Shape>, width: i64, h: i64) -> Gl
     GlobalTag { outline, bar, middle }
 }
 
-/// Keep text upright while preserving which side of its authored anchor it occupies.
+/// Keep text upright while preserving which side of its authored anchor it occupies. Text turned
+/// more than 90° and up to 270° is turned half around with its alignment reversed, so 90° stays
+/// and 270° becomes 90°.
 fn upright(degrees: i32, align: TextAlign) -> (u16, TextAlign) {
     let angle = degrees.rem_euclid(360) as u16;
     if (91..=270).contains(&angle) { ((angle + 180) % 360, align.reversed()) } else { (angle, align) }
