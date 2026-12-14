@@ -96,8 +96,10 @@ fn edit(s: &mut Session, command: &str, mut params: Value) {
     s.apply(command, &params).unwrap();
 }
 
+/// The layer with this purpose, on the front where each side has one. The catalog is sorted by
+/// random layer IDs, so its order says nothing about the side.
 fn layer(s: &Session, purpose: LayerPurpose) -> Layer {
-    view(s).layers().into_iter().find(|layer| layer.purpose == purpose).unwrap()
+    view(s).layers().into_iter().find(|layer| layer.purpose == purpose && layer.side != Some(Side::Back)).unwrap()
 }
 
 fn export(s: &Session, params: Value) -> Value {
