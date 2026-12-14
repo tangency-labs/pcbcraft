@@ -1198,7 +1198,7 @@ impl WgpuWinitRunning<'_> {
                 if let Some(viewport_id) = viewport_id
                     && let Some(viewport) = shared.viewports.get_mut(&viewport_id)
                 {
-                    viewport.info.occluded = Some(*is_occluded);
+                    winit_integration::record_occlusion(&mut viewport.info, *is_occluded);
                 }
             }
 

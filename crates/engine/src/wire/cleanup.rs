@@ -176,51 +176,66 @@ fn label_glyph(label: &Label) -> Option<Obstacle> {
     }
 }
 
-/// The box a named-net label's glyph and name occupy, following the canvas layout. Without
-/// authored text a local or bus name sits one grid above its anchor and reads horizontally away
-/// from it; a bus stub and width slash extend two grid steps along the label's rotation, and a
-/// global flag extends from its anchor along the label's rotation. An authored name is placed on
-/// its own alignment and rotation instead, so it can reach back past the anchor; a bus stub or
-/// global flag keeps its default outline and the box also covers such a name. A hidden name is
-/// not drawn: a local label then has no box, a bus label keeps its stub and a global one only
-/// its flag.
-fn label_box(label: &Label) -> Option<Obstacle> {
-    // shortcut: the name width is estimated at 0.6 of the text height per character and an
-    // authored text offset is ignored; use real metrics once the engine owns text layout.
+/// The box of a label's drawn name without its glyph, or `None` for a hidden one and for a
+/// global label without authored text, whose flag holds the name. Without authored text a local
+/// or bus name sits one grid above the label's anchor and reads horizontally away from it. An
+/// authored name is placed on its own alignment and rotation instead, around `anchor` (relative
+/// to the label's anchor, before the label's rotation) or its default spot.
+fn label_name(label: &Label, anchor: Option<Point>) -> Option<Obstacle> {
+    // shortcut: the name width is estimated at 0.6 of the text height per character; use real
+    // metrics once the engine owns text layout.
     let wide = |height: i64, prefix: usize| (label.name.chars().count() + prefix) as i64 * height * 6 / 10;
     let turn = |x: i64, y: i64| match label.rotation {
-        90 => (y, -x),
-        180 => (-x, -y),
-        270 => (-y, x),
+        90 => (y, x.saturating_neg()),
+        180 => (x.saturating_neg(), y.saturating_neg()),
+        270 => (y.saturating_neg(), x),
         _ => (x, y),
     };
     let at = |(x, y): (i64, i64)| Point { x_nm: label.at.x_nm.saturating_add(x), y_nm: label.at.y_nm.saturating_add(y) };
-    // Middle alignment centres an authored name on its text anchor; any other alignment is
-    // taken to reach its full width either way. It reads along its own rotation.
-    let authored = |(x, y): (i64, i64)| {
-        label.text.as_ref().filter(|text| text.visible).map(|text| {
+    let width = wide(GRID_NM, 0);
+    let spot = match label.style {
+        Style::Local | Style::Bus => turn(GRID_NM * 4 / 10, -GRID_NM),
+        Style::Global => turn(width / 2 + GRID_NM, 0),
+    };
+    match &label.text {
+        Some(text) if !text.visible => None,
+        // Middle alignment centres an authored name on its text anchor; any other alignment is
+        // taken to reach its full width either way. It reads along its own rotation.
+        Some(text) => {
+            let Point { x_nm: x, y_nm: y } = at(anchor.map_or(spot, |offset| turn(offset.x_nm, offset.y_nm)));
             let width = wide(text.height_nm, if text.show_name { "Net name: ".len() } else { 0 });
             let reach = if text.align == TextAlign::Middle { width / 2 } else { width };
             let (across, along) = if text.rotation % 180 == 0 { (reach, text.height_nm / 2) } else { (text.height_nm / 2, reach) };
-            Obstacle::new(at((x - across, y - along)), at((x + across, y + along)))
-        })
-    };
-    let width = wide(GRID_NM, 0);
-    let hidden = label.text.as_ref().is_some_and(|text| !text.visible);
-    let local_name = || {
-        let (x, y) = turn(GRID_NM * 4 / 10, -GRID_NM);
-        authored((x, y)).unwrap_or_else(|| {
+            Some(Obstacle::new(
+                Point { x_nm: x.saturating_sub(across), y_nm: y.saturating_sub(along) },
+                Point { x_nm: x.saturating_add(across), y_nm: y.saturating_add(along) },
+            ))
+        }
+        None if label.style == Style::Global => None,
+        None => {
+            let (x, y) = spot;
             let reach = if label.rotation == 180 { -width } else { width };
-            Obstacle::new(at((x, y - GRID_NM / 2)), at((x + reach, y + GRID_NM / 2)))
-        })
-    };
-    match (label.style, label_glyph(label)) {
-        (Style::Local, _) if hidden => None,
-        (Style::Local, _) => Some(local_name()),
-        (Style::Bus, Some(stub)) => Some(if hidden { stub } else { stub.union(local_name()) }),
-        (Style::Global, Some(flag)) => Some(authored(turn(width / 2 + GRID_NM, 0)).map_or(flag, |name| flag.union(name))),
-        (_, None) => None,
+            Some(Obstacle::new(at((x, y - GRID_NM / 2)), at((x + reach, y + GRID_NM / 2))))
+        }
     }
+}
+
+/// The one box a named-net label's glyph and name occupy, following the canvas layout: see
+/// [`label_glyph`] and [`label_name`]. A local label with a hidden name has no box. An authored
+/// text offset is ignored here, so a name moved away from its label does not block the wires
+/// between them.
+fn label_box(label: &Label) -> Option<Obstacle> {
+    match (label_glyph(label), label_name(label, None)) {
+        (Some(glyph), Some(name)) => Some(glyph.union(name)),
+        (glyph, name) => glyph.or(name),
+    }
+}
+
+/// The `[min, max]` boxes of a label's glyph and of its name where each is drawn, with the name
+/// at its authored offset, for other planners that keep text clear of labels.
+pub(crate) fn label_extents(label: &Label) -> impl Iterator<Item = [Point; 2]> {
+    let offset = label.text.as_ref().and_then(|text| text.offset);
+    [label_glyph(label), label_name(label, offset)].into_iter().flatten().map(|area| [area.low, area.high])
 }
 
 /// The box a symbol occupies, from its body extent and pin ends. An axis without extent, as
