@@ -326,11 +326,19 @@ fn reset_duplicates_respects_order_sheet_numbering_and_refuses_leaving_duplicate
 
     // Scoped repair on Sheet 2 alone would leave Sheet 1's duplicate R5 -> apply must refuse!
     let scoped = session.execute(PREVIEW, &json!({"sheet":second,"options":{"reset_duplicates":true}})).unwrap();
-    assert_eq!(scoped["annotation_preview"]["errors"], json!([]));
+    let review = &scoped["annotation_preview"];
+    let claimants = [&s1_low, &s1_high].map(|sym| base.project().unwrap().components[&ord_of(sym)].id());
+    assert_eq!(review["errors"], json!([{"code":"duplicate_reference","reference":"R5","part_instances":claimants}]));
+    let rows = review["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["sheet"] == json!(second) && row["current"] == "C5"));
+    assert_eq!(rows.iter().filter(|row| row["proposed"] == "C1").count(), 1);
+    let revision = session.revision();
     assert!(matches!(
         session.apply(APPLY, &json!({"token":scoped["token"]})),
-        Err(CommandError::InvalidParams(message)) if message.contains("would leave duplicate reference `R5`")
+        Err(CommandError::Unavailable(message)) if message.contains("resolve the annotation preview errors")
     ));
+    assert_eq!(session.revision(), revision);
 
     // Project-wide repair with `across_then_up` makes s1_low (larger Y) come BEFORE s1_high,
     // and applies Sheet 2's custom start/suffix to the renamed capacitor.

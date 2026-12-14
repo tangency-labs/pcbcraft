@@ -186,7 +186,8 @@ fn targets<'a>(project: &'a Project, scope: &Scope, options: &Options) -> Vec<Ta
 }
 
 /// Reserve all visible names that won't be edited. With `reset_duplicates`, each duplicate group
-/// intersecting the scope treats locked claimants and out-of-scope claimants as fixed: groups with
+/// treats locked claimants and out-of-scope claimants as fixed, even when the whole group is
+/// outside the scope (Apply checks the entire project). Groups with
 /// two or more locked claimants report `duplicate_locked_reference` and stay unchanged; groups
 /// with two or more fixed claimants (for example one locked plus one out-of-scope, or two
 /// out-of-scope claimants) report `duplicate_reference` and stay unchanged; when exactly one
@@ -207,7 +208,7 @@ fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance
     let mut to_rename = BTreeSet::new();
     if options.reset_duplicates {
         for (&reference, parts) in &occupied {
-            if parts.len() <= 1 || !parts.iter().any(|part| target_rank.contains_key(&part.ordinal)) {
+            if parts.len() <= 1 {
                 continue;
             }
             let locked_count = parts.iter().filter(|part| !part.can_annotate_designator()).count();

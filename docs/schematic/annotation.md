@@ -113,6 +113,12 @@ group with two or more locked parts reports `duplicate_locked_reference` with
 all claimants and stays unchanged until all but one are unlocked. Multi-unit
 physical parts move as a whole (one rename per part, never per unit).
 
+Apply checks the entire project. **Reset duplicates only** lists conflicts
+outside the selected scope too, but never proposes edits outside it. A part
+outside the scope keeps its reference. If two or more claimants are fixed
+(locked or outside the scope), the group cannot be repaired in that preview.
+Expand the scope or unlock parts as needed and preview again.
+
 Preview does not write files, change the project revision, add an undo entry,
 clear redo or change any board link.
 
