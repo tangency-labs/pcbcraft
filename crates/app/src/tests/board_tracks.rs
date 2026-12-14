@@ -1185,7 +1185,7 @@ fn right_angle_corners_are_a_choice_while_routing() {
     right_click_route(&mut h, at(6, 4));
     click(&mut h, "90° corners");
     assert_eq!(h.state().views.active.board.tracks.corners, Posture::Diagonal);
-    click_route(&mut h, at(7, 7));
+    click_route(&mut h, at(9, 3));
     h.key_press(Key::Enter);
     h.run();
     assert_eq!(h.state().message, None);
