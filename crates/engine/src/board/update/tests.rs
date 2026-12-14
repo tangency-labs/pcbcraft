@@ -513,7 +513,7 @@ fn applying_a_promotion_keeps_the_net_and_its_tracks() {
     Arc::make_mut(&mut project.board).baseline = Some(Arc::new(accepted.clone()));
     let saved = encode_documents(Arc::new(project)).unwrap();
     let mut session = Session::default();
-    session.open_snapshot(Arc::new(crate::persistence::decode_documents(&saved).unwrap()));
+    session.open_snapshot(crate::persistence::decode_documents(&saved).unwrap());
     let board = session.project().unwrap().board_target().unwrap().board;
     let state = |session: &Session| {
         let project = session.project().unwrap();
