@@ -6,6 +6,11 @@ use std::{collections::BTreeMap, sync::Arc};
 /// written, before arcs are flattened. The writer's longest is a filled board drawing; footprint
 /// circles are 96-sided.
 const MAX_REGION_COORDINATES: usize = crate::board::drawing::MAX_FILLED_POINTS + 1;
+/// Most points of one region contour outside a pour once its arcs are flattened. Each arc counts
+/// once against [`MAX_REGION_COORDINATES`] but flattens to up to 1024 points; the crossing check
+/// of a longer contour than this would cost more than the whole review budget (`MAX_MARKS`), so
+/// it is refused while it is read.
+pub(super) const MAX_REGION_VERTICES: usize = 11_313;
 /// Longest contour filled by ear clipping, whose work grows with the cube of its length. Longer
 /// contours use the pour sweep after the same crossing check, and both charge their work to the
 /// mark budget.
@@ -195,7 +200,7 @@ impl Plot {
                     vertices.pop();
                 }
                 if vertices.len() >= MAX_CLIPPED_COORDINATES {
-                    charge(budget, vertices.len() * vertices.len() / 2 / TESTS_PER_MARK)?;
+                    charge(budget, crossing_charge(vertices.len()))?;
                     if crosses_itself(&vertices) {
                         return Err("Gerber region has crossing edges".into());
                     }
@@ -308,6 +313,9 @@ impl Plot {
                     flatten(region, start, p, center, clockwise);
                 }
                 _ => return Err("Unsupported Gerber region contour".into()),
+            }
+            if region.len() > MAX_REGION_VERTICES {
+                return Err("Unsupported Gerber region contour".into());
             }
             self.region_coordinates += 1;
             return Ok(());
@@ -689,6 +697,13 @@ pub(super) fn trapezoids(contours: &[Vec<Point>], marks: &mut Vec<Mark>, budget:
         close(marks, budget, span, top)?;
     }
     Ok(())
+}
+
+/// Review budget the crossing check of a closed contour of `vertices` points takes: one mark per
+/// [`TESTS_PER_MARK`] pairs of edges. A pair count that does not fit in `usize` (65 536 points on
+/// a 32-bit target such as the browser build) takes more than any budget instead of wrapping.
+pub(super) fn crossing_charge(vertices: usize) -> usize {
+    vertices.checked_mul(vertices).map_or(usize::MAX, |pairs| pairs / 2 / TESTS_PER_MARK)
 }
 
 /// Compare each pair of nonconsecutive edges in a closed contour without repeated points.

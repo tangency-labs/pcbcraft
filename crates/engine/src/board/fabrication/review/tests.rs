@@ -386,6 +386,37 @@ X4000000Y2000000D01*\nX0Y2000000D01*\nX0Y0D01*\nG37*\n%TD.AperFunction*%\n";
     }
 }
 
+/// Each arc of a pad region counts once against the written coordinates but flattens to up to
+/// 1024 points. A contour that grows longer than the review budget could check for crossings is
+/// refused while it is read, before the rest of its arcs are flattened and before the pair scan.
+#[test]
+fn fabrication_review_refuses_pad_regions_whose_arcs_outgrow_the_crossing_check() {
+    // 64 full circles of 500 mm radius, 1024 chords each: 65 536 points, whose 65 536² pair
+    // count wraps to 0 in a 32-bit `usize`.
+    let mut region = String::from("G75*\n%TA.AperFunction,SMDPad,CuDef*%\nG36*\nX0Y0D02*\nG03*\n");
+    for _ in 0..64 {
+        region += "X0Y0I500000000J0D01*\n";
+    }
+    region += "G01*\nG37*\n%TD.AperFunction*%\n";
+    let error = super::gerber::read(&gerber("Copper,L1,Top", &region), &mut super::MAX_MARKS.clone()).err();
+    assert_eq!(error.as_deref(), Some("Unsupported Gerber region contour (X0Y0I500000000J0D01*)"));
+}
+
+/// The crossing check's charge never wraps: a contour whose pair count does not fit in `usize`
+/// (65 536 points on a 32-bit target such as the browser build) costs more than any budget. The
+/// region vertex limit is the longest contour the whole review budget can check.
+#[test]
+fn region_crossing_charge_does_not_wrap() {
+    use super::gerber::{MAX_REGION_VERTICES, crossing_charge};
+    assert_eq!(crossing_charge(65_535), 33_553_408);
+    assert!(crossing_charge(65_536) >= 33_554_432);
+    // The smallest count whose square overflows `usize` on this target.
+    assert_eq!(crossing_charge(1 << (usize::BITS / 2)), usize::MAX);
+    assert_eq!(crossing_charge(usize::MAX), usize::MAX);
+    assert!(crossing_charge(MAX_REGION_VERTICES) <= super::MAX_MARKS);
+    assert!(crossing_charge(MAX_REGION_VERTICES + 1) > super::MAX_MARKS);
+}
+
 /// A pour with many tall staggered holes, each joined to the bottom edge by a cut-in, keeps
 /// every hole's edges active in most bands, so the sweep visits about the square of the hole
 /// count. That work is charged to the mark budget as the sweep runs: a small budget stops it
