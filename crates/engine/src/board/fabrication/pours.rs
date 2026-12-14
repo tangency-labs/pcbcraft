@@ -16,7 +16,8 @@
 //! Holes, the clearances around other copper, are joined to their outer contour with
 //! horizontal cut-ins: pairs of fully-coincident linear segments (§§4.10.3, 4.10.4.7). A contour
 //! where one would be tangent to an arc, which §4.10 forbids, takes all its cut-ins along another
-//! axis direction. No clear polarity is used, so the image does not depend on the order of
+//! axis direction, and when each direction has such a hole, starts those cut-ins a little along
+//! their holes. No clear polarity is used, so the image does not depend on the order of
 //! objects in the file.
 //!
 //! Conversion error from the analytic boundary, per written segment: a line is within √2/2 nm
@@ -1340,6 +1341,23 @@ mod tests {
         let lines = lines(&contour);
         let twins = lines.iter().filter(|&&(a, b)| lines.contains(&(b, a))).count();
         assert_eq!(twins, 2 * holes.len(), "each cut-in is a pair of fully-coincident segments");
+    }
+
+    /// The thermal gap around a pad is joined when a spoke is as wide as the pad's flat side, so
+    /// each piece of the gap has a corner where its outer arc starts. The default spoke on the
+    /// built-in 0402 footprint does that, and each direction is tangent at one of the corners.
+    #[test]
+    fn a_thermal_gap_whose_spokes_end_where_its_arcs_start_is_joined() {
+        let at = |x: i64, y: i64| [5 * MM + x * 10_000, 5 * MM + y * 10_000];
+        let square = |w: i64, h: i64| Regions::polygon(&[at(-w, -h), at(w, -h), at(w, h), at(-w, h)]).unwrap();
+        let pad = square(15, 15).offset_line_arc(150_000).unwrap();
+        let mut gap = pad.offset_line_arc(250_000).unwrap().boolean(&pad, Operation::Difference).unwrap();
+        for spoke in [square(100, 15), square(15, 100)] {
+            gap = gap.boolean(&spoke, Operation::Difference).unwrap();
+        }
+        let (contour, stats, area) = written_board(&[gap]);
+        assert_eq!(stats.cut_ins, 4);
+        assert!((super::area(&contour) - area).abs() < 10_000., "{} against {area}", super::area(&contour));
     }
 
     /// A circular clearance stays four exact quarter arcs within the documented bound; its
