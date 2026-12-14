@@ -100,20 +100,28 @@ struct Pending {
     result: Receiver<Result<Outcome, String>>,
 }
 
-/// One completed export, carrying the source and viewer intent captured when it started.
+/// One completed export for the status bar.
 #[derive(Debug)]
 pub(super) struct Completed {
     pub kind: Kind,
-    pub source: Option<Source>,
-    pub open_in_viewer: bool,
+
     pub result: Result<Outcome, String>,
+}
+
+/// Keep the one-shot intent on the destination itself: replacing or overwriting the
+/// latest fabrication ZIP also supersedes any outstanding request to review it.
+#[derive(Debug)]
+struct SavedFabrication {
+    source: Source,
+    path: PathBuf,
+    open_in_viewer: bool,
 }
 
 /// The single export slot and the most recent successful desktop destination.
 #[derive(Debug, Default)]
 pub(crate) struct Exports {
     pending: Option<Pending>,
-    latest: Option<(Source, PathBuf)>,
+    latest: Option<SavedFabrication>,
     /// Tests capture the archive instead of opening a save dialog.
     #[cfg(test)]
     pub(super) captured: Option<(String, Archive)>,
@@ -130,7 +138,7 @@ impl Exports {
         self.pending.is_some()
     }
 
-    /// Take a finished export's kind, source, viewer intent and result without waiting. A worker
+    /// Record a saved ZIP and its viewer intent, returning the result without waiting. A worker
     /// that stopped without reporting is an error, and the slot is released either way.
     pub(super) fn poll(&mut self) -> Option<Completed> {
         let pending = self.pending.as_ref()?;
@@ -144,21 +152,36 @@ impl Exports {
         };
         if let Ok(Outcome::Saved(path)) = &result {
             match (kind, source) {
-                (Kind::Fabrication, Some(source)) => self.latest = Some((source, path.clone())),
+                (Kind::Fabrication, Some(source)) => self.latest = Some(SavedFabrication { source, path: path.clone(), open_in_viewer }),
                 // A BOM file saved over the recorded fabrication ZIP replaced it.
-                (_, _) if self.latest.as_ref().is_some_and(|(_, latest)| latest == path) => self.latest = None,
+                (_, _) if self.latest.as_ref().is_some_and(|latest| latest.path == *path) => self.latest = None,
                 _ => {}
             }
         }
         self.pending = None;
-        Some(Completed { kind, source, open_in_viewer, result })
+        Some(Completed { kind, result })
     }
 
     /// Successful saves are discoverable while their captured board belongs to this opening.
     /// A later failed or cancelled save leaves the previous destination usable.
     pub(super) fn latest(&self, session: &Session) -> Option<&Path> {
-        let (source, path) = self.latest.as_ref()?;
-        source.current(session).then_some(path.as_path())
+        let saved = self.latest.as_ref()?;
+        saved.source.current(session).then_some(saved.path.as_path())
+    }
+
+    /// Wait out temporary blockers, but discard stale intent even while blocked. Consume
+    /// before trying the reader so a real failure never retries or clears Last export.
+    pub(super) fn take_auto_open(&mut self, session: &Session, blocked: bool) -> Option<PathBuf> {
+        let saved = self.latest.as_mut().filter(|saved| saved.open_in_viewer)?;
+        if !saved.source.current(session) {
+            saved.open_in_viewer = false;
+            return None;
+        }
+        if blocked {
+            return None;
+        }
+        saved.open_in_viewer = false;
+        Some(saved.path.clone())
     }
 
     /// Start desktop publication or request a browser download from the capture. Refuses while

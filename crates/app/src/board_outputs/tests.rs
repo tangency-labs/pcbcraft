@@ -76,7 +76,7 @@ fn completion_releases_the_export_slot_on_every_outcome() {
         exports.complete_captured(result).unwrap();
         let completed = exports.poll().unwrap();
         assert_eq!(completed.kind, Kind::Fabrication);
-        assert!(!completed.open_in_viewer);
+        assert_eq!(exports.take_auto_open(&session, false), None);
         assert_eq!(matches!(&completed.result, Ok(Outcome::Saved(_))), saved);
         assert_eq!(matches!(&completed.result, Ok(Outcome::Cancelled)), cancelled);
         assert_eq!(matches!(&completed.result, Ok(Outcome::DownloadRequested)), requested);
@@ -112,7 +112,8 @@ fn assembly_exports_share_the_slot_without_becoming_the_latest_fabrication() {
     );
     exports.complete_captured(Ok(Outcome::Saved("board-assembly.zip".into()))).unwrap();
     let completed = exports.poll().unwrap();
-    assert!(matches!(completed, Completed { kind: Kind::Assembly, open_in_viewer: false, result: Ok(Outcome::Saved(_)), .. }));
+    assert!(matches!(completed, Completed { kind: Kind::Assembly, result: Ok(Outcome::Saved(_)) }));
+    assert_eq!(exports.take_auto_open(&session, false), None);
     assert_eq!(exports.latest(&session), None);
     exports.start(&ctx, source, "board-assembly.zip".into(), capture("").unwrap(), None, false).unwrap();
     drop(exports.completion.take());
@@ -123,13 +124,37 @@ fn assembly_exports_share_the_slot_without_becoming_the_latest_fabrication() {
     exports.start(&ctx, fabrication, "board.zip".into(), capture("").unwrap(), None, true).unwrap();
     exports.complete_captured(Ok(Outcome::Saved("board.zip".into()))).unwrap();
     let completed = exports.poll().unwrap();
-    assert!(completed.open_in_viewer);
     assert!(completed.result.is_ok());
+    assert_eq!(exports.take_auto_open(&session, true), None);
     for (path, latest) in [("board-assembly.zip", Some(Path::new("board.zip"))), ("board.zip", None)] {
         exports.start(&ctx, source, path.into(), capture("").unwrap(), None, false).unwrap();
         exports.complete_captured(Ok(Outcome::Saved(path.into()))).unwrap();
         assert!(exports.poll().unwrap().result.is_ok());
         assert_eq!(exports.latest(&session), latest, "{path}");
+        assert_eq!(exports.take_auto_open(&session, true), None);
+    }
+    assert_eq!(exports.take_auto_open(&session, false), None, "overwriting the ZIP also drops the request");
+}
+
+/// Only the latest saved fabrication can open, even when a newer run opted out.
+#[test]
+fn a_new_fabrication_save_supersedes_the_deferred_open() {
+    let ctx = egui::Context::default();
+    let mut session = Session::default();
+    session.apply("project.new", &serde_json::json!({"name":"Outputs","create_board":true})).unwrap();
+    let source =
+        Source { board: session.project().unwrap().board_target().unwrap(), opening: session.history_root_revision(), kind: Kind::Fabrication };
+    let mut exports = Exports::default();
+    for enabled in [true, false] {
+        for (name, open) in [("first.zip", true), ("second.zip", enabled)] {
+            exports.start(&ctx, source, name.into(), capture("").unwrap(), None, open).unwrap();
+            exports.complete_captured(Ok(Outcome::Saved(name.into()))).unwrap();
+            exports.poll().unwrap().result.unwrap();
+            assert_eq!(exports.take_auto_open(&session, true), None);
+        }
+        assert_eq!(exports.take_auto_open(&session, false), enabled.then(|| "second.zip".into()));
+        assert_eq!(exports.take_auto_open(&session, false), None);
+        assert_eq!(exports.latest(&session), Some(Path::new("second.zip")));
     }
 }
 
@@ -143,7 +168,8 @@ fn bom_files_share_the_slot_and_name_their_media_type() {
     assert_eq!(exports.start_file(&ctx, Kind::Bom, "x.csv".into(), Vec::new(), None).unwrap_err(), "Finish the current BOM export first.");
     assert_eq!(exports.captured_file, Some(("Sensor-BOM.csv".to_owned(), b"a,b\r\n".to_vec())));
     exports.complete_captured(Ok(Outcome::Saved("Sensor-BOM.csv".into()))).unwrap();
-    assert!(matches!(exports.poll(), Some(Completed { kind: Kind::Bom, open_in_viewer: false, result: Ok(Outcome::Saved(_)), .. })));
+    assert!(matches!(exports.poll(), Some(Completed { kind: Kind::Bom, result: Ok(Outcome::Saved(_)) })));
+    assert_eq!(exports.take_auto_open(&Session::default(), false), None);
     assert!(!exports.busy());
     assert_eq!(exports.latest(&Session::default()), None);
     for (name, media) in [

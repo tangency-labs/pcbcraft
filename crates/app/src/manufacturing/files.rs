@@ -12,6 +12,7 @@ type Completion = Result<Option<Arc<Opened>>, String>;
 struct Job {
     owner: crate::ViewId,
     binding: Weak<()>,
+    after_export: bool,
     result: Receiver<Completion>,
 }
 
@@ -44,7 +45,7 @@ impl Files {
         directory: Option<std::path::PathBuf>,
     ) -> Result<(), String> {
         let started = self.start(ctx, path, directory)?;
-        self.adopt(started, owner, binding);
+        self.adopt(started, owner, binding, false);
         Ok(())
     }
 
@@ -82,13 +83,13 @@ impl Files {
         Ok(Started(result))
     }
 
-    /// Give a started worker to the pane binding that will receive its result.
-    pub(super) fn adopt(&mut self, started: Started, owner: crate::ViewId, binding: &Arc<()>) {
-        self.0 = Some(Job { owner, binding: Arc::downgrade(binding), result: started.0 });
+    /// Bind a worker to its pane, remembering whether errors should also report a successful save.
+    pub(super) fn adopt(&mut self, started: Started, owner: crate::ViewId, binding: &Arc<()>, after_export: bool) {
+        self.0 = Some(Job { owner, binding: Arc::downgrade(binding), after_export, result: started.0 });
     }
 
     /// Deliver at most one result. A switched, closed or replaced pane cannot adopt it.
-    pub(super) fn poll(&mut self) -> Option<(crate::ViewId, Arc<()>, Completion)> {
+    pub(super) fn poll(&mut self) -> Option<(crate::ViewId, Arc<()>, bool, Completion)> {
         let job = self.0.as_ref()?;
         let completion = match job.result.try_recv() {
             Ok(result) => result,
@@ -96,7 +97,7 @@ impl Files {
             Err(TryRecvError::Disconnected) => Err("Opening the fabrication package stopped before it completed.".into()),
         };
         let job = self.0.take()?;
-        Some((job.owner, job.binding.upgrade()?, completion))
+        Some((job.owner, job.binding.upgrade()?, job.after_export, completion))
     }
 }
 

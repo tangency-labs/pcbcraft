@@ -945,3 +945,78 @@ fn a_fabrication_save_finished_after_new_project_does_not_open_manufacturing() {
     assert!(h.query_by_label("Saved fabrication ZIP").is_some());
     assert_eq!(h.state().fabrication_exports.latest(&h.state().session), None);
 }
+
+/// Complete a real archive while Preferences owns focus and leave the modal open.
+fn save_during_preferences(h: &mut Harness<'_, PcbApp>, path: &std::path::Path) {
+    let board = h.state().views.active.id();
+    click_tab(h, "Manufacture");
+    click_ribbon(h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(h, "Generate ZIP");
+    std::fs::write(path, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
+    h.state_mut().open_preferences();
+    h.run();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path.to_owned()))).unwrap();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    assert_eq!(h.state().views.active.id(), board);
+    assert!(!h.state().views.is_split());
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().fabrication_exports.latest(&h.state().session), Some(path));
+}
+
+#[test]
+fn closing_preferences_opens_the_saved_fabrication_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    let board = h.state().views.active.id();
+    save_during_preferences(&mut h, &dir.path().join("deferred.zip"));
+    click(&mut h, "Cancel");
+    h.run();
+    let view = h.state().views.active.id();
+    assert_ne!(view, board);
+    let state = wait_for_pane(&mut h, view, |state| state["reading"] == false);
+    assert_eq!(state["package"]["filename"], "deferred.zip");
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, board);
+    h.run();
+    assert_eq!(h.state().views.active.id(), board, "later frames must not refocus Manufacturing");
+}
+
+#[test]
+fn replacing_the_project_while_preferences_is_open_discards_the_saved_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    save_during_preferences(&mut h, &dir.path().join("old.zip"));
+    h.state_mut().run("project.new", &json!({"name":"Replacement","create_board":true}));
+    click(&mut h, "Cancel");
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().fabrication_exports.latest(&h.state().session), None);
+    assert!(h.state().views.active.manufacturing.is_none());
+    assert!(!h.state().views.is_split());
+}
+
+#[test]
+fn automatic_open_failure_shows_both_results_in_the_status_bar() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    let path = dir.path().join("replaced.zip");
+    save_during_preferences(&mut h, &path);
+    // A directory replacing the saved ZIP gives a deterministic native reader error.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    click(&mut h, "Cancel");
+    h.run();
+    let view = h.state().views.active.id();
+    let state = wait_for_pane(&mut h, view, |state| state["reading"] == false);
+    assert_eq!(state["reading"], false);
+    let status = h.get_by_label("Saved fabrication ZIP. Manufacturing could not open it: Choose a regular fabrication ZIP file.").rect();
+    assert!(status.top() > 900. - 48., "expected the combined message in the bottom status bar: {status:?}");
+    h.state_mut().message = None;
+    h.run();
+    assert_eq!(inspect_pane(h.state(), view)["reading"], false);
+    assert_eq!(h.state().message, None);
+}

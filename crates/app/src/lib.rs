@@ -4030,24 +4030,18 @@ impl PcbApp {
         self.adopt_opened_library(&ctx);
         self.sync_library_bindings();
         match self.fabrication_exports.poll() {
-            Some(board_outputs::Completed { kind, source, open_in_viewer, result: Ok(board_outputs::Outcome::Saved(path)) }) => {
+            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::Saved(_)) }) => {
                 self.file_notice = Some(format!("Saved {}", kind.label()));
-                if open_in_viewer
-                    && kind == board_outputs::Kind::Fabrication
-                    && source.is_some_and(|source| source.current(&self.session))
-                    && let Err(error) = self.open_exported_fabrication_package(&ctx, path)
-                {
-                    self.message = Some(error);
-                }
             }
             #[cfg(any(test, target_arch = "wasm32"))]
-            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::DownloadRequested), .. }) => {
+            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::DownloadRequested) }) => {
                 self.file_notice = Some(format!("Requested {} download; check your browser", kind.label()));
             }
             Some(board_outputs::Completed { result: Ok(board_outputs::Outcome::Cancelled), .. }) | None => {}
             Some(board_outputs::Completed { result: Err(error), .. }) => self.message = Some(error),
         }
         self.project_file_tick(&ctx);
+        self.open_saved_fabrication_when_ready(&ctx);
         #[cfg(target_arch = "wasm32")]
         self.warn_before_leaving();
         self.views.sync(&self.session);

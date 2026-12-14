@@ -14,6 +14,11 @@ use pcbcraft_engine::board::fabrication::review::{
 use pcbcraft_engine::schematic::Point;
 use std::sync::Arc;
 
+/// Errors take precedence over notices in the status bar, so report both outcomes together.
+fn export_open_error(error: &str) -> String {
+    format!("Saved fabrication ZIP. Manufacturing could not open it: {error}")
+}
+
 #[derive(Debug)]
 struct Opened {
     name: String,
@@ -178,15 +183,27 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Leave focus alone during a dialog, project operation or another package read.
+    /// Only the current export can start, once, on the first unblocked frame.
+    pub(super) fn open_saved_fabrication_when_ready(&mut self, ctx: &egui::Context) {
+        let blocked = self.home
+            || self.files.busy()
+            || self.project_action_pending()
+            || !matches!(self.dialog, Dialog::None)
+            || self.manufacturing_files.busy();
+        if let Some(path) = self.fabrication_exports.take_auto_open(&self.session, blocked)
+            && let Err(error) = self.open_exported_fabrication_package(ctx, path)
+        {
+            self.message = Some(export_open_error(&error));
+        }
+    }
+
     /// Open or focus a Manufacturing pane and load a saved fabrication ZIP in it.
     /// Reuses an existing visible Manufacturing pane when one is open; otherwise opens one beside
     /// the active view. Preconditions are checked and the review worker is started before the
     /// layout or focus changes, so a refusal or a worker that cannot start leaves the workspace
     /// unchanged. Once the pane exists, the started worker is bound to it.
-    pub(super) fn open_exported_fabrication_package(&mut self, ctx: &egui::Context, path: std::path::PathBuf) -> Result<(), String> {
-        if self.home || self.files.busy() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
-            return Err("Finish the current project operation before opening a fabrication ZIP.".into());
-        }
+    fn open_exported_fabrication_package(&mut self, ctx: &egui::Context, path: std::path::PathBuf) -> Result<(), String> {
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         let started = self.manufacturing_files.start(ctx, Some(path), directory)?;
         let existing = if self.views.active.manufacturing.is_some() {
@@ -217,7 +234,7 @@ impl PcbApp {
             self.views.active.id()
         };
         let state = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()).ok_or("Manufacturing pane is unavailable.")?;
-        self.manufacturing_files.adopt(started, id, &state.binding);
+        self.manufacturing_files.adopt(started, id, &state.binding, true);
         state.failure = None;
         Ok(())
     }
@@ -267,7 +284,7 @@ impl PcbApp {
             }
             self.repaint_editors(ctx);
         }
-        let Some((id, binding, completion)) = self.manufacturing_files.poll() else { return };
+        let Some((id, binding, after_export, completion)) = self.manufacturing_files.poll() else { return };
         let Some(state) = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()).filter(|state| Arc::ptr_eq(&state.binding, &binding))
         else {
             return;
@@ -275,7 +292,12 @@ impl PcbApp {
         match completion {
             Ok(Some(opened)) => state.install(opened),
             Ok(None) => {}
-            Err(error) => state.failure = Some(error),
+            Err(error) => {
+                if after_export {
+                    self.message = Some(export_open_error(&error));
+                }
+                state.failure = Some(error);
+            }
         }
         self.repaint_editors(ctx);
     }
