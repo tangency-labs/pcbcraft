@@ -2,6 +2,7 @@
 //! undo step that marks them.
 use super::*;
 use pcbcraft_engine::{CONNECT_PINS, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_FOOTPRINT, PLACE_SYMBOL};
+use std::collections::BTreeSet;
 
 /// Run one edit at the current revision.
 fn edit(h: &mut Harness<'_, PcbApp>, command: &str, mut params: serde_json::Value) {
@@ -69,8 +70,9 @@ fn shown(h: &Harness<'_, PcbApp>) -> usize {
 
 /// The number of pads with a test point mark.
 fn marked(h: &Harness<'_, PcbApp>) -> usize {
-    let board = h.state().session.project().unwrap().boards().next().unwrap();
-    board.footprints().map(|footprint| board.placement(&footprint.id).unwrap().test_points.len()).sum()
+    let board = h.state().session.project().unwrap().boards().next().unwrap().inspect();
+    let pads = board["footprints"].as_array().unwrap().iter().flat_map(|footprint| footprint["pads"].as_array().unwrap());
+    pads.filter(|pad| !pad["test_point"].is_null()).count()
 }
 
 #[test]
