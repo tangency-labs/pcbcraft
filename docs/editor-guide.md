@@ -1226,7 +1226,8 @@ corners**. Click a copper connection, double-click
 or press **Enter** to finish at the last clicked vertex.
 
 **Corner radius** in the ribbon rounds the corners of the route; 0 keeps them sharp. While routing,
-**.** and **,** make it larger and smaller, and so does the wheel with **Alt** held. Every corner of
+**.** and **,** make it larger and smaller, and so does the wheel over the canvas with
+**Alt** held. Every corner of
 the route gets the radius, also those already placed. A corner without room or clearance for it gets
 the largest radius that fits, or stays sharp, so a radius never stops a route
 ([how it is chosen](pcb/route-planning.md#rounded-corners)).
@@ -1457,7 +1458,7 @@ or press **6**. Click a pad of the pair, click centerline vertices, and click a 
 at the far end to finish there, or press **Enter**, **End** or double-click to finish at the last
 vertex. **Pair width**, **Pair gap** and **Corner radius** sit in the ribbon while the tool is
 armed; a radius of at least half the track width bends both tracks in arcs about one centre, and 0
-keeps the corners sharp. **.** and **,**, or the wheel with **Alt** held, change the radius while
+keeps the corners sharp. **.** and **,**, or the wheel over the canvas with **Alt** held, change the radius while
 you route. **O** shifts the route sideways without changing its direction, and back. The preview is
 the command's dry run, and a refusal is explained in the status bar; see
 [Interactive pair routing](pcb/route-planning.md#interactive-pair-routing).

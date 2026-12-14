@@ -114,7 +114,8 @@ fn resolve(view: BoardView<'_>, query: &ClearanceQuery, key: &str, joint: &Joint
         Joint::Pad(PadJoint { footprint, pad }) => {
             let placed = view.footprints().find(|candidate| candidate.id == *footprint).ok_or_else(|| unknown(format!("footprint {footprint}")))?;
             let land = placed.pads.iter().find(|candidate| candidate.number == *pad).ok_or_else(|| unknown(format!("pad {pad} of {footprint}")))?;
-            (clearance::ObjectKind::Pad, format!("{footprint}:{pad}"), land.center)
+            // An inner layer can move the pad's copper away from its own point.
+            (clearance::ObjectKind::Pad, format!("{footprint}:{pad}"), land.contact_on(layer).unwrap_or(land.center))
         }
         Joint::Via(ViaJoint { via }) => {
             let found = view.vias().iter().find(|candidate| candidate.id == *via).ok_or_else(|| unknown(format!("via {via}")))?;
@@ -249,16 +250,18 @@ fn arrange(members: &[Member], centerline: &[Point]) -> Result<Vec<usize>, Refus
 pub fn plan(members: &[Member], centerline: &[Point], gap_nm: i64, between: impl Fn(usize, usize) -> i64) -> Result<Vec<Planned>, Refusal> {
     let numbers: Vec<usize> = (0..centerline.len()).collect();
     geometry::check_segments(centerline, |_| false).map_err(Refusal::Centerline)?;
-    plan_course(members, centerline, &numbers, gap_nm, between)
+    plan_course(members, centerline, &numbers, (gap_nm, gap_nm), between)
 }
 
 /// [`plan`] for a centerline whose segments are checked and whose sideways steps have their bends.
-/// Refusals name its points by `numbers`, their index in the request.
+/// Refusals name its points by `numbers`, their index in the request. The asked gap must keep the
+/// clearance between neighbours; `laid_nm` is the gap the tracks are drawn with, which is a little
+/// wider where arcs are rounded to whole nanometres.
 fn plan_course(
     members: &[Member],
     centerline: &[Point],
     numbers: &[usize],
-    gap_nm: i64,
+    (gap_nm, laid_nm): (i64, i64),
     between: impl Fn(usize, usize) -> i64,
 ) -> Result<Vec<Planned>, Refusal> {
     if !(2..=MAX_NETS).contains(&members.len()) {
@@ -272,7 +275,7 @@ fn plan_course(
         return Err(Refusal::Close { members: [pair[0], pair[1]], gap_nm: gap_nm as f64, at: centerline[0], clearance_nm });
     }
     let pitches: Vec<f64> =
-        order.windows(2).map(|pair| gap_nm as f64 + (members[pair[0]].width_nm + members[pair[1]].width_nm) as f64 / 2.).collect();
+        order.windows(2).map(|pair| laid_nm as f64 + (members[pair[0]].width_nm + members[pair[1]].width_nm) as f64 / 2.).collect();
     let centerline = &with_room_for_fans(members, &order, &pitches, centerline);
     let runs = geometry::lanes(centerline, &pitches).map_err(|tight| Refusal::Tight {
         segment: numbers[tight.segment],
@@ -295,7 +298,7 @@ fn plan_course(
             candidates.push(fan_lanes(members, &order, &runs, late)?);
         }
     }
-    if let Some(index) = candidates.iter().position(|tracks| conflict(members, tracks, |a, b| gap_nm.max(between(a, b))).is_none()) {
+    if let Some(index) = candidates.iter().position(|tracks| conflict(members, tracks, |a, b| laid_nm.max(between(a, b))).is_none()) {
         return Ok(candidates.swap_remove(index));
     }
     let mut refusal = None;
@@ -335,8 +338,10 @@ fn with_room_for_fans(members: &[Member], order: &[usize], pitches: &[f64], cent
                 Some(ahead + (lateral(line[from], onward, at) as f64 - side * lane).abs())
             })
             .fold(0., f64::max);
-        if needed > 0. && needed + FAN_REST_NM < geometry::distance(line[from], line[towards]) {
-            line[from] = geometry::along(line[from], onward, (needed + FAN_REST_NM).ceil() as i64);
+        // Whole nanometres on a diagonal move the point up to two further, and a segment must remain.
+        let moved = (needed + FAN_REST_NM).ceil();
+        if needed > 0. && moved + 2. < geometry::distance(line[from], line[towards]) {
+            line[from] = geometry::along(line[from], onward, moved as i64);
         }
     }
     line
@@ -591,7 +596,8 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let radius_nm = corner_radius_nm.unwrap_or(0);
     let course = expand(&asked, &steps, centre_radius(bundle_span_nm(&widths, gap_nm, radius_nm), radius_nm)).map_err(CommandError::InvalidParams)?;
     let centerline = course.points;
-    let tracks = plan_course(&members, &centerline, &course.numbers, laid_nm, between).map_err(|refusal| explain(refusal, gap_nm, &lanes))?;
+    let tracks =
+        plan_course(&members, &centerline, &course.numbers, (gap_nm, laid_nm), between).map_err(|refusal| explain(refusal, gap_nm, &lanes))?;
     let points: Vec<Vec<Point>> = tracks.iter().map(Planned::points).collect();
     let rounded = match corner_radius_nm {
         Some(radius_nm) => round(&lanes, &tracks, &points, &centerline, (layer, radius_nm, gap_nm), between)?,

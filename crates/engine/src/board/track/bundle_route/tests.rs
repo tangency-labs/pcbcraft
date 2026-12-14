@@ -359,10 +359,10 @@ fn the_plan_compares_the_asked_gap_and_counts_its_members() {
     assert_eq!(plan(&members[..1], &line, 200_000, |_, _| 200_000).unwrap_err(), Refusal::Count(1));
 }
 
-/// A pad whose copper on the layer lies beside the pad's own point is refused: the track would
-/// start in empty space.
+/// A pad whose copper on the layer lies beside the pad's own point is joined on that copper, not at
+/// the point in empty space.
 #[test]
-fn refuses_a_start_whose_copper_is_elsewhere() {
+fn a_start_joins_the_copper_on_its_own_layer() {
     use crate::board::{
         definition::PadShape,
         padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
@@ -378,7 +378,28 @@ fn refuses_a_start_whose_copper_is_elsewhere() {
         ..PadStack::default()
     }));
     apply(&mut f.s, SET_PAD_PROPERTIES, json!({"footprint":footprint,"pad":"2","properties":pad}));
+    let layer = f.layers[0];
+    let copper = {
+        let board = view(&f.s);
+        let placed = board.footprints().find(|candidate| candidate.id == footprint).unwrap();
+        let pad = placed.pads.iter().find(|candidate| candidate.number == "2").unwrap();
+        assert_ne!(pad.contact_on(layer), Some(pad.center), "the copper lies beside the pad's own point");
+        pad.contact_on(layer).unwrap()
+    };
     let params = request(&f, &line);
+    route(&mut f.s, params).unwrap();
+    assert!(view(&f.s).tracks().iter().any(|track| track.start == copper), "{copper:?}");
+}
+
+/// Rounded corners lay the tracks a few nanometres farther apart than asked. The asked gap is still
+/// what must keep the clearance.
+#[test]
+fn a_radius_does_not_hide_a_gap_below_the_clearance() {
+    let mut f = fixture(2, 2 * MM, p(30 * MM, 5 * MM));
+    let line = [p(9 * MM, 6 * MM), p(26 * MM, 6 * MM)];
+    let mut params = request(&f, &line);
+    params["gap_nm"] = json!(199_999);
+    params["corner_radius_nm"] = json!(MM);
     let error = refused(&mut f, params);
-    assert!(error.contains("starts[0]: ") && error.contains("beside the pad's own point"), "{error}");
+    assert!(error.contains("gap_nm 199999 is below the 200000 nm clearance"), "{error}");
 }

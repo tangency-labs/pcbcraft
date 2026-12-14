@@ -788,6 +788,7 @@ pub(super) fn interact(
                 state.pair.drop_draft();
                 state.pair.draft =
                     Some(Draft { source, layer: layer.to_owned(), changes: Vec::new(), pair, start, points, steps: Vec::new(), clearance_nm });
+                out.advanced = true;
             }
             Err(error) => out.error = Some(error),
         }
@@ -834,7 +835,9 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     }
     if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {
         let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
-        state.pair.target = Some(target_at(pointer, camera, rect, view, draft, snap_to_grid).0);
+        // A click on a pair pad whose partner cannot be found is refused, so nothing is previewed there.
+        let (target, refusal) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
+        state.pair.target = Some(target).filter(|_| refusal.is_none());
     }
     let pair = &state.pair;
     let Some(params) = pair

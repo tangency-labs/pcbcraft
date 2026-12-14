@@ -298,10 +298,12 @@ impl BundleTool {
         self.widths().into_iter().max().or(self.width_override).unwrap_or(self.board_width_nm)
     }
 
-    /// The gap of the next request: the one chosen, or the largest clearance of the picked nets.
+    /// The gap of the next request: the one chosen, or the largest clearance of the picked nets. Rules
+    /// without a clearance give the width of the widest track, as tracks may not touch.
     fn gap_nm(&self) -> i64 {
         let clearances = self.draft.iter().flat_map(|draft| &draft.members).map(|member| member.clearance_nm);
-        self.gap_override.unwrap_or_else(|| clearances.max().unwrap_or(self.board_gap_nm))
+        let clearance = clearances.max().unwrap_or(self.board_gap_nm);
+        self.gap_override.unwrap_or(if clearance > 0 { clearance } else { self.widest_nm() })
     }
 
     /// What a ribbon field shows: the dimension the next request uses, or "By net" for the width
@@ -411,10 +413,10 @@ fn end_pads(view: BoardView<'_>, layer: Uuid, draft: &Draft, hit: &Hit) -> Resul
         match pool.as_slice() {
             [] => Err(format!("{} has no other pad on this layer to end on. Press Enter to finish beside the last point instead.", name())),
             [(first, a), (second, b), ..] if first == second => Err(format!(
-                "Pads {} and {} of {} are equally near, so its end is ambiguous; click the pad of {0} instead.",
+                "Pads {} and {} of {net} are equally near, so its end is ambiguous; click the pad of {net} instead.",
                 a.number,
                 b.number,
-                name()
+                net = name()
             )),
             [(_, nearest), ..] => Ok(nearest.clone()),
         }
@@ -565,7 +567,7 @@ fn pick_box(state: &mut State, view: BoardView<'_>, source: ViewInput, layer: &s
         *pads_of.entry(membership).or_default() += 1;
     }
     let several = |hit: &Hit| hit.membership.is_some_and(|membership| pads_of.get(&membership).is_some_and(|count| *count > 1));
-    let ambiguous = hits.iter().find(|hit| several(hit)).and_then(|hit| hit.membership);
+    let ambiguous: Vec<usize> = hits.iter().filter(|hit| several(hit)).filter_map(|hit| hit.membership).collect();
     let mut draft = state.bundle.draft.take().unwrap_or_else(|| Draft {
         source,
         layer: layer.to_owned(),
@@ -587,7 +589,7 @@ fn pick_box(state: &mut State, view: BoardView<'_>, source: ViewInput, layer: &s
             Err(error) => refusal = Some(error),
         }
     }
-    let ambiguous = ambiguous.filter(|membership| draft.member(*membership).is_none());
+    let ambiguous = ambiguous.into_iter().find(|membership| draft.member(*membership).is_none());
     state.bundle.draft = Some(draft).filter(|draft| !draft.members.is_empty());
     match (refusal, ambiguous) {
         (Some(refusal), _) => Err(refusal),
@@ -801,7 +803,9 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     }
     if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {
         let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
-        state.bundle.target = Some(target_at(pointer, camera, rect, view, draft, snap_to_grid).0);
+        // A click on a pad whose group cannot find its ends is refused, so nothing is previewed there.
+        let (target, refusal) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
+        state.bundle.target = Some(target).filter(|_| refusal.is_none());
     }
     let source = draft.source;
     let tool = &state.bundle;

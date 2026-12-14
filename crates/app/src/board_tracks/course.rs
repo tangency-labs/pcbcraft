@@ -179,11 +179,13 @@ pub(super) fn course_from_via(points: &[Point], steps: &[SidewaysStep], to: Poin
     let at = points.len().saturating_sub(1);
     let Some(d) = at.checked_sub(1).and_then(|segment| run_direction(points, steps, segment)) else { return chosen };
     let straight_on = |(line, steps): &(Vec<Point>, Vec<SidewaysStep>)| {
-        steps.iter().any(|step| step.at == at)
-            || line.get(at + 1).is_none_or(|next| {
-                let (x, y) = ((next.x_nm - points[at].x_nm) as f64, (next.y_nm - points[at].y_nm) as f64);
-                (x * d.1 - y * d.0).abs() < 1. && x * d.0 + y * d.1 > 0.
-            })
+        // An early step with sharp corners bends at its own start, so the drawn line decides.
+        let drawn = pair_centerline(line, steps, style.sizes.span_nm, style.sizes.radius_nm).unwrap_or_else(|_| line.clone());
+        let next = drawn.iter().rposition(|point| *point == points[at]).and_then(|start| drawn.get(start + 1));
+        next.is_none_or(|next| {
+            let (x, y) = ((next.x_nm - points[at].x_nm) as f64, (next.y_nm - points[at].y_nm) as f64);
+            (x * d.1 - y * d.0).abs() < 1. && x * d.0 + y * d.1 > 0.
+        })
     };
     if straight_on(&chosen) {
         return chosen;
@@ -474,5 +476,11 @@ mod tests {
             assert_eq!(course_from_via(&fixed, &[], south, style, true).0[1..], [p(5_000_000, 0), p(5_400_000, 0)], "flipped {flipped}");
         }
         assert_eq!(course_from_via(&fixed, &[], south, style, false).0.last(), Some(&south), "end pads stay where they are");
+        // A step that would bend at the via pair bends at its far end instead.
+        for flipped in [false, true] {
+            let style = Style { bend: Bend { flipped, ..style.bend }, offset: true, ..style };
+            let steps = course_from_via(&fixed, &[], p(9_000_000, 1_000_000), style, true).1;
+            assert_eq!(steps, [SidewaysStep { at: 1, early: false }], "flipped {flipped}");
+        }
     }
 }
