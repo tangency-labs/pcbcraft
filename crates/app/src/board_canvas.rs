@@ -982,19 +982,12 @@ pub(super) fn show(
         // Build live airwire overrides when routing a track or dragging a footprint so MST
         // topology updates immediately before the edit is committed.
         let live_route_lines = if let (Some(preview), Some(conn)) = (state.tracks.live_route_preview(), connectivity.as_deref()) {
-            let start_pt = preview.segments.first().map_or(preview.tip, |segment| segment.1);
+            // Opposite-side pads can share a centre. Keep the layer-aware snap's identity.
             let routed_net = match state.tracks.route_contact() {
                 Some(crate::board_appearance::RouteContact::Copper(id)) => conn.copper_membership(id),
-                Some(crate::board_appearance::RouteContact::Pad(name)) => footprints
-                    .iter()
-                    .find_map(|fp| fp.pads.iter().find(|pad| pad.center == start_pt).and_then(|pad| conn.pad_membership(&fp.id, &pad.number)))
-                    .or_else(|| {
-                        ratsnest.lines.iter().find(|line| line.from.position == start_pt || line.to.position == start_pt).map(|line| line.net)
-                    })
-                    .or_else(|| {
-                        let target_name = name.as_deref()?;
-                        ratsnest.lines.iter().find(|line| project.net_membership_name(line.net).as_deref() == Some(target_name)).map(|line| line.net)
-                    }),
+                Some(crate::board_appearance::RouteContact::Pad { membership, footprint, number, .. }) => {
+                    membership.or_else(|| conn.pad_membership(footprint, number))
+                }
                 None => None,
             };
             routed_net.and_then(|net_idx| project.ratsnest_live_for_net(&conn.copper, net_idx, &preview).ok().map(|lines| (net_idx, lines)))
@@ -1665,6 +1658,7 @@ pub(super) struct RatsnestTarget {
     pub(super) net: uuid::Uuid,
     /// The accepted net name shown in the menu rows.
     pub(super) name: String,
+    class_ids: Vec<uuid::Uuid>,
 }
 
 /// How close, in screen points, a right click must be to an airwire to pick its net.
@@ -1754,7 +1748,7 @@ fn ratsnest_target(
                 .map(|(_, identity)| identity)
         })?;
     let name = project.net_membership_name(membership).unwrap_or_else(|| crate::board_appearance::unnamed_net(net));
-    Some(RatsnestTarget { net, name })
+    Some(RatsnestTarget { net, name, class_ids: project.net_class_ids(net) })
 }
 
 /// Offer hide or show, show-only and show-all for one net, with stable live handles under
@@ -1768,21 +1762,25 @@ fn ratsnest_menu(
 ) -> Option<crate::editor_view::RatsnestChange> {
     use crate::editor_view::RatsnestChange;
     use pcbcraft_chrome::menu::MenuItem;
-    let hidden = filter.hides(Some(target.net));
-    let (label, handle, change) = if hidden {
-        (format!("Show ratsnest for {}", target.name), "show", RatsnestChange::Show(target.net))
-    } else {
-        (format!("Hide ratsnest for {}", target.name), "hide", RatsnestChange::Hide(target.net))
-    };
     let scope = format!("canvas_menu:{}:board:ratsnest", view.0);
-    let toggle = format!("{scope}:{handle}");
-    if MenuItem::new(&label).named(&toggle).show(ui) {
-        return Some(change);
-    }
-    let only = format!("Show only ratsnest for {}", target.name);
-    let only_handle = format!("{scope}:only");
-    if MenuItem::new(&only).named(&only_handle).show(ui) {
-        return Some(RatsnestChange::Only(target.net));
+    if classes.hides(&target.class_ids) {
+        MenuItem::new(&format!("Ratsnest for {} hidden by class filter", target.name)).enabled(false).show(ui);
+    } else {
+        let hidden = filter.hides(Some(target.net));
+        let (label, handle, change) = if hidden {
+            (format!("Show ratsnest for {}", target.name), "show", RatsnestChange::Show(target.net))
+        } else {
+            (format!("Hide ratsnest for {}", target.name), "hide", RatsnestChange::Hide(target.net))
+        };
+        let toggle = format!("{scope}:{handle}");
+        if MenuItem::new(&label).named(&toggle).show(ui) {
+            return Some(change);
+        }
+        let only = format!("Show only ratsnest for {}", target.name);
+        let only_handle = format!("{scope}:only");
+        if MenuItem::new(&only).named(&only_handle).show(ui) {
+            return Some(RatsnestChange::Only(target.net));
+        }
     }
     let all_handle = format!("{scope}:all");
     MenuItem::new("Show all ratsnest")

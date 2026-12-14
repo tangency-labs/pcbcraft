@@ -135,7 +135,7 @@ impl NetColors<'_> {
 /// The contact a route started from. A trace or via without a logical net can still have an island.
 #[derive(Clone, Debug)]
 pub(super) enum RouteContact {
-    Pad(Option<String>),
+    Pad { net: Option<String>, membership: Option<usize>, footprint: String, number: String },
     Copper(Uuid),
 }
 
@@ -157,7 +157,7 @@ impl<'a> CopperFocus<'a> {
     /// Prefer the current route's net or island, then fall back to the explicit net highlight.
     pub(super) fn new(connectivity: &'a Connectivity, route: Option<&'a RouteContact>, net: Option<usize>) -> Option<Self> {
         let route = match route {
-            Some(RouteContact::Pad(net)) => net.as_deref().map(FocusTarget::Net),
+            Some(RouteContact::Pad { net, .. }) => net.as_deref().map(FocusTarget::Net),
             Some(RouteContact::Copper(id)) => {
                 connectivity.nets.get(id).map(|net| FocusTarget::Net(net)).or_else(|| connectivity.copper.island_for(id).map(FocusTarget::Island))
             }
@@ -685,6 +685,9 @@ impl PcbApp {
         let stored = rgb.is_none() && editor.board.ratsnest_classes.has_color(class);
         if !defined && !stored {
             return Err("Unknown net class in this project.".into());
+        }
+        if rgb.is_some() {
+            editor.board.ratsnest_classes.prune_undefined_colors(board.net_classes());
         }
         editor.board.ratsnest_classes.set_color(class, rgb)
     }

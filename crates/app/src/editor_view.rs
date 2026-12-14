@@ -199,9 +199,14 @@ impl RatsnestClasses {
         self.colors.contains_key(&class)
     }
 
-    /// Drop stored colour overrides and visibility entries for classes no longer defined in `catalog`.
-    pub(super) fn prune_undefined(&mut self, catalog: &pcbcraft_engine::net_classes::Catalog) {
+    /// Reclaim deleted classes' colour slots without changing visibility.
+    pub(super) fn prune_undefined_colors(&mut self, catalog: &pcbcraft_engine::net_classes::Catalog) {
         self.colors.retain(|id, _| catalog.get(*id).is_some());
+    }
+
+    /// Drop stored colour overrides and visibility entries for classes no longer defined in catalog.
+    pub(super) fn prune_undefined(&mut self, catalog: &pcbcraft_engine::net_classes::Catalog) {
+        self.prune_undefined_colors(catalog);
         self.classes.retain(|id| catalog.get(*id).is_some());
     }
 

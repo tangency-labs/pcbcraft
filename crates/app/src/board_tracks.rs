@@ -1051,13 +1051,21 @@ fn route_target(
 ) -> (Point, Option<RouteContact>) {
     let layer = Uuid::try_parse(layer).ok();
     let free = camera.unsnapped(pointer, rect);
-    let pads = view.footprints().flat_map(|footprint| footprint.pads).filter_map(|pad| {
-        let land = pad.copper_land_on(layer?)?;
-        let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
-        let over = egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free);
-        let center = if pad.through_hole { pad.center } else { land.center };
-        let distance = camera.screen(center, rect).distance(pointer);
-        (over || distance <= SNAP_PX).then_some((if over { 0. } else { distance }, center, RouteContact::Pad(pad.net)))
+    let pads = view.footprints().flat_map(|footprint| {
+        footprint.pads.into_iter().filter_map(move |pad| {
+            let land = pad.copper_land_on(layer?)?;
+            let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
+            let over = egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free);
+            let center = if pad.through_hole { pad.center } else { land.center };
+            let distance = camera.screen(center, rect).distance(pointer);
+            (over || distance <= SNAP_PX).then(|| {
+                (
+                    if over { 0. } else { distance },
+                    center,
+                    RouteContact::Pad { net: pad.net, membership: pad.net_membership, footprint: footprint.id.clone(), number: pad.number },
+                )
+            })
+        })
     });
     let tracks = view.tracks().iter().filter(|track| Some(track.layer) == layer);
     let arcs = view.arc_tracks().iter().filter(|arc| Some(arc.layer) == layer).flat_map(|arc| arc_snap_points(arc).map(|point| (point, arc.id)));
@@ -2917,7 +2925,7 @@ mod tests {
         assert!(!land.contains_point(camera.unsnapped(edge, rect)));
         assert!(route_target(edge, &camera, rect, view, &layer.to_string(), false, false).1.is_none());
         let center = camera.screen(land.center, rect);
-        assert!(matches!(route_target(center, &camera, rect, view, &layer.to_string(), false, false).1, Some(RouteContact::Pad(_))));
+        assert!(matches!(route_target(center, &camera, rect, view, &layer.to_string(), false, false).1, Some(RouteContact::Pad { .. })));
     }
 
     /// The target stays latched in the release band and changes only beyond it or on a new layer.
@@ -2929,12 +2937,13 @@ mod tests {
         let b = Point { x_nm: 1_000_000, y_nm: 0 };
         let at = camera.screen(a, rect);
         let mut state = State::default();
-        state.snap_target((a, Some(RouteContact::Pad(Some("Net A".into())))), at, &camera, rect, "front");
+        let pad = |net| Some(RouteContact::Pad { net, membership: None, footprint: "footprint-1".into(), number: "1".into() });
+        state.snap_target((a, pad(Some("Net A".into()))), at, &camera, rect, "front");
         assert_eq!(state.snap_target((b, None), at + egui::vec2(10., 0.), &camera, rect, "front").0, a);
         assert_eq!(state.snap_target((b, None), at + egui::vec2(13., 0.), &camera, rect, "front").0, b);
-        state.snap_target((a, Some(RouteContact::Pad(None))), at, &camera, rect, "front");
+        state.snap_target((a, pad(None)), at, &camera, rect, "front");
         assert_eq!(state.snap_target((b, None), at, &camera, rect, "back").0, b);
-        state.snap_target((a, Some(RouteContact::Pad(None))), at, &camera, rect, "front");
+        state.snap_target((a, pad(None)), at, &camera, rect, "front");
         state.escape();
         assert_eq!(state.snap_target((b, None), at, &camera, rect, "front").0, b);
         let mut session = pcbcraft_engine::Session::default();
@@ -2942,7 +2951,7 @@ mod tests {
         let mut view = crate::editor_view::EditorView::new(crate::editor_view::ViewId(10));
         view.bind_opened_project(&session);
         state.sync_snap_source(view.input(&session));
-        state.snap_target((a, Some(RouteContact::Pad(None))), at, &camera, rect, "front");
+        state.snap_target((a, pad(None)), at, &camera, rect, "front");
         session.apply("project.rename", &json!({"name":"Changed while hovering"})).unwrap();
         state.sync_snap_source(view.input(&session));
         assert_eq!(state.snap_target((b, None), at, &camera, rect, "front").0, b);

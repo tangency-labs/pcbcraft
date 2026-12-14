@@ -351,14 +351,21 @@ impl BoardView<'_> {
             }
         }
         let after = next.board_view(self.target).ok_or_else(|| "board is unavailable".to_owned())?;
-        let moved_copper = if self.tracks().is_empty() && self.vias().is_empty() && self.arc_tracks().is_empty() {
+        let carried = if self.tracks().is_empty() {
+            Vec::new()
+        } else {
+            super::track::carry(self, after, &BTreeSet::from([footprint.to_owned()])).map_err(str::to_owned)?
+        };
+        let moved_copper = if let Some(Ok(fill)) = self.filled_zones().filter(|_| !self.zones().is_empty()) {
+            let tracks = &mut std::sync::Arc::make_mut(&mut next.board).tracks;
+            for track in carried {
+                let index = tracks.binary_search_by_key(&track.id, |t| t.id).map_err(|_| "missing carried track")?;
+                tracks[index] = track;
+            }
+            super::fill::preview_copper(next.board_view(self.target).ok_or("board is unavailable")?, &fill)?
+        } else if self.tracks().is_empty() && self.vias().is_empty() && self.arc_tracks().is_empty() {
             super::track::Copper::default()
         } else {
-            let carried = if self.tracks().is_empty() {
-                Vec::new()
-            } else {
-                super::track::carry(self, after, &BTreeSet::from([footprint.to_owned()])).map_err(str::to_owned)?
-            };
             let carried_by_id: BTreeMap<Uuid, super::track::Track> = carried.into_iter().map(|t| (t.id, t)).collect();
             let mut net_fp_ids = BTreeSet::new();
             if let Some(number) = moved_number {
@@ -375,7 +382,7 @@ impl BoardView<'_> {
                     }
                 }
             }
-            let net_lands = super::track::lands_from_footprints(after.footprints_where(|f| net_fp_ids.contains(&f.id)));
+            let mut net_lands = super::track::lands_from_footprints(after.footprints_where(|f| net_fp_ids.contains(&f.id)));
             net_lands.iter().try_for_each(super::track::Land::validate_material)?;
             let mut moved_boxes: Vec<[f64; 4]> =
                 net_lands.iter().filter(|land| land.key.0 == footprint).map(|land| land.contour().bounds()).collect();
@@ -425,6 +432,20 @@ impl BoardView<'_> {
                     relevant_raw.insert(raw);
                 }
             }
+            // An unmapped stationary land may bridge two routed items. Use the old island
+            // only to select inputs: the new geometry decides whether the bridge survives.
+            let bridges: BTreeSet<_> = copper
+                .pads
+                .iter()
+                .filter(|(_, raw)| relevant_raw.contains(*raw))
+                .filter_map(|((id, _), _)| crate::schematic::wiring::parse_id(id, "footprint-"))
+                .filter(|id| !net_fp_ids.contains(id))
+                .collect();
+            if !bridges.is_empty() {
+                let extra = super::track::lands_from_footprints(after.footprints_where(|f| bridges.contains(&f.id)));
+                extra.iter().try_for_each(super::track::Land::validate_material)?;
+                net_lands.extend(extra.into_iter().filter(|land| copper.pads.get(&land.key).is_some_and(|raw| relevant_raw.contains(raw))));
+            }
             let net_tracks: Vec<super::track::Track> = self
                 .tracks()
                 .iter()
@@ -454,6 +475,7 @@ impl BoardView<'_> {
             let items = super::track::CopperItems { lands: &net_lands, tracks: &net_tracks, vias: &net_vias, arcs: &net_arcs };
             super::track::islands_with_arcs(items)?.0
         };
+        let after = next.board_view(self.target).ok_or("board is unavailable")?;
         let internal_groups = super::pad_groups::accepted_jumpers(after);
         let mut jumper_islands = BTreeMap::<usize, Vec<((u64, usize), usize)>>::new();
         for (&fp, sets) in &internal_groups {
