@@ -332,7 +332,8 @@ pub(in crate::board) fn mask_openings(view: BoardView<'_>, side: Side, layer: Uu
     for footprint in view.footprints() {
         capture.footprint(view, &footprint);
     }
-    let Openings { faces: [front, back], incomplete } = capture.finish(view, &mut Findings::default()).into_openings();
+    // The clearance is for legend beside an opening, which this does not check.
+    let Openings { faces: [front, back], incomplete } = capture.finish(view, 0, &mut Findings::default()).into_openings();
     if let Some((reason, ..)) = incomplete.into_iter().next() {
         return Err(reason);
     }
