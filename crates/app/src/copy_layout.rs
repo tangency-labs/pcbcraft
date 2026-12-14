@@ -73,7 +73,12 @@ impl Edit {
             json!({"parts":block.parts.iter().chain(suggested).collect::<Vec<_>>()})
         };
         let targets: Vec<Value> = self.blocks.iter().filter(|block| block.chosen).map(target).collect();
-        (!targets.is_empty()).then(|| json!({"board":self.board.board,"items":self.items,"targets":targets,"replace_routing":self.replace_routing}))
+        let mut items = json!(self.items);
+        // The command takes no drawings, not even an empty list.
+        if let Some(lists) = items.as_object_mut() {
+            lists.remove("drawings");
+        }
+        (!targets.is_empty()).then(|| json!({"board":self.board.board,"items":items,"targets":targets,"replace_routing":self.replace_routing}))
     }
 }
 
