@@ -10,7 +10,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use serde_json::{Value, json};
 
 use crate::{
-    CommandError, INSPECT_JUNCTION, MAX_OBJECT_ID, Project, Session,
+    CommandError, DETACH_JUNCTION_BRANCH, INSPECT_JUNCTION, MAX_OBJECT_ID, Project, Session,
     schematic::{Point, Terminal, WireEndpoint, wiring::parse_id},
 };
 
@@ -131,6 +131,7 @@ impl JunctionInspection {
     pub fn inspect(&self) -> Value {
         let mut out = json!({
             "revision": self.revision,
+            "revision_exact": self.revision.to_string(),
             "junction": format!("junction-{}", self.junction),
             "at": self.at,
             "branches": self.branches.iter().map(|b| json!({
@@ -315,22 +316,24 @@ impl Session {
     /// `expected_revision` must be current.
     pub fn inspect_junction(&self, params: &Value) -> Result<JunctionInspection, CommandError> {
         self.validate_project_command(INSPECT_JUNCTION, params)?;
-        if params.get("expected_revision").is_some() {
-            self.check_revision(params)?;
-        }
-        self.sheet_projection(INSPECT_JUNCTION, params)?.junction_inspection(params)
-    }
-
-    /// Build the inspection on this session's current sheet projection.
-    pub(crate) fn junction_inspection(&self, params: &Value) -> Result<JunctionInspection, CommandError> {
-        let project = self.open_project()?;
+        self.refuse_stale(INSPECT_JUNCTION, params)?;
+        let projection = self.sheet_projection(INSPECT_JUNCTION, params)?;
+        let project = projection.open_project()?;
         let junction = id_param(params, "junction", "junction-")?;
         let at = project.junctions.get(&junction).copied().ok_or_else(|| CommandError::NotFound("junction does not exist".to_owned()))?;
         let detach = match params.get("wire").filter(|value| !value.is_null()) {
             Some(_) => {
                 let wire = id_param(params, "wire", "wire-")?;
                 let fresh = self.next_object_id()?;
-                Some(project.with_detached_branch(junction, wire, fresh)?.detach_preview(junction, wire, fresh))
+                // Prepare from the canonical session, not the raw sheet transaction: reconciliation
+                // can refuse a split (for example, when there is no room for a new net identity).
+                let mut request = params.clone();
+                request["expected_revision"] = json!(self.revision);
+                let prepared = self
+                    .planned_sheet_edit(DETACH_JUNCTION_BRANCH, &request)?
+                    .and_then(|candidate| candidate.for_sheet(project.sheet_target()))
+                    .ok_or_else(|| CommandError::Unavailable("Cannot prepare the detached branch.".into()))?;
+                Some(prepared.detach_preview(junction, wire, fresh))
             }
             None => None,
         };
@@ -340,7 +343,7 @@ impl Session {
     /// Detach one wire end from a junction as one revision and undo step. The wire keeps its far
     /// end, the junction keeps its other branches, and nothing moves.
     pub(crate) fn detach_junction_branch(&mut self, params: &Value) -> Result<(), CommandError> {
-        self.check_revision(params)?;
+        self.refuse_stale(DETACH_JUNCTION_BRANCH, params)?;
         let junction = id_param(params, "junction", "junction-")?;
         let wire = id_param(params, "wire", "wire-")?;
         let fresh = self.next_object_id()?;

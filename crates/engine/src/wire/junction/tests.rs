@@ -43,6 +43,76 @@ fn tee() -> (Session, u64, String) {
     (s, junction, branch)
 }
 
+#[test]
+fn exact_revision_survives_a_lossy_json_number_round_trip() {
+    let (mut s, junction, branch) = tee();
+    s.revision = 9_007_199_254_740_993;
+    let mut params = json!({"junction":format!("junction-{junction}"),"wire":branch});
+    let inspection = s.execute(INSPECT_JUNCTION, &params).unwrap();
+    assert_eq!(inspection["revision_exact"], "9007199254740993");
+    for invalid in ["+1", "01", "1e2", "18446744073709551616"] {
+        params["expected_revision"] = json!(invalid);
+        assert!(matches!(s.inspect_junction(&params), Err(CommandError::InvalidParams(_))));
+        assert!(matches!(s.apply(DETACH_JUNCTION_BRANCH, &params), Err(CommandError::InvalidParams(_))));
+    }
+    params["expected_revision"] = json!(inspection["revision"].as_f64().unwrap() as u64);
+    assert!(matches!(s.apply(DETACH_JUNCTION_BRANCH, &params), Err(CommandError::StaleRevision { .. })));
+    params["expected_revision"] = inspection["revision_exact"].clone();
+    assert_eq!(s.execute(INSPECT_JUNCTION, &params).unwrap(), inspection);
+    s.apply(DETACH_JUNCTION_BRANCH, &params).unwrap();
+    assert!(matches!(s.apply(DETACH_JUNCTION_BRANCH, &params), Err(CommandError::StaleRevision { .. })));
+}
+
+#[test]
+fn save_adoption_retires_a_preview_only_when_electrical_names_change() {
+    for name in ["Branches", "${PROJECTNAME}"] {
+        let (mut s, junction, branch) = tee();
+        run(&mut s, net_labels::ADD, json!({"name":name,"style":"global","x_nm":p(5,2).x_nm,"y_nm":p(5,2).y_nm}));
+        run(&mut s, net_labels::ADD, json!({"name":"Branches","style":"global","x_nm":p(2,0).x_nm,"y_nm":0}));
+        let params = json!({"junction":format!("junction-{junction}"),"wire":branch,"expected_revision":s.revision()});
+        assert!(s.inspect_junction(&params).unwrap().detach.unwrap().still_connected);
+        let before = s.snapshot().unwrap();
+        let saved = Arc::new(before.renamed("Board").unwrap());
+        assert!(s.adopt_saved_name(&before, &saved));
+        if name == "Branches" {
+            s.apply(DETACH_JUNCTION_BRANCH, &params).unwrap();
+        } else {
+            assert!(matches!(s.apply(DETACH_JUNCTION_BRANCH, &params), Err(CommandError::StaleRevision { .. })));
+            assert!(Arc::ptr_eq(&saved, &s.snapshot().unwrap()));
+            let fresh = json!({"junction":format!("junction-{junction}"),"wire":branch});
+            assert!(!s.inspect_junction(&fresh).unwrap().detach.unwrap().still_connected);
+        }
+    }
+}
+
+#[test]
+fn full_registry_refuses_the_same_split_during_inspection_and_apply() {
+    use crate::nets::{MAX_RECORDS, Record, Retirement, State};
+
+    let (mut s, junction, branch) = tee();
+    run(&mut s, net_labels::ADD, json!({"name":"Tap","style":"local","x_nm":p(5,2).x_nm,"y_nm":p(5,2).y_nm}));
+    run(&mut s, net_labels::ADD, json!({"name":"Trunk","style":"local","x_nm":p(2,0).x_nm,"y_nm":0}));
+    let mut project = s.project().unwrap().clone();
+    let mut template = project.net_registry.records[0].clone();
+    template.state =
+        State::Retired { snapshot: crate::board::update::capture_source(&project).unwrap(), reason: Retirement::Removed, successors: Vec::new() };
+    let records = Arc::make_mut(&mut Arc::make_mut(&mut project.net_registry).records);
+    for n in records.len() + 1..=MAX_RECORDS {
+        records.push(Record { id: uuid::Uuid::from_u128(n as u128), generated_number: Some(n as u32), ..template.clone() });
+    }
+    records.sort_by_key(|record| record.id);
+    project.net_registry.validate(&project).unwrap();
+    s.open_snapshot(Arc::new(project));
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let params = json!({"junction":format!("junction-{junction}"),"wire":branch,"expected_revision":revision});
+    let refusal = s.inspect_junction(&params).unwrap_err();
+    assert!(matches!(&refusal, CommandError::Unavailable(reason) if reason == "Net identity registry is full."));
+    assert_eq!(s.apply(DETACH_JUNCTION_BRANCH, &params).unwrap_err(), refusal);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), revision);
+}
+
 /// The pin number of a terminal endpoint.
 fn pin_number(end: WireEndpoint) -> String {
     match end {

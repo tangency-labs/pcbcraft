@@ -67,6 +67,7 @@ impl PcbApp {
     /// Displacing a remap form retires its review without editing either document.
     pub(crate) fn unless_unsaved(&mut self, then: Then, ctx: &egui::Context) {
         self.dismiss_library_pin_remap();
+        self.dismiss_detach_branch(ctx);
         if self.files.dirty(&self.session) {
             self.dialog = Dialog::SaveChanges(then);
         } else {
@@ -96,6 +97,7 @@ impl PcbApp {
     /// A displaced remap form loses its authority even if the close question is cancelled.
     pub(super) fn begin_project_close(&mut self, ctx: &egui::Context) {
         self.dismiss_library_pin_remap();
+        self.dismiss_detach_branch(ctx);
         if self.library_editors.unsaved() || self.library_editors.busy() {
             self.dialog = Dialog::LibraryClose(None);
             ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), ViewportCommand::Focus);
@@ -139,6 +141,7 @@ impl PcbApp {
             self.carry_on(then, ctx);
         } else if ask {
             self.dismiss_library_pin_remap();
+            self.dismiss_detach_branch(ctx);
             self.dialog = Dialog::SaveChanges(then);
         }
     }

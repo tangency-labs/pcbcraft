@@ -140,11 +140,20 @@ impl PcbApp {
 
     /// Drop the dialog's free-end mark on its originating view, keeping the chosen wire selected.
     fn unmark_branch(&mut self, edit: &Edit) {
-        if self.views.active.id() != edit.source.view() {
-            return;
+        if let Some(view) = self.views.view_mut(edit.source.view())
+            && view.schematic.selected_leg.as_ref().is_some_and(|leg| leg.detaching)
+        {
+            view.schematic.selected_leg = None;
         }
-        if self.views.active.schematic.selected_leg.as_ref().is_some_and(|leg| leg.detaching) {
-            self.views.active.schematic.selected_leg = None;
+    }
+
+    /// A close prompt can displace the inspector without running its form again.
+    pub(super) fn dismiss_detach_branch(&mut self, ctx: &egui::Context) {
+        if matches!(self.dialog, Dialog::DetachBranch(_))
+            && let Dialog::DetachBranch(edit) = std::mem::replace(&mut self.dialog, Dialog::None)
+        {
+            self.unmark_branch(&edit);
+            self.repaint_editors(ctx);
         }
     }
 
@@ -199,9 +208,10 @@ impl PcbApp {
                 }
                 if let Some(preview) = &edit.preview {
                     ui.label(format!("Stays connected at the junction: {}", describe(&preview.stays)));
-                    ui.label(format!("Separates with this branch: {}", describe(&preview.separates)));
                     if preview.still_connected {
                         ui.label("This branch still reaches the junction through another route.");
+                    } else {
+                        ui.label(format!("Separates with this branch: {}", describe(&preview.separates)));
                     }
                 }
                 // Enter detaches unless a footer button has focus: then Enter presses that button,
@@ -242,8 +252,7 @@ impl PcbApp {
             self.choose_branch(&mut edit, index);
             self.mark_branch(&edit);
             self.repaint_editors(ctx);
-        }
-        if (action.primary || enter)
+        } else if (action.primary || enter)
             && current
             && let Some(preview) = &edit.preview
         {

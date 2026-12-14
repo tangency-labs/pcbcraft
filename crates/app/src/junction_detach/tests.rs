@@ -324,6 +324,20 @@ fn the_keyboard_moves_the_choice_and_the_canvas_mark() {
     assert_eq!(h.state().session.revision(), revision);
 }
 
+#[test]
+fn simultaneous_choice_and_enter_only_changes_the_preview() {
+    let mut h = harness();
+    open(&mut h);
+    let revision = h.state().session.revision();
+    let before = chosen(&h);
+    h.key_press(if edit(&h).selected == 0 { egui::Key::ArrowDown } else { egui::Key::ArrowUp });
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(h.state().session.revision(), revision);
+    assert_ne!(chosen(&h), before);
+    assert_eq!(edit(&h).preview.as_ref().unwrap().wire, chosen(&h));
+}
+
 /// Enter after a keyboard choice detaches that branch.
 #[test]
 fn enter_detaches_the_branch_chosen_by_keyboard() {
@@ -411,6 +425,21 @@ fn enter_on_a_focused_cancel_detaches_nothing() {
     assert!(attached(&h, &branch, junction));
     assert!(h.state().views.active.schematic.selected_leg.is_none());
     assert_eq!(h.state().views.active.schematic.selection.single_wire(), Some(branch.as_str()));
+}
+
+#[test]
+fn cancelling_close_does_not_restore_the_detach_mark() {
+    let mut h = harness();
+    open(&mut h);
+    let wire = chosen(&h);
+    assert!(canvas_follows(&h, &wire));
+    h.state_mut().begin_project_close(&egui::Context::default());
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::SaveChanges(_)));
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().views.active.schematic.selected_leg.is_none());
+    assert_eq!(h.state().views.active.schematic.selection.single_wire(), Some(wire.as_str()));
 }
 
 /// Esc closes without an edit and drops the canvas mark.
@@ -508,6 +537,8 @@ fn a_contact_net_label_at_the_junction_warns_the_branch_stays_connected() {
     assert_eq!(chosen(&h), branch);
     assert!(edit(&h).preview.as_ref().unwrap().still_connected);
     h.get_by_label("This branch still reaches the junction through another route.");
+    assert!(h.query_by_label_contains("Stays connected at the junction:").is_some());
+    assert!(h.query_by_label_contains("Separates with this branch:").is_none());
 }
 
 /// A format-7 symbol whose pins share a declared contact keeps a detached branch connected to

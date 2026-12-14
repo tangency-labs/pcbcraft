@@ -3134,7 +3134,7 @@ fn mcp_inspects_a_junction_and_detaches_the_previewed_branch() {
         .flat_map(|wire| [wire["from"].clone(), wire["to"].clone()])
         .find(|end| wires.iter().filter(|wire| wire["from"] == *end || wire["to"] == *end).count() == 3);
     let junction = shared.unwrap()["junction"].clone();
-    let request = json!({"junction":junction,"wire":branch["id"],"expected_revision":drawn["revision"]});
+    let mut request = json!({"junction":junction,"wire":branch["id"],"expected_revision":drawn["revision"].to_string()});
 
     let preview = body(&call(&mut server, "execute", json!({"command":inspect,"params":request,"inspect":false})));
     assert_eq!(preview, local.execute(inspect, &request).unwrap());
@@ -3143,6 +3143,8 @@ fn mcp_inspects_a_junction_and_detaches_the_previewed_branch() {
     assert_eq!(preview["detach_preview"]["still_connected"], false);
     assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["revision"], drawn["revision"]);
 
+    assert_eq!(preview["revision_exact"], drawn["revision"].to_string());
+    request["expected_revision"] = preview["revision_exact"].clone();
     let detached = body(&call(&mut server, "execute", json!({"command":detach,"params":request})));
     local.apply(detach, &request).unwrap();
     assert_eq!(detached["project"]["schematic"]["wires"], local.inspect()["project"]["schematic"]["wires"]);

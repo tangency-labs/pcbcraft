@@ -29687,8 +29687,16 @@
         "additionalProperties": false,
         "properties": {
           "expected_revision": {
-            "minimum": 0,
-            "type": "integer"
+            "oneOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "pattern": "^(0|[1-9][0-9]{0,19})$",
+                "type": "string"
+              }
+            ]
           },
           "junction": {
             "pattern": "^junction-[1-9][0-9]*$",
@@ -30347,8 +30355,16 @@
         "additionalProperties": false,
         "properties": {
           "expected_revision": {
-            "minimum": 0,
-            "type": "integer"
+            "oneOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "pattern": "^(0|[1-9][0-9]{0,19})$",
+                "type": "string"
+              }
+            ]
           },
           "junction": {
             "pattern": "^junction-[1-9][0-9]*$",

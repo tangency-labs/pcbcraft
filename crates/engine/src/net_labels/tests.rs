@@ -476,8 +476,8 @@ fn project_name_variables_reconcile_after_rename_and_save_as() {
     assert_eq!(s.project().unwrap().electrical_connectivity().net_for(a).unwrap(), &[a, b]);
 }
 
-/// A background save can adopt the filename at the same revision. Only a change to electrical
-/// names invalidates an ERC report produced after the save started.
+/// Only a change to electrical names advances the revision and invalidates an ERC report
+/// produced after the save started.
 #[test]
 fn save_name_adoption_invalidates_only_changed_electrical_erc() {
     for variable in [false, true] {
@@ -491,7 +491,7 @@ fn save_name_adoption_invalidates_only_changed_electrical_erc() {
         s.run_erc().unwrap();
         let revision = s.revision();
         assert!(s.adopt_saved_name(&original, &saved));
-        assert_eq!(s.revision(), revision);
+        assert_eq!(s.revision(), revision + u64::from(variable));
         assert_eq!(s.erc_report().is_none(), variable);
     }
 }
