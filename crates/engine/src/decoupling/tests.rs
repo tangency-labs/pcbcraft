@@ -1,0 +1,176 @@
+use super::*;
+use crate::{
+    board::track::tests::{routed_fixture, view},
+    persistence,
+};
+
+fn apply(session: &mut Session, command: &str, mut params: Value) -> Result<u64, CommandError> {
+    params["expected_revision"] = json!(session.revision());
+    session.apply(command, &params)
+}
+
+/// The component IDs of the fixture's three resistors. Their terminals 1 share a net, and so do
+/// the terminals 2 of the last two. The footprint mapping swaps the pads.
+fn parts(session: &Session) -> Vec<String> {
+    session.project().unwrap().symbols().iter().map(|symbol| format!("component-{}", symbol.component)).collect()
+}
+
+fn rows(session: &mut Session) -> Vec<Value> {
+    session.execute(INSPECT, &json!({})).unwrap()["decoupling"]["ties"].as_array().unwrap().clone()
+}
+
+fn findings(session: &Session) -> Vec<(Kind, String)> {
+    let params = json!({});
+    let mut job = session.design_check_job(&params).unwrap();
+    while !job.step(64) {}
+    let wanted = |kind: &Kind| matches!(kind, Kind::DecouplingDistance | Kind::DecouplingUnavailable);
+    let found: Vec<_> = job.take_report().unwrap().violations.into_iter().filter(|finding| wanted(&finding.kind)).collect();
+    let whole = session.check_design(&params).unwrap();
+    let listed = whole["violations"].as_array().unwrap();
+    for finding in &found {
+        assert!(listed.contains(&json!(finding)), "both checkers report the same finding");
+    }
+    found.into_iter().map(|finding| (finding.kind, finding.message)).collect()
+}
+
+/// The distance runs from pad edge to pad edge between pads on the same net, the tie's own limit
+/// beats the default, and the nearest of several pins counts.
+#[test]
+fn the_distance_is_measured_between_pads_on_the_same_net() {
+    let mut session = routed_fixture();
+    let ids = parts(&session);
+    apply(&mut session, EDIT, json!({"ties":[{"capacitor":ids[1],"part":ids[2],"pins":["2"]}]})).unwrap();
+    let row = rows(&mut session).remove(0);
+    // The pads of terminal 2 carry number 1 and are 8 mm apart from centre to centre.
+    let footprint = view(&session).footprints().next().unwrap();
+    let pad = footprint.pads.iter().find(|pad| *pad.number == *"1").unwrap();
+    let width = pad.default_copper_land().unwrap().size_nm.0;
+    assert_eq!((&row["state"], &row["distance_nm"]), (&json!("measured"), &json!(8_000_000 - width)));
+    assert_eq!((&row["capacitor"]["pad"], &row["pin"]["pin"]), (&json!("1"), &json!("2")));
+    assert!(findings(&session).is_empty(), "no limit, no finding");
+
+    let least = 8_000_000 - width;
+    apply(&mut session, EDIT, json!({"default_max_distance_nm":least})).unwrap();
+    assert!(findings(&session).is_empty(), "the limit itself is allowed");
+    apply(&mut session, EDIT, json!({"default_max_distance_nm":least - 1})).unwrap();
+    let found = findings(&session);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, Kind::DecouplingDistance);
+    apply(&mut session, EDIT, json!({"ties":[{"capacitor":ids[1],"part":ids[2],"pins":["2"],"max_distance_nm":9_000_000}]})).unwrap();
+    assert!(findings(&session).is_empty(), "the tie's own limit applies");
+}
+
+/// A tie whose pin is on another net, and one whose part is gone, are reported. Ties of a deleted
+/// capacitor go with it.
+#[test]
+fn unusable_ties_are_reported() {
+    let mut session = routed_fixture();
+    let ids = parts(&session);
+    let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    // Terminal 2 of the first part is on no net.
+    let ties = json!([{"capacitor":ids[1],"part":ids[0],"pins":["2"]},{"capacitor":ids[2],"part":ids[1],"pins":["1"]}]);
+    apply(&mut session, EDIT, json!({"ties":ties})).unwrap();
+    let found = findings(&session);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].0 == Kind::DecouplingUnavailable && found[0].1.contains("no pad on the net"), "{found:?}");
+
+    apply(&mut session, crate::DELETE_SYMBOL, json!({"symbol":symbols[0]})).unwrap();
+    assert_eq!(rows(&mut session)[0]["state"], json!("part_missing"));
+    let found = findings(&session);
+    assert!(found.len() == 1 && found[0].1.contains("deleted"), "{found:?}");
+    apply(&mut session, crate::DELETE_SYMBOL, json!({"symbol":symbols[1]})).unwrap();
+    let ties = &session.project().unwrap().decoupling().ties;
+    assert_eq!(ties.iter().map(|tie| format!("component-{}", tie.capacitor)).collect::<Vec<_>>(), [ids[2].clone()]);
+}
+
+/// An edit is one undo step. A dry run, an unchanged request and a refused one leave the project alone.
+#[test]
+fn edits_are_atomic() {
+    let mut session = routed_fixture();
+    let ids = parts(&session);
+    let before = session.snapshot().unwrap();
+    let tie = json!({"capacitor":ids[0],"part":ids[1],"pins":["2","1"],"max_distance_nm":2_000_000});
+    let revision = session.revision();
+    let preview = session.execute(EDIT, &json!({"ties":[tie],"dry_run":true,"expected_revision":revision})).unwrap();
+    assert_eq!((&preview["decoupling"]["changed"], &preview["decoupling"]["ties"][0]["pins"]), (&json!(true), &json!(["1", "2"])));
+    for (params, message) in [
+        (json!({"ties":[tie, tie]}), "listed twice"),
+        (json!({"ties":[{"capacitor":ids[0],"part":ids[1],"pins":["9"]}]}), "no pin 9"),
+        (json!({"ties":[{"capacitor":ids[0],"part":ids[0],"pins":["1"]}]}), "another part"),
+        (json!({"ties":[tie, {"capacitor":"component-99","part":ids[1],"pins":["1"]}]}), "unknown component"),
+        (json!({"remove":[ids[0]]}), "no decoupling tie"),
+        (json!({}), "give ties"),
+    ] {
+        let error = apply(&mut session, EDIT, params).unwrap_err().to_string();
+        assert!(error.contains(message), "{error}");
+    }
+    assert_eq!(session.revision(), revision);
+    crate::assert_same_content(&before, &session.snapshot().unwrap());
+
+    apply(&mut session, EDIT, json!({"ties":[tie],"default_max_distance_nm":3_000_000})).unwrap();
+    let edited = session.revision();
+    apply(&mut session, EDIT, json!({"ties":[tie]})).unwrap();
+    assert_eq!(session.revision(), edited, "an unchanged request adds no history");
+    session.apply("edit.undo", &Value::Null).unwrap();
+    crate::assert_same_content(&before, &session.snapshot().unwrap());
+    session.apply("edit.redo", &Value::Null).unwrap();
+    apply(&mut session, EDIT, json!({"remove":[ids[0]],"default_max_distance_nm":null})).unwrap();
+    assert!(session.project().unwrap().decoupling().is_empty());
+}
+
+/// Ties survive a save with one line each, need their own project format, and are refused when
+/// malformed. Without ties the project keeps its earlier format.
+#[test]
+fn ties_are_stored_one_per_line() {
+    let mut session = routed_fixture();
+    let ids = parts(&session);
+    let save = |session: &Session| persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry = |documents: &persistence::Documents| String::from_utf8(documents[persistence::ENTRY_POINT].to_vec()).unwrap();
+    let plain = entry(&save(&session));
+    assert!(!plain.contains("decoupling"));
+    let ties = json!([{"capacitor":ids[0],"part":ids[1],"pins":["1"]},{"capacitor":ids[2],"part":ids[1],"pins":["1","2"]}]);
+    apply(&mut session, EDIT, json!({"ties":ties,"default_max_distance_nm":3_000_000})).unwrap();
+    let saved = save(&session);
+    let text = entry(&saved);
+    assert!(text.contains("pcbcraft-project/80"));
+    let added = text.lines().filter(|line| line.contains("\"capacitor\":")).count();
+    assert_eq!(added, 2, "{text}");
+    let opened = persistence::decode_documents(&saved).unwrap();
+    crate::assert_same_content(&session.snapshot().unwrap(), &opened);
+    assert_eq!(persistence::encode_documents(opened).unwrap(), saved);
+
+    let edited = |edit: &dyn Fn(&mut Value)| {
+        let mut documents = saved.clone();
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        edit(&mut value);
+        documents.insert(persistence::ENTRY_POINT.into(), serde_json::to_vec(&value).unwrap());
+        persistence::decode_documents(&documents).unwrap_err()
+    };
+    assert!(edited(&|entry| entry["format"] = json!("pcbcraft-project/78")).contains("decoupling not allowed"));
+    assert!(edited(&|entry| entry["decoupling"] = json!({})).contains("must hold a tie"));
+    assert!(edited(&|entry| entry["decoupling"]["ties"][0]["pins"] = json!([])).contains("pin numbers"));
+    assert!(edited(&|entry| entry["decoupling"]["max_distance_nm"] = json!(0)).contains("distance"));
+    apply(&mut session, EDIT, json!({"remove":[ids[0],ids[2]],"default_max_distance_nm":null})).unwrap();
+    let header = |text: &str| text.lines().nth(1).map(str::to_owned);
+    assert_eq!(header(&entry(&save(&session))), header(&plain));
+}
+
+/// Copying a capacitor together with its part copies the tie between the copies; a capacitor
+/// copied alone loses it.
+#[test]
+fn copied_pairs_keep_their_tie() {
+    let mut session = routed_fixture();
+    let ids = parts(&session);
+    apply(&mut session, EDIT, json!({"ties":[{"capacitor":ids[0],"part":ids[1],"pins":["1"]}]})).unwrap();
+    let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    for (count, expected) in [(1, 1), (2, 2)] {
+        let items = crate::selection::Selection { symbols: symbols[..count].iter().cloned().collect(), ..Default::default() };
+        let copied = session.execute(crate::clipboard::COPY, &json!({"items":items,"expected_revision":session.revision()})).unwrap();
+        let text = copied["clipboard"].as_str().unwrap();
+        apply(&mut session, crate::clipboard::PASTE, json!({"text":text,"x_nm":0,"y_nm":40 * crate::schematic::GRID_NM * count as i64})).unwrap();
+        assert_eq!(session.project().unwrap().decoupling().ties.len(), expected);
+    }
+    let now = parts(&session);
+    let tie = &session.project().unwrap().decoupling().ties[1];
+    assert_eq!([tie.capacitor, tie.part].map(|id| format!("component-{id}")), [now[4].clone(), now[5].clone()]);
+}

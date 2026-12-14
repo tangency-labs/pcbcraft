@@ -659,7 +659,7 @@ impl<'a> BoardView<'a> {
 
     /// [`Self::footprints_for_copper`] for some of this board's placements. They share one
     /// accepted-net index, which is not built when there are none.
-    pub(super) fn copper_of<'s>(self, placements: impl Iterator<Item = &'a super::Footprint> + 's) -> impl Iterator<Item = FootprintView<'a>> + 's
+    pub(crate) fn copper_of<'s>(self, placements: impl Iterator<Item = &'a super::Footprint> + 's) -> impl Iterator<Item = FootprintView<'a>> + 's
     where
         'a: 's,
     {

@@ -115,7 +115,9 @@ when a sheet has a saved Simulation setup, `pcbcraft-project/75` while a net cla
 [thermal settings](net-classes.md#class-thermal-settings), with every earlier record optional, or
 `pcbcraft-project/78` while the project shows
 [page references](../schematic/page-references.md), with the thermal settings optional too and a
-required `page_references` object holding `limit`, 1 to 20),
+required `page_references` object holding `limit`, 1 to 20, or `pcbcraft-project/80` while it has
+[decoupling ties](../pcb/decoupling.md) or a default distance for them, with the page references
+optional too and a required `decoupling` object holding `max_distance_nm` and `ties`),
 and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/20 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the

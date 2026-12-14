@@ -208,6 +208,7 @@ impl Fragment {
         fragment.part_groups = Arc::default();
         fragment.part_group_memberships = Arc::default();
         fragment.pin_functions = Arc::default();
+        fragment.decoupling = Arc::new(project.decoupling.within(&components));
         fragment.simulation_setups = Arc::default();
         fragment.page_reference_settings = None;
         fragment.sheets = Arc::new(sheets);
@@ -537,6 +538,11 @@ impl Fragment {
             if let Some(choices) = self.project.pin_functions.owner(component.ordinal) {
                 Arc::make_mut(&mut next.pin_functions).replace(id, choices.clone()).map_err(invalid)?;
             }
+        }
+        if !self.project.decoupling.ties.is_empty() {
+            let pasted = Arc::make_mut(&mut next.decoupling);
+            pasted.paste(&self.project.decoupling, &components);
+            pasted.validate().map_err(invalid)?;
         }
         for assignment in self.project.schematic_packages.assignments.values() {
             if retained_parts.contains(&assignment.component) {

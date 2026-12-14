@@ -1,0 +1,67 @@
+# Decoupling distance
+
+A decoupling capacitor works only near the supply pin it serves. A **decoupling tie** stores which
+pins a capacitor is for, so the board can be checked for capacitors that ended up too far away, also
+after a later move.
+
+A tie names:
+
+- **the capacitor**;
+- **the part and its pins**, by pin number. With more than one pin the nearest one counts, which
+  suits a capacitor that serves a group of neighbouring pins;
+- **the longest distance**, if it has its own. Otherwise the project's default applies. With
+  neither, the distance is only reported.
+
+Each capacitor has at most one tie. Nothing is tied automatically.
+
+## How the distance is measured
+
+From pad edge to pad edge, in a straight line, between a pad of the capacitor and a pad of the pin
+that are on the same net. Pads that touch or overlap are at distance zero. The other side of the
+board counts like the same side: the thickness of the board is not added. It is a
+distance for placement, not the length of the track or the inductance of the connection.
+
+Nets come from the board's [accepted connectivity](board-ratsnest.md).
+
+## The check
+
+Inspect › DRC and `pcb.check_design` report:
+
+- `decoupling_distance` when a capacitor is farther from its pin than allowed. A distance equal to
+  the limit passes. The finding is marked halfway between the two pads;
+- `decoupling_unavailable` when the tie cannot be checked: the part was deleted, the part no longer
+  has the pin, or no pad of the capacitor is on the net of the pins.
+
+Ties between parts that are not both placed give no finding.
+
+## Commands
+
+`decoupling.edit` adds, replaces and removes ties and sets the default distance, in one undo step:
+
+```json
+{"ties":[{"capacitor":"component-12","part":"component-3","pins":["5"],"max_distance_nm":1500000}],
+ "default_max_distance_nm":2000000,"expected_revision":41}
+```
+
+A tie replaces the capacitor's earlier one. `remove` lists capacitors whose ties go away, and a null
+`default_max_distance_nm` clears the default. With `dry_run` it reports the result without changing
+anything. If one entry is wrong, nothing changes and the error names the entry.
+
+`decoupling.inspect` lists every tie with its limit and a `state`: `measured` with `distance_nm` and
+both pads, `no_shared_net`, `not_placed` or `part_missing`. `missing_pins` lists pins that the part
+does not have. `decoupling.edit` answers with the same list.
+
+There are no controls for ties in the editor yet.
+
+## What happens to a tie
+
+- Deleting the capacitor removes its tie. Deleting the part keeps it, and the check reports it.
+- Replacing the part keeps the tie by pin number.
+- Copying a capacitor together with its part copies the tie between the copies. A capacitor copied
+  alone has none.
+
+## Storage
+
+Ties are project data. `project.json` holds them in `decoupling`, one tie per line, and then has
+format [`pcbcraft-project/80`](../formats/native-project-storage.md#native-write-policy). Removing
+the last tie and the default restores the format the rest of the project needs.
