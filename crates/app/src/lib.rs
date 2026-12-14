@@ -884,7 +884,9 @@ impl PcbApp {
             Dialog::Agent { return_to: Some(window), .. } => Some(window),
             _ => None,
         };
-        if let Some(kept) = open_preferences.map(|window| window.kept_keymap()).or_else(|| self.preferences_cancel.as_ref().map(|rollback| &rollback.2)) {
+        if let Some(kept) =
+            open_preferences.map(|window| window.kept_keymap()).or_else(|| self.preferences_cancel.as_ref().map(|rollback| &rollback.2))
+        {
             std::borrow::Cow::Owned(keymap::Keymap::from_custom(kept.clone()))
         } else {
             std::borrow::Cow::Borrowed(&self.keymap)

@@ -838,6 +838,12 @@ impl settings::Host for PageData<'_> {
         self.keymap.stop_capture();
     }
 
+    fn result_opened(&mut self, page: usize) {
+        if matches!(pages().get(page), Some(Page::Host(page)) if page.handle == SHORTCUTS) {
+            self.keymap.clear_filter();
+        }
+    }
+
     fn take_snapshot(&self) {}
 
     fn matches(&self, _: &()) -> bool {
