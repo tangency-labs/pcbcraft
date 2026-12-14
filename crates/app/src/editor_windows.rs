@@ -243,7 +243,8 @@ impl PcbApp {
             let parts = crate::parts_browser::PartsBrowser::from_state(&host.panels.parts);
             let mut nets = crate::net_inspector::NetInspector::default();
             nets.open = host.panels.nets;
-            let comments = crate::comments::Comments { open: host.panels.comments, ..Default::default() };
+            let mut comments = crate::comments::Comments::default();
+            comments.open = host.panels.comments;
             if id == self.views.host {
                 self.browser = browser;
                 self.parts = parts;
