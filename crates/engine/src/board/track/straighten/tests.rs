@@ -354,6 +354,7 @@ fn a_shortcut_makes_no_sharp_turn_where_it_meets_the_route() {
 #[test]
 fn a_shortcut_divides_no_zone_that_joins_other_copper() {
     let mut s = routed_fixture();
+    crate::board::drc::tests::outline_square(&mut s, -100, -100, 250);
     let (_, _, target) = net_pads(&s);
     let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
     for x in [0, 20] {
