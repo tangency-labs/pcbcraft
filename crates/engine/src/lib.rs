@@ -5089,6 +5089,12 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::CornerRadius,
             },
             Param {
+                name: "sideways_steps",
+                required: false,
+                summary: "Centerline segments that shift the bundle sideways and keep its direction, as for pcb.route_pair: the index of their first point, and early to take the step right after it instead of right before the second. The segment may have any angle. Refused, naming the distance ahead that is needed, when the second point is too near for the bends",
+                kind: ParamKind::SidewaysSteps,
+            },
+            Param {
                 name: "dry_run",
                 required: false,
                 summary: "Plan, check and report the tracks without changing revision or history",

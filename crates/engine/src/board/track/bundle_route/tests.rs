@@ -205,6 +205,38 @@ fn a_corner_radius_rounds_the_whole_bundle() {
     assert!(reason.contains("the largest radius that fits there is about") && reason.contains("the track of"), "{reason}");
 }
 
+/// A bundle shifts sideways by any distance and keeps its direction, with sharp and with rounded
+/// bends. A step without room for its bends is refused with the distance it needs.
+#[test]
+fn a_bundle_steps_sideways_and_keeps_its_direction() {
+    for radius_nm in [0, MM] {
+        for sideways in [100_000, 3 * MM] {
+            let mut f = fixture(8, 1_200_000, p(40 * MM, 5 * MM + sideways));
+            let mut params =
+                request(&f, &[p(10 * MM, 9_200_000), p(14 * MM, 9_200_000), p(30 * MM, 9_200_000 + sideways), p(35 * MM, 9_200_000 + sideways)]);
+            params["ends"] = json!(f.ends);
+            params["sideways_steps"] = json!([{"at":1}]);
+            if radius_nm > 0 {
+                params["corner_radius_nm"] = json!(radius_nm);
+            }
+            let reply = route(&mut f.s, params.clone()).unwrap();
+            for net in reply["route_bundle"]["nets"].as_array().unwrap() {
+                let points: Vec<Point> = serde_json::from_value(net["points"].clone()).unwrap();
+                let last = points.len() - 1;
+                assert!(points[0].y_nm + sideways == points[last].y_nm, "{points:?}");
+            }
+            let report = view(&f.s).check_design(Rules::default());
+            for kind in [Kind::Clearance, Kind::Short, Kind::Unconnected] {
+                assert_eq!(report.counts.get(&kind).copied().unwrap_or(0), 0, "{kind:?} at {radius_nm} and {sideways}");
+            }
+            f.s.apply("edit.undo", &Value::Null).unwrap();
+            params["centerline"][2]["x_nm"] = json!(14 * MM + 10_000);
+            let reason = refused(&mut f, params);
+            assert!(reason.contains("sideways after centerline point 1 needs"), "{reason}");
+        }
+    }
+}
+
 /// Starts closer together than the lanes cannot spread at the pads; the 45° legs move to the
 /// bundle instead.
 #[test]

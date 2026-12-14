@@ -8,8 +8,12 @@
 //! each other at the clearance between their nets, then against all other copper and the board
 //! edge with the rules DRC uses, before the copper job validates and publishes the candidate
 //! like any `pcb.add_tracks` route. With `corner_radius_nm` the bends become concentric arcs, and
-//! each track's own bends beside its start and end become arcs where they have room.
-use super::pair_route::geometry::{self, Vector};
+//! each track's own bends beside its start and end become arcs where they have room. A segment named
+//! in `sideways_steps` shifts the bundle and keeps its direction, as for a pair.
+use super::pair_route::{
+    SidewaysStep, centre_radius, expand,
+    geometry::{self, Vector},
+};
 use super::*;
 use crate::board::{
     arc::{ArcTrack, geometry::ArcGeometry},
@@ -142,6 +146,13 @@ fn resolve(view: BoardView<'_>, query: &ClearanceQuery, key: &str, joint: &Joint
     }
 }
 
+/// Centre to centre of the two outermost tracks of a bundle whose tracks have these widths. With
+/// different widths it is a little more than the narrowest order of them needs.
+pub fn bundle_span_nm(widths_nm: &[i64], gap_nm: i64, corner_radius_nm: i64) -> i64 {
+    let gaps = widths_nm.len().saturating_sub(1) as i64 * (gap_nm + if corner_radius_nm > 0 { ARC_ROUNDING_NM } else { 0 });
+    gaps + widths_nm.iter().sum::<i64>() - widths_nm.iter().min().unwrap_or(&0)
+}
+
 /// Where one track starts and ends, and how wide it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Member {
@@ -236,11 +247,24 @@ fn arrange(members: &[Member], centerline: &[Point]) -> Result<Vec<usize>, Refus
 /// keeping the whole gap and then for keeping just the clearance, as starts closer together than
 /// the gap leave no room for it. Between the fans the tracks always keep the whole gap.
 pub fn plan(members: &[Member], centerline: &[Point], gap_nm: i64, between: impl Fn(usize, usize) -> i64) -> Result<Vec<Planned>, Refusal> {
+    let numbers: Vec<usize> = (0..centerline.len()).collect();
+    geometry::check_segments(centerline, |_| false).map_err(Refusal::Centerline)?;
+    plan_course(members, centerline, &numbers, gap_nm, between)
+}
+
+/// [`plan`] for a centerline whose segments are checked and whose sideways steps have their bends.
+/// Refusals name its points by `numbers`, their index in the request.
+fn plan_course(
+    members: &[Member],
+    centerline: &[Point],
+    numbers: &[usize],
+    gap_nm: i64,
+    between: impl Fn(usize, usize) -> i64,
+) -> Result<Vec<Planned>, Refusal> {
     if !(2..=MAX_NETS).contains(&members.len()) {
         return Err(Refusal::Count(members.len()));
     }
-    let numbers: Vec<usize> = (0..centerline.len()).collect();
-    geometry::check_segments(centerline, |_| false).and_then(|()| geometry::check_turns(centerline, &numbers)).map_err(Refusal::Centerline)?;
+    geometry::check_turns(centerline, numbers).map_err(Refusal::Centerline)?;
     let order = arrange(members, centerline)?;
     // Rounding can widen the tracks' real gap past the clearance, so the asked gap is compared.
     if let Some(pair) = order.windows(2).find(|pair| gap_nm < between(pair[0], pair[1])) {
@@ -251,7 +275,7 @@ pub fn plan(members: &[Member], centerline: &[Point], gap_nm: i64, between: impl
         order.windows(2).map(|pair| gap_nm as f64 + (members[pair[0]].width_nm + members[pair[1]].width_nm) as f64 / 2.).collect();
     let centerline = &with_room_for_fans(members, &order, &pitches, centerline);
     let runs = geometry::lanes(centerline, &pitches).map_err(|tight| Refusal::Tight {
-        segment: tight.segment,
+        segment: numbers[tight.segment],
         length_nm: tight.length_nm,
         needed_nm: tight.needed_nm,
     })?;
@@ -497,7 +521,7 @@ fn contours(lane: &RoundedLane) -> Result<Vec<PadContour>, CommandError> {
 /// two starts share a net, or an end is on another net than its start; `gap_nm` is below the
 /// clearance between two neighbouring nets; a width breaks a net-class or board minimum; the
 /// centerline is malformed (see [`geometry::check_segments`] and [`geometry::check_turns`]), a bend is
-/// too tight for the bundle or has no room for the corner radius, or the board has teardrops, which
+/// too tight for the bundle or has no room for the corner radius, a sideways step is too short for its bends, or the board has teardrops, which
 /// arcs do not support yet; two nets would have to cross; a fan would turn back; or a track would come within
 /// clearance of another one, of other copper or of the board edge, which is named.
 pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit, CommandError> {
@@ -510,7 +534,8 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         return Err(CommandError::Unavailable(crate::board::teardrop::UNSUPPORTED.into()));
     }
     let width_nm: Option<i64> = params.get("width_nm").map(|_| param(params, "width_nm")).transpose()?;
-    let centerline: Vec<Point> = param(params, "centerline")?;
+    let asked: Vec<Point> = param(params, "centerline")?;
+    let steps: Vec<SidewaysStep> = if params.get("sideways_steps").is_some() { param(params, "sideways_steps")? } else { Vec::new() };
     let dry_run = params["dry_run"].as_bool() == Some(true);
     let list = |key: &str| joints(&params[key]).ok_or_else(|| CommandError::InvalidParams(format!("{key} must list 2 to {MAX_NETS} places to join")));
     let starts = list("starts")?;
@@ -560,7 +585,13 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let members: Vec<Member> =
         lanes.iter().map(|lane| Member { start: lane.start.at, end: lane.end.as_ref().map(|end| end.at), width_nm: lane.width_nm }).collect();
     let laid_nm = gap_nm + corner_radius_nm.map_or(0, |_| ARC_ROUNDING_NM);
-    let tracks = plan(&members, &centerline, laid_nm, between).map_err(|refusal| explain(refusal, gap_nm, &lanes))?;
+    geometry::check_segments(&asked, |segment| steps.iter().any(|step| step.at == segment)).map_err(CommandError::InvalidParams)?;
+    // From here on the centerline has the bends of its sideways steps.
+    let widths: Vec<i64> = lanes.iter().map(|lane| lane.width_nm).collect();
+    let radius_nm = corner_radius_nm.unwrap_or(0);
+    let course = expand(&asked, &steps, centre_radius(bundle_span_nm(&widths, gap_nm, radius_nm), radius_nm)).map_err(CommandError::InvalidParams)?;
+    let centerline = course.points;
+    let tracks = plan_course(&members, &centerline, &course.numbers, laid_nm, between).map_err(|refusal| explain(refusal, gap_nm, &lanes))?;
     let points: Vec<Vec<Point>> = tracks.iter().map(Planned::points).collect();
     let rounded = match corner_radius_nm {
         Some(radius_nm) => round(&lanes, &tracks, &points, &centerline, (layer, radius_nm, gap_nm), between)?,
