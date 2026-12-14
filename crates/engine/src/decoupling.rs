@@ -272,7 +272,14 @@ pub enum State {
     NoSharedNet,
     /// The shortest distance between a pad of the capacitor and a pad of one of the pins on the
     /// same net, from edge to edge. Zero where they touch or overlap.
-    Measured { distance_nm: i64, capacitor: Box<End>, pin: Box<End> },
+    /// [`Row`] writes these fields next to its own, so the two pads need keys of their own.
+    Measured {
+        distance_nm: i64,
+        #[serde(rename = "capacitor_pad")]
+        capacitor: Box<End>,
+        #[serde(rename = "pin_pad")]
+        pin: Box<End>,
+    },
 }
 
 /// One tie with its limit and its measurement on a board.

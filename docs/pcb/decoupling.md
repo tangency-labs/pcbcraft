@@ -64,9 +64,9 @@ A tie replaces the capacitor's earlier one. `remove` lists capacitors whose ties
 `default_max_distance_nm` clears the default. With `dry_run` it reports the result without changing
 anything. If one entry is wrong, nothing changes and the error names the entry.
 
-`decoupling.inspect` lists every tie with its limit and a `state`: `measured` with `distance_nm` and
-both pads, `no_shared_net`, `not_placed` or `part_missing`. `missing_pins` lists pins that the part
-does not have. `decoupling.edit` answers with the same list.
+`decoupling.inspect` lists every tie with its limit and a `state`: `measured` with `distance_nm`,
+`capacitor_pad` and `pin_pad`, `no_shared_net`, `not_placed` or `part_missing`. `missing_pins` lists
+pins that the part does not have. `decoupling.edit` answers with the same list.
 
 ## What happens to a tie
 
