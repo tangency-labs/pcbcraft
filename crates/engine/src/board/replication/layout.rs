@@ -243,9 +243,9 @@ fn clearance_findings(next: BoardView<'_>, moved: &BTreeSet<String>, copied: &Co
     let names: BTreeMap<String, String> = copied.added.keys().filter_map(|id| Some((id.to_string(), copied.name(id)?))).collect();
     let added: BTreeSet<&str> = names.values().map(String::as_str).collect();
     let edited = |name: &str| added.contains(name) || name.split_once(':').is_some_and(|(footprint, _)| moved.contains(footprint));
-    let mut findings = next.clearance_findings(&names, edited).map_err(CommandError::Unavailable)?;
-    findings.sort_by(|a, b| (&a.items, a.at.x_nm, a.at.y_nm).cmp(&(&b.items, b.at.x_nm, b.at.y_nm)));
-    Ok(listed("findings", findings.iter().map(|finding| json!({"message": finding.message, "at": finding.at, "items": finding.items}))))
+    let (count, findings) = next.clearance_findings(&names, edited, MAX_LISTED).map_err(CommandError::Unavailable)?;
+    let findings: Vec<_> = findings.iter().map(|finding| json!({"message": finding.message, "at": finding.at, "items": finding.items})).collect();
+    Ok(json!({"count": count, "findings": findings}))
 }
 
 /// Tracks of `before` that ended on a pad of a moved part and are off that pad in `next`, also
@@ -270,7 +270,7 @@ impl Session {
     /// Zones and drawings of the selection are refused. Copper whose net has no counterpart in a
     /// target, or that is already there, is not copied; the former is listed in `skipped_copper`.
     /// With `replace_routing`, copper on nets that only the target's own parts use is removed,
-    /// except where it already is what the copy would be. Other copper stays, also where it ended
+    /// except the selected copper itself and what already is as the copy would be. Other copper stays, also where it ended
     /// on a pad that moved away; that is listed in `detached_copper`. A different via that stays
     /// in the place of a copied one is listed in `conflicting_vias`. Refuses parts that differ,
     /// nets that do not correspond, locked parts and routing, and copper that would join two nets
@@ -342,14 +342,16 @@ impl Session {
         }
 
         let mut next = project.clone();
-        let removable = if params["replace_routing"].as_bool() == Some(true) { own_routing(project, &nets, &targets) } else { BTreeSet::new() };
+        let mut removable = if params["replace_routing"].as_bool() == Some(true) { own_routing(project, &nets, &targets) } else { BTreeSet::new() };
+        // Copper that the request copies is no old routing of a target, whatever net it is on.
+        removable.retain(|id| !(items.tracks.contains(id) || items.vias.contains(id) || items.arcs.contains(id)));
         let moved = place_parts(&mut next, &targets)?;
         super::super::transform::require_unlocked_placements(project, moved.iter().map(|&id| project.board.placement(id)))?;
         let targeted: BTreeSet<u64> = targets.iter().flat_map(|target| &target.pairs).map(|&(_, to)| to).chain(source).collect();
         let followers = super::super::relations::follow(project, &mut next, &targeted)?;
         let moved: BTreeSet<String> = moved.into_iter().chain(followers).map(|id| format!("footprint-{id}")).collect();
         let copied = copy_copper(project, &mut next, &items, &nets, &targets, &removable)?;
-        let removed: BTreeSet<Uuid> = removable.difference(&copied.kept).copied().collect();
+        let removed: BTreeSet<Uuid> = removable.into_iter().filter(|id| !copied.kept.contains_key(id)).collect();
         remove_copper(&mut next, &removed)?;
 
         let changed = !moved.is_empty() || !copied.added.is_empty() || !removed.is_empty();
@@ -483,7 +485,8 @@ fn remove_copper(next: &mut Project, removed: &BTreeSet<Uuid>) -> Result<(), Com
     Ok(())
 }
 
-/// One copied object: what it was copied from, for which target, and the net it must be on.
+/// One copied object, or one kept in place of a copy: what it was copied from, for which target,
+/// and the net it must be on.
 struct Copy {
     source: Uuid,
     target: usize,
@@ -512,18 +515,18 @@ struct Copied {
     vias: usize,
     /// Source copper without a counterpart net in at least one target.
     skipped: BTreeSet<Uuid>,
-    /// Copper that already was what a copy would be.
-    kept: BTreeSet<Uuid>,
-    /// The kept vias on no net yet whose source is assigned to one that could not follow.
-    unassigned: BTreeMap<Uuid, Copy>,
+    /// Copper that already was what a copy would be, with that copy.
+    kept: BTreeMap<Uuid, Copy>,
     /// Vias that stay in the place of a copy although they differ from it.
     conflicts: BTreeSet<Uuid>,
 }
 
 /// Add the source's copper to each target. Copies are unlocked and outside any stitch group, and a
 /// via that was assigned to a net is assigned to that net's counterpart. Copper that is already
-/// there on the same net is kept instead. A different via at the same center stays as well, unless
-/// it is `removable`, because two drills cannot share a center.
+/// there on the same net, or on none, is kept instead and from then on counts as being on that net.
+/// A via without a chosen net is not the same as a copy with one. A different via at the same center
+/// stays as well, unless it is `removable` and kept for no other target, because two drills cannot
+/// share a center.
 fn copy_copper(
     project: &Project,
     next: &mut Project,
@@ -554,8 +557,9 @@ fn copy_copper(
             let copy =
                 Track { id: crate::fresh_id()?, locked: false, start: target.place(source.start)?, end: target.place(source.end)?, ..source.clone() };
             let there = tracks.entry(track_shape(&copy)).or_default();
-            if let Some((id, _)) = there.iter().find(|(_, on)| on.is_none_or(|on| on == net)) {
-                copied.kept.insert(*id);
+            if let Some((id, on)) = there.iter_mut().find(|(_, on)| on.is_none_or(|on| on == net)) {
+                *on = Some(net);
+                copied.kept.insert(*id, Copy { source: source.id, target: index, net, needs_contact: false });
                 continue;
             }
             there.push((copy.id, Some(net)));
@@ -586,22 +590,23 @@ fn copy_copper(
                 ..source.clone()
             };
             let there = vias.entry((at.x_nm, at.y_nm)).or_default();
-            let same = |(via, on): &&PlacedVia| {
+            let same = |(via, on): &&mut PlacedVia| {
                 (via.diameter_nm, via.drill_nm, via.protection) == (copy.diameter_nm, copy.drill_nm, copy.protection)
-                    && (*on == Some(net) || on.is_none() && via.net_assignment == copy.net_assignment)
+                    && (via.net_assignment == copy.net_assignment && on.is_none()
+                        || *on == Some(net) && (copy.net_assignment.is_none() || via.net_assignment.is_some()))
             };
             let needs_contact = source.net_assignment.is_some() && copy.net_assignment.is_none();
-            if let Some((via, _)) = there.iter().find(same) {
-                copied.kept.insert(via.id);
-                if needs_contact {
-                    copied.unassigned.insert(via.id, Copy { source: source.id, target: index, net, needs_contact });
-                }
+            if let Some((via, on)) = there.iter_mut().find(same) {
+                *on = Some(net);
+                copied.kept.insert(via.id, Copy { source: source.id, target: index, net, needs_contact });
                 continue;
             }
-            if let Some((via, _)) = there.iter().find(|(via, _)| !removable.contains(&via.id)) {
+            if let Some((via, _)) = there.iter().find(|(via, _)| !removable.contains(&via.id) || copied.kept.contains_key(&via.id)) {
                 copied.conflicts.insert(via.id);
                 continue;
             }
+            // What is left here is old routing that goes, so no later target may keep it.
+            there.clear();
             there.push((copy.clone(), Some(net)));
             copied.added.insert(copy.id, Copy { source: source.id, target: index, net, needs_contact });
             copied.vias += 1;
@@ -613,12 +618,15 @@ fn copy_copper(
                 continue;
             };
             let mut copy = source.transformed(target.from, target.to, target.quarter_turns)?;
-            let on = |id: &Uuid| copied.added.get(id).map(|copy| copy.net).or_else(|| nets.copper.get(id).copied());
+            let on = |id: &Uuid| {
+                let placed = copied.added.get(id).or_else(|| copied.kept.get(id));
+                placed.map(|copy| copy.net).or_else(|| nets.copper.get(id).copied())
+            };
             let same = |other: &&crate::board::arc::ArcTrack| {
                 on(&other.id).is_none_or(|on| on == net) && crate::board::arc::ArcTrack { id: copy.id, ..(*other).clone() } == copy
             };
             if let Some(there) = board.arcs.iter().find(same) {
-                copied.kept.insert(there.id);
+                copied.kept.insert(there.id, Copy { source: source.id, target: index, net, needs_contact: false });
                 continue;
             }
             copy.id = crate::fresh_id()?;
@@ -635,19 +643,20 @@ fn copy_copper(
     Ok(copied)
 }
 
-/// Refuse copies, and vias kept in place of one, that landed on another net than the counterpart of their source's. A track that
-/// touches only foreign copper joins no two nets, so the check for shorts does not see it.
+/// Refuse copies, and copper kept in place of one, that lie on another net than the counterpart of
+/// their source's. A track that touches only foreign copper joins no two nets, so the check for
+/// shorts does not see it, also when a moved pad is what reached a kept track.
 ///
 /// # Errors
 /// The first such copy, and a via that lost its assignment and touches nothing that gives it the
 /// net.
 fn check_copied_nets(view: BoardView<'_>, copied: &Copied) -> Result<(), CommandError> {
-    if copied.added.is_empty() && copied.unassigned.is_empty() {
+    if copied.added.is_empty() && copied.kept.is_empty() {
         return Ok(());
     }
     let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?;
     for object in geometry.items.iter().filter(|object| !object.mechanical && object.kind != ObjectKind::Pad) {
-        let Some(copy) = Uuid::parse_str(&object.name).ok().and_then(|id| copied.added.get(&id).or_else(|| copied.unassigned.get(&id))) else {
+        let Some(copy) = Uuid::parse_str(&object.name).ok().and_then(|id| copied.added.get(&id).or_else(|| copied.kept.get(&id))) else {
             continue;
         };
         match object.intended_nets[..] {

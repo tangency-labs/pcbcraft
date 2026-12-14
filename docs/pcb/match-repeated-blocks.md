@@ -80,16 +80,17 @@ that every target pairs is used.
 - Copies are unlocked, and copied vias are not test points or members of a
   stitch group.
 - Existing copper of a target stays. `replace_routing: true` deletes the copper
-  on nets that only the target's own parts use, except where it already matches
-  the copy. A net with a pin on another part, placed or not, is left alone.
+  on nets that only the target's own parts use, except the selected copper and
+  copper that already matches the copy. A net with a pin on another part, placed or not, is left alone.
   Tracks that ended on a pad that moved away are listed in `detached_copper`.
 - A different via that stays at the center of a copied one is listed in
-  `conflicting_vias`, and no second via is made there. A via copied for another
+  `conflicting_vias`, and no second via is made there. A via without a chosen
+  net is different from a copy that has one. A via copied for another
   target is named `SOURCE@TARGET` there too.
 - A copied via with a chosen net gets the corresponding net. If that net cannot
   be assigned and no copper there gives it to the via, the copy is refused.
 - A copy that would connect two nets, or lie on copper of another net, is
-  refused. Copies too close to other copper are made; the `clearance` list in the
+  refused. So is copper that is kept in place of a copy. Copies too close to other copper are made; the `clearance` list in the
   result names each place. New copper is named `SOURCE@TARGET` there, after the
   object it copies and the number of the target, counted from 1. Zone fills are
   not checked, so refill the zones and run the design check afterwards.

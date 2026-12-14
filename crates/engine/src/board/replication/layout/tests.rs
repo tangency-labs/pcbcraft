@@ -221,12 +221,19 @@ fn tight_copies_report_their_findings() {
     session.apply("edit.undo", &json!({})).unwrap();
     let start = pad(&session, &ids[0], "2");
     let edge = start.x_nm + 30 * MM + 450_000;
-    let beside = json!({"layer":copper_layers(&session)[0],"points":[p(edge, 19 * MM), p(edge, 21 * MM)],"width_nm":200_000});
+    let beside = json!({"layer":copper_layers(&session)[0],"points":[p(edge, 19 * MM), p(edge, 20 * MM), p(edge, 21 * MM)],"width_nm":200_000});
     run(&mut session, crate::ADD_TRACKS, beside).unwrap();
     let params = json!({"items":items,"targets":[{"parts":pairs(&ids, 1),"at":p(30 * MM, 20 * MM)}],"anchor":ids[0]});
     let report = run(&mut session, COPY_BLOCK_LAYOUT, params).unwrap()["block_layout"].clone();
     assert!(report["clearance"]["count"].as_u64().unwrap() >= 1, "{report:#}");
     assert!(report["clearance"]["findings"][0]["items"].as_array().unwrap().iter().any(|item| item.as_str().unwrap().starts_with(&ids[3])));
+
+    // A shorter list keeps the same order and the full count.
+    let find = |limit| view(&session).clearance_findings(&BTreeMap::new(), |_| true, limit).unwrap();
+    let (count, all) = find(usize::MAX);
+    assert!(count >= 2 && all.len() == count, "{count}");
+    assert_eq!(find(1), (count, all[..1].to_vec()));
+    assert_eq!(find(0), (count, Vec::new()));
 }
 
 /// A part that only shared rails connect is suggested by where it is drawn: at the same offset
@@ -379,6 +386,84 @@ fn a_copy_on_another_net_is_refused() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
+/// A track that already lies in the place of a copy is kept, but not when a part of another target
+/// moves onto it.
+#[test]
+fn a_kept_track_under_another_net_is_refused() {
+    let (mut session, ids, mut items) = channels(3);
+    let (front, anchor) = (copper_layers(&session)[0], pose(&session, &ids[0]));
+    let west = view(&session).vias()[0].at.x_nm;
+    let piece = view(&session).tracks().iter().find(|t| t.layer == front && t.start.x_nm == west && t.end.x_nm == west).unwrap().clone();
+    (items["tracks"], items["vias"]) = (json!([piece.id]), json!([]));
+    let at = p(60 * MM, 60 * MM);
+    let there = |point: Point| p(point.x_nm - anchor.0 + at.x_nm, point.y_nm - anchor.1 + at.y_nm);
+    let (start, end) = (there(piece.start), there(piece.end));
+    run(&mut session, crate::ADD_TRACKS, json!({"layer":front,"points":[start, end],"width_nm":piece.width_nm})).unwrap();
+    let before = session.snapshot().unwrap();
+    let mut params = json!({"items":items,"targets":[{"parts":pairs(&ids, 1),"at":at}],"anchor":ids[0]});
+    let report = run(&mut session, COPY_BLOCK_LAYOUT, params.clone()).unwrap()["block_layout"].clone();
+    assert_eq!(report["added"]["tracks"], 0, "{report:#}");
+    session.apply("edit.undo", &json!({})).unwrap();
+
+    // Pad 1 of the third channel's first part lands on the middle of that track.
+    let reach = pad(&session, &ids[0], "1").x_nm - anchor.0;
+    let onto = p(start.x_nm - reach, (start.y_nm + end.y_nm) / 2);
+    params["targets"].as_array_mut().unwrap().push(json!({"parts":pairs(&ids, 2),"at":onto}));
+    let error = run(&mut session, COPY_BLOCK_LAYOUT, params).unwrap_err().to_string();
+    assert!(error.contains("another net"), "{error}");
+    assert_eq!(session.project().unwrap().board, before.board);
+}
+
+/// Two targets that place a via at the same center get one via between them, whether the first
+/// keeps the one that is there or replaces it.
+#[test]
+fn two_targets_never_put_two_vias_at_one_center() {
+    let (mut session, ids, mut items) = channels(3);
+    // All parts in a column, so that the third channel can stand turned beside the second.
+    run(&mut session, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":ids[2],"x_nm":0,"y_nm":8 * MM,"rotation":180})).unwrap();
+    let (front, anchor) = (copper_layers(&session)[0], pose(&session, &ids[0]));
+    let west = pad(&session, &ids[0], "1").x_nm - 2 * MM;
+    let via = view(&session).vias().iter().find(|via| via.at.x_nm == west && via.at.y_nm == pad(&session, &ids[0], "1").y_nm).unwrap().id;
+    (items["tracks"], items["vias"]) = (json!([]), json!([via]));
+    let at = p(60 * MM, 60 * MM);
+    let center = p(at.x_nm + west - anchor.0, at.y_nm);
+    let first = json!({"parts":pairs(&ids, 1),"at":at,"rotation":0});
+    let second = json!({"parts":pairs(&ids, 2),"at":p(2 * center.x_nm - at.x_nm, at.y_nm),"rotation":180});
+    let mut params = json!({"items":items,"targets":[first],"anchor":ids[0],"replace_routing":true});
+    run(&mut session, COPY_BLOCK_LAYOUT, params.clone()).unwrap();
+    let stub = json!({"layer":front,"points":[pad(&session, &ids[3], "1"), center],"width_nm":200_000});
+    run(&mut session, crate::ADD_TRACKS, stub).unwrap();
+    let here = |session: &Session| view(session).vias().iter().filter(|via| via.at == center).map(|via| via.id).collect::<Vec<_>>();
+    let [old] = here(&session)[..] else { panic!("one via at the center") };
+    params["targets"].as_array_mut().unwrap().push(second);
+
+    let report = run(&mut session, COPY_BLOCK_LAYOUT, params.clone()).unwrap()["block_layout"].clone();
+    assert_eq!((here(&session), &report["conflicting_vias"]), (vec![old], &json!({"count":1,"vias":[old]})), "{report:#}");
+    session.apply("edit.undo", &json!({})).unwrap();
+
+    let mut other = session.project().unwrap().clone();
+    Arc::make_mut(&mut other.board).vias.iter_mut().find(|via| via.id == old).unwrap().drill_nm -= 50_000;
+    session.open_snapshot(Arc::new(other));
+    let report = run(&mut session, COPY_BLOCK_LAYOUT, params).unwrap()["block_layout"].clone();
+    assert!(here(&session).len() == 1 && here(&session) != [old], "{report:#}");
+    assert_eq!(report["conflicting_vias"], json!({"count":1,"vias":[format!("{via}@1")]}));
+}
+
+/// Selected copper on a target's own net has no counterpart to go to. It is listed as skipped, and
+/// replacing the routing leaves it.
+#[test]
+fn selected_copper_is_not_replaced() {
+    let (mut session, ids, mut items) = channels(2);
+    let node = pad(&session, &ids[3], "1");
+    let own = run(&mut session, crate::ADD_VIA, json!({"at":node})).unwrap();
+    let own = view(&session).vias().iter().find(|via| via.at == node).unwrap_or_else(|| panic!("{own:#}")).id;
+    items["vias"].as_array_mut().unwrap().push(json!(own));
+    let params = json!({"items":items,"targets":[{"parts":pairs(&ids, 1)}],"anchor":ids[0],"replace_routing":true});
+    let report = run(&mut session, COPY_BLOCK_LAYOUT, params).unwrap()["block_layout"].clone();
+    assert_eq!((&report["skipped_copper"], &report["removed"]["count"]), (&json!({"count":1,"copper":[own]}), &json!(0)));
+    assert!(view(&session).vias().iter().any(|via| via.id == own));
+}
+
 /// A via of another size in the place of a copied one stays and is listed, unless the routing is
 /// replaced.
 #[test]
@@ -423,9 +508,25 @@ fn a_chosen_via_net_follows_to_the_counterpart_net() {
     };
     assert!(rows.iter().any(|row| assigned(&mut session, &row["anchor"])));
     let request = |items: &Value| json!({"items":items,"targets":[{"parts":pairs(&ids, 1)}],"anchor":ids[0]});
+    let before_copy = session.snapshot().unwrap();
     run(&mut session, COPY_BLOCK_LAYOUT, request(&items)).unwrap();
     assert_eq!(node_groups(&session, &ids, 1), 1);
-    session.apply("edit.undo", &json!({})).unwrap();
+
+    // The same via without its chosen net is another via: it stays and is listed, or is replaced.
+    let sources = items["vias"].as_array().unwrap().clone();
+    let chosen = view(&session).vias().iter().find(|via| !sources.contains(&json!(via.id)) && via.net_assignment.is_some()).unwrap().id;
+    let mut automatic = session.project().unwrap().clone();
+    Arc::make_mut(&mut automatic.board).vias.iter_mut().find(|via| via.id == chosen).unwrap().net_assignment = None;
+    session.open_snapshot(Arc::new(automatic));
+    let report = run(&mut session, COPY_BLOCK_LAYOUT, request(&items)).unwrap()["block_layout"].clone();
+    assert_eq!((&report["changed"], &report["conflicting_vias"]), (&json!(false), &json!({"count":1,"vias":[chosen]})));
+    let mut replace = request(&items);
+    replace["replace_routing"] = json!(true);
+    let report = run(&mut session, COPY_BLOCK_LAYOUT, replace).unwrap()["block_layout"].clone();
+    assert_eq!((&report["removed"], &report["added"]["vias"]), (&json!({"count":1,"copper":[chosen]}), &json!(1)));
+    let vias = view(&session).vias();
+    assert!(vias.iter().any(|via| !sources.contains(&json!(via.id)) && via.net_assignment.is_some()));
+    session.open_snapshot(before_copy);
 
     (items["tracks"], items["vias"]) = (json!([]), json!([via]));
     let before: BTreeSet<_> = view(&session).vias().iter().map(|via| via.id).collect();
@@ -473,9 +574,9 @@ fn a_kept_via_without_its_net_is_refused() {
     let alone = view.vias().iter().find(|via| !items["vias"].as_array().unwrap().contains(&json!(via.id))).unwrap().id;
     let source = view.vias().iter().find(|via| via.id != alone).unwrap().id;
     let mut copied = Copied::default();
-    copied.kept.insert(alone);
+    copied.kept.insert(alone, Copy { source, target: 0, net: 0, needs_contact: false });
     assert!(check_copied_nets(view, &copied).is_ok());
-    copied.unassigned.insert(alone, Copy { source, target: 0, net: 0, needs_contact: true });
+    copied.kept.insert(alone, Copy { source, target: 0, net: 0, needs_contact: true });
     let error = check_copied_nets(view, &copied).unwrap_err().to_string();
     assert!(error.contains("cannot be assigned"), "{error}");
 }
