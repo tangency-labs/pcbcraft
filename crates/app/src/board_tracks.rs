@@ -431,7 +431,7 @@ impl State {
     }
 
     /// How the next planned section bends: at 45° or 90°, and which leg comes first.
-    pub(super) fn bend(&self) -> planning::Bend {
+    fn bend(&self) -> planning::Bend {
         planning::Bend { posture: self.corners, flipped: self.diagonal_first }
     }
 
