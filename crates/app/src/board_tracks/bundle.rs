@@ -805,7 +805,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
         let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
         // A click on a pad whose group cannot find its ends is refused, so nothing is previewed there.
         let (target, refusal) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
-        state.bundle.target = Some(target).filter(|_| refusal.is_none());
+        state.bundle.target = refusal.is_none().then_some(target);
     }
     let source = draft.source;
     let tool = &state.bundle;
