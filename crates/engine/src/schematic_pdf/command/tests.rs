@@ -16,7 +16,7 @@ fn the_command_draws_all_sheets_or_one_in_either_style() {
     let mut s = Session::default();
     s.apply("project.new", &json!({"name":"Power stage"})).unwrap();
     let revision = s.revision();
-    s.apply(crate::CREATE_SHEET, &json!({"name":"Inputs","expected_revision":revision})).unwrap();
+    s.apply(crate::sheets::CREATE_SHEET, &json!({"name":"Inputs","expected_revision":revision})).unwrap();
     s.apply(
         crate::PLACE_RESISTOR,
         &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision(),"sheet":s.project().unwrap().sheets().next().unwrap().target.sheet}),
