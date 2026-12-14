@@ -8693,7 +8693,7 @@ impl Session {
     /// of copper geometry. Track capacity reads the arc-aware copper presentation, which accounts
     /// for circular arcs, so it also runs on arc boards; design checking, zone refill, removal
     /// and status, arc transforms, explicit item moves and board clipboard support circular tracks
-    /// the same way. Route planning, route-rule contacts and `pcb.add_tracks` treat circular arcs
+    /// the same way. Route planning, route-rule contacts, pair routes and `pcb.add_tracks` treat circular arcs
     /// as fixed copper; the copper job validates the route against the exact arc geometry. All
     /// still refuse active teardrops. Track merge and unroute refuse active
     /// teardrops at admission for both preview and apply. Fabrication checks its copper support in
@@ -8758,6 +8758,7 @@ impl Session {
                     | board::circular_guide::INSPECT_GUIDES
                     | board::circular_guide::ROUTE_GUIDE
                     | board::radius_route::ROUTE_RADIUS
+                    | ROUTE_PAIR
                     | ADD_TRACKS
                     | ADD_VIA
                     | ADD_VIA_ARRAY
