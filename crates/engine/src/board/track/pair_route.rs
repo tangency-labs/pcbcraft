@@ -834,15 +834,19 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             }
         }
     }
-    // Whether a via at the route's end meets a pad, via, track or arc on its new layer. The checks
-    // above refuse copper of any other net there.
-    let end_joins = [0, 1].map(|member: usize| {
-        via_pairs.last().filter(|via| via.at == last).is_some_and(|via| {
-            let land = PadContour::capsule(via.centers[member], via.centers[member], via_radius);
-            query.objects().iter().any(|object| {
-                !object.mechanical && object.kind != clearance::ObjectKind::Other && object.layers.contains(&via.to) && object.contour.touches(&land)
-            })
-        })
+    // The barrel length in use of a via at the route's end. Like `pcb.measure_routes`, it runs
+    // between the outermost layers where the via has contact: the arriving track, and any pad, via,
+    // track or arc it meets. The checks above refuse copper of any other net there.
+    let end_barrels = [0, 1].map(|member: usize| {
+        let via = via_pairs.last().filter(|via| via.at == last)?;
+        let land = PadContour::capsule(via.centers[member], via.centers[member], via_radius);
+        let met: Vec<_> = query
+            .objects()
+            .iter()
+            .filter(|object| !object.mechanical && object.kind != clearance::ObjectKind::Other && object.contour.touches(&land))
+            .collect();
+        let contact = |layer: &&Uuid| **layer == via.from || met.iter().any(|object| object.layers.contains(*layer));
+        stackup.distance(*stack.iter().find(contact)?, *stack.iter().rfind(contact)?)
     });
     drop(query);
 
@@ -899,10 +903,10 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     for (a, b) in rounded.arcs[0].iter().zip(&rounded.arcs[1]) {
         coupled_gaps.push(curve(a)?.gap(&curve(b)?));
     }
-    // Via barrels in use: every one except that of a via at the route's end which joins no copper.
+    // Via barrels in use: between the layers the route changes, and at its end as far as the via has
+    // contact.
     let barrel_nm = |member: usize| {
-        let mut used = via_pairs.iter().filter(|via| via.at < last || end_joins[member]);
-        used.try_fold(0_i64, |total, via| via.barrel_nm.map(|barrel| total + barrel))
+        via_pairs.iter().try_fold(0_i64, |total, via| Some(total + if via.at == last { end_barrels[member] } else { via.barrel_nm }?))
     };
     let board = source.target.board;
     let report_member = |index: usize, target: &Value| {
