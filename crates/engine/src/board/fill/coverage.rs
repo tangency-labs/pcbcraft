@@ -130,9 +130,10 @@ pub struct Coverage {
 /// Coverage and edge-margin outcomes are tracked separately: only the expected-net coverage
 /// subtraction can produce `State::Incomplete`, advisory work limits set `evidence_truncated`,
 /// and coverage geometry or provenance errors return `Err`. Once coverage proves
-/// `State::Covered`, edge-margin work limits and kernel size-limit refusals report
-/// `EdgeMargin::Incomplete`, while other edge-margin geometry failures report
-/// `EdgeMargin::Unavailable`, without discarding the proved coverage verdict.
+/// `State::Covered`, margin work limits and kernel size limits yield `EdgeMargin::Incomplete`.
+/// An unavailable boundary or failed margin measurement can yield `EdgeMargin::Unavailable`.
+/// Both outcomes preserve `State::Covered`. Cancellation or missing bounds on a candidate
+/// fill island instead return `Err` for the whole row.
 pub(in crate::board) fn analyze_cancellable(
     fill: &Fill,
     track: &Track,
