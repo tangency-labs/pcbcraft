@@ -106,7 +106,7 @@ fn waivers_reach_findings_beyond_the_list() {
     let mut session = Session::default();
     session.apply("project.new", &json!({})).unwrap();
     for index in 0..130 {
-        resistor(&mut session, index * 12_700_000);
+        resistor(&mut session, (index - 65) * 7_620_000);
     }
     let before = report(&session);
     assert_eq!((before.total_findings, before.no_connect().unwrap().findings.len()), (260, 256));
