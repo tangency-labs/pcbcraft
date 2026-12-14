@@ -1159,6 +1159,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.delete_relations",
             "pcb.edit_relation",
             "pcb.edit_teardrops",
+            "pcb.escape_pads",
             "pcb.estimate_impedance",
             "pcb.export_assembly",
             "pcb.fanout_pads",

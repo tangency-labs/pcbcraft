@@ -22,6 +22,9 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+mod escape;
+pub use escape::ESCAPE_PADS;
+
 #[cfg(test)]
 mod tests;
 
@@ -485,7 +488,7 @@ impl<'q> Planner<'q> {
                 plane_in_reach |= planes.iter().any(|&zone| view.zones()[zone].contains(at));
                 let via_contour = Contour::capsule(at, at, diameter_nm as f64 / 2.);
                 let stub_contour = Contour::segment(center, at, width_nm)?;
-                let block = self.check(view, &planes, index, layer, at, &via_contour, &stub_contour, hard.edge_clearance_nm)?;
+                let block = self.check(view, Some(&planes), index, layer, at, Some(&via_contour), &stub_contour, hard.edge_clearance_nm, true)?;
                 if let Some(block) = block {
                     first_block.get_or_insert(block);
                     continue;
@@ -520,7 +523,9 @@ impl<'q> Planner<'q> {
         Ok(Err(refusal))
     }
 
-    /// Check one candidate spot. Return the first rule it breaks, in a fixed order: the stub
+    /// Check one candidate spot. Only plane fan-out supplies `planes`; a signal exit can
+    /// also be a single track (no via) or start at the new via rather than the pad.
+    /// Return the first rule it breaks, in a fixed order: the stub
     /// must touch the pad's own copper, the via and then the stub must stay inside the Board
     /// Outline with edge clearance, the via centre must be on a plane of the net, then rule
     /// areas, then copper for the via and stub.
@@ -528,20 +533,21 @@ impl<'q> Planner<'q> {
     fn check(
         &self,
         view: BoardView<'_>,
-        planes: &[usize],
+        planes: Option<&[usize]>,
         pad: usize,
         layer: Uuid,
         at: Point,
-        via: &Contour,
+        via: Option<&Contour>,
         stub: &Contour,
         edge_clearance_nm: i64,
+        from_pad: bool,
     ) -> Result<Option<Block>, CommandError> {
         let block = |rule, other: String, required_nm, actual_nm| Ok(Some(Block { rule, other, required_nm, actual_nm, at }));
         let source = &self.query.objects()[pad];
-        if !stub.touches(&source.contour) {
+        if from_pad && !stub.touches(&source.contour) {
             return block("stub_misses_pad", source.name.clone(), None, None);
         }
-        for copper in [via, stub] {
+        for copper in via.into_iter().chain([stub]) {
             let outside = !self.outline.contains(copper);
             if let Some((drawing, actual, crosses)) = self.outline.blocking_edge(copper, outside)
                 && (outside || crosses || actual < edge_clearance_nm as f64)
@@ -556,25 +562,32 @@ impl<'q> Planner<'q> {
                 return block(rule, drawing.to_string(), Some(edge_clearance_nm), Some(actual));
             }
         }
-        if let Some(&zone) = planes.first()
+        if let Some(planes) = planes
+            && let Some(&zone) = planes.first()
             && !planes.iter().any(|&zone| view.zones()[zone].contains(at))
         {
             return block("outside_plane", view.zones()[zone].id.to_string(), None, None);
         }
         let authority = self.query.authority();
-        if let Some(area) = authority.restricted_area(via, &self.copper, Restriction::Vias)? {
+        if let Some(via) = via
+            && let Some(area) = authority.restricted_area(via, &self.copper, Restriction::Vias)?
+        {
             return block("rule_area", area, None, None);
         }
         if let Some(area) = authority.restricted_area(stub, &[layer], Restriction::Tracks)? {
             return block("rule_area", area, None, None);
         }
-        for (contour, layers) in [(via, &self.copper[..]), (stub, std::slice::from_ref(&layer))] {
+        for (contour, layers) in via.map(|v| (v, &self.copper[..])).into_iter().chain([(stub, std::slice::from_ref(&layer))]) {
             let probe = self.overlay.probe(contour, layers, Some(ObstacleId::Source(pad)))?;
             let mut spacing = None;
             for decision in &probe.decisions {
                 let other = self.overlay.object(decision.obstacle).map_or_else(String::new, |object| object.name.clone());
                 if decision.touches && decision.conflicting_nets {
                     return block("conflicting_contact", other, Some(decision.clearance_nm), Some(decision.gap_nm));
+                }
+                // Signal escapes must leave their own free endpoint, not land on existing copper.
+                if planes.is_none() && decision.touches {
+                    return block("occupied", other, Some(0), Some(decision.gap_nm));
                 }
                 if decision.clearance_violation && spacing.is_none() {
                     spacing = Some((other, decision.clearance_nm, decision.gap_nm));
@@ -745,7 +758,11 @@ impl Planning {
         query: Arc<ClearanceQuery>,
         params: Arc<Value>,
         canceled: Arc<AtomicBool>,
+        command: &str,
     ) -> Self {
+        if command == ESCAPE_PADS {
+            return Self { work: Box::pin(async move { escape::prepare(&snapshot, target, &query, &params, &canceled).await }), completed: 0 };
+        }
         Self { work: Box::pin(async move { prepare(&snapshot, target, &query, &params, &canceled).await }), completed: 0 }
     }
 
@@ -771,10 +788,10 @@ impl Planning {
 impl Session {
     /// Plan, validate and publish a fan-out through the shared copper-edit job, as the live
     /// editor does. Returns the per-pad report with the new revision.
-    pub(crate) fn fanout_pads(&mut self, params: &Value) -> Result<Value, CommandError> {
-        let mut job = self.prepare_copper_edit(FANOUT_PADS, params)?;
+    pub(crate) fn plan_pads(&mut self, command: &str, params: &Value) -> Result<Value, CommandError> {
+        let mut job = self.prepare_copper_edit(command, params)?;
         while !job.step(1024) {}
-        let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Fan-out preparation returned no result.".into()))?;
-        self.commit_copper_edit_with_report(prepared)?.1.ok_or_else(|| CommandError::Unavailable("Fan-out preparation returned no report.".into()))
+        let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Pad planning returned no result.".into()))?;
+        self.commit_copper_edit_with_report(prepared)?.1.ok_or_else(|| CommandError::Unavailable("Pad planning returned no report.".into()))
     }
 }

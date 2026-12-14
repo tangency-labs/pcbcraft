@@ -39,6 +39,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | MERGE_TRACKS
             | unroute::UNROUTE_CONNECTION
             | fanout::FANOUT_PADS
+            | ESCAPE_PADS
     )
 }
 
@@ -724,7 +725,14 @@ impl CopperEditJob {
             };
             let Some(query) = query else { return Ok(false) };
             let source = &self.context.source;
-            self.fanout = Some(fanout::Planning::new(source.snapshot.clone(), source.target(), query, self.params.clone(), self.canceled.clone()));
+            self.fanout = Some(fanout::Planning::new(
+                source.snapshot.clone(),
+                source.target(),
+                query,
+                self.params.clone(),
+                self.canceled.clone(),
+                self.command,
+            ));
             return Ok(false);
         }
         let Some(planning) = self.fanout.as_mut() else { return Ok(false) };
@@ -761,8 +769,12 @@ impl CopperEditJob {
         if self.phase == PHASE_LOOP_REMOVAL {
             return Progress { stage: "Removing redundant loops", completed: self.work, total: self.work.saturating_add(1) };
         }
-        if self.command == fanout::FANOUT_PADS && self.phase == 0 {
-            return Progress { stage: "Planning fan-out", completed: self.work, total: self.work.saturating_add(1) };
+        if matches!(self.command, fanout::FANOUT_PADS | ESCAPE_PADS) && self.phase == 0 {
+            return Progress {
+                stage: if self.command == ESCAPE_PADS { "Planning signal escapes" } else { "Planning fan-out" },
+                completed: self.work,
+                total: self.work.saturating_add(1),
+            };
         }
         if self.command == unroute::UNROUTE_CONNECTION && (self.phase == 0 || self.phase == PHASE_DONE) {
             let done = self.phase == PHASE_DONE;
@@ -1345,7 +1357,7 @@ impl CopperEditJob {
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return self.advance_merge(budget);
         }
-        if self.command == fanout::FANOUT_PADS && self.phase == 0 {
+        if matches!(self.command, fanout::FANOUT_PADS | ESCAPE_PADS) && self.phase == 0 {
             return self.advance_fanout(budget);
         }
         if self.phase == 0 && self.command == RESHAPE_TRACKS && self.params.get("mode").is_some() && self.displacements.is_none() {
