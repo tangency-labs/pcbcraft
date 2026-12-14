@@ -748,6 +748,13 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.export_ipc2581", Payload("ipc2581"), json!({})),
             ("pcb.export_specctra_dsn", Payload("specctra_dsn"), json!({})),
             (
+                "pcb.check_capability",
+                Payload("capability_check"),
+                json!({"profile":{"format":"pcbcraft-fabrication-profile/1","id":"00000000-0000-0000-0000-000000000007","revision":1,"name":"Any",
+                    "version_date":"2026-12-13","provenance":{"document":"Synthetic"},"units":{"length":"nm","ratio":"1"},
+                    "constraints":{"holes":{"min_finished_plated_hole_nm":200_000}}}}),
+            ),
+            (
                 "pcb.import_artwork",
                 Payload("artwork_import"),
                 json!({
@@ -966,6 +973,7 @@ fn assembly_cases(coverage: &mut Coverage) {
             ("project.set_model_storage", Revision, json!({"default":"embed","expected_revision":null})),
             ("project.bom", Payload("rows"), json!({"variant":variant})),
             ("project.export_bom", Payload("file"), json!({"variant":variant,"format":"csv"})),
+            ("project.check_bom", Payload("findings"), json!({"variant":variant})),
             ("project.compare_bom", Payload("changes"), json!({"variant":variant})),
         ],
     );

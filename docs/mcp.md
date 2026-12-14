@@ -646,6 +646,10 @@ for Base or the assembly variant `variant` names. It is refused where the Gerber
 or BOM export is, edits nothing and lists what the file renames or leaves out in
 `findings`; see [IPC-2581 export](manufacturing/ipc-2581.md).
 
+`pcb.check_capability` checks the board against the limits of a fabrication profile, without
+using or changing the board's rules; see
+[Check a board against a fabrication profile](manufacturing/fabrication-profile-check.md).
+
 `pcb.route_pair` routes both tracks of a saved differential pair along one
 centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
 fanning each in from `start_positive`/`start_negative` and optionally out to
@@ -759,6 +763,7 @@ pcbcraft-cli timing-summary mcp-timing.jsonl
 - [Generate BOM and placement files](manufacturing/bom-and-placement.md)
 - [Export a board as IPC-2581](manufacturing/ipc-2581.md)
 - [Export a Specctra design for an external autorouter](formats/specctra-dsn-export.md)
+- [Check a board against a fabrication profile](manufacturing/fabrication-profile-check.md)
 
 `pcb.add_drawing` and `pcb.set_drawing` accept `arcs`, an optional array of
 exact circular-arc edges with `edge`, `center` and `direction`. MCP rejects
