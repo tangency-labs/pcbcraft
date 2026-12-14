@@ -521,7 +521,7 @@ impl PcbApp {
                 label: "Track group",
                 description: "Route several nets side by side on the active copper layer",
                 shortcut: &group_shortcut,
-                enabled: enabled && self.can_route() && !editing,
+                enabled: enabled && self.can_route() && !editing && !self.views.active.board.tracks.committing(),
                 active: self.views.active.board.tracks.bundle.tool,
                 menu_check: None,
             },

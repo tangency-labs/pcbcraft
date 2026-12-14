@@ -1501,7 +1501,7 @@ pub(super) fn interact(
     }
     if state.bundle.tool {
         let keys = state.take_key_requests();
-        return bundle::interact(ui, response, camera, view, state, active, hidden, source, enabled, keys);
+        return bundle::interact(ui, response, camera, view, state, active, hidden, source, (enabled, popup_suspended), keys);
     }
     match state.auto_circle(ui, response, camera, radius::Input { view, active, hidden, source, enabled, popup_suspended }) {
         Ok(true) => {

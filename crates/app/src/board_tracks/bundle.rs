@@ -592,8 +592,9 @@ fn pick(state: &mut State, view: BoardView<'_>, source: ViewInput, layer: &str, 
 /// Input of the armed tool on the active copper layer; see the module's description. Enter, End, a
 /// double-click or the menu's Finish submits the fixed vertices, and Backspace takes back the last
 /// vertex or pad. A changed revision or view, another active layer or disabled input drops the draft
-/// without editing; a pending commit owns input until it is published or refused. Refusals come back
-/// in `error` for the status bar.
+/// without editing. An open menu or chooser elsewhere (`popup_suspended`) only pauses input and keeps
+/// the draft. A pending commit owns input until it is published or refused. Refusals come back in
+/// `error` for the status bar.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn interact(
     ui: &mut Ui,
@@ -604,7 +605,7 @@ pub(super) fn interact(
     active: Option<&str>,
     hidden: &BTreeSet<String>,
     source: Option<ViewInput>,
-    enabled: bool,
+    (enabled, popup_suspended): (bool, bool),
     keys: KeyRequests,
 ) -> Interaction {
     let mut out = Interaction { consumed: true, ..Interaction::default() };
@@ -619,10 +620,10 @@ pub(super) fn interact(
         egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(response));
     }
     if let Some(draft) = &state.bundle.draft
-        && (!enabled || Some(draft.source) != source || draft.layer != layer)
+        && (!(enabled || popup_suspended) || Some(draft.source) != source || draft.layer != layer)
         && !state.preparation.committing()
     {
-        if enabled && draft.layer != layer {
+        if (enabled || popup_suspended) && draft.layer != layer {
             out.error = Some("The active layer changed, so the unfinished tracks were dropped. A group stays on one layer.".into());
         }
         state.preparation.cancel();
@@ -829,10 +830,12 @@ pub(super) fn paint(
             }
         }
         let style = tool.style(state.corners);
+        let mut settled = None;
         if let Some(target) = tool.target.as_ref().filter(|_| draft.members.len() > 1 && tool.box_start.is_none())
             && let Some((points, steps)) = course(draft, target, style)
         {
             let guide = pair_centerline(&points, &steps, style.sizes.span_nm, style.sizes.radius_nm).unwrap_or(points);
+            settled = guide.last().copied();
             for segment in guide.windows(2) {
                 pcbcraft_chrome::board::airwire(painter, camera.screen(segment[0], rect), camera.screen(segment[1], rect));
             }
@@ -847,7 +850,8 @@ pub(super) fn paint(
                 }
                 aim = Some((middle(pads.iter().map(|pad| pad.center)), true));
             }
-            Some(Target::Free(point)) => aim = Some((*point, false)),
+            // A click fixes the settled point that the guide ends on, not the pointer's grid point.
+            Some(Target::Free(point)) => aim = Some((settled.unwrap_or(*point), false)),
             Some(Target::Pick(pad)) => aim = Some((pad.center, true)),
             None => {}
         }

@@ -161,3 +161,18 @@ fn a_group_takes_a_radius_and_steps_sideways_while_routing() {
     let up = tracks(&h).iter().map(|track| track.start.y_nm.min(track.end.y_nm)).min().unwrap();
     assert_eq!(up, -10_160_000, "both tracks end beside the last vertex");
 }
+
+/// A menu or chooser open elsewhere pauses the tool but keeps the picked pads and vertices.
+#[test]
+fn an_open_chooser_keeps_the_group() {
+    let mut h = armed();
+    pick_left(&mut h);
+    click_board(&mut h, p(0, -2_540_000));
+    egui::Popup::open_id(&h.ctx, egui::Id::unique("group_chooser_fixture"));
+    assert!(egui::Popup::is_any_open(&h.ctx));
+    h.step();
+    assert_eq!(group(&h).progress(), (2, true));
+    egui::Popup::close_all(&h.ctx);
+    h.run();
+    assert_eq!(group(&h).progress(), (2, true));
+}
