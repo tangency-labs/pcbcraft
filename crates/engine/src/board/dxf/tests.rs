@@ -384,6 +384,35 @@ fn footprint_curves_stay_curves() {
     assert_eq!(curve_sweep(curve, &points[..2]), None);
 }
 
+/// A circle that a footprint opens in the solder mask is exported as that circle.
+#[test]
+fn a_footprint_mask_circle_stays_a_circle() {
+    use crate::{
+        board::user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose},
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    let mut s = routed_fixture();
+    let mut project = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = crate::board::definition::USER_ARTWORK_FORMAT.to_owned();
+    // Far from the pads, so that nothing joins it.
+    let circle = Geometry::Circle { center: Point { x_nm: 0, y_nm: 50_000_000 }, radius_nm: 1_500_000 };
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Mask, side: LocalSide::Mounting },
+        shape: Graphic { geometry: circle, stroke_nm: 0, fill: Fill::Solid },
+    });
+    s.open_snapshot(Arc::new(project));
+    let placed = s.project().unwrap().board.footprints().iter().filter(|footprint| footprint.key().as_ref() == Some(&key)).count();
+    let mask = layer(&s, LayerPurpose::Mask);
+    let circles = only(&s, json!({"layers":[mask.id],"holes":false}))
+        .iter()
+        .filter(|entity| entity.kind == "CIRCLE" && (entity.values(40)[0] - 1.5).abs() < 1e-6)
+        .count();
+    assert_eq!(circles, placed);
+}
+
 /// A long project name is shortened, and the layer's name and number stay.
 #[test]
 fn file_names_fit_a_file_system() {

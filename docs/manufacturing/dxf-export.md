@@ -42,8 +42,7 @@ right and Y up, seen from the top, also for bottom layers.
 | Holes | A circle at the finished diameter, or the closed outline of a slot, on **Holes plated** and **Holes non-plated** |
 
 A whole circle is a `CIRCLE`. Every other path is one `LWPOLYLINE`, so a closed outline stays one
-closed shape. Its curved edges are stored as exact arcs (bulges), not as short straight lines. Paths drawn separately stay separate, also when they meet. Curves in a footprint's own solder
-mask graphics are the short straight lines the editor draws.
+closed shape. Its curved edges are stored as exact arcs (bulges), not as short straight lines. Paths drawn separately stay separate, also when they meet.
 
 Paste and adhesive layers are not offered.
 

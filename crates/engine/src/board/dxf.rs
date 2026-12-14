@@ -11,14 +11,14 @@ mod writer;
 
 use super::{
     Footprint,
-    arc::{Direction, geometry::ArcGeometry},
+    arc::Direction,
     clearance::{BoardGeometry, index::Tree},
     definition::{FootprintDefinition, GraphicPurpose},
     drawing::{Drawing, DrawingArc},
-    drc::silkscreen::{artwork_with_arcs, mask_openings},
+    drc::silkscreen::{artwork_with_arcs, curve_ink, curve_sweep, mask_openings},
     fabrication::{DEFAULT_SILK_NM, OUTLINE_NM, Output, file_part, zip},
     fill::{CapturedZoneFill, ProblemKind, region},
-    geometry::{ArcEdge, Contour},
+    geometry::Contour,
     origin::{Anchor, Frame, Resolved, Source},
     setup::{Layer, LayerPurpose, Side},
     slot::ResolvedPlatedSlot,
@@ -220,41 +220,6 @@ impl Placer {
         vertices.push(Vertex { at: self.0.to_output_nm(end), bulge: 0. });
         Some(Shape::Path { vertices, closed: false })
     }
-}
-
-/// The signed sweep of `curve` in board coordinates. The placed path shows which way it runs,
-/// also on a mirrored part. `None` when the path is too short to turn.
-fn curve_sweep(curve: Curve, points: &[Point]) -> Option<f64> {
-    let from = |point: &Point| [(point.x_nm - curve.center.x_nm) as f64, (point.y_nm - curve.center.y_nm) as f64];
-    // Over the whole path, as neighboring points of a small arc can round to the same place.
-    let turn: f64 = points
-        .windows(2)
-        .map(|pair| {
-            let (a, b) = (from(&pair[0]), from(&pair[1]));
-            a[0] * b[1] - a[1] * b[0]
-        })
-        .sum();
-    (turn != 0.).then(|| f64::from(curve.sweep_degrees).to_radians().copysign(turn))
-}
-
-/// The ink of a printed circle or arc with its exact edge. `None` when the rounded ends of an
-/// arc do not lie on one circle; its sampled path is printed then.
-fn curve_ink(curve: Curve, points: &[Point], filled: bool, stroke_nm: i64) -> Option<Vec<Contour>> {
-    let Curve { center, radius_nm, sweep_degrees } = curve;
-    let half = stroke_nm as f64 / 2.;
-    if sweep_degrees >= 360 && filled {
-        return Some(vec![Contour::capsule(center, center, radius_nm as f64 + half)]);
-    }
-    let edge = |start: Point, end: Point, direction: Direction| {
-        ArcGeometry::from_edge_with_radius(ArcEdge { center, start, end, direction }, half).ok().map(Contour::from_arc)
-    };
-    if sweep_degrees >= 360 {
-        let [east, west] = [radius_nm, -radius_nm].map(|x| Point { x_nm: center.x_nm + x, ..center });
-        return Some(vec![edge(east, west, Direction::Clockwise)?, edge(west, east, Direction::Clockwise)?]);
-    }
-    // Y points down: increasing angles run clockwise on screen.
-    let direction = if curve_sweep(curve, points)? > 0. { Direction::Clockwise } else { Direction::Counterclockwise };
-    Some(vec![edge(*points.first()?, *points.last()?, direction)?])
 }
 
 /// The signed sweep of a drawn arc in board coordinates, positive from +X towards +Y.
