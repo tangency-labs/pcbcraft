@@ -665,7 +665,7 @@ mod tests {
     #[test]
     fn dotted_id_prefix_matches_ids_only_not_summary_punctuation() {
         let ids = catalog_ids("edit.");
-        assert_eq!(ids, vec!["edit.redo", "edit.undo"]);
+        assert_eq!(ids, vec!["edit.undo", "edit.redo"], "an equal match puts the more used command first");
 
         let exact = catalog_ids("EDIT.UNDO");
         assert_eq!(exact, vec!["edit.undo"]);
