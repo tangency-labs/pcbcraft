@@ -14,7 +14,9 @@ use std::{
 use uuid::Uuid;
 
 use super::{
-    clearance::{Authority, BindingMismatch, BoardGeometry, ClearanceQuery, ObstacleId, Overlay, OverlayDecision, OverlayResults, QueryBinding},
+    clearance::{
+        Authority, BindingMismatch, BoardGeometry, ClearanceQuery, ObjectKind, ObstacleId, Overlay, OverlayDecision, OverlayResults, QueryBinding,
+    },
     drc::{Kind, Page, Report as DrcReport, Violation as DrcViolation},
     footprint_rule_area,
     geometry::Contour,
@@ -36,6 +38,7 @@ struct ProposedTrack {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ProposedVia {
     via: Via,
+    assignment: Option<usize>,
     intended_from: Option<usize>,
     net_hint: Option<String>,
 }
@@ -101,7 +104,9 @@ pub struct RoutingProposal {
     authority: Authority,
     binding: QueryBinding,
     copper_layers: Vec<Uuid>,
-    source_object_count: usize,
+    source_nets: Vec<Vec<usize>>,
+    assignment_nets: Option<BTreeMap<Uuid, usize>>,
+    unassigned_pads: BTreeSet<String>,
     existing_tracks: usize,
     existing_vias: usize,
     tracks: Vec<ProposedTrack>,
@@ -126,7 +131,14 @@ impl RoutingProposal {
             authority: query.authority().clone(),
             binding: query.binding(),
             copper_layers: query.copper_layers().to_vec(),
-            source_object_count: query.objects().len(),
+            assignment_nets: None,
+            source_nets: query.objects().iter().map(|item| item.intended_nets.clone()).collect(),
+            unassigned_pads: query
+                .objects()
+                .iter()
+                .filter(|item| item.kind == ObjectKind::Pad && item.intended_nets.is_empty())
+                .map(|item| item.name.clone())
+                .collect(),
             existing_tracks,
             existing_vias,
             tracks: Vec::new(),
@@ -198,7 +210,7 @@ impl RoutingProposal {
         if self.existing_tracks + self.tracks.len() >= track::MAX_TRACKS {
             return Err(CommandError::InvalidParams(format!("a board can hold at most {} track segments", track::MAX_TRACKS)));
         }
-        if intended_from.is_some_and(|index| index >= self.source_object_count) {
+        if intended_from.is_some_and(|index| index >= self.source_nets.len()) {
             return Err(CommandError::NotFound("unknown source copper object".into()));
         }
         if self.used_ids.contains(&track.id) {
@@ -218,19 +230,29 @@ impl RoutingProposal {
         if self.existing_vias + self.vias.len() >= track::MAX_VIAS {
             return Err(CommandError::InvalidParams(format!("a board can hold at most {} vias", track::MAX_VIAS)));
         }
-        if intended_from.is_some_and(|index| index >= self.source_object_count) {
+        if intended_from.is_some_and(|index| index >= self.source_nets.len()) {
             return Err(CommandError::NotFound("unknown source copper object".into()));
         }
-        if let Some(address) = via.net_assignment
-            && self.authority.snapshot().via_net_state(address) != "active"
-        {
-            return Err(CommandError::InvalidParams("proposed via net assignment must target an active net".into()));
-        }
+        let assignment = if let Some(address) = via.net_assignment {
+            let project = self.authority.snapshot();
+            if project.via_net_state(address) != "active" {
+                return Err(CommandError::InvalidParams("proposed via net assignment must target an active net".into()));
+            }
+            // The first assigned via also needs the mapping, before the board has via intent.
+            let nets = self.assignment_nets.get_or_insert_with(|| project.accepted_net_memberships().ids);
+            Some(
+                *nets
+                    .get(&address.net)
+                    .ok_or_else(|| CommandError::InvalidParams("proposed via assignment has no captured board membership".into()))?,
+            )
+        } else {
+            None
+        };
         if self.used_ids.contains(&via.id) {
             return Err(CommandError::InvalidParams("proposed via identity duplicates an existing or proposed object".into()));
         }
         self.used_ids.insert(via.id);
-        self.vias.push(ProposedVia { via, intended_from, net_hint });
+        self.vias.push(ProposedVia { via, assignment, intended_from, net_hint });
         Ok(())
     }
 
@@ -251,7 +273,7 @@ impl RoutingProposal {
         }
         for entry in &self.vias {
             let contour = via_contour(&entry.via);
-            overlay.add(entry.via.id, contour, self.copper_layers.clone(), entry.intended_from)?;
+            overlay.add_with_assignment(entry.via.id, contour, self.copper_layers.clone(), entry.intended_from, entry.assignment)?;
         }
         Ok(overlay)
     }
@@ -313,12 +335,43 @@ impl RoutingProposal {
             if let Some(join) = track::short_for_copper_edit(&candidate, &added_ids, &BTreeSet::new()).map_err(CommandError::Unavailable)? {
                 return Err(join.refuse(|a, b| format!("Routing proposal would connect nets {a} and {b}."), &Default::default()));
             }
+            let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
+            self.validate_memberships(&geometry)?;
             if track::has_placed_net_ties(&candidate) {
-                let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
                 track::validate_tie_contacts(baseline, self.authority.target(), &geometry, &added_ids, &BTreeSet::new())?;
             }
         }
         Ok(candidate)
+    }
+
+    /// Additions cannot renumber the captured board intent. Compare complete island membership
+    /// by footprint/pad key and copper UUID, not by an island ordinal or display label.
+    fn validate_memberships(&self, geometry: &BoardGeometry) -> Result<(), CommandError> {
+        let mut routes = BTreeMap::new();
+        for item in &geometry.items {
+            if item.kind == ObjectKind::Pad && self.unassigned_pads.contains(&item.name) && !item.intended_nets.is_empty() {
+                return Err(CommandError::InvalidParams(format!("Routing proposal assigns a net to unassigned pad {}.", item.name)));
+            }
+            if matches!(item.kind, ObjectKind::Track | ObjectKind::Via) {
+                routes.insert(item.name.as_str(), item.intended_nets.as_slice());
+            }
+        }
+        let check = |id: Uuid, source: Option<usize>, assignment: Option<usize>| {
+            let actual = routes.get(id.to_string().as_str()).ok_or_else(|| CommandError::Unavailable("Missing proposed copper.".into()))?;
+            if source.is_some_and(|i| !self.source_nets[i].is_empty() && *actual != self.source_nets[i])
+                || assignment.is_some_and(|net| *actual != [net])
+            {
+                return Err(CommandError::InvalidParams(format!("Proposed copper {id} does not match its intended net.")));
+            }
+            Ok(())
+        };
+        for entry in &self.tracks {
+            check(entry.track.id, entry.intended_from, None)?;
+        }
+        for entry in &self.vias {
+            check(entry.via.id, entry.intended_from, entry.assignment)?;
+        }
+        Ok(())
     }
 
     /// Run DRC on the captured baseline snapshot and on the in-memory candidate snapshot.
@@ -419,7 +472,7 @@ impl Session {
         proposal.refuse_unassigned_contacts(&source)?;
         // Full DRC resolves classes on the final islands, including via dimensions, mechanical
         // openings and class clearances. Never publish a partial or unsupported comparison.
-        let (candidate, report) = proposal.checked_candidate()?;
+        let (mut candidate, report) = proposal.checked_candidate()?;
         if !report.introduces_no_new_findings() {
             return Err(CommandError::InvalidParams("Routing proposal introduces design violations or exceeds the DRC page limit.".into()));
         }
@@ -427,7 +480,8 @@ impl Session {
             if result.counts.keys().any(|kind| {
                 matches!(
                     kind,
-                    Kind::UnsupportedGeometry
+                    Kind::NoOutline
+                        | Kind::UnsupportedGeometry
                         | Kind::UnsupportedNetClasses
                         | Kind::NetClassConflict
                         | Kind::ZoneFillUnavailable
@@ -442,6 +496,9 @@ impl Session {
                 return Err(CommandError::Unavailable("Routing proposal requires a complete design check.".into()));
             }
         }
+        // Keep Remove pours shared across undo/redo. The live cache keys completed fills by
+        // board source, so the new board cannot reuse a result from before the additions.
+        candidate.board_fill = Arc::clone(&source.authority().snapshot().board_fill);
         self.change(candidate)?;
         Ok(self.revision())
     }

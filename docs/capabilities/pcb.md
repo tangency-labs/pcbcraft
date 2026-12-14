@@ -119,9 +119,12 @@
 - Reviewable routing proposals (board::routing_proposal::RoutingProposal) project added tracks
   and through vias onto the shared disposable clearance overlay, compare candidate DRC findings
   against the captured snapshot without editing, and commit all added copper in a single undo
-  step. Apply requires current authority and matching board limits, checks contacts against
-  unassigned pads and refuses net shorts, new design violations or incomplete DRC comparisons.
+  step. Overlay probes honor explicit via assignments. Apply checks the final connected copper
+  against source net intent (not display labels) and rejects new net connections to unassigned
+  pads, including through existing stubs. It requires current authority, matching board limits
+  and a closed board outline, and refuses shorts, new violations or incomplete DRC comparisons.
   Diagnostic rule overrides can be previewed but cannot change the limits used for apply.
+  Removing pours after apply keeps them off through undo and redo until an explicit refill.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
   per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
   nets, from the accepted ratsnest, read-only, so
