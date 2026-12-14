@@ -47,7 +47,7 @@ fn the_distance_is_measured_between_pads_on_the_same_net() {
     let width = pad.default_copper_land().unwrap().size_nm.0;
     assert_eq!((&row["state"], &row["distance_nm"]), (&json!("measured"), &json!(8_000_000 - width)));
     assert_eq!((&row["capacitor_pad"]["pad"], &row["pin_pad"]["pin"]), (&json!("1"), &json!("2")));
-    assert_eq!((&row["capacitor"], &row["part"]), (&ids[1], &ids[2]), "a measured tie still names its parts");
+    assert_eq!((&row["capacitor"], &row["part"]), (&json!(ids[1]), &json!(ids[2])), "a measured tie still names its parts");
     assert!(findings(&session).is_empty(), "no limit, no finding");
 
     let least = 8_000_000 - width;
