@@ -270,7 +270,7 @@ and `:reset`. The reference chooser publishes `part_reference_picker:search`,
 `part_reference_picker:choice:LIBRARY/ID/rREVISION`.
 
 Open File with `menu:File`. Its actions include `file:project.rename`,
-`file:save_as`, and `file:close_project`. Open `file:layouts` to discover
+`file:import_artwork`, `file:save_as`, and `file:close_project`. Open `file:layouts` to discover
 `file:layouts:LAYOUT_ID` entries. Open an entry to discover actions such as
 `file:layouts:LAYOUT_ID:activate` and `file:layouts:LAYOUT_ID:rename`.
 
@@ -311,11 +311,14 @@ Custom dimensions appear after choosing Custom. The pad modal also exposes
 Selected tracks and vias expose the editable fields under
 `copper_properties:VIEW_ID:SELECTION_KEY`. Discover the current selection
 key with `ui.handles` and keep it opaque. Fields include `width`,
+`corner_radius` (tracks that meet at a sharp corner; commits [corner rounding](../pcb/round-corners.md)),
 `via_pad`, `via_drill`, `via_net`, `via_protection` and `lock`. The lock
 choices use `lock:locked` and `lock:unlocked`. Open `via_protection` before
 clicking a choice: `via_protection:board_default` or
 `via_protection:VALUE` with a [via protection](../pcb/via-protection.md)
-value such as `via_protection:filled_capped`. After changing the selection,
+value such as `via_protection:filled_capped`. Selected circular arcs add
+`arc_width` and `arc_layer`; open `arc_layer` before clicking
+`arc_layer:LAYER_ID` for a copper layer. After changing the selection,
 discover its handles again.
 
 In PCB Layout, **Analyze → Checks → Voltage Drop** is available through

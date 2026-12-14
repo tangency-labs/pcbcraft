@@ -348,7 +348,7 @@ fn existing(path: &Path) -> Result<Option<Vec<u8>>, String> {
 /// A lock held by another writer fails at once rather than waiting.
 fn lock_archive(path: &Path) -> Result<File, String> {
     let lock = crate::open_archive_save_lock(path).map_err(|error| format!("Could not open save lock: {error}"))?;
-    lock.try_lock().map_err(|error| format!("Could not lock project for saving: {error}"))?;
+    crate::try_lock(&lock).map_err(|error| format!("Could not lock project for saving: {error}"))?;
     Ok(lock)
 }
 

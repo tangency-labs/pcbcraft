@@ -192,7 +192,7 @@ pub(super) fn load_legacy(root: &Path) -> Result<Documents, String> {
     let file = match fs::symlink_metadata(&lock_path) {
         Ok(metadata) if metadata.is_file() => {
             let file = File::open(&lock_path).map_err(error)?;
-            file.try_lock_shared().map_err(|e| format!("Could not lock conversion source: {e}"))?;
+            crate::try_lock_shared(&file).map_err(|e| format!("Could not lock conversion source: {e}"))?;
             Some(file)
         }
         Ok(_) => return Err("Save lock is not a regular file.".to_owned()),
@@ -219,7 +219,7 @@ fn probe_preview_lock(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {
             let file = File::open(path).map_err(error)?;
-            file.try_lock_shared().map_err(|e| format!("Could not lock preview: {e}"))?;
+            crate::try_lock_shared(&file).map_err(|e| format!("Could not lock preview: {e}"))?;
             file.unlock().map_err(error)?;
             Ok(true)
         }
@@ -688,7 +688,7 @@ fn lock(root: &Path, allow_read_only: bool) -> Result<FolderLock, String> {
             require_no_journal(root)?;
             return match File::open(&path) {
                 Ok(file) => {
-                    file.try_lock_shared().map_err(|e| format!("Could not lock project folder: {e}"))?;
+                    crate::try_lock_shared(&file).map_err(|e| format!("Could not lock project folder: {e}"))?;
                     Ok(FolderLock { file: Some(file), can_recover: false })
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => Ok(FolderLock { file: None, can_recover: false }),
@@ -697,7 +697,7 @@ fn lock(root: &Path, allow_read_only: bool) -> Result<FolderLock, String> {
         }
         Err(e) => return Err(error(e)),
     };
-    file.try_lock().map_err(|e| format!("Could not lock project folder: {e}"))?;
+    crate::try_lock(&file).map_err(|e| format!("Could not lock project folder: {e}"))?;
     Ok(FolderLock { file: Some(file), can_recover: true })
 }
 

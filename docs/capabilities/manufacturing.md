@@ -20,6 +20,12 @@
   and coordinate frame of the Gerber X2 and Excellon files, listed in the ZIP manifest, and
   reviewed in Manufacturing as **Top assembly** and **Bottom assembly** next to the bare-board
   files. See [fabrication through MCP](../manufacturing/fabrication-mcp.md#generate-fabrication-files).
+- **Bare-board test netlist** (IPC-D-356A) as an option of the same recipe and configuration: one
+  record per pad, via and unplated hole with its net, position, size, side and mask state. It is
+  refused while the board and schematic differ. See
+  [Bare-board test netlist](../manufacturing/test-netlist.md).
+- **Fabrication profile check** through [`pcb.check_capability`](../manufacturing/fabrication-profile-check.md):
+  a board against one fabricator's limits, without using or changing the board's rules.
 - **Assembly drawings** from **Output Setup** and through [`pcb.export_assembly_drawing`](../manufacturing/assembly-drawings.md):
   one vector PDF with a page per side with parts, showing the board outline, that side's fabrication
   outlines, reference designators as searchable text and notes from one chosen User layer. The bottom
@@ -38,6 +44,12 @@
 - **BOM table** from **Analyze → Reports → BOM** in both design workspaces, with or without a
   board: per part or grouped, for Base or a variant, sortable, and saved as CSV, TSV, XLSX or
   HTML; agents read the same rows with `project.bom` and the files with `project.export_bom`.
+  Ranked [alternate parts](../automation/part-commands.md#alternate-parts) of a component get
+  their own columns after its MPN.
+  **Compare** lists what changed since another build or a BOM file saved earlier, with
+  quantities, changed parts and renumbered designators apart (`project.compare_bom`).
+  **Problems** lists missing and conflicting part numbers, wrong footprints and empty required
+  fields, and goes to the part (`project.check_bom`).
   See [BOM and placement files](../manufacturing/bom-and-placement.md).
 - **BOM and placement ZIP** from the BOM table's **Export assembly ZIP**
   and [`pcb.export_assembly`](../manufacturing/bom-and-placement.md): a per-part BOM, a grouped
@@ -77,7 +89,8 @@
 PCB Draw tools operate on the active visible layer: copper linework uses the
 validated conductive-segment path, while non-copper graphics preserve physical
 strokes through saves and clipboard operations. Standalone silkscreen text,
-including text from KiCad import, uses the same strokes in Layout and Gerbers.
+including text from KiCad import, uses the same strokes in Layout and Gerbers, and
+[QR codes](../pcb/qr-codes.md) print the same squares in both.
 Silkscreen, mask and paste artwork is included in the matching fabrication layer; documentation-layer
 graphics remain native board content. [Gerber X2 copper exports](../editor-guide.md#pcb-layout)
 include net and component ownership attributes and identify pins on outer copper.
