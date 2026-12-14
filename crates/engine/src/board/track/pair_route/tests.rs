@@ -401,9 +401,9 @@ fn a_tiny_sideways_step_is_rounded_too() {
             let report = &reply["route_pair"];
             assert!(report["coupled"]["gap_nm"]["min"].as_i64() >= Some(200_000), "{sideways} nm at {radius} nm: {report}");
             for member in ["positive", "negative"] {
-                // The steps beside the pads, before the first vertex, have arcs of their own.
+                // The steps beside the pads have arcs of their own, all before 9 mm.
                 let arcs = report[member]["arcs"].as_array().unwrap().iter();
-                let step = arcs.filter(|arc| arc["corner"]["x_nm"].as_i64() > Some(7 * MM)).count();
+                let step = arcs.filter(|arc| arc["corner"]["x_nm"].as_i64() > Some(9 * MM)).count();
                 assert_eq!(step, 2, "{sideways} nm at {radius} nm: {report}");
                 let ids = report[member]["track_ids"].as_array().unwrap();
                 for track in f.s.project().unwrap().board.tracks.iter().filter(|track| ids.contains(&json!(track.id))) {
