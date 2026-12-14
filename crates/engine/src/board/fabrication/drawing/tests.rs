@@ -180,3 +180,20 @@ fn the_command_repeats_itself_and_needs_an_outline() {
     let Err(CommandError::Unavailable(message)) = view(&routed_fixture()).fabrication_drawing() else { panic!("an unoutlined board is refused") };
     assert!(message.contains("Board Outline"), "{message}");
 }
+
+/// Headings and the words for unknown values fit their columns, so none is broken across lines.
+#[test]
+fn headings_and_unknown_values_fit_on_one_line() {
+    let mut page = Page::new(PAPER);
+    for table in [drill_table(&[]), stackup_table(None)] {
+        assert!((table.columns.iter().map(|(_, share, _)| share).sum::<f64>() - 1.).abs() < 1e-9, "{}", table.title);
+        for (heading, share, _) in &table.columns {
+            let width = share * TABLE_WIDTH - 2. * PADDING[0];
+            let unknown = matches!(*heading, "Material" | "Thickness").then_some(UNKNOWN);
+            let plating = (*heading == "Plating").then_some("Non-plated");
+            for text in [Some(*heading), unknown, plating].into_iter().flatten() {
+                assert_eq!(wrap(&mut page, text, width).unwrap(), [text], "{heading}");
+            }
+        }
+    }
+}

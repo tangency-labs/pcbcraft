@@ -41,9 +41,11 @@ const PAPER: [f64; 2] = [841.89, 595.28];
 const MARGIN: f64 = 36.;
 const TITLE: f64 = 12.;
 /// Room above the board and the tables for the title lines.
-const TITLE_BAND: f64 = 44.;
+const TITLE_BAND: f64 = 50.;
+/// From one title line to the next.
+const TITLE_LINE: f64 = 17.;
 /// Width of every table, and the gap between two of them or to the board.
-const TABLE_WIDTH: f64 = 300.;
+const TABLE_WIDTH: f64 = 320.;
 const GAP: f64 = 22.;
 /// Room left of and below the board for its overall size.
 const DIMENSION_BAND: f64 = 26.;
@@ -266,12 +268,12 @@ fn drill_table(tools: &[Tool]) -> Table {
     Table {
         title: "Drill table",
         columns: vec![
-            ("Symbol", 0.13, TextAlign::Middle),
-            ("Tool", 0.2, TextAlign::Start),
-            ("Finished size", 0.2, TextAlign::End),
-            ("Plating", 0.21, TextAlign::Start),
-            ("Holes", 0.13, TextAlign::End),
-            ("Slots", 0.13, TextAlign::End),
+            ("Symbol", 0.14, TextAlign::Middle),
+            ("Tool", 0.195, TextAlign::Start),
+            ("Finished size", 0.225, TextAlign::End),
+            ("Plating", 0.2, TextAlign::Start),
+            ("Holes", 0.12, TextAlign::End),
+            ("Slots", 0.12, TextAlign::End),
         ],
         rows,
     }
@@ -361,9 +363,9 @@ fn stackup_table(setup: Option<&BoardSetup>) -> Table {
         title: "Stackup, top to bottom",
         columns: vec![
             ("Layer", 0.27, TextAlign::Start),
-            ("Material", 0.37, TextAlign::Start),
-            ("Thickness", 0.22, TextAlign::End),
-            ("Tolerance", 0.14, TextAlign::End),
+            ("Material", 0.32, TextAlign::Start),
+            ("Thickness", 0.235, TextAlign::End),
+            ("Tolerance", 0.175, TextAlign::End),
         ],
         rows,
     }
@@ -446,7 +448,7 @@ impl Flow {
         for (line, text) in title.iter().enumerate() {
             let width = page.text_width(TITLE, text)?;
             let size = TITLE * ((PAPER[0] - 2. * MARGIN) / width.max(1.)).min(1.);
-            page.text([MARGIN, y - 14. * line as f64], size, 0., TextAlign::Start, text)?;
+            page.text([MARGIN, y - TITLE_LINE * line as f64], size, 0., TextAlign::Start, text)?;
         }
         Ok(page)
     }
@@ -686,7 +688,7 @@ impl BoardView<'_> {
         let mut flow = Flow::new(["Fabrication drawing".to_owned(), name.replace(['\r', '\n'], " ")])?;
         let page = &mut flow.page;
         let note = format!("Viewed from the top. Scale {} on A4. All sizes in millimeters.", plan.ratio);
-        page.text([MARGIN, PAPER[1] - MARGIN - 27.], TEXT, 0., TextAlign::Start, &note)?;
+        page.text([MARGIN, PAPER[1] - MARGIN - 2. * TITLE_LINE + 2.], TEXT, 0., TextAlign::Start, &note)?;
         for drawing in outline {
             page.path(drawing.points.iter().map(|&point| plan.map(point)), OUTLINE_WIDTH, true, Fill::None);
         }
