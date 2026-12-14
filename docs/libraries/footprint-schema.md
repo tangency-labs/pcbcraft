@@ -198,8 +198,9 @@ The authoring `circular_array` action repeats the selected pads around a circle:
 The selected pads become the first copy, with the first of them at the start angle, and
 the other copies follow in the given direction with the next free pad numbers. Angles
 are whole degrees counterclockwise from +X. With `rotate`, each copy turns with its
-place on the circle. Pad angles are whole degrees, so a count that does not divide
-360 turns each copy by the nearest degree; positions are still exact to the nanometre.
+place on the circle. Every pad position turns by the exact angle, rounded only to the
+nanometre, so a group keeps its shape. Pad angles are whole degrees, so a count that
+does not divide 360 rounds each copy's pad angles to the nearest degree.
 In the Footprint Editor this is **Array → Arrangement → Circle**.
 
 Ball-grid footprints may generate pad identifiers via the authoring `array`

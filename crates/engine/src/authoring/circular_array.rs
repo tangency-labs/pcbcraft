@@ -20,8 +20,8 @@ pub struct Circle {
     pub count: u16,
     pub start_degrees: u16,
     pub direction: Turn,
-    /// Turn each copy with its place on the circle. Pads store whole degrees, so a copy turns by
-    /// the nearest one while its position stays exact.
+    /// Turn each copy with its place on the circle. Positions turn by the exact angle. Pads store
+    /// whole degrees, so only their own angles are rounded to the nearest one.
     pub rotate: bool,
 }
 
@@ -83,14 +83,40 @@ impl Circle {
         })
     }
 
-    /// How far one copy turns from the first, counterclockwise in whole degrees.
-    fn turn(&self, copy: u16) -> u16 {
-        if !self.rotate {
-            return 0;
-        }
+    /// How far one copy turns from the first, counterclockwise.
+    fn turn(&self, copy: u16) -> Angle {
         let count = i64::from(self.count);
-        let turned = self.angle(copy) - self.angle(0);
-        ((2 * turned + count).div_euclid(2 * count)).rem_euclid(360) as u16
+        let parts = if self.rotate { (self.angle(copy) - self.angle(0)).rem_euclid(360 * count) } else { 0 };
+        Angle { parts, count }
+    }
+}
+
+/// An exact angle within one turn: `parts` of a degree divided into `count`.
+#[derive(Clone, Copy, Debug)]
+struct Angle {
+    parts: i64,
+    count: i64,
+}
+
+impl Angle {
+    /// The nearest whole degree, which is what pads store.
+    fn whole_degrees(self) -> u16 {
+        ((2 * self.parts + self.count) / (2 * self.count) % 360) as u16
+    }
+
+    /// A vector turned counterclockwise on the canvas, where Y grows downward. Quarter turns are
+    /// exact, others are rounded once to whole nanometres.
+    fn apply(self, v: Point) -> Point {
+        let quarter = 90 * self.count;
+        let (sin, cos) = match (self.parts % quarter == 0).then_some(self.parts / quarter) {
+            Some(0) => return v,
+            Some(1) => (1., 0.),
+            Some(2) => (0., -1.),
+            Some(3) => (-1., 0.),
+            _ => (self.parts as f64 / self.count as f64).to_radians().sin_cos(),
+        };
+        let (x, y) = (v.x_nm as f64, v.y_nm as f64);
+        Point { x_nm: (x * cos + y * sin).round() as i64, y_nm: (y * cos - x * sin).round() as i64 }
     }
 }
 
@@ -128,13 +154,13 @@ pub(super) fn apply(item: &mut Item, objects: &[u64], circle: Circle, cursor: &m
     Ok(())
 }
 
-/// One pad turned counterclockwise by whole degrees around `pivot`, with every land and slot.
-fn turned(pad: &footprint::RectPad, pivot: Point, degrees: u16) -> footprint::RectPad {
+/// One pad turned counterclockwise around `pivot`, with every land and slot. Its centre and land
+/// offsets turn by the exact angle, so a group keeps its shape; the stored angles of the pad,
+/// its lands and its slot turn together by the nearest whole degree.
+fn turned(pad: &footprint::RectPad, pivot: Point, angle: Angle) -> footprint::RectPad {
     let mut pad = pad.clone();
-    if degrees == 0 {
-        return pad;
-    }
-    let from_pivot = turned_vector(Point { x_nm: pad.center.x_nm - pivot.x_nm, y_nm: pad.center.y_nm - pivot.y_nm }, degrees);
+    let degrees = angle.whole_degrees();
+    let from_pivot = angle.apply(Point { x_nm: pad.center.x_nm - pivot.x_nm, y_nm: pad.center.y_nm - pivot.y_nm });
     pad.center = Point { x_nm: pivot.x_nm + from_pivot.x_nm, y_nm: pivot.y_nm + from_pivot.y_nm };
     pad.rotation = (pad.rotation + degrees) % 360;
     pad.plated_slot = pad.plated_slot.map(|slot| slot.turned(degrees));
@@ -142,22 +168,10 @@ fn turned(pad: &footprint::RectPad, pivot: Point, degrees: u16) -> footprint::Re
         land.rotation = (land.rotation + degrees) % 360;
     }
     for land in pad.pad_stack.iter_mut().flat_map(|stack| stack.lands_mut()) {
-        land.offset = turned_vector(land.offset, degrees);
+        land.offset = angle.apply(land.offset);
         land.geometry.rotation = (land.geometry.rotation + degrees) % 360;
     }
     pad
-}
-
-/// A vector turned counterclockwise on the canvas, where Y grows downward.
-fn turned_vector(v: Point, degrees: u16) -> Point {
-    let (sin, cos) = match degrees {
-        90 => (1., 0.),
-        180 => (0., -1.),
-        270 => (-1., 0.),
-        _ => f64::from(degrees).to_radians().sin_cos(),
-    };
-    let (x, y) = (v.x_nm as f64, v.y_nm as f64);
-    Point { x_nm: (x * cos + y * sin).round() as i64, y_nm: (y * cos - x * sin).round() as i64 }
 }
 
 #[cfg(test)]

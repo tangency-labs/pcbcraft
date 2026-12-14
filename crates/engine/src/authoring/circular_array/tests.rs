@@ -122,6 +122,32 @@ fn a_group_with_slots_turns_as_one() {
     assert_eq!(slotted.iter().map(|pad| pad.plated_slot.unwrap().dimensions().2).collect::<Vec<_>>(), [10_500, 100_500, 190_500, 280_500]);
 }
 
+/// The other pads of a group lie on their own exact circle, also when a copy's angle is not a
+/// whole degree. Only the stored pad angles are rounded.
+#[test]
+fn a_group_keeps_its_shape_at_fractional_angles() {
+    for count in [7, 11, 32] {
+        let mut session = session();
+        let Primitive::Pad { mut pad } = session.snapshot().objects[&1].clone() else { panic!() };
+        (pad.number, pad.center) = ("2".into(), p(40_000_000, 0));
+        session.execute(session.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
+        let second = session.snapshot().objects.keys().copied().find(|&id| id != 1).unwrap();
+        let circle = circle(count, 0, Turn::Counterclockwise);
+        session.execute(session.revision(), Action::CircularArray { objects: vec![1, second], circle }).unwrap();
+        let pads = pads(&session);
+        assert_eq!(pads.len(), 2 * usize::from(count));
+        for (copy, pair) in pads.chunks(2).enumerate() {
+            let angle = 360. * copy as f64 / f64::from(count);
+            let (sin, cos) = angle.to_radians().sin_cos();
+            for (pad, radius) in pair.iter().zip([5e6, 45e6]) {
+                let off = (pad.center.x_nm as f64 - 1e6 - radius * cos).hypot(pad.center.y_nm as f64 - 2e6 + radius * sin);
+                assert!(off < 2., "copy {copy} of {count}, pad {}: {off} nm off", pad.number);
+                assert_eq!(f64::from(pad.rotation), angle.round() % 360.);
+            }
+        }
+    }
+}
+
 /// Requests outside the limits and anything but pads are refused without a change.
 #[test]
 fn bad_requests_change_nothing() {
