@@ -766,9 +766,11 @@ impl State {
     }
     /// Whether a tool, unfinished route or accepted pending commit owns canvas input.
     pub(super) fn busy(&self) -> bool {
-        self.radius.active
-            || self.tool
-            || self.via_tool
+        self.radius.active || self.tool || self.via_tool || self.has_pending_edit()
+    }
+    /// Unlike an idle route or via tool, these gestures lose work if focus moves away.
+    pub(super) fn has_pending_edit(&self) -> bool {
+        self.radius.has_start()
             || self.draft.is_some()
             || self.moving.is_some()
             || self.segment.is_some()

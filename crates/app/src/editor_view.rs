@@ -1279,6 +1279,27 @@ impl EditorView {
         }
     }
 
+    /// Input that suspending this view would discard. Merely arming a drawing, routing or
+    /// wiring tool without entering any points does not hold up automatic review.
+    pub(super) fn has_pending_input(&self) -> bool {
+        use crate::schematic_canvas::Tool;
+        let board = &self.board;
+        board.editing_footprint()
+            || board.placement.is_some()
+            || board.clipboard.active()
+            || board.drawing.source().is_some()
+            || board.zones.source().is_some()
+            || board.tracks.has_pending_edit()
+            || board.dimension.first_name().is_some()
+            || self.schematic.clipboard.active()
+            || self.schematic.text_edit.is_some()
+            || match &self.schematic.tool {
+                None | Some(Tool::NoConnect { .. } | Tool::BusEntry { .. } | Tool::Wire { start: None, .. }) => false,
+                Some(Tool::Bus { points, .. } | Tool::Graphic { draft: crate::sheet_graphics::Draft::Draw { points, .. }, .. }) => !points.is_empty(),
+                Some(_) => true,
+            }
+    }
+
     /// Drop unfinished gestures without altering selection or the document.
     pub(super) fn cancel_gesture(&mut self) {
         if self.board.drc.cancel() {

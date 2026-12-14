@@ -188,11 +188,11 @@ impl PcbApp {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let choosing_file = crate::native_picker::NativePicker::busy(ctx) || self.views.all_mut().any(|view| view.board.compare.reading_copy());
+        let choosing_file = crate::native_picker::NativePicker::busy(ctx);
         #[cfg(target_arch = "wasm32")]
         let choosing_file = false;
         let blocked = self.home
-            || self.views.editing_text()
+            || self.views.has_pending_input()
             || self.files.busy()
             || choosing_file
             || self.theme_import.busy()

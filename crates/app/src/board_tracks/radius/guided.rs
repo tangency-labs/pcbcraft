@@ -6,7 +6,7 @@ use pcbcraft_engine::board::circular_guide::{self, Circle, Plan, Spec};
 pub(super) struct Guide {
     catalog: Option<(ViewInput, Vec<Circle>)>,
     selected: Option<(ViewInput, String, Circle)>,
-    from: Option<Point>,
+    pub(super) from: Option<Point>,
     landing: Option<Point>,
     offset: Option<(bool, f64)>,
     pub(super) next_start: Option<Point>,

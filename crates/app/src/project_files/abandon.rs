@@ -52,9 +52,7 @@ impl ProjectFiles {
         }
         let Job { receiver, operation, destination, .. } = self.job.take().ok_or("No file operation is running.")?;
         #[cfg(not(target_arch = "wasm32"))]
-        if operation == "import_kicad"
-            && let Some(cancel) = self.import_cancel.take()
-        {
+        if let Some(cancel) = self.picker_cancel.take() {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.stalled.push(receiver);

@@ -1002,6 +1002,8 @@ fn replacing_the_project_while_preferences_is_open_discards_the_saved_request() 
 fn native_pickers_keep_focus_until_dismissed_then_open_the_saved_zip_once() {
     enum Picker {
         Compare,
+        ClosedCompare,
+        AbandonedProject,
         Library,
         Theme,
         Scheme,
@@ -1010,7 +1012,7 @@ fn native_pickers_keep_focus_until_dismissed_then_open_the_saved_zip_once() {
         AbandonedSetup,
     }
     use Picker::*;
-    for picker in [Compare, Library, Theme, Scheme, OpenSetup, SaveSetup, AbandonedSetup] {
+    for picker in [Compare, ClosedCompare, AbandonedProject, Library, Theme, Scheme, OpenSetup, SaveSetup, AbandonedSetup] {
         let dir = tempfile::tempdir().unwrap();
         let storage = PreferencesStorage::default();
         let mut h = board_with_storage(&storage);
@@ -1021,7 +1023,24 @@ fn native_pickers_keep_focus_until_dismissed_then_open_the_saved_zip_once() {
         click(&mut h, "Generate ZIP");
         std::fs::write(&path, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
         let dismiss: Box<dyn FnOnce()> = match picker {
-            Compare => Box::new(h.state_mut().views.active.board.compare.hold_picker()),
+            Compare | ClosedCompare => {
+                let ctx = h.ctx.clone();
+                let compare = &mut h.state_mut().views.active.board.compare;
+                let finish = compare.hold_picker(&ctx);
+                let closed = matches!(picker, ClosedCompare);
+                if closed {
+                    compare.close();
+                }
+                Box::new(move || assert_eq!(finish(), !closed))
+            }
+            AbandonedProject => {
+                let ctx = h.ctx.clone();
+                let app = h.state_mut();
+                let finish = app.files.stall_open_picker(&ctx, app.session.revision());
+                app.files.abandon(None).unwrap();
+                assert!(!app.files.busy());
+                Box::new(move || assert!(finish()))
+            }
             Library => Box::new(h.state_mut().library_editors.hold_picker()),
             Theme => {
                 let sender = h.state_mut().theme_import.stand_in(1);
@@ -1057,6 +1076,55 @@ fn native_pickers_keep_focus_until_dismissed_then_open_the_saved_zip_once() {
         let view = h.state().views.active.id();
         assert_ne!(view, board);
         assert_eq!(wait_for_pane(&mut h, view, |state| state["reading"] == false)["package"]["filename"], "picker.zip");
+        let ctx = h.ctx.clone();
+        h.state_mut().activate_editor(&ctx, board);
+        h.run();
+        assert_eq!(h.state().views.active.id(), board);
+    }
+}
+
+#[test]
+fn automatic_review_waits_for_qr_placement_after_the_dialog_closes() {
+    for place in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = PreferencesStorage::default();
+        let mut h = board_with_storage(&storage);
+        let board = h.state().views.active.id();
+        let path = dir.path().join("code.zip");
+        click_tab(&mut h, "Manufacture");
+        click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+        click(&mut h, "Generate ZIP");
+        std::fs::write(&path, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
+        click_tab(&mut h, "Draw");
+        click(&mut h, "Place a QR code on silkscreen");
+        let role = egui::accesskit::Role::MultilineTextInput;
+        h.get_by_role_and_label(role, "Text").click();
+        h.run();
+        clear_name(&mut h);
+        h.get_by_role_and_label(role, "Text").type_text("A1");
+        h.run();
+        h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
+        h.run_steps(3);
+        assert!(matches!(h.state().dialog, Dialog::Code(_)));
+        click(&mut h, "Place");
+        h.run_steps(3);
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert_eq!(h.state().views.active.id(), board);
+        assert!(h.state().views.active.board.drawing.source().is_some());
+        assert!(!h.state().views.is_split());
+        if place {
+            let cursor = h.get_by_label("PCB canvas").rect().center();
+            click_canvas_at(&mut h, cursor);
+        } else {
+            h.key_press(Key::Escape);
+        }
+        h.run();
+        let drawings = h.state().session.project().unwrap().boards().next().unwrap().drawings();
+        let code = drawings.into_iter().find_map(|drawing| drawing.code);
+        assert_eq!(code.map(|code| code.content), place.then(|| "A1".to_owned()));
+        let view = h.state().views.active.id();
+        assert_ne!(view, board);
+        assert_eq!(wait_for_pane(&mut h, view, |state| state["reading"] == false)["package"]["filename"], "code.zip");
         let ctx = h.ctx.clone();
         h.state_mut().activate_editor(&ctx, board);
         h.run();

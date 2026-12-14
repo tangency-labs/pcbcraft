@@ -89,9 +89,8 @@ impl Radius {
         self.guide.next_start = Some(point);
     }
     /// Whether the canvas gesture has captured its first point.
-    #[cfg(test)]
     pub(crate) fn has_start(&self) -> bool {
-        self.start.is_some()
+        self.start.is_some() || self.guide.from.is_some()
     }
     /// Back out of the sweep, then the pickup, then the tool without changing the board.
     pub(crate) fn escape(&mut self) -> bool {
