@@ -745,7 +745,9 @@ pub struct Preview {
     pub components: Vec<ComponentChange>,
     pub removed_nets: Vec<NetState>,
     pub added_nets: Vec<NetState>,
-    /// Older records that Apply completes without changing a connection.
+    /// Older records that Apply completes without changing a connection. Left out of the report
+    /// when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub promoted_nets: Vec<NetPromotion>,
     pub blockers: Vec<Blocker>,
 }

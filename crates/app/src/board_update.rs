@@ -565,12 +565,7 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
         }
     }
     for net in &preview.changes.promoted_nets {
-        rows.push(ReportRow::new(
-            form::Kind::Info,
-            promotion_label(preview, net),
-            net.terminals.iter().map(|terminal| terminal.component),
-            None,
-        ));
+        rows.push(ReportRow::new(form::Kind::Info, promotion_label(preview, net), net.terminals.iter().map(|terminal| terminal.component), None));
     }
     if rows.is_empty() {
         rows.push(ReportRow::new(form::Kind::Info, "PCB is up to date.".into(), [], None));
@@ -615,8 +610,11 @@ fn terminals_label(preview: &BoardUpdatePreview<'_>, terminals: &[TerminalKey]) 
 /// Apply records about it.
 fn promotion_label(preview: &BoardUpdatePreview<'_>, net: &NetPromotion) -> String {
     let terminals = terminals_label(preview, &net.terminals);
-    let mut text =
-        if net.from == net.to { format!("Net {} — {terminals}.", net.to) } else { format!("Rename net {} → {} — {terminals}.", net.from, net.to) };
+    let mut text = if net.from == net.to {
+        format!("Net {} — {terminals}.", net.to)
+    } else {
+        format!("Rename net {} → {} — {terminals}.", net.from, net.to)
+    };
     match net.records_origin {
         Some(NetOrigin::Schematic) => text.push_str(" The board did not record whether this pin was connected in the schematic. It is now."),
         Some(NetOrigin::PadOnly) => text.push_str(" The board did not record whether this pin was connected in the schematic. It is not now."),

@@ -85,7 +85,8 @@ named net whose membership is unchanged is not proposed again after reopening.
 
 Boards saved before `/4` store no generated names, and before `/5` no origin for
 an unnamed net with one terminal. When nothing else differs, the preview lists such
-a net in `changes.promoted_nets` instead of as a removed and an added net. Each
+a net in `changes.promoted_nets` instead of as a removed and an added net. The list is
+left out when it is empty. Each
 entry has the `terminals`, the name shown now (`from`) and after Apply (`to`), for
 example `R1.1` → `Net-0001`. `records_origin` is present when the accepted origin of
 a one-terminal net is unknown: it is the origin in the current schematic, and it is
