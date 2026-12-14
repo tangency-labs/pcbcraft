@@ -217,6 +217,16 @@ fn many_nets_can_be_named() {
     assert!(error.contains("no placed pad is on a net named N0"), "{error}");
 }
 
+/// A report at the limit passes and a longer one is refused with advice.
+#[test]
+fn a_report_that_is_too_long_is_refused() {
+    let report = json!({"added":[{"net":"SUPPLY"}]});
+    let size = report.to_string().len();
+    assert!(check_size(&report, size).is_ok());
+    let error = check_size(&report, size - 1).unwrap_err();
+    assert!(matches!(&error, CommandError::CapExceeded(_)) && error.to_string().contains("fewer nets"), "{error}");
+}
+
 /// Unknown nets, missing limits and stale revisions are refused before anything changes.
 #[test]
 fn malformed_requests_are_refused() {
