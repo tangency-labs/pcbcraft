@@ -168,6 +168,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Variants(_) => ("variants", Some("Assembly variants"), fixed(dialog_target!("variants", "close"))),
         Dialog::Bom(_) => ("bom", Some("Bill of materials"), fixed(dialog_target!("bom", "close"))),
         Dialog::Statistics(_) => ("statistics", Some("Board statistics"), fixed(dialog_target!("statistics", "close"))),
+        Dialog::Mass(_) => ("mass", Some("Board mass"), fixed(dialog_target!("mass", "close"))),
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
         Dialog::ViaZoneNet(_) => (VIA_ZONE_NET, None, None),
         Dialog::CommandSearch(_) => (COMMAND_SEARCH, Some("Search commands"), None),
@@ -378,6 +379,7 @@ mod tests {
             | Dialog::Variants(_)
             | Dialog::Bom(_)
             | Dialog::Statistics(_)
+            | Dialog::Mass(_)
             | Dialog::NoConnects(_)
             | Dialog::Sheet(_)
             | Dialog::Text(_)

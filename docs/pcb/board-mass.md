@@ -1,8 +1,10 @@
 # Board mass
 
-`pcb.board_mass` estimates what a board weighs before it is built: the bare
-board, every part and the assembled board. It changes nothing in the project
-and works headless and in the live editor.
+**Analyze → Reports → Mass** in PCB Layout estimates what a board weighs before
+it is built: the total, the laminate, the copper of each layer and every part.
+Parts without a mass come first, then the heaviest. Click a part to close the
+window and frame it on the board. With assembly variants in the project,
+**Build** chooses which one to weigh.
 
 ## Enter the mass of a part
 
@@ -16,6 +18,9 @@ substitutes another part, the Base part's mass is not used: override **Mass** fo
 that part too.
 
 ## Command
+
+`pcb.board_mass` returns the same figures without changing the project. It works
+headless and in the live editor.
 
 | Parameter | Meaning |
 | --- | --- |

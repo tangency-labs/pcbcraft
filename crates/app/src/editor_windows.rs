@@ -751,8 +751,13 @@ impl PcbApp {
             self.begin_project_close(ctx);
             return;
         }
-        let statistics = matches!(&self.dialog, Dialog::Statistics(report) if self.views.owner(report.view) == Some(host));
-        let close_dialog = statistics || self.rule_dialog_host() == Some(host) || self.render_browse_host() == Some(host);
+        let report = match &self.dialog {
+            Dialog::Statistics(report) => Some(report.view),
+            Dialog::Mass(report) => Some(report.view),
+            _ => None,
+        };
+        let report = report.is_some_and(|view| self.views.owner(view) == Some(host));
+        let close_dialog = report || self.rule_dialog_host() == Some(host) || self.render_browse_host() == Some(host);
         let next = if host == self.views.main { self.views.hosts.keys().copied().find(|id| *id != host) } else { Some(self.views.main) };
         if let Some(next) = next {
             self.bind_editor_host(next);

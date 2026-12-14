@@ -9,7 +9,7 @@ use super::{
     layer_copper::{joined, layer_copper},
     setup::Stratum,
     statistics::Figure,
-    view::BoardView,
+    view::{BoardTarget, BoardView},
 };
 use crate::{CommandError, Session, part_instances::PartInstance};
 use serde::Serialize;
@@ -237,16 +237,33 @@ impl Session {
     /// Answer [`BOARD_MASS`] without changing revision, history or saved bytes. An unknown board or
     /// variant is refused. Figures that cannot be derived carry their reason.
     pub(crate) fn board_mass_query(&self, params: &Value) -> Result<Value, CommandError> {
-        let project = self.open_project()?;
-        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let view = project.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
-        let variant = project.selected_variant(params)?;
+        let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
         let density = params.get("laminate_density_kg_m3").and_then(Value::as_i64).unwrap_or(LAMINATE_DENSITY_KG_M3);
-        let mut mass = serde_json::to_value(view.mass(variant, density)?).map_err(|error| CommandError::Unavailable(error.to_string()))?;
+        let (mass, variant) = self.weigh(target, params, density)?;
+        let mut mass = serde_json::to_value(mass).map_err(|error| CommandError::Unavailable(error.to_string()))?;
         mass["version"] = json!(REPORT_VERSION);
         mass["board"] = json!(target.board);
-        mass["variant"] = json!(variant.map(|variant| variant.id));
+        mass["variant"] = json!(variant);
         Ok(json!({"revision": self.revision(), "mass": mass}))
+    }
+
+    /// Estimate the mass of one board as `variant` builds it, or as Base does, with the default
+    /// laminate density.
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::Unavailable`] when no project is open or the variant has entries for removed
+    /// parts, and [`CommandError::NotFound`] for an unknown board or variant.
+    pub fn board_mass(&self, target: BoardTarget, variant: Option<Uuid>) -> Result<Mass, CommandError> {
+        self.weigh(target, &json!({"variant": variant}), LAMINATE_DENSITY_KG_M3).map(|(mass, _)| mass)
+    }
+
+    /// The estimate for the variant `params` selects, with that variant's ID.
+    fn weigh(&self, target: BoardTarget, params: &Value, density: i64) -> Result<(Mass, Option<Uuid>), CommandError> {
+        let project = self.open_project()?;
+        let view = project.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
+        let variant = project.selected_variant(params)?;
+        Ok((view.mass(variant, density)?, variant.map(|variant| variant.id)))
     }
 }
 
