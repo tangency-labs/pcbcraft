@@ -227,11 +227,16 @@ fn picker(ui: &mut egui::Ui, view: ViewId, current: Size, presets: &Presets, uni
 
 impl PcbApp {
     /// Dropdowns select upcoming geometry only. Their presets remain separate from board setup.
+    /// While Route › Pair is armed, the pair's own fields take the place of the track and via
+    /// sizes, which that tool does not use.
     pub(super) fn board_size_controls(&mut self, ui: &mut egui::Ui, enabled: bool, compact: bool) {
         if let Some(project) = self.views.active.snapshot(&self.session)
             && let Some(board) = self.views.active.board.target.and_then(|target| project.board_view(target))
         {
             self.views.active.board.tracks.sync_rules(board);
+        }
+        if self.views.active.board.tracks.pair.tool {
+            return self.pair_size_controls(ui, compact);
         }
         let unit = self.preferences.units;
         let width = Size::Width(self.views.active.board.tracks.width_nm);

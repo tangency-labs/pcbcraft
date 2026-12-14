@@ -107,6 +107,27 @@ fn pcb_ribbon_keeps_commands_and_fields_reachable() {
     }
 }
 
+/// Route › Pair's width, gap and corner radius take the place of the track and via sizes, and all
+/// three stay on screen at a narrow width.
+#[test]
+fn pair_fields_stay_on_screen_at_every_width() {
+    for width in [1600., 1280., 700.] {
+        let mut h = crate::tests::fill_harness();
+        h.set_size(egui::vec2(width, 850.));
+        let ctx = h.ctx.clone();
+        h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        h.state_mut().automation.observing = true;
+        h.run();
+        click_handle(&mut h, "tab:Layout");
+        click_handle(&mut h, "toolbar:Route:Pair");
+        assert!(h.state().views.active.board.tracks.pair.tool);
+        let view = h.state().views.active.id().0;
+        let fields = listed(&mut h, &format!("routing_size:{view}:"));
+        let names: Vec<_> = fields.visible.iter().map(|(name, _)| name.clone()).collect();
+        assert_eq!(names, ["pair_width", "pair_gap", "pair_radius"].map(|kind| format!("routing_size:{view}:{kind}")), "at {width}");
+    }
+}
+
 /// Radius routing and its radius/sweep fields remain reachable through named input in both
 /// themes, including the narrow ribbon's folded action menu.
 #[test]

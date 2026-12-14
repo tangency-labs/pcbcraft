@@ -672,7 +672,8 @@ pointer position or revision is not drawn as current, and an edit from another c
 draft. The right-click menu offers **Finish pair**, **Remove last vertex**, **Switch layer**
 (the via pair at the menu's opening point), **Flip pair posture** and **Cancel**.
 
-**Pair width** and **Pair gap** appear in the ribbon while the tool is armed. At each start they
+**Pair width** and **Pair gap** take the place of the track and via sizes in the ribbon while the
+tool is armed. At each start they
 take the wider class track width and the larger class clearance of the two start pads, otherwise
 the board's preferred track width and clearance; a typed value is kept for this view until the
 board or its rules change. There is no pair width or gap rule yet (#302). **Corner radius** next
