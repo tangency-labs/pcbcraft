@@ -21,7 +21,7 @@ pub use outline::Edge;
 pub use process::{PadProcess, ProcessClearances};
 pub use routing::{Route, RouteGeometry};
 pub use stackup::{StackLayer, Stackup};
-pub use zones::{CachedFill, PourKeepout, Zone, ZoneConnection};
+pub use zones::{CachedFill, PourKeepout, Zone, ZoneConnection, ZoneHatch};
 
 const MAX_BYTES: usize = 32 << 20;
 const MAX_FOOTPRINTS: usize = 4096;

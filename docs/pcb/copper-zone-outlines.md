@@ -130,9 +130,12 @@ wider copper and inside corners are unchanged. Thermal spokes narrower than the
 minimum width are removed as well, so keep the spoke width at least as large.
 Copper exactly as wide as the minimum width is kept; at an odd width in
 nanometres, copper 1 nm narrower is kept too. Where such copper leaves
-the geometry kernel too thin a core to work with, that island is trimmed with a
-radius up to 3 µm smaller, so copper up to 6 µm narrower than the width can
-also stay there.
+the geometry kernel too thin a core to work with, that part of the island is
+trimmed with a radius up to 3 µm smaller, so copper up to 6 µm narrower than
+the width can also stay there. Holes far enough apart not to
+affect each other are handled separately, so a large island with many holes can
+be trimmed as long as each part is within the geometry kernel's limits. An
+island that cannot be divided this way is trimmed as a whole, under the same limits.
 A thermal zone whose minimum width exceeds its spoke width is still accepted,
 but Properties shows a warning beside the field and fill inspection lists it
 under the zone's `warnings` with reason `min_width_exceeds_spoke_width`. The
@@ -143,6 +146,31 @@ radius (above), a spoke up to 6 µm narrower than the width can remain.
 A zone on several copper layers applies its minimum width to each layer's fill
 separately, so a neck on any of its layers is removed there.
 The default of 0 leaves existing fills unchanged.
+
+### Hatched fill
+
+**Fill** in zone Properties is **Solid** by default. **Hatched** fills the zone with a grid of lines,
+as flexible circuits and touch sensors need. Two sets of parallel lines cross at right angles and
+leave square openings:
+
+- **Hatch line width** is the width of each line. It cannot be below the board's minimum track width
+  or the zone's own **Minimum width**.
+- **Hatch gap** is the side of one opening.
+- **Hatch angle** turns the grid counterclockwise, from 0 to under 90 degrees.
+
+A solid border one line wide follows the edge of the zone and every clearance in it, and surrounds the
+zone's own pads and vias, so no line ends free. An opening that a border leaves with less than 15% of
+its area is filled. Hatching only removes copper from a finished solid fill and never divides an
+island, so the same pads and vias stay connected. The grid starts at the board's zero point, so
+neighbouring zones with the same settings line up. Other zones treat a hatched zone as its solid
+outline and do not pour into the openings.
+
+DRC, connectivity, the 3D view and the Gerber files use the hatched copper. Minimum island areas count
+the copper left after hatching. One island can have up to 6000 openings; a finer grid is refused
+with a message that names the limit. The [reference copper check](reference-copper-check.md) does not
+judge a hatched zone, and the [impedance estimate](impedance.md) gives no value for a track over one. The
+[voltage drop analysis](voltage-drop.md) joins everything on an island without resistance, which is
+less accurate for a grid than for solid copper.
 
 ### Island removal
 
@@ -319,7 +347,8 @@ Options contain `priority`, optional `clearance_nm`, `thermal_gap_nm`,
 `spoke_width_nm`, `connection` (`thermal`, `solid`, `none`),
 `min_island_area_nm2`, optional `remove_unconnected_islands` and optional
 `min_unconnected_island_area_nm2` (0 to 10^18 nm², 0 meaning off) and optional
-`min_width_nm` (0, or 10000–10000000 nm). The commands refuse a nonzero
+`min_width_nm` (0, or 10000–10000000 nm) and optional `hatch` (`line_width_nm` and `gap_nm`,
+each 10000–10000000 nm, and optional `angle_mdeg`, 0 to 89999). The commands refuse a nonzero
 `min_unconnected_island_area_nm2` together with
 `remove_unconnected_islands: true`. Omitted options on creation use priority 0,
 inherited clearance, 0.3 mm gap/spoke width, thermal connections, zero minimum

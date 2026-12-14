@@ -104,6 +104,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::circular_guide::INSPECT_GUIDES
             | board::replication::MATCH_BLOCK_TARGETS
             | board::region::INSPECT_REGION
+            | board::matching_objects::FIND_MATCHING
             | board::via_nets::INSPECT_VIA_CONTACTS
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
@@ -127,12 +128,14 @@ pub fn is_read_command(id: &str) -> bool {
             | crate::INSPECT_VARIANTS
             | crate::BOM
             | crate::EXPORT_BOM
+            | crate::COMPARE_BOM
             | net_classes::INSPECT
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES
             | nets::intent::INSPECT
             | nets::SHEET_OVERVIEW
+            | crate::page_references::LIST
             | crate::net_labels::bus::INSPECT
             | crate::buses::INSPECT
             | crate::schematic::sheet_inspect::INSPECT_SHEET

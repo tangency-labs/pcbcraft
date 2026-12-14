@@ -681,11 +681,13 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::nets::FIND_CLASS_CANDIDATES
                 | pcbcraft_engine::nets::intent::INSPECT
                 | pcbcraft_engine::nets::SHEET_OVERVIEW
+                | pcbcraft_engine::page_references::LIST
                 | pcbcraft_engine::nets::INSPECT_APPEARANCE
                 | pcbcraft_engine::board::class_rules::ROUTE_RULES
                 | pcbcraft_engine::board::replication::MATCH_BLOCK_TARGETS
                 | pcbcraft_engine::board::power::TRACK_CAPACITY
                 | pcbcraft_engine::board::region::INSPECT_REGION
+                | pcbcraft_engine::board::matching_objects::FIND_MATCHING
                 | pcbcraft_engine::board::power::VOLTAGE_DROP
                 | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
                 | pcbcraft_engine::board::route_length::MEASURE_ROUTES

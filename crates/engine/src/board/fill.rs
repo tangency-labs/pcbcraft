@@ -21,6 +21,7 @@ mod arcs;
 mod cache;
 pub(in crate::board) mod coverage;
 mod cuts;
+mod hatch;
 pub(crate) mod inspect;
 pub(crate) mod reference;
 mod templates;
@@ -180,6 +181,22 @@ fn region(contour: &Contour, margin: i64) -> Result<Regions, String> {
     contour.planar_region(|p| [p.x_nm, p.y_nm], margin).map_err(|e| e.to_string())
 }
 
+/// Offset a board or pour outline that new copper is cut back from, with lines and arcs where
+/// possible: the cut becomes part of the pour's own outline, and a free-form curve in it would
+/// stop a later minimum-width pass or export. Where the kernel refuses the exact distance, the
+/// cut is up to [`OPENING_RETRIES`] steps of [`OPENING_RETRY_STEP_NM`] farther away, never
+/// nearer. Keeps the free-form outline when there is no line and arc form at all, so that the
+/// pour itself still fills.
+///
+/// # Errors
+/// Returns the kernel's message when it cannot offset the outline at all.
+fn keep_away(outline: &Regions, distance_nm: i64) -> Result<Regions, String> {
+    let farther = |step: i64| distance_nm + distance_nm.signum() * step * OPENING_RETRY_STEP_NM;
+    (0..=OPENING_RETRIES)
+        .find_map(|step| outline.offset_line_arc(farther(step)).ok())
+        .map_or_else(|| outline.offset(distance_nm).map_err(|error| error.to_string()), Ok)
+}
+
 /// Test the actual copper boundary, including a circular track's authored end cap.
 pub(super) fn intersects_copper(island: &Regions, contour: &Contour, margin: i64) -> Result<bool, String> {
     if let Some(arc) = contour.arc_geometry() {
@@ -330,9 +347,15 @@ fn layer_message(view: BoardView<'_>, zone: &Zone, layer: Uuid, message: String)
     format!("{name}: {message}")
 }
 
+/// The outlines of hatched fills before their openings were cut, by zone and layer.
+type Solids = BTreeMap<(Uuid, Uuid), Vec<Regions>>;
+
 struct ZoneSources<'a> {
     objects: &'a [Obstacle],
-    footprint_keepouts: &'a [PourKeepout],
+    /// Pour exclusions on placed footprints, each with the nets it lets through.
+    footprint_keepouts: &'a [(PourKeepout, BTreeSet<Uuid>)],
+    /// Other zones keep clear of a hatched zone as a whole and never pour into its openings.
+    solids: &'a Solids,
 }
 
 /// Generate one zone on one of its copper layers, `(zone, layer)`, against an immutable board
@@ -340,7 +363,8 @@ struct ZoneSources<'a> {
 /// part. Equal-priority foreign outlines receive mutual clearance, avoiding a UUID-order winner.
 /// An island below `min_island_area_nm2` is removed whatever it touches. Otherwise an island
 /// with no same-net contact is removed when the zone removes unconnected islands or when it is
-/// below `min_unconnected_island_area_nm2`.
+/// below `min_unconnected_island_area_nm2`. A hatched zone's openings are cut before contacts and
+/// areas are taken; the islands as they were before that are returned beside the fill.
 fn zone_fill(
     view: BoardView<'_>,
     (zone, layer): (&Zone, Uuid),
@@ -349,15 +373,16 @@ fn zone_fill(
     fill: &mut Fill,
     memo: &Memo,
     canceled: Option<&AtomicBool>,
-) -> Result<ZoneFill, String> {
-    let ZoneSources { objects, footprint_keepouts } = *sources;
+) -> Result<(ZoneFill, Vec<Regions>), String> {
+    let ZoneSources { objects, footprint_keepouts, solids } = *sources;
     let rules = view.effective_rules().values;
     let clearance = zone.options.clearance_nm.unwrap_or(rules.clearance_nm).max(rules.clearance_nm) + CLEARANCE_RESERVE_NM;
     let outline = zone_material(zone)?;
     let base = clip(&outline, inset, Operation::Intersection).map_err(|err| format!("clip zone to board: {err}"))?;
     let bounds = base.bounds_nm();
     let mut cuts = Vec::new();
-    for keepout in view.pour_keepouts().iter().chain(footprint_keepouts).filter(|area| area.layers.contains(&layer)) {
+    let excluded = footprint_keepouts.iter().filter(|(_, allowed)| !allowed.contains(&zone.net)).map(|(area, _)| area);
+    for keepout in view.pour_keepouts().iter().chain(excluded).filter(|area| area.layers.contains(&layer)) {
         check_cancel(canceled)?;
         let region = super::zones::material(&keepout.points, &keepout.holes).map_err(|e| format!("{}: {e}", keepout.name))?;
         if bounds.zip(region.bounds_nm()).is_some_and(|(stock, exclusion)| near(stock, exclusion, cuts::BOUND_RESERVE_NM)) {
@@ -385,15 +410,17 @@ fn zone_fill(
     // Equal-priority foreign outlines already reserve their full clearance below.
     let peer_ids: std::collections::BTreeSet<_> = peers.iter().map(|z| z.id).collect();
     for other in fill.zones.iter().filter(|other| other.layer == layer && other.net != zone.net && !peer_ids.contains(&other.id)) {
-        for island in &other.islands {
+        let solid = solids.get(&(other.id, layer)).map(Vec::as_slice).unwrap_or_default();
+        let filled = other.islands.iter().map(|island| &island.region).filter(|_| solid.is_empty());
+        for region in solid.iter().chain(filled) {
             check_cancel(canceled)?;
             let margin = clearance.max(other.clearance_nm);
-            if let (Some(base), Some(foreign)) = (bounds, island.region.bounds_nm())
+            if let (Some(base), Some(foreign)) = (bounds, region.bounds_nm())
                 && !near(base, foreign, margin as f64 + cuts::BOUND_RESERVE_NM)
             {
                 continue;
             }
-            let expanded = island.region.offset(margin).map_err(|e| format!("expanding zone {} for clearance: {e}", other.id))?;
+            let expanded = keep_away(region, margin).map_err(|e| format!("expanding zone {} for clearance: {e}", other.id))?;
             cuts::add_plane(&mut cuts, expanded, canceled)?;
         }
     }
@@ -401,7 +428,7 @@ fn zone_fill(
         check_cancel(canceled)?;
         let polygon = zone_material(other)?;
         let pair_clearance = clearance.max(other.options.clearance_nm.unwrap_or(rules.clearance_nm) + CLEARANCE_RESERVE_NM);
-        cuts.push(Keepout::plane(polygon.offset(pair_clearance).map_err(|e| e.to_string())?));
+        cuts.push(Keepout::plane(keep_away(&polygon, pair_clearance)?));
     }
     check_cancel(canceled)?;
     let mut thermals = Vec::new();
@@ -452,8 +479,24 @@ fn zone_fill(
     result.dropped += narrow.len();
     result.removed.extend(narrow);
     let mut removed_pad_contacts = BTreeSet::new();
+    let mut solid = Vec::new();
     for island in islands {
         check_cancel(canceled)?;
+        let island = match zone.options.hatch {
+            Some(setting) => {
+                let own: Vec<_> = objects
+                    .iter()
+                    .filter(|o| {
+                        o.net == Some(zone.net) && o.object.layers.contains(&layer) && matches!(o.object.kind, ObjectKind::Pad | ObjectKind::Via)
+                    })
+                    .map(|o| &o.object.contour)
+                    .collect();
+                let hatched = hatch::cut(&island, setting, &own, canceled)?;
+                solid.push(island);
+                hatched
+            }
+            None => island,
+        };
         let mut contacts = Vec::new();
         let bounds = island.bounds_nm().ok_or("Retained island has no bounds.")?;
         // Foreign and unknown copper were removed with positive clearance before the
@@ -510,7 +553,7 @@ fn zone_fill(
         }
         starved_thermals(view, (zone, layer), pads.into_iter().map(|index| &objects[index]).zip(spokes), fill);
     }
-    Ok(result)
+    Ok((result, solid))
 }
 
 /// How much smaller each retry of a degenerate opening in [`open_to_width`] makes the radius.
@@ -547,13 +590,9 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
     let mut kept = Vec::new();
     let mut removed = Vec::new();
     for island in material.islands() {
-        let mut attempt = 0;
-        let opened = loop {
-            match open_island(&island, radius - attempt * OPENING_RETRY_STEP_NM, canceled) {
-                Ok(opened) => break opened,
-                Err(error) if error.retry && attempt < OPENING_RETRIES => attempt += 1,
-                Err(error) => return Err(error.message),
-            }
+        let opened = match open_in_parts(&island, radius, canceled)? {
+            Some(opened) => opened,
+            None => with_smaller_radii(radius, |radius| open_island(&island, radius, canceled))?,
         };
         if opened.is_empty() {
             let area_nm2 = island.area().map_err(|e| e.to_string())?.value_nm2;
@@ -564,6 +603,48 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
         }
     }
     Ok((kept, removed))
+}
+
+/// How far apart, beyond twice the radius, parts of an island must be to be opened separately.
+const PART_RESERVE_NM: i64 = 1_000;
+
+/// Open the outline of an island and each group of nearby holes on their own, and put the
+/// results together. A hole changes the opening only within twice the radius, so the result is
+/// that of the whole island, while no step has to hold all of its edges. `None` means that the
+/// island has no separate parts, or that one of them failed: the caller opens it whole, and a
+/// failure then names the problem of the whole island.
+///
+/// # Errors
+/// Returns cancellation only.
+fn open_in_parts(island: &Regions, radius: i64, canceled: Option<&AtomicBool>) -> Result<Option<Regions>, String> {
+    let Ok((stock, groups)) = island.separate_holes(2 * radius + PART_RESERVE_NM) else { return Ok(None) };
+    if groups.is_empty() {
+        return Ok(None);
+    }
+    let mut closed = Vec::with_capacity(groups.len());
+    for group in groups {
+        match with_smaller_radii(radius, |radius| close_holes(&group, radius, canceled)) {
+            Ok(holes) => closed.push(holes),
+            Err(_) => return check_cancel(canceled).map(|()| None),
+        }
+    }
+    match with_smaller_radii(radius, |radius| open_island(&stock, radius, canceled)) {
+        Ok(opened) if !opened.is_empty() => Ok(opened.subtract_independent_enclosed(&closed).ok().flatten()),
+        _ => check_cancel(canceled).map(|()| None),
+    }
+}
+
+/// Try an opening at `radius`, then at [`OPENING_RETRIES`] radii each
+/// [`OPENING_RETRY_STEP_NM`] smaller while the kernel refuses it.
+fn with_smaller_radii(radius: i64, open: impl Fn(i64) -> Result<Regions, OpeningError>) -> Result<Regions, String> {
+    let mut attempt = 0;
+    loop {
+        match open(radius - attempt * OPENING_RETRY_STEP_NM) {
+            Ok(opened) => return Ok(opened),
+            Err(error) if error.retry && attempt < OPENING_RETRIES => attempt += 1,
+            Err(error) => return Err(error.message),
+        }
+    }
 }
 
 /// Why [`open_island`] failed: cancellation is never retried, a kernel refusal may be.
@@ -588,6 +669,22 @@ fn open_island(island: &Regions, radius: i64, canceled: Option<&AtomicBool>) -> 
     check_cancel(canceled).map_err(cancel)?;
     let grown = core.offset_line_arc(radius).map_err(|e| kernel(e.to_string()))?;
     clip(&grown, island, Operation::Intersection).map_err(kernel)
+}
+
+/// Fill the copper between these holes that is narrower than twice the radius: grow them, shrink
+/// them back, and keep all of the original holes. This is [`open_island`] seen from the holes.
+///
+/// # Errors
+/// Returns cancellation, or a kernel refusal marked as retryable.
+fn close_holes(holes: &Regions, radius: i64, canceled: Option<&AtomicBool>) -> Result<Regions, OpeningError> {
+    check_cancel(canceled).map_err(|message| OpeningError { message, retry: false })?;
+    if holes.is_convex() {
+        return Ok(holes.clone());
+    }
+    let kernel = |message: String| OpeningError { message, retry: true };
+    let grown = holes.offset_line_arc(radius).map_err(|e| kernel(e.to_string()))?;
+    let closed = grown.offset_line_arc(-radius).map_err(|e| kernel(e.to_string()))?;
+    clip(&closed, holes, Operation::Union).map_err(kernel)
 }
 
 /// Report each pad that some but too few spokes reach. A pad that no spoke reaches gets no
@@ -640,9 +737,18 @@ pub(in crate::board) fn compute_cancellable(
         return Ok(Arc::new(fill));
     }
     use super::footprint_rule_area::Restriction;
-    let footprint_keepouts: Vec<_> =
-        super::footprint_rule_area::placed(view, |area| area.disallow.contains(&Restriction::Pours))?.into_iter().map(|placed| placed.area).collect();
-    let sources = ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts };
+    let areas = super::footprint_rule_area::placed(view, |area| area.disallow.contains(&Restriction::Pours))?;
+    // Zones carry persistent nets, so an area's pad nets are matched in that form. A pad whose
+    // persistent net is missing or ambiguous lets no zone through.
+    let persistent = if areas.iter().any(|placed| !placed.exception.nets().is_empty()) { persistent_memberships(view)? } else { BTreeMap::new() };
+    let footprint_keepouts: Vec<_> = areas
+        .into_iter()
+        .map(|placed| {
+            let allowed: BTreeSet<_> = placed.exception.nets().iter().filter_map(|net| persistent.get(net).copied().flatten()).collect();
+            (placed.area, allowed)
+        })
+        .collect();
+    let mut solids = Solids::new();
     let board = board_region(view)?;
     let inset = std::cell::OnceCell::new();
     let memo = view.project().zone_geometry_memo();
@@ -664,16 +770,20 @@ pub(in crate::board) fn compute_cancellable(
             let inset = inset
                 .get_or_init(|| {
                     let edge = view.effective_rules().values.edge_clearance_nm + CLEARANCE_RESERVE_NM;
-                    board.offset(-edge).map_err(|e| e.to_string())
+                    keep_away(&board, -edge)
                 })
                 .as_ref()
                 .map_err(Clone::clone)?;
             // Each layer is an independent fill of the shared outline; a later layer sees the
             // earlier layers only through `fill.zones`, which `zone_fill` filters by layer.
             for &layer in &zone.layers {
-                let result = zone_fill(view, (zone, layer), inset, &sources, &mut fill, &memo, canceled).map_err(|err| {
+                let sources = ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts, solids: &solids };
+                let (result, solid) = zone_fill(view, (zone, layer), inset, &sources, &mut fill, &memo, canceled).map_err(|err| {
                     if zone.layers.len() > 1 { format!("Zone {} on layer {layer}: {err}", zone.id) } else { format!("Zone {}: {err}", zone.id) }
                 })?;
+                if !solid.is_empty() {
+                    solids.insert((zone.id, layer), solid);
+                }
                 fill.zones.push(result);
             }
         }

@@ -31,9 +31,15 @@ struct PadNet {
 /// left pair of footprints and the second the right pair. Returns the session and the nets in
 /// that order.
 fn two_nets() -> (Session, Vec<PadNet>) {
+    pad_nets(2)
+}
+
+/// `2 * count` placed resistors in a row on a two-layer board, each neighbouring pair joined by
+/// one two-pad net. Returns the session and the nets from left to right.
+fn pad_nets(count: usize) -> (Session, Vec<PadNet>) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
-    for index in 0..4 {
+    for index in 0..count * 2 {
         session.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     }
     let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
@@ -54,7 +60,7 @@ fn two_nets() -> (Session, Vec<PadNet>) {
             )
             .unwrap();
     }
-    for pair in [[0, 1], [2, 3]] {
+    for pair in (0..count).map(|index| [2 * index, 2 * index + 1]) {
         session
             .apply(
                 CONNECT_PINS,
@@ -98,7 +104,7 @@ fn two_nets() -> (Session, Vec<PadNet>) {
         })
         .collect();
     nets.sort_by_key(|net| net.ends[0].x_nm);
-    assert_eq!(nets.len(), 2, "the fixture has two two-pad nets");
+    assert_eq!(nets.len(), count, "the fixture has {count} two-pad nets");
     (session, nets)
 }
 
@@ -296,6 +302,7 @@ fn absolute_mismatch_is_proven_without_every_member() {
         with_vias_nm: length_nm,
         stubs: 0,
         series_parts: Vec::new(),
+        pair: None,
     };
     let group = MatchingGroup {
         id: Uuid::from_u128(9),
@@ -303,6 +310,7 @@ fn absolute_mismatch_is_proven_without_every_member() {
         members: nets.iter().map(|net| Member::Net { net: *net }).collect(),
         reference: None,
         tolerance: Tolerance::Absolute { length_nm: 100 },
+        max_pair_skew_nm: None,
     };
     let lengths = |second: i64| {
         BTreeMap::from([
@@ -449,6 +457,19 @@ fn path_members_save_under_their_own_board_format() {
 
     session.apply(crate::SET_RULES, &json!({"board":target,"rules":null,"expected_revision":session.revision()})).unwrap();
     assert_eq!(bytes(&session), grouped);
+
+    // A code selects format 91, which carries the path members too.
+    let silk = view(&session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Silkscreen).unwrap().id;
+    let code = json!({"layer":silk,"points":[{"x_nm":0,"y_nm":0}],"closed":false,
+        "code":{"symbology":"qr","content":"A1","module_nm":300_000},"expected_revision":session.revision()});
+    session.apply(crate::ADD_DRAWING, &code).unwrap();
+    let coded = bytes(&session);
+    assert!(String::from_utf8_lossy(&coded[&board(&coded)]).contains("\"format\": \"pcbcraft-board/91\""));
+    let reopened = decode_documents(&coded).unwrap();
+    assert!(crate::board::matching_groups::has_path_members(&reopened.board.matching_groups));
+    assert_eq!(encode_documents(reopened).unwrap(), coded);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(bytes(&session), grouped);
     session.execute(REMOVE, &json!({"group":created["matching_group"]["id"],"expected_revision":session.revision()})).unwrap();
     assert_eq!(bytes(&session), plain);
 }
@@ -518,6 +539,155 @@ fn path_members_are_validated_when_added() {
         assert_eq!(reason(&error), Value::Null, "a shape error names no rule: {error}");
     }
     assert_eq!(session.revision(), revision);
+}
+
+/// Make a differential pair of two nets through `nets.create_pair` and return its UUID.
+fn make_pair(session: &mut Session, positive: Uuid, negative: Uuid) -> Uuid {
+    let pair = crate::nets::new_pair_id().unwrap();
+    session
+        .apply(
+            crate::nets::CREATE_PAIR,
+            &json!({"pair":pair,"name":"USB_D","positive":positive,"negative":negative,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    pair
+}
+
+/// A pair member is the mean of its two routed sides, with its signed skew beside it, and is
+/// compared against a net member under the group's reference rule. The report lists both
+/// sides with their nets and lengths.
+#[test]
+fn pair_member_is_the_mean_of_its_sides_with_skew() {
+    let (mut session, nets) = pad_nets(3);
+    let positive = route(&mut session, &nets[0], 3_000_000);
+    let negative = route(&mut session, &nets[1], 3_300_000);
+    let single = route(&mut session, &nets[2], 3_000_000);
+    assert_eq!(negative - positive, 600_000, "the negative side rises 0.3 mm higher");
+    let pair = make_pair(&mut session, nets[0].net, nets[1].net);
+    let pair_member = json!({"kind":"pair","pair":pair});
+    let reply = session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"USB","members":[{"kind":"net","net":nets[2].net},pair_member],
+            "reference":{"kind":"net","net":nets[2].net},"tolerance":{"kind":"relative_to_reference","length_nm":500_000}}),
+        )
+        .unwrap();
+    let group = reply["matching_group"]["id"].clone();
+    assert_eq!(reply["matching_group"]["members"][1], pair_member, "pairs sort after nets");
+
+    let evaluated = &session.execute(REPORT, &json!({"group":group})).unwrap()["matching_group_report"]["groups"][0];
+    let rows = evaluated["members"].as_array().unwrap();
+    let pair_row = rows.iter().find(|row| row["member"] == pair_member).unwrap();
+    let mean = (positive + negative) / 2;
+    assert_eq!(pair_row["status"], "measured", "{pair_row:#}");
+    assert_eq!(pair_row["length_nm"], mean);
+    assert_eq!(pair_row["with_vias_nm"], mean);
+    assert_eq!(pair_row["deviation_nm"], mean - single);
+    assert_eq!(mean - single, 300_000);
+    assert_eq!(pair_row["within_tolerance"], true);
+    assert_eq!(pair_row["pads"].as_array().unwrap().len(), 4);
+    let detail = &pair_row["pair"];
+    assert_eq!(detail["name"], "USB_D");
+    assert_eq!(detail["skew_nm"], positive - negative);
+    assert_eq!(detail["positive"]["net"], json!(nets[0].net));
+    assert_eq!(detail["positive"]["length_nm"], positive);
+    assert_eq!(detail["negative"]["net"], json!(nets[1].net));
+    assert_eq!(detail["negative"]["length_nm"], negative);
+    let net_row = rows.iter().find(|row| row["member"]["kind"] == "net").unwrap();
+    assert_eq!(net_row["pair"], Value::Null);
+    assert_eq!(net_row["length_nm"], single);
+    assert_eq!(evaluated["status"], "pass", "the skew is reported, not compared: {evaluated:#}");
+
+    // The same lengths fail once the tolerance is tighter than the pair's deviation.
+    session
+        .execute(
+            crate::board::matching_groups::UPDATE,
+            &json!({"expected_revision":session.revision(),"group":group,"name":"USB","members":[{"kind":"net","net":nets[2].net},pair_member],
+            "reference":{"kind":"net","net":nets[2].net},"tolerance":{"kind":"relative_to_reference","length_nm":200_000}}),
+        )
+        .unwrap();
+    let evaluated = &session.execute(REPORT, &json!({"group":group})).unwrap()["matching_group_report"]["groups"][0];
+    assert_eq!(evaluated["status"], "fail", "{evaluated:#}");
+}
+
+/// A pair with one unrouted side has no member length and takes that side's status; a pair
+/// removed after it joined a group stays a member, reported as unavailable.
+#[test]
+fn pair_member_without_both_sides_is_not_measured() {
+    let (mut session, nets) = pad_nets(3);
+    route(&mut session, &nets[0], 3_000_000);
+    route(&mut session, &nets[2], 3_000_000);
+    let pair = make_pair(&mut session, nets[0].net, nets[1].net);
+    let pair_member = json!({"kind":"pair","pair":pair});
+    let reply = session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"USB","members":[{"kind":"net","net":nets[2].net},pair_member],
+            "tolerance":{"kind":"absolute","length_nm":500_000},"max_pair_skew_nm":100_000}),
+        )
+        .unwrap();
+    let group = reply["matching_group"]["id"].clone();
+    let report = |session: &mut Session| session.execute(REPORT, &json!({"group":group})).unwrap()["matching_group_report"]["groups"][0].clone();
+    let evaluated = report(&mut session);
+    let row = evaluated["members"].as_array().unwrap().iter().find(|row| row["member"] == pair_member).unwrap().clone();
+    assert_eq!(row["status"], "not_connected", "{row:#}");
+    assert_eq!(row["length_nm"], Value::Null);
+    assert_eq!(row["pair"]["skew_nm"], Value::Null);
+    assert_eq!(row["pair_skew"], json!({"limit_nm":100_000,"skew_nm":null,"within_limit":null}), "an unknown skew is not passed");
+    assert_eq!(row["failures"], json!([]));
+    assert_eq!(row["pair"]["positive"]["status"], "measured");
+    assert!(row["reasons"].as_array().unwrap().iter().all(|reason| reason.as_str().unwrap().starts_with("negative: ")), "{row:#}");
+    assert_eq!(evaluated["status"], "incomplete");
+
+    session.apply(crate::nets::REMOVE_PAIR, &json!({"pair":pair,"expected_revision":session.revision()})).unwrap();
+    let evaluated = report(&mut session);
+    let row = evaluated["members"].as_array().unwrap().iter().find(|row| row["member"] == pair_member).unwrap().clone();
+    assert_eq!(row["status"], "unavailable", "{row:#}");
+    let inspected = session.execute(crate::board::matching_groups::INSPECT, &json!({"group":group})).unwrap();
+    assert_eq!(inspected["matching_group"]["historical_members"], json!([pair_member]));
+}
+
+/// A group's pair skew limit fails a pair whose |skew| exceeds it, with `pair_skew` named apart
+/// from the length check, and passes one within it; without a limit the same skew passes.
+#[test]
+fn pair_skew_limit_fails_a_skewed_pair() {
+    let (mut session, nets) = pad_nets(3);
+    let positive = route(&mut session, &nets[0], 3_000_000);
+    let negative = route(&mut session, &nets[1], 3_300_000);
+    let single = route(&mut session, &nets[2], 3_150_000);
+    assert_eq!(negative - positive, 600_000);
+    let pair = make_pair(&mut session, nets[0].net, nets[1].net);
+    let pair_member = json!({"kind":"pair","pair":pair});
+    let params = |session: &Session, limit: Value| {
+        json!({"expected_revision":session.revision(),"name":"USB","members":[{"kind":"net","net":nets[2].net},pair_member],
+            "reference":{"kind":"net","net":nets[2].net},"tolerance":{"kind":"relative_to_reference","length_nm":100_000},
+            "max_pair_skew_nm":limit})
+    };
+    let group = session.execute(CREATE, &params(&session, Value::Null)).unwrap()["matching_group"]["id"].clone();
+    let report = |session: &mut Session| session.execute(REPORT, &json!({"group":group})).unwrap()["matching_group_report"]["groups"][0].clone();
+    let pair_row = |evaluated: &Value| evaluated["members"].as_array().unwrap().iter().find(|row| row["member"] == pair_member).unwrap().clone();
+
+    let unlimited = report(&mut session);
+    assert_eq!((positive + negative) / 2 - single, 0, "the mean matches the reference");
+    assert_eq!(unlimited["status"], "pass", "{unlimited:#}");
+    assert_eq!(unlimited["max_pair_skew_nm"], Value::Null);
+    assert_eq!(pair_row(&unlimited)["pair_skew"], Value::Null);
+    assert_eq!(pair_row(&unlimited)["failures"], json!([]));
+
+    for (limit, within, status) in [(600_000, true, "pass"), (700_000, true, "pass"), (599_999, false, "fail"), (500_000, false, "fail")] {
+        let mut update = params(&session, json!(limit));
+        update["group"] = group.clone();
+        session.execute(crate::board::matching_groups::UPDATE, &update).unwrap();
+        let evaluated = report(&mut session);
+        let row = pair_row(&evaluated);
+        assert_eq!(evaluated["status"], status, "{limit}: {evaluated:#}");
+        assert_eq!(evaluated["max_pair_skew_nm"], limit);
+        assert_eq!(row["within_tolerance"], true, "the length check is separate");
+        assert_eq!(row["pair_skew"], json!({"limit_nm":limit,"skew_nm":positive - negative,"within_limit":within}));
+        assert_eq!(row["failures"], if within { json!([]) } else { json!(["pair_skew"]) }, "{limit}");
+        let net_row = evaluated["members"].as_array().unwrap().iter().find(|row| row["member"]["kind"] == "net").unwrap().clone();
+        assert_eq!(net_row["pair_skew"], Value::Null, "net members have no skew check");
+    }
 }
 
 /// Adding paths chooses their series chains without reading copper, whatever the number of paths;

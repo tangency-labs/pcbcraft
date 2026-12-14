@@ -209,7 +209,10 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::ViaNet(_) => ("via_net", Some("Choose via net"), fixed("via_net_picker:cancel")),
         Dialog::Waive(_) => ("waive_finding", Some("Waive Finding"), fixed(dialog_target!("waive_finding", "cancel"))),
         Dialog::RoutingSize(edit) => ("routing_size", None, owned(edit.dismiss_target())),
+        Dialog::ViewPreset(edit) => ("view_preset", None, owned(edit.dismiss_target())),
+        Dialog::Code(_) => ("board_code", Some("New QR Code"), fixed(dialog_target!("board_code", "cancel"))),
         Dialog::OutlineCorners(edit) => ("outline_corners", Some("Chamfer Outline Corners"), owned(edit.dismiss_target())),
+        Dialog::SelectMatching(edit) => ("select_matching", Some("Select Matching"), owned(edit.dismiss_target())),
         Dialog::ArtworkImport(edit) => ("artwork_import", Some("Import Artwork"), owned(edit.dismiss_target())),
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
@@ -398,7 +401,10 @@ mod tests {
             | Dialog::ViaNet(_)
             | Dialog::RoutingSize(_)
             | Dialog::Waive(_)
+            | Dialog::ViewPreset(_)
             | Dialog::OutlineCorners(_)
+            | Dialog::SelectMatching(_)
+            | Dialog::Code(_)
             | Dialog::ArtworkImport(_)
             | Dialog::OutputSetup(_)
             | Dialog::BoardProperties(_)

@@ -187,6 +187,7 @@ impl Session {
             .map_err(|error| CommandError::InvalidParams(format!("Invalid zone options: {error}")))?
             .unwrap_or_default();
         let plan = PlaneZonePlan::on_board(view, layer, net, options)?;
+        super::zones::require_hatch_width(project, plan.options.hatch)?;
         let opening = self.history_root_revision();
         let expected_revision = self.revision();
         let bytes =

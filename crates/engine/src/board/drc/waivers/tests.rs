@@ -71,12 +71,12 @@ fn a_waived_finding_leaves_the_count_and_survives_reopen() {
 
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     let text = String::from_utf8(saved[&crate::persistence::test_board_path(&saved)].clone()).unwrap();
-    assert!(text.contains("pcbcraft-board/94") && text.contains("\"waivers\": [\n"), "{text}");
+    assert!(text.contains("pcbcraft-board/95") && text.contains("\"waivers\": [\n"), "{text}");
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.board.waivers, s.project().unwrap().board.waivers);
     assert_eq!(encode_documents(reopened).unwrap(), saved);
     for (from, to, refused) in [
-        ("pcbcraft-board/94", "pcbcraft-board/88", "waivers require board format pcbcraft-board/94"),
+        ("pcbcraft-board/95", "pcbcraft-board/88", "waivers require board format pcbcraft-board/95"),
         ("Agreed with the fabricator", " ", "a waiver needs a reason"),
         ("\"kind\":\"annular_ring\"", "\"kind\":\"no_outline\"", "this finding cannot be waived"),
     ] {

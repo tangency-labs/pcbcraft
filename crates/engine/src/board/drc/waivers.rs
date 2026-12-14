@@ -121,6 +121,7 @@ impl Kind {
             | Self::CourtyardOverlap
             | Self::SilkscreenClearance
             | Self::MaskSliver
+            | Self::ParallelRun
             | Self::RuleArea => true,
             Self::ZoneNetUnavailable
             | Self::ZoneFillUnavailable
@@ -133,7 +134,8 @@ impl Kind {
             | Self::NoOutline
             | Self::AmbiguousOutline
             | Self::SilkscreenUnavailable
-            | Self::MaskSliverUnavailable => false,
+            | Self::MaskSliverUnavailable
+            | Self::ParallelRunUnavailable => false,
         }
     }
 
@@ -152,6 +154,7 @@ impl Kind {
                 | Self::EdgeClearance
                 | Self::SilkscreenClearance
                 | Self::MaskSliver
+                | Self::ParallelRun
         )
     }
 
@@ -167,6 +170,7 @@ impl Kind {
                 | Self::NoOutline
                 | Self::SilkscreenUnavailable
                 | Self::MaskSliverUnavailable
+                | Self::ParallelRunUnavailable
         )
     }
 }

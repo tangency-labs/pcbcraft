@@ -455,7 +455,7 @@ fn stackup_layers(view: BoardView<'_>, topology: &Topology) -> Vec<(Uuid, String
 }
 
 /// The routed length of one matching-group member: a persistent net between its only two pads,
-/// or a signal path through series parts.
+/// a signal path through series parts, or a differential pair's two sides combined.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MemberLength {
     /// The net's board name, when it has one; `None` for a signal path.
@@ -474,12 +474,14 @@ pub(crate) struct MemberLength {
     pub stubs: usize,
     /// Footprint IDs of the series parts a signal path crosses, in walking order; empty for a net.
     pub series_parts: Vec<String>,
+    /// A pair member's name, skew and per-side measurements; `None` for a net or a path.
+    pub pair: Option<Value>,
 }
 
 impl MemberLength {
     /// A net that could not be measured, with its status and reasons.
     fn missing(name: Option<String>, status: &'static str, reasons: Vec<String>, pads: Vec<Value>) -> Self {
-        Self { name, status, reasons, pads, length_nm: None, with_vias_nm: None, stubs: 0, series_parts: Vec::new() }
+        Self { name, status, reasons, pads, length_nm: None, with_vias_nm: None, stubs: 0, series_parts: Vec::new(), pair: None }
     }
 }
 
@@ -551,6 +553,7 @@ pub(crate) fn measure_two_pad_net_in(
         with_vias_nm: path["with_vias_nm"].as_i64(),
         stubs: path["stub_total"].as_u64().unwrap_or(0) as usize,
         series_parts: Vec::new(),
+        pair: None,
     }
 }
 
@@ -600,6 +603,7 @@ pub(crate) fn measure_path_member(
         with_vias_nm: report["with_vias_nm"].as_i64(),
         stubs,
         series_parts,
+        pair: None,
     }
 }
 

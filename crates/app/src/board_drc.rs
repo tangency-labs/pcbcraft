@@ -151,6 +151,8 @@ pub(super) fn label(kind: Kind) -> &'static str {
         Kind::SilkscreenUnavailable => "Silkscreen check unavailable",
         Kind::MaskSliver => "Solder mask sliver",
         Kind::MaskSliverUnavailable => "Solder mask sliver check unavailable",
+        Kind::ParallelRun => "Parallel run",
+        Kind::ParallelRunUnavailable => "Parallel run check unavailable",
         Kind::RuleArea => "Rule area",
     }
 }

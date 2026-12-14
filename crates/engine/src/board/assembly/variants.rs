@@ -296,7 +296,8 @@ impl Variant {
 /// substitute's (absent when it names no manufacturer record), even where Base's text was
 /// edited, so the row never orders the Base part. New custom fields get fixed identities that
 /// skip every identity the part already holds, so the same variant always lists the same cells
-/// and never replaces a Base field.
+/// and never replaces a Base field. Base's alternate parts are approved for the Base part, not
+/// the substitute, so the substituted part lists none.
 ///
 /// The manufacturer and MPN fields the substitute does not list are removed before its library
 /// fields are added, so they make room under the 64-field limit for those fields.
@@ -306,6 +307,7 @@ impl Variant {
 /// value field validation refuses), so the substitution is refused rather than listed without
 /// that field.
 fn substitute_into(part: &mut PartInstance, substitute: &Selection) -> Result<(), String> {
+    part.alternates.clear();
     let record = substitute.manufacturer.as_ref();
     let ordering = [("manufacturer", record.map(|record| &record.manufacturer)), ("manufacturer_part_number", record.map(|record| &record.mpn))];
     for (id, value) in ordering {
