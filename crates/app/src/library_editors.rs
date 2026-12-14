@@ -107,6 +107,8 @@ struct Document {
     navigation_bar: Option<pcbcraft_chrome::canvas_navigation::BarLayout>,
     /// What the pane's window floats over it this frame (the Assistant), which the bar avoids.
     host_cards: Vec<egui::Rect>,
+    /// The pin the open Pin table points at.
+    pin_highlight: Option<canvas::PinHighlight>,
 }
 impl Editors {
     /// Published drawing identity is enough for used-by inspection and creating a part association.
@@ -403,13 +405,15 @@ impl Editors {
                 draft: None,
                 staged_pin_table: None,
                 camera,
-                collapsed: [false, false],
+                // A symbol's Pin table finds pins better than the Browser's list of objects (#1438).
+                collapsed: [kind == Kind::Symbol, false],
                 tool: canvas::Tool::Select,
                 ribbon_tab: 0,
                 error: None,
                 last_change: None,
                 navigation_bar: None,
                 host_cards: Vec::new(),
+                pin_highlight: None,
             },
         );
         self.next_id = id;
@@ -1078,6 +1082,8 @@ impl PcbApp {
         let publish_shortcut = self.keymap.display_or_empty(crate::keymap::FILE_SAVE);
         let undo_shortcut = self.keymap.display_or_empty(crate::keymap::EDIT_UNDO);
         let redo_shortcut = self.keymap.display_or_empty(crate::keymap::EDIT_REDO);
+        let draw_views = self.view_controls();
+        let mut strip = None;
         shell::app_bar(
             ui,
             title.as_ref().map(|(name, dirty)| (name.as_str(), *dirty)),
@@ -1182,9 +1188,13 @@ impl PcbApp {
                         });
                     pcbcraft_chrome::automation::publish(ui, &response.response, "definition_file:documents");
                 }
+                strip = draw_views(ui);
             },
             |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref(), &preferences_shortcut, &assistant_shortcut),
         );
+        if let Some(action) = strip {
+            self.strip_action(ui.ctx(), action);
+        }
         self.apply_utilities(&ctx, picked);
         // Like the project workspaces, Assistant focus withholds editing keys but not Preferences.
         let shortcut_focus = || !ctx.egui_wants_keyboard_input() || pcbcraft_chrome::workspace::browser_has_keyboard_focus(&ctx);
@@ -1215,6 +1225,8 @@ impl PcbApp {
             }
         }
         for intent in intents.into_inner() {
+            // A strip action or an earlier Documents choice may have changed focus this frame.
+            let active = self.library_editors.active;
             // Every intent is a user's menu choice or shortcut; it replaces older messages.
             self.message = None;
             self.library_editors.notice = None;
@@ -1272,7 +1284,7 @@ impl PcbApp {
             .add_enabled_ui(enabled, |ui| {
                 // Messages live in the painted status bar, as in the schematic and board; the band
                 // under the ribbon has no surface of its own.
-                let publication = active.and_then(|id| self.library_publication_status(id));
+                let publication = self.library_editors.active.and_then(|id| self.library_publication_status(id));
                 let (message, notice) = (self.message.as_deref(), self.library_editors.notice.as_deref());
                 if publication.is_some() || message.is_some() || notice.is_some() {
                     shell::status_bar(

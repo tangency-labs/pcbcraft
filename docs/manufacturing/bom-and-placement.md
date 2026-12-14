@@ -63,6 +63,8 @@ Board-only placements, which have no schematic part, are not listed.
 ## Columns
 
 The per-part BOM has `Reference`, `Value`, `Footprint`, `Manufacturer`, `MPN`,
+`Alternate 1 Manufacturer`, `Alternate 1 MPN`, `Alternate 1 Note` and the same three
+for each further rank when any listed part has [alternate parts](../automation/part-commands.md#alternate-parts),
 `Datasheet`, `Description`, `Tolerance` when any listed part states one,
 `Required Tolerance` when a part with a selected orderable has a tolerance
 requirement, one column per custom field name, then `DNP`, `Component ID` and
@@ -74,18 +76,23 @@ when it states none), or for a part without a selected orderable its requirement
 the other operators). `Required Tolerance` shows the requirement in the same
 form, so a selected 1% part under a 0.5% requirement lists `1%` and `0.5%`.
 A BOM with no stated tolerance has neither column, so its files are unchanged. `Manufacturer` and `MPN` are the
-component's **Manufacturer** and **Manufacturer part number** fields. `Footprint`
+component's **Manufacturer** and **Manufacturer part number** fields, its first
+choice. The alternate columns follow in the component's order; a BOM has as many
+ranks as the part with the most alternates, and a part with fewer has empty cells.
+A BOM with no alternates has no such columns, so its files are unchanged. A part an
+assembly variant substitutes lists no alternates in that variant's BOM, since they
+were approved for the Base part. `Footprint`
 is the assigned package's name; a placed part with no package assignment, as in an
 older project, shows its placed footprint's name instead, and a part with no package has
 it empty. Custom field columns are matched and sorted
 without regard to case and use the first spelling met in reference order; a
-custom field named like a fixed column, such as `Manufacturer` (or `Tolerance`
-or `Required Tolerance` when that column is present), is headed `Manufacturer (custom field)`. An empty cell means the part has no such value. A BOM that would need more than
+custom field named like a fixed column, such as `Manufacturer` (or `Tolerance`,
+`Required Tolerance` or an alternate column when that column is present), is headed `Manufacturer (custom field)`. An empty cell means the part has no such value. A BOM that would need more than
 4,194,304 custom field cells (BOM parts times distinct custom field names) is refused.
 
 The grouped BOM has `References`, the same columns from `Value` through the custom
 fields, and `Quantity`. Parts share a row only when all those cells are equal, so
-two parts with the same value but different MPNs are two rows. `References` lists
+two parts with the same value but different MPNs, or different alternates, are two rows. `References` lists
 the parts of the row separated by commas.
 
 The placement file has `Reference`, `Value`, `Footprint`, `X (mm)`, `Y (mm)`,
@@ -162,6 +169,75 @@ reported instead of dropped, and exporting that variant is refused until the
 choice is cleared: the Variants table lists the removed parts and **Clear removed
 parts** clears them.
 
+### Field overrides and substituted parts
+
+Through MCP, a variant can also list a part differently in its own files. A **field
+override** replaces the part's value, manufacturer, MPN, datasheet, description or
+one of its existing custom fields in that build's BOM, and a value override also in
+its placement file; the value takes the same check as editing the part's value, and is refused with the
+same error. The reference and the footprint assignment always stay those of Base.
+Overridden cells decide which parts share a grouped BOM row. A part the variant
+does not fit keeps its overrides, which its per-part BOM row shows, but stays out
+of the grouped BOM and the placement file.
+
+A **substituted part** names another orderable part for the build: another
+manufacturer record of the same library part, or another pinned library part. It
+is accepted only when its package uses the same footprint, its terminal functions
+are the same (each terminal's name and electrical type, and any alternate pin
+function selected on the part, which the substitute must declare with the same
+type), and each terminal lands on the same pads as the part's accepted package;
+matching the footprint alone is not enough. The substitute's footprint must also have
+the same content as the footprint pinned in the project, not only the same name and
+revision. On a board with reviewed updates, the accepted package is the one Update PCB
+last accepted: while a package change of the part waits for Update PCB, every
+substitute is refused, and a variant that already substitutes the part cannot be
+exported, until the change is applied or undone. A part added after the last update,
+which Update PCB has not yet placed, is compared with its current package. A refused
+substitution names the first difference (package, terminal function or pad) and
+changes nothing, as does choosing the part itself (the same library part and
+manufacturer record). The BOM lists the substitute's manufacturer, MPN and other library
+fields; the manufacturer and MPN are always the substitute's (empty when it names no
+manufacturer record), even where the part's own were edited. Explicit overrides take
+precedence over them. A substitution, or an override, is refused when the part the
+build lists would break the rules of editing the part's fields, for example more than
+64 component fields, including when the part has no room for one of the substitute's
+library fields; such a field is never left out of the BOM. If a later edit of the part
+leaves no room for it, the variant's exports are refused until you clear the
+substitution or remove fields. A variant with
+substituted parts adds two columns before **DNP**: **Substitution**, which says
+`mapping-compatible`, and **Electrical suitability**, which says `not verified`.
+They follow the field columns, so a variant BOM keeps `Tolerance` and
+`Required Tolerance` when a listed part states a tolerance: a substituted row
+shows the substitute's own tolerance under `Tolerance`, and a manufacturer
+alternative of the same library part keeps the part's tolerance requirement
+under `Required Tolerance`. Another library part brings only its own
+tolerance data. The check covers the package and pin mapping only; whether the substitute is
+electrically suitable for the circuit is for you to verify.
+
+An overridden value is checked against the part the build lists: the substitute
+while one is set, otherwise the part itself. It is checked as a typed value even
+when it equals the value the part already shows. Setting another substitute, or
+clearing the substitution, is refused while the value override does not fit the
+part that would be listed; change or clear the override first. A variant whose
+overridden value no longer fits its part is refused for export, naming the
+override, until it is changed or cleared. When a custom field a variant overrides is
+removed from the part, inspection lists it in the override's `missing_fields` and the
+variant's export is refused, naming the field, until the override is cleared with
+`null`.
+
+Overrides and substitutions of a deleted part are kept and reported like its
+choice, and refuse that variant's export until cleared. The Variants table lists them
+apart from removed parts' choices, because **Clear removed parts** clears choices only;
+clear them with `project.set_variant_overrides` and `project.set_variant_substitution`
+(`null`). A request that only clears overrides always succeeds, even while the part's
+substitute no longer fits it.
+
+Save keeps a variant's overrides and substitutions in its variant document, and
+stores each substitute's pinned library records (part, symbol, footprints, category,
+manufacturer record and any pinned 3D model record) in the project, as it does for
+the parts placed in the design. A reopened project lists and exports the variant
+without the source library. Desktop recovery keeps them the same way.
+
 ## When the export is refused
 
 The BOM table and its file exports never need the board. For the assembly ZIP, the
@@ -203,11 +279,17 @@ read-only sessions may run it, and `inspect: false` keeps the result.
 | `project.create_variant` | Adds an empty variant with the given `variant` ID and `name` to the project |
 | `project.rename_variant` | Renames `variant` to `name` |
 | `project.set_variant_population` | Sets `population`, an object of component ID to `true` (fitted), `false` (not fitted) or `null` (follow Base); other parts keep their choice |
+| `project.set_variant_overrides` | Sets `overrides`, an object of component ID to `null` (clear the part's overrides) or an object of field ID (`value`, `manufacturer`, `manufacturer_part_number`, `datasheet`, `description` or a custom field ID) to text or `null` (clear that override); `reference` and `footprint` are refused |
+| `project.set_variant_substitution` | Sets the substitute of `component` to `substitute`: `library`, `definition`, `definition_revision` and `definition_digest` with an optional `package` and `manufacturer`, as for placing the part; a `manufacturer` record needs its `manufacturer_digest`; `null` clears it |
 | `project.delete_variant` | Deletes `variant` |
-| `project.inspect_variants` | Lists the project's variants with their explicit choices only, each with the part's reference (null for a deleted part, whose choice is also listed in `stale`); parts that follow Base are not listed, so a new variant has an empty `population` |
+| `project.inspect_variants` | Lists the project's variants with their explicit choices only, each with the part's reference (null for a deleted part, whose choice is also listed in `stale`); parts that follow Base are not listed, so a new variant has an empty `population`. Each variant also lists its `overrides` (`component`, `reference`, `fields`, `missing_fields`) and `substitutions` (`component`, `reference`, `part`, `package`, `manufacturer`, `mapping`: `mapping-compatible`, `not mapping-compatible` or `stale`, the first `mismatch`, and `electrical_suitability`: always `not verified`) |
 
-The four edits take `expected_revision`; none needs a board. Each edit that changes
+The six edits take `expected_revision`; none needs a board.
+`project.set_variant_overrides` and `project.set_variant_substitution` also take
+`dry_run`, which checks the edit and returns the variant as it would be without
+changing the project. Each edit that changes
 the project is one undo step; renaming a variant to its own name, or setting the
 choices it already has, changes nothing and adds no step.
 `project.inspect_variants` is a read command. A choice can only be set for a part that
-exists; a stale one can only be cleared with `null`.
+exists; a stale one can only be cleared with `null`. The same holds for overrides and
+substitutions.

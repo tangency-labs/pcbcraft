@@ -513,3 +513,22 @@ fn split_panes_keep_their_ratsnest_filters_across_multilayer_zone_refreshes() {
     assert!(!std::sync::Arc::ptr_eq(&filled, &fill(&h)), "the refill publishes a new fill");
     check(&h, "after the refill");
 }
+
+/// Board branches use the same active layer and net highlight as the PCB panels.
+#[test]
+fn board_tree_changes_layer_and_highlight_without_edits() {
+    let (mut h, _) = two_nets();
+    let before = h.state().session.snapshot().unwrap();
+    click(&mut h, "Expand Board layers");
+    let board = before.board_view(before.board_target().unwrap()).unwrap();
+    let layer = board.layers().into_iter().find(|l| l.name == "Bottom").unwrap();
+    click(&mut h, "Set active layer Bottom");
+    assert_eq!(h.state().views.active.board.active_layer, Some(layer.id.to_string()));
+    click(&mut h, "Collapse Board layers");
+    click(&mut h, "Expand Nets");
+    let member = board.footprints().flat_map(|fp| fp.pads.into_iter()).find_map(|pad| pad.net_membership).unwrap();
+    let name = board.net_membership_name(member).unwrap();
+    click(&mut h, &format!("Highlight net {name}"));
+    assert_eq!(h.state().views.net_probe.as_ref().unwrap().board_membership, Some(member));
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}

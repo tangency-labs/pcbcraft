@@ -168,7 +168,16 @@ through-hole pads and other copper they touch, not through the shared zone. DRC 
 the same analytic material; stricter diagnostic thresholds check that material
 without silently refilling it under different rules. Display triangles have no
 electrical authority. An explicitly net-assigned via connects wherever its land
-touches retained fill on a layer it spans. Advanced pour and thermal policies are
+touches retained fill on a layer it spans.
+
+Net classes can set the connection, thermal gap and spoke width for pads of their
+nets; see [class thermal settings](../formats/net-classes.md#class-thermal-settings).
+For each setting a pad's own override wins, then its footprint's, then the classes
+bound to the zone's net, then the zone's own setting. When classes disagree on a
+setting, the zone's own setting applies. Class thermal settings never change a
+zone's outline or clearance. Zone **Properties** lists, below the zone's fields, each
+setting a class supplies or contests and the class names, and shows the minimum-width
+warning when a class spoke width causes it. Required and prohibited pour policy is
 tracked in [#304](https://github.com/tangency-labs/pcbcraft/issues/304).
 
 Walkaround and track shove check authored copper and mechanical openings. After
@@ -295,7 +304,11 @@ that is not copper on the addressed board is refused. The order of `layers`
 does not matter; the zone stores them in ascending UUID order, so the same set
 is a no-op. Project and region inspection report each zone's `layers` list; a
 one-layer zone also keeps its `layer` field for existing clients, and a zone on
-several layers has no `layer` field. `options` replaces the complete settings object; omitting it retains
+several layers has no `layer` field. Project inspection also reports each zone's
+`effective_thermal`: the `connection`, `thermal_gap_nm` and `spoke_width_nm` pads
+without their own override receive, `sources` naming each one's origin (`zone`,
+`class` with the agreeing `classes`, or `class_conflict` with the disagreeing ones),
+and, when a class bound to the zone's net has thermal settings, the class `resolution`. `options` replaces the complete settings object; omitting it retains
 the current settings. `pcb.delete_zones` takes a nonempty list of distinct existing
 UUIDs in `zones`. All three take `expected_revision` and an optional explicit
 `board` target, and run through the same GUI, live and headless MCP transaction
@@ -323,7 +336,7 @@ unavailable without starting work; it is a query, so a read-only
 and each of its layers, the `layer`, its
 retained island count, `dropped` count and `removed` islands (`reason`,
 `area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). A zone
-whose settings are valid but probably unintended also lists `warnings`, each with
+whose settings, with class thermal settings applied, are valid but probably unintended also lists `warnings`, each with
 a stable `reason` and a `message`; the list is omitted when empty. Neither command dirties native files or adds
 a document undo entry.
 

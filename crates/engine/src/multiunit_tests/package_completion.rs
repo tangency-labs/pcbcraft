@@ -103,6 +103,27 @@ fn package_completion_matches_the_declared_alternate_functions() {
     }
 }
 
+/// Ranked alternate parts belong to the package: a loose owner with a different list stays, one
+/// with the same ordered list merges.
+#[test]
+fn package_completion_matches_ranked_alternate_parts() {
+    let vishay = json!({"manufacturer":"Vishay","mpn":"QUAD-1"});
+    let yageo = json!({"manufacturer":"Yageo","mpn":"QUAD-2"});
+    for (first, second, can_merge) in [
+        (json!([]), json!([vishay]), false),
+        (json!([vishay, yageo]), json!([yageo, vishay]), false),
+        (json!([vishay, yageo]), json!([vishay, yageo]), true),
+    ] {
+        let mut session = quad();
+        place_loose(&mut session, 1, None);
+        let owners: Vec<_> = session.project().unwrap().symbols().iter().map(SymbolPlacement::component_id).collect();
+        let edits = json!([{"component":owners[0],"alternates":first},{"component":owners[1],"alternates":second}]);
+        session.execute("part.set_fields", &json!({"edits":edits,"expected_revision":session.revision()})).unwrap();
+        let report = complete(&mut session, Some("project"), true).unwrap();
+        assert_eq!(report["changes"].as_array().unwrap().len(), usize::from(can_merge), "{first} and {second}");
+    }
+}
+
 /// Pin a command-loaded synthetic ten-pad footprint to all three complete logical terminal sets.
 fn place_quad_footprints(session: &mut Session, symbols: &[SymbolPlacement]) {
     let mut footprint: Value = serde_json::from_str(include_str!("../../../../examples/native-parts/footprints/illustrative-six-pad.json")).unwrap();

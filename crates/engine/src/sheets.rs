@@ -268,8 +268,8 @@ impl Project {
             .max(self.net_registry.highest_object_id())
             .max(self.board.baseline.as_ref().and_then(|baseline| baseline.components.keys().next_back().copied()).unwrap_or(0))
             .max(self.board.footprints().last().map_or(0, |f| f.id))
-            // A stale variant choice keeps its component ID reserved.
-            .max(self.assembly_variants.iter().filter_map(|variant| variant.population.keys().next_back().copied()).max().unwrap_or(0))
+            // A stale variant choice, override or substitution keeps its component ID reserved.
+            .max(self.assembly_variants.iter().map(crate::board::assembly::variants::Variant::highest_component).max().unwrap_or(0))
     }
 }
 
@@ -306,7 +306,7 @@ impl Session {
         let Some((project, mut transaction)) = self.sheet_transaction(id, params)? else {
             return Ok(self.revision);
         };
-        self.change_with_relocated_anchors(project, transaction.relocated_net_anchors)?;
+        crate::phase_timing::timed("adopt", || self.change_with_relocated_anchors(project, transaction.relocated_net_anchors))?;
         self.wire_lineage = transaction.wire_lineage.take();
         Ok(self.revision)
     }
@@ -317,16 +317,18 @@ impl Session {
     /// nothing. The session itself is not changed. Refuses invalid parameters, an unknown
     /// sheet, a refused edit and a candidate over the symbol or wire limit.
     fn sheet_transaction(&self, id: &str, params: &Value) -> Result<Option<(Project, Self)>, CommandError> {
-        let command = command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
-        check_params(command, params)?;
-        let project = self.open_project()?;
-        let target = match params.get("sheet").and_then(Value::as_str) {
-            None if matches!(id, CONNECT_PINS | crate::wire::route::ROUTE_WIRE) && project.sheets.len() > 1 => {
-                project.sheet_for_terminals(params, ["from", "to"])?
-            }
-            sheet => project.resolve_sheet(sheet)?,
-        };
-        let projected = project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown sheet ID".into()))?;
+        let projected = crate::phase_timing::timed("sheet_projection", || {
+            let command = command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
+            check_params(command, params)?;
+            let project = self.open_project()?;
+            let target = match params.get("sheet").and_then(Value::as_str) {
+                None if matches!(id, CONNECT_PINS | crate::wire::route::ROUTE_WIRE) && project.sheets.len() > 1 => {
+                    project.sheet_for_terminals(params, ["from", "to"])?
+                }
+                sheet => project.resolve_sheet(sheet)?,
+            };
+            project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown sheet ID".into()))
+        })?;
         let mut transaction = Self {
             libraries: self.libraries.clone(),
             project: Some(Arc::new(projected)),
@@ -336,7 +338,7 @@ impl Session {
             relation_stage: crate::board::relations::RelationStage::Raw,
             ..Self::default()
         };
-        transaction.apply_inner(id, params)?;
+        crate::phase_timing::timed("transaction", || transaction.apply_inner(id, params))?;
         if transaction.revision == self.revision {
             return Ok(None);
         }

@@ -45,7 +45,7 @@ fn default_spacing(clearance_nm: i64, width_nm: i64) -> (i64, &'static str) {
 /// footprint is not found), or the query's own name for other copper such as a net-tie bridge
 /// or a non-plated opening. Copper with a resolved net adds `(net GND)`; other copper adds
 /// `(no net)`, and mechanical openings add nothing.
-fn describe(view: BoardView<'_>, object: &clearance::Object) -> String {
+pub(super) fn describe(view: BoardView<'_>, object: &clearance::Object) -> String {
     let what = match object.kind {
         clearance::ObjectKind::Track => format!("track {}", object.name),
         clearance::ObjectKind::Via => format!("via {}", object.name),
@@ -66,7 +66,7 @@ fn describe(view: BoardView<'_>, object: &clearance::Object) -> String {
 /// Phrase how close a bump comes to `what`: `overlap <what>` when the copper meets or
 /// crosses it (gap at or below zero), otherwise `come <gap> nm from <what>` with the real
 /// edge-to-edge gap rounded to whole nanometres.
-fn approach(gap_nm: f64, what: &str) -> String {
+pub(super) fn approach(gap_nm: f64, what: &str) -> String {
     if gap_nm <= 0. { format!("overlap {what}") } else { format!("come {gap_nm:.0} nm from {what}") }
 }
 
