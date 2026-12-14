@@ -133,7 +133,7 @@ pub fn preview(segments: &[Track], radius_nm: i64, known: &[(Point, i64)]) -> Ro
         .zip(largest)
         .filter_map(|(corner, largest)| {
             let radius = known.iter().find(|(at, _)| *at == corner.at).map_or(largest, |(_, known)| largest.min(*known)) as f64;
-            check_radius(corner, radius).ok()?;
+            check_radius(corner.width_nm, radius, Some(corner.at)).ok()?;
             let centre = corner.centre(radius);
             plan_arc(corner, centre, rounded(centre), (radius, 0.), crate::fresh_id().ok()?).ok()
         })
@@ -217,7 +217,7 @@ impl<'a> Surroundings<'a> {
         }
         let plan = |radius: i64| -> Result<Option<Planned>, CommandError> {
             let r = radius as f64;
-            if radius < 1 || check_radius(corner, r).is_err() {
+            if radius < 1 || check_radius(corner.width_nm, r, Some(corner.at)).is_err() {
                 return Ok(None);
             }
             let centre = corner.centre(r);
