@@ -499,6 +499,14 @@ struct Copy {
 type PlacedVia = (Via, Option<usize>);
 
 impl Copied {
+    /// Record a via that stays in place of `copy`. When several copies share it, the first one is
+    /// recorded, unless only a later one needs the via's contacts to give it the net.
+    fn keep_via(&mut self, id: Uuid, copy: Copy) {
+        if self.kept.get(&id).is_none_or(|first| copy.needs_contact && !first.needs_contact) {
+            self.kept.insert(id, copy);
+        }
+    }
+
     /// `SOURCE@TARGET` for new copper: the object it copies and the number of its target, counted
     /// from 1. New copper gets its ID only when the copy is made, so a dry run could not name it.
     fn name(&self, id: &Uuid) -> Option<String> {
@@ -598,7 +606,7 @@ fn copy_copper(
             let needs_contact = source.net_assignment.is_some() && copy.net_assignment.is_none();
             if let Some((via, on)) = there.iter_mut().find(same) {
                 *on = Some(net);
-                copied.kept.insert(via.id, Copy { source: source.id, target: index, net, needs_contact });
+                copied.keep_via(via.id, Copy { source: source.id, target: index, net, needs_contact });
                 continue;
             }
             if let Some((via, _)) = there.iter().find(|(via, _)| !removable.contains(&via.id) || copied.kept.contains_key(&via.id)) {
@@ -645,7 +653,8 @@ fn copy_copper(
 
 /// Refuse copies, and copper kept in place of one, that lie on another net than the counterpart of
 /// their source's. A track that touches only foreign copper joins no two nets, so the check for
-/// shorts does not see it, also when a moved pad is what reached a kept track.
+/// shorts does not see it, also when a moved pad is what reached a kept track. That check also looks
+/// only at what the copy adds, so a kept track that was part of a short before is refused here.
 ///
 /// # Errors
 /// The first such copy, and a via that lost its assignment and touches nothing that gives it the
@@ -660,7 +669,7 @@ fn check_copied_nets(view: BoardView<'_>, copied: &Copied) -> Result<(), Command
             continue;
         };
         match object.intended_nets[..] {
-            [net] if net != copy.net => {
+            ref nets if nets.iter().any(|net| *net != copy.net) => {
                 return Err(invalid(format!(
                     "a copy for target {} would lie on copper of another net than the one it belongs to; place the target elsewhere",
                     copy.target + 1
