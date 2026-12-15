@@ -606,8 +606,9 @@ route, and the command turns it into two coupled tracks and checks them.
 - **Where the tracks converge.** A fan either turns towards its partner next to the pad and
   then runs out with it (`pads`), or leaves the pad straight and turns in next to the coupled
   run (`pair`). `start_converge` and `end_converge` choose one for each end. Without them the
-  command takes `pads` unless that fan comes within clearance of other copper, so close pads
-  of a small part leave straight and converge farther out.
+  command takes `pads` unless that fan, or the straight step out past the pad that comes before
+  it, comes within clearance of other copper, so close pads of a small part leave straight and
+  converge farther out.
 
 The command refuses, with the board, revision and history unchanged:
 
