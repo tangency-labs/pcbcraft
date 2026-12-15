@@ -130,7 +130,10 @@ revision. Placement, accepted updates and Undo invalidate it; panning, zooming a
 visibility changes preserve authored state. Move and rotation previews recompute the
 spanning trees of the footprint’s nets and of nets it may touch or leave. With a
 ready fill, even an unconnected land can bridge two stationary pads on the same
-layer, away from the pour. The bridge does not become an airwire endpoint.
+layer, away from the pour. This also applies after an explicit refill on a board
+with tracks, vias or arcs but no zones. On a board with only pads, both the
+accepted ratsnest and the preview skip fill connectivity. The bridge does not
+become an airwire endpoint.
 Thin chrome-owned strokes are painted behind pads, independently of physical
 copper and technical-layer visibility.
 

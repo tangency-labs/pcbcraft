@@ -556,16 +556,81 @@ fn move_rechecks_ready_pour_without_repouring() {
 /// the moving land. Schedule the stationary net on approach and on departure.
 #[test]
 fn moved_unconnected_land_bridges_stationary_pads_with_ready_fill() {
+    let (session, front) = resistor_net(vec![(0, -550_000), (0, 550_000)], Some((0, 5_000_000)));
+    let (session, _, _, _) = pour_front(session, front, 10_000_000);
+    check_ready_bridge(session);
+}
+
+/// An explicit fill also joins direct pad contacts with zero zones and only distant copper.
+#[test]
+fn moved_bridge_uses_completed_zero_zone_fill_with_routed_copper() {
+    use crate::board::{
+        arc::{ArcTrack, Direction, SET_ARCS},
+        track::tests::{route, view},
+    };
+
+    let fixture = || resistor_net(vec![(0, -550_000), (0, 550_000)], Some((0, 5_000_000)));
+    let remote = Point { x_nm: 0, y_nm: 15_000_000 };
+    let (mut via, _) = fixture();
+    via.apply(crate::ADD_VIA, &json!({"at":remote,"expected_revision":via.revision()})).unwrap();
+    let (mut track, front) = fixture();
+    route(&mut track, front, &[remote, Point { x_nm: 2_000_000, ..remote }]).unwrap();
+    let (mut arc, front) = fixture();
+    let curve = ArcTrack {
+        id: Uuid::from_u128(0xa11c),
+        layer: front,
+        width_nm: 250_000,
+        center: remote,
+        start: Point { x_nm: 2_000_000, ..remote },
+        end: Point { y_nm: 17_000_000, ..remote },
+        direction: Direction::Clockwise,
+    };
+    arc.apply(SET_ARCS, &json!({"board":view(&arc).target.board,"expected_revision":arc.revision(),"arcs":[curve]})).unwrap();
+    for session in [via, track, arc] {
+        let board = view(&session);
+        assert!(board.zones().is_empty());
+        assert!(board.fill_for_check().unwrap().zones.is_empty());
+        assert!(matches!(board.filled_zones(), Some(Ok(_))));
+        check_ready_bridge(session);
+    }
+}
+
+/// Without routed copper or zones the accepted tree skips even a completed fill. With
+/// routed copper but no completed fill, the ordinary island walk also leaves the pads apart.
+#[test]
+fn move_does_not_invent_direct_pad_contacts_without_ready_connectivity() {
     use crate::board::track::tests::view;
 
-    let (session, front) = resistor_net(vec![(0, -550_000), (0, 550_000)], Some((0, 5_000_000)));
-    let (mut session, _, _, net) = pour_front(session, front, 10_000_000);
+    for routed in [false, true] {
+        let (mut session, _) = resistor_net(vec![(0, -550_000), (0, 550_000)], Some((0, 0)));
+        if routed {
+            session.apply(crate::ADD_VIA, &json!({"at":{"x_nm":0,"y_nm":15_000_000},"expected_revision":session.revision()})).unwrap();
+            assert!(view(&session).filled_zones().is_none());
+        } else {
+            view(&session).fill_for_check().unwrap();
+        }
+        let board = view(&session);
+        let bridge = board.footprints().find(|fp| fp.position.y_nm == 0).unwrap();
+        let before = board.ratsnest().unwrap().lines;
+        assert_eq!(before.len(), 1);
+        let copper = board.copper().unwrap();
+        let live = board.ratsnest_live_for_moved_footprint(&copper, &[before[0].net], &bridge.id, bridge.position, 0, false).unwrap();
+        assert_eq!(live, before);
+    }
+}
+
+/// Check selection and explicit rebuilds on approach, then compare to a committed, refilled
+/// bridge at rest, still touching after a small shift, and finally leaving both pads.
+fn check_ready_bridge(mut session: Session) {
+    use crate::board::track::tests::view;
+
     let bridge = view(&session).footprints().find(|fp| fp.position.y_nm == 5_000_000).unwrap();
     let clear = bridge.position;
     let id = bridge.id;
     let center = Point { x_nm: clear.x_nm, y_nm: 0 };
     let before = view(&session).ratsnest().unwrap().lines;
     assert_eq!(before.len(), 1);
+    let net = before[0].net;
     let preview = |session: &Session, position, bottom| {
         let board = view(session);
         let copper = board.copper().unwrap();
@@ -589,7 +654,10 @@ fn moved_unconnected_land_bridges_stationary_pads_with_ready_fill() {
         .unwrap();
     let refilled = session.execute(super::super::fill::REFILL_ZONES, &json!({})).unwrap();
     assert_eq!(refilled["zone_fill"]["result"]["state"], "ready");
-    assert!(view(&session).ratsnest().unwrap().lines.is_empty());
+    let joined = view(&session).ratsnest().unwrap().lines;
+    assert!(joined.is_empty());
+    assert_eq!(preview(&session, center, false), joined);
+    assert_eq!(preview(&session, Point { y_nm: 20_000, ..center }, false), joined);
     assert_eq!(preview(&session, clear, false), before);
 }
 

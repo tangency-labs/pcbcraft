@@ -120,6 +120,20 @@ impl BoardView<'_> {
         self.project().board.baseline.as_ref().is_some_and(|baseline| baseline.project == self.target.project && baseline.board == self.target.board)
     }
 
+    /// Accepted and preview trees both skip copper connectivity on a pads-only board.
+    fn ratsnest_uses_copper(self) -> bool {
+        !self.tracks().is_empty() || !self.vias().is_empty() || !self.arc_tracks().is_empty() || !self.zones().is_empty()
+    }
+
+    /// Match the completed connectivity used by `ratsnest` without starting a fill. Even a
+    /// zero-zone fill records direct pad contacts when the board has routed copper.
+    fn ratsnest_ready_fill(self) -> Option<std::sync::Arc<super::fill::Fill>> {
+        if !self.ratsnest_uses_copper() {
+            return None;
+        }
+        self.filled_zones()?.ok()
+    }
+
     /// Resolve accepted connectivity only. Missing baselines and unsupported teardrop copper
     /// return errors instead of an apparently complete empty overlay;
     /// pending schematic edits never alter these connections before reviewed acceptance.
@@ -131,11 +145,7 @@ impl BoardView<'_> {
         if !self.has_accepted_connectivity() {
             return Err("board has no accepted connectivity".into());
         }
-        let copper = if self.tracks().is_empty() && self.vias().is_empty() && self.arc_tracks().is_empty() && self.zones().is_empty() {
-            super::track::Copper::default()
-        } else {
-            self.copper()?
-        };
+        let copper = if self.ratsnest_uses_copper() { self.copper()? } else { super::track::Copper::default() };
         self.ratsnest_with_copper(&copper)
     }
 
@@ -391,7 +401,7 @@ impl BoardView<'_> {
                     touched_raw.insert(raw);
                 }
             }
-            let ready = self.filled_zones().filter(|_| !self.zones().is_empty()).and_then(Result::ok);
+            let ready = self.ratsnest_ready_fill();
             // The ready-fill rebuild joins direct pad contacts even far from the pour. Without
             // it, only carried tracks can make new contact with stationary pads. The rebuild
             // checks actual layers and contours; these boxes only select candidate nets.
@@ -499,7 +509,7 @@ impl BoardView<'_> {
         } else {
             super::track::carry(self, after, &BTreeSet::from([footprint.to_owned()])).map_err(str::to_owned)?
         };
-        let moved_copper = if let Some(Ok(fill)) = self.filled_zones().filter(|_| !self.zones().is_empty()) {
+        let moved_copper = if let Some(fill) = self.ratsnest_ready_fill() {
             let tracks = &mut std::sync::Arc::make_mut(&mut next.board).tracks;
             for track in carried {
                 let index = tracks.binary_search_by_key(&track.id, |t| t.id).map_err(|_| "missing carried track")?;
