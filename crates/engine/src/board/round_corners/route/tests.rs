@@ -97,6 +97,7 @@ fn corners_share_a_short_segment() {
     assert!(islands.iter().all(|island| island.is_some() && *island == islands[0]), "{islands:?}");
 }
 
+/// Both explicit and newly routed corners keep the short straight piece carrying a tangent branch.
 #[test]
 fn a_straight_remainder_preserves_a_tangent_branch_between_arcs() {
     let path = [p(-60., -30.), p(-50., -30.), p(-50., -27.999996), p(-60., -27.999996)];
@@ -235,6 +236,7 @@ fn the_preview_draws_the_route_the_command_adds() {
     assert_eq!(known.arcs[0].0, 2, "a corner known to stay sharp has no arc");
 }
 
+/// Two visits to the same board point on different layers keep independent preview radii.
 #[test]
 fn a_reduced_vertex_on_one_layer_does_not_change_a_revisited_point() {
     let path = [p(0., 0.), p(5., 0.), p(5., 5.), p(5., 0.), p(10., 0.)];
@@ -276,4 +278,20 @@ fn a_dry_run_lists_reduced_corners_and_loop_removal_is_refused() {
     let refused = run(&mut s, ADD_TRACKS, route(json!({"remove_loops": true}))).unwrap_err().to_string();
     assert!(refused.contains("pcb.round_track_corners"), "{refused}");
     assert_eq!(s.revision(), revision);
+}
+
+/// Two vias block the requested radius and the midpoint, leaving a larger clear interval between them.
+#[test]
+fn an_obstructed_midpoint_does_not_hide_a_larger_clear_arc() {
+    let mut s = routed_fixture();
+    for offset in [2.928932, 1.482929] {
+        let at = p(-50. - offset, -30. + offset);
+        run(&mut s, ADD_VIA, json!({"at": at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000})).unwrap();
+    }
+    let layer = copper_layers(&s)[0];
+    let points = [p(-70., -30.), p(-50., -30.), p(-50., -10.)];
+    let reply = run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": 250_000, "points": points, "corner_radius_nm": 10 * MM})).unwrap();
+    let made = arcs(&s, &reply);
+    assert_eq!(made.len(), 1);
+    assert!((8 * MM..10 * MM).contains(&radius(&made[0])), "{}", radius(&made[0]));
 }

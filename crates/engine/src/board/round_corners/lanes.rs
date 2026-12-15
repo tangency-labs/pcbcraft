@@ -70,13 +70,23 @@ pub(in crate::board) fn round_lanes(
             if own {
                 plans.extend(own_bends(lane, &plans, radius_nm)?);
             }
-            let (tracks, dropped) = shorten(&lane.tracks, &plans, Radius::Nm(radius_nm), Remainders::JoinLaneArcs, |track| name(index, track))?;
+            let (tracks, mut dropped) = shorten(&lane.tracks, &plans, Radius::Nm(radius_nm), Remainders::JoinLaneArcs, |track| name(index, track))?;
             let saved = |plan: &Planned| plan.replaced_nm - plan.arc.length_nm().unwrap_or_default() as f64;
+            // A fan join can touch two bends. Remove its residual once, leaving only the
+            // shared run's residuals for the parallel length.
+            let own_saved_nm = plans[shared..]
+                .iter()
+                .map(|plan| {
+                    let arriving = plan.corner.incoming.0;
+                    let residual = [arriving, plan.corner.outgoing.0].into_iter().filter_map(|i| dropped.remove(&i)).sum::<f64>();
+                    (arriving, saved(plan) + residual)
+                })
+                .collect();
             Ok(RoundedLane {
                 tracks,
                 corners: plans.iter().map(|plan| plan.corner.at).collect(),
                 shared_saved_nm: plans[..shared].iter().map(saved).sum::<f64>() + dropped.values().sum::<f64>(),
-                own_saved_nm: plans[shared..].iter().map(|plan| (plan.corner.incoming.0, saved(plan))).collect(),
+                own_saved_nm,
                 arcs: plans.into_iter().map(|plan| plan.arc).collect(),
             })
         })

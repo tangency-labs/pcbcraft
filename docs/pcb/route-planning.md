@@ -729,8 +729,9 @@ pass every board check, which includes the limit of 4,096 arcs on a board:
 - Two corners that share a segment too short for both give up the same part of their radii. The
   first and the last segment keep half a track width, so the track leaves a pad straight.
 - An arc lies inside its corner. Where it would come too near other copper or the board edge, or
-  enter an area that forbids tracks, the corner gets the largest radius that does not. A distance
-  that the sharp corner already fell short of does not count against the arc.
+  enter an area that forbids tracks, the router samples smaller radii from largest to smallest
+  and refines the first clear result. A narrow gap between obstacles can fall between samples.
+  A distance that the sharp corner already fell short of does not count against the arc.
 - An arc never cuts away a joint: a via, a pad centre or the end of another track on a leg stays
   on the track.
 - A corner stays sharp where the width changes, where the path doubles back, where other copper ends

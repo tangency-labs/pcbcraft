@@ -743,6 +743,7 @@ mod tests {
         assert_eq!(s.project().unwrap().board_view(view.board.target.unwrap()).unwrap().tracks()[0].end.x_nm, 99_000_000);
     }
 
+    /// Changed points reject old reductions and a pending replacement immediately invalidates the ready result.
     #[test]
     fn a_retargeted_route_drops_the_previous_corner_reductions() {
         let (s, view, layer) = fixture();
