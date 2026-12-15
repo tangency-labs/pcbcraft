@@ -110,6 +110,79 @@ fn added_tracks_pass_only_on_the_nets_of_the_named_pads() {
     assert_eq!(decode_documents(&documents).unwrap().board, project.board);
 }
 
+/// Placing a restriction over an old run must not prevent trimming it. All three
+/// detour legs miss the areas, but both exact tails still cross a restriction.
+#[test]
+fn exact_split_tails_keep_preexisting_rule_area_overlap() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let origin = view(&s).footprints().find(|fp| fp.position.x_nm == 0).unwrap().position;
+    let at = |x: i64, y: i64| Point { x_nm: x * MM, y_nm: origin.y_nm + (y + 5) * MM };
+    route(&mut s, layer, &[at(0, 0), at(20, 0)]).unwrap();
+    let original = view(&s).tracks()[0].id;
+    let mut shield = area("shield", &[Restriction::Tracks], &[]);
+    shield.boundary = [(900_000, -100_000), (1_100_000, -100_000), (1_100_000, 100_000), (900_000, 100_000)]
+        .map(|(x_nm, dy)| Point { x_nm, y_nm: 5 * MM + dy })
+        .to_vec();
+    set_areas(&mut s, &[shield]);
+    let error = super::refuse_added_copper(view(&s), &[original].into()).unwrap_err().to_string();
+    assert!(error.contains("rule area SHIELD"), "fixture must already violate the rule: {error}");
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    for dry_run in [true, false] {
+        let params = json!({"layer":layer, "points":[at(4,0),at(4,5),at(16,5),at(16,0)], "width_nm":250_000,
+            "remove_loops":true, "dry_run":dry_run, "expected_revision":revision});
+        let result = s.execute(crate::ADD_TRACKS, &params).unwrap();
+        let report = &result["loop_removal"];
+        assert_eq!(report["removed_tracks"], json!([original]));
+        let split = &report["split_tracks"][0];
+        assert_eq!(split["original"], json!(original));
+        let tails = split["kept_tracks"].as_array().unwrap();
+        assert_eq!(tails.len(), 2);
+        if dry_run {
+            assert_eq!(s.revision(), revision);
+            assert_eq!(s.snapshot().unwrap().board, before.board);
+        } else {
+            assert_eq!(s.revision(), revision + 1);
+            for ends in [[at(0, 0), at(4, 0)], [at(16, 0), at(20, 0)]] {
+                assert!(view(&s).tracks().iter().any(|t| tails.contains(&json!(t.id)) && ends.contains(&t.start) && ends.contains(&t.end)));
+            }
+        }
+    }
+}
+
+/// Isolate the gate shared by preview and apply: an exact tail that loses the
+/// connection to pad 2 must fail even behind an unchanged, overlapping violation.
+#[test]
+fn exact_split_tail_cannot_lose_a_pad_net_exception() {
+    use super::{AddedCopper, CopperKeepouts};
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let start = pad(&s, 0, "2");
+    let at = |dy| Point { x_nm: start.x_nm, y_nm: start.y_nm + dy * MM };
+    route(&mut s, layer, &[start, at(6)]).unwrap();
+    set_areas(&mut s, &[area("old", &[Restriction::Tracks], &[]), area("shield", &[Restriction::Tracks], &["2"])]);
+    let before = view(&s);
+    let original = &before.tracks()[0];
+    let keepouts = CopperKeepouts::forbidding(before, &[Restriction::Tracks]).unwrap();
+    let source = AddedCopper::new(before);
+    for (from, lost) in [(0, false), (1, true)] {
+        let mut candidate = s.project().unwrap().clone();
+        let tail = &mut Arc::make_mut(&mut candidate.board).tracks[0];
+        tail.id = crate::fresh_id().unwrap();
+        tail.start = at(from);
+        tail.end = at(4);
+        let after = candidate.board_view(before.target).unwrap();
+        let result = AddedCopper::new(after).refuse_split_tail(&keepouts, &after.tracks()[0], &source, original);
+        if lost {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("rule area SHIELD") && error.contains("except on the net of pad 2"), "{error}");
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
 /// Rounding the split moves the tail into a track exclusion by 0.28 nm. Check
 /// preview and apply, including a one-nanometre gap control, layer and net exceptions.
 #[test]

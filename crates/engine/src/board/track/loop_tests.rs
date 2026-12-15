@@ -1667,7 +1667,7 @@ fn interior_contact_on_added_segment_preserves_existing_via_and_matches_split_ro
     let mut ib = super::IslandBuilder::new(&lands, &cand_arc.board.tracks, &cand_arc.board.vias);
     while !ib.step(usize::MAX) {}
     let (_, members) = ib.finish(&lands, &cand_arc.board.tracks, &cand_arc.board.vias);
-    let mut planner = super::loops::Planner::new(cand_arc, lands, members, added, None, true);
+    let mut planner = super::loops::Planner::new(cand_arc.clone(), cand_arc, lands, members, added, None, true);
     let (cleaned, report_ml) = loop {
         if let Some(done) = planner.step(usize::MAX) {
             break done.unwrap();
@@ -2412,7 +2412,7 @@ fn general_peeling_matches_reference_greedy_removal_order() {
         let mut ib = super::IslandBuilder::new(&lands, &cand_arc.board.tracks, &cand_arc.board.vias);
         while !ib.step(usize::MAX) {}
         let (_, members) = ib.finish(&lands, &cand_arc.board.tracks, &cand_arc.board.vias);
-        let mut planner = super::loops::Planner::new(cand_arc, lands, members, added, None, true);
+        let mut planner = super::loops::Planner::new(cand_arc.clone(), cand_arc, lands, members, added, None, true);
         let (cleaned, report) = loop {
             if let Some(done) = planner.step(usize::MAX) {
                 break done.unwrap();
@@ -3239,13 +3239,33 @@ fn bounded_cooperative_yields_for_mid_segment_splits() {
     let actual = prepared.loop_removal().unwrap().report(board(&s_step), false);
     assert_eq!(actual["changed"], expected["changed"]);
     assert_eq!(actual["removed_tracks"], expected["removed_tracks"]);
-    assert_eq!(actual["split_tracks"].as_array().unwrap().len(), split_len);
     assert_eq!(actual["added_tracks"].as_array().unwrap().len(), expected["added_tracks"].as_array().unwrap().len());
     let mut s_commit = s_step;
     s_commit.commit_copper_edit(prepared).unwrap();
     let tracks_step = tests::view(&s_commit).tracks();
     assert_eq!(tracks_step.len(), tracks_sync.len());
     assert!(tracks_step.windows(2).all(|pair| pair[0].id < pair[1].id), "committed tracks must stay strictly sorted");
+    // Each run allocates fresh tail IDs. Compare their geometry under the stable
+    // original IDs, keeping duplicate spans and ignoring direction and UUID order.
+    let split_geometry = |report: &Value, tracks: &[Track]| {
+        let mut splits = BTreeMap::new();
+        for entry in report["split_tracks"].as_array().unwrap() {
+            let original: Uuid = serde_json::from_value(entry["original"].clone()).unwrap();
+            let mut spans = Vec::new();
+            for kept in entry["kept_tracks"].as_array().unwrap() {
+                let id: Uuid = serde_json::from_value(kept.clone()).unwrap();
+                let tail = &tracks[tracks.binary_search_by_key(&id, |track| track.id).expect("missing committed tail")];
+                let mut ends = [pt_key(tail.start), pt_key(tail.end)];
+                ends.sort_unstable();
+                spans.push(ends);
+            }
+            assert!(!spans.is_empty());
+            spans.sort_unstable();
+            assert!(splits.insert(original, spans).is_none(), "duplicate split for {original}");
+        }
+        splits
+    };
+    assert_eq!(split_geometry(&actual, tracks_step), split_geometry(&expected, tracks_sync));
     let step_nets = &s_commit.project().unwrap().board.local_nets;
     assert!(step_nets.rows().windows(2).all(|pair| pair[0] < pair[1]), "committed local_nets.rows must stay strictly sorted");
     assert_eq!(step_nets.rows().len(), sync_nets.rows().len());
@@ -4844,7 +4864,7 @@ fn rounded_split_tail_earlier_island_accepted_tail_cancels_later_island() {
         assert!(members[0].contains(&(lands.len() + t1_idx)), "island 1 must come first in members");
 
         let added: BTreeSet<Uuid> = [r1_a, r1_b, r2_a, r2_b].into_iter().collect();
-        let mut planner = loops::Planner::new(candidate, std::sync::Arc::new(lands), members, added, None, true);
+        let mut planner = loops::Planner::new(candidate.clone(), candidate, std::sync::Arc::new(lands), members, added, None, true);
         let (updated, report) = loop {
             if let Some(res) = planner.step(1) {
                 break res.unwrap();
@@ -5193,7 +5213,7 @@ fn displaced_copper_touching_corner_stub_keeps_stub_intact() {
         let lands = super::lands(view);
         let total = lands.len() + view.tracks().len() + view.vias().len() + view.arc_tracks().len();
         let members = vec![(0..total).collect()];
-        let mut planner = loops::Planner::new(candidate, std::sync::Arc::new(lands), members, added, Some(displaced), true);
+        let mut planner = loops::Planner::new(candidate.clone(), candidate, std::sync::Arc::new(lands), members, added, Some(displaced), true);
         let (updated, report) = loop {
             if let Some(res) = planner.step(64) {
                 break res.unwrap();
@@ -5226,7 +5246,7 @@ fn displaced_copper_touching_corner_stub_keeps_stub_intact() {
         let lands = super::lands(view);
         let total = lands.len() + view.tracks().len() + view.vias().len() + view.arc_tracks().len();
         let members = vec![(0..total).collect()];
-        let mut planner = loops::Planner::new(candidate, std::sync::Arc::new(lands), members, added, Some(displaced), true);
+        let mut planner = loops::Planner::new(candidate.clone(), candidate, std::sync::Arc::new(lands), members, added, Some(displaced), true);
         let (updated, report) = loop {
             if let Some(res) = planner.step(64) {
                 break res.unwrap();

@@ -312,9 +312,13 @@ its old copper and still lists the reasons above (without returning
 limit after accounting for whole tracks removed on that island, the new route
 stays but none of that island's tracks or vias are removed. The external check
 conservatively includes earlier islands' original copper as well as accepted
-tails. If a split tail enters a footprint rule area that forbids tracks on
-its layer and net, the entire route is refused, in preview and on apply.
-This check includes the effect of rounding the cut to whole nanometres.
+tails. If a materialized split tail newly violates a footprint rule area,
+the entire route is refused in preview and on apply, even when the routed
+legs miss the area.
+An exact subsegment can keep an existing violation but cannot lose a pad-net
+exception where it still overlaps the area. If rounding the cut to whole
+nanometres moves the tail off the original segment, the entire tail is
+checked like a new track on its layer and net.
 Overly dense contact clusters that exceed the loop-removal
 contact or expansion bound are refused with `cap_exceeded` without mutating the
 board.
@@ -330,9 +334,11 @@ revision and history stay unchanged. Previewing loop removals requires both
 removal and reports added copper plus any teardrops dropped by regeneration). `removed_tracks` includes the original UUID
 of any split old track, while `split_tracks` lists `{original, kept_tracks}` for
 each split track and `added_tracks` / `added_vias` list only the newly routed
-copper. `remove_loops` and `dry_run` also work alongside `replacements` and
-`via_moves` (including empty arrays): displaced neighbor tracks and moved vias
-are excluded from old-loop removal and from `added_tracks` / `added_vias`.
+copper. Newly allocated IDs in a preview are provisional. Use the applied
+response for the actual `kept_tracks` IDs. `remove_loops` and `dry_run` also
+work alongside `replacements` and `via_moves` (including empty arrays):
+displaced neighbor tracks and moved vias are excluded from old-loop removal
+and from `added_tracks` / `added_vias`.
 When `replacements` is present (even empty) or `via_moves` is nonempty,
 compound clearance checks run before cleanup. If rounding any surviving tail
 endpoint moves it off the original segment, the island keeps all its old copper

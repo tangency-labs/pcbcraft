@@ -131,9 +131,10 @@ pub(super) struct Planner {
 }
 
 impl Planner {
-    /// Capture owned candidate state; the first planning unit runs when polled.
+    /// Keep the pre-edit snapshot for split-tail rule checks. The first planning unit runs when polled.
     /// `Some(displaced)` indicates compound clearance validation, even for an empty set.
     pub(super) fn new(
+        source: Arc<Project>,
         candidate: Arc<Project>,
         lands: Arc<Vec<Land>>,
         members: Vec<Vec<usize>>,
@@ -142,7 +143,7 @@ impl Planner {
         remove_vias: bool,
     ) -> Self {
         Self {
-            work: Box::pin(async move { remove_redundant_loops_async(candidate, lands, members, added, displaced, remove_vias).await }),
+            work: Box::pin(async move { remove_redundant_loops_async(source, candidate, lands, members, added, displaced, remove_vias).await }),
             completed: 0,
         }
     }
@@ -168,6 +169,7 @@ impl Planner {
 /// Return the cleaned candidate and report without publishing either. Displaced tracks and
 /// vias are protected, not new route copper. With `remove_vias` off, keep chains that need
 /// an old internal via removed. Only straight tracks can split; remove arcs only whole.
+/// Without added straight tracks, return the candidate unchanged.
 ///
 /// Keep the island's old copper if its tails would break connectivity, risk an external
 /// contact, escape the original copper after compound clearance validation, exhaust the
@@ -176,6 +178,7 @@ impl Planner {
 /// fail the edit. Yield cooperatively so dropping the planner cancels the work without
 /// changing the session.
 async fn remove_redundant_loops_async(
+    source: Arc<Project>,
     candidate: Arc<Project>,
     lands: Arc<Vec<Land>>,
     members: Vec<Vec<usize>>,
@@ -510,7 +513,7 @@ async fn remove_redundant_loops_async(
     // Rounding a cut can put new copper outside the original capsule. Check the actual
     // tails with their final connectivity, without counting them as route additions.
     if !split_origins.is_empty() {
-        check_split_tails_async(&project, &split_origins).await?;
+        check_split_tails_async(&source, &project, &split_origins).await?;
     }
 
     let removed_tracks_len = removed_tracks.len();
@@ -532,10 +535,10 @@ async fn remove_redundant_loops_async(
     Ok((Arc::new(project), report))
 }
 
-/// Refuse the private edit if a new tail enters a forbidden area. Share the route's
-/// track predicate and resolve pad-net exceptions once, on the post-cleanup board.
-/// Walk only fresh IDs, yielding between chunks even on boards with many splits.
-async fn check_split_tails_async(project: &Project, origins: &BTreeMap<Uuid, Uuid>) -> Result<(), CommandError> {
+/// Compare only split tails with their pre-edit tracks, yielding between chunks.
+/// The route changes neither footprint placements nor pad assignments; share one
+/// area index, but resolve intended copper nets lazily on each snapshot separately.
+async fn check_split_tails_async(source: &Project, project: &Project, origins: &BTreeMap<Uuid, Uuid>) -> Result<(), CommandError> {
     use crate::board::footprint_rule_area::{AddedCopper, CopperKeepouts, Restriction};
     let view =
         project.board_target().and_then(|target| project.board_view(target)).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
@@ -543,14 +546,18 @@ async fn check_split_tails_async(project: &Project, origins: &BTreeMap<Uuid, Uui
     if !keepouts.has(Restriction::Tracks) {
         return Ok(());
     }
+    let before = source.board_view(view.target).ok_or_else(|| CommandError::Unavailable("source board unavailable".into()))?;
+    let original = AddedCopper::new(before);
     let copper = AddedCopper::new(view);
     let tracks = view.tracks();
-    for (step, id) in origins.keys().enumerate() {
+    for (step, (id, origin)) in origins.iter().enumerate() {
         if step > 0 && step.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
         }
         let index = tracks.binary_search_by_key(id, |track| track.id).map_err(|_| CommandError::Unavailable("split tail missing".into()))?;
-        copper.refuse_track(&keepouts, &tracks[index])?;
+        let old =
+            before.tracks().binary_search_by_key(origin, |track| track.id).map_err(|_| CommandError::Unavailable("split origin missing".into()))?;
+        copper.refuse_split_tail(&keepouts, &tracks[index], &original, &before.tracks()[old])?;
     }
     Ok(())
 }

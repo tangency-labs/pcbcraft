@@ -258,15 +258,20 @@ impl Exception {
 pub(super) struct Hit<'a> {
     pub owner: &'a str,
     pub name: &'a str,
-    /// The nets the area does allow, in words, when it names pads.
-    pub allows: Option<&'a str>,
+    exception: &'a Exception,
 }
 
 impl Hit<'_> {
     /// The area in words for a message, such as `Footprint 3 rule area ANT, which allows only the
     /// net of pad 1`.
     pub fn text(&self) -> String {
-        self.allows.map_or_else(|| self.name.to_owned(), |nets| format!("{}, which allows only {nets}", self.name))
+        self.exception.text.as_deref().map_or_else(|| self.name.to_owned(), |nets| format!("{}, which allows only {nets}", self.name))
+    }
+
+    /// Name the offending area and any pad-net exception in the command error.
+    fn refusal(&self, what: &str) -> crate::CommandError {
+        let except = self.exception.text.as_deref().map(|nets| format!(" except on {nets}")).unwrap_or_default();
+        crate::CommandError::InvalidParams(format!("This {what} would enter {} (owner {}), which forbids {what}s{except}.", self.name, self.owner))
     }
 }
 
@@ -370,7 +375,7 @@ impl CopperKeepouts {
                 return None;
             }
             match area.intersects(contour, restriction) {
-                Ok(true) => Some(Ok(Hit { owner: &area.owner, name: &area.name, allows: area.exception.text.as_deref() })),
+                Ok(true) => Some(Ok(Hit { owner: &area.owner, name: &area.name, exception: &area.exception })),
                 Ok(false) => None,
                 Err(error) => Some(Err(format!("{}: {error}", area.name))),
             }
@@ -426,14 +431,11 @@ impl<'a> AddedCopper<'a> {
     ) -> Result<(), crate::CommandError> {
         use crate::CommandError;
         let mut hit = keepouts.matches(contour, layers, restriction, &[], None).next();
-        if matches!(&hit, Some(Ok(hit)) if hit.allows.is_some()) {
+        if matches!(&hit, Some(Ok(hit)) if hit.exception.text.is_some()) {
             hit = keepouts.matches(contour, layers, restriction, self.nets(id)?, None).next();
         }
         match hit {
-            Some(Ok(Hit { owner, name, allows })) => {
-                let except = allows.map(|nets| format!(" except on {nets}")).unwrap_or_default();
-                Err(CommandError::InvalidParams(format!("This {what} would enter {name} (owner {owner}), which forbids {what}s{except}.")))
-            }
+            Some(Ok(hit)) => Err(hit.refusal(what)),
             Some(Err(error)) => Err(CommandError::Unavailable(error)),
             None => Ok(()),
         }
@@ -443,6 +445,36 @@ impl<'a> AddedCopper<'a> {
     pub(super) fn refuse_track(&self, keepouts: &CopperKeepouts, track: &super::track::Track) -> Result<(), crate::CommandError> {
         let contour = super::geometry::Contour::segment(track.start, track.end, track.width_nm)?;
         self.refuse_contour(keepouts, track.id, &contour, &[track.layer], Restriction::Tracks, "track")
+    }
+
+    /// An exact subsegment's capsule adds no copper. Its only possible new violation
+    /// is losing a pad-net exception. Check each overlapping area independently:
+    /// an existing violation in one cannot mask a lost exception in another.
+    /// If rounding breaks containment, apply the full new-track check instead.
+    pub(super) fn refuse_split_tail(
+        &self,
+        keepouts: &CopperKeepouts,
+        tail: &super::track::Track,
+        before: &AddedCopper<'_>,
+        original: &super::track::Track,
+    ) -> Result<(), crate::CommandError> {
+        if tail.layer != original.layer
+            || tail.width_nm != original.width_nm
+            || ![tail.start, tail.end].into_iter().all(|p| super::geometry::point_on_segment(p, original.start, original.end))
+        {
+            return self.refuse_track(keepouts, tail);
+        }
+        if !keepouts.0.iter().any(|area| !area.exception.nets.is_empty()) {
+            return Ok(());
+        }
+        let contour = super::geometry::Contour::segment(tail.start, tail.end, tail.width_nm)?;
+        for hit in keepouts.matches(&contour, &[tail.layer], Restriction::Tracks, &[], None) {
+            let hit = hit.map_err(crate::CommandError::Unavailable)?;
+            if !hit.exception.nets.is_empty() && hit.exception.allows(before.nets(original.id)?) && !hit.exception.allows(self.nets(tail.id)?) {
+                return Err(hit.refusal("track"));
+            }
+        }
+        Ok(())
     }
 
     /// Like [`refuse_added_copper`], for the objects in `added`.

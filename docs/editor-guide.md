@@ -1540,11 +1540,19 @@ would touch copper outside the island, or if that split-tail external-copper
 check reaches its narrow-phase pair cap, the island keeps all of its old copper
 instead of failing with `cap_exceeded`. If the split tails would put the board
 above 65,536 tracks, the new route stays and the island keeps all its old
-tracks and vias. Previewing loop
-removals without changing the board requires both `remove_loops: true` and
-`dry_run: true`; the preview returns the same `loop_removal` diff (including
-`split_tracks` and `kept_vias`). Circular tracks can be removed whole
-(`removed_arcs`), but only straight segments can be split.
+tracks and vias. Circular tracks can be removed whole (`removed_arcs`), but
+only straight segments can be split.
+
+A split tail that newly violates a footprint rule area rejects the **entire
+route** in preview and on apply, even if the new route itself misses the area.
+This can happen if rounding moves the tail into the area or the tail loses a
+pad-net exception. An exact subsegment can keep an existing violation.
+
+To preview loop removal without changing the board, set both `remove_loops: true`
+and `dry_run: true`. The preview returns the same `loop_removal` diff fields
+(including `split_tracks` and `kept_vias`), but newly allocated IDs are
+provisional. Use `split_tracks[].kept_tracks` from the applied response for
+the actual tail IDs.
 
 The **Tracks** and **Vias**
 selection filters turn picking of each off, by click, drag, U or box, and drop that kind
