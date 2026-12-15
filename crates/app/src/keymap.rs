@@ -74,6 +74,8 @@ pub const SCHEMATIC_LEAVE_SHEET: &str = "schematic.leave_sheet";
 
 // Board
 pub const BOARD_ROUTE: &str = "board.route";
+/// Start Route › Pair, which routes both tracks of a differential pair together.
+pub const BOARD_ROUTE_PAIR: &str = "board.route_pair";
 pub const BOARD_VIA: &str = "board.via";
 pub const BOARD_MEASURE: &str = "board.measure";
 pub const BOARD_POUR_COPPER: &str = "board.pour_copper";
@@ -88,6 +90,8 @@ pub const BOARD_ROTATE_CW: &str = "board.rotate_cw";
 pub const BOARD_FLIP: &str = "board.flip";
 pub const BOARD_SELECT_CONNECTED: &str = "board.select_connected";
 pub const BOARD_DRAG_TRACK: &str = "board.drag_track";
+/// Switch between 45° and 90° corners while routing.
+pub const BOARD_ROUTE_CORNERS: &str = "board.route_corners";
 pub const BOARD_VIEW_PRESET_ALL: &str = "board.view_preset_all";
 pub const BOARD_VIEW_PRESET_TOP: &str = "board.view_preset_top";
 pub const BOARD_VIEW_PRESET_BOTTOM: &str = "board.view_preset_bottom";
@@ -346,6 +350,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(SCHEMATIC_LEAVE_SHEET, "Schematic", "Leave sheet", &["Alt+Backspace"], Scope::Schematic),
     // Board
     spec(BOARD_ROUTE, "Board", "Route track", &["X"], Scope::Board),
+    spec(BOARD_ROUTE_PAIR, "Board", "Route differential pair", &["6"], Scope::Board),
     spec(BOARD_VIA, "Board", "Place via", &["Ctrl+Shift+X"], Scope::Board),
     spec(BOARD_MEASURE, "Board", "Measure distance", &["Ctrl+Shift+M"], Scope::Board),
     spec(BOARD_POUR_COPPER, "Board", "Pour copper", &["B"], Scope::Board),
@@ -360,6 +365,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(BOARD_FLIP, "Board", "Flip", &["F"], Scope::Board),
     spec(BOARD_SELECT_CONNECTED, "Board", "Select connected copper", &["U"], Scope::Board),
     spec(BOARD_DRAG_TRACK, "Board", "Drag track segment", &["D"], Scope::Board),
+    spec(BOARD_ROUTE_CORNERS, "Board", "Switch 45° and 90° corners while routing", &["Ctrl+Slash"], Scope::Board),
     spec(BOARD_VIEW_PRESET_ALL, "Board", "View preset: all layers", &[], Scope::Board),
     spec(BOARD_VIEW_PRESET_TOP, "Board", "View preset: top side", &[], Scope::Board),
     spec(BOARD_VIEW_PRESET_BOTTOM, "Board", "View preset: bottom side", &[], Scope::Board),
@@ -733,6 +739,14 @@ impl Keymap {
                 continue;
             };
             keymap.set_keys(spec, keys);
+        }
+        // A saved binding predating Route Pair owns 6. Leave Pair available in the ribbon.
+        if !keymap.custom.contains_key(BOARD_ROUTE_PAIR)
+            && SHORTCUTS.iter().any(|spec| {
+                scopes_clash(spec.scope, Scope::Board) && keymap.custom.get(spec.id).is_some_and(|keys| keys.iter().any(|key| key == "6"))
+            })
+        {
+            keymap.custom.insert(BOARD_ROUTE_PAIR.to_owned(), Vec::new());
         }
         keymap.drop_conflicting_overrides();
         keymap
@@ -1970,12 +1984,17 @@ mod tests {
         assert_eq!(canonical_key("Ctrl+NotAKey"), None);
         assert_eq!(canonical_key(&"A".repeat(MAX_KEY_BYTES + 1)), None);
 
-        // Platform chord formatting via solidcraft_ui_kit::chord_label_for_platform.
+        // Platform chord formatting via pcbcraft_chrome::chord_label_for_platform.
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Shift+S", true), "Cmd+Shift+S");
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Alt+Backspace", true), "Option+Backspace");
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Cmd+K", true), "Ctrl+Cmd+K");
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Shift+S", false), "Ctrl+Shift+S");
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Alt+Backspace", false), "Alt+Backspace");
+        // Punctuation keys show their character.
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Slash", false), "Ctrl+/");
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Slash", true), "Cmd+/");
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Period", false), ".");
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Plus", false), "Ctrl+Plus");
     }
 
     #[test]
@@ -2845,6 +2864,17 @@ mod tests {
         assert_eq!(km.bind(LIBRARY_PLACE_LINE, "Equals", false), Ok(()));
         assert_eq!(km.bind(BOARD_MEASURE, "Shift+Equals", false), Ok(()));
         assert_eq!(km.keys(BOARD_PREV_LAYER), vec!["Minus"]);
+    }
+
+    /// Pair shortcuts leave pre-existing board and schematic assignments intact across reloads.
+    #[test]
+    fn pair_defaults_preserve_saved_keys() {
+        let saved = Keymap::load(&json!({BOARD_MOVE:"6",SCHEMATIC_MOVE:"End"}));
+        let loaded = Keymap::load(&saved.prefs());
+        assert_eq!(loaded.keys(BOARD_MOVE), ["6"]);
+        assert_eq!(loaded.keys(SCHEMATIC_MOVE), ["End"]);
+        assert!(loaded.keys(BOARD_ROUTE_PAIR).is_empty());
+        assert_eq!(Keymap::default().keys(BOARD_ROUTE_PAIR), ["6"]);
     }
 
     #[test]
