@@ -324,7 +324,7 @@ impl Panel {
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool) {
         let cancel = !ui.is_enabled()
-            || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape) || i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))));
+            || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape) || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
         if cancel && self.cancel_drag() {
             ui.ctx().request_repaint();
         }
