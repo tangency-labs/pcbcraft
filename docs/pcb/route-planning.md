@@ -566,7 +566,9 @@ route, and the command turns it into two coupled tracks and checks them.
   leg and a straight one, ordered so the fan turns least into the coupled run. With
   `end_positive` and `end_negative` (both or neither) the tracks fan out to those pads the same
   way. Without them the tracks end beside the centerline's last point, half a pitch to each
-  side; the last entry of each member's `points` is where to continue.
+  side; the last entry of each member's `points` is where to continue. Each pad number used
+  by the route must identify one land on its footprint. Preview and commit refuse a number
+  shared by multiple lands.
 - **Layer changes.** `layer_changes` lists centerline vertices, after the first and in
   increasing order, where both tracks change copper layer, in the same `{"at", "layer"}` form
   as [`pcb.add_tracks`](#command): the route starts on `layer` and continues on each change's

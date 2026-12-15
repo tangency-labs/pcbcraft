@@ -304,6 +304,35 @@ fn refuses_pads_off_the_pairs_nets() {
     assert!(error.contains("start_positive") && error.contains("not the pair's positive net"), "{error}");
 }
 
+/// Preview and commit both refuse when a start or end address could mean more than one land.
+#[test]
+fn refuses_ambiguous_pair_pad_addresses() {
+    for (number, parameter) in [("2", "start_positive"), ("1", "end_positive")] {
+        let mut f = fixture();
+        let mut project = f.s.snapshot().unwrap();
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+        let key = basic_components("resistor-0402").unwrap().key();
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        let mut duplicate = definition.pads.iter().find(|pad| pad.number == number).unwrap().clone();
+        duplicate.center.y_nm += MM;
+        definition.pads.push(duplicate);
+        f.s.open_snapshot(project);
+
+        let mut params = request(&f, &[p(7 * MM, 6 * MM), p(23 * MM, 6 * MM)]);
+        params["end_positive"] = f.end[0].clone();
+        params["end_negative"] = f.end[1].clone();
+        let before = f.s.snapshot().unwrap();
+        let revision = f.s.revision();
+        for dry_run in [true, false] {
+            params["dry_run"] = json!(dry_run);
+            let error = route(&mut f.s, params.clone()).unwrap_err();
+            assert!(error.contains(parameter) && error.contains("has multiple lands"), "{error}");
+            assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+            assert_eq!(f.s.revision(), revision);
+        }
+    }
+}
+
 /// Two 45° corners turning the same way around a segment too short for the inner track are
 /// refused with the length the segment would need.
 #[test]

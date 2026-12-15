@@ -108,9 +108,8 @@ struct Member {
     end: Option<(Point, Value)>,
 }
 
-/// Resolve one pad parameter on `layer`: where a track meets it and its address. The pad must exist, have
-/// copper on the route's layer, and belong to `membership`; each refusal names the parameter,
-/// the pad and its footprint reference, and the nets involved.
+/// Resolve one pad parameter to its contact on `layer` and its address. The address must name
+/// one land with copper on that layer and the expected net membership.
 fn pad_on_net(
     view: BoardView<'_>,
     query: &ClearanceQuery,
@@ -126,11 +125,13 @@ fn pad_on_net(
         .find(|footprint| footprint.id == footprint_id)
         .ok_or_else(|| CommandError::NotFound(format!("{key}: unknown footprint {footprint_id}")))?;
     let reference = if footprint.reference.is_empty() { footprint_id.to_owned() } else { footprint.reference.to_string() };
-    let pad = footprint
-        .pads
-        .iter()
-        .find(|pad| pad.number == number)
-        .ok_or_else(|| CommandError::NotFound(format!("{key}: {reference} has no pad {number}")))?;
+    let mut lands = footprint.pads.iter().filter(|pad| pad.number == number);
+    let pad = lands.next().ok_or_else(|| CommandError::NotFound(format!("{key}: {reference} has no pad {number}")))?;
+    if lands.next().is_some() {
+        return Err(CommandError::InvalidParams(format!(
+            "{key}: pad {number} of {reference} has multiple lands. Pair routing requires a pad number with one land."
+        )));
+    }
     let object = query
         .objects()
         .iter()
