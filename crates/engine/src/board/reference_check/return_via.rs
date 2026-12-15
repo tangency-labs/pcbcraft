@@ -15,7 +15,7 @@ use uuid::Uuid;
 use super::{
     Basis, Evidence, LayerBasis, Side, Sides, capture_from_fill, physical_layer_basis, saved_binding_blocker,
     super::{
-        fill::{Fill, FillAuthority, FillObservation},
+        fill::{Fill, FillObservation},
         track::{Track, Via},
         view::BoardView,
     },
@@ -144,7 +144,7 @@ impl Plan {
         profile: Option<Uuid>,
         sides: &Sides,
         required_nm: i64,
-        fill: &mut Option<(FillAuthority, FillObservation)>,
+        fill: &mut Option<(Arc<()>, FillObservation)>,
     ) -> Self {
         let transitions = match transitions(view, track) {
             Ok(transitions) => transitions,
@@ -284,7 +284,7 @@ fn plan_transition(
     to_signal_layer: Uuid,
     source: &LayerResolution,
     target: LayerResolution,
-    fill: &mut Option<(FillAuthority, FillObservation)>,
+    fill: &mut Option<(Arc<()>, FillObservation)>,
     shared_fill: &mut Option<Arc<Fill>>,
 ) -> PlannedOutcome {
     if matches!(source, LayerResolution::NoReferenceSet) || matches!(target, LayerResolution::NoReferenceSet) {

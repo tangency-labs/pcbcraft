@@ -935,7 +935,7 @@ fn return_via_reports_no_reference_set_and_never_guesses_planes() {
 /// bindings on the destination layer report unavailable rather than guessing.
 #[test]
 fn return_via_handles_arc_tracks_ambiguous_vias_and_unresolved_bindings() {
-    use crate::{ADD_VIA, REFILL_ZONES, SET_BOARD_SETUP, board::arc::ArcTrack, schematic::Point};
+    use crate::{ADD_VIA, REFILL_ZONES, SET_BOARD_SETUP};
     let (mut s, layers, nets, track) = transition_fixture();
     let gnd = nets[0];
     let setup = json!(view(&s).setup().unwrap());
@@ -953,17 +953,14 @@ fn return_via_handles_arc_tracks_ambiguous_vias_and_unresolved_bindings() {
     add_transition_zone(&mut s, layers[2], gnd);
     let stitch = add_stitch_via(&mut s, 10_000_000, 11_000_000, gnd);
     // Add an unrelated arc track on L1 to verify copper-node indexing handles arcs cleanly.
-    let arc = ArcTrack {
-        id: Uuid::from_u128(0x2399),
-        locked: false,
-        layer: layers[0],
-        width_nm: 200_000,
-        start: Point { x_nm: 2_000_000, y_nm: 2_000_000 },
-        mid: Point { x_nm: 3_000_000, y_nm: 3_000_000 },
-        end: Point { x_nm: 4_000_000, y_nm: 2_000_000 },
-    };
-    edit(&mut s, SET_ARCS, json!({"arcs":[arc]}));
     let board = view(&s).target.board;
+    edit(
+        &mut s,
+        SET_ARCS,
+        json!({"board":board,"arcs":[{"id":Uuid::from_u128(0x2399),"layer":layers[0],"width_nm":200_000,
+        "center":{"x_nm":3_000_000,"y_nm":2_000_000},"start":{"x_nm":4_000_000,"y_nm":2_000_000},
+        "end":{"x_nm":3_000_000,"y_nm":3_000_000},"direction":"clockwise"}]}),
+    );
     s.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
 
     let with_arc = s
