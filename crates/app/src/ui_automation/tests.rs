@@ -1793,6 +1793,8 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while command(&mut h, "ui.at", json!({"window":0,"handle":witness})).is_err() {
         assert!(Instant::now() < deadline, "Matching witness did not appear");
+        // The unfolded group can open below the card's visible body; scroll it into view.
+        let _ = command(&mut h, "ui.scroll", json!({"window":0,"target":{"handle":section},"delta_x":0,"delta_y":-60}));
         tick(&mut h);
     }
     h.get_by_label("Copper groups include modeled pad, track, via or arc copper.");
