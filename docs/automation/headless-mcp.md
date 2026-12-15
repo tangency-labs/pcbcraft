@@ -296,11 +296,12 @@ keeps its assignment on the surviving tails and is not protected. So is old copp
 the outline of a copper pour (filled or not) whose net is the island's net or
 cannot be confirmed to differ, whether it would be deleted whole or only split: the pour may
 join that copper to pads the route does not reach, such as a remote pad on the pour's layer.
-The lock takes precedence: a
-wider old path that also holds locked or protected copper is kept, with only
-those IDs listed in `kept_locked` and nothing listed in `kept_narrower`. When
-`remove_vias` is false, old loop chains that would require deleting an internal
-old via are kept and those internal via IDs are listed in `kept_vias`. If
+When `remove_vias` is false, a chain that would require deleting an internal
+old via is kept. If the chain contains no locked or protected copper, the
+report lists those via IDs in `kept_vias` and, if the chain is wider than the
+new route, its track IDs in `kept_narrower`. Locked or protected copper takes
+precedence: only those IDs are listed in `kept_locked`, and the chain adds
+nothing to `kept_narrower` or `kept_vias`. If
 removing the planned paths would disconnect any surviving pad, via or
 segment (for example an old spur that touched only a removed end cap), if a
 materialized split tail would touch copper outside the island (including a
