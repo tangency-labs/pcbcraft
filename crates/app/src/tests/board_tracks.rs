@@ -1167,6 +1167,39 @@ fn unfinished_routes_cancel_and_finish_from_the_keyboard() {
     assert_eq!(routed[0].width_nm, 500_000);
 }
 
+/// Ctrl+/ switches the sections that follow between 45° and 90° corners, within one route too, and
+/// `/` then swaps the horizontal and the vertical leg. The routing menu and Router Settings show and
+/// change the same choice.
+#[test]
+fn right_angle_corners_are_a_choice_while_routing() {
+    use pcbcraft_engine::board::route::Posture;
+    let mut h = routable();
+    click(&mut h, "Layout");
+    click(&mut h, "Route tracks on the active copper layer");
+    let start = Point { x_nm: 2_540_000, y_nm: 2_540_000 };
+    let at = |x: i64, y: i64| Point { x_nm: start.x_nm + x * 1_270_000, y_nm: start.y_nm + y * 1_270_000 };
+    click_route(&mut h, start);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::Slash);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.corners, Posture::Orthogonal);
+    click_route(&mut h, at(4, 2));
+    h.key_press(Key::Slash);
+    h.run();
+    click_route(&mut h, at(6, 4));
+    right_click_route(&mut h, at(6, 4));
+    click(&mut h, "90° corners");
+    assert_eq!(h.state().views.active.board.tracks.corners, Posture::Diagonal);
+    click_route(&mut h, at(9, 3));
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().message, None);
+    let routed = tracks(&h);
+    let has = |a: Point, b: Point| routed.iter().any(|track| [(track.start, track.end), (track.end, track.start)].contains(&(a, b)));
+    assert!(has(start, at(4, 0)) && has(at(4, 0), at(4, 2)) && has(at(4, 2), at(4, 4)), "horizontal first, then vertical first: {routed:?}");
+    assert!(has(at(4, 4), at(6, 4)), "{routed:?}");
+    assert!(routed.iter().any(|track| (track.start.x_nm - track.end.x_nm).abs() == (track.start.y_nm - track.end.y_nm).abs()), "{routed:?}");
+}
+
 /// While a route, a copper line or a zone outline is being drawn, Backspace still removes its
 /// last vertex and leaves a board selection and everything else in place.
 #[test]
