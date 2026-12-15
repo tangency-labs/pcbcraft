@@ -962,6 +962,22 @@ impl<'a> BoardView<'a> {
         reference_graphics(self.project, &placement, &view.reference, offset)
     }
 
+    /// Project disposable user and technical artwork for a footprint at a preview pose, applying
+    /// the board's text readability setting to live reference designators. The view must belong to
+    /// this board.
+    pub fn user_graphics_preview(self, view: &FootprintView<'_>) -> Vec<UserGraphicView> {
+        let Some(id) = crate::schematic::wiring::parse_id(&view.id, "footprint-").filter(|_| view.board == self.target) else { return Vec::new() };
+        let placements = self.project.board.footprints();
+        let Ok(index) = placements.binary_search_by_key(&id, |footprint| footprint.id) else { return Vec::new() };
+        let mut placement = placements[index].clone();
+        placement.x_nm = view.position.x_nm;
+        placement.y_nm = view.position.y_nm;
+        placement.rotation = view.rotation;
+        placement.bottom = view.bottom;
+        let definition = self.project.board.definition_for(&placement);
+        user_graphics(self.project, &placement, definition, &view.reference, &view.value, ProjectionArtwork::All)
+    }
+
     /// Project schematic component selection into this board's placement IDs. Wires and missing
     /// assignments produce no match; reference text and matching object ordinals are not links.
     pub fn footprints_for_selection(self, selection: &Selection) -> BTreeSet<String> {
@@ -1139,7 +1155,13 @@ fn user_graphics(
     }
     let (artwork, fields) = resolved_user_text(project, footprint, definition);
     let value = resolved_artwork_value(project, footprint, value);
-    let mut graphics: Vec<_> = super::user_artwork::paths(&artwork, &fields, Some((reference, &value)), |layer| resolve(layer).is_some())
+    let readability = super::user_artwork::PlacedReadability {
+        footprint_rotation: footprint.rotation,
+        bottom: footprint.bottom,
+        policy: project.board.silkscreen.unwrap_or_default().text_readability,
+    };
+    let mut graphics: Vec<_> =
+        super::user_artwork::placed_paths(&artwork, &fields, (reference, &value), readability, |layer| resolve(layer).is_some())
         .filter_map(|(local_layer, path)| {
             Some(UserGraphicView {
                 layer: resolve(local_layer)?,

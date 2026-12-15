@@ -30,11 +30,17 @@ impl TextReadability {
     /// Whether text whose viewed counterclockwise rotation is `degrees` (`0..360`) turns 180
     /// degrees to stay readable under this setting.
     pub fn should_flip(self, degrees: u16) -> bool {
-        let angle = degrees % 360;
+        self.should_flip_mdeg(u32::from(degrees % 360) * 1_000)
+    }
+
+    /// Whether text whose viewed counterclockwise rotation is `millidegrees` (`0..360_000`) turns
+    /// 180 degrees to stay readable under this setting.
+    pub fn should_flip_mdeg(self, millidegrees: u32) -> bool {
+        let angle = millidegrees % 360_000;
         match self {
             Self::Off => false,
-            Self::BottomOrRight => (91..=270).contains(&angle),
-            Self::BottomOrLeft => (90..270).contains(&angle),
+            Self::BottomOrRight => (90_001..=270_000).contains(&angle),
+            Self::BottomOrLeft => (90_000..270_000).contains(&angle),
         }
     }
 
@@ -48,10 +54,27 @@ impl TextReadability {
         if bottom { (360 + local - fp) % 360 } else { (fp + local) % 360 }
     }
 
+    /// Effective viewed counterclockwise rotation (`0..360_000`, in millidegrees) of footprint-local
+    /// text with rotation `local_rotation_mdeg` and local X mirror `mirrored`, placed on a
+    /// footprint at `(footprint_rotation, bottom)`. Viewed from the face on which the text is
+    /// unmirrored (`bottom != mirrored` indicates the back view, mirrored in X).
+    pub fn effective_rotation_mdeg(footprint_rotation: u16, bottom: bool, local_rotation_mdeg: u32, mirrored: bool) -> u32 {
+        let fp = u32::from(footprint_rotation % 360) * 1_000;
+        let local = local_rotation_mdeg % 360_000;
+        let board = if bottom { (360_000 + fp - local) % 360_000 } else { (fp + local) % 360_000 };
+        if bottom != mirrored { (360_000 - board) % 360_000 } else { board }
+    }
+
     /// Whether footprint designator text at `local_rotation` on a placement at
     /// `(footprint_rotation, bottom)` turns 180 degrees to stay readable.
     pub fn flips_footprint_text(self, footprint_rotation: u16, bottom: bool, local_rotation: u16) -> bool {
         self.should_flip(Self::effective_rotation(footprint_rotation, bottom, local_rotation))
+    }
+
+    /// Whether footprint-local designator text with `(local_rotation_mdeg, mirrored)` on a
+    /// placement at `(footprint_rotation, bottom)` turns 180 degrees to stay readable.
+    pub fn flips_footprint_text_mdeg(self, footprint_rotation: u16, bottom: bool, local_rotation_mdeg: u32, mirrored: bool) -> bool {
+        self.should_flip_mdeg(Self::effective_rotation_mdeg(footprint_rotation, bottom, local_rotation_mdeg, mirrored))
     }
 }
 

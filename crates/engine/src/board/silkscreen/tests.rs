@@ -215,6 +215,54 @@ fn text_readability_angles_cover_all_360_degrees_and_both_sides() {
     }
 }
 
+/// Millidegree readability honors sub-degree boundaries (90.001° flips under both choices;
+/// 270.001° never flips) and handles all four `(bottom, mirrored)` combinations consistently.
+#[test]
+fn text_readability_millidegree_and_mirror_boundaries() {
+    for (mdeg, bor, bol) in [
+        (0, false, false),
+        (89_500, false, false),
+        (89_999, false, false),
+        (90_000, false, true),
+        (90_001, true, true),
+        (90_500, true, true),
+        (180_000, true, true),
+        (269_500, true, true),
+        (269_999, true, true),
+        (270_000, true, false),
+        (270_001, false, false),
+        (270_500, false, false),
+        (359_999, false, false),
+    ] {
+        assert!(!TextReadability::Off.should_flip_mdeg(mdeg), "Off must never flip at {mdeg}");
+        assert_eq!(TextReadability::BottomOrRight.should_flip_mdeg(mdeg), bor, "BottomOrRight at {mdeg}");
+        assert_eq!(TextReadability::BottomOrLeft.should_flip_mdeg(mdeg), bol, "BottomOrLeft at {mdeg}");
+    }
+
+    // All four (bottom, mirrored) combinations:
+    // - front, unmirrored: viewed = (fp + local) % 360_000
+    // - back, unmirrored: viewed = (local - fp) % 360_000
+    // - back, mirrored (e.g. front-facing text on a back footprint): viewed = (fp - local) % 360_000
+    // - front, mirrored (e.g. back-facing text on a front footprint): viewed = -(fp + local) % 360_000
+    assert_eq!(TextReadability::effective_rotation_mdeg(0, false, 90_500, false), 90_500);
+    assert_eq!(TextReadability::effective_rotation_mdeg(90, false, 0, false), 90_000);
+    assert_eq!(TextReadability::effective_rotation_mdeg(90, true, 0, false), 270_000);
+    assert_eq!(TextReadability::effective_rotation_mdeg(0, true, 90_500, false), 90_500);
+    assert_eq!(TextReadability::effective_rotation_mdeg(90, true, 0, true), 90_000);
+    assert_eq!(TextReadability::effective_rotation_mdeg(180, true, 90_000, true), 90_000);
+    assert_eq!(TextReadability::effective_rotation_mdeg(90, false, 0, true), 270_000);
+    assert_eq!(TextReadability::effective_rotation_mdeg(180, false, 0, true), 180_000);
+
+    // 90.5° flips under BottomOrRight (unlike 90.0°), while 270.5° does not flip (unlike 270.0°).
+    assert!(TextReadability::BottomOrRight.flips_footprint_text_mdeg(0, false, 90_500, false));
+    assert!(!TextReadability::BottomOrRight.flips_footprint_text_mdeg(0, false, 90_000, false));
+    assert!(!TextReadability::BottomOrRight.flips_footprint_text_mdeg(0, false, 270_500, false));
+    assert!(TextReadability::BottomOrRight.flips_footprint_text_mdeg(0, false, 270_000, false));
+    // Back face with local 90.5° and fp=0° also views as 90.5° and flips under both choices.
+    assert!(TextReadability::BottomOrRight.flips_footprint_text_mdeg(0, true, 90_500, false));
+    assert!(TextReadability::BottomOrLeft.flips_footprint_text_mdeg(0, true, 90_500, false));
+}
+
 /// Keeping designators readable flips rotated reference graphics in place in BoardView and
 /// matches Gerber Silkscreen output identically, without changing stored footprint rotations or
 /// text overrides. Turning readability back off restores the original artwork and saved bytes.

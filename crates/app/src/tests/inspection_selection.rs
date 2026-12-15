@@ -851,7 +851,7 @@ fn pad_stack_flip_preview_matches_committed_mounting_side() {
         let board = app.session.project().unwrap().boards().next().unwrap();
         let source = app.views.active.input(&app.session).unwrap();
         let mut preview = board.footprint(&footprint).unwrap();
-        crate::board_canvas::preview_footprint(&mut preview, source, board.setup(), position, 0, true);
+        crate::board_canvas::preview_footprint(&mut preview, source, board, position, 0, true);
         assert!(preview.pads[0].copper_land_on(layer).is_none());
         preview.pads[0].clone()
     };

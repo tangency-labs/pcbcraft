@@ -1659,7 +1659,7 @@ impl FootprintDefinition {
 
 /// Rotate stroked lettering 180 degrees around its own bounding-box centre so it stays inside
 /// the exact same clearance envelope relative to the footprint's pads and silkscreen body.
-fn flip_paths_in_place(paths: &mut [Vec<Point>]) {
+pub(crate) fn flip_paths_in_place(paths: &mut [Vec<Point>]) {
     let mut points = paths.iter().flatten();
     let Some(first) = points.next() else { return };
     let (left, top, right, bottom) =

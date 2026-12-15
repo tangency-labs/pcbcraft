@@ -336,12 +336,7 @@ fn footprint_preview(
     board: pcbcraft_engine::board::view::BoardView<'_>,
     pose: Pose,
 ) {
-    crate::board_canvas::preview_footprint(&mut footprint, source, board.setup(), pose.position, pose.rotation, pose.bottom);
-    if footprint.physical_reference && !board.silkscreen().text_readability.is_default() {
-        let reference = board.reference_preview(&footprint, footprint.reference_offset);
-        footprint.graphics.retain(|graphic| !graphic.reference);
-        footprint.graphics.extend(reference);
-    }
+    crate::board_canvas::preview_footprint(&mut footprint, source, board, pose.position, pose.rotation, pose.bottom);
     let points = footprint
         .pads
         .iter()
