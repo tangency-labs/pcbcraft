@@ -1090,15 +1090,19 @@ fn mixed_bus_wrap_preserves_copied_electrical_groups() {
     }
 }
 
+/// Wire each marker to its own resistor so only named connections join the terminals.
+fn wired_marker(source: &mut Session, sheet: SheetTarget, x: i64, name: &str, style: &str) {
+    apply(source, crate::PLACE_SYMBOL, json!({"sheet":sheet.id(),"definition":"resistor","x_nm":x,"y_nm":0}));
+    apply(source, net_labels::ADD, json!({"sheet":sheet.id(),"name":name,"style":style,"x_nm":x,"y_nm":-8*GRID_NM}));
+    let view = source.project().unwrap().for_sheet(sheet).unwrap();
+    let pin = view.symbols().last().unwrap().terminals()[1];
+    connect(source, sheet, WireEndpoint::Terminal(pin), WireEndpoint::NetLabel(view.net_labels().last().unwrap().id));
+}
+
 /// Separate wires so only name equality can connect the first two terminals.
 fn wired_markers(source: &mut Session, sheet: SheetTarget, names: [&str; 3]) {
     for (i, name) in names.into_iter().enumerate() {
-        let x = i as i64 * 24 * GRID_NM;
-        let style = if i == 1 { "global" } else { "local" };
-        apply(source, crate::PLACE_SYMBOL, json!({"sheet":sheet.id(),"definition":"resistor","x_nm":x,"y_nm":0}));
-        apply(source, net_labels::ADD, json!({"sheet":sheet.id(),"name":name,"style":style,"x_nm":x,"y_nm":-8*GRID_NM}));
-        let view = source.project().unwrap().for_sheet(sheet).unwrap();
-        connect(source, sheet, WireEndpoint::Terminal(view.symbols()[i].terminals()[1]), WireEndpoint::NetLabel(view.net_labels()[i].id));
+        wired_marker(source, sheet, i as i64 * 24 * GRID_NM, name, if i == 1 { "global" } else { "local" });
     }
 }
 
@@ -1149,6 +1153,81 @@ fn whole_sheet_rename_checks_original_wired_groups() {
                 apply(&mut occupied, crate::sheets::RENAME_SHEET, json!({"sheet":root.id(),"name":"Filter"}));
                 assert_name_refusal(&mut occupied, &text, 0, "copied electrical group");
             }
+        }
+    }
+}
+
+/// Select both root globals and the child symbol. The optional mixed bus forces
+/// the root onto a wrapper, including when a flat trial exceeds the label cap.
+fn root_global_block(wrapped: bool, child_name: &str) -> String {
+    let mut source = bus_context("");
+    let root = source.project().unwrap().sheet_target();
+    wired_marker(&mut source, root, 0, "Filter", "global");
+    wired_marker(&mut source, root, 24 * GRID_NM, "Filter copy 1", "global");
+    if wrapped {
+        for (i, (name, style)) in [("G[0..1]", "bus"), ("G0", "global"), ("G1", "local")].into_iter().enumerate() {
+            apply(&mut source, net_labels::ADD, json!({"name":name,"style":style,"x_nm":i as i64*24*GRID_NM,"y_nm":-16*GRID_NM}));
+        }
+    }
+    apply(&mut source, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"Filter","x_nm":48*GRID_NM,"y_nm":0}));
+    let child = source.project().unwrap().sheets().find(|s| s.name == "Filter").unwrap().target;
+    wired_marker(&mut source, child, 0, child_name, "global");
+    let view = source.project().unwrap().for_sheet(root).unwrap();
+    check_latest_root_globals(&view);
+    let capture = json!({
+        "name":"Global joins", "sheet":root.id(), "expected_revision":source.revision(),
+        "objects":[format!("sheet-symbol-{}", view.sheet_symbols()[0].id)],
+        "items":{
+            "symbols":view.symbols().iter().map(|s| s.id()).collect::<Vec<_>>(),
+            "wires":view.wires().iter().map(|w| w.id()).collect::<Vec<_>>(),
+            "net_labels":view.net_labels().iter().map(|l| l.object_id()).collect::<Vec<_>>()
+        }
+    });
+    source.execute(CAPTURE, &capture).unwrap()["block"].as_str().unwrap().to_owned()
+}
+
+/// Follow the newest sheet symbol, not the display name of an earlier copy.
+fn check_latest_root_globals(root: &Project) {
+    let child = root.for_sheet(SheetTarget { project: root.id(), sheet: root.sheet_symbols().last().unwrap().child }).unwrap();
+    let graph = root.electrical_connectivity();
+    let net = |view: &Project, i: usize| graph.net_index_for(view.symbols()[i].terminals()[1]).unwrap();
+    let first = root.symbols().len() - 2;
+    assert_eq!(net(root, first), net(&child, 0));
+    assert_ne!(net(root, first + 1), net(&child, 0));
+}
+
+/// A renamed child must not switch from one copied root global to the other.
+/// A literal child anchor stays on the first global even through repeated renames.
+#[test]
+fn selected_root_and_descendant_share_global_groups() {
+    for (wrapped, load) in [(false, 0), (true, 0), (true, net_labels::MAX_LABELS - 1)] {
+        let dynamic = root_global_block(wrapped, "${SHEETNAME}");
+        let mut occupied = bus_context("");
+        let sheet = occupied.project().unwrap().sheet_target();
+        apply(&mut occupied, crate::sheets::RENAME_SHEET, json!({"sheet":sheet.id(),"name":"Filter"}));
+        assert_name_refusal(&mut occupied, &dynamic, 0, "copied electrical group");
+        let mut target = bus_context("");
+        for i in 0..load {
+            apply(&mut target, net_labels::ADD, json!({"name":format!("NET{i}"),"style":"local","x_nm":i as i64*GRID_NM,"y_nm":0}));
+        }
+        let literal = root_global_block(wrapped, "Filter");
+        for (x, text) in [(0, &dynamic), (96 * GRID_NM, &literal)] {
+            let before = target.snapshot().unwrap();
+            let mut params = json!({"text":text,"x_nm":x,"y_nm":40*GRID_NM,"expected_revision":target.revision(),"dry_run":true});
+            let preview = target.execute(INSERT, &params).unwrap();
+            assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+            assert_eq!(preview["block_preview"]["counts"]["sheets"], 1 + usize::from(wrapped));
+            params["dry_run"] = json!(false);
+            target.execute(INSERT, &params).unwrap();
+            let after = target.snapshot().unwrap();
+            let root = if wrapped {
+                assert_eq!(after.net_labels(), before.net_labels());
+                SheetTarget { project: after.id(), sheet: after.sheet_symbols().last().unwrap().child }
+            } else {
+                after.sheet_target()
+            };
+            check_latest_root_globals(&after.for_sheet(root).unwrap());
+            assert_name_refusal(&mut target, &dynamic, x + 96 * GRID_NM, "copied electrical group");
         }
     }
 }

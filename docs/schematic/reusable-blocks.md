@@ -109,7 +109,11 @@ allocating IDs or modifying project state:
   would break that connection and could join a different local label instead.
   Preview and insertion both refuse this copy. The check includes whole sheets,
   selected descendants, ports, power terminals and nested variables such as the
-  default `${TITLE}`. Use literal names for connections that should stay fixed.
+  default `${TITLE}`. Global labels and power terminals on the selection root
+  share nets with those on copied descendants, whether the root lands on the
+  destination sheet or in an automatic wrapper. A new sheet name or page
+  number must not split or merge those global nets. Use literal names for
+  connections that should stay fixed.
   Project parameters still come from the destination, and a flat selection
   uses the page you address.
 - Preview and insertion also refuse a block if it changes the resolved name

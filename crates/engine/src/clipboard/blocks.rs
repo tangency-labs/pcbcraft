@@ -719,14 +719,18 @@ struct CopiedGroups {
 }
 
 impl CopiedGroups {
-    fn record(&mut self, original: &str, before: &str, after: &str) -> Result<(), CommandError> {
-        if self.original.entry(original.into()).or_insert_with(|| after.into()) != after
-            || self.forward.entry(before.into()).or_insert_with(|| after.into()) != after
-            || self.reverse.entry(after.into()).or_insert_with(|| before.into()) != before
-        {
+    /// Refuse if the same group has already been mapped to a different name.
+    fn bind(names: &mut HashMap<String, String>, from: &str, to: &str) -> Result<(), CommandError> {
+        if names.entry(from.into()).or_insert_with(|| to.into()) != to {
             return Err(invalid("inserting this block would change a copied electrical group; use literal net names"));
         }
         Ok(())
+    }
+
+    fn record(&mut self, original: &str, before: &str, after: &str) -> Result<(), CommandError> {
+        Self::bind(&mut self.original, original, after)?;
+        Self::bind(&mut self.forward, before, after)?;
+        Self::bind(&mut self.reverse, after, before)
     }
 }
 
@@ -755,6 +759,7 @@ fn check_copied_groups(source: &Project, destination: &Project, next: &Project) 
     let order = next.page_order();
     let page = |target| order.iter().position(|&t| t == target).map(|i| i + 1).ok_or_else(mismatch);
     let mut globals = CopiedGroups::default();
+    let mut global_origins = HashMap::new();
     for (offset, index) in sources.enumerate() {
         let mut before = template.clone();
         before.sheet_index = index;
@@ -772,19 +777,25 @@ fn check_copied_groups(source: &Project, destination: &Project, next: &Project) 
         let number = page(after.sheet_target())?;
         let flat_number = if offset == 0 { page(destination.sheet_target())? } else { number - usize::from(wrapped) };
         let flat = (flat_number, order.len() - usize::from(wrapped));
-        let original_number =
-            if offset == 0 { flat_number } else { original_order.iter().position(|&t| t == before.sheet_target()).ok_or_else(mismatch)? + 1 };
-        let original = (original_number, original_order.len());
+        let captured_number = original_order.iter().position(|&t| t == before.sheet_target()).ok_or_else(mismatch)? + 1;
+        let original = (if offset == 0 { flat_number } else { captured_number }, original_order.len());
         let mut local = CopiedGroups::default();
         let mut marker = |old: &str, new: &str, global: bool| -> Result<(), CommandError> {
             let saved = before.resolved_net_name_on_page(old, Some(original));
             let intended = before.resolved_net_name_on_page(old, Some(flat));
             let placed = after.resolved_net_name_on_page(new, Some((number, order.len())));
             local.record(&saved, &intended, &placed)?;
-            // Explicit sheets also share global groups with each other. Selection
-            // root globals, in contrast, are interfaces on the caller's sheet.
-            if global && offset != 0 {
-                globals.record(&saved, &intended, &placed)?;
+            // Like build_net_topology, include the selection root in the same
+            // global map as every child, even when the root lands on the host.
+            // Page rebinding must neither split nor merge captured global nets.
+            if global {
+                let captured = if offset == 0 && flat_number != captured_number {
+                    before.resolved_net_name_on_page(old, Some((captured_number, original_order.len())))
+                } else {
+                    saved
+                };
+                globals.record(&captured, &intended, &placed)?;
+                CopiedGroups::bind(&mut global_origins, &placed, &captured)?;
             }
             Ok(())
         };
