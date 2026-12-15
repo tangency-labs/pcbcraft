@@ -2394,12 +2394,16 @@ mod tests {
         preferences.import_theme(BENCH).unwrap();
         assert_eq!(*preferences.resolved_canvas_scheme(false), *canvas_scheme::light());
         // An imported theme with a 3D viewport gets a canvas derived from it, as a built-in one
-        // does; a colour it lacks comes from its dimmed text.
+        // does; a colour it lacks comes from its base, so its layers still differ.
         const MOSS: &str = r##"{"format":"solidcraft-theme/1","name":"Moss","base":"dark","colors":{"viewport_bottom":"#1f211a","text":"#e8e6d8","text_dim":"#a0a090","accent":"#d0a040"}}"##;
         preferences.import_theme(MOSS).unwrap();
         let scheme = preferences.resolved_canvas_scheme(true);
         assert_eq!((scheme.name.as_str(), scheme.dark, scheme.background), ("Moss", true, egui::Color32::from_rgb(0x1f, 0x21, 0x1a)));
         assert_ne!(scheme.copper_front, scheme.background);
+        assert_ne!(scheme.copper_front, scheme.copper_back, "front and back copper stay apart");
+        let inner = &scheme.copper_inner;
+        let apart = inner.iter().enumerate().all(|(index, color)| !inner[index + 1..].contains(color));
+        assert!(apart, "inner layers stay apart: {inner:?}");
     }
 
     /// A file kept after its Preferences window closed is not used, and one that would replace

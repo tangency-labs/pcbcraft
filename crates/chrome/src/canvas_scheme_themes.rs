@@ -183,12 +183,24 @@ fn derive(id: &str, text: &str) -> Option<CanvasScheme> {
     derive_from(id, &theme, false)
 }
 
+/// For a theme without an icon palette, the theme colour that stands in for each icon palette
+/// entry [`GENERIC`] uses: one of a distinct hue, so the layers that take them stay apart.
+const ICON_STAND_INS: &[(&str, &str)] = &[
+    ("icon_palette.surface.1", "agent_ok"),
+    ("icon_palette.solid.1", "bend_up"),
+    ("icon_palette.mesh.0", "body"),
+    ("icon_palette.mesh.1", "body_edge"),
+    ("icon_palette.form.1", "bend_down"),
+    ("icon_palette.constraint.1", "agent_busy"),
+];
+
 /// The canvas scheme for theme `id` from its parsed file `theme`, with the [`GENERIC`] recipe or
-/// SolidCraft 95's. With `lenient`, a colour the theme lacks is its `text_dim`, else its `text`,
-/// except the canvas background; otherwise a missing colour gives `None`.
-fn derive_from(id: &str, theme: &Value, lenient: bool) -> Option<CanvasScheme> {
+/// SolidCraft 95's. With `stand_ins`, an icon palette entry the theme lacks takes the colour
+/// [`ICON_STAND_INS`] names; otherwise, and for any other colour, a missing colour gives `None`.
+fn derive_from(id: &str, theme: &Value, stand_ins: bool) -> Option<CanvasScheme> {
     let recipe = if id == "solidcraft-95" { &SOLIDCRAFT_95 } else { &GENERIC };
-    let get = |key: &str| pick(theme, key).or_else(|| lenient.then(|| pick(theme, "text_dim").or_else(|| pick(theme, "text"))).flatten());
+    let stand_in = |key: &str| ICON_STAND_INS.iter().find(|(entry, _)| *entry == key).and_then(|(_, color)| pick(theme, color));
+    let get = |key: &str| pick(theme, key).or_else(|| stand_ins.then(|| stand_in(key)).flatten());
     // The canvas itself never falls back to another colour.
     let background = pick(theme, recipe.background)?;
     let mark = |key: &str, ratio: f64| -> Option<Color32> {
@@ -270,10 +282,14 @@ std::thread_local! {
 const IMPORTED_KEPT: usize = 16;
 
 /// The canvas scheme matching an imported interface theme, derived with the [`GENERIC`] recipe
-/// as the built-in themes' schemes are, its ID and name the theme's. A colour the recipe needs and
-/// the theme lacks is taken from its dimmed text. `None` when the theme has no 3D viewport colour
-/// to use as the canvas.
+/// as the built-in themes' schemes are, its ID and name the theme's. A colour the theme leaves out
+/// is its base's (dark or light), as the interface resolves it; an icon colour, without an icon
+/// palette, is a theme colour of its own hue (see [`ICON_STAND_INS`]). `None` when the theme sets
+/// no 3D viewport colour of its own to use as the canvas, so the stock canvas of its base stays.
 pub fn imported(theme: &crate::theme::ThemeFile) -> Option<CanvasScheme> {
+    if !theme.colors.contains_key(GENERIC.background) {
+        return None;
+    }
     let value = serde_json::json!({
         "name": theme.name,
         "base": if theme.base.is_dark() { "dark" } else { "light" },
@@ -284,7 +300,10 @@ pub fn imported(theme: &crate::theme::ThemeFile) -> Option<CanvasScheme> {
         if let Some((_, scheme)) = kept.iter().find(|(from, _)| *from == value) {
             return Some(scheme.clone());
         }
-        let scheme = derive_from(&theme.id, &value, true)?;
+        let resolved = crate::theme::theme_files::resolve(theme);
+        let icons = crate::theme::theme_files::resolve_icon_palette(theme, &std::collections::BTreeMap::new());
+        let full = crate::theme::theme_files::export(&theme.name, theme.base, &resolved, icons);
+        let scheme = derive_from(&theme.id, &full, true)?;
         if kept.len() >= IMPORTED_KEPT {
             kept.remove(0);
         }
