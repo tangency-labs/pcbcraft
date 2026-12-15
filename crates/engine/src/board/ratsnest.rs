@@ -120,6 +120,20 @@ impl BoardView<'_> {
         self.project().board.baseline.as_ref().is_some_and(|baseline| baseline.project == self.target.project && baseline.board == self.target.board)
     }
 
+    /// Accepted and preview trees both skip copper connectivity on a pads-only board.
+    fn ratsnest_uses_copper(self) -> bool {
+        !self.tracks().is_empty() || !self.vias().is_empty() || !self.arc_tracks().is_empty() || !self.zones().is_empty()
+    }
+
+    /// Match the completed connectivity used by `ratsnest` without starting a fill. Even a
+    /// zero-zone fill records direct pad contacts when the board has routed copper.
+    fn ratsnest_ready_fill(self) -> Option<std::sync::Arc<super::fill::Fill>> {
+        if !self.ratsnest_uses_copper() {
+            return None;
+        }
+        self.filled_zones()?.ok()
+    }
+
     /// Resolve accepted connectivity only. Missing baselines and unsupported teardrop copper
     /// return errors instead of an apparently complete empty overlay;
     /// pending schematic edits never alter these connections before reviewed acceptance.
@@ -131,11 +145,7 @@ impl BoardView<'_> {
         if !self.has_accepted_connectivity() {
             return Err("board has no accepted connectivity".into());
         }
-        let copper = if self.tracks().is_empty() && self.vias().is_empty() && self.arc_tracks().is_empty() && self.zones().is_empty() {
-            super::track::Copper::default()
-        } else {
-            self.copper()?
-        };
+        let copper = if self.ratsnest_uses_copper() { self.copper()? } else { super::track::Copper::default() };
         self.ratsnest_with_copper(&copper)
     }
 
@@ -152,7 +162,10 @@ impl BoardView<'_> {
     /// Recompute exact Euclidean MST airwires for one accepted net with an uncommitted active
     /// route preview. Islands of `net` contacted by the preview's segments or vias merge live,
     /// and the active route tip acts as a live anchor on the merged island so airwires rubber-band
-    /// and disappear before the route is committed. Other nets and authored state are untouched.
+    /// and disappear before the route is committed. Legacy markers and unconfigured pads remain
+    /// logical endpoints, but their centers are not copper contacts. On a pads-only board, start
+    /// from the accepted ratsnest's empty copper seed even if the supplied presentation includes
+    /// a completed fill. Other nets and authored state are untouched.
     pub fn ratsnest_live_for_net(self, copper: &super::track::Copper, net: usize, preview: &RoutePreview) -> Result<Vec<Airwire>, String> {
         self.require_no_teardrops()?;
         let board = &self.project().board;
@@ -164,6 +177,8 @@ impl BoardView<'_> {
         let Some(state) = baseline.nets.get(net) else {
             return Ok(Vec::new());
         };
+        let uses_copper = self.ratsnest_uses_copper();
+        let copper = if uses_copper { copper } else { &super::track::Copper::default() };
         let internal_groups = super::pad_groups::accepted_jumpers(self);
         let mut jumper_islands = BTreeMap::<usize, Vec<((u64, usize), usize)>>::new();
         for (&footprint, sets) in &internal_groups {
@@ -209,8 +224,23 @@ impl BoardView<'_> {
             pad_nodes.entry((endpoint.footprint.clone(), endpoint.pad.number.as_str().to_owned())).or_default().push(islands.nodes[idx]);
         }
 
+        // Without raw islands, keep unmapped jumper lands reachable through their accepted
+        // terminal. They are contacts, not new endpoints; the land pass still checks layers.
+        if !uses_copper {
+            for (&footprint, sets) in &internal_groups {
+                let id = format!("footprint-{footprint}");
+                for set in sets.iter().filter(|set| set.net == net) {
+                    let key = |pad: &str| (id.clone(), pad.to_owned());
+                    if let Some(node) = set.pads.iter().find_map(|pad| pad_nodes.get(&key(pad))?.first().copied()) {
+                        for pad in &set.pads {
+                            pad_nodes.entry(key(pad)).or_insert_with(|| vec![node]);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut touched_nodes = Vec::new();
-        let mut matched_pads = BTreeSet::new();
         for land in super::track::lands(self) {
             let terminal_nodes = pad_nodes.get(&land.key);
             // Non-terminal lands (for example an unmapped pad touching a routed track) can
@@ -219,25 +249,12 @@ impl BoardView<'_> {
             if terminal_nodes.is_none() && copper_node.is_none() {
                 continue;
             }
-            if terminal_nodes.is_some() {
-                matched_pads.insert(land.key.clone());
-            }
             if touches_any(&land.layers, &land.contour()) {
                 if let Some(node_list) = terminal_nodes {
                     touched_nodes.extend(node_list.iter().copied());
                 }
                 if let Some(node) = copper_node {
                     touched_nodes.push(node);
-                }
-            }
-        }
-        // Fallback for unconfigured pads that have no resolved copper land.
-        for (idx, endpoint) in islands.endpoints.iter().enumerate() {
-            let key = (endpoint.footprint.clone(), endpoint.pad.number.as_str().to_owned());
-            if !matched_pads.contains(&key) {
-                let point_contour = PadContour::capsule(endpoint.position, endpoint.position, 0.0);
-                if touches_all_layers(&point_contour) {
-                    touched_nodes.push(islands.nodes[idx]);
                 }
             }
         }
@@ -266,7 +283,7 @@ impl BoardView<'_> {
                     touched_nodes.push(node);
                 }
             }
-            if let Some(Ok(fill)) = self.filled_zones() {
+            if let Some(fill) = self.ratsnest_ready_fill() {
                 let touches_zone_island = |layer: Uuid, region: &pcbcraft_geometry::planar::Regions| -> bool {
                     preview_shapes.iter().any(|(shape_layer, start, end, has_area, shape)| {
                         if shape_layer.is_some_and(|l| l != layer) {
@@ -364,9 +381,8 @@ impl BoardView<'_> {
         let moved_lands =
             moved_number.map(|number| super::track::lands_from_footprints(after.footprints_where(|f| f.id == number))).unwrap_or_default();
         moved_lands.iter().try_for_each(super::track::Land::validate_material)?;
-        let carried_boxes: Vec<[f64; 4]> = carried.iter().map(track_bounds).collect();
         let mut moved_boxes: Vec<[f64; 4]> = moved_lands.iter().map(|land| land.contour().bounds()).collect();
-        moved_boxes.extend(carried_boxes.iter().copied());
+        moved_boxes.extend(carried.iter().map(track_bounds));
         let near_moved = |b: [f64; 4]| moved_boxes.iter().any(|&m| boxes_overlap(b, m));
 
         let mut touched_raw = BTreeSet::new();
@@ -381,6 +397,7 @@ impl BoardView<'_> {
                 touched_raw.insert(raw);
             }
         }
+        let mut nearby_pads = BTreeSet::new();
         if !moved_boxes.is_empty() {
             for track in self.tracks() {
                 if near_moved(track_bounds(track))
@@ -403,7 +420,21 @@ impl BoardView<'_> {
                     touched_raw.insert(raw);
                 }
             }
-            if let Some(Ok(fill)) = self.filled_zones().filter(|_| !self.zones().is_empty()) {
+            let ready = self.ratsnest_ready_fill();
+            // The ready-fill rebuild joins direct pad contacts even far from the pour. Without
+            // it, only carried tracks can make new contact with stationary pads. The rebuild
+            // checks actual layers and contours; these boxes only select candidate nets.
+            if ready.is_some() || !carried.is_empty() {
+                for land in super::track::lands(self) {
+                    if land.key.0 != footprint && near_moved(land.contour().bounds()) {
+                        if let Some(&raw) = copper.pads.get(&land.key) {
+                            touched_raw.insert(raw);
+                        }
+                        nearby_pads.insert(land.key);
+                    }
+                }
+            }
+            if let Some(fill) = ready {
                 for (zone_idx, zone) in fill.zones.iter().enumerate() {
                     for (island_idx, island) in zone.islands.iter().enumerate() {
                         if moved_boxes.iter().any(|&b| island.region.may_intersect_box(b).unwrap_or(false))
@@ -412,18 +443,6 @@ impl BoardView<'_> {
                             touched_raw.insert(raw);
                         }
                     }
-                }
-            }
-        }
-        let mut near_carried_pads = BTreeSet::new();
-        if !carried_boxes.is_empty() {
-            let near_carried = |b: [f64; 4]| carried_boxes.iter().any(|&c| boxes_overlap(b, c));
-            for land in super::track::lands(self) {
-                if land.key.0 != footprint && near_carried(land.contour().bounds()) {
-                    if let Some(&raw) = copper.pads.get(&land.key) {
-                        touched_raw.insert(raw);
-                    }
-                    near_carried_pads.insert(land.key);
                 }
             }
         }
@@ -437,11 +456,11 @@ impl BoardView<'_> {
                     affected.insert(net_idx);
                     break 'terminals;
                 }
-                if !touched_raw.is_empty() || !near_carried_pads.is_empty() {
+                if !touched_raw.is_empty() || !nearby_pads.is_empty() {
                     let fp_id = format!("footprint-{}", fp.id);
                     for number in fp.pads_for(&key.terminal) {
                         let pad_key = (fp_id.clone(), number.as_str().to_owned());
-                        if near_carried_pads.contains(&pad_key) || copper.pads.get(&pad_key).is_some_and(|raw| touched_raw.contains(raw)) {
+                        if nearby_pads.contains(&pad_key) || copper.pads.get(&pad_key).is_some_and(|raw| touched_raw.contains(raw)) {
                             affected.insert(net_idx);
                             break 'terminals;
                         }
@@ -449,7 +468,7 @@ impl BoardView<'_> {
                 }
             }
         }
-        if !touched_raw.is_empty() || !near_carried_pads.is_empty() || moved_number.is_some() {
+        if !touched_raw.is_empty() || !nearby_pads.is_empty() || moved_number.is_some() {
             for (&fp, sets) in &super::pad_groups::accepted_jumpers(self) {
                 let fp_id = format!("footprint-{fp}");
                 for set in sets {
@@ -459,7 +478,7 @@ impl BoardView<'_> {
                     if Some(fp) == moved_number
                         || set.pads.iter().any(|pad| {
                             let pad_key = (fp_id.clone(), (*pad).to_owned());
-                            near_carried_pads.contains(&pad_key) || copper.pads.get(&pad_key).is_some_and(|raw| touched_raw.contains(raw))
+                            nearby_pads.contains(&pad_key) || copper.pads.get(&pad_key).is_some_and(|raw| touched_raw.contains(raw))
                         })
                     {
                         affected.insert(set.net);
@@ -509,7 +528,7 @@ impl BoardView<'_> {
         } else {
             super::track::carry(self, after, &BTreeSet::from([footprint.to_owned()])).map_err(str::to_owned)?
         };
-        let moved_copper = if let Some(Ok(fill)) = self.filled_zones().filter(|_| !self.zones().is_empty()) {
+        let moved_copper = if let Some(fill) = self.ratsnest_ready_fill() {
             let tracks = &mut std::sync::Arc::make_mut(&mut next.board).tracks;
             for track in carried {
                 let index = tracks.binary_search_by_key(&track.id, |t| t.id).map_err(|_| "missing carried track")?;

@@ -112,8 +112,10 @@ The ratsnest is recomputed after every committed edit (placement, routing, unrou
 accepted updates and Undo/Redo), and updated live while routing a track or dragging a
 footprint: an active route draft merges any islands its copper touches and rubber-bands
 the routed net's MST from its moving tip, and a footprint drag recomputes the affected
-nets' MST topology in real time before commit. Routing follows the snapped pad's
-net even when pads on opposite sides share a center. During a drag, the preview
+nets' MST topology in real time before commit. Crossing a legacy marker or an
+unconfigured pad with no copper land leaves its airwire outstanding, just as it
+does after commit. Routing follows the snapped pad's net even when pads on
+opposite sides share a center. During a drag, the preview
 checks contacts against the existing ready fill regions without repouring them.
 Airwire counts do not establish
 fabrication readiness.
@@ -126,7 +128,14 @@ The board status reports both airwires and unavailable endpoints when present.
 The app caches the engine result by view input authority, board target and document
 revision. Placement, accepted updates and Undo invalidate it; panning, zooming and
 visibility changes preserve authored state. Move and rotation previews recompute the
-spanning tree of each net with a pad on the moved footprint at the previewed position.
+spanning trees of the footprint’s nets and of nets it may touch or leave. With a
+ready fill, even an unconnected land can bridge two stationary pads on the same
+layer, away from the pour. This also applies after an explicit refill on a board
+with tracks, vias or arcs but no zones. The bridge does not become an airwire
+endpoint. On a board with only pads, the accepted ratsnest and both move and
+route previews ignore fill connectivity. Starting a route therefore keeps the
+accepted airwires until the draft makes contact. Actual lands, including those
+linked by internal jumpers, still count as contacts.
 Thin chrome-owned strokes are painted behind pads, independently of physical
 copper and technical-layer visibility.
 

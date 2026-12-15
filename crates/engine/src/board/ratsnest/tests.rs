@@ -195,6 +195,12 @@ fn five_pad_cross_fixture() -> (Session, uuid::Uuid) {
 /// resistor at `(0, 5 mm)` whose pad supplies a stationary copper land without adding its pad to
 /// the accepted cross net's terminals.
 fn cross_with_bridge(bridge: bool) -> (Session, uuid::Uuid) {
+    let cross = vec![(0, 0), (0, 10_000_000), (0, -10_000_000), (-10_000_000, 0), (10_000_000, 0)];
+    resistor_net(cross, bridge.then_some((0, 5_000_000)))
+}
+
+/// Connect pad 2 at each requested center, leaving the optional extra resistor off the net.
+fn resistor_net(mut offsets: Vec<(i64, i64)>, bridge: Option<(i64, i64)>) -> (Session, uuid::Uuid) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     session
@@ -210,23 +216,14 @@ fn cross_with_bridge(bridge: bool) -> (Session, uuid::Uuid) {
         .find(|layer| layer.purpose == super::super::setup::LayerPurpose::Copper && layer.side == Some(super::super::setup::Side::Front))
         .unwrap()
         .id;
-    let mut offsets = vec![
-        (0_i64, 0_i64),           // Center
-        (0_i64, 10_000_000_i64),  // North
-        (0_i64, -10_000_000_i64), // South
-        (-10_000_000_i64, 0_i64), // West
-        (10_000_000_i64, 0_i64),  // East
-    ];
-    if bridge {
-        offsets.push((0, 5_000_000));
-    }
+    let connected = offsets.len();
+    offsets.extend(bridge);
     for index in 0..offsets.len() {
         session.apply(PLACE_RESISTOR, &json!({"x_nm":index as i64 * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     }
     let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
     let definition = super::super::definition::basic_components("resistor-0402").unwrap();
-    // Pad "2" on resistor-0402 sits at (+500_000 nm, 0) from footprint center; offset each
-    // footprint by (-500_000, 0) so the five pad centers form an exact 10 mm cross around (0,0).
+    // Offsets refer to the pad center, not the footprint origin.
     let pad2_x_offset = definition.pads.iter().find(|p| p.number.as_str() == "2").unwrap().center.x_nm;
     for (index, ((symbol, component), (x_nm, y_nm))) in symbols.iter().zip(offsets).enumerate() {
         session
@@ -243,7 +240,7 @@ fn cross_with_bridge(bridge: bool) -> (Session, uuid::Uuid) {
                 "expected_revision":session.revision()}),
             )
             .unwrap();
-        if (1..5).contains(&index) {
+        if (1..connected).contains(&index) {
             session.apply(CONNECT_PINS, &json!({"from":{"symbol":symbols[0].0,"terminal":"1"},"to":{"symbol":symbol,"terminal":"1"},"expected_revision":session.revision()})).unwrap();
         }
     }
@@ -379,6 +376,113 @@ fn live_route_preview_rubber_bands_and_merges_islands() {
     assert!((total_length_nm(&reanchored) - expected).abs() <= 1_000.0, "expected {expected} nm, got {}", total_length_nm(&reanchored));
 }
 
+/// A zero-zone fill can join overlapping pads in presentation copper. A route must start
+/// from the accepted partition, then merge real contacts made by the draft itself.
+#[test]
+fn live_route_starts_from_accepted_islands_after_explicit_refill() {
+    use crate::board::track::tests::view;
+
+    let start = Point { x_nm: 0, y_nm: -550_000 };
+    let destination = Point { x_nm: 0, y_nm: 550_000 };
+    for routed in [false, true] {
+        let (mut session, front) = resistor_net(vec![(0, start.y_nm), (0, destination.y_nm)], Some((0, 0)));
+        if routed {
+            session.apply(crate::ADD_VIA, &json!({"at":{"x_nm":0,"y_nm":15_000_000},"expected_revision":session.revision()})).unwrap();
+        }
+        let board = view(&session);
+        let net = board.ratsnest().unwrap().lines[0].net;
+        assert!(board.fill_for_check().unwrap().zones.is_empty());
+        let accepted = board.ratsnest().unwrap().lines;
+        assert_eq!(accepted.len(), usize::from(!routed));
+        let copper = board.copper_presentation(true).unwrap().copper;
+        let preview = |tip| {
+            let segments = if tip == start { vec![] } else { vec![(front, start, tip, 250_000)] };
+            let draft = RoutePreview { segments, vias: vec![], tip, tip_layer: Some(front) };
+            board.ratsnest_live_for_net(&copper, net, &draft).unwrap()
+        };
+        assert_eq!(preview(start), accepted);
+        assert_eq!(preview(Point { x_nm: 0, y_nm: -2_000_000 }), accepted);
+        assert!(preview(destination).is_empty());
+    }
+}
+
+/// With no routed copper, the two auxiliary jumper lands still reach their respective
+/// terminals. A Front draft between them joins the net without touching either terminal.
+#[test]
+fn pads_only_route_can_contact_accepted_jumpers() {
+    let (session, front) = resistor_net(vec![(0, 0), (0, 10_000_000)], None);
+    let mut project = session.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    let key = board.footprints[0].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.jumper_groups = vec![super::super::pad_groups::Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let lines = view.ratsnest().unwrap().lines;
+    assert_eq!(lines.len(), 1);
+    let auxiliary = |id: &str| view.footprint(id).unwrap().pads.into_iter().find(|pad| pad.number == "1").unwrap().center;
+    let start = auxiliary(&lines[0].from.footprint);
+    let tip = auxiliary(&lines[0].to.footprint);
+    let draft = RoutePreview { segments: vec![(front, start, tip, 100_000)], vias: vec![], tip, tip_layer: Some(front) };
+    assert!(view.ratsnest_live_for_net(&view.copper().unwrap(), lines[0].net, &draft).unwrap().is_empty());
+}
+
+/// A Front route joins two real lands but not the legacy marker midway between them.
+/// The remaining airwire must match the committed track's, including the marker endpoint.
+#[test]
+fn live_route_crossing_legacy_marker_keeps_its_airwire() {
+    use crate::board::track::{
+        DEFAULT_WIDTH_NM,
+        tests::{copper_layers, route, view},
+    };
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    // Align terminal 1 (pad 2) on x = 0 for all three placements.
+    let smd = super::super::definition::basic_components("resistor-0402").unwrap();
+    let offset = smd.pads.iter().find(|pad| pad.number.as_str() == "2").unwrap().center.x_nm;
+    let mut symbols = Vec::new();
+    for (definition, x_nm, y_nm) in [
+        ("resistor-0402", -offset, 0),
+        (super::super::FOOTPRINT_DEFINITION, -super::super::HALF_PAD_PITCH_NM, 5_000_000),
+        ("resistor-0402", -offset, 10_000_000),
+    ] {
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":2 * y_nm,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let symbol = session.project().unwrap().symbols().last().unwrap().id();
+        session
+            .apply(
+                crate::PLACE_FOOTPRINT,
+                &json!({"symbol":symbol,"definition":definition,"pin_1_pad":2,"x_nm":x_nm,"y_nm":y_nm,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        symbols.push(symbol);
+    }
+    for symbol in &symbols[1..] {
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbol,"terminal":"1"},"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    session
+        .apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    session.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+
+    let board = view(&session);
+    let before = board.ratsnest().unwrap();
+    assert_eq!(before.lines.len(), 2);
+    let start = Point { x_nm: 0, y_nm: 0 };
+    let tip = Point { x_nm: 0, y_nm: 10_000_000 };
+    let front = copper_layers(&session)[0];
+    let preview = RoutePreview { segments: vec![(front, start, tip, DEFAULT_WIDTH_NM)], vias: Vec::new(), tip, tip_layer: Some(front) };
+    let live = board.ratsnest_live_for_net(&board.copper().unwrap(), before.lines[0].net, &preview).unwrap();
+    assert_eq!(live.len(), 1);
+    assert!([live[0].from.position, live[0].to.position].contains(&Point { x_nm: 0, y_nm: 5_000_000 }));
+    route(&mut session, front, &[start, tip]).unwrap();
+    assert_eq!(live, view(&session).ratsnest().unwrap().lines);
+}
+
 /// Live footprint-move preview recomputes MST topology for the moving footprint's nets.
 #[test]
 fn live_footprint_move_preview_updates_mst_topology() {
@@ -424,7 +528,12 @@ fn move_keeps_stationary_bridge_out_of_mst_endpoints() {
 }
 
 fn poured_cross(low: i64) -> (Session, uuid::Uuid, uuid::Uuid, usize) {
-    let (mut session, front) = five_pad_cross_fixture();
+    let (session, front) = five_pad_cross_fixture();
+    pour_front(session, front, low)
+}
+
+/// Add a ready Front pour for the fixture's only net, from `low` to y = 14 mm.
+fn pour_front(mut session: Session, front: uuid::Uuid, low: i64) -> (Session, uuid::Uuid, uuid::Uuid, usize) {
     let (outline_layer, back) = {
         let project = session.project().unwrap();
         let view = project.board_view(project.board_target().unwrap()).unwrap();
@@ -445,15 +554,14 @@ fn poured_cross(low: i64) -> (Session, uuid::Uuid, uuid::Uuid, usize) {
             &json!({"layer":outline_layer,"points":board_rect,"closed":true,"stroke_nm":250_000,"expected_revision":session.revision()}),
         )
         .unwrap();
-    let (net, north_target) = {
+    let (net, target) = {
         let project = session.project().unwrap();
         let view = project.board_view(project.board_target().unwrap()).unwrap();
         let full = view.ratsnest().unwrap();
-        let north_ep = full.lines.iter().flat_map(|l| [&l.from, &l.to]).find(|ep| ep.position == Point { x_nm: 0, y_nm: 10_000_000 }).unwrap();
-        let pad_id = format!("{}:{}", north_ep.footprint, north_ep.pad.number.as_str());
+        let endpoint = &full.lines[0].from;
+        let pad_id = format!("{}:{}", endpoint.footprint, endpoint.pad.number.as_str());
         (full.lines[0].net, view.net_class_target_for_copper(&pad_id).unwrap().unwrap())
     };
-    // Include Center only in the drag fixture.
     let zone_points =
         [[-4_000_000, low], [4_000_000, low], [4_000_000, 14_000_000], [-4_000_000, 14_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
     session
@@ -461,7 +569,7 @@ fn poured_cross(low: i64) -> (Session, uuid::Uuid, uuid::Uuid, usize) {
             super::super::zones::ADD_ZONE,
             &json!({
                 "layer": front,
-                "target": north_target,
+                "target": target,
                 "points": zone_points,
                 "options": super::super::zones::Options {
                     connection: super::super::zones::Connection::Solid,
@@ -492,6 +600,115 @@ fn move_rechecks_ready_pour_without_repouring() {
     assert_eq!(preview(11_000_000, false).len(), 3);
     assert_eq!(preview(16_000_000, false).len(), 4);
     assert_eq!(preview(10_000_000, true).len(), 4);
+}
+
+/// A remote ready pour enables direct pad contacts even when no track or zone touches
+/// the moving land. Schedule the stationary net on approach and on departure.
+#[test]
+fn moved_unconnected_land_bridges_stationary_pads_with_ready_fill() {
+    let (session, front) = resistor_net(vec![(0, -550_000), (0, 550_000)], Some((0, 5_000_000)));
+    let (session, _, _, _) = pour_front(session, front, 10_000_000);
+    check_ready_bridge(session);
+}
+
+/// An explicit fill also joins direct pad contacts with zero zones and only distant copper.
+#[test]
+fn moved_bridge_uses_completed_zero_zone_fill_with_routed_copper() {
+    use crate::board::{
+        arc::{ArcTrack, Direction, SET_ARCS},
+        track::tests::{route, view},
+    };
+
+    let fixture = || resistor_net(vec![(0, -550_000), (0, 550_000)], Some((0, 5_000_000)));
+    let remote = Point { x_nm: 0, y_nm: 15_000_000 };
+    let (mut via, _) = fixture();
+    via.apply(crate::ADD_VIA, &json!({"at":remote,"expected_revision":via.revision()})).unwrap();
+    let (mut track, front) = fixture();
+    route(&mut track, front, &[remote, Point { x_nm: 2_000_000, ..remote }]).unwrap();
+    let (mut arc, front) = fixture();
+    let curve = ArcTrack {
+        id: Uuid::from_u128(0xa11c),
+        layer: front,
+        width_nm: 250_000,
+        center: remote,
+        start: Point { x_nm: 2_000_000, ..remote },
+        end: Point { y_nm: 17_000_000, ..remote },
+        direction: Direction::Clockwise,
+    };
+    arc.apply(SET_ARCS, &json!({"board":view(&arc).target.board,"expected_revision":arc.revision(),"arcs":[curve]})).unwrap();
+    for session in [via, track, arc] {
+        let board = view(&session);
+        assert!(board.zones().is_empty());
+        assert!(board.fill_for_check().unwrap().zones.is_empty());
+        assert!(matches!(board.filled_zones(), Some(Ok(_))));
+        check_ready_bridge(session);
+    }
+}
+
+/// Without routed copper or zones the accepted tree skips even a completed fill. With
+/// routed copper but no completed fill, the ordinary island walk also leaves the pads apart.
+#[test]
+fn move_does_not_invent_direct_pad_contacts_without_ready_connectivity() {
+    use crate::board::track::tests::view;
+
+    for routed in [false, true] {
+        let (mut session, _) = resistor_net(vec![(0, -550_000), (0, 550_000)], Some((0, 0)));
+        if routed {
+            session.apply(crate::ADD_VIA, &json!({"at":{"x_nm":0,"y_nm":15_000_000},"expected_revision":session.revision()})).unwrap();
+            assert!(view(&session).filled_zones().is_none());
+        } else {
+            view(&session).fill_for_check().unwrap();
+        }
+        let board = view(&session);
+        let bridge = board.footprints().find(|fp| fp.position.y_nm == 0).unwrap();
+        let before = board.ratsnest().unwrap().lines;
+        assert_eq!(before.len(), 1);
+        let copper = board.copper().unwrap();
+        let live = board.ratsnest_live_for_moved_footprint(&copper, &[before[0].net], &bridge.id, bridge.position, 0, false).unwrap();
+        assert_eq!(live, before);
+    }
+}
+
+/// Check selection and explicit rebuilds on approach, then compare to a committed, refilled
+/// bridge at rest, still touching after a small shift, and finally leaving both pads.
+fn check_ready_bridge(mut session: Session) {
+    use crate::board::track::tests::view;
+
+    let bridge = view(&session).footprints().find(|fp| fp.position.y_nm == 5_000_000).unwrap();
+    let clear = bridge.position;
+    let id = bridge.id;
+    let center = Point { x_nm: clear.x_nm, y_nm: 0 };
+    let before = view(&session).ratsnest().unwrap().lines;
+    assert_eq!(before.len(), 1);
+    let net = before[0].net;
+    let preview = |session: &Session, position, bottom| {
+        let board = view(session);
+        let copper = board.copper().unwrap();
+        let affected = board.ratsnest_moved_footprint_nets(&copper, &id, position, 0, bottom).unwrap();
+        assert_eq!(affected, vec![net]);
+        let live = board.ratsnest_live_for_moved_footprint(&copper, &affected, &id, position, 0, bottom).unwrap();
+        assert_eq!(live, board.ratsnest_live_for_moved_footprint(&copper, &[net], &id, position, 0, bottom).unwrap());
+        live
+    };
+    // The 0.6 mm lands overlap by 0.05 mm on each side at the center. A slight
+    // shift touches only one; mirroring the origin keeps pad 2 centered on Back.
+    assert_eq!(preview(&session, Point { y_nm: 150_000, ..center }, false), before);
+    assert_eq!(preview(&session, Point { x_nm: -center.x_nm, ..center }, true), before);
+    assert!(preview(&session, center, false).is_empty());
+
+    session
+        .apply(
+            "pcb.set_footprint_transform",
+            &json!({"footprint":id,"x_nm":center.x_nm,"y_nm":center.y_nm,"rotation":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let refilled = session.execute(super::super::fill::REFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(refilled["zone_fill"]["result"]["state"], "ready");
+    let joined = view(&session).ratsnest().unwrap().lines;
+    assert!(joined.is_empty());
+    assert_eq!(preview(&session, center, false), joined);
+    assert_eq!(preview(&session, Point { y_nm: 20_000, ..center }, false), joined);
+    assert_eq!(preview(&session, clear, false), before);
 }
 
 /// A draft touching only a filled zone merges the island on its layer.

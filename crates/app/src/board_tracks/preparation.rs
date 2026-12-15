@@ -68,6 +68,9 @@ pub(super) struct Preparation {
     /// synchronous one even when the worker finishes within the same frame.
     #[cfg(test)]
     pub(super) requests: usize,
+    /// Keeps finished work from being published, so tests can act while a commit waits.
+    #[cfg(test)]
+    pub(super) paused: bool,
 }
 impl std::fmt::Debug for Preparation {
     /// Diagnostics expose lifecycle state, without formatting captured project contents.
@@ -213,6 +216,12 @@ impl Preparation {
             .filter(|ready| self.wanted.as_ref().is_some_and(|w| w.key == ready.key))
             .map_or((&[], &[]), |ready| (ready.edit.drag_replacements(), ready.edit.drag_vias()))
     }
+    /// The engine report of the latest request's validated result, such as a `pcb.route_pair`
+    /// dry run. A result for an older request, revision or size choice is never returned: a new
+    /// request clears it, and polling cancels work whose source is no longer current.
+    pub(super) fn ready_report(&self) -> Option<&Value> {
+        self.ready.as_ref().filter(|ready| self.wanted.as_ref().is_some_and(|w| w.key == ready.key)).and_then(|ready| ready.edit.report())
+    }
     /// Whether the latest pointer's candidate has completed the ordinary command validation.
     pub(super) fn ready(&self) -> bool {
         self.ready.is_some() && self.wanted.is_some()
@@ -254,6 +263,10 @@ impl Preparation {
         layer: Option<&str>,
         sizes: (i64, i64, i64),
     ) -> Option<Result<Completion, String>> {
+        #[cfg(test)]
+        if self.paused {
+            return None;
+        }
         let obsolete = self.wanted.as_ref().is_some_and(|w| Some(w.key.source) != source || w.key.layer.as_deref() != layer || w.key.sizes != sizes)
             || self.context.as_ref().is_some_and(|c| !c.source().is_current(session));
         if obsolete {
@@ -481,7 +494,7 @@ impl PcbApp {
                 self.message = Some(State::blocked_start_message(&blocker, tracks.width_nm, self.preferences.units));
                 ctx.request_repaint();
             }
-            let awaiting_preview = (tracks.segment.is_some() || tracks.planning.validation_current())
+            let awaiting_preview = (tracks.segment.is_some() || tracks.planning.validation_current() || tracks.pair.routing())
                 && !tracks.preparation.ready()
                 && tracks.preparation.refusal().is_none();
             let completion = tracks.preparation.poll(&self.session, source, target, layer.as_deref(), sizes);
@@ -528,6 +541,8 @@ impl PcbApp {
                             }
                         }
                         tracks.retry_route = None;
+                        // A published pair route ends its draft; a refused one keeps it below.
+                        tracks.pair.published();
                         self.message = None;
                         changed = true;
                     }

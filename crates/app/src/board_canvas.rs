@@ -317,7 +317,7 @@ pub(super) fn show(
     let response = ui.allocate_rect(rect, Sense::CLICK | Sense::DRAG);
     let popup_open = egui::Popup::is_any_open(ui.ctx());
     let enabled = owner_enabled && !popup_open;
-    let route_menu_open = (state.tracks.tool || state.tracks.radius.active) && response.context_menu_opened();
+    let route_menu_open = state.tracks.route_tool_armed() && response.context_menu_opened();
     let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if routed.is_some() || secondary_pressed_here(&response) {
         state.context_menu_allowed = idle;
@@ -1808,7 +1808,7 @@ fn ratsnest_target(
         let address = pad.inspect();
         connectivity.pad_identity(address["footprint"].as_str()?, address["pad"].as_str()?)
     });
-    let check_classes = classes.has_hidden_filter();
+    let mut class_hidden = classes.net_filter(project);
     let (net, membership) = pad
         .or_else(|| {
             crate::board_tracks::copper_choices(pointer, camera, rect, project, layers.0, crate::board_tracks::Kinds::ALL, active)
@@ -1822,7 +1822,7 @@ fn ratsnest_target(
                 .filter(|line| {
                     airwire_drawn(drawn.overlay, airwire_selected(line, drawn.selected), || {
                         let net = connectivity.airwire_net(line);
-                        filter.hides(net) || (check_classes && classes.hides(&net.map(|id| project.net_class_ids(id)).unwrap_or_default()))
+                        filter.hides(net) || class_hidden(net)
                     })
                 })
                 .map(|line| (segment_distance(pointer, camera.screen(line.from.position, rect), camera.screen(line.to.position, rect)), line))

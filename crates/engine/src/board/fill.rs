@@ -762,7 +762,8 @@ pub(in crate::board) fn compute_cancellable(
 /// so rebuild contacts rather than inheriting any old pad or carried-track connections.
 pub(super) fn preview_copper(view: BoardView<'_>, ready: &Fill) -> Result<Copper, String> {
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
-    let membership = persistent_memberships(view)?;
+    // Direct pad contacts need no persistent zone-net lookup on a zero-zone fill.
+    let membership = if ready.zones.is_empty() { BTreeMap::new() } else { persistent_memberships(view)? };
     let mut fill = Fill { board: view.target, zones: ready.zones.clone(), problems: Vec::new(), copper, members, island_components: Vec::new() };
     for zone in &mut fill.zones {
         for island in &mut zone.islands {

@@ -182,6 +182,22 @@ impl RatsnestClasses {
         if self.only { !classes.iter().any(|class| self.classes.contains(class)) } else { classes.iter().any(|class| self.classes.contains(class)) }
     }
 
+    /// Resolve a net's class visibility once per calculation. Keep this cache local to the
+    /// board snapshot and filter so edits cannot leave stale bindings on the next frame.
+    /// Nets without a persistent ID have no classes, including in show-only mode.
+    pub(super) fn net_filter(&self, board: pcbcraft_engine::board::view::BoardView<'_>) -> impl FnMut(Option<uuid::Uuid>) -> bool {
+        let mut hidden = std::collections::BTreeMap::new();
+        move |net| {
+            if !self.has_hidden_filter() {
+                return false;
+            }
+            match net {
+                Some(id) => *hidden.entry(id).or_insert_with(|| self.hides(&board.net_class_ids(id))),
+                None => self.hides(&[]),
+            }
+        }
+    }
+
     /// Whether the view shows only the listed net classes.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn only(&self) -> bool {
@@ -504,20 +520,8 @@ impl AirwireNets {
         classes: &RatsnestClasses,
     ) -> Option<usize> {
         let entry = self.0.as_ref().filter(|entry| Arc::ptr_eq(&entry.ratsnest, ratsnest))?;
-        let check_classes = classes.has_hidden_filter();
-        Some(
-            entry
-                .nets
-                .iter()
-                .filter(|net| {
-                    nets.hides(**net)
-                        || (check_classes && {
-                            let bound = net.map(|id| board.net_class_ids(id)).unwrap_or_default();
-                            classes.hides(&bound)
-                        })
-                })
-                .count(),
-        )
+        let mut class_hidden = classes.net_filter(board);
+        Some(entry.nets.iter().filter(|&&net| nets.hides(net) || class_hidden(net)).count())
     }
 }
 

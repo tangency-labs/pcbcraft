@@ -181,11 +181,9 @@ impl NetInspector {
                 if rows.is_empty() {
                     ui.label(shell::dim("No nets with pads on this board"));
                 }
-                let check_classes = classes.has_hidden_filter();
-                let class_hidden = |id: Uuid| check_classes && classes.hides(&board.net_class_ids(id));
-                let net_hidden = |id: Uuid| filter.hides(Some(id)) || class_hidden(id);
-                let hidden = rows.iter().filter(|row| net_hidden(row.id)).count();
-                if accepted && (!filter.is_default() || check_classes) {
+                let mut class_hidden = classes.net_filter(board);
+                if accepted && (!filter.is_default() || classes.has_hidden_filter()) {
+                    let hidden = rows.iter().filter(|row| filter.hides(Some(row.id)) || class_hidden(Some(row.id))).count();
                     ui.horizontal(|ui| {
                         let summary = format!("Ratsnest hidden for {hidden} of {}", count(rows.len(), "net", "nets"));
                         ui.label(shell::dim(summary));
@@ -200,7 +198,7 @@ impl NetInspector {
                     ui.push_id(row.id, |ui| {
                         ui.horizontal(|ui| {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let blocked = class_hidden(row.id);
+                                let blocked = class_hidden(Some(row.id));
                                 let visible = !blocked && !filter.hides(Some(row.id));
                                 if accepted {
                                     let eye = ui
