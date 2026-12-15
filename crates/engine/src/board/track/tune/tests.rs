@@ -223,6 +223,28 @@ fn same_net_copper_inside_the_spacing_is_refused_beyond_the_clearance() {
     assert!(error.contains(&format!("same-net track {hanging}")) && error.contains("inside the 600000 nm spacing"), "{error}");
 }
 
+/// A bump that would touch copper the segment already joins is refused: the route would join
+/// the bump there and cut across, so the length would not grow by the planned amount. Here a
+/// same-net stub leaves the segment's start at a shallow angle on the bump side, below the
+/// bump's height across the whole range, so the bump must cross it.
+#[test]
+fn a_bump_touching_copper_the_segment_joins_is_refused() {
+    let (mut s, _, _, _, middle, away) = tunable();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    let along = (segment.end.x_nm - segment.start.x_nm).signum() * 6_000_000;
+    let offset = if away == "right" { 1_000_000 } else { -1_000_000 };
+    let tip = Point { x_nm: segment.start.x_nm + along, y_nm: segment.start.y_nm + offset };
+    route(&mut s, segment.layer, &[segment.start, tip]).unwrap();
+    let stub = view(&s).tracks().iter().find(|t| t.id != middle && (t.start, t.end) == (segment.start, tip)).unwrap().id;
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let request = json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"layout":"packed","side":away,
+        "from_nm":0,"to_nm":4_500_000});
+    let error = tune(&mut s, request).unwrap_err();
+    assert!(error.contains(&format!("touch track {stub}")) && error.contains("which the segment already joins"), "{error}");
+    assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
+}
+
 /// Left and right are seen looking from the segment's start point to its end point on screen,
 /// y down: on the fixture's horizontal segment, the side named `away` puts every new vertex
 /// below the line (larger y), away from the pads above it.
