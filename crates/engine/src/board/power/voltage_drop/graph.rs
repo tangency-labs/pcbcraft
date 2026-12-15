@@ -486,7 +486,9 @@ impl<'a> BoardCopper<'a> {
 
     /// Reuse board geometry, optional zone fill and the caller's index of non-mechanical item
     /// indices per membership (ascending, as [`Self::prepare`] builds it) already prepared by
-    /// the caller (such as DRC). Only memberships in that index can be examined.
+    /// the caller (such as DRC). Only memberships in that index can be examined, and only after
+    /// [`Self::admit`] resolved their copper: the identity maps start empty, so building this
+    /// costs no pass over the board's tracks, arcs and vias.
     pub(in crate::board) fn from_geometry(
         view: BoardView<'a>,
         geometry: &'a BoardGeometry,
@@ -498,12 +500,36 @@ impl<'a> BoardCopper<'a> {
         Self {
             view,
             fill,
-            tracks: view.tracks().iter().map(|track| (track.id, track)).collect(),
-            arcs: view.arc_tracks().iter().map(|arc| (arc.id, arc)).collect(),
-            vias: view.vias().iter().map(|via| (via.id, via)).collect(),
+            tracks: BTreeMap::new(),
+            arcs: BTreeMap::new(),
+            vias: BTreeMap::new(),
             geometry: CopperGeometry::Borrowed(geometry),
             by_membership: std::borrow::Cow::Borrowed(by_membership),
             outlines: OnceCell::new(),
+        }
+    }
+
+    /// Resolve the routed copper of `membership` from `slots` into the identity maps, so its
+    /// topology finds every track, arc and via. Costs that net's copper, not a board pass; a
+    /// slot that no longer names an object is skipped and the topology reports it unknown.
+    pub(in crate::board) fn admit(&mut self, membership: usize, slots: &BTreeMap<Uuid, CopperSlot>) {
+        let Self { view, geometry, tracks, arcs, vias, by_membership, .. } = self;
+        let view = *view;
+        let geometry = geometry.as_ref();
+        for &index in by_membership.get(&membership).map(Vec::as_slice).unwrap_or_default() {
+            let Some(id) = geometry.items.get(index).and_then(|item| item.name.parse::<Uuid>().ok()) else {
+                continue;
+            };
+            let resolved = match slots.get(&id) {
+                Some(&CopperSlot::Track(at)) => view.tracks().get(at).map(|track| tracks.insert(id, track)).is_some(),
+                Some(&CopperSlot::Arc(at)) => view.arc_tracks().get(at).map(|arc| arcs.insert(id, arc)).is_some(),
+                Some(&CopperSlot::Via(at)) => view.vias().get(at).map(|via| vias.insert(id, via)).is_some(),
+                None => false,
+            };
+            #[cfg(test)]
+            IDENTITIES.with(|count| count.set(count.get() + usize::from(resolved)));
+            #[cfg(not(test))]
+            let _ = resolved;
         }
     }
 
@@ -542,6 +568,32 @@ impl<'a> BoardCopper<'a> {
 thread_local! {
     /// Board-wide preparations on this thread, so tests can show a request prepares once.
     pub(crate) static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Track, arc and via identity entries resolved on this thread, so tests can show a check
+    /// resolves each copper object once however many steps it takes.
+    pub(crate) static IDENTITIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Where one routed copper object sits in its board list. A caller that checks nets over
+/// several steps keeps these slots, so each step resolves only the copper it examines.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::board) enum CopperSlot {
+    Track(usize),
+    Arc(usize),
+    Via(usize),
+}
+
+/// Slots of the routed copper among the geometry `items`, by identity, from one pass over the
+/// board's tracks, arcs and vias.
+pub(in crate::board) fn copper_slots(
+    view: BoardView<'_>,
+    geometry: &BoardGeometry,
+    items: impl IntoIterator<Item = usize>,
+) -> BTreeMap<Uuid, CopperSlot> {
+    let wanted: BTreeSet<Uuid> = items.into_iter().filter_map(|index| geometry.items.get(index)).filter_map(|item| item.name.parse().ok()).collect();
+    let tracks = view.tracks().iter().enumerate().map(|(at, track)| (track.id, CopperSlot::Track(at)));
+    let arcs = view.arc_tracks().iter().enumerate().map(|(at, arc)| (arc.id, CopperSlot::Arc(at)));
+    let vias = view.vias().iter().enumerate().map(|(at, via)| (via.id, CopperSlot::Via(at)));
+    tracks.chain(arcs).chain(vias).filter(|(id, _)| wanted.contains(id)).collect()
 }
 
 /// Same-net copper pairs whose contours overlap on a shared layer, in walk order. The

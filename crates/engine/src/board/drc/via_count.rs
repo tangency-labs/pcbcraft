@@ -9,7 +9,7 @@ use super::{Findings, Kind, Point, ShortNet, TerminalKey, Violation};
 use crate::board::{
     clearance::BoardGeometry,
     fill::Fill,
-    power::voltage_drop::graph::{self, BoardCopper, ContactScan, ZoneCopper},
+    power::voltage_drop::graph::{self, BoardCopper, ContactScan, CopperSlot, ZoneCopper},
     ratsnest::Ratsnest,
     view::BoardView,
 };
@@ -68,6 +68,9 @@ pub(super) struct ViaCountCheck {
     next: usize,
     /// The contact scan of target `next` when a step stopped inside it.
     scan: Option<ContactScan>,
+    /// Board slots of the target nets' tracks, arcs and vias, found once so each step resolves
+    /// only the nets it finishes.
+    slots: BTreeMap<Uuid, CopperSlot>,
 }
 
 impl ViaCountCheck {
@@ -76,11 +79,27 @@ impl ViaCountCheck {
     pub(super) fn new(view: BoardView<'_>, geometry: &BoardGeometry, members: &[Vec<usize>], incomplete: RatsnestSummary) -> Self {
         let project = view.project();
         if !project.net_classes().has_max_via_count() {
-            return Self { targets: Vec::new(), shorted: BTreeSet::new(), incomplete, target_items: BTreeMap::new(), next: 0, scan: None };
+            return Self {
+                targets: Vec::new(),
+                shorted: BTreeSet::new(),
+                incomplete,
+                target_items: BTreeMap::new(),
+                next: 0,
+                scan: None,
+                slots: BTreeMap::new(),
+            };
         }
         let Ok(classified_terminals) = project.classified_terminals() else {
             // `capture_class_rules` already reports `UnsupportedNetClasses` for the board.
-            return Self { targets: Vec::new(), shorted: BTreeSet::new(), incomplete, target_items: BTreeMap::new(), next: 0, scan: None };
+            return Self {
+                targets: Vec::new(),
+                shorted: BTreeSet::new(),
+                incomplete,
+                target_items: BTreeMap::new(),
+                next: 0,
+                scan: None,
+                slots: BTreeMap::new(),
+            };
         };
         let baseline = project.board.baseline.as_ref().filter(|b| b.project == view.target.project && b.board == view.target.board);
         let accepted = baseline.map(|b| b.terminal_net_index());
@@ -164,7 +183,15 @@ impl ViaCountCheck {
         }
 
         if targets.is_empty() {
-            return Self { targets, shorted: BTreeSet::new(), incomplete, target_items: BTreeMap::new(), next: 0, scan: None };
+            return Self {
+                targets,
+                shorted: BTreeSet::new(),
+                incomplete,
+                target_items: BTreeMap::new(),
+                next: 0,
+                scan: None,
+                slots: BTreeMap::new(),
+            };
         }
 
         let target_set: BTreeSet<usize> = targets.iter().map(|target| target.membership).collect();
@@ -203,7 +230,8 @@ impl ViaCountCheck {
             }
         }
 
-        Self { targets, shorted, incomplete, target_items, next: 0, scan: None }
+        let slots = graph::copper_slots(view, geometry, target_items.values().flatten().copied());
+        Self { targets, shorted, incomplete, target_items, next: 0, scan: None, slots }
     }
 
     /// Total target nets queued for this pass (at least 1 so progress bars never divide by zero).
@@ -294,6 +322,7 @@ impl ViaCountCheck {
         }
 
         let copper = copper_cache.get_or_insert_with(|| BoardCopper::from_geometry(view, geometry, fill.cloned(), &self.target_items));
+        copper.admit(target.membership, &self.slots);
         let primary_persistent = target.persistent_nets.first().copied();
         let mut topology = match graph::topology_scanned(copper, target.membership, primary_persistent, ZoneCopper::TouchedFillOrOutline, scan) {
             Ok(topology) => topology,

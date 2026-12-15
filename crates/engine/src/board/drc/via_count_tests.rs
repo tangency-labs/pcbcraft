@@ -421,6 +421,49 @@ fn resumable_via_count_yields_inside_one_nets_contact_scan() {
     assert_eq!(json!(job.take_report().unwrap()), expected);
 }
 
+/// A resumable via count pass resolves the tracks, arcs and vias it examines as often over many
+/// small steps as the synchronous check does in one slice: each step resolves only the nets it
+/// finishes, not every copper object of the board again.
+#[test]
+fn resumable_via_count_resolves_copper_identities_once() {
+    let mut s = routed_fixture();
+    super::tests::outline(&mut s);
+    let (from_a, to_a, target_a, net_a, _) = two_pad_net(&s);
+    let (spans_b, target_b, _, _) = other_net(&s, net_a);
+    route_with_vias(&mut s, from_a, to_a, from_a.y_nm.max(to_a.y_nm) + 3_000_000, 2);
+    let (from_b, to_b) = spans_b[0];
+    route_with_vias(&mut s, from_b, to_b, from_b.y_nm.min(to_b.y_nm) - 3_000_000, 0);
+    for (index, &(from, to)) in spans_b.iter().enumerate().skip(1) {
+        route_with_vias(&mut s, from, to, from.y_nm.min(to.y_nm) - 3_000_000 * (index as i64 + 1), 0);
+    }
+    let class_id = create_class(&mut s, "MaxOne", Some(1));
+    for target in [target_a, target_b] {
+        s.apply(nets::SET_CLASSES, &json!({"target":target,"classes":[class_id],"expected_revision":s.revision()})).unwrap();
+    }
+    let resolved = || crate::board::power::voltage_drop::graph::IDENTITIES.with(std::cell::Cell::get);
+
+    let before = resolved();
+    let expected = s.check_design(&json!({})).unwrap();
+    let synchronous = resolved() - before;
+    assert!(synchronous > 0, "the synchronous check resolved no copper");
+    assert!(findings(&expected, "via_count_unavailable").iter().all(|finding| !finding["message"].as_str().unwrap().contains("incomplete")));
+
+    let mut job = s.design_check_job(&json!({})).unwrap();
+    while job.progress().stage != "Via count" {
+        assert!(!job.step(5));
+    }
+    let before = resolved();
+    let mut steps = 0;
+    while job.progress().stage == "Via count" {
+        assert!(!job.step(5));
+        steps += 1;
+    }
+    assert!(steps > 2, "the via count pass ran in {steps} steps");
+    assert_eq!(resolved() - before, synchronous, "copper resolved over {steps} steps");
+    while !job.step(5) {}
+    assert_eq!(json!(job.take_report().unwrap()), expected);
+}
+
 /// The synchronous check prepares board copper once, even when one net's copper pairs exceed
 /// the resumable job's per-step budget.
 #[test]
