@@ -982,9 +982,29 @@ pub(crate) const STACK_INPUTS: [&str; 7] =
 pub(crate) fn request_forms() -> Value {
     let excluded: serde_json::Map<String, Value> = STACK_INPUTS.iter().map(|name| ((*name).to_owned(), Value::Bool(false))).collect();
     let required = &STACK_INPUTS[..3];
+    // Embedded microstrip has one reference like a surface trace, but cannot take a cover.
+    let two_refs: Vec<_> = Topology::ALL.into_iter().filter(|t| t.requires_two_references()).collect();
+    let surface: Vec<_> = Topology::ALL.into_iter().filter(|t| t.is_surface()).collect();
     json!([
         {"required":["cross_section"],"properties":excluded},
-        {"required":required,"properties":{"cross_section":false}}
+        {
+            "required":required,"properties":{"cross_section":false},
+            "allOf":[
+                {
+                    "if":{"properties":{"topology":{"enum":two_refs}}},
+                    "then":{"properties":{"reference_layers":{"minItems":2}}},
+                    "else":{"properties":{"reference_layers":{"maxItems":1}}}
+                },
+                {
+                    "if":{"properties":{"topology":{"enum":surface}}},
+                    "then":{
+                        "if":{"required":["uncoated"],"properties":{"uncoated":{"const":true}}},
+                        "then":{"properties":{"cover_height_nm":false,"cover_dk_millionths":false}}
+                    },
+                    "else":{"properties":{"cover_height_nm":false,"cover_dk_millionths":false,"uncoated":{"const":false}}}
+                }
+            ]
+        }
     ])
 }
 

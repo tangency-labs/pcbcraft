@@ -1,4 +1,4 @@
-"""Discovery must enforce section and trial requirements before dispatch."""
+"""Discovery must enforce stack, section and trial requirements before dispatch."""
 
 import json
 import unittest
@@ -10,6 +10,7 @@ from jsonschema import Draft202012Validator
 CONTRACTS = Path(__file__).resolve().parents[1] / "docs/schemas/command-contracts.json"
 PARAMS = json.loads(CONTRACTS.read_text(encoding="utf-8"))["commands"]["pcb.calculate_impedance"]["params"]
 VALIDATOR = Draft202012Validator(PARAMS)
+REFERENCES = [f"00000000-0000-0000-0000-00000000000{i}" for i in (2, 3)]
 
 
 def request(topology, confirmed):
@@ -18,7 +19,7 @@ def request(topology, confirmed):
         return {
             "topology": topology,
             "signal_layer": "00000000-0000-0000-0000-000000000001",
-            "reference_layers": [f"00000000-0000-0000-0000-00000000000{i}" for i in ([2, 3] if buried else [2])],
+            "reference_layers": REFERENCES[:2 if buried else 1],
         }
     section = {
         "topology": topology,
@@ -58,6 +59,22 @@ class CalculationSchema(unittest.TestCase):
                     call = dict(request(topology, confirmed), mode=mode)
                     call.update({key: 100000 for key, present in zip(fields, flags) if present})
                     self.assertEqual(VALIDATOR.is_valid(call), valid, call)
+
+    def test_stack_references_and_cover(self):
+        for topology in PARAMS["properties"]["topology"]["enum"]:
+            surface = topology in ("surface_microstrip", "edge_coupled_microstrip")
+            for count, uncoated, height, dk in product((1, 2), (None, False, True), (False, True), (False, True)):
+                call = dict(request(topology, False), mode="forward", width_nm=100000, gap_nm=50000)
+                call["reference_layers"] = REFERENCES[:count]
+                if uncoated is not None:
+                    call["uncoated"] = uncoated
+                if height:
+                    call["cover_height_nm"] = 15000
+                if dk:
+                    call["cover_dk_millionths"] = 3800000
+                refs_ok = count == (2 if topology.endswith("stripline") else 1)
+                cover_ok = not (uncoated and (height or dk)) if surface else not (uncoated or height or dk)
+                self.assertEqual(VALIDATOR.is_valid(call), refs_ok and cover_ok, call)
 
     def test_cover_and_exclusivity(self):
         for topology in ("surface_microstrip", "edge_coupled_microstrip", "symmetric_stripline",

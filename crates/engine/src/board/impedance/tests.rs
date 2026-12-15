@@ -576,7 +576,9 @@ fn impedance_catalog_validates_topology_mode_reference_bounds_and_targets() {
     assert_eq!(forms[0]["required"], json!(["cross_section"]));
     assert_eq!(forms[0]["properties"].as_object().unwrap().len(), STACK_INPUTS.len());
     assert!(STACK_INPUTS.iter().all(|name| forms[0]["properties"][name] == json!(false)));
-    assert_eq!(forms[1], json!({"required": ["signal_layer", "reference_layers", "topology"], "properties": {"cross_section": false}}));
+    assert_eq!(forms[1]["required"], json!(["signal_layer", "reference_layers", "topology"]));
+    assert_eq!(forms[1]["properties"], json!({"cross_section": false}));
+    // Check only form selection here; the shared examples exercise the stack constraints.
     let matching_forms = |call: &Value| {
         let call = call.as_object().unwrap();
         let fits = |form: &Value| {

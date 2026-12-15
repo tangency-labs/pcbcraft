@@ -7,6 +7,104 @@
     }
   },
   {
+    "error": "requires 1 non-nil reference layer",
+    "params": {
+      "signal_layer": "00000000-0000-0000-0000-000000000001",
+      "reference_layers": ["00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000003"],
+      "topology": "surface_microstrip", "mode": "forward", "width_nm": 100000
+    }
+  },
+  {
+    "error": "requires 2 non-nil reference layer",
+    "params": {
+      "signal_layer": "00000000-0000-0000-0000-000000000001", "reference_layers": ["00000000-0000-0000-0000-000000000002"],
+      "topology": "symmetric_stripline", "mode": "forward", "width_nm": 100000
+    }
+  },
+  {
+    "status": "missing_input",
+    "params": {
+      "signal_layer": "00000000-0000-0000-0000-000000000001",
+      "reference_layers": ["00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000003"],
+      "topology": "symmetric_stripline", "mode": "forward", "width_nm": 100000
+    }
+  },
+  {
+    "error": "cover_height_nm",
+    "params": {
+      "signal_layer": "00000000-0000-0000-0000-000000000001",
+      "reference_layers": ["00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000003"],
+      "topology": "asymmetric_stripline", "mode": "forward", "width_nm": 100000, "cover_height_nm": 15000
+    }
+  },
+  {
+    "status": "missing_input",
+    "params": {
+      "signal_layer": "00000000-0000-0000-0000-000000000001",
+      "reference_layers": ["00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000003"],
+      "topology": "asymmetric_stripline", "mode": "forward", "width_nm": 100000, "uncoated": false
+    }
+  },
+  {
+    "error": "uncoated cannot be combined",
+    "params": {
+      "signal_layer": "00000000-0000-0000-0000-000000000001", "reference_layers": ["00000000-0000-0000-0000-000000000002"],
+      "topology": "surface_microstrip", "mode": "forward", "width_nm": 100000, "uncoated": true, "cover_dk_millionths": 3800000
+    }
+  },
+  {
+    "error": "uncoated cannot be combined",
+    "params": {
+      "signal_layer": "00000000-0000-0000-0000-000000000001", "reference_layers": ["00000000-0000-0000-0000-000000000002"],
+      "topology": "surface_microstrip", "mode": "forward", "width_nm": 100000, "uncoated": true, "cover_height_nm": 15000
+    }
+  },
+  {
+    "status": "missing_input",
+    "params": {
+      "signal_layer": "00000000-0000-0000-0000-000000000001", "reference_layers": ["00000000-0000-0000-0000-000000000002"],
+      "topology": "surface_microstrip", "mode": "forward", "width_nm": 100000, "uncoated": true
+    }
+  },
+  {
+    "status": "missing_input",
+    "params": {
+      "signal_layer": "00000000-0000-0000-0000-000000000001", "reference_layers": ["00000000-0000-0000-0000-000000000002"],
+      "topology": "surface_microstrip", "mode": "forward", "width_nm": 100000, "uncoated": false,
+      "cover_height_nm": 15000, "cover_dk_millionths": 3800000
+    }
+  },
+  {
+    "status": "missing_input",
+    "params": {
+      "signal_layer": "00000000-0000-0000-0000-000000000001", "reference_layers": ["00000000-0000-0000-0000-000000000002"],
+      "topology": "edge_coupled_microstrip", "mode": "forward", "width_nm": 100000, "gap_nm": 50000, "cover_height_nm": 15000
+    }
+  },
+  {
+    "error": "uncoated apply only to surface",
+    "params": {
+      "signal_layer": "00000000-0000-0000-0000-000000000001",
+      "reference_layers": ["00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000003"],
+      "topology": "edge_coupled_stripline", "mode": "forward", "width_nm": 100000, "gap_nm": 50000, "uncoated": true
+    }
+  },
+  {
+    "status": "missing_input",
+    "params": {
+      "signal_layer": "00000000-0000-0000-0000-000000000001",
+      "reference_layers": ["00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000003"],
+      "topology": "edge_coupled_stripline", "mode": "forward", "width_nm": 100000, "gap_nm": 50000, "uncoated": false
+    }
+  },
+  {
+    "status": "missing_input",
+    "params": {
+      "signal_layer": "00000000-0000-0000-0000-000000000001", "reference_layers": ["00000000-0000-0000-0000-000000000002"],
+      "topology": "embedded_microstrip", "mode": "forward", "width_nm": 100000, "uncoated": false
+    }
+  },
+  {
     "error": "width_nm",
     "params": {
       "signal_layer": "00000000-0000-0000-0000-000000000001", "reference_layers": ["00000000-0000-0000-0000-000000000002"],
