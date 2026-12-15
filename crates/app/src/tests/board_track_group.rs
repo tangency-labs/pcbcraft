@@ -229,7 +229,7 @@ fn a_pad_of_another_net_explains_why_the_group_cannot_end_there() {
 
     click_board(&mut h, p(3_000_000, 0));
     settled(&mut h);
-    assert_eq!(group(&h).progress(), (2, true));
+    assert_eq!(group(&h).progress(), (2, true), "{:?}", h.state().message);
     assert_eq!(marked(&h), [(right.clone(), "1".to_owned()), (right, "2".to_owned())]);
     h.hover_at(pos);
     h.run();
