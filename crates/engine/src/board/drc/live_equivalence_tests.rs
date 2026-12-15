@@ -59,7 +59,7 @@ fn try_apply_cmd(session: &mut Session, command: &str, mut params: Value) -> Res
     if !matches!(command, "project.new" | "edit.undo" | "edit.redo") {
         params["expected_revision"] = json!(session.revision());
     }
-    session.apply(command, &params)
+    session.apply(command, &params).map(|_| ())
 }
 
 fn apply_cmd(session: &mut Session, command: &str, params: Value) {
@@ -792,8 +792,7 @@ fn short_bridge_split_and_undo_redo_match_full_drc() {
 
     // 2. Track-bridged short: delete bridge track segment, undo, redo.
     let mut track_harness = LiveHarness::new(bridged_split(Bridge::Track), rules);
-    let short_finding =
-        track_harness.copper.as_ref().unwrap().report().violations.iter().find(|finding| finding.kind == Kind::Short).unwrap().clone();
+    let short_finding = track_harness.copper.as_ref().unwrap().report().violations.iter().find(|f| f.kind == Kind::Short).unwrap().clone();
     let bridge_tracks: Vec<_> =
         view(&track_harness.session).tracks().iter().filter(|track| short_finding.items.contains(&track.id.to_string())).map(|t| t.id).collect();
     assert!(!bridge_tracks.is_empty());
