@@ -362,6 +362,18 @@ fn check_lane(
                     single::describe(view, object)
                 )));
             }
+            // A track this side already joins may meet a bump only where it joins now.
+            if decision.touches
+                && touching.contains(&decision.second)
+                && !single::joins_through(object)
+                && single::meets_elsewhere(&source.contour, &contour, object, track.width_nm)
+            {
+                return Err(CommandError::InvalidParams(format!(
+                    "the {} track's meander would touch {} away from where the track joins it, making a second route; lower amplitude_max_nm, change side or tune another run",
+                    lane.role,
+                    single::describe(view, object)
+                )));
+            }
         }
         for other in query.candidates_within(&contour, &[track.layer], spacing_nm as f64)? {
             let object = &query.objects()[other];
