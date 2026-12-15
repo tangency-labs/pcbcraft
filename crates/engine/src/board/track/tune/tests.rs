@@ -253,6 +253,27 @@ fn a_bump_inside_a_pad_or_via_the_segment_joins_is_refused() {
     tune(&mut s, clear).unwrap();
 }
 
+/// A bump may meet a same-net track the segment already joins only where it joins now:
+/// touching it farther along would add a second route between the two junctions, and the
+/// member's route would measure as ambiguous. Here a shallow spur leaves the segment's start
+/// toward the bump side, and the first bump, 2 mm along, crosses it.
+#[test]
+fn a_bump_crossing_a_joined_spur_away_from_its_joint_is_refused() {
+    let (mut s, _, _, _, middle, away) = tunable();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    let direction = (segment.end.x_nm - segment.start.x_nm).signum();
+    let spur_end = Point { x_nm: segment.start.x_nm + direction * 4_000_000, y_nm: segment.start.y_nm + 800_000 };
+    route(&mut s, segment.layer, &[segment.start, spur_end]).unwrap();
+    let spur = view(&s).tracks().iter().find(|t| (t.start, t.end) == (segment.start, spur_end)).unwrap().id;
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let request = json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"layout":"packed","side":away,
+        "from_nm":2_000_000,"to_nm":4_500_000});
+    let error = tune(&mut s, request).unwrap_err();
+    assert!(error.contains(&format!("track {spur}")) && error.contains("away from where the segment joins it"), "{error}");
+    assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
+}
+
 /// Left and right are seen looking from the segment's start point to its end point on screen,
 /// y down: on the fixture's horizontal segment, the side named `away` puts every new vertex
 /// below the line (larger y), away from the pads above it.
