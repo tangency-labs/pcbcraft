@@ -1763,7 +1763,8 @@ impl Session {
         Arc::make_mut(&mut self.libraries).mark_unavailable(id);
     }
 
-    /// Execute validated library commands. Adoption alone can edit the project and history.
+    /// Execute validated library commands. Only [`APPLY_ADOPTION`] and [`APPLY_LOCAL_FOOTPRINT`]
+    /// can edit the project and history; their previews do not commit changes.
     /// Revision discovery treats the saved dependency closure as input, so inconsistent pins
     /// are InvalidParams even when the command has no parameter fields.
     pub(crate) fn library_command(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {

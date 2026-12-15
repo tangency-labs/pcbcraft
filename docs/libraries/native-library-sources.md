@@ -338,9 +338,10 @@ The desktop worker runs the same check before it checks save limits.
 
 ## Project-only footprint variants
 
-To customize one part instance's physical footprint without changing any external
-library or sibling instances, select the footprint on the board layout and choose
-**Edit copy** to open it in the Footprint Editor. Edit the physical geometry while
+To customize one part instance without changing any external library or sibling
+instances, select a placed footprint linked to that instance in Layout and choose
+**Edit copy**. A board-only footprint also opens in the Footprint Editor, but has
+no part instance to apply to. Edit the linked copy's physical geometry while
 keeping the exact pad identities, then choose **Apply to part instance** in the
 Footprint Editor's Library menu or Library ribbon tab (or run
 `app.library_apply_local_footprint` in live MCP, or `library.preview_local_footprint`
@@ -350,12 +351,19 @@ Footprint Editor's Library menu or Library ribbon tab (or run
 `forked_footprint` field of the draft. Preview and Apply reject that draft if the
 instance now uses another footprint, even at the current project revision. The
 draft stays open. Renaming the instance does not invalidate the copy.
+If this draft has an unconfirmed external publication, use **Publish** again to
+verify the captured revision before applying the draft to the part instance.
+
+On success, **Apply to part instance** closes the draft and leaves Home,
+returning to the original Layout pane even if it is detached. If that pane
+closed, the editor prefers a surviving Layout pane, then a pane showing the
+draft. If neither exists, it switches another open pane to Layout.
 
 Applying a variant pins a fresh immutable footprint under `project-<project-uuid>`
-at revision `1` with origin provenance recorded in `source.reference`, updates the
-targeted part instance in one project undo step, and returns to the layout. For
-native part instances, an orderable manufacturer part selection must be cleared
-first; applying then derives a Project-only generic part revision that preserves
+at revision `1` with origin provenance recorded in `source.reference` and updates
+the targeted part instance in one project undo step. For native part instances,
+an orderable manufacturer part selection must be cleared first; applying then
+derives a Project-only generic part revision that preserves
 the symbol, category, fixed parameters, terminal mappings and unrelated packages
 while pointing the selected package to the local footprint. Both records appear
 under **Project-only** in the Library browser, survive offline folder and archive

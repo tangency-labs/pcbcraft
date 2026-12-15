@@ -868,6 +868,9 @@ impl PcbApp {
     }
 
     /// Fork the actual focused selection under a fresh identity; highlights grant no edit authority.
+    /// Layout's Edit copy retains the linked part instance, exact source footprint and return pane
+    /// for Apply to part instance. Symbol and board-only footprint copies have no local target and
+    /// cannot be applied to the project through this action.
     pub(super) fn fork_library_selection(&mut self, kind: Kind) -> Result<(), String> {
         if self.views.active.definition.is_some()
             || !matches!(
@@ -967,7 +970,24 @@ impl PcbApp {
         None
     }
 
-    /// Apply a layout-forked footprint draft to its part instance in one project undo step and return to the layout.
+    /// The menu and ribbon must not offer an action that would discard this draft's publication
+    /// recovery. Recheck the active document for each control because focus can change mid-frame.
+    fn can_apply_local_footprint(&self, id: u64) -> bool {
+        let command = pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT;
+        !self.library_editors.busy()
+            && self.library_editors.publisher.unconfirmed() != Some(id)
+            && self.session.available(command)
+            && self.session.scope().admits(command)
+            && self.library_editors.documents.get(&id).is_some_and(|doc| {
+                !doc.pending_any()
+                    && doc.session.snapshot().kind == Kind::Footprint
+                    && doc.local_target.as_ref().is_some_and(|target| self.session.project().is_some_and(|project| project.id() == target.project))
+            })
+    }
+
+    /// Apply a layout-forked footprint draft in one project undo step, then leave Home and return
+    /// to Layout, even in a detached window. Keep drafts with unconfirmed publications open for
+    /// verification. On desktop, report the committed edit's duration to recovery scheduling.
     pub(super) fn apply_local_footprint_document(&mut self, ctx: &Context, id: u64, expected_revision: Option<u64>) -> Result<(), String> {
         if !matches!(self.dialog, Dialog::None) {
             return Err("Finish the active dialog before applying a local footprint variant.".into());
@@ -981,6 +1001,9 @@ impl PcbApp {
             return Err("Finish the active file or library operation before applying a local footprint variant.".into());
         }
         let doc = self.library_editors.documents.get(&id).ok_or("Unknown library document ID.")?;
+        if self.library_editors.publisher.unconfirmed() == Some(id) {
+            return Err("Publish again to verify the captured publication before applying to the part instance.".into());
+        }
         if doc.pending_any() {
             return Err("Apply or reset property fields before applying to the part instance.".into());
         }
@@ -1015,12 +1038,19 @@ impl PcbApp {
             .local_footprint_return_destination(id, target.return_view)
             .ok_or("No open editor pane is available to return to the board layout.")?;
         let item = serde_json::to_value(doc.session.snapshot().as_ref()).map_err(|error| error.to_string())?;
+        let revision = self.session.revision();
         let params = json!({
             "part_instance": target.part_instance,
             "item": item,
-            "expected_revision": self.session.revision(),
+            "expected_revision": revision,
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = std::time::Instant::now();
         let applied = self.session.execute(pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT, &params).map_err(|error| error.to_string())?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.session.revision() != revision {
+            self.autosave.command_took(started.elapsed());
+        }
         let reference = applied["reference"].as_str().unwrap_or(&target.reference);
         let _ = self.library_editors.close(id, true);
         self.library_editors.notice = None;
@@ -1031,9 +1061,7 @@ impl PcbApp {
             self.views.active.switch(crate::Workspace::Board, &self.session);
             self.views.active.release_input();
         }
-        if host == self.views.main {
-            self.home = false;
-        }
+        self.home = false;
         self.bind_editor_host(previous);
         if host != previous {
             ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
@@ -1067,13 +1095,7 @@ impl PcbApp {
         let active = self.library_editors.active;
         let available = active.and_then(|id| self.library_editors.documents.get(&id));
         let can_save = available.is_some_and(|doc| !doc.pending_any()) && !self.library_editors.busy();
-        let can_apply_local = can_save
-            && self.session.available(pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT)
-            && self.session.scope().admits(pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT)
-            && available.is_some_and(|doc| {
-                doc.session.snapshot().kind == Kind::Footprint
-                    && doc.local_target.as_ref().is_some_and(|target| self.session.project().is_some_and(|project| project.id() == target.project))
-            });
+        let can_apply_local = active.is_some_and(|id| self.can_apply_local_footprint(id));
         let can_undo = available.is_some_and(|doc| !doc.pending() && doc.session.can_undo());
         let can_redo = available.is_some_and(|doc| !doc.pending() && doc.session.can_redo());
         let title = active.and_then(|id| {
@@ -1384,15 +1406,9 @@ impl PcbApp {
         let mut layout_action = None;
         let search = self.command_search_shortcut();
         let id = self.library_editors.active?;
-        let open_project = self.session.project().map(|project| project.id());
-        let apply_local_available = self.session.available(pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT)
-            && self.session.scope().admits(pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT);
+        let can_apply_local = self.can_apply_local_footprint(id);
         let doc = self.library_editors.documents.get_mut(&id)?;
         let kind = doc.session.snapshot().kind;
-        let can_apply_local = can_save
-            && apply_local_available
-            && kind == Kind::Footprint
-            && doc.local_target.as_ref().is_some_and(|target| open_project == Some(target.project));
         let title = if kind == Kind::Symbol { "Symbol Editor" } else { "Footprint Editor" };
         let mut tab = doc.ribbon_tab;
         let mut file_action = None;

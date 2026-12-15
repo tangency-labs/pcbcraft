@@ -900,6 +900,8 @@ fn board_only_reference_image_opens_from_its_offline_pinned_footprint() {
     h.run();
     let editors = &h.state().library_editors;
     let editor = &editors.documents[&editors.active.unwrap()];
+    assert!(editor.local_target.is_none());
+    assert!(!h.state().can_apply_local_footprint(editors.active.unwrap()));
     let item = editor.session.snapshot();
     assert_eq!(item.assets, pinned.assets);
     assert_eq!(item.reference_images, pinned.reference_images);
@@ -3224,7 +3226,7 @@ fn apply_local_footprint_notice_uses_live_reference_after_rename() {
 
 /// Applying a layout-forked footprint from a detached board window via live MCP or from another
 /// window's Footprint Editor frame must restore the caller's bound host and panels while returning
-/// the detached view to its board layout and focusing its viewport.
+/// the detached view to its board layout, leaving Home and focusing its viewport.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn apply_local_footprint_in_detached_window_preserves_caller_host_and_panels() {
@@ -3300,6 +3302,9 @@ fn apply_local_footprint_in_detached_window_preserves_caller_host_and_panels() {
     )
     .unwrap();
 
+    // Home in the main window disables detached workspaces until Apply returns to Layout.
+    app.run_window_command(&ctx, "app.set_home", &json!({"shown":true})).unwrap();
+    assert!(app.home);
     // Apply via live MCP while main_host is bound (detached return_view lives in detached_host).
     let doc_rev = app.library_editors.documents[&doc_id].session.revision();
     ctx.set_embed_viewports(false);
@@ -3320,6 +3325,7 @@ fn apply_local_footprint_in_detached_window_preserves_caller_host_and_panels() {
     });
     output.textures_delta.clear();
     apply_result.unwrap().unwrap();
+    assert!(!app.home, "the focused detached Layout must be usable");
 
     // Main host, its active view, and its panels must remain intact without leaking detached_host.
     assert_eq!(app.views.host, main_host);
@@ -3552,20 +3558,15 @@ fn apply_local_footprint_clears_auxiliary_overlays_on_return_view() {
     }
 }
 
-/// A draft forked from footprint A must be rejected without closing it if the part instance's
-/// source footprint has since been replaced by variant B, while still allowing reference renames
-/// and unrelated project edits when footprint A is still active.
+/// Fork two independently addressed drafts of the same placed resistor, leaving the second active.
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn preview_and_apply_local_footprint_reject_stale_draft_when_source_footprint_changes() {
+#[allow(clippy::unwrap_used)]
+fn two_local_footprint_drafts() -> (PcbApp, Context, u64, u64) {
     let mut app = PcbApp::default();
     let ctx = Context::default();
-    app.run("project.new", &json!({"name":"Stale local footprint draft test","create_board":true}));
+    app.run("project.new", &json!({"name":"Local footprint drafts","create_board":true}));
     app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
-    let (component, symbol_id) = {
-        let project = app.session.project().unwrap();
-        (project.components().last().unwrap().id(), project.symbols().last().unwrap().id())
-    };
+    let component = app.session.project().unwrap().components().last().unwrap().id();
     app.run(
         pcbcraft_engine::ASSIGN_FOOTPRINT,
         &json!({
@@ -3597,6 +3598,71 @@ fn preview_and_apply_local_footprint_reject_stale_draft_when_source_footprint_ch
     app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":board_view.0})).unwrap();
     let second_doc = app.library_editors.active.unwrap();
     assert_ne!(first_doc, second_doc);
+    (app, ctx, first_doc, second_doc)
+}
+
+/// Local Apply must leave an uncertain external publication verifiable. Only the other draft can
+/// commit, close and report its engine call to the desktop recovery timer.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn apply_local_footprint_preserves_unconfirmed_publication_and_times_only_the_commit() {
+    use pcbcraft_engine::authoring::publishing as engine;
+
+    let (mut app, ctx, other, id) = two_local_footprint_drafts();
+    let draft = app.library_editors.documents[&id].session.snapshot();
+    let revision = app.library_editors.documents[&id].session.revision();
+    let manifest = engine::new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
+    let prepared = engine::prepare(draft.clone(), &manifest, 0, None, false).unwrap();
+    assert!(app.can_apply_local_footprint(id));
+    app.library_editors.publisher.recovery = Some(publishing::Request {
+        document: id,
+        source: "workshop-source".into(),
+        path: "workshop".into(),
+        generation: app.session.libraries().generation(),
+        prepared: publishing::Capture::Drawing(prepared),
+    });
+    let captured = app.library_editors.publisher.inspect();
+    assert!(!app.can_apply_local_footprint(id));
+    assert!(app.can_apply_local_footprint(other));
+
+    // Consume setup timings before checking the two commands, without waiting for a long edit.
+    app.autosave_tick(&ctx, std::time::Duration::ZERO);
+    let before = app.session.snapshot().unwrap();
+    let project_revision = app.session.revision();
+    let error = pcbcraft_mcp::live::call_editor(
+        &mut crate::live_control::LiveEditor { app: &mut app, ctx: &ctx },
+        &json!({"method":"engine.execute","params":{
+            "command":"app.library_apply_local_footprint","params":{"document":id,"expected_revision":revision}
+        }}),
+    )
+    .unwrap_err();
+    assert!(error.message().contains("verify the captured publication"), "{error}");
+    assert_eq!(app.session.revision(), project_revision);
+    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+    assert!(Arc::ptr_eq(&draft, &app.library_editors.documents[&id].session.snapshot()));
+    assert_eq!(app.library_editors.publisher.inspect(), captured);
+    assert!(app.autosave.pending_command_duration().is_zero());
+
+    let other_revision = app.library_editors.documents[&other].session.revision();
+    app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":other,"expected_revision":other_revision})).unwrap();
+    assert_eq!(app.session.revision(), project_revision + 1);
+    assert!(!app.autosave.pending_command_duration().is_zero());
+    assert!(!app.library_editors.documents.contains_key(&other));
+    assert!(Arc::ptr_eq(&draft, &app.library_editors.documents[&id].session.snapshot()));
+    assert_eq!(app.library_editors.publisher.inspect(), captured);
+}
+
+/// A draft forked from footprint A must be rejected without closing it if the part instance's
+/// source footprint has since been replaced by variant B, while still allowing reference renames
+/// and unrelated project edits when footprint A is still active.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn preview_and_apply_local_footprint_reject_stale_draft_when_source_footprint_changes() {
+    let (mut app, ctx, first_doc, second_doc) = two_local_footprint_drafts();
+    let (component, symbol_id) = {
+        let project = app.session.project().unwrap();
+        (project.components().last().unwrap().id(), project.symbols().last().unwrap().id())
+    };
 
     // Give each draft a distinct pad 1 width while keeping the same pad numbers.
     let widen_pad = |app: &mut PcbApp, doc_id: u64, delta_nm: i64| -> i64 {
