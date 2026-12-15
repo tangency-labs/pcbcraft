@@ -618,7 +618,7 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
 3. From there the centerline follows the pointer in the single-track posture: a straight leg
    and a 45° leg, swapped with **/**. Click to fix the vertices up to the pointer;
    **Backspace** removes the last one, the join last of all. Free points snap to the
-   view's grid laid from that midpoint, not from the board origin, so a pair leaves pads whose
+   view's grid laid from the start pads' midpoint, not from the board origin, so a pair leaves pads whose
    midpoint is off the grid in whole grid steps. A leg whose 45° or straight part would be
    shorter than half the pair pitch runs without it; at end pads the fans take up that offset.
 4. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
