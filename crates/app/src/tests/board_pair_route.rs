@@ -769,6 +769,36 @@ fn v_on_the_join_stub_puts_the_via_pair_on_its_end() {
     assert_eq!(h.state().views.active.board.tracks.pair.preview_vias().map(<[Point]>::len), Some(2));
 }
 
+/// Correcting a size field clears that field's error, but not a notice it does not own.
+#[test]
+fn a_corrected_pair_size_clears_its_own_error() {
+    for unrelated in [false, true] {
+        let mut h = pair_board(true);
+        h.key_press(Key::Num6);
+        h.run();
+        let field = "Differential pair track width";
+        let enter = |h: &mut Harness<'_, PcbApp>, text: &str| {
+            h.get_by_label(field).click();
+            h.run();
+            assert!(h.state().views.active.board.tracks.pair.editing[0]);
+            h.state_mut().views.active.board.tracks.pair.text[0] = text.into();
+            h.state_mut().views.active.board.tracks.pair.edited[0] = true;
+            h.get_by_label("Differential pair gap").click();
+            h.run();
+        };
+        enter(&mut h, "-1");
+        let pair = &h.state().views.active.board.tracks.pair;
+        let seen = (&h.state().message, &pair.text, pair.editing, pair.edited, pair.size(crate::board_tracks::pair::Size::Width));
+        assert!(h.state().message.as_deref().is_some_and(|message| message.starts_with("Pair width: ")), "{seen:?}");
+        if unrelated {
+            h.state_mut().message = Some("Save failed".into());
+        }
+        enter(&mut h, "10");
+        let expected = unrelated.then(|| "Save failed".to_owned());
+        assert_eq!(h.state().message, expected);
+    }
+}
+
 /// A successful pickup removes only a previous pair refusal, never an unrelated host notice.
 #[test]
 fn a_valid_pair_pickup_clears_only_its_own_refusal() {
