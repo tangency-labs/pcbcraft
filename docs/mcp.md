@@ -69,9 +69,13 @@ destination creates a ZIP; other destinations create a new working folder. See
 Open **Assistant** from the chat icon next to Preferences or press
 **Ctrl+Shift+A** (**Cmd+Shift+A** on Mac). Drag the title to switch sides,
 drag the inside edge to resize, or use **Pop out Assistant** to move the chat
-into its own window. **Dock Assistant** returns it to the workspace.
+into its own window. **Dock Assistant** returns it to the workspace. The minimized strip shows
+when the agent is working or waiting for your approval.
 Minimize folds the panel into the bottom-right strip. Close hides the panel
 and keeps the conversation available when you reopen it.
+
+Right-click the draft to cut or copy selected text, or paste at the cursor.
+Right-click a message or reply to copy its full text, including Markdown formatting.
 
 [![The native Assistant panel with the agent chooser and Connect button.](book/images/assistant.png)](book/images/assistant.png)
 
@@ -88,7 +92,8 @@ dropdown when it lists them, and the chosen model is remembered for that agent.
 The agent works on the open project through its own live MCP connection, which PCBCraft starts
 for the chat and revokes when it disconnects. It runs the same commands as the menus and any MCP
 client (see [Live MCP](#live-mcp-in-the-desktop-editor)), so every edit shows at once and is one
-**Undo**; the conversation notes each edit. Its own shell and file tools are turned off where
+**Undo** step. Expand a group of completed actions to inspect each tool call and edit. Failed calls
+show a short reason when the agent supplies one. The agent’s shell and file tools are turned off where
 the agent allows it. `pcbcraft-cli` must be beside the PCBCraft program (as in `target/debug`)
 for the agent to reach the project. The agent starts it as
 `pcbcraft-cli mcp --connect PORT --token-file FILE --wait 300`: the endpoint's credential stays in a
@@ -289,7 +294,12 @@ single-sheet projects; ambiguous and unknown targets are refused. `sheet.create`
 `sheet.rename` and `sheet.delete` use the same project-wide undo history as edits.
 `sheet.set_page` sets a sheet's `paper` (`a4` to `a0`) and `orientation`
 (`landscape` or `portrait`), keeping the paper's top-left corner unless `at` moves
-it; each inspected sheet reports its `page`.
+it; each inspected sheet reports its `page`. Sheet coordinates have no top-left
+origin: `page.at_nm` is the paper's top-left corner. When `schematic.place_symbol`,
+`schematic.place_part`, `schematic.place_unit` or `schematic.place_resistor` puts a
+symbol's centre outside the paper (with `units`, only the anchor `x_nm`/`y_nm` is
+checked), the placement is kept and the reply carries `off_sheet` with that point and
+the paper's `top_left_nm` and `bottom_right_nm`.
 `sheet.set_template` gives a sheet a frame template (`template`
 `{library, name, revision}` from `template.list`) or a plain border (`template:
 null`); the paper stays put. `template.list` needs no open project.
