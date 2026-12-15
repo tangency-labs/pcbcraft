@@ -341,6 +341,27 @@ fn construction_details_are_written() {
     assert!(properties["message"].as_str().unwrap().contains("Bond sheet"), "{properties}");
 }
 
+/// A board thickness summed from the strata is written with the board tolerance, so a missing
+/// board tolerance is reported even without a declared finished thickness.
+#[test]
+fn a_summed_board_thickness_without_a_tolerance_is_reported() {
+    let mut s = round_trip_fixture().unwrap();
+    let mut setup = s.inspect()["project"]["board"]["setup"].clone();
+    let stackup = setup["stackup"].as_object_mut().unwrap();
+    stackup.remove("finished_thickness_nm");
+    stackup.remove("finished_thickness_tolerance_nm");
+    for stratum in setup["stackup"]["strata"].as_array_mut().unwrap() {
+        (stratum["thickness_nm"], stratum["thickness_tolerance_nm"]) = (json!(100_000), json!(10_000));
+    }
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":s.revision()})).unwrap();
+    let report = export(&mut s);
+    let document = Document::parse(text(&report)).unwrap();
+    let stackup = all(&document, "Stackup")[0];
+    assert!(number(stackup, "overallThickness") > 0. && number(stackup, "tolPlus") == 0., "{:?}", stackup.attributes().collect::<Vec<_>>());
+    let loose = report["findings"].as_array().unwrap().iter().find(|finding| finding["kind"] == "unknown_tolerance").unwrap();
+    assert_eq!(loose["count"], 1, "{loose}");
+}
+
 /// Stackup requirements the file cannot state are reported.
 #[test]
 fn unwritten_stackup_requirements_are_reported() {

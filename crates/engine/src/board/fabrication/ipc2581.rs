@@ -968,9 +968,10 @@ impl<'a> Sheet<'a> {
         if overall == 0 {
             note(findings, "unknown_board_thickness", 1, "The board has no finished thickness and is written with 0. Set it in Board Setup.".into());
         }
-        // Without a thickness there is no tolerance to state either.
+        // Without a thickness there is no tolerance to state either. The board's overall thickness,
+        // declared or summed from the strata, is written with the board tolerance alone.
         let loose = stackup.strata.iter().filter(|stratum| stratum.thickness_nm().is_some() && tolerance_nm(stratum).is_none()).count()
-            + usize::from(stackup.finished_thickness_nm.is_some() && stackup.finished_thickness_tolerance_nm.is_none());
+            + usize::from(overall != 0 && stackup.finished_thickness_tolerance_nm.is_none());
         note(findings, "unknown_tolerance", loose, format!("{loose} thicknesses have no tolerance in Board Setup and are written with 0."));
         if let Some(minimum) = stackup.declared_minimum_thickness_nm {
             note(
