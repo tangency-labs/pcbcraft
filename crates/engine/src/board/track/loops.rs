@@ -288,7 +288,16 @@ async fn remove_redundant_loops_async(
             continue;
         }
 
-        let strands_here = into_vec_async(island_tracks.iter().filter_map(|&ti| strands.get(ti)), island_tracks.len()).await;
+        let mut strands_here = Vec::with_capacity(island_tracks.len());
+        for &ti in &island_tracks {
+            member_steps = member_steps.saturating_add(1);
+            if member_steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            if let Some(strand) = strands.get(ti) {
+                strands_here.push(strand);
+            }
+        }
         let pour_items = pours.old_items_in_pours_async(&candidate, &lands, &island_lands, &strands_here, &island_vias, &added).await;
         let ctx = IslandContext {
             lands: &lands,
