@@ -120,7 +120,6 @@ pub const ASSISTANT_NEW_CHAT: &str = "assistant.new_chat";
 pub const RESERVED: &[&str] = &[
     "Escape",
     "Enter",
-    "End",
     "Tab",
     "Shift+Tab",
     "Backspace",
@@ -502,6 +501,14 @@ impl Keymap {
                 continue;
             };
             keymap.set_keys(spec, keys);
+        }
+        // A saved binding predating Route Pair owns 6. Leave Pair available in the ribbon.
+        if !keymap.custom.contains_key(BOARD_ROUTE_PAIR)
+            && SHORTCUTS.iter().any(|spec| {
+                scopes_clash(spec.scope, Scope::Board) && keymap.custom.get(spec.id).is_some_and(|keys| keys.iter().any(|key| key == "6"))
+            })
+        {
+            keymap.custom.insert(BOARD_ROUTE_PAIR.to_owned(), Vec::new());
         }
         keymap.drop_conflicting_overrides();
         keymap
@@ -1771,6 +1778,17 @@ mod tests {
         assert_eq!(km.bind(LIBRARY_PLACE_LINE, "Equals", false), Ok(()));
         assert_eq!(km.bind(BOARD_MEASURE, "Shift+Equals", false), Ok(()));
         assert_eq!(km.keys(BOARD_PREV_LAYER), vec!["Minus"]);
+    }
+
+    /// Pair shortcuts leave pre-existing board and schematic assignments intact across reloads.
+    #[test]
+    fn pair_defaults_preserve_saved_keys() {
+        let saved = Keymap::load(&json!({BOARD_MOVE:"6",SCHEMATIC_MOVE:"End"}));
+        let loaded = Keymap::load(&saved.prefs());
+        assert_eq!(loaded.keys(BOARD_MOVE), ["6"]);
+        assert_eq!(loaded.keys(SCHEMATIC_MOVE), ["End"]);
+        assert!(loaded.keys(BOARD_ROUTE_PAIR).is_empty());
+        assert_eq!(Keymap::default().keys(BOARD_ROUTE_PAIR), ["6"]);
     }
 
     #[test]
