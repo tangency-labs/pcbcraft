@@ -285,10 +285,25 @@ fn bad_requests_leave_the_board_unchanged() {
 
     let error = refused(&mut f, tracks[1], tracks[0]);
     assert!(error.contains("positive_track") && error.contains("not the pair's positive net"), "{error}");
-    // The negative fan-in: a 45° leg from its pad, then a short straight leg into the run.
-    let fan = |s: &Session, a: Point, b: Point| view(s).tracks().iter().find(|t| (t.start, t.end) == (a, b)).unwrap().id;
-    let diagonal = fan(&f.s, p(5_525_000, 7 * MM), p(6_325_000, 6_200_000));
-    let straight = fan(&f.s, p(6_325_000, 6_200_000), p(7 * MM, 6_200_000));
+    // The negative fan-in, walked back from the run's start: a 45° leg from its pad and a short
+    // straight leg into the run. Found by shape, so pad-entry changes in routing keep the test.
+    let (diagonal, straight) = {
+        let board = view(&f.s);
+        let all = board.tracks();
+        let (mut at, mut chain) = (p(7 * MM, 6_200_000), vec![tracks[1]]);
+        while let Some(next) = all.iter().find(|t| !chain.contains(&t.id) && (t.start == at || t.end == at)) {
+            at = if next.start == at { next.end } else { next.start };
+            chain.push(next.id);
+        }
+        let legs: Vec<_> = chain[1..].iter().filter_map(|id| all.iter().find(|t| t.id == *id)).collect();
+        let describe = || legs.iter().map(|t| format!("{:?}->{:?}", t.start, t.end)).collect::<Vec<_>>().join(", ");
+        let diagonal = legs.iter().find(|t| t.start.x_nm != t.end.x_nm && t.start.y_nm != t.end.y_nm);
+        let straight = legs.iter().find(|t| t.start.y_nm == t.end.y_nm);
+        (
+            diagonal.unwrap_or_else(|| panic!("no diagonal leg: {}", describe())).id,
+            straight.unwrap_or_else(|| panic!("no straight leg: {}", describe())).id,
+        )
+    };
     let error = refused(&mut f, tracks[0], diagonal);
     assert!(error.contains("not parallel"), "{error}");
     let error = refused(&mut f, tracks[0], straight);
